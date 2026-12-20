@@ -46,7 +46,7 @@ This manual run also repeated the 1- and 16-client cases; their exact values are
 
 Across the extended samples, server CPU ranged from 9.37% to 156.65% for Fang and 83.73% to 148.65% for Gin. Peak RSS ranged from 3.35 to 3.38 MiB for Fang and 14.64 to 43.45 MiB for Gin. Executable sizes were unchanged from the routine run.
 
-The plaintext new-TCP/256-client case is an investigation lead, not an attributed cause: both Fang repetitions were roughly 3.7–3.9k requests/s versus Gin's 38–39k, while Fang's sample P99 values were 9.40 ms and 1,047.78 ms. All requests succeeded, but this high tail spread and the payload-specific difference require profiling and further measurement before changing the server or making a general concurrency claim. JSON new-TCP at 256 clients did not show the same throughput gap.
+The plaintext new-TCP cases show substantial run-to-run variance and are investigation leads, not attributed causes. At 256 clients, both Fang repetitions were roughly 3.7–3.9k requests/s versus Gin's 38–39k; Fang's P99 values were 9.40 ms and 1,047.78 ms, with server CPU at 9.37% and 11.64%. At 1,024 clients, Fang ranged from 3,823.63 to 34,654.20 requests/s (the median in the table is 19,238.92), while its two P99 values remained near 49 ms. All requests succeeded. The low CPU and large throughput spread need profiling and further measurement before attributing a cause or making a general concurrency claim. JSON new-TCP at 256 clients did not show the same throughput gap.
 
 JSON object serialization and request binding remain excluded because Fang and Gin do not provide equivalent benchmark operations here. The JSON endpoint measures delivery of pre-encoded bytes, not a serializer comparison.
 
