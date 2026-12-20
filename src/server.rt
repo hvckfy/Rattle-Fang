@@ -2,7 +2,7 @@ use crate::{exchange, Middleware, Route, Router, Service, BODY_LIMIT};
 use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -85,7 +85,10 @@ impl Pool {
     }
 
     fn next(&self) -> Option<(TcpStream, Instant)> {
-        let mut queue = self.queue.lock().unwrap();
+        self.next_locked(self.queue.lock().unwrap())
+    }
+
+    fn next_locked(&self, mut queue: MutexGuard<'_, Queue>) -> Option<(TcpStream, Instant)> {
         loop {
             if queue.closed { return None; }
             if let Some(end) = queue.draining {
@@ -413,16 +416,35 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
 
 #[test]
 fn fatal_accept_joins_waiting_workers() {
-    let router = crate::RouterBuilder::new(&[]).build().unwrap();
     for _ in 0..3 {
-        let mut calls = 0;
-        let result = concurrent(|| {
-            calls += 1;
-            Err(io::Error::from_raw_os_error(if calls == 1 { EPROTO } else { 24 }))
-        }, &ServerConfig::default(), &router, &AtomicBool::new(false),
-            ConcurrentConfig { workers: 2, queue_capacity: 1, drain_timeout: Duration::ZERO });
-        assert_eq!(calls, 2);
-        assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
+        let pool = Pool::new(1);
+        let parking = AtomicBool::new(false);
+        let joined = AtomicBool::new(false);
+        thread::scope(|outer| {
+            // Only signal after the entire inner thread scope returns. A missed
+            // wakeup or a blocked join aborts the test, not the hosted job.
+            outer.spawn(|| wait_for_test_flag(&joined));
+            thread::scope(|inner| {
+                inner.spawn(|| {
+                    let queue = pool.queue.lock().unwrap();
+                    parking.store(true, Ordering::Release);
+                    assert!(pool.next_locked(queue).is_none());
+                });
+                wait_for_test_flag(&parking);
+                // The worker still owns the queue at its announcement. With
+                // no jobs and no stop state, only Condvar::wait releases it.
+                // `admit` must acquire it before the injected accept can run.
+                let mut calls = 0;
+                let result = admit(|| {
+                    calls += 1;
+                    Err(io::Error::from_raw_os_error(if calls == 1 { EPROTO } else { 24 }))
+                }, &pool, &AtomicBool::new(false),
+                    &ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO });
+                assert_eq!(calls, 2);
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
+            });
+            joined.store(true, Ordering::Release);
+        });
     }
 }
 
