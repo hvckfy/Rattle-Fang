@@ -9,7 +9,7 @@ Fang is an experimental framework under development. Its [HTTP exchange](../src/
 - There is no installable Fang package.
 - FANG-010 implementation is in progress; publication is blocked because effective tag protection is not verified. The [source release workflow](../.github/workflows/release.yml) targets `v0.1.0`; its [hosted reproduction procedure](../CONTRIBUTING.md#reproduce-the-source-release) distinguishes PR checks from verification of the published assets. No release tag has been pushed.
 - Fang has a verified serial standalone server with cooperative stop, configured body limits, and I/O timeouts. It is not production-ready or recommended for deployment.
-- FANG-017 is in progress. The [context probe](../tests/consumer/context_probe.rt), borrowed-capture rejection, [context exchanges](../tests/consumer/context_loopback.rt), and [abort test](../tests/consumer/context_panic.rt) await hosted verification. The existing verified routing and server APIs do not depend on callers adopting contextual routes.
+- FANG-017 is complete. The [context probe](../tests/consumer/context_probe.rt), borrowed-capture rejection, [context exchanges](../tests/consumer/context_loopback.rt), and [abort test](../tests/consumer/context_panic.rt) passed the hosted consumer checks. Existing route and server APIs remain available; adopting contextual routes is opt-in.
 
 Upstream [Rattle](https://github.com/anthropics/rattle) is a research preview and warns against using it for production use cases.
 
@@ -82,6 +82,7 @@ FANG-004 is complete. The selected upstream [`std::net` implementation](https://
 | Separate Rattle consumer | The proof-enabled [consumer build](https://github.com/hvckfy/Rattle-Fang/actions/runs/50556081441/job/155995677141) links a program against the checkout-based Fang module and verifies the executable without running it. |
 | Routing and middleware | The proof-enabled [dependent consumer tests](https://github.com/hvckfy/Rattle-Fang/actions/runs/50559359664/job/156006136016) pass matched/unmatched routing, method/path behavior, middleware ordering, safe errors, and HEAD framing. |
 | Getting-started example | The [consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50560839371/job/156010804541) executes the health endpoint example and verifies exact HTTP response bytes. |
+| Request-scoped values and typed application errors | PR #17's [proof-enabled consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50589414227/job/156099813045) and [exchange job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50589414227/job/156099813401) verify owned captures, per-request values, contextual routing, fixed redacted errors, panic limitations, and exact response framing. The [archive reproduction job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50589414242/job/156099946392) also passed. PR #17 merged as `4081bf20209402b476d67a5066fde29120dcb07a`. |
 
 ## Planned
 
@@ -99,7 +100,7 @@ The [project plan](../PLAN.md) defines the sequence:
 - Complete: [bounded JSON validation and string helpers](DESIGN.md#bounded-json-implemented-hosted-verification-passed) (FANG-015); exact-head hosted checks passed.
 - Complete: [serial standalone server](DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed) with cooperative stop, configured limits, and timeouts (FANG-016); exact-head hosted checks passed, including downstream lifecycle and extracted-archive reproduction.
 - Planned: bounded concurrent lifecycle (FANG-019).
-- In progress: request-scoped values and typed application errors (FANG-017).
+- Complete: request-scoped values and typed application errors (FANG-017); exact-head hosted checks and archive reproduction passed.
 - Planned: scoped middleware and explicit security policies (FANG-018, FANG-022).
 - Planned: persistent HTTP/1, chunked bodies, streaming/SSE, files/uploads, transport evaluation, and performance baselines (FANG-020–027).
 

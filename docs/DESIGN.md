@@ -101,7 +101,7 @@ Fixed parser rejections, route misses and dispatch failures carry no application
 
 `Err(label)` from middleware or the handler ends dispatch. `RequestError` is a static string label; Fang does not send the label, the request target, or diagnostics. It sends `500 Internal Server Error` in the request version with `Connection: close` and body `Internal Server Error\n` (`Content-Length: 22`). For `HEAD`, it omits both body and `Content-Length`. Middleware and handlers run synchronously outside the I/O deadlines. A panic aborts the process; it does not produce a recoverable error or a 500 response.
 
-### Contextual dispatch (In progress; hosted verification pending)
+### Contextual dispatch (Implemented; hosted verification passed)
 
 `Route::with_context(method, path, handler, pre)` uses the same keys and first-match precedence as `Route::new`. `RouterBuilder::add_pattern_with_context` and `add_group_pattern_with_context` use the corresponding pattern registration rules. Each owns a reusable `Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static`. A move closure can retain owned application state after registration; it cannot retain short-lived registration borrows. These bounds do not introduce concurrency.
 
