@@ -16,6 +16,7 @@ program_test(
     deps = ["@fang//:fang", "@rattle//library/std"],
     interpret = False,
     loopback = True,
+    const_eval = True,
 )
 
 program_test(
