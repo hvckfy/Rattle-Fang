@@ -4,6 +4,8 @@
 
 Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle). Its verified implementation provides a bounded one-request HTTP/1 exchange, a configurable serial server, exact and compiled method/path routing, ordered pre-handler middleware, request/response metadata, bounded JSON text/string helpers, and fixed error responses. Fang is not production-ready, and its API is not stable. Rattle itself is a research preview and warns against production use.
 
+[Fang vs. Gin benchmarks](docs/benchmarks.md) — methodology, hosted reproduction, and results status. No verified run yet.
+
 ## Current capabilities
 
 - Register handlers on an owned `App` and start the compiled router on loopback.

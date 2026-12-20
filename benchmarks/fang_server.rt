@@ -1,0 +1,34 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, Response, Server, ServerConfig, Status};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
+    app.get(b"/json", |_, _| {
+        Response::json(Status::Ok, b"{\"message\":\"Hello, World!\"}".to_vec())
+            .map_err(|_| ApplicationError::Internal)
+    })?;
+    let router = app.into_router()?;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let limits = ConcurrentConfig { workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO };
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            // The supervisor closes stdin after all clients disconnect.
+            let mut input = [0u8; 1];
+            let result = io::stdin().read(&mut input);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, limits);
+        control.join().unwrap()?;
+        served
+    })
+}

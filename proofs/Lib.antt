@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattle.fang.crate.needs as needs
+from RattleSpecs.SystemCalls use next_entry, no_entries
+from std.Path use refl
+
+pub server-poll_listener-poll-answer-requires-clause-buffer_1_not_empty {𝓁} :
+    needs.server-poll_listener-poll-answer-requires-clause-buffer_1_not_empty-goal {𝓁}
+server-poll_listener-poll-answer-requires-clause-buffer_1_not_empty known = grind_qf
+
+pub server-poll_listener-poll-answer-requires-clause-buffer_1 {𝓁} :
+    needs.server-poll_listener-poll-answer-requires-clause-buffer_1-goal {𝓁}
+server-poll_listener-poll-answer-requires-clause-buffer_1 _ = refl
+
+pub server-poll_listener-poll-answer-requires-clause-buffer_1_form {𝓁} :
+    needs.server-poll_listener-poll-answer-requires-clause-buffer_1_form-goal {𝓁}
+server-poll_listener-poll-answer-requires-clause-buffer_1_form _ = next_entry no_entries
