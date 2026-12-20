@@ -125,13 +125,21 @@ Fixed parser rejections, route misses and dispatch failures carry no application
 
 ### Bounded JSON (implemented; hosted verification passed)
 
-`JsonText::parse(bytes)` borrows one complete UTF-8 JSON document up to 65,536 bytes, including surrounding JSON whitespace. `as_bytes()` returns the original slice. Arrays and objects may nest up to 32 levels; scalars do not count as a level. The validator uses a fixed stack, accepts every JSON root type, and rejects trailing data, a byte-order mark, unescaped controls, invalid UTF-8 and unpaired surrogate escapes. It validates number syntax without converting numbers. Object names may repeat: no lookup, duplicate resolution, binding, schema validation or normalization is performed.
+`JsonText::parse(bytes)` borrows one complete UTF-8 JSON document up to 65,536 bytes, including surrounding JSON whitespace. `as_bytes()` returns the original slice. Arrays and objects may nest up to 32 levels; scalars do not count as a level. The validator uses a fixed stack, accepts every JSON root type, and rejects trailing data, a byte-order mark, unescaped controls, invalid UTF-8 and unpaired surrogate escapes. It validates number syntax without converting numbers. Parsing accepts repeated object names and does not apply schema validation.
 
 `Request::json()` checks for exactly one `Content-Type` before validating the body. `application/json` is ASCII case-insensitive; the only optional suffix is the literal `; charset=utf-8`. HTTP field-edge whitespace is already trimmed. Missing fields, duplicates, comma lists, other types and other parameters fail. `Response::json(status, body)` takes ownership of the validated bytes and sets one `Content-Type: application/json`. It rejects `Status::NoContent`; HEAD retains the media type but omits the body and length.
 
 `JsonText::decode_string()` decodes only a string root into owned UTF-8 bytes. `quote_json_string(bytes)` returns an owned quoted document. It preserves non-ASCII UTF-8, escapes quote and backslash, and writes C0 controls as `\u00xx`. The output limit includes quotes and expansion. Decoded strings can contain NUL and other controls; they are not validated HTTP fields or HTML. The helpers do not promise recovery from allocation failure.
 
 `JsonError` carries no input. `MediaType` means the request field check failed; `Invalid` means malformed JSON or UTF-8; `TooLarge` and `TooDeep` report the byte and container limits; `NotString` and `NoContent` report the string-root and response-status restrictions. A handler can explicitly return `Status::BadRequest` for rejected input or map an error to a static `RequestError` for Fang's fixed 500. These helpers do not send responses themselves. The transport still rejects oversized declared bodies before dispatch with 413.
+
+### JSON object field access (hosted verification pending)
+
+`JsonText::field(name)` returns `Ok(None)` for an absent root member and `Ok(Some(value))` for a unique match, including JSON `null`. The value borrows the original bytes without surrounding whitespace; number spelling, string escapes and internal whitespace are preserved. Names compare after JSON escape decoding, without case folding or Unicode normalization. An empty name is valid.
+
+`JsonFieldError::NotObject` means the root is not an object. `TooManyFields` means it contains more than 32 member occurrences, regardless of earlier matches or duplicates. Nested members do not count. Within the limit, `DuplicateField` means the requested decoded name occurs more than once; duplicates of other names do not affect lookup. `Invalid` is reserved for an inconsistent scanner result or range. Malformed input and invalid UTF-8 are rejected by `parse`, not by field lookup.
+
+Each call scans the document again in linear time with a fixed delimiter stack and no heap allocation. It does not copy or revalidate the returned slice. Handlers choose which fields to require, how to check their types and values, and what to return on failure. There is no typed object codec or schema binding.
 
 ### Middleware and error handling (Implemented; API not stable)
 

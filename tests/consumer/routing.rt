@@ -342,7 +342,45 @@ fn check_json() -> io::Result<()> {
     Ok(())
 }
 
+fn required_name(request: &Request) -> Option<Vec<u8>> {
+    let doc = request.json().ok()?;
+    let field = doc.field("name").ok()??;
+    let name = field.decode_string().ok()?;
+    if name.is_empty() { None } else { Some(name) }
+}
+
+fn named(request: &Request) -> Result<Response, RequestError> {
+    let response = match required_name(request) {
+        Some(name) => Response::new(Status::Ok, name),
+        None => Response::new(Status::BadRequest, b"Bad Request\n".to_vec()),
+    };
+    Ok(response.unwrap())
+}
+
+fn check_required_name() -> io::Result<()> {
+    let routes = [Route::new(b"POST", b"/named", named).unwrap()];
+    let prefix = b"POST /named HTTP/1.0\r\nContent-Type:application/json\r\nContent-Length:";
+    let mut excess = b"{\"name\":\"ok\"".to_vec();
+    for _ in 0..32 { excess.extend_from_slice(b",\"x\":0"); }
+    excess.push(b'}');
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"{\"na\\u006de\":\"ok\"}", b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"),
+        (b"{}", BAD), (b"{\"name\":1}", BAD), (b"{\"name\":\"\"}", BAD),
+        (b"{\"name\":\"ok\",\"na\\u006de\":\"other\"}", BAD), (excess.as_slice(), BAD),
+        (b"{\"name\":\"ok\"}!", BAD),
+    ];
+    for &(body, expected) in cases {
+        let mut wire = prefix.to_vec();
+        wire.extend_from_slice(body.len().to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(body);
+        check(&routes, &wire, expected)?;
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    check_required_name()?;
     check_json()?;
     check_metadata()?;
     check_middleware()?;
