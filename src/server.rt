@@ -1,11 +1,14 @@
 use crate::{exchange, Middleware, Route, Router, Service, BODY_LIMIT};
+use std::collections::VecDeque;
 use std::io;
-use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_TIMEOUT_SECONDS: u64 = 86400;
+const POLL_MILLIS: u64 = 10;
 const ENONET: i32 = 64;
 const EPROTO: i32 = 71;
 const ENOPROTOOPT: i32 = 92;
@@ -52,7 +55,62 @@ impl ServerConfig {
     }
 }
 
-/// An owned listener for serial, close-after-one exchanges. No worker threads.
+/// Limits for opt-in concurrent serving. Zero drain time discards queued work.
+pub struct ConcurrentConfig {
+    /// Fixed worker count, 1..=64.
+    pub workers: usize,
+    /// Maximum accepted sockets waiting for a worker, 1..=1024.
+    pub queue_capacity: usize,
+    /// Time after observed stop during which queued exchanges may start (at most 24 hours).
+    pub drain_timeout: Duration,
+}
+
+struct Queue {
+    jobs: VecDeque<(TcpStream, Instant)>,
+    draining: Option<Instant>,
+    closed: bool,
+}
+
+struct Pool {
+    queue: Mutex<Queue>,
+    ready: Condvar,
+}
+
+impl Pool {
+    fn next(&self) -> Option<(TcpStream, Instant)> {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            if queue.closed { return None; }
+            if let Some(end) = queue.draining {
+                if Instant::try_now().ok()? >= end { return None; }
+            }
+            if let Some(job) = queue.jobs.pop_front() { return Some(job); }
+            if queue.draining.is_some() { return None; }
+            queue = self.ready.wait(queue).unwrap();
+        }
+    }
+
+    fn drain(&self, timeout: Duration) -> io::Result<()> {
+        let end = Instant::try_now()?.checked_add(timeout).ok_or(io::ErrorKind::InvalidInput)?;
+        self.queue.lock().unwrap().draining = Some(end);
+        self.ready.notify_all();
+        while !self.queue.lock().unwrap().jobs.is_empty() {
+            let now = Instant::try_now()?;
+            if now >= end { break; }
+            thread::try_sleep(end.duration_since(now).min(Duration::from_millis(POLL_MILLIS)))?;
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.closed = true;
+        queue.jobs.clear();
+        self.ready.notify_all();
+    }
+}
+
+/// An owned listener for close-after-one exchanges.
 pub struct Server {
     listener: TcpListener,
     config: ServerConfig,
@@ -86,8 +144,43 @@ impl Server {
         self.serve(Service::Compiled(router), stop)
     }
 
+    /// Run a compiled router on fixed scoped workers. A full queue closes the
+    /// newly accepted socket without parsing it. Queue time uses the read budget.
+    /// Uses the same one-way stop flag and idle polling interval as `run`.
+    /// On stop the listener closes before queued work drains. At the cutoff
+    /// unstarted exchanges are dropped; in-flight callbacks must still return.
+    /// Spawn and accept failures discard queued work and join started workers.
+    pub fn run_concurrent(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
+        if limits.workers == 0 || limits.workers > 64 || limits.queue_capacity == 0
+            || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let Server { listener, config } = self;
+        let service = Service::Compiled(router);
+        let pool = Pool {
+            queue: Mutex::new(Queue { jobs: VecDeque::with_capacity(limits.queue_capacity), draining: None, closed: false }),
+            ready: Condvar::new(),
+        };
+        thread::scope(|scope| {
+            for _ in 0..limits.workers {
+                if let Err(error) = thread::Builder::new().spawn_scoped(scope, || {
+                    while let Some((stream, start)) = pool.next() {
+                        let _ = exchange(stream, start, &service, &config);
+                    }
+                }) {
+                    pool.close();
+                    return Err(error);
+                }
+            }
+            let result = admit(|| listener.accept(), &pool, stop, limits.queue_capacity);
+            drop(listener);
+            let result = result.and_then(|_| pool.drain(limits.drain_timeout));
+            pool.close();
+            result
+        })
+    }
+
     fn serve(self, service: Service, stop: &AtomicBool) -> io::Result<()> {
-        const POLL_MILLIS: u64 = 10;
         while !stop.load(Ordering::Acquire) {
             match self.listener.accept() {
                 Ok((stream, _)) => {
@@ -104,6 +197,29 @@ impl Server {
         }
         Ok(())
     }
+}
+
+fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(mut accept: F, pool: &Pool,
+    stop: &AtomicBool, capacity: usize) -> io::Result<()> {
+    while !stop.load(Ordering::Acquire) {
+        match accept() {
+            Ok((stream, _)) => {
+                let start = Instant::try_now()?;
+                if stop.load(Ordering::Acquire) { break; }
+                let mut queue = pool.queue.lock().unwrap();
+                if queue.jobs.len() < capacity {
+                    queue.jobs.push_back((stream, start));
+                    pool.ready.notify_one();
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::try_sleep(Duration::from_millis(POLL_MILLIS))?;
+            }
+            Err(error) if retry_accept(&error) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn retry_accept(error: &io::Error) -> bool {
