@@ -1,0 +1,11 @@
+## Summary
+
+<!-- Explain the reason for the change and its scope. Reference the relevant PLAN.md task when applicable. -->
+
+## Verification
+
+<!-- Link relevant GitHub Actions runs or checks and report actual results. List checks not run and why. Use hosted Linux CI only. -->
+
+## Compatibility and documentation
+
+<!-- Describe changes to public APIs, behavior, limits, or dependencies. Identify affected tests and documentation, or explain why no updates are needed. Do not include secrets or private logs. -->
