@@ -11,6 +11,7 @@ Fang is an experimental framework under development. Its [HTTP exchange](../src/
 - Fang has a verified serial standalone server with cooperative stop, configured body limits, and I/O timeouts. It is not production-ready or recommended for deployment.
 - FANG-017 is complete. The [context probe](../tests/consumer/context_probe.rt), borrowed-capture rejection, [context exchanges](../tests/consumer/context_loopback.rt), and [abort test](../tests/consumer/context_panic.rt) passed the hosted consumer checks. Existing route and server APIs remain available; adopting contextual routes is opt-in.
 - FANG-018 is complete. The [scoped middleware and policy tests](../tests/consumer/context_loopback.rt) passed the hosted consumer and exchange checks; extracted-archive reproduction passed as well. The additive layers and error policies apply to compiled routing; exact-route behavior remains unchanged and panics are not recovered.
+- FANG-019 is complete. The [concurrent lifecycle tests](../tests/consumer/standalone_server.rt) and injected fatal-accept test passed on hosted Linux, as did source-archive reproduction. Worker count and FIFO capacity are bounded; overload closes the accepted socket. The drain cutoff limits queued work starts, not completion of active exchanges or synchronous callbacks.
 
 Upstream [Rattle](https://github.com/anthropics/rattle) is a research preview and warns against using it for production use cases.
 
@@ -101,7 +102,7 @@ The [project plan](../PLAN.md) defines the sequence:
 - Complete: FANG-014's [compiled router](DESIGN.md#compiled-pattern-routing-implemented-hosted-verification-passed); exact-head hosted checks passed, including root `//:protocol_test` and downstream `//:group_example_test`.
 - Complete: [bounded JSON validation and string helpers](DESIGN.md#bounded-json-implemented-hosted-verification-passed) (FANG-015); exact-head hosted checks passed.
 - Complete: [serial standalone server](DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed) with cooperative stop, configured limits, and timeouts (FANG-016); exact-head hosted checks passed, including downstream lifecycle and extracted-archive reproduction.
-- In review: [bounded concurrent serving and shutdown](DESIGN.md#bounded-concurrent-server) (FANG-019).
+- Complete: [bounded concurrent serving and shutdown](DESIGN.md#bounded-concurrent-server) (FANG-019); exact-head hosted checks and archive reproduction passed.
 - Complete: request-scoped values and typed application errors (FANG-017); exact-head hosted checks and archive reproduction passed.
 - Complete: scoped middleware and configurable error policies (FANG-018); exact-head hosted checks and archive reproduction passed. Planned: explicit security policies (FANG-022).
 - Planned: persistent HTTP/1, chunked bodies, streaming/SSE, files/uploads, transport evaluation, and performance baselines (FANG-020–027).
