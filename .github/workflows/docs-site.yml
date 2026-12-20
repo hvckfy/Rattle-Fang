@@ -37,35 +37,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24.24.0
-      - name: Record lockfile availability
-        id: lockfile
-        run: |
-          if test -f site/package-lock.json; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Install pinned site dependencies
-        id: install
-        run: |
-          if test -f package-lock.json; then
-            npm ci --no-audit --no-fund
-          else
-            npm install --package-lock-only --ignore-scripts --no-audit --no-fund
-            npm ci --no-audit --no-fund
-          fi
+      - name: Install locked site dependencies
+        run: npm ci --no-audit --no-fund
         working-directory: site
       - name: Build and verify the site
         run: npm run build
         working-directory: site
-      - name: Upload generated lockfile for initial pinning
-        if: steps.lockfile.outputs.present == 'false' && steps.install.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: fang-docs-site-lockfile
-          path: site/package-lock.json
-          if-no-files-found: error
-          retention-days: 1
       - name: Upload Pages artifact
         if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
