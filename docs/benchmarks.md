@@ -4,15 +4,51 @@ The [Fang benchmarks workflow](../.github/workflows/benchmarks.yml) compares two
 
 ## Latest verified results
 
-**NO VERIFIED RUN.** The tested Fang revision, runner results, and relative deltas are **NOT YET RECORDED**. The [workflow run history](https://github.com/hvckfy/Rattle-Fang/actions/workflows/benchmarks.yml) is the source for hosted attempts once the workflow is available. An attempt is not a verified result unless build, request-generator tests, correctness checks, and artifact publication pass.
+The [routine run, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/50644533668) and [extended run, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/50644825269) passed for Fang commit [`6cfd1966e0ea8b962b177dda29c8ef8bee654af5`](https://github.com/hvckfy/Rattle-Fang/commit/6cfd1966e0ea8b962b177dda29c8ef8bee654af5). Both completed the request-generator tests and every measured sample with 4,096 successes and zero errors. The tables below are committed snapshots of the verified comparisons. Each linked workflow run retains its structured `results.json`, raw server/client logs, and per-request measurements.
 
-| Matrix | Payloads | Connection modes | Concurrent clients | Latest verified results |
-| --- | --- | --- | --- | --- |
-| Routine | Plaintext, static JSON | HTTP/1.1 keep-alive and new TCP | 1, 16 | NOT YET RECORDED |
-| Extended (manual) | Both | Both, including the routine cases | 1, 16, 64, 256, 1024 | NOT YET RECORDED |
-| JSON object serialization | Excluded (no equivalent serializer) | Not applicable | Not applicable | NOT YET RECORDED |
+The routine runner was `ubuntu-24.04` image `20261129.29.1` with an AMD EPYC 9V45; the extended runner used the same image and an Intel Xeon 6975P. These are separate runs and not a controlled comparison with one another. The earlier pre-poll run used an Intel Xeon 8573C and the optimized PR run used an AMD EPYC 7763, so those separate runs do not establish a pre/post-poll speedup either.
 
-For a verified snapshot, link the exact workflow run and attempt, state its Fang commit and tool versions, and report repeated values and relative deltas from its artifacts. Do not turn provisional or failed attempts into a comparison.
+### Routine matrix
+
+The values are per-framework medians of two samples. Throughput delta is `(Fang / Gin - 1) × 100%`; P99 delta uses the same formula, so a positive latency delta means Fang's P99 is higher.
+
+| Payload | Mode | Clients | Fang req/s | Gin req/s | Req/s Δ | Fang/Gin P99 ms | P99 Δ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plaintext | Keep-alive | 1 | 20,883.72 | 14,257.05 | +46.48% | 0.14 / 0.20 | -29.71% |
+| Plaintext | New TCP | 1 | 7,974.28 | 5,744.00 | +38.83% | 0.15 / 0.21 | -30.87% |
+| Plaintext | Keep-alive | 16 | 76,495.46 | 60,779.93 | +25.86% | 1.86 / 1.11 | +67.18% |
+| Plaintext | New TCP | 16 | 18,370.36 | 19,471.33 | -5.65% | 3.60 / 2.32 | +55.18% |
+| Static JSON | Keep-alive | 1 | 21,552.43 | 14,053.84 | +53.36% | 0.12 / 0.20 | -40.05% |
+| Static JSON | New TCP | 1 | 7,679.76 | 5,647.51 | +35.99% | 0.15 / 0.22 | -31.59% |
+| Static JSON | Keep-alive | 16 | 71,940.01 | 60,981.55 | +17.97% | 1.68 / 1.25 | +34.73% |
+| Static JSON | New TCP | 16 | 18,113.02 | 19,086.30 | -5.10% | 4.34 / 2.47 | +75.36% |
+
+Across the routine samples, server CPU ranged from 46.60% to 155.31% for Fang and 88.80% to 139.01% for Gin. Peak RSS ranged from 3.36 to 3.38 MiB for Fang and 14.93 to 15.73 MiB for Gin. The measured executable sizes were 497,520 bytes for Fang and 20,671,211 bytes for Gin.
+
+### Extended scaling matrix
+
+This manual run also repeated the 1- and 16-client cases; their exact values are available in the linked run's `results.json` artifact. The table shows the additional 64-, 256-, and 1,024-client cases. Values and deltas use the same two-sample calculation as the routine matrix.
+
+| Payload | Mode | Clients | Fang req/s | Gin req/s | Req/s Δ | Fang/Gin P99 ms | P99 Δ |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plaintext | Keep-alive | 64 | 189,447.01 | 119,785.96 | +58.15% | 4.40 / 2.26 | +94.15% |
+| Plaintext | New TCP | 64 | 45,667.24 | 41,726.23 | +9.44% | 4.75 / 4.74 | +0.16% |
+| Plaintext | Keep-alive | 256 | 179,078.64 | 115,429.84 | +55.14% | 11.38 / 7.38 | +54.31% |
+| Plaintext | New TCP | 256 | 3,808.75 | 38,653.99 | -90.15% | 528.59 / 17.98 | +2,840.40% |
+| Plaintext | Keep-alive | 1,024 | 64,083.97 | 56,805.37 | +12.81% | 42.21 / 39.97 | +5.62% |
+| Plaintext | New TCP | 1,024 | 19,238.92 | 36,114.17 | -46.73% | 49.31 / 51.10 | -3.51% |
+| Static JSON | Keep-alive | 64 | 156,100.97 | 117,610.42 | +32.73% | 3.23 / 2.01 | +60.93% |
+| Static JSON | New TCP | 64 | 45,436.76 | 41,080.72 | +10.60% | 5.45 / 4.50 | +21.08% |
+| Static JSON | Keep-alive | 256 | 201,076.05 | 109,002.88 | +84.47% | 12.79 / 7.80 | +64.08% |
+| Static JSON | New TCP | 256 | 46,111.70 | 38,954.50 | +18.37% | 11.86 / 17.44 | -32.03% |
+| Static JSON | Keep-alive | 1,024 | 77,033.56 | 59,289.09 | +29.93% | 32.81 / 54.52 | -39.81% |
+| Static JSON | New TCP | 1,024 | 37,311.02 | 34,113.82 | +9.37% | 40.20 / 65.78 | -38.89% |
+
+Across the extended samples, server CPU ranged from 9.37% to 156.65% for Fang and 83.73% to 148.65% for Gin. Peak RSS ranged from 3.35 to 3.38 MiB for Fang and 14.64 to 43.45 MiB for Gin. Executable sizes were unchanged from the routine run.
+
+The plaintext new-TCP/256-client case is an investigation lead, not an attributed cause: both Fang repetitions were roughly 3.7–3.9k requests/s versus Gin's 38–39k, while Fang's sample P99 values were 9.40 ms and 1,047.78 ms. All requests succeeded, but this high tail spread and the payload-specific difference require profiling and further measurement before changing the server or making a general concurrency claim. JSON new-TCP at 256 clients did not show the same throughput gap.
+
+JSON object serialization and request binding remain excluded because Fang and Gin do not provide equivalent benchmark operations here. The JSON endpoint measures delivery of pre-encoded bytes, not a serializer comparison.
 
 ## Workload
 
