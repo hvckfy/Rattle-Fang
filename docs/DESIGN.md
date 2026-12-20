@@ -166,3 +166,11 @@ The [getting-started guide](GETTING_STARTED.md) uses a one-shot loopback example
 - Deployment, hosting, or orchestration tooling.
 - Public API stability before the MVP is complete.
 - macOS build support.
+
+## Application setup
+
+`App::new()` owns an empty `RouterBuilder`; it does not bind or allocate a listener. `get`, `post`, `put`, `patch`, `delete`, `head`, and `options` register explicit methods. `route(method, pattern, handler)` takes case-sensitive method bytes; `route_in(&group, method, pattern, handler)` uses an existing `RouteGroup`, including its prefix and inherited middleware. There is no implicit HEAD or OPTIONS route. Handlers receive `&Request` and `&mut RequestValues` and return `Result<Response, ApplicationError>`; captured state must be owned (`'static`), `Send`, and `Sync`.
+
+`use_middleware(pre)` and `layer(ContextLayer)` append router-wide steps in call order, even after route registration. Only matched routes enter them. The compiled router controls group order, reverse response finalization, and typed errors; the facade does not dispatch requests itself. `Response::text(&str)` checks the 65,536-byte cap before copying, returns 200 with `text/plain; charset=utf-8`, and reports oversized application output as `ApplicationError::Internal`. `Response::no_content()` returns an empty 204. Both use the normal response serializer.
+
+`into_router()` consumes the App and compiles the table. Both invalid registrations and an invalid combined method list return `io::ErrorKind::InvalidInput`. `run_on(address)` compiles before binding, propagates server errors, and serves serially with `ServerConfig::default()` (65,536-byte request and response caps; five-second idle, read, and write budgets). It enables at most 100 requests per connection. `run()` uses `127.0.0.1:8080`. Neither convenience method exposes a stop handle or bounds handler execution. For custom limits, an ephemeral port with address discovery, cooperative stop, or concurrent workers, compile with `into_router()` and bind and run `Server` directly. `Server::bind` and `serve_one*` retain their close-after-one semantics.

@@ -322,6 +322,8 @@ impl RouterBuilder {
     /// Replace the router-wide matched-route layers, including for previously added routes.
     pub fn set_global_layers(&mut self, layers: &[ContextLayer]) { self.global_layers = layers.to_vec(); }
 
+    pub(super) fn push_global_layer(&mut self, layer: ContextLayer) { self.global_layers.push(layer); }
+
     /// Replace the independent route-miss, method-miss, and callback-error policies for this router.
     pub fn set_error_handlers(&mut self, policies: ErrorHandlers) { self.policies = policies; }
 

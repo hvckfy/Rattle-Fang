@@ -1,4 +1,17 @@
-# Run a one-shot health endpoint
+# Serve a health endpoint
+
+Start with the [README application](../README.md#quick-start). Its `get` handler returns UTF-8 text with a trailing newline; `run()` listens on IPv4 loopback port 8080 until the process exits or the server loop fails. The application serves connections one at a time. An idle persistent client can occupy the server until its idle timeout. To control shutdown, bind a `Server` yourself and pass `app.into_router()?` to `run_with_router` with a stop flag.
+
+From `tests/consumer`, the hosted Linux job builds and exercises the exact README source:
+
+```sh
+bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example
+timeout 20s python3 -I check-app-example.py
+```
+
+The harness starts the binary, sends 100 requests on one loopback connection, checks the responses and final close, then terminates the child. See the [App design](DESIGN.md#application-setup) for registration, limits, and startup errors.
+
+## One-shot health example
 
 The [health example](../tests/consumer/health_example.rt) registers one exact method-and-path route, `GET /healthz`. Its handler decodes the single `format=plain` query pair and returns `200 OK`, `Content-Type: text/plain`, and the six-byte body `ready\n`. It maps a decoded control byte to a fixed application `400 Bad Request`. The request metadata and response helpers are part of FANG-013 and remain subject to hosted verification; the API is not stable.
 

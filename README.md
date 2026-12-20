@@ -4,6 +4,7 @@ Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropic
 
 ## Current capabilities
 
+- Register handlers on an owned `App` and start the compiled router on loopback.
 - Parse a bounded HTTP/1.0 or HTTP/1.1 request head and reject ambiguous framing.
 - Route one request to an exact or compiled method-and-path handler.
 - Compose synchronous middleware that continues, returns a response, or fails.
@@ -21,17 +22,22 @@ FANG-016 adds a configurable serial [standalone server](docs/DESIGN.md#serial-st
 
 A separate Rattle project can use a Fang checkout through Bazel's `local_path_override`; the tested arrangement is in [`tests/consumer/MODULE.bazel`](tests/consumer/MODULE.bazel). It requires the pinned Rattle toolchain and Bazel version documented in [status](docs/STATUS.md#rattle-baseline). There is no registry package.
 
-The executable [`GET /healthz` example](tests/consumer/health_example.rt) creates an exact route and listener, queues a loopback request, calls `fang::serve_one_with_routes`, and checks the full response. Run it in the verified hosted environment from `tests/consumer`:
+The [App example](tests/consumer/app_example.rt) registers `GET /healthz` and serves it on `127.0.0.1:8080`:
 
-```sh
-bazel test \
-  --override_module="rattle=$RATTLE_WORKSPACE" \
-  --sandbox_default_allow_network=false \
-  --test_output=errors \
-  //:health_example_test
+```rattle
+#![dialect(Rust)]
+
+use fang::{App, Response};
+use std::io;
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/healthz", |_, _| Response::text("ready\n"))?;
+    app.run()
+}
 ```
 
-`RATTLE_WORKSPACE` is supplied by the pinned setup-rattle action in GitHub Actions. This is a one-shot example, not a continuously running application. The [getting-started guide](docs/GETTING_STARTED.md) describes its behavior and constraints.
+`run()` blocks and serves connections serially. `run_on(address)` selects a different address; `into_router()` compiles without opening a socket. The [getting-started guide](docs/GETTING_STARTED.md) covers the hosted App smoke test and the lower-level one-shot health example. See [status](docs/STATUS.md) for verification scope.
 
 ## Development and license
 
