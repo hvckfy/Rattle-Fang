@@ -260,14 +260,23 @@ fn fatal_release_excludes_dequeue() { probe_listener_release(true); }
 #[test]
 fn graceful_release_excludes_dequeue() { probe_listener_release(false); }
 
+fn wait_for_test_flag(flag: &AtomicBool) {
+    let start = Instant::now();
+    while !flag.load(Ordering::Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(10), "test rendezvous timed out");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn probe_listener_release(fatal: bool) {
-    use std::sync::{Barrier, TryLockError};
+    use std::sync::TryLockError;
 
     // The accept closure owns this listener. Pause its real destructor before
     // the field closes so the worker probes admission at exactly that boundary.
     struct ListenerProbe<'a> {
         socket: TcpListener,
-        boundary: &'a Barrier,
+        releasing: &'a AtomicBool,
+        attempted: &'a AtomicBool,
     }
     impl ListenerProbe<'_> {
         fn fail_accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
@@ -277,8 +286,8 @@ fn probe_listener_release(fatal: bool) {
     }
     impl Drop for ListenerProbe<'_> {
         fn drop(&mut self) {
-            self.boundary.wait();
-            self.boundary.wait();
+            self.releasing.store(true, Ordering::Release);
+            wait_for_test_flag(self.attempted);
         }
     }
 
@@ -288,22 +297,26 @@ fn probe_listener_release(fatal: bool) {
     let (job, _) = listener.accept().unwrap();
     let pool = Pool::new(1);
     pool.queue.lock().unwrap().jobs.push_back((job, Instant::now()));
-    let boundary = Barrier::new(2);
-    let probe = ListenerProbe { socket: listener, boundary: &boundary };
+    let releasing = AtomicBool::new(false);
+    let attempted = AtomicBool::new(false);
+    let finished = AtomicBool::new(false);
+    let probe = ListenerProbe { socket: listener, releasing: &releasing, attempted: &attempted };
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            boundary.wait();
+            wait_for_test_flag(&releasing);
             // Acquiring this lock is the first step of Pool::next. The destructor
             // cannot return before this attempt, regardless of thread scheduling.
             assert!(matches!(pool.queue.try_lock(), Err(TryLockError::WouldBlock)));
-            boundary.wait();
+            attempted.store(true, Ordering::Release);
             assert_eq!(pool.next().is_some(), !fatal);
             assert!(TcpListener::bind(address).is_ok());
+            finished.store(true, Ordering::Release);
         });
         let result = admit(move || probe.fail_accept(), &pool, &AtomicBool::new(!fatal),
             &ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::from_secs(60) });
         if fatal { assert_eq!(result.unwrap_err().raw_os_error(), Some(24)); }
         else { assert!(result.is_ok()); }
+        wait_for_test_flag(&finished);
         worker.join().unwrap();
     });
 }
@@ -313,6 +326,14 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
     use crate::{Request, RequestValues, Response, RouterBuilder, Status};
     use std::io::{Read, Write};
     use std::sync::Arc;
+
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+    impl ReleaseOnDrop {
+        fn open(&self) { self.0.store(true, Ordering::Release); }
+    }
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) { self.open(); }
+    }
 
     for fatal in [true, false] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -333,7 +354,7 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
         let gate = release.clone();
         builder.add_pattern_with_context(b"GET", b"/held", move |_: &Request, _: &mut RequestValues| {
             started.store(true, Ordering::Release);
-            while !gate.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(1)); }
+            wait_for_test_flag(&gate);
             Ok(Response::new(Status::Ok, Vec::new()).unwrap())
         }, &[]).unwrap();
         let called = ran.clone();
@@ -347,7 +368,12 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
         let stop = AtomicBool::new(false);
         let stop_ref = &stop;
         let mut accepted = 0;
+        let admission_start = Instant::now();
+        let release = ReleaseOnDrop(release);
         let result = concurrent(move || {
+            if admission_start.elapsed() >= Duration::from_secs(8) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             if accepted == 1 && !entered.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -358,7 +384,7 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
             }
             // One worker is in /held and one complete request is queued.
             // Finish the active exchange while the acceptor owns the transition.
-            release.store(true, Ordering::Release);
+            release.open();
             let mut wire = Vec::new();
             active.read_to_end(&mut wire)?;
             assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));

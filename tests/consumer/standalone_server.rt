@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LOOPBACK: &str = "127.0.0.1:0";
 const OK: &[u8] = b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
@@ -172,7 +172,11 @@ static QUEUED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 fn held(_: &Request) -> Result<Response, RequestError> {
     ACTIVE.fetch_add(1, Ordering::AcqRel);
-    while !RELEASE.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(5)); }
+    let start = Instant::now();
+    while !RELEASE.load(Ordering::Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(15), "client did not release held handler");
+        thread::sleep(Duration::from_millis(5));
+    }
     ACTIVE.fetch_sub(1, Ordering::AcqRel);
     Ok(Response::new(Status::Ok, b"ok".to_vec()).unwrap())
 }
