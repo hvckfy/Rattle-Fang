@@ -51,8 +51,8 @@ CSS palette override plus the SVG mark in `src/assets/` and `public/favicon.svg`
 ## Build
 
 Requires Node `24.24.0` (see `.nvmrc`). Direct dependencies are pinned exactly:
-`astro@7.5.2` and `@astrojs/starlight@0.43.3`. The lockfile is bootstrapped on
-hosted CI; do not generate it locally.
+`astro@7.5.2` and `@astrojs/starlight@0.43.3`. `package-lock.json` is committed;
+the hosted workflow installs exactly its locked dependency tree with `npm ci`.
 
 ```sh
 npm run build    # stage canonical docs, then astro build -> dist/

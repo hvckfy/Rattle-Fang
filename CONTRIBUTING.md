@@ -31,6 +31,19 @@ The [source release workflow](.github/workflows/release.yml) packages the tracke
 2. **Publish:** before tagging, verify that an active repository tag-protection rule restricts creation of `v0.1.0` to an authorized publisher and prevents updates or deletion, including bypasses that could move or remove the tag while CI runs. After required review, passing checks, and merge, the maintainer pushes a new **lightweight** `v0.1.0` tag pointing directly to the reviewed commit on `master`. Do not move or recreate the tag. The tag push rebuilds and compares both files and tests the extracted candidate before a separate job creates the GitHub release. Only that job can write; it neither checks out source nor executes the archive.
 3. **Reproduce after publication:** request a read-only run with `gh workflow run release.yml --repo hvckfy/Rattle-Fang --ref v0.1.0`. This dispatches the work to GitHub-hosted Linux; do not build, package, or validate locally. Open the **Source release** run for the tag. Require `package` and `reproduce` to pass and `publish` to be skipped. The reproduction job compares both regenerated files byte for byte with the published assets and records the archive SHA-256 in its summary.
 
+## Release readiness
+
+Before tagging a release, verify each item against the exact commit being released and record the evidence in its release pull request:
+
+- [ ] Rebuild the source archive and checksum from the tag on GitHub-hosted Linux; verify the separate reproduction run matches both published assets byte for byte.
+- [ ] Review the README, getting-started guide, design/API reference, status, and documentation website for claims that match the verified implementation; identify the API as unstable until the roadmap permits a stability claim.
+- [ ] List supported behavior, concrete limits, and known gaps for request framing, connection reuse, concurrency, shutdown, security boundaries, and unsupported transports. Do not imply production readiness or unsupported HTTP/2, TLS, or asynchronous I/O.
+- [ ] Confirm interoperability with the tested independent HTTP client and exact HTTP/1 request/response cases; state untested clients and protocols as limitations.
+- [ ] Require the named proof-enabled root, exchange, consumer, documentation, package, and extracted-archive checks to pass on the release commit.
+- [ ] Build and run every example presented as verified documentation using the hosted consumer or example checks; remove or clearly label any example that cannot be executed.
+- [ ] If performance results are published, link the exact benchmark run and artifacts and retain the workload, runner configuration, repeated measurements, variance, and limitations. Do not use shared-runner performance as an unverified release gate.
+- [ ] Verify the repository's required tag-protection rule and authorized publisher before enabling release publication.
+
 The checks run from the extracted archive: documentation fixtures and links, protocol and loopback exchange tests, the separate consumer build, routing and middleware checks, and the health example. See the [toolchain pins and proof settings](docs/STATUS.md#rattle-baseline). A matching archive alone does not establish that these checks passed.
 
 Publication requires the tag protection described above; workflow checks alone cannot close a race between checking a tag and creating a release. [GitHub CLI creates a draft, uploads assets, then publishes](https://cli.github.com/manual/gh_release_create); these steps are not atomic. The workflow refuses any existing release or draft and never edits, deletes, or overwrites release assets.
