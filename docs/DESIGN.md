@@ -96,6 +96,8 @@ The connection retains at most 1,024 bytes of read-ahead. Once a valid head spec
 
 Request one spends its read budget from accept, including queue time. After a response, the idle timeout bounds waiting for the first bytes of the next message. Its read budget starts when bytes are available to process; each subsequent read also has an inactivity bound. Read and write progress do not reset total budgets. Each response starts a new write budget after preparation. A stop or fatal admission transition prevents new follow-up admissions but does not interrupt an admitted callback or blocking read.
 
+After writing a terminal response in persistent mode, Fang shuts down the write side and discards, without parsing, up to 64 KiB of unread socket data. It stops at peer EOF, a read failure, or a total budget of 100 ms (less if the idle timeout is shorter). This gives a peer a chance to receive the final response and FIN without leaving a worker indefinitely draining input; it does not guarantee delivery after a transport failure or an unbounded pipeline.
+
 ### Response metadata
 
 Fang emits fields in insertion order. Across all helpers, metadata is limited to 32 lines and 8,192 bytes, counting each `name: value` and CRLF but not the status line or framing. Failed additions leave the response unchanged.
