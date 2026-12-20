@@ -236,15 +236,13 @@ fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(mut accept: F, pool:
     };
     let deadline = outcome.and_then(|_| Instant::try_now()?.checked_add(limits.drain_timeout)
         .ok_or(io::ErrorKind::InvalidInput.into()));
-    if let Ok(end) = &deadline {
-        queue.draining = Some(*end);
-        pool.ready.notify_all();
+    if deadline.is_err() { queue.closed = true; }
+    drop(accept); // Releases the owned listener before any worker can dequeue.
+    match &deadline {
+        Ok(end) => queue.draining = Some(*end),
+        Err(_) => queue.jobs.clear(),
     }
-    drop(queue);
-    drop(accept);
-    if deadline.is_err() {
-        pool.close();
-    }
+    pool.ready.notify_all();
     deadline
 }
 
