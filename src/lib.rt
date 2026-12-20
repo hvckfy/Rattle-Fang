@@ -102,54 +102,66 @@ fn exchange(stream: TcpStream, start: Instant, service: &Service, config: &Serve
     exchange_bounded(stream, start, service, config, 1, || false)
 }
 
-fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, mut start: Instant, service: &Service,
+fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, start: Instant, service: &Service,
     config: &ServerConfig, max_requests: usize, may_continue: F) -> Option<()> {
-    use crate::routing::Outcome;
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let mut wrote = false;
+    let mut result = Some(());
     for index in 0..max_requests {
-        if index != 0 {
-            if !may_continue() { return Some(()); }
-            if input.next == input.end {
-                let idle_start = Instant::try_now().ok()?;
-                input.fill(&mut stream, config.idle_timeout)?;
-                remaining(idle_start, config.idle_timeout, config.idle_timeout)?;
-                if !may_continue() { return Some(()); }
+        match exchange_message(&mut stream, &mut input, start, service, config, index != 0,
+            index + 1 < max_requests, &may_continue) {
+            Some(reuse) => {
+                wrote = true;
+                if !reuse { break; }
             }
-            start = Instant::try_now().ok()?;
-        }
-        let decision = read_request(&mut stream, &mut input, start, !matches!(service, Service::Fixed), config,
-            || index == 0 || may_continue())?;
-        remaining(start, config.read_timeout, config.idle_timeout)?;
-        if index != 0 && !may_continue() { return Some(()); }
-        let mut reuse = false;
-        let wire = match decision {
-            Progress::Complete(version, mut request) => {
-                let result = match service {
-                    Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, config.response_body_limit).map(Outcome::Normal)),
-                    Service::Compiled(router) => Some(router.dispatch(&mut request, config.response_body_limit)),
-                    Service::Fixed => None,
-                };
-                match result {
-                    None => protocol::response(Some(version)),
-                    Some(Ok(Outcome::Normal(response))) => {
-                        reuse = index + 1 < max_requests && may_continue() && request.permits_reuse(version);
-                        protocol::handler_response(version, &response, request.method(), reuse)
-                    }
-                    Some(Ok(Outcome::Terminal(response))) => protocol::handler_response(version, &response, request.method(), false),
-                    Some(Err(error)) => protocol::application_error(version, error, request.method() == b"HEAD"),
-                }
-            },
-            Progress::Reject(is_head) => protocol::bad_request(is_head),
-            Progress::TooLarge(is_head) => protocol::too_large(is_head),
-            Progress::More => return None,
-        }?;
-        write_response(&mut stream, &wire, config)?;
-        if !reuse {
-            if max_requests > 1 { staged_close(&mut stream, config, &mut input.bytes)?; }
-            break;
+            None => { result = None; break; }
         }
     }
-    Some(())
+    if wrote && max_requests > 1 { staged_close(&mut stream, config, &mut input.bytes)?; }
+    result
+}
+
+fn exchange_message<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, mut start: Instant,
+    service: &Service, config: &ServerConfig, followup: bool, below_cap: bool, may_continue: &F) -> Option<bool> {
+    use crate::routing::Outcome;
+    if followup {
+        if !may_continue() { return None; }
+        if input.next == input.end {
+            let idle_start = Instant::try_now().ok()?;
+            input.fill(stream, config.idle_timeout)?;
+            remaining(idle_start, config.idle_timeout, config.idle_timeout)?;
+            if !may_continue() { return None; }
+        }
+        start = Instant::try_now().ok()?;
+    }
+    let decision = read_request(stream, input, start, !matches!(service, Service::Fixed), config,
+        || !followup || may_continue())?;
+    remaining(start, config.read_timeout, config.idle_timeout)?;
+    if followup && !may_continue() { return None; }
+    let mut reuse = false;
+    let wire = match decision {
+        Progress::Complete(version, mut request) => {
+            let result = match service {
+                Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, config.response_body_limit).map(Outcome::Normal)),
+                Service::Compiled(router) => Some(router.dispatch(&mut request, config.response_body_limit)),
+                Service::Fixed => None,
+            };
+            match result {
+                None => protocol::response(Some(version)),
+                Some(Ok(Outcome::Normal(response))) => {
+                    reuse = below_cap && may_continue() && request.permits_reuse(version);
+                    protocol::handler_response(version, &response, request.method(), reuse)
+                }
+                Some(Ok(Outcome::Terminal(response))) => protocol::handler_response(version, &response, request.method(), false),
+                Some(Err(error)) => protocol::application_error(version, error, request.method() == b"HEAD"),
+            }
+        },
+        Progress::Reject(is_head) => protocol::bad_request(is_head),
+        Progress::TooLarge(is_head) => protocol::too_large(is_head),
+        Progress::More => return None,
+    }?;
+    write_response(stream, &wire, config)?;
+    Some(reuse)
 }
 
 // Send FIN after the complete response, before closing with unread input.
@@ -217,6 +229,17 @@ fn complete_request_leaves_only_the_next_message_in_the_connection_buffer() {
 
 #[test]
 fn terminal_response_survives_kernel_buffered_pipeline_tail() {
+    check_kernel_tail(false);
+}
+
+#[test]
+fn closed_admission_after_write_preserves_response_with_kernel_tail() {
+    check_kernel_tail(true);
+}
+
+#[cfg(test)]
+fn check_kernel_tail(cancel_after_write: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let config = ServerConfig::default();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -224,7 +247,9 @@ fn terminal_response_survives_kernel_buffered_pipeline_tail() {
     client.set_write_timeout(Some(config.write_timeout)).unwrap();
     client.set_read_timeout(Some(config.read_timeout)).unwrap();
     stream.set_read_timeout(Some(config.read_timeout)).unwrap();
-    let mut requests = b"GET / HTTP/1.1\r\nHost:x\r\n\r\nGET /final HTTP/1.1\r\nHost:x\r\n\r\n".to_vec();
+    let mut requests = Vec::new();
+    if !cancel_after_write { requests.extend_from_slice(b"GET / HTTP/1.1\r\nHost:x\r\n\r\n"); }
+    requests.extend_from_slice(b"GET /final HTTP/1.1\r\nHost:x\r\n\r\n");
     for _ in 0..512 { requests.extend_from_slice(b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n"); }
     client.write_all(&requests).unwrap();
     client.shutdown(Shutdown::Write).unwrap();
@@ -240,14 +265,73 @@ fn terminal_response_survives_kernel_buffered_pipeline_tail() {
         Route::new(b"GET", b"/final", |_| Ok(Response::new(Status::Ok, vec![b'x'; BODY_LIMIT]).unwrap())).unwrap(),
         Route::new(b"GET", b"/never", |_| panic!("dispatched beyond request cap")).unwrap(),
     ];
-    exchange_bounded(stream, Instant::now(), &Service::Exact(&routes, &[]), &config, 2, || true).unwrap();
-    let mut expected = b"HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\n\r\nNot Found\nHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 65536\r\n\r\n".to_vec();
+    let advertised_reuse = AtomicBool::new(false);
+    // The first admission check permits a reusable response; the next check
+    // is reached only after write_response has finished. No client read yet.
+    let outcome = exchange_bounded(stream, Instant::now(), &Service::Exact(&routes, &[]), &config, 2,
+        || !cancel_after_write || !advertised_reuse.swap(true, Ordering::AcqRel));
+    if !cancel_after_write { outcome.unwrap(); }
+    let mut expected = if cancel_after_write { b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n".to_vec() }
+        else { b"HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\n\r\nNot Found\nHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 65536\r\n\r\n".to_vec() };
     let response_end = expected.len() + BODY_LIMIT;
     expected.resize(response_end, b'x');
     let mut wire = vec![0; expected.len()];
     client.read_exact(&mut wire).unwrap();
     assert_eq!(wire, expected);
     assert_eq!(client.read(&mut peek).unwrap(), 0);
+}
+
+#[test]
+fn held_open_peer_cannot_extend_terminal_drain() {
+    let config = ServerConfig::default();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    client.set_write_timeout(Some(config.write_timeout)).unwrap();
+    client.set_read_timeout(Some(config.read_timeout)).unwrap();
+    client.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let start = Instant::now();
+    exchange_bounded(stream, start, &Service::Exact(&[], &[]), &config, 2, || true).unwrap();
+    // Measure worker return, not early EOF from shutdown(Write). Allow for
+    // Linux timer granularity and scheduling; the configured idle time is 5 s.
+    let elapsed = start.elapsed();
+    assert_eq!(CLOSE_DRAIN_MILLIS, 100);
+    assert!(elapsed >= Duration::from_millis(90) && elapsed < Duration::from_secs(1));
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    assert_eq!(wire.as_slice(), b"HTTP/1.0 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n");
+}
+
+#[test]
+fn held_open_pipeline_stops_discard_at_exact_byte_ceiling() {
+    let config = ServerConfig::default();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let mut witness = stream.try_clone().unwrap();
+    client.set_write_timeout(Some(config.write_timeout)).unwrap();
+    client.set_read_timeout(Some(config.read_timeout)).unwrap();
+    client.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let mut tail = Vec::new();
+    let request = b"GET /never HTTP/1.0\r\n\r\n";
+    while tail.len() < 65536 { tail.extend_from_slice(request); }
+    tail.truncate(65536);
+    let marker = b"byte 65537";
+    tail.extend_from_slice(marker);
+    // Only the first head exists during parsing; these bytes are sent after
+    // dispatch, so none can be consumed as connection-buffer read-ahead.
+    exchange_bounded(stream, Instant::now(), &Service::Exact(&[], &[]), &config, 2, || {
+        let mut writer = &client;
+        writer.write_all(&tail).unwrap();
+        true
+    }).unwrap();
+    witness.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut left = vec![0; marker.len()];
+    witness.read_exact(&mut left).unwrap();
+    assert_eq!(left.as_slice(), marker);
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    assert_eq!(wire.as_slice(), b"HTTP/1.0 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n");
 }
 
 #[test]
@@ -291,6 +375,50 @@ fn stopped_idle_worker_does_not_start_a_followup_head_or_body_read() {
             assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
             worker.join().unwrap();
         });
+    }
+}
+
+#[test]
+fn closed_admission_before_followup_refill_does_not_wait_for_remaining_bytes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fragments: &[&[u8]] = &[b"GET /never HT", b"POST /never HTTP/1.1\r\nHost:x\r\nContent-Length: 2\r\n\r\nx"];
+    for &partial in fragments {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let witness = stream.try_clone().unwrap();
+        let config = ServerConfig::default();
+        witness.set_read_timeout(Some(config.read_timeout)).unwrap();
+        client.set_write_timeout(Some(config.write_timeout)).unwrap();
+        client.set_read_timeout(Some(config.read_timeout)).unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\nHost:x\r\n\r\n").unwrap();
+        let checks = AtomicUsize::new(0);
+        let routes = [
+            Route::new(b"GET", b"/never", |_| panic!("dispatched incomplete head")).unwrap(),
+            Route::new(b"POST", b"/never", |_| panic!("dispatched incomplete body")).unwrap(),
+        ];
+        let start = Instant::now();
+        let _ = exchange_bounded(stream, start, &Service::Exact(&routes, &[]), &config, 2, || {
+            match checks.fetch_add(1, Ordering::AcqRel) {
+                0 => true, // response allows reuse
+                1 => {
+                    // Rendezvous before idle receive: the complete fragment
+                    // is queued in one write before the follow-up starts.
+                    let mut writer = &client;
+                    writer.write_all(partial).unwrap();
+                    let mut queued = vec![0; partial.len()];
+                    assert_eq!(witness.peek(&mut queued).unwrap(), partial.len());
+                    true
+                }
+                2 => true, // post-idle gate succeeds
+                _ => false, // refused immediately before head refill or body read
+            }
+        });
+        assert_eq!(checks.load(Ordering::Acquire), 4);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        assert_eq!(wire.as_slice(), b"HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\n\r\nNot Found\n");
     }
 }
 
