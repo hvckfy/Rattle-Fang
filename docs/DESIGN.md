@@ -111,7 +111,7 @@ Existing middleware runs first, including inherited group callbacks. Only if it 
 
 `ApplicationError::{BadRequest, NotFound, Internal}` map to fixed 400, 404 and 500 responses in the parsed request version. They carry no label, request data, headers or diagnostic. A `HEAD` response omits both body and `Content-Length`. The configured response cap applies to ordinary and early responses; fixed error templates are exempt. Parser rejections retain their separate 400/413 framing. Legacy `RequestError` still maps only to 500. A panic aborts the process without unwinding; it is not an application error.
 
-### Scoped middleware and configurable errors (In progress; hosted verification pending)
+### Scoped middleware and configurable errors (Implemented; hosted verification passed)
 
 FANG-018 adds contextual layers to the compiled router. Router-wide layers run only after a route matches, not on all requests. The pre-order is router-wide callbacks, outer-to-inner group callbacks, route-local callbacks, then the existing contextual route pre-handlers. Within each scope, legacy pre-handlers precede contextual layers. All contextual callbacks for a matched request share one fresh `RequestValues` store.
 
