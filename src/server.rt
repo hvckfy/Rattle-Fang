@@ -90,10 +90,15 @@ impl Pool {
         }
     }
 
-    fn drain(&self, timeout: Duration) -> io::Result<()> {
+    fn begin_drain(&self, timeout: Duration) -> io::Result<Instant> {
+        let mut queue = self.queue.lock().unwrap();
         let end = Instant::try_now()?.checked_add(timeout).ok_or(io::ErrorKind::InvalidInput)?;
-        self.queue.lock().unwrap().draining = Some(end);
+        queue.draining = Some(end);
         self.ready.notify_all();
+        Ok(end)
+    }
+
+    fn await_drain(&self, end: Instant) -> io::Result<()> {
         while !self.queue.lock().unwrap().jobs.is_empty() {
             let now = Instant::try_now()?;
             if now >= end { break; }
@@ -151,33 +156,8 @@ impl Server {
     /// unstarted exchanges are dropped; in-flight callbacks must still return.
     /// Spawn and accept failures discard queued work and join started workers.
     pub fn run_concurrent(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
-        if limits.workers == 0 || limits.workers > 64 || limits.queue_capacity == 0
-            || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         let Server { listener, config } = self;
-        let service = Service::Compiled(router);
-        let pool = Pool {
-            queue: Mutex::new(Queue { jobs: VecDeque::with_capacity(limits.queue_capacity), draining: None, closed: false }),
-            ready: Condvar::new(),
-        };
-        thread::scope(|scope| {
-            for _ in 0..limits.workers {
-                if let Err(error) = thread::Builder::new().spawn_scoped(scope, || {
-                    while let Some((stream, start)) = pool.next() {
-                        let _ = exchange(stream, start, &service, &config);
-                    }
-                }) {
-                    pool.close();
-                    return Err(error);
-                }
-            }
-            let result = admit(|| listener.accept(), &pool, stop, limits.queue_capacity);
-            drop(listener);
-            let result = result.and_then(|_| pool.drain(limits.drain_timeout));
-            pool.close();
-            result
-        })
+        concurrent(move || listener.accept(), &config, router, stop, limits)
     }
 
     fn serve(self, service: Service, stop: &AtomicBool) -> io::Result<()> {
@@ -197,6 +177,37 @@ impl Server {
         }
         Ok(())
     }
+}
+
+fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(mut accept: F, config: &ServerConfig,
+    router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
+    if limits.workers == 0 || limits.workers > 64 || limits.queue_capacity == 0
+        || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let service = Service::Compiled(router);
+    let pool = Pool {
+        queue: Mutex::new(Queue { jobs: VecDeque::with_capacity(limits.queue_capacity), draining: None, closed: false }),
+        ready: Condvar::new(),
+    };
+    thread::scope(|scope| {
+        for _ in 0..limits.workers {
+            if let Err(error) = thread::Builder::new().spawn_scoped(scope, || {
+                while let Some((stream, start)) = pool.next() {
+                    let _ = exchange(stream, start, &service, config);
+                }
+            }) {
+                pool.close();
+                return Err(error);
+            }
+        }
+        let deadline = admit(&mut accept, &pool, stop, limits.queue_capacity)
+            .and_then(|_| pool.begin_drain(limits.drain_timeout));
+        drop(accept); // Close the listener before waiting for workers.
+        let result = deadline.and_then(|end| pool.await_drain(end));
+        pool.close();
+        result
+    })
 }
 
 fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(mut accept: F, pool: &Pool,
@@ -228,6 +239,21 @@ fn retry_accept(error: &io::Error) -> bool {
     matches!(error.raw_os_error(),
         Some(ENONET | EPROTO | ENOPROTOOPT | EOPNOTSUPP | ENETDOWN
             | ENETUNREACH | ECONNABORTED | EHOSTDOWN | EHOSTUNREACH))
+}
+
+#[test]
+fn fatal_accept_joins_waiting_workers() {
+    let router = crate::RouterBuilder::new(&[]).build().unwrap();
+    for _ in 0..3 {
+        let mut calls = 0;
+        let result = concurrent(|| {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(if calls == 1 { EPROTO } else { 24 }))
+        }, &ServerConfig::default(), &router, &AtomicBool::new(false),
+            ConcurrentConfig { workers: 2, queue_capacity: 1, drain_timeout: Duration::ZERO });
+        assert_eq!(calls, 2);
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
+    }
 }
 
 #[test]

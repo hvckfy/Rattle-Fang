@@ -101,7 +101,7 @@ The [project plan](../PLAN.md) defines the sequence:
 - Complete: FANG-014's [compiled router](DESIGN.md#compiled-pattern-routing-implemented-hosted-verification-passed); exact-head hosted checks passed, including root `//:protocol_test` and downstream `//:group_example_test`.
 - Complete: [bounded JSON validation and string helpers](DESIGN.md#bounded-json-implemented-hosted-verification-passed) (FANG-015); exact-head hosted checks passed.
 - Complete: [serial standalone server](DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed) with cooperative stop, configured limits, and timeouts (FANG-016); exact-head hosted checks passed, including downstream lifecycle and extracted-archive reproduction.
-- Planned: bounded concurrent lifecycle (FANG-019).
+- In review: [bounded concurrent serving and shutdown](DESIGN.md#bounded-concurrent-server) (FANG-019).
 - Complete: request-scoped values and typed application errors (FANG-017); exact-head hosted checks and archive reproduction passed.
 - Complete: scoped middleware and configurable error policies (FANG-018); exact-head hosted checks and archive reproduction passed. Planned: explicit security policies (FANG-022).
 - Planned: persistent HTTP/1, chunked bodies, streaming/SSE, files/uploads, transport evaluation, and performance baselines (FANG-020–027).

@@ -1,9 +1,9 @@
 #![dialect(Rust)]
 
-use fang::{Request, RequestError, Response, Route, RouterBuilder, Server, ServerConfig, Status};
+use fang::{ConcurrentConfig, Request, RequestError, Response, Route, RouterBuilder, Server, ServerConfig, Status};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -166,6 +166,121 @@ fn serve_until_total_read_timeout() -> io::Result<()> {
     })
 }
 
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static RELEASE: AtomicBool = AtomicBool::new(false);
+static QUEUED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn held(_: &Request) -> Result<Response, RequestError> {
+    ACTIVE.fetch_add(1, Ordering::AcqRel);
+    while !RELEASE.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(5)); }
+    ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    Ok(Response::new(Status::Ok, b"ok".to_vec()).unwrap())
+}
+
+fn queued(_: &Request) -> Result<Response, RequestError> {
+    QUEUED_CALLS.fetch_add(1, Ordering::AcqRel);
+    Ok(Response::new(Status::Ok, b"ok".to_vec()).unwrap())
+}
+
+fn hold_client(address: &SocketAddr, count: usize) -> io::Result<TcpStream> {
+    let mut client = connect(address)?;
+    client.write_all(b"GET /held HTTP/1.0\r\n\r\n")?;
+    for _ in 0..500 {
+        if ACTIVE.load(Ordering::Acquire) == count { return Ok(client); }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+fn closed_without_response(client: &mut TcpStream) -> io::Result<()> {
+    let mut byte = [0; 1];
+    match client.read(&mut byte) {
+        Ok(0) => Ok(()),
+        // Closing with unread request bytes can reset rather than send FIN.
+        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StopCase { Drain, Discard, ReadExpired }
+
+fn saturated_clients(address: &SocketAddr, stop: &AtomicBool, case: StopCase) -> io::Result<()> {
+    let mut first = hold_client(address, 1)?;
+    let mut second = hold_client(address, 2)?;
+    let mut waiting = connect(address)?;
+    waiting.write_all(b"GET /queued HTTP/1.0\r\n\r\n")?;
+    // Both workers are inside handlers. Closure of the next socket witnesses
+    // admission of the preceding socket to the single FIFO slot.
+    closed_without_response(&mut connect(address)?)?;
+    if matches!(case, StopCase::ReadExpired) {
+        // Wait more than the entire read budget *after* observing admission.
+        thread::sleep(Duration::from_secs(2));
+    }
+    stop.store(true, Ordering::Release);
+    match case {
+        StopCase::Discard => {
+            // Must close even though neither worker can make forward progress.
+            closed_without_response(&mut waiting)?;
+            RELEASE.store(true, Ordering::Release);
+        }
+        StopCase::Drain | StopCase::ReadExpired => {
+            // Rebinding witnesses listener closure before releasing either callback.
+            let mut rebound = false;
+            for _ in 0..500 {
+                if Server::bind(*address, ServerConfig::default()).is_ok() { rebound = true; break; }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(rebound);
+            RELEASE.store(true, Ordering::Release);
+            if matches!(case, StopCase::Drain) { expect_eof(&mut waiting, OK)?; }
+            else { closed_without_response(&mut waiting)?; }
+        }
+    }
+    expect_eof(&mut first, OK)?;
+    expect_eof(&mut second, OK)
+}
+
+fn concurrent_lifecycle(case: StopCase) -> io::Result<()> {
+    RELEASE.store(false, Ordering::Release);
+    QUEUED_CALLS.store(0, Ordering::Release);
+    let mut config = ServerConfig::default();
+    if matches!(case, StopCase::ReadExpired) { config.read_timeout = Duration::from_secs(1); }
+    let server = Server::bind(LOOPBACK, config)?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    let mut router = RouterBuilder::new(&[]);
+    router.add_pattern(b"GET", b"/held", held, &[]).unwrap();
+    router.add_pattern(b"GET", b"/queued", queued, &[]).unwrap();
+    let router = router.build().unwrap();
+    let limits = ConcurrentConfig { workers: 2, queue_capacity: 1,
+        drain_timeout: if matches!(case, StopCase::Discard) { Duration::from_millis(50) } else { Duration::from_secs(5) } };
+    thread::scope(|scope| -> io::Result<()> {
+        let client = scope.spawn(|| {
+            let result = saturated_clients(&address, &stop, case);
+            RELEASE.store(true, Ordering::Release);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = server.run_concurrent(&router, &stop, limits);
+        client.join().unwrap()?;
+        served
+    })?;
+    assert_eq!(ACTIVE.load(Ordering::Acquire), 0);
+    assert_eq!(QUEUED_CALLS.load(Ordering::Acquire), if matches!(case, StopCase::Drain) { 1 } else { 0 });
+    // Idle shutdown on the same address needs no wakeup client.
+    let server = Server::bind(address, ServerConfig::default())?;
+    let idle = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            idle.store(true, Ordering::Release);
+        });
+        server.run_concurrent(&router, &idle, ConcurrentConfig { workers: 2, queue_capacity: 1, drain_timeout: Duration::ZERO })
+    })
+}
+
 fn main() -> io::Result<()> {
     let mut invalid = ServerConfig::default();
     invalid.request_body_limit = 0;
@@ -173,5 +288,9 @@ fn main() -> io::Result<()> {
     assert!(Server::bind("127.0.0.1:not-a-port", ServerConfig::default()).is_err());
     serve_until_idle_stop()?;
     serve_until_total_read_timeout()?;
-    serve_until_admitted_stop()
+    serve_until_admitted_stop()?;
+    for case in [StopCase::Drain, StopCase::Discard, StopCase::ReadExpired] {
+        concurrent_lifecycle(case)?;
+    }
+    Ok(())
 }

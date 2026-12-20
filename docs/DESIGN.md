@@ -74,6 +74,16 @@ On an accepted connection, idle timeout bounds one receive inactivity interval, 
 
 Stop is cooperative. A stop racing with admission may permit one exchange, and an active synchronous callback must return before `run` can stop. No handler interruption, hard shutdown deadline, or queued-connection drain is promised. A polling interval and operating-system scheduling mean idle stop has no strict real-time bound. The proof-enabled downstream [`//:standalone_server_test`](../tests/consumer/BUILD.bazel) and extracted-archive reproduction target verify this behavior on the pinned Linux runner. The tests do not claim kernel write-backpressure coverage.
 
+### Bounded concurrent server
+
+`Server::run_concurrent(router, stop, limits)` opts a compiled router into concurrent dispatch. `ConcurrentConfig` requires a fixed worker count (1–64), FIFO queue capacity (1–1024), and drain timeout (zero through 24 hours). Invalid limits return `InvalidInput` before any worker starts. Serial APIs and `ServerConfig` are unchanged.
+
+One acceptor owns the listener. It timestamps each accepted socket and transfers it to the queue or closes it immediately if the queue is full, without parsing or sending a 503. At most one extra socket is being admitted beyond the queued and active sockets; the kernel listen backlog is separate. Workers remove one socket under the queue lock, then release the lock before I/O or callbacks. Queue time counts against the total request-read budget. Each exchange closes its own socket.
+
+Set the one-way stop flag to end admission. The idle acceptor polls about every 10 ms; admission racing with stop can enqueue one more socket. At the transition to draining, the acceptor sets a monotonic cutoff and closes the listener. Workers may take queued sockets strictly before the cutoff; leftovers are closed without waiting for active handlers. Scheduling may delay disposal. Zero drain time permits no new dequeue after the transition. A fatal accept or worker startup error skips drain, wakes started workers, waits for them, and returns the error.
+
+The cutoff is **not** a deadline for returning from `run_concurrent`. An exchange already taken by a worker keeps its I/O deadlines, and synchronous callbacks must return before shutdown completes. A panic aborts the process. Fang installs no signal handler and does not change the process signal mask. Applications using Rattle's `Signals::new` must register before the first thread spawn attempt, including any call that starts Fang workers.
+
 ### Response metadata
 
 Fang emits fields in insertion order. Across all helpers, metadata is limited to 32 lines and 8,192 bytes, counting each `name: value` and CRLF but not the status line or framing. Failed additions leave the response unchanged.

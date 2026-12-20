@@ -182,7 +182,7 @@ Every implementation task requires proof-enabled checks on GitHub-hosted `ubuntu
   - **Dependencies:** FANG-014, FANG-017.
   - **Acceptance:** Hosted proof-enabled tests exercise global/group/route ordering, short-circuit and reverse finalization, callback failures, fresh request state, default/custom 404 and 405, typed/legacy error mapping, exact HTTP/1.0 and 1.1 GET/HEAD framing, unchanged `Allow`, parser bypass, cap fallback, and redaction. The [consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50594423753/job/156115175288), [exchange job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50594423753/job/156115175465), [Rattle prerequisite job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50594423715/job/156115175044), [docs job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50594423666/job/156115174902), and [archive reproduction job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50594423697/job/156115214720) passed on PR #19 at `25274a06e602e5bd4dd69ad161912c4b29fa99d0`, merged as `510da0319edbba448a4c500d5928768ed0acacde`.
 
-- [ ] **FANG-019: Add bounded concurrent serving and shutdown** — Planned
+- [ ] **FANG-019: Add bounded concurrent serving and shutdown** — In review
   - **Objective:** Handle independent connections concurrently and stop without leaking resources.
   - **Scope:** Verified thread ownership, bounded workers/queue, overload behavior, listener wake/stop, signal registration order, connection cleanup, and a documented drain deadline. Do not claim interruption of synchronous user handlers unless verified.
   - **Dependencies:** FANG-016, FANG-017.
