@@ -405,6 +405,11 @@ pub struct Router {
     policies: ErrorHandlers,
 }
 
+pub(super) enum Outcome {
+    Normal(Response),
+    Terminal(Response),
+}
+
 fn finish_policy(stock: Response, draft: Response, accepted: Option<()>, limit: usize) -> Result<Response, ApplicationError> {
     if accepted.is_none() { Ok(stock) }
     else if draft.valid_policy_draft(&stock, limit) { Ok(draft) }
@@ -423,7 +428,7 @@ impl Router {
         finish_policy(stock, draft, accepted, limit)
     }
 
-    pub(super) fn dispatch(&self, request: &mut Request, response_limit: usize) -> Result<Response, ApplicationError> {
+    pub(super) fn dispatch(&self, request: &mut Request, response_limit: usize) -> Result<Outcome, ApplicationError> {
         let mut winner: Option<&Entry> = None;
         for entry in &self.entries {
             if entry.method.as_slice() == request.method() && entry.matches(request.path(), None) {
@@ -435,8 +440,8 @@ impl Router {
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
             return match entry.run(&self.global, request) {
-                Ok(draft) => draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal),
-                Err(class) => self.error(request, class, response_limit),
+                Ok(draft) => draft.within_limit(response_limit).map(Outcome::Normal).map_err(|_| ApplicationError::Internal),
+                Err(class) => self.error(request, class, response_limit).map(Outcome::Terminal),
             };
         }
         let mut allow = Vec::new();
@@ -453,10 +458,10 @@ impl Router {
         } else {
             (Response::method_not_allowed(allow), self.policies.method_not_allowed)
         };
-        let Some(policy) = policy else { return Ok(stock); };
+        let Some(policy) = policy else { return Ok(Outcome::Normal(stock)); };
         let mut draft = stock.copy_draft();
         let accepted = policy(request, &mut draft);
-        finish_policy(stock, draft, accepted, response_limit)
+        finish_policy(stock, draft, accepted, response_limit).map(Outcome::Normal)
     }
 }
 

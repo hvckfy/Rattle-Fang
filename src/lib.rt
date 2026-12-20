@@ -39,22 +39,38 @@ fn budget_left(elapsed: Duration, total: Duration, per_call: Duration) -> Option
     if left == Duration::ZERO { None } else { Some(left.min(per_call)) }
 }
 
-// A rejected head has a response; EOF and transport failures do not.
-fn read_request(stream: &mut TcpStream, start: Instant, routed: bool, config: &ServerConfig) -> Option<Progress> {
+struct Input {
+    bytes: [u8; 1024],
+    next: usize,
+    end: usize,
+}
+
+impl Input {
+    fn fill(&mut self, stream: &mut TcpStream, timeout: Duration) -> Option<()> {
+        stream.set_read_timeout(Some(timeout)).ok()?;
+        self.next = 0;
+        self.end = stream.read(&mut self.bytes).ok()?;
+        if self.end == 0 { None } else { Some(()) }
+    }
+}
+
+// Bytes in next..end belong to this connection, not necessarily this message.
+fn read_request(stream: &mut TcpStream, input: &mut Input, start: Instant, routed: bool, config: &ServerConfig) -> Option<Progress> {
     let mut head = Head::new(routed, config.request_body_limit);
-    let mut buf = [0; 1024];
     loop {
-        stream.set_read_timeout(Some(remaining(start, config.read_timeout, config.idle_timeout)?)).ok()?;
-        let n = stream.read(&mut buf).ok()?;
-        if n == 0 { return None; }
-        for i in 0..n {
-            match head.push(buf[i]) {
+        if input.next == input.end {
+            input.fill(stream, remaining(start, config.read_timeout, config.idle_timeout)?)?;
+        }
+        while input.next < input.end {
+            let byte = input.bytes[input.next];
+            input.next += 1;
+            match head.push(byte) {
                 Progress::More => (),
                 Progress::Complete(version, mut request) => {
-                    let tail = &buf[i + 1..n];
                     let mut offset = 0;
-                    while offset < tail.len() && offset < request.body.len() {
-                        request.body[offset] = tail[offset];
+                    while input.next < input.end && offset < request.body.len() {
+                        request.body[offset] = input.bytes[input.next];
+                        input.next += 1;
                         offset += 1;
                     }
                     while offset < request.body.len() {
@@ -77,26 +93,56 @@ enum Service<'a> {
     Compiled(&'a Router),
 }
 
-fn exchange(mut stream: TcpStream, start: Instant, service: &Service, config: &ServerConfig) -> Option<()> {
-    let decision = read_request(&mut stream, start, !matches!(service, Service::Fixed), config)?;
-    remaining(start, config.read_timeout, config.idle_timeout)?;
-    let wire = match decision {
-        Progress::Complete(version, mut request) => {
-            let result = match service {
-                Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, config.response_body_limit)),
-                Service::Compiled(router) => Some(router.dispatch(&mut request, config.response_body_limit)),
-                Service::Fixed => None,
-            };
-            match result {
-                None => protocol::response(Some(version)),
-                Some(Ok(response)) => protocol::handler_response(version, &response, request.method()),
-                Some(Err(error)) => protocol::application_error(version, error, request.method() == b"HEAD"),
+fn exchange(stream: TcpStream, start: Instant, service: &Service, config: &ServerConfig) -> Option<()> {
+    exchange_bounded(stream, start, service, config, 1, || false)
+}
+
+fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, mut start: Instant, service: &Service,
+    config: &ServerConfig, max_requests: usize, may_continue: F) -> Option<()> {
+    use crate::routing::Outcome;
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    for index in 0..max_requests {
+        if index != 0 {
+            if !may_continue() { return Some(()); }
+            if input.next == input.end {
+                let idle_start = Instant::try_now().ok()?;
+                input.fill(&mut stream, config.idle_timeout)?;
+                remaining(idle_start, config.idle_timeout, config.idle_timeout)?;
             }
-        },
-        Progress::Reject(is_head) => protocol::bad_request(is_head),
-        Progress::TooLarge(is_head) => protocol::too_large(is_head),
-        Progress::More => return None,
-    }?;
+            start = Instant::try_now().ok()?;
+        }
+        let decision = read_request(&mut stream, &mut input, start, !matches!(service, Service::Fixed), config)?;
+        remaining(start, config.read_timeout, config.idle_timeout)?;
+        if index != 0 && !may_continue() { return Some(()); }
+        let mut reuse = false;
+        let wire = match decision {
+            Progress::Complete(version, mut request) => {
+                let result = match service {
+                    Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, config.response_body_limit).map(Outcome::Normal)),
+                    Service::Compiled(router) => Some(router.dispatch(&mut request, config.response_body_limit)),
+                    Service::Fixed => None,
+                };
+                match result {
+                    None => protocol::response(Some(version)),
+                    Some(Ok(Outcome::Normal(response))) => {
+                        reuse = index + 1 < max_requests && may_continue() && request.permits_reuse(version);
+                        protocol::handler_response(version, &response, request.method(), reuse)
+                    }
+                    Some(Ok(Outcome::Terminal(response))) => protocol::handler_response(version, &response, request.method(), false),
+                    Some(Err(error)) => protocol::application_error(version, error, request.method() == b"HEAD"),
+                }
+            },
+            Progress::Reject(is_head) => protocol::bad_request(is_head),
+            Progress::TooLarge(is_head) => protocol::too_large(is_head),
+            Progress::More => return None,
+        }?;
+        write_response(&mut stream, &wire, config)?;
+        if !reuse { break; }
+    }
+    Some(())
+}
+
+fn write_response(stream: &mut TcpStream, wire: &[u8], config: &ServerConfig) -> Option<()> {
     let write_start = Instant::try_now().ok()?;
     let mut offset = 0;
     while offset < wire.len() {
@@ -107,6 +153,37 @@ fn exchange(mut stream: TcpStream, start: Instant, service: &Service, config: &S
         remaining(write_start, config.write_timeout, config.write_timeout)?;
     }
     Some(())
+}
+
+#[test]
+fn complete_request_leaves_only_the_next_message_in_the_connection_buffer() {
+    let first = b"POST /one HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n\r\n\r\n";
+    let second = b"GET /two HTTP/1.0\r\n\r\n";
+    let mut pipeline = first.to_vec();
+    pipeline.extend_from_slice(second);
+    // Exercise every initial read boundary deterministically; TCP may coalesce
+    // separate writes, so do not depend on packetization for this regression.
+    let config = ServerConfig::default();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for split in 0..=pipeline.len() {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut input = Input { bytes: [0; 1024], next: 0, end: split };
+        for i in 0..split { input.bytes[i] = pipeline[i]; }
+        client.set_write_timeout(Some(config.write_timeout)).unwrap();
+        client.write_all(&pipeline[split..]).unwrap();
+        drop(client);
+        let start = Instant::try_now().unwrap();
+        let Some(Progress::Complete(_, one)) = read_request(&mut stream, &mut input, start, true, &config)
+            else { panic!("missing first request") };
+        assert_eq!(one.target(), b"/one");
+        assert_eq!(one.body(), b"\r\n\r\n");
+        let Some(Progress::Complete(_, two)) = read_request(&mut stream, &mut input, start, true, &config)
+            else { panic!("missing second request") };
+        assert_eq!(two.target(), b"/two");
+        assert!(two.body().is_empty());
+        assert!(read_request(&mut stream, &mut input, start, true, &config).is_none());
+    }
 }
 
 #[test]

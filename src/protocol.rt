@@ -21,6 +21,20 @@ pub struct Request {
 }
 
 impl Request {
+    pub(super) fn permits_reuse(&self, version: Version) -> bool {
+        let mut reuse = matches!(version, Version::V11);
+        for (name, value) in &self.headers {
+            if !name.eq_ignore_ascii_case(b"Connection") { continue; }
+            for option in value.split(|b| *b == b',') {
+                let option = trim_ows(option);
+                if option.is_empty() { continue; }
+                if !method_token(option) || option.eq_ignore_ascii_case(b"close") { return false; }
+                if option.eq_ignore_ascii_case(b"keep-alive") { reuse = true; }
+            }
+        }
+        reuse
+    }
+
     fn from_line(method: &[u8], target: &[u8]) -> Self {
         let path_end = target.iter().position(|b| *b == b'?').unwrap_or(target.len());
         Self { method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(), headers: Vec::new(), body: Vec::new() }
@@ -532,12 +546,14 @@ impl Head {
     }
 }
 
-fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], body: &[u8], is_head: bool) -> Option<Vec<u8>> {
+fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], body: &[u8], is_head: bool, reuse: bool) -> Option<Vec<u8>> {
     if body.len() > BODY_LIMIT { return None; }
     let prefix = match version { Version::V10 => b"HTTP/1.0 ", Version::V11 => b"HTTP/1.1 " };
     let mut wire = prefix.to_vec();
     wire.extend_from_slice(reason);
-    wire.extend_from_slice(b"\r\nConnection: close\r\n");
+    wire.extend_from_slice(b"\r\n");
+    if !reuse { wire.extend_from_slice(b"Connection: close\r\n"); }
+    else if matches!(version, Version::V10) { wire.extend_from_slice(b"Connection: keep-alive\r\n"); }
     for (name, value) in headers {
         wire.extend_from_slice(name);
         wire.extend_from_slice(b": ");
@@ -555,28 +571,28 @@ fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], bo
     Some(wire)
 }
 
-pub(super) fn handler_response(version: Version, response: &Response, method: &[u8]) -> Option<Vec<u8>> {
-    serialize(version, response.reason, &response.headers, &response.body, method == b"HEAD")
+pub(super) fn handler_response(version: Version, response: &Response, method: &[u8], reuse: bool) -> Option<Vec<u8>> {
+    serialize(version, response.reason, &response.headers, &response.body, method == b"HEAD", reuse)
 }
 
 pub(super) fn response(version: Option<Version>) -> Option<Vec<u8>> {
     match version {
-        Some(version) => serialize(version, b"200 OK", &[], b"OK\n", false),
+        Some(version) => serialize(version, b"200 OK", &[], b"OK\n", false, false),
         None => bad_request(false),
     }
 }
 
 pub(super) fn bad_request(is_head: bool) -> Option<Vec<u8>> {
-    serialize(Version::V10, b"400 Bad Request", &[], b"Bad Request\n", is_head)
+    serialize(Version::V10, b"400 Bad Request", &[], b"Bad Request\n", is_head, false)
 }
 
 pub(super) fn too_large(is_head: bool) -> Option<Vec<u8>> {
-    serialize(Version::V10, b"413 Content Too Large", &[], b"Content Too Large\n", is_head)
+    serialize(Version::V10, b"413 Content Too Large", &[], b"Content Too Large\n", is_head, false)
 }
 
 pub(super) fn application_error(version: Version, error: ApplicationError, is_head: bool) -> Option<Vec<u8>> {
     let (reason, body) = error_parts(&error);
-    serialize(version, reason, &[], body, is_head)
+    serialize(version, reason, &[], body, is_head, false)
 }
 
 pub(super) fn error_draft(error: &ApplicationError) -> Response {
@@ -617,7 +633,8 @@ fn compiled_dispatch_uses_only_complete_matches_in_precedence_order() {
             (b"/fixed/value", b"value"), (b"/fixed/last", b"last"), (b"//end", b"/end"), (b"/", b"Not Found\n")];
         for &(path, expected) in cases {
             let mut request = Request::from_line(b"GET", path);
-            assert_eq!(router.dispatch(&mut request, BODY_LIMIT).unwrap().body.as_slice(), expected);
+            let crate::routing::Outcome::Normal(response) = router.dispatch(&mut request, BODY_LIMIT).unwrap() else { panic!("terminal match") };
+            assert_eq!(response.body.as_slice(), expected);
         }
     }
 }
@@ -630,7 +647,7 @@ fn compiled_and_exact_method_misses_are_distinct() {
     builder.add_pattern(b"get", b"/*tail", identify, &[]).unwrap();
     builder.add_pattern(b"GET", b"/:id", identify, &[]).unwrap();
     builder.add_pattern(b"GET", b"/path", identify, &[]).unwrap();
-    let result = builder.build().unwrap().dispatch(&mut request, 1).unwrap();
+    let crate::routing::Outcome::Normal(result) = builder.build().unwrap().dispatch(&mut request, 1).unwrap() else { panic!("terminal method miss") };
     assert_eq!(result.reason, b"405 Method Not Allowed");
     assert_eq!(result.headers.len(), 1);
     assert_eq!(result.headers[0].0.as_slice(), b"Allow");
@@ -801,6 +818,35 @@ fn parser_stops_at_the_first_complete_head() {
 }
 
 #[test]
+fn connection_options_follow_version_and_all_field_lines() {
+    let cases: &[(&[u8], bool)] = &[
+        (b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", true),
+        (b"GET / HTTP/1.0\r\nProxy-Connection: keep-alive\r\n\r\n", false),
+        (b"GET / HTTP/1.0\r\nConnection: xkeep-alive\r\n\r\n", false),
+        (b"GET / HTTP/1.0\r\nconnection: foo, ,\tKeep-ALIVE,\r\n\r\n", true),
+        (b"GET / HTTP/1.0\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n", false),
+        (b"GET / HTTP/1.1\r\nHost: x\r\nConnection: foo, Keep-Alive, CLOSE\r\n\r\n", false),
+        (b"GET / HTTP/1.1\r\nHost: x\r\nConnection: not a token\r\n\r\n", false),
+    ];
+    for &(wire, expected) in cases {
+        let Progress::Complete(version, request) = parse(wire) else { panic!("invalid fixture") };
+        assert_eq!(request.permits_reuse(version), expected);
+    }
+}
+
+#[test]
+fn reusable_responses_are_self_delimited() {
+    let r = Response::new(Status::Ok, b"abc".to_vec()).unwrap();
+    assert_eq!(handler_response(Version::V10, &r, b"GET", true).unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabc");
+    assert_eq!(handler_response(Version::V11, &r, b"HEAD", true).unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\n\r\n");
+    let empty = Response::new(Status::NoContent, Vec::new()).unwrap();
+    assert_eq!(handler_response(Version::V11, &empty, b"GET", true).unwrap().as_slice(),
+        b"HTTP/1.1 204 No Content\r\n\r\n");
+}
+
+#[test]
 fn fixed_response_bytes() {
     assert_eq!(response(Some(Version::V10)).unwrap().as_slice(),
         b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nOK\n");
@@ -814,9 +860,9 @@ fn fixed_response_bytes() {
 fn json_response_preserves_spelling_and_reserves_media_type() {
     let mut r = Response::json(Status::Ok, b" -2E+999 ".to_vec()).unwrap();
     assert!(r.content_type(b"text/plain").is_err());
-    assert_eq!(handler_response(Version::V11, &r, b"POST").unwrap().as_slice(),
+    assert_eq!(handler_response(Version::V11, &r, b"POST", false).unwrap().as_slice(),
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n -2E+999 ");
-    assert_eq!(handler_response(Version::V11, &r, b"HEAD").unwrap().as_slice(),
+    assert_eq!(handler_response(Version::V11, &r, b"HEAD", false).unwrap().as_slice(),
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
 }
 
@@ -839,11 +885,11 @@ fn body_replacement_and_policy_invariants() {
 #[test]
 fn response_length_boundary() {
     let body = vec![b'x'; BODY_LIMIT];
-    let wire = serialize(Version::V10, b"200 OK", &[], &body, false).unwrap();
+    let wire = serialize(Version::V10, b"200 OK", &[], &body, false, false).unwrap();
     let prefix = b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 65536\r\n\r\n";
     assert!(wire.starts_with(prefix));
     assert_eq!(&wire[prefix.len()..], body.as_slice());
-    assert!(serialize(Version::V10, b"200 OK", &[], &vec![0; BODY_LIMIT + 1], false).is_none());
+    assert!(serialize(Version::V10, b"200 OK", &[], &vec![0; BODY_LIMIT + 1], false, false).is_none());
 }
 
 #[test]
@@ -900,7 +946,7 @@ fn response_metadata_rejections_are_atomic() {
     let values: &[&[u8]] = &[b" x", b"x ", b"\t", b"x\r\nInjected: y", b"\x7f", b"\xff"];
     for &value in values { assert!(r.add_header(b"X", value).is_err()); }
     r.add_header(b"X", b"").unwrap();
-    assert_eq!(handler_response(Version::V10, &r, b"POST").unwrap().as_slice(),
+    assert_eq!(handler_response(Version::V10, &r, b"POST", false).unwrap().as_slice(),
         b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nVary: A,  B\r\nX: \r\nContent-Length: 1\r\n\r\nx");
 }
 
@@ -920,7 +966,7 @@ fn metadata_size_and_count_include_helper_fields() {
     expected.extend_from_slice(b"\r\n");
     expected.extend_from_slice(cookies);
     expected.extend_from_slice(b"Content-Length: 0\r\n\r\n");
-    assert_eq!(handler_response(Version::V11, &r, b"GET").unwrap(), expected);
+    assert_eq!(handler_response(Version::V11, &r, b"GET", false).unwrap(), expected);
     let mut r = Response::redirect(b"/").unwrap();
     let mut expected = b"HTTP/1.0 302 Found\r\nConnection: close\r\nLocation: /\r\n".to_vec();
     for i in 1..METADATA_LINES {
@@ -931,7 +977,7 @@ fn metadata_size_and_count_include_helper_fields() {
     }
     assert!(r.content_type(b"text/plain").is_err());
     expected.extend_from_slice(b"\r\n");
-    assert_eq!(handler_response(Version::V10, &r, b"HEAD").unwrap(), expected);
+    assert_eq!(handler_response(Version::V10, &r, b"HEAD", false).unwrap(), expected);
 }
 
 #[test]
@@ -962,7 +1008,7 @@ fn media_types_and_cookie_grammar() {
     r.set_cookie(b"id", b"").unwrap();
     assert!(r.set_cookie(b"id", b"other").is_err());
     r.set_cookie(b"ID", b"a=b").unwrap();
-    assert_eq!(handler_response(Version::V11, &r, b"GET").unwrap().as_slice(),
+    assert_eq!(handler_response(Version::V11, &r, b"GET", false).unwrap().as_slice(),
         b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Type: a!#$&-^_.+/B; charset=utf-8\r\nSet-Cookie: id=; Path=/; Secure; HttpOnly; SameSite=Lax\r\nSet-Cookie: ID=a=b; Path=/; Secure; HttpOnly; SameSite=Lax\r\n\r\n");
     assert!(Response::new(Status::NoContent, vec![0]).is_none());
 }
