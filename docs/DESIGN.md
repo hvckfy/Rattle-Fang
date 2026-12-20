@@ -111,6 +111,16 @@ Existing middleware runs first, including inherited group callbacks. Only if it 
 
 `ApplicationError::{BadRequest, NotFound, Internal}` map to fixed 400, 404 and 500 responses in the parsed request version. They carry no label, request data, headers or diagnostic. A `HEAD` response omits both body and `Content-Length`. The configured response cap applies to ordinary and early responses; fixed error templates are exempt. Parser rejections retain their separate 400/413 framing. Legacy `RequestError` still maps only to 500. A panic aborts the process without unwinding; it is not an application error.
 
+### Scoped middleware and configurable errors (In progress; hosted verification pending)
+
+FANG-018 adds contextual layers to the compiled router. Router-wide layers run only after a route matches, not on all requests. The pre-order is router-wide callbacks, outer-to-inner group callbacks, route-local callbacks, then the existing contextual route pre-handlers. Within each scope, legacy pre-handlers precede contextual layers. All contextual callbacks for a matched request share one fresh `RequestValues` store.
+
+Each layer is entered before its pre-handler runs. Successful handler responses and early responses unwind entered posts in reverse order, including the layer that produced an early response. A pre-handler or handler error skips posts. A post error discards the draft and skips remaining posts. Request-local values are dropped before error policy dispatch or response serialization. The exact-route API is unchanged.
+
+The compiled router can independently configure path-miss, method-miss, and callback-error policies. A path miss uses a stock 404; a path matched by other methods uses a stock 405 with the existing sorted, deduplicated `Allow`. Typed callback errors retain their fixed 400/404/500 classification, while legacy failures are classified without retaining their diagnostic label. The not-found and method-not-allowed policies do not run route middleware or receive route captures. A typed `NotFound` is a callback error, not a route miss.
+
+A policy may edit the stock response draft and accept it, or decline and preserve the stock response. Accepted drafts preserve the stock status and `Allow` and fit the configured response-body cap, including for `HEAD`. Invalid or oversized drafts become a fixed redacted 500 without another policy call. A matched response that exceeds the cap after post-handlers also becomes a fixed 500; post-added metadata is discarded and the error policy is not called. Defaults and fallbacks do not include request data or diagnostics. Application-authored policy content is the application's responsibility. Parser 400/413 responses, I/O failures, and panics bypass these policies. `Response::set_body` preserves existing headers, so applications must ensure metadata such as `Content-Type` still describes a replacement body.
+
 ### Testing support (Planned)
 
 Planned: help applications exercise handlers and routes in remote Linux CI. Determine what support is needed from implemented behavior before considering a public testing API.
