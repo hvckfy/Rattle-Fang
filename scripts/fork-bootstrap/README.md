@@ -1,9 +1,0 @@
-# One-time fork bootstrap
-
-The [manual workflow](../../.github/workflows/fork-bootstrap.yml) builds only the pinned fork candidate. It does not update the normal installer or publish a release. The workflow file must first be reviewed and merged into the default branch: [GitHub does not dispatch a new branch-only workflow](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch). Then select the reviewed ref under **Actions → One-time Rattle fork bootstrap → Run workflow**.
-
-The [reference run](https://github.com/CS21B043/rattle-bench/actions/runs/50370021049) completed in its first job. This workflow uses its pinned stage driver, not a prebuilt seed. Each standard hosted Linux VM adds 24 GiB swap and allows 305 minutes for compilation within a 355-minute job. Only a driver timeout yields a checkpoint. The next job checks its digest, restores generated files and Cargo's offline registry at the original absolute paths, and resumes. Other failures stop the chain. Six exhausted slices fail the run.
-
-The candidate artifact includes the binary, its SHA-256, source patch and revision, stage hashes, environment and build logs. Upstream compares the complete stage 4 and stage 5 directories; this fixed point is **not** a theorem about the compiler. This revision responds to `--version` with usage rather than a version string; `version.txt` records the output and status.
-
-The verification artifact records the baseline digest comparison and proof-enabled fork TCP and Fang checks. The listener probe compares Linux `ss` Send-Q with `min(4096, somaxconn)` on the identified consumer socket before checking its HTTP response. This is a functional check, not a benchmark. Inspect both artifacts and the run conclusion; a digest mismatch is not baseline identity, and a candidate artifact alone does not establish that verification passed.
