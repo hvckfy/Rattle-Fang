@@ -53,12 +53,29 @@ type workerTrace struct {
 }
 
 type requestTrace struct {
-	StartNS      int64 `json:"start_ns"`
-	DialEndNS    int64 `json:"dial_end_ns,omitempty"`
-	ExchangeNS   int64 `json:"exchange_start_ns"`
-	ValidatedNS  int64 `json:"validated_ns"`
-	CloseStartNS int64 `json:"close_start_ns,omitempty"`
-	CloseEndNS   int64 `json:"close_end_ns,omitempty"`
+	StartNS      int64  `json:"start_ns"`
+	DialStartNS  *int64 `json:"dial_start_ns,omitempty"`
+	DialEndNS    *int64 `json:"dial_end_ns,omitempty"`
+	ExchangeNS   int64  `json:"exchange_start_ns"`
+	FirstByteNS  *int64 `json:"first_response_byte_ns"`
+	ValidatedNS  int64  `json:"validated_ns"`
+	CloseStartNS int64  `json:"close_start_ns,omitempty"`
+	CloseEndNS   int64  `json:"close_end_ns,omitempty"`
+}
+
+type firstByteConn struct {
+	net.Conn
+	begin       time.Time
+	firstByteNS **int64
+}
+
+func (conn *firstByteConn) Read(p []byte) (int, error) {
+	n, err := conn.Conn.Read(p)
+	if n > 0 && conn.firstByteNS != nil && *conn.firstByteNS == nil {
+		firstByte := time.Since(conn.begin).Nanoseconds()
+		*conn.firstByteNS = &firstByte
+	}
+	return n, err
 }
 
 func exchange(conn net.Conn, reader *bufio.Reader, address string, want workload, data []byte, closeAfter bool) error {
@@ -100,27 +117,45 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 	for remaining := requests; remaining > 0; {
 		onConn := min(remaining, batch)
 		start := time.Now()
+		var dialStart *int64
+		if trace != nil {
+			dialStartValue := time.Since(begin).Nanoseconds()
+			dialStart = &dialStartValue
+		}
 		conn, err := net.DialTimeout("tcp4", address, timeout)
 		if err != nil {
 			out.Errors = append(out.Errors, err.Error())
 			break
 		}
 		out.Connections++
-		var dialEnd int64
+		var dialEnd *int64
+		var tracedConn *firstByteConn
 		if trace != nil {
-			dialEnd = time.Since(begin).Nanoseconds()
+			dialEndValue := time.Since(begin).Nanoseconds()
+			dialEnd = &dialEndValue
+			tracedConn = &firstByteConn{Conn: conn, begin: begin}
 		}
-		reader := bufio.NewReader(conn)
+		var reader *bufio.Reader
+		if tracedConn != nil {
+			reader = bufio.NewReader(tracedConn)
+		} else {
+			reader = bufio.NewReader(conn)
+		}
 		for i := 1; i <= onConn; i++ {
 			var request requestTrace
 			if trace != nil {
 				request.StartNS = start.Sub(begin).Nanoseconds()
 				if i == 1 {
+					request.DialStartNS = dialStart
 					request.DialEndNS = dialEnd
 				}
 				request.ExchangeNS = time.Since(begin).Nanoseconds()
+				tracedConn.firstByteNS = &request.FirstByteNS
 			}
 			err = exchange(conn, reader, address, want, data, i == onConn)
+			if tracedConn != nil {
+				tracedConn.firstByteNS = nil
+			}
 			if err != nil {
 				out.Errors = append(out.Errors, err.Error())
 				break

@@ -59,10 +59,14 @@ func TestMeasureConnectionPolicies(t *testing.T) {
 				}
 				prev := w.StartedNS
 				for j, r := range w.Requests {
+					hasDial := r.DialStartNS != nil && r.DialEndNS != nil
+					hasFirstByte := r.FirstByteNS != nil
 					if r.StartNS < prev || r.ExchangeNS < r.StartNS || r.ValidatedNS < r.ExchangeNS ||
+						!hasFirstByte || *r.FirstByteNS < r.ExchangeNS || *r.FirstByteNS > r.ValidatedNS ||
 						r.ValidatedNS-r.StartNS != got.LatencyNS[i*5+j] ||
-						(j%tc.batch == 0) != (r.DialEndNS != 0) ||
-						(r.DialEndNS != 0 && (r.DialEndNS < r.StartNS || r.DialEndNS > r.ExchangeNS)) ||
+						(j%tc.batch == 0) != hasDial ||
+						(hasDial && (*r.DialStartNS < r.StartNS || *r.DialEndNS < *r.DialStartNS ||
+							*r.DialEndNS > r.ExchangeNS)) ||
 						((j+1)%tc.batch == 0 || j == 4) != (r.CloseEndNS != 0) {
 						t.Fatalf("unexpected request timeline: %+v", r)
 					}

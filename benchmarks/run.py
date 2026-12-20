@@ -327,7 +327,8 @@ def trace_overhead(samples):
         {"framework": framework, "workload": workload, "clients": clients, "mode": mode, "repetition": rep,
          "traced_seconds": pair["baseline"], "untraced_seconds": pair["untraced"],
          "batch_elapsed_delta_percent": 100 * (pair["baseline"] / pair["untraced"] - 1)}
-        for (framework, workload, clients, mode, rep), pair in elapsed.items() if "untraced" in pair
+        for (framework, workload, clients, mode, rep), pair in elapsed.items()
+        if "baseline" in pair and "untraced" in pair
     ]
 
 
