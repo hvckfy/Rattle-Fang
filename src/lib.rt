@@ -9,7 +9,8 @@ mod server;
 pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
 pub use crate::json::{quote_json_string, JsonError, JsonText};
 pub use crate::protocol::{Request, Response, Status};
-pub use crate::routing::{ContextMiddleware, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
+pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
+    ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
 pub use crate::server::{Server, ServerConfig};
 
 use crate::protocol::{Head, Progress};

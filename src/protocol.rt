@@ -136,6 +136,34 @@ pub struct Response {
 }
 
 impl Response {
+    /// Replace the body without changing status or headers. On rejection the draft is unchanged.
+    /// Existing metadata, including a JSON content type, is not revalidated.
+    pub fn set_body(&mut self, body: Vec<u8>) -> Result<(), RequestError> {
+        if body.len() > BODY_LIMIT || (self.reason == NO_CONTENT && !body.is_empty()) {
+            return Err("invalid response body");
+        }
+        self.body = body;
+        Ok(())
+    }
+
+    pub(super) fn copy_draft(&self) -> Self {
+        let mut copy = Self::empty_headers(self.reason, self.body.as_slice().to_vec());
+        for (name, value) in &self.headers { copy.insert(name, value.as_slice().to_vec()); }
+        copy
+    }
+
+    pub(super) fn valid_policy_draft(&self, stock: &Self, limit: usize) -> bool {
+        self.reason == stock.reason && self.body.len() <= limit && self.allow() == stock.allow()
+    }
+
+    // All field insertion paths reject duplicate Allow, ignoring case.
+    fn allow(&self) -> Option<&[u8]> {
+        for (name, value) in &self.headers {
+            if name.eq_ignore_ascii_case(b"Allow") { return Some(value.as_slice()); }
+        }
+        None
+    }
+
     pub(super) fn within_limit(self, limit: usize) -> Result<Self, RequestError> {
         if self.body.len() <= limit { Ok(self) } else { Err("response body exceeds server limit") }
     }
@@ -547,10 +575,20 @@ pub(super) fn too_large(is_head: bool) -> Option<Vec<u8>> {
 }
 
 pub(super) fn application_error(version: Version, error: ApplicationError, is_head: bool) -> Option<Vec<u8>> {
+    let (reason, body) = error_parts(&error);
+    serialize(version, reason, &[], body, is_head)
+}
+
+pub(super) fn error_draft(error: &ApplicationError) -> Response {
+    let (reason, body) = error_parts(error);
+    Response::empty_headers(reason, body.to_vec())
+}
+
+fn error_parts(error: &ApplicationError) -> (&'static [u8], &'static [u8]) {
     match error {
-        ApplicationError::BadRequest => serialize(version, b"400 Bad Request", &[], b"Bad Request\n", is_head),
-        ApplicationError::NotFound => serialize(version, b"404 Not Found", &[], b"Not Found\n", is_head),
-        ApplicationError::Internal => serialize(version, b"500 Internal Server Error", &[], b"Internal Server Error\n", is_head),
+        ApplicationError::BadRequest => (b"400 Bad Request", b"Bad Request\n"),
+        ApplicationError::NotFound => (b"404 Not Found", b"Not Found\n"),
+        ApplicationError::Internal => (b"500 Internal Server Error", b"Internal Server Error\n"),
     }
 }
 
@@ -780,6 +818,22 @@ fn json_response_preserves_spelling_and_reserves_media_type() {
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n -2E+999 ");
     assert_eq!(handler_response(Version::V11, &r, b"HEAD").unwrap().as_slice(),
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
+}
+
+#[test]
+fn body_replacement_and_policy_invariants() {
+    let mut empty = Response::new(Status::NoContent, Vec::new()).unwrap();
+    assert!(empty.set_body(vec![0]).is_err());
+    assert!(empty.body.is_empty());
+    let stock = Response::method_not_allowed(b"GET, POST".to_vec());
+    let mut draft = stock.copy_draft();
+    draft.set_body(vec![0; BODY_LIMIT]).unwrap();
+    assert!(draft.set_body(vec![1; BODY_LIMIT + 1]).is_err());
+    assert_eq!(draft.body.len(), BODY_LIMIT);
+    assert_eq!(draft.body[0], 0);
+    assert!(draft.valid_policy_draft(&stock, BODY_LIMIT));
+    assert!(!draft.valid_policy_draft(&stock, BODY_LIMIT - 1));
+    assert!(!Response::method_not_allowed(b"POST, GET".to_vec()).valid_policy_draft(&stock, BODY_LIMIT));
 }
 
 #[test]

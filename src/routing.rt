@@ -10,6 +10,51 @@ pub type Middleware = fn(&Request) -> Result<Option<Response>, RequestError>;
 /// A pre-handler that shares the matched route's request-local values.
 pub type ContextMiddleware = fn(&Request, &mut RequestValues) -> Result<Option<Response>, ApplicationError>;
 
+/// A finalizer for one entered contextual layer. Layers finalize in reverse entry order.
+pub type ContextPostMiddleware = fn(&Request, &mut RequestValues, &mut Response) -> Result<(), ApplicationError>;
+
+/// Enter before `pre`; finalize successful or early responses in reverse entry order.
+#[derive(Clone, Copy)]
+pub struct ContextLayer {
+    /// Run before narrower scopes and the handler; `None` means no pre-handler.
+    pub pre: Option<ContextMiddleware>,
+    /// Run during reverse finalization after a response or early response; `None` means no post-handler.
+    pub post: Option<ContextPostMiddleware>,
+}
+
+/// Classification only: a legacy callback's diagnostic label is never retained.
+pub enum ErrorClass { Legacy, Typed(ApplicationError) }
+
+/// Policy for a fixed not-found or method-not-allowed response.
+pub type MissPolicy = fn(&Request, &mut Response) -> Option<()>;
+/// Policy for an application or legacy callback error.
+pub type ErrorPolicy = fn(&Request, ErrorClass, &mut Response) -> Option<()>;
+
+/// A policy may edit the stock draft and return `Some(())`, or decline with `None`.
+/// Accepted drafts retain the status and Allow and must fit the configured body cap,
+/// even for HEAD. An invalid draft falls back to the fixed 500 without another hook.
+/// Policies are responsible for the confidentiality of their own content.
+#[derive(Default)]
+pub struct ErrorHandlers {
+    /// Customize an unmatched path. Declining preserves the fixed 404.
+    pub not_found: Option<MissPolicy>,
+    /// Customize a path matched by other methods. The stock status and `Allow` must remain unchanged.
+    pub method_not_allowed: Option<MissPolicy>,
+    /// Customize a typed or legacy callback error without receiving internal labels or request-local values.
+    pub on_error: Option<ErrorPolicy>,
+}
+
+#[derive(Clone, Copy)]
+enum Step { Legacy(Middleware), Layer(ContextLayer) }
+
+fn append_legacy(steps: &mut Vec<Step>, chain: &[Middleware]) {
+    for &callback in chain { steps.push(Step::Legacy(callback)); }
+}
+
+fn append_layers(steps: &mut Vec<Step>, layers: &[ContextLayer]) {
+    for &layer in layers { steps.push(Step::Layer(layer)); }
+}
+
 type LegacyHandler = fn(&Request) -> Result<Response, RequestError>;
 type OwnedHandler = Box<dyn Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static>;
 
@@ -78,14 +123,20 @@ fn invoke_uncapped(chain: &[Middleware], handler: &Handler, request: &Request) -
     for &callback in chain {
         if let Some(response) = callback(request).map_err(|_| ApplicationError::Internal)? { return Ok(response); }
     }
+    call_handler(handler, request, &mut RequestValues::new()).map_err(|e| match e {
+        ErrorClass::Legacy => ApplicationError::Internal,
+        ErrorClass::Typed(error) => error,
+    })
+}
+
+fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues) -> Result<Response, ErrorClass> {
     match handler {
-        Handler::Legacy(f) => f(request).map_err(|_| ApplicationError::Internal),
+        Handler::Legacy(f) => f(request).map_err(|_| ErrorClass::Legacy),
         Handler::Context(f, pre) => {
-            let mut values = RequestValues::new();
             for &callback in pre {
-                if let Some(response) = callback(request, &mut values)? { return Ok(response); }
+                if let Some(response) = callback(request, values).map_err(ErrorClass::Typed)? { return Ok(response); }
             }
-            f(request, &mut values)
+            f(request, values).map_err(ErrorClass::Typed)
         },
     }
 }
@@ -99,10 +150,10 @@ fn compose_path(prefix: &[u8], local: &[u8]) -> Result<Vec<u8>, RequestError> {
     Ok(path)
 }
 
-/// An owned literal namespace and its inherited pre-handler callbacks.
+/// An owned literal namespace and its inherited callbacks.
 pub struct RouteGroup {
     prefix: Vec<u8>,
-    middleware: Vec<Middleware>,
+    middleware: Vec<Step>,
 }
 
 impl RouteGroup {
@@ -115,8 +166,14 @@ impl RouteGroup {
     pub fn nested(&self, prefix: &[u8], middleware: &[Middleware]) -> Result<Self, RequestError> {
         let path = compose_path(&self.prefix, prefix)?;
         let mut chain = self.middleware.as_slice().to_vec();
-        chain.extend_from_slice(middleware);
+        append_legacy(&mut chain, middleware);
         Ok(Self { prefix: path, middleware: chain })
+    }
+
+    /// Append layers at this level, before any subsequently nested callbacks.
+    pub fn with_layers(mut self, layers: &[ContextLayer]) -> Self {
+        append_layers(&mut self.middleware, layers);
+        self
     }
 }
 
@@ -184,11 +241,46 @@ fn outranks(a: &[Segment], b: &[Segment]) -> bool {
 struct Entry {
     method: Vec<u8>,
     segments: Vec<Segment>,
-    middleware: Vec<Middleware>,
+    middleware: Vec<Step>,
     handler: Handler,
 }
 
+fn enter(chain: &[Step], request: &Request, values: &mut RequestValues,
+    posts: &mut Vec<ContextPostMiddleware>) -> Result<Option<Response>, ErrorClass> {
+    for step in chain {
+        let early = match step {
+            Step::Legacy(f) => f(request).map_err(|_| ErrorClass::Legacy)?,
+            Step::Layer(layer) => {
+                if let Some(post) = layer.post { posts.push(post); }
+                match layer.pre {
+                    Some(pre) => pre(request, values).map_err(ErrorClass::Typed)?,
+                    None => None,
+                }
+            }
+        };
+        if early.is_some() { return Ok(early); }
+    }
+    Ok(None)
+}
+
 impl Entry {
+    fn run(&self, global: &[Step], request: &Request) -> Result<Response, ErrorClass> {
+        let mut values = RequestValues::new();
+        let mut posts = Vec::new();
+        let early = match enter(global, request, &mut values, &mut posts)? {
+            None => enter(&self.middleware, request, &mut values, &mut posts)?,
+            response => response,
+        };
+        let mut draft = match early {
+            Some(response) => response,
+            None => call_handler(&self.handler, request, &mut values)?,
+        };
+        while let Some(post) = posts.pop() {
+            post(request, &mut values, &mut draft).map_err(ErrorClass::Typed)?;
+        }
+        Ok(draft)
+    }
+
     fn matches(&self, path: &[u8], mut captures: Option<&mut Vec<Capture>>) -> bool {
         let mut start = 1;
         for seg in &self.segments {
@@ -214,42 +306,67 @@ impl Entry {
 /// Setup-time builder for opt-in pattern routing.
 pub struct RouterBuilder {
     entries: Vec<Entry>,
-    middleware: Vec<Middleware>,
+    middleware: Vec<Step>,
+    global_layers: Vec<ContextLayer>,
+    policies: ErrorHandlers,
 }
 
 impl RouterBuilder {
     /// Copy the callbacks applied before group and route middleware.
     pub fn new(middleware: &[Middleware]) -> Self {
-        Self { entries: Vec::new(), middleware: middleware.to_vec() }
+        let mut steps = Vec::new();
+        append_legacy(&mut steps, middleware);
+        Self { entries: Vec::new(), middleware: steps, global_layers: Vec::new(), policies: ErrorHandlers::default() }
     }
+
+    /// Replace the router-wide matched-route layers, including for previously added routes.
+    pub fn set_global_layers(&mut self, layers: &[ContextLayer]) { self.global_layers = layers.to_vec(); }
+
+    /// Replace the independent route-miss, method-miss, and callback-error policies for this router.
+    pub fn set_error_handlers(&mut self, policies: ErrorHandlers) { self.policies = policies; }
 
     /// Register a pattern or return an error without changing the table.
     pub fn add_pattern(&mut self, method: &[u8], pattern: &[u8],
         handler: fn(&Request) -> Result<Response, RequestError>, middleware: &[Middleware]) -> Result<(), RequestError> {
-        self.add(method, &[], pattern, Handler::Legacy(handler), &[], middleware)
+        self.add(method, &[], pattern, Handler::Legacy(handler), &[], middleware, &[])
     }
 
     /// Register a pattern below an owned group, without retaining a group borrow.
     pub fn add_group_pattern(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8],
         handler: fn(&Request) -> Result<Response, RequestError>, middleware: &[Middleware]) -> Result<(), RequestError> {
-        self.add(method, &group.prefix, pattern, Handler::Legacy(handler), &group.middleware, middleware)
+        self.add(method, &group.prefix, pattern, Handler::Legacy(handler), &group.middleware, middleware, &[])
     }
 
     /// Register an owned handler with one fresh value store per matched dispatch.
     pub fn add_pattern_with_context<F>(&mut self, method: &[u8], pattern: &[u8], handler: F,
         pre: &[ContextMiddleware]) -> Result<(), RequestError>
     where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
-        self.add(method, &[], pattern, Handler::Context(Box::new(handler), pre.to_vec()), &[], &[])
+        self.add_pattern_with_layers(method, pattern, handler, &[], &[], pre)
     }
 
     /// Group middleware runs before contextual pre-handlers.
     pub fn add_group_pattern_with_context<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8],
         handler: F, pre: &[ContextMiddleware]) -> Result<(), RequestError>
     where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
-        self.add(method, &group.prefix, pattern, Handler::Context(Box::new(handler), pre.to_vec()), &group.middleware, &[])
+        self.add_group_pattern_with_layers(group, method, pattern, handler, &[], &[], pre)
     }
 
-    fn add(&mut self, method: &[u8], prefix: &[u8], pattern: &[u8], handler: Handler, group: &[Middleware], local: &[Middleware]) -> Result<(), RequestError> {
+    /// Route-local legacy callbacks precede layers; contextual pre-handlers run last.
+    pub fn add_pattern_with_layers<F>(&mut self, method: &[u8], pattern: &[u8], handler: F,
+        local: &[Middleware], layers: &[ContextLayer], pre: &[ContextMiddleware]) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.add(method, &[], pattern, Handler::Context(Box::new(handler), pre.to_vec()), &[], local, layers)
+    }
+
+    /// Register a contextual handler below a group with route-local legacy callbacks and layers.
+    pub fn add_group_pattern_with_layers<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8], handler: F,
+        local: &[Middleware], layers: &[ContextLayer], pre: &[ContextMiddleware]) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.add(method, &group.prefix, pattern, Handler::Context(Box::new(handler), pre.to_vec()), &group.middleware, local, layers)
+    }
+
+    fn add(&mut self, method: &[u8], prefix: &[u8], pattern: &[u8], handler: Handler,
+        group: &[Step], local: &[Middleware], layers: &[ContextLayer]) -> Result<(), RequestError> {
         let path = compose_path(prefix, pattern)?;
         if method.len() > key_limit() - path.len() || !protocol::routed_method(method) {
             return Err("invalid route method or key length");
@@ -258,9 +375,9 @@ impl RouterBuilder {
         if self.entries.iter().any(|e| e.method.as_slice() == method && same_shape(&segments, &e.segments)) {
             return Err("duplicate route shape");
         }
-        let mut middleware = self.middleware.as_slice().to_vec();
-        middleware.extend_from_slice(group);
-        middleware.extend_from_slice(local);
+        let mut middleware = group.to_vec();
+        append_legacy(&mut middleware, local);
+        append_layers(&mut middleware, layers);
         self.entries.push(Entry { method: method.to_vec(), segments, middleware, handler });
         Ok(())
     }
@@ -276,16 +393,36 @@ impl RouterBuilder {
             size += method.len();
             if size > ALLOW_LIMIT { return Err("router method list too long"); }
         }
-        Ok(Router { entries: self.entries })
+        append_layers(&mut self.middleware, &self.global_layers);
+        Ok(Router { entries: self.entries, global: self.middleware, policies: self.policies })
     }
 }
 
 /// Immutable, reusable flat route table.
 pub struct Router {
     entries: Vec<Entry>,
+    global: Vec<Step>,
+    policies: ErrorHandlers,
+}
+
+fn finish_policy(stock: Response, draft: Response, accepted: Option<()>, limit: usize) -> Result<Response, ApplicationError> {
+    if accepted.is_none() { Ok(stock) }
+    else if draft.valid_policy_draft(&stock, limit) { Ok(draft) }
+    else { Err(ApplicationError::Internal) }
 }
 
 impl Router {
+    fn error(&self, request: &Request, class: ErrorClass, limit: usize) -> Result<Response, ApplicationError> {
+        let stock = match &class {
+            ErrorClass::Legacy => protocol::error_draft(&ApplicationError::Internal),
+            ErrorClass::Typed(error) => protocol::error_draft(error),
+        };
+        let Some(policy) = self.policies.on_error else { return Ok(stock); };
+        let mut draft = stock.copy_draft();
+        let accepted = policy(request, class, &mut draft);
+        finish_policy(stock, draft, accepted, limit)
+    }
+
     pub(super) fn dispatch(&self, request: &mut Request, response_limit: usize) -> Result<Response, ApplicationError> {
         let mut winner: Option<&Entry> = None;
         for entry in &self.entries {
@@ -297,7 +434,10 @@ impl Router {
             let mut captures = Vec::new();
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
-            return invoke(&entry.middleware, &entry.handler, request, response_limit);
+            return match entry.run(&self.global, request) {
+                Ok(draft) => draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal),
+                Err(class) => self.error(request, class, response_limit),
+            };
         }
         let mut allow = Vec::new();
         let mut last: &[u8] = &[];
@@ -308,7 +448,15 @@ impl Router {
                 allow.extend_from_slice(last);
             }
         }
-        if allow.is_empty() { not_found() } else { Ok(Response::method_not_allowed(allow)) }
+        let (stock, policy) = if allow.is_empty() {
+            (not_found()?, self.policies.not_found)
+        } else {
+            (Response::method_not_allowed(allow), self.policies.method_not_allowed)
+        };
+        let Some(policy) = policy else { return Ok(stock); };
+        let mut draft = stock.copy_draft();
+        let accepted = policy(request, &mut draft);
+        finish_policy(stock, draft, accepted, response_limit)
     }
 }
 

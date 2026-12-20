@@ -1,17 +1,21 @@
 #![dialect(Rust)]
 
-use fang::{ApplicationError, Request, RequestError, RequestValues, RequestValuesError, Response,
+use fang::{ApplicationError, ContextLayer, ErrorClass, ErrorHandlers, Request, RequestError, RequestValues, RequestValuesError, Response,
     Route, RouteGroup, Router, RouterBuilder, Server, ServerConfig, Status};
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
 const OK: &[u8] = b"200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
 const INTERNAL: &[u8] = b"500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n";
+const INTERNAL_HEAD: &[u8] = b"500 Internal Server Error\r\nConnection: close\r\n\r\n";
 static DROPS: AtomicUsize = AtomicUsize::new(0);
 static REJECTED_DROPS: AtomicUsize = AtomicUsize::new(0);
+static REQUEST_DROP_BASE: AtomicUsize = AtomicUsize::new(0);
+static POLICY_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ERROR_POLICY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 struct Stage(Vec<u8>);
 impl Drop for Stage {
@@ -149,6 +153,17 @@ fn capacity(_: &Request, values: &mut RequestValues) -> Result<Response, Applica
 }
 
 fn caps(router: &Router) -> io::Result<()> {
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"GET /private-target HTTP/1.0\r\n\r\n", INTERNAL),
+        (b"GET /private-target?early HTTP/1.0\r\n\r\n", INTERNAL),
+        (b"GET /private-target?bad HTTP/1.0\r\n\r\n",
+            b"400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n"),
+    ];
+    capped_cases(router, cases)
+}
+
+fn capped_cases(router: &Router, cases: &[(&[u8], &[u8])]) -> io::Result<()> {
+    let policies_before = ERROR_POLICY_CALLS.load(Ordering::SeqCst);
     let mut config = ServerConfig::default();
     config.response_body_limit = 1;
     let server = Server::bind("127.0.0.1:0", config)?;
@@ -156,18 +171,17 @@ fn caps(router: &Router) -> io::Result<()> {
     let stop = AtomicBool::new(false);
     thread::scope(|scope| -> io::Result<()> {
         let client = scope.spawn(|| -> io::Result<()> {
-            let cases: &[(&[u8], &[u8])] = &[
-                (b"GET /private-target HTTP/1.0\r\n\r\n", INTERNAL),
-                (b"GET /private-target?early HTTP/1.0\r\n\r\n", INTERNAL),
-                (b"GET /private-target?bad HTTP/1.0\r\n\r\n",
-                    b"400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n"),
-            ];
             let result = (|| -> io::Result<()> {
                 for &(input, tail) in cases {
+                    INDEX.store(0, Ordering::SeqCst);
                     let mut stream = TcpStream::connect(address)?;
                     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                     stream.write_all(input)?;
                     receive(&mut stream, b"HTTP/1.0", tail)?;
+                    if input == b"GET /outer/inner/private-target?grow HTTP/1.0\r\n\r\n"
+                        || input == b"HEAD /outer/inner/private-target?grow HTTP/1.0\r\n\r\n" {
+                        assert_eq!(INDEX.load(Ordering::SeqCst), trace(b"grow").len());
+                    }
                 }
                 Ok(())
             })();
@@ -177,7 +191,264 @@ fn caps(router: &Router) -> io::Result<()> {
         let served = server.run_with_router(router, &stop);
         client.join().unwrap()?;
         served
-    })
+    })?;
+    assert_eq!(ERROR_POLICY_CALLS.load(Ordering::SeqCst), policies_before);
+    Ok(())
+}
+
+static INDEX: AtomicUsize = AtomicUsize::new(0);
+
+fn trace(query: &[u8]) -> &'static [u8] {
+    if query == b"early" { return b"GabOcd4321"; }
+    if query == b"pre" { return b"GabOcd"; }
+    if query == b"legacy-pre" { return b"GabOcdI"; }
+    if query == b"handler" { return b"GabOcdIefRghTH"; }
+    if query == b"post" { return b"GabOcdIefRghTH87"; }
+    if query == b"legacy" { return b"GabOcdIefRL"; }
+    if query == b"normal" || query == b"grow" { return b"GabOcdIefRghTH87654321"; }
+    panic!("unexpected callback on a miss")
+}
+
+fn mark(req: &Request, tag: u8) {
+    let index = INDEX.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(trace(req.raw_query().unwrap())[index], tag);
+    assert_eq!(req.param(b"id").unwrap(), b"private-target");
+    assert!(req.param(b"loser").is_none());
+}
+
+macro_rules! legacy_stage {
+    ($name:ident, $tag:expr) => {
+        fn $name(req: &Request) -> Result<Option<Response>, RequestError> {
+            if $tag == b'G' { REQUEST_DROP_BASE.store(DROPS.load(Ordering::SeqCst), Ordering::SeqCst); }
+            mark(req, $tag);
+            if $tag == b'I' && req.raw_query().unwrap() == b"legacy-pre" { return Err("private-diagnostic"); }
+            Ok(None)
+        }
+    };
+}
+legacy_stage!(wide, b'G');
+legacy_stage!(outer, b'O');
+legacy_stage!(inner, b'I');
+legacy_stage!(local, b'R');
+
+fn layer_pre(req: &Request, values: &mut RequestValues, tag: u8) -> Result<Option<Response>, ApplicationError> {
+    mark(req, tag);
+    if tag == b'a' {
+        assert!(values.get::<Stage>().is_none());
+        values.insert(Stage(Vec::new())).unwrap();
+    }
+    values.get_mut::<Stage>().unwrap().0.push(tag);
+    if tag == b'd' {
+        if req.raw_query().unwrap() == b"early" { return Ok(Some(text(b"early"))); }
+        if req.raw_query().unwrap() == b"pre" { return Err(ApplicationError::BadRequest); }
+    }
+    Ok(None)
+}
+
+fn layer_post(req: &Request, values: &mut RequestValues, draft: &mut Response, tag: u8) -> Result<(), ApplicationError> {
+    mark(req, tag);
+    let stage = &mut values.get_mut::<Stage>().unwrap().0;
+    stage.push(tag);
+    draft.set_body(stage.as_slice().to_vec()).unwrap();
+    if tag == b'7' {
+        if req.raw_query().unwrap() == b"post" {
+            draft.add_header(b"X-Private", b"private-metadata").unwrap();
+            return Err(ApplicationError::Internal);
+        }
+        if req.raw_query().unwrap() == b"grow" {
+            draft.add_header(b"X-Private", b"private-metadata").unwrap();
+        }
+    }
+    Ok(())
+}
+
+macro_rules! layer {
+    ($name:ident, $pre:ident, $post:ident, $open:expr, $close:expr) => {
+        fn $pre(req: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+            layer_pre(req, values, $open)
+        }
+        fn $post(req: &Request, values: &mut RequestValues, draft: &mut Response) -> Result<(), ApplicationError> {
+            layer_post(req, values, draft, $close)
+        }
+        fn $name() -> ContextLayer { ContextLayer { pre: Some($pre), post: Some($post) } }
+    };
+}
+layer!(a, pre_a, post_a, b'a', b'1');
+layer!(b, pre_b, post_b, b'b', b'2');
+layer!(c, pre_c, post_c, b'c', b'3');
+layer!(d, pre_d, post_d, b'd', b'4');
+layer!(e, pre_e, post_e, b'e', b'5');
+layer!(f, pre_f, post_f, b'f', b'6');
+layer!(g, pre_g, post_g, b'g', b'7');
+layer!(h, pre_h, post_h, b'h', b'8');
+
+fn tail(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    mark(req, b'T');
+    Ok(None)
+}
+
+fn scoped_handler(req: &Request, values: &mut RequestValues) -> Result<Response, ApplicationError> {
+    mark(req, b'H');
+    assert_eq!(values.get::<Stage>().unwrap().0.as_slice(), b"abcdefgh");
+    if req.raw_query().unwrap() == b"handler" { return Err(ApplicationError::NotFound); }
+    if req.raw_query().unwrap() == b"grow" { return Ok(text(b"x")); }
+    Ok(text(b"private-draft"))
+}
+
+fn scoped_legacy(req: &Request) -> Result<Response, RequestError> {
+    mark(req, b'L');
+    Err("private-diagnostic")
+}
+
+fn miss(req: &Request, draft: &mut Response) -> Option<()> {
+    POLICY_CALLS.fetch_add(1, Ordering::SeqCst);
+    assert!(req.param(b"id").is_none() && req.param(b"loser").is_none());
+    draft.add_header(b"X-Policy", b"miss").unwrap();
+    let query = req.raw_query().unwrap();
+    if query == b"decline" { return None; }
+    if query == b"status" { *draft = text(b"private-draft"); }
+    else if query == b"allow" { draft.add_header(b"aLLoW", b"private-metadata").unwrap(); }
+    else if query == b"large" { draft.set_body(b"xx".to_vec()).unwrap(); }
+    else { draft.set_body(b"m".to_vec()).unwrap(); }
+    Some(())
+}
+
+fn method_miss(req: &Request, draft: &mut Response) -> Option<()> {
+    POLICY_CALLS.fetch_add(1, Ordering::SeqCst);
+    assert!(req.param(b"id").is_none() && req.param(b"loser").is_none());
+    assert!(draft.add_header(b"allow", b"private-metadata").is_err());
+    draft.add_header(b"X-Policy", b"method").unwrap();
+    draft.set_body(b"m".to_vec()).unwrap();
+    Some(())
+}
+
+fn app_error(req: &Request, class: ErrorClass, draft: &mut Response) -> Option<()> {
+    POLICY_CALLS.fetch_add(1, Ordering::SeqCst);
+    ERROR_POLICY_CALLS.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(DROPS.load(Ordering::SeqCst), REQUEST_DROP_BASE.load(Ordering::SeqCst) + 1);
+    let name: &[u8] = match class {
+        ErrorClass::Legacy => b"legacy",
+        ErrorClass::Typed(ApplicationError::BadRequest) => b"bad",
+        ErrorClass::Typed(ApplicationError::NotFound) => b"missing",
+        ErrorClass::Typed(ApplicationError::Internal) => b"post",
+    };
+    assert!(req.param(b"id").is_some());
+    draft.add_header(b"X-Error", name).unwrap();
+    draft.set_body(b"e".to_vec()).unwrap();
+    Some(())
+}
+
+fn scoped_router(custom: bool) -> Router {
+    let mut builder = RouterBuilder::new(&[wide]);
+    let outside = RouteGroup::new(b"/outer", &[outer]).unwrap().with_layers(&[c(), d()]);
+    let inside = outside.nested(b"/inner", &[inner]).unwrap().with_layers(&[e(), f()]);
+    let methods: &[&[u8]] = &[b"GET", b"HEAD"];
+    for &method in methods {
+        builder.add_group_pattern_with_layers(&inside, method, b"/:id", scoped_handler, &[local],
+            &[g(), h()], &[tail]).unwrap();
+        builder.add_group_pattern(&inside, method, b"/legacy/:id", scoped_legacy, &[local]).unwrap();
+        builder.add_pattern(method, b"/outer/*loser", legacy, &[]).unwrap();
+    }
+    builder.add_pattern(b"POST", b"/only/:id", legacy, &[]).unwrap();
+    builder.add_pattern(b"POST", b"/only/*loser", legacy, &[]).unwrap();
+    builder.add_pattern(b"DELETE", b"/only/:id", legacy, &[]).unwrap();
+    builder.set_global_layers(&[a(), b()]);
+    if custom {
+        builder.set_error_handlers(ErrorHandlers { not_found: Some(miss), method_not_allowed: Some(method_miss),
+            on_error: Some(app_error) });
+    }
+    builder.build().unwrap()
+}
+
+fn wire_case(router: &Router, method: &[u8], version: &[u8], path: &[u8], query: &[u8],
+    status: &[u8], fields: &[u8], body: &[u8], matched: bool) -> io::Result<()> {
+    let mut input = method.to_vec();
+    input.push(b' ');
+    input.extend_from_slice(path);
+    input.push(b'?');
+    input.extend_from_slice(query);
+    input.push(b' ');
+    input.extend_from_slice(version);
+    input.extend_from_slice(b"\r\nHost:test\r\nContent-Length:12\r\n\r\nprivate-body");
+    let mut expected = status.to_vec();
+    expected.extend_from_slice(b"\r\nConnection: close\r\n");
+    expected.extend_from_slice(fields);
+    if method != b"HEAD" {
+        expected.extend_from_slice(b"Content-Length: ");
+        expected.extend_from_slice(body.len().to_string().as_bytes());
+        expected.extend_from_slice(b"\r\n");
+    }
+    expected.extend_from_slice(b"\r\n");
+    if method != b"HEAD" { expected.extend_from_slice(body); }
+    INDEX.store(0, Ordering::SeqCst);
+    check(&Table::Compiled(router), &input, version, &expected, if matched { 1 } else { 0 })?;
+    assert_eq!(INDEX.load(Ordering::SeqCst), if matched { trace(query).len() } else { 0 });
+    Ok(())
+}
+
+fn policy_matrix(router: &Router, custom: bool) -> io::Result<()> {
+    let path = b"/outer/inner/private-target";
+    let versions: &[&[u8]] = &[b"HTTP/1.0", b"HTTP/1.1"];
+    let methods: &[&[u8]] = &[b"GET", b"HEAD"];
+    let cases: &[(&[u8], &[u8], &[u8], &[u8])] = &[
+        (b"pre", b"400 Bad Request", b"Bad Request\n", b"X-Error: bad\r\n"),
+        (b"handler", b"404 Not Found", b"Not Found\n", b"X-Error: missing\r\n"),
+        (b"post", b"500 Internal Server Error", b"Internal Server Error\n", b"X-Error: post\r\n"),
+        (b"legacy-pre", b"500 Internal Server Error", b"Internal Server Error\n", b"X-Error: legacy\r\n"),
+        (b"legacy", b"500 Internal Server Error", b"Internal Server Error\n", b"X-Error: legacy\r\n"),
+    ];
+    for &version in versions {
+        for &method in methods {
+            for &(query, status, body, field) in cases {
+                let target: &[u8] = if query == b"legacy" { b"/outer/inner/legacy/private-target" } else { path };
+                wire_case(router, method, version, target, query, status, if custom { field } else { b"" },
+                    if custom { b"e" } else { body }, true)?;
+            }
+            wire_case(router, method, version, b"/private-target", b"miss", b"404 Not Found",
+                if custom { b"X-Policy: miss\r\n" } else { b"" }, if custom { b"m" } else { b"Not Found\n" }, false)?;
+            wire_case(router, method, version, b"/only/private-target", b"miss", b"405 Method Not Allowed",
+                if custom { b"Allow: DELETE, POST\r\nX-Policy: method\r\n" } else { b"Allow: DELETE, POST\r\n" },
+                if custom { b"m" } else { b"Method Not Allowed\n" }, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn scoped_cases() -> io::Result<()> {
+    let router = scoped_router(true);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.write_all(b"GET /private-target HTTP/1.0\r\nContent-Length:12\r\n\r\npartial")?;
+    client.shutdown(Shutdown::Write)?;
+    fang::serve_one_with_router(&listener, &router)?;
+    let mut received = Vec::new();
+    client.read_to_end(&mut received)?;
+    assert!(received.is_empty());
+    policy_matrix(&scoped_router(false), false)?;
+    policy_matrix(&router, true)?;
+    let path = b"/outer/inner/private-target";
+    wire_case(&router, b"GET", b"HTTP/1.1", path, b"normal", b"200 OK", b"", b"abcdefgh87654321", true)?;
+    wire_case(&router, b"GET", b"HTTP/1.1", path, b"early", b"200 OK", b"", b"abcd4321", true)?;
+    wire_case(&router, b"GET", b"HTTP/1.0", b"/private-target", b"decline", b"404 Not Found", b"", b"Not Found\n", false)?;
+    let invalid: &[&[u8]] = &[b"status", b"allow"];
+    for &query in invalid {
+        wire_case(&router, b"GET", b"HTTP/1.1", b"/private-target", query, b"500 Internal Server Error",
+            b"", b"Internal Server Error\n", false)?;
+    }
+    let policies_before_rejection = POLICY_CALLS.load(Ordering::SeqCst);
+    check(&Table::Compiled(&router), b"GET /private-target HTTP/1.1\r\n\r\n", b"HTTP/1.0",
+        b"400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n", 0)?;
+    check(&Table::Compiled(&router), b"HEAD /private-target HTTP/1.1\r\nHost:test\r\nContent-Length:65537\r\n\r\n",
+        b"HTTP/1.0", b"413 Content Too Large\r\nConnection: close\r\n\r\n", 0)?;
+    assert_eq!(POLICY_CALLS.load(Ordering::SeqCst), policies_before_rejection);
+    capped_cases(&router, &[
+        (b"GET /private-target?miss HTTP/1.0\r\n\r\n", b"404 Not Found\r\nConnection: close\r\nX-Policy: miss\r\nContent-Length: 1\r\n\r\nm"),
+        (b"GET /private-target?large HTTP/1.0\r\n\r\n", INTERNAL),
+        (b"HEAD /private-target?large HTTP/1.0\r\n\r\n", b"500 Internal Server Error\r\nConnection: close\r\n\r\n"),
+        (b"GET /outer/inner/private-target?grow HTTP/1.0\r\n\r\n", INTERNAL),
+        (b"HEAD /outer/inner/private-target?grow HTTP/1.0\r\n\r\n", INTERNAL_HEAD),
+    ])
 }
 
 fn main() -> io::Result<()> {
@@ -212,5 +483,6 @@ fn main() -> io::Result<()> {
         check(table, b"GET /private-target HTTP/1.1\r\n\r\n", b"HTTP/1.0",
             b"400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n", 0)?;
     }
-    caps(&router)
+    caps(&router)?;
+    scoped_cases()
 }
