@@ -160,19 +160,25 @@ fn exchange_message<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, 
         Progress::TooLarge(is_head) => protocol::too_large(is_head),
         Progress::More => return None,
     }?;
-    write_response(stream, &wire, config)?;
-    Some(reuse)
+    let write_start = Instant::try_now().ok()?;
+    write_response(stream, &wire, reuse, || remaining(write_start, config.write_timeout, config.write_timeout))
 }
 
 // Send FIN after the complete response, before closing with unread input.
 // Never interpret discarded bytes or let a non-closing peer retain the worker.
 fn staged_close(stream: &mut TcpStream, config: &ServerConfig, scratch: &mut [u8]) -> Option<()> {
+    staged_close_with_clock(stream, config, scratch, || Instant::try_now().ok())
+}
+
+fn staged_close_with_clock<F: FnMut() -> Option<Instant>>(stream: &mut TcpStream, config: &ServerConfig,
+    scratch: &mut [u8], mut now: F) -> Option<()> {
     stream.shutdown(Shutdown::Write).ok()?;
-    let start = Instant::try_now().ok()?;
+    let start = now()?;
     let budget = config.idle_timeout.min(Duration::from_millis(CLOSE_DRAIN_MILLIS));
     let mut left = CLOSE_DRAIN_BYTES;
     while left != 0 {
-        let Some(timeout) = remaining(start, budget, budget) else { break };
+        let elapsed = now()?.checked_duration_since(start)?;
+        let Some(timeout) = budget_left(elapsed, budget, budget) else { break };
         stream.set_read_timeout(Some(timeout)).ok()?;
         let size = scratch.len().min(left);
         match stream.read(&mut scratch[..size]) {
@@ -183,17 +189,37 @@ fn staged_close(stream: &mut TcpStream, config: &ServerConfig, scratch: &mut [u8
     Some(())
 }
 
-fn write_response(stream: &mut TcpStream, wire: &[u8], config: &ServerConfig) -> Option<()> {
-    let write_start = Instant::try_now().ok()?;
+// None means incomplete. A full but late write still requires staged close,
+// even if this was the first response and the head advertised persistence.
+fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,
+    mut budget: F) -> Option<bool> {
     let mut offset = 0;
     while offset < wire.len() {
-        stream.set_write_timeout(Some(remaining(write_start, config.write_timeout, config.write_timeout)?)).ok()?;
+        stream.set_write_timeout(Some(budget()?)).ok()?;
         let n = stream.write(&wire[offset..]).ok()?;
         if n == 0 { return None; }
         offset += n;
-        remaining(write_start, config.write_timeout, config.write_timeout)?;
     }
-    Some(())
+    let on_time = budget().is_some();
+    Some(reuse && on_time)
+}
+
+#[test]
+fn complete_but_late_write_is_terminal_not_incomplete() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    let timeout = Duration::from_secs(2);
+    client.set_read_timeout(Some(timeout)).unwrap();
+    assert_eq!(write_response(&mut stream, b"x", true, || None), None);
+    let mut before_write = true;
+    assert_eq!(write_response(&mut stream, b"y", true, || {
+        if before_write { before_write = false; Some(timeout) } else { None }
+    }), Some(false));
+    drop(stream);
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    assert_eq!(wire.as_slice(), b"y");
 }
 
 #[test]
@@ -303,6 +329,32 @@ fn held_open_peer_cannot_extend_terminal_drain() {
 }
 
 #[test]
+fn terminal_drain_progress_does_not_restart_total_budget() {
+    let config = ServerConfig::default();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    client.set_write_timeout(Some(config.write_timeout)).unwrap();
+    let base = Instant::now();
+    let mut ticks: u8 = 0;
+    staged_close_with_clock(&mut stream, &config, &mut [0; 1], || {
+        let tick = ticks;
+        ticks += 1;
+        assert!(tick <= 4, "drain continued past total deadline");
+        // A byte arrives every 25 ms of virtual monotonic time. The fourth
+        // byte is ready, not idle, at exactly the total 100 ms boundary.
+        if tick != 0 { client.write_all(&[tick]).unwrap(); }
+        base.checked_add(Duration::from_millis(u64::from(tick) * 25))
+    }).unwrap();
+    assert_eq!(ticks, 5);
+    client.shutdown(Shutdown::Write).unwrap();
+    stream.set_read_timeout(Some(config.read_timeout)).unwrap();
+    let mut unread = Vec::new();
+    stream.read_to_end(&mut unread).unwrap();
+    assert_eq!(unread.as_slice(), &[4]);
+}
+
+#[test]
 fn held_open_pipeline_stops_discard_at_exact_byte_ceiling() {
     let config = ServerConfig::default();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -379,47 +431,44 @@ fn stopped_idle_worker_does_not_start_a_followup_head_or_body_read() {
 }
 
 #[test]
-fn closed_admission_before_followup_refill_does_not_wait_for_remaining_bytes() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let fragments: &[&[u8]] = &[b"GET /never HT", b"POST /never HTTP/1.1\r\nHost:x\r\nContent-Length: 2\r\n\r\nx"];
-    for &partial in fragments {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (stream, _) = listener.accept().unwrap();
-        let witness = stream.try_clone().unwrap();
-        let config = ServerConfig::default();
-        witness.set_read_timeout(Some(config.read_timeout)).unwrap();
-        client.set_write_timeout(Some(config.write_timeout)).unwrap();
-        client.set_read_timeout(Some(config.read_timeout)).unwrap();
-        client.write_all(b"GET / HTTP/1.1\r\nHost:x\r\n\r\n").unwrap();
-        let checks = AtomicUsize::new(0);
-        let routes = [
-            Route::new(b"GET", b"/never", |_| panic!("dispatched incomplete head")).unwrap(),
-            Route::new(b"POST", b"/never", |_| panic!("dispatched incomplete body")).unwrap(),
-        ];
-        let start = Instant::now();
-        let _ = exchange_bounded(stream, start, &Service::Exact(&routes, &[]), &config, 2, || {
-            match checks.fetch_add(1, Ordering::AcqRel) {
-                0 => true, // response allows reuse
-                1 => {
-                    // Rendezvous before idle receive: the complete fragment
-                    // is queued in one write before the follow-up starts.
-                    let mut writer = &client;
-                    writer.write_all(partial).unwrap();
-                    let mut queued = vec![0; partial.len()];
-                    assert_eq!(witness.peek(&mut queued).unwrap(), partial.len());
-                    true
-                }
-                2 => true, // post-idle gate succeeds
-                _ => false, // refused immediately before head refill or body read
-            }
-        });
-        assert_eq!(checks.load(Ordering::Acquire), 4);
-        assert!(start.elapsed() < Duration::from_secs(2));
-        let mut wire = Vec::new();
-        client.read_to_end(&mut wire).unwrap();
-        assert_eq!(wire.as_slice(), b"HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\n\r\nNot Found\n");
-    }
+fn closed_admission_before_followup_head_refill_leaves_head_suffix_unread() {
+    check_cancelled_refill(b"GET /never HT", b"TP/1.1\r\nHost:x\r\n\r\n");
+}
+
+#[test]
+fn closed_admission_before_followup_body_read_leaves_body_suffix_unread() {
+    check_cancelled_refill(b"POST /never HTTP/1.1\r\nHost:x\r\nContent-Length: 2\r\n\r\nx", b"y");
+}
+
+#[cfg(test)]
+fn check_cancelled_refill(seed: &[u8], suffix: &[u8]) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    let config = ServerConfig::default();
+    stream.set_read_timeout(Some(config.read_timeout)).unwrap();
+    client.set_write_timeout(Some(config.write_timeout)).unwrap();
+    client.write_all(suffix).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    // Seed exactly the bytes available after the idle receive; segmentation
+    // cannot turn the complete head of the body case into a partial head.
+    let mut input = Input { bytes: [0; 1024], next: 0, end: seed.len() };
+    for i in 0..seed.len() { input.bytes[i] = seed[i]; }
+    let entered = AtomicBool::new(false);
+    let routes = [
+        Route::new(b"GET", b"/never", |_| panic!("dispatched after cancellation")).unwrap(),
+        Route::new(b"POST", b"/never", |_| panic!("dispatched after cancellation")).unwrap(),
+    ];
+    let result = exchange_message(&mut stream, &mut input, Instant::now(), &Service::Exact(&routes, &[]),
+        &config, true, true, &|| !entered.swap(true, Ordering::AcqRel));
+    assert!(result.is_none());
+    assert_eq!(input.next, seed.len());
+    // A missing gate consumes the suffix even if the pre-dispatch gate
+    // subsequently rejects the message. EOF makes this witness deterministic.
+    let mut unread = Vec::new();
+    stream.read_to_end(&mut unread).unwrap();
+    assert_eq!(unread.as_slice(), suffix);
 }
 
 #[test]
