@@ -1,0 +1,37 @@
+/*
+ * Fang visual identity: a venom-green accent on green-tinted neutrals.
+ * Only Starlight custom properties are overridden; layout, components, and
+ * built-in light/dark/auto behavior stay stock. Lightness values match
+ * Starlight's defaults so text contrast is preserved in both themes.
+ */
+
+:root,
+::backdrop {
+  /* Dark mode accent: links and highlights use accent-high on dark backgrounds. */
+  --sl-color-accent-low: #064e3b;
+  --sl-color-accent: #10b981;
+  --sl-color-accent-high: #6ee7b7;
+
+  /* Green-tinted dark neutrals. */
+  --sl-color-gray-1: hsl(160, 20%, 94%);
+  --sl-color-gray-2: hsl(160, 6%, 77%);
+  --sl-color-gray-3: hsl(160, 6%, 56%);
+  --sl-color-gray-4: hsl(160, 7%, 36%);
+  --sl-color-gray-5: hsl(160, 10%, 23%);
+  --sl-color-gray-6: hsl(160, 14%, 16%);
+  --sl-color-black: hsl(160, 16%, 9%);
+  --sl-color-backdrop-overlay: hsla(160, 16%, 9%, 0.66);
+}
+
+:root[data-theme='light'],
+[data-theme='light'] ::backdrop {
+  /* Light mode accent: #047857 on white keeps >= 4.5:1 for link text (WCAG AA). */
+  --sl-color-accent-low: #d1fae5;
+  --sl-color-accent: #047857;
+  --sl-color-accent-high: #065f46;
+
+  /* Barely-there green tint on the nav and hairline neutrals. */
+  --sl-color-gray-6: hsl(160, 20%, 94%);
+  --sl-color-gray-7: hsl(160, 24%, 97%);
+  --sl-color-backdrop-overlay: hsla(160, 9%, 36%, 0.66);
+}

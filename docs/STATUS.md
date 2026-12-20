@@ -107,7 +107,7 @@ The [project plan](../PLAN.md) defines the sequence:
 - Complete: request-scoped values and typed application errors (FANG-017); exact-head hosted checks and archive reproduction passed.
 - Complete: scoped middleware and configurable error policies (FANG-018); exact-head hosted checks and archive reproduction passed. Planned: explicit security policies (FANG-022).
 - Complete: opt-in [persistent HTTP/1 connections](DESIGN.md#persistent-connections) with a per-connection cap and in-order pipelining (FANG-020); [PR #23 checks](https://github.com/hvckfy/Rattle-Fang/pull/23/checks) passed.
-- In progress: [bounded HTTP/1.1 chunked decoding](DESIGN.md#chunked-request-bodies) for routed requests (FANG-021). Hosted root, consumer and archive checks are pending. This change does not add streaming, trailers or additional transfer codings.
+- Complete: [bounded HTTP/1.1 chunked decoding](DESIGN.md#chunked-request-bodies) for routed requests (FANG-021); root, consumer, and extracted-archive checks passed on PR #29, merged as `6ab9f3c83c16c5710303172bb963fabdcf5ca9c2`. This change does not add streaming, trailers, or additional transfer codings.
 - Planned: streaming/SSE, files/uploads, transport evaluation, and performance baselines.
 
 See the [Gin-referenced feature-parity matrix and acceptance criteria](../PLAN.md#framework-feature-parity-matrix). Planned items are not current capabilities; they become implemented only after the required hosted checks pass.

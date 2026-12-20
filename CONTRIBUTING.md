@@ -6,6 +6,8 @@ The [documentation workflow](.github/workflows/docs.yml) runs on pull requests a
 
 The checker skips links and headings inside backtick and tilde fences at the top level, in explicitly marked blockquotes, and in a single list item with space-indented continuation lines. It also checks final newlines and trailing whitespace. It does not fetch external links, parse all Markdown syntax, or run the Rattle toolchain.
 
+The [documentation website workflow](.github/workflows/docs-site.yml) builds the Astro/Starlight site on pull requests and publishes successful builds from `master` to GitHub Pages. The site stages the Markdown sources already tracked in this repository; edit those source documents instead of maintaining a second copy under `site/`. Website dependencies are pinned separately from the Rattle toolchain.
+
 ## Prepare a change
 
 1. Select the corresponding task in [PLAN.md](PLAN.md). Confirm its scope, dependencies, and acceptance criteria before starting.

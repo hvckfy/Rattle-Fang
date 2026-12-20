@@ -1,5 +1,7 @@
 # Fang
 
+[Documentation website](https://hvckfy.github.io/Rattle-Fang/)
+
 Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle). Its verified implementation provides a bounded one-request HTTP/1 exchange, a configurable serial server, exact and compiled method/path routing, ordered pre-handler middleware, request/response metadata, bounded JSON text/string helpers, and fixed error responses. Fang is not production-ready, and its API is not stable. Rattle itself is a research preview and warns against production use.
 
 ## Current capabilities
@@ -12,7 +14,7 @@ Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropic
 - Expose bounded request bodies, request metadata, response metadata, and JSON text/string helpers.
 - Verify downstream routing, nested-group, and health examples on hosted Linux CI.
 
-Routed exchanges accept fixed-length bodies and bounded [HTTP/1.1 chunked bodies](docs/DESIGN.md#chunked-request-bodies), with a default decoded limit of 65,536 bytes. `serve_one_with_routes` and `Server::bind` still close after one request per connection. The opt-in [persistent connection policy](docs/DESIGN.md#persistent-connections) supports in-order pipelining up to a request cap. Chunked decoding awaits hosted verification.
+Routed exchanges accept fixed-length bodies and bounded [HTTP/1.1 chunked bodies](docs/DESIGN.md#chunked-request-bodies), with a default decoded limit of 65,536 bytes. `serve_one_with_routes` and `Server::bind` still close after one request per connection. The opt-in [persistent connection policy](docs/DESIGN.md#persistent-connections) supports in-order pipelining up to a request cap. The chunked decoder passed the hosted root, consumer, and extracted-archive checks in [PR #29](https://github.com/hvckfy/Rattle-Fang/pull/29/checks).
 
 FANG-014 adds an opt-in [compiled router](docs/DESIGN.md#compiled-pattern-routing-implemented-hosted-verification-passed) with raw path captures, nested group middleware and method-specific dispatch. The [group example](tests/consumer/group_example.rt) verifies these behaviors; existing exact-route callers do not need to migrate.
 

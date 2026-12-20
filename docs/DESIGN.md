@@ -4,6 +4,10 @@
 
 This document describes the implemented core exchange and planned capabilities, not a supported public API. The [project plan](../PLAN.md) defines scope and dependencies.
 
+## API reference (unstable)
+
+Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [request bodies](#chunked-request-bodies), and [server behavior](#serial-standalone-server-implemented-hosted-verification-passed). These references describe only the behavior and limits documented below.
+
 ## Purpose (Planned)
 
 Planned: build a lightweight, high-performance HTTP web framework for Rattle. Take inspiration from Gin's simplicity and developer experience without copying its internals. Design the request and response model around verified Rattle capabilities, not Rust compatibility.

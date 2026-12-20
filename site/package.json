@@ -1,0 +1,20 @@
+{
+  "name": "fang-docs-site",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Official Fang documentation website. Stages canonical repository Markdown at build time; the tracked repository documents remain the single source of truth.",
+  "scripts": {
+    "stage": "node scripts/stage-docs.mjs",
+    "dev": "node scripts/stage-docs.mjs && astro dev",
+    "build": "node scripts/stage-docs.mjs && astro build && node scripts/check-dist.mjs",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "0.43.3",
+    "astro": "7.5.2"
+  },
+  "engines": {
+    "node": "24.24.0"
+  }
+}

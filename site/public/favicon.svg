@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="fang-tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b4a37"/>
+      <stop offset="1" stop-color="#052e22"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#fang-tile)"/>
+  <g transform="scale(4)">
+    <rect x="6" y="3.5" width="20" height="3" rx="1.5" fill="#34d399"/>
+    <path d="M7 8.5 H13.5 C13.3 15 12.3 21 10.8 26.5 Q10.4 27.8 10 26.5 C8.6 21 7.4 15 7 8.5 Z" fill="#6ee7b7"/>
+    <path d="M18.5 8.5 H25 C24.6 15 23.4 21 22 26.5 Q21.6 27.8 21.2 26.5 C19.7 21 18.7 15 18.5 8.5 Z" fill="#6ee7b7"/>
+  </g>
+</svg>

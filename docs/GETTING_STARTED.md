@@ -2,6 +2,10 @@
 
 Start with the [README application](../README.md#quick-start). Its `get` handler returns UTF-8 text with a trailing newline; `run()` listens on IPv4 loopback port 8080 until the process exits or the server loop fails. The application serves connections one at a time. An idle persistent client can occupy the server until its idle timeout. To control shutdown, bind a `Server` yourself and pass `app.into_router()?` to `run_with_router` with a stop flag.
 
+## Installation
+
+Fang does not have a published package or registry entry. The verified consumer setup uses Bazel's `local_path_override` to build against a Fang checkout; see the [consumer module](../tests/consumer/MODULE.bazel) and [pinned Rattle toolchain requirements](STATUS.md#rattle-baseline). This documents checkout-based consumption, not an installable release.
+
 From `tests/consumer`, the hosted Linux job builds and exercises the exact README source:
 
 ```sh

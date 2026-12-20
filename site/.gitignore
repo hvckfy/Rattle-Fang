@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# Generated Astro types
+.astro/
+
+# Canonical documentation staged by scripts/stage-docs.mjs; never commit it.
+src/content/docs/
+
+# Logs
+npm-debug.log*
+
+# Environment variables
+.env
+.env.production
+
+# macOS-specific files
+.DS_Store

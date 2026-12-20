@@ -2,6 +2,8 @@
 
 The bounded HTTP exchange, routing, middleware, and one-shot example are verified. The project is experimental, has no stable API or installable package, and is not production-ready. These documents describe what the repository contains and what work is Planned.
 
+The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) presents these repository documents. It does not maintain a separate copy of their Markdown.
+
 ## Index
 
 | Document | Contents |
