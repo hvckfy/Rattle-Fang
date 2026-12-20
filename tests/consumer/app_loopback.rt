@@ -1,0 +1,100 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ContextLayer, Request, RequestValues, Response, RouteGroup, Router};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+struct Stage(u8);
+
+fn seed(req: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    assert!(req.path() != b"/missing" && req.method() != b"TRACE");
+    assert!(values.get::<Stage>().is_none());
+    values.insert(Stage(1)).unwrap();
+    Ok(None)
+}
+
+fn gate(req: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    let stage = values.get_mut::<Stage>().unwrap();
+    assert_eq!(stage.0, 1);
+    stage.0 = 2;
+    let query = req.raw_query().unwrap_or(b"");
+    if query == b"early" { return Ok(Some(Response::no_content())); }
+    if query == b"error" { return Err(ApplicationError::Internal); }
+    Ok(None)
+}
+
+fn finalize(_: &Request, values: &mut RequestValues, res: &mut Response) -> Result<(), ApplicationError> {
+    assert_eq!(values.get::<Stage>().unwrap().0, 2);
+    res.add_header(b"X-Final", b"yes").map_err(|_| ApplicationError::Internal)
+}
+
+fn handler(req: &Request, values: &mut RequestValues) -> Result<Response, ApplicationError> {
+    assert!(req.raw_query().is_none());
+    assert_eq!(values.get::<Stage>().unwrap().0, 2);
+    if req.path().starts_with(b"/api/") { assert_eq!(req.param(b"id"), Some(&b"42"[..])); }
+    Response::text("ok")
+}
+
+fn check(router: &Router, input: &[u8], expected: &[u8]) -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_write_timeout(Some(Duration::from_secs(5)))?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.write_all(input)?;
+    fang::serve_one_with_router(&listener, router)?;
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire)?;
+    assert_eq!(wire.as_slice(), expected);
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/get", handler)?;
+    app.post(b"/post", handler)?;
+    app.put(b"/put", handler)?;
+    app.patch(b"/patch", handler)?;
+    app.delete(b"/delete", handler)?;
+    app.head(b"/head", handler)?;
+    app.options(b"/options", handler)?;
+    app.route(b"CHECK", b"/custom", handler)?;
+    let group = RouteGroup::new(b"/api", &[]).unwrap().nested(b"/v1", &[]).unwrap();
+    app.route_in(&group, b"GET", b"/:id", handler)?;
+    assert_eq!(app.get(b"/get", handler).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(app.route(b"CONNECT", b"/", handler).is_err());
+    app.use_middleware(seed);
+    app.layer(ContextLayer { pre: Some(gate), post: Some(finalize) });
+    let router = app.into_router()?;
+    let cases: &[&[u8]] = &[b"GET /get", b"POST /post", b"PUT /put", b"PATCH /patch", b"DELETE /delete",
+        b"OPTIONS /options", b"CHECK /custom", b"GET /api/v1/42"];
+    for &prefix in cases {
+        let mut input = prefix.to_vec();
+        input.extend_from_slice(b" HTTP/1.0\r\n\r\n");
+        check(&router, &input, b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nX-Final: yes\r\nContent-Length: 2\r\n\r\nok")?;
+    }
+    check(&router, b"HEAD /head HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nX-Final: yes\r\n\r\n")?;
+    check(&router, b"GET /get?early HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 204 No Content\r\nConnection: close\r\nX-Final: yes\r\n\r\n")?;
+    check(&router, b"GET /get?error HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n")?;
+    check(&router, b"TRACE /get HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 405 Method Not Allowed\r\nConnection: close\r\nAllow: GET\r\nContent-Length: 19\r\n\r\nMethod Not Allowed\n")?;
+    check(&router, b"GET /missing HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n")?;
+    check(&router, b"GET /get HTTP/1.1\r\n\r\n",
+        b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n")?;
+
+    let mut large = String::new();
+    for _ in 0..32768 { large.push_str("é"); }
+    assert!(Response::text(&large).is_ok());
+    large.push_str("x");
+    assert!(matches!(Response::text(&large), Err(ApplicationError::Internal)));
+    let occupied = TcpListener::bind("127.0.0.1:0")?;
+    assert_eq!(App::new().run_on(occupied.local_addr()?).unwrap_err().kind(), io::ErrorKind::AddrInUse);
+    let mut invalid = App::new();
+    for c in [b'A', b'B', b'C'] { invalid.route(&vec![c; 800], b"/", handler)?; }
+    assert_eq!(invalid.run_on(occupied.local_addr()?).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    Ok(())
+}

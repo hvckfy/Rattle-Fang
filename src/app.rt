@@ -1,0 +1,87 @@
+use crate::{ApplicationError, ContextLayer, ContextMiddleware, Request, RequestError, RequestValues,
+    Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig};
+use std::io;
+use std::net::ToSocketAddrs;
+use std::sync::atomic::AtomicBool;
+
+const REQUESTS_PER_CONNECTION: usize = 100;
+
+/// Owned setup for a compiled router. Registration errors leave earlier routes intact.
+pub struct App {
+    builder: RouterBuilder,
+}
+
+fn invalid_route(reason: RequestError) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, reason) }
+
+impl App {
+    /// Start with no routes, middleware, or open listener.
+    pub fn new() -> Self { Self { builder: RouterBuilder::new(&[]) } }
+
+    /// Register an explicit, case-sensitive method and compiled path pattern.
+    pub fn route<F>(&mut self, method: &[u8], pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.builder.add_pattern_with_context(method, pattern, handler, &[]).map_err(invalid_route)
+    }
+
+    /// Register beneath an existing group, including its inherited middleware.
+    pub fn route_in<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.builder.add_group_pattern_with_context(group, method, pattern, handler, &[]).map_err(invalid_route)
+    }
+
+    pub fn get<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"GET", pattern, handler)
+    }
+
+    pub fn post<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"POST", pattern, handler)
+    }
+
+    pub fn put<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"PUT", pattern, handler)
+    }
+
+    pub fn patch<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"PATCH", pattern, handler)
+    }
+
+    pub fn delete<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"DELETE", pattern, handler)
+    }
+
+    pub fn head<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"HEAD", pattern, handler)
+    }
+
+    pub fn options<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"OPTIONS", pattern, handler)
+    }
+
+    /// Append a pre-handler for all matched routes, including ones already registered.
+    pub fn use_middleware(&mut self, pre: ContextMiddleware) {
+        self.layer(ContextLayer { pre: Some(pre), post: None });
+    }
+
+    /// Append a router-wide layer. Entered layers finalize responses in reverse order.
+    pub fn layer(&mut self, layer: ContextLayer) { self.builder.push_global_layer(layer); }
+
+    /// Compile without binding; use the result with a separately configured Server.
+    pub fn into_router(self) -> io::Result<Router> { self.builder.build().map_err(invalid_route) }
+
+    /// Block serving on IPv4 loopback, port 8080.
+    pub fn run(self) -> io::Result<()> { self.run_on("127.0.0.1:8080") }
+
+    /// Compile before binding, then serve serially with bounded keep-alive.
+    pub fn run_on<A: ToSocketAddrs>(self, address: A) -> io::Result<()> {
+        let router = self.into_router()?;
+        let server = Server::bind_with_keep_alive(address, ServerConfig::default(), REQUESTS_PER_CONNECTION)?;
+        server.run_with_router(&router, &AtomicBool::new(false))
+    }
+}

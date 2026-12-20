@@ -66,3 +66,9 @@ jobs:
         working-directory: tests/consumer
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:standalone_server_test
+      - name: Test App registration and run the README application
+        working-directory: tests/consumer
+        run: |
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:app_loopback_test
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example
+          timeout 20s python3 -I check-app-example.py

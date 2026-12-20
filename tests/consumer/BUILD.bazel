@@ -2,6 +2,23 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 load("@rattle//tests:defs.bzl", "PANICKED", "program_test")
 
 rattle_binary(
+    name = "app_example",
+    root = "app_example.rt",
+    srcs = ["app_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+
+program_test(
+    name = "app_loopback",
+    root = "app_loopback.rt",
+    srcs = ["app_loopback.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    interpret = False,
+    loopback = True,
+)
+
+rattle_binary(
     name = "borrowed_capture",
     root = "borrowed_capture.rt",
     srcs = ["borrowed_capture.rt"],

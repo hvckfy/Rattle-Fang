@@ -150,6 +150,18 @@ pub struct Response {
 }
 
 impl Response {
+    /// Create a 200 UTF-8 text response. Check the byte cap before copying.
+    pub fn text(text: &str) -> Result<Self, ApplicationError> {
+        let bytes = text.as_bytes();
+        if bytes.len() > BODY_LIMIT { return Err(ApplicationError::Internal); }
+        let mut response = Self::new(Status::Ok, bytes.to_vec()).ok_or(ApplicationError::Internal)?;
+        response.content_type(b"text/plain; charset=utf-8").map_err(|_| ApplicationError::Internal)?;
+        Ok(response)
+    }
+
+    /// Create an empty 204 without a content type.
+    pub fn no_content() -> Self { Self::empty_headers(NO_CONTENT, Vec::new()) }
+
     /// Replace the body without changing status or headers. On rejection the draft is unchanged.
     /// Existing metadata, including a JSON content type, is not revalidated.
     pub fn set_body(&mut self, body: Vec<u8>) -> Result<(), RequestError> {

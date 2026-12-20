@@ -1,0 +1,10 @@
+#![dialect(Rust)]
+
+use fang::{App, Response};
+use std::io;
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/healthz", |_, _| Response::text("ready\n"))?;
+    app.run()
+}
