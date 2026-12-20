@@ -90,14 +90,6 @@ impl Pool {
         }
     }
 
-    fn begin_drain(&self, timeout: Duration) -> io::Result<Instant> {
-        let mut queue = self.queue.lock().unwrap();
-        let end = Instant::try_now()?.checked_add(timeout).ok_or(io::ErrorKind::InvalidInput)?;
-        queue.draining = Some(end);
-        self.ready.notify_all();
-        Ok(end)
-    }
-
     fn await_drain(&self, end: Instant) -> io::Result<()> {
         while !self.queue.lock().unwrap().jobs.is_empty() {
             let now = Instant::try_now()?;
@@ -179,7 +171,7 @@ impl Server {
     }
 }
 
-fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(mut accept: F, config: &ServerConfig,
+fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(accept: F, config: &ServerConfig,
     router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
     if limits.workers == 0 || limits.workers > 64 || limits.queue_capacity == 0
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
@@ -201,9 +193,7 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(mut accept: F, 
                 return Err(error);
             }
         }
-        let deadline = admit(&mut accept, &pool, stop, limits.queue_capacity)
-            .and_then(|_| pool.begin_drain(limits.drain_timeout));
-        drop(accept); // Close the listener before waiting for workers.
+        let deadline = admit(accept, &pool, stop, &limits);
         let result = deadline.and_then(|end| pool.await_drain(end));
         pool.close();
         result
@@ -211,26 +201,45 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(mut accept: F, 
 }
 
 fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(mut accept: F, pool: &Pool,
-    stop: &AtomicBool, capacity: usize) -> io::Result<()> {
-    while !stop.load(Ordering::Acquire) {
+    stop: &AtomicBool, limits: &ConcurrentConfig) -> io::Result<Instant> {
+    // Keep the dequeuer excluded from the nonblocking accept through an error
+    // or stop transition. Never hold this lock during the idle poll sleep.
+    let (mut queue, outcome) = loop {
+        let mut queue = pool.queue.lock().unwrap();
+        if stop.load(Ordering::Acquire) { break (queue, Ok(())); }
         match accept() {
             Ok((stream, _)) => {
-                let start = Instant::try_now()?;
-                if stop.load(Ordering::Acquire) { break; }
-                let mut queue = pool.queue.lock().unwrap();
-                if queue.jobs.len() < capacity {
+                let start = match Instant::try_now() {
+                    Ok(now) => now,
+                    Err(error) => break (queue, Err(error)),
+                };
+                if stop.load(Ordering::Acquire) { break (queue, Ok(())); }
+                if queue.jobs.len() < limits.queue_capacity {
                     queue.jobs.push_back((stream, start));
                     pool.ready.notify_one();
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::try_sleep(Duration::from_millis(POLL_MILLIS))?;
+                if stop.load(Ordering::Acquire) { break (queue, Ok(())); }
+                drop(queue);
+                if let Err(error) = thread::try_sleep(Duration::from_millis(POLL_MILLIS)) {
+                    break (pool.queue.lock().unwrap(), Err(error));
+                }
             }
             Err(error) if retry_accept(&error) => (),
-            Err(error) => return Err(error),
+            Err(error) => break (queue, Err(error)),
         }
+    };
+    let deadline = outcome.and_then(|_| Instant::try_now()?.checked_add(limits.drain_timeout)
+        .ok_or(io::ErrorKind::InvalidInput.into()));
+    if deadline.is_err() { queue.closed = true; }
+    drop(accept); // Releases the owned listener before any worker can dequeue.
+    match &deadline {
+        Ok(end) => queue.draining = Some(*end),
+        Err(_) => queue.jobs.clear(),
     }
-    Ok(())
+    pool.ready.notify_all();
+    deadline
 }
 
 fn retry_accept(error: &io::Error) -> bool {
@@ -239,6 +248,83 @@ fn retry_accept(error: &io::Error) -> bool {
     matches!(error.raw_os_error(),
         Some(ENONET | EPROTO | ENOPROTOOPT | EOPNOTSUPP | ENETDOWN
             | ENETUNREACH | ECONNABORTED | EHOSTDOWN | EHOSTUNREACH))
+}
+
+#[test]
+fn teardown_serializes_listener_release_and_queued_dispatch() {
+    use crate::{Request, RequestValues, Response, RouterBuilder, Status};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+
+    for fatal in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut active = TcpStream::connect(address).unwrap();
+        active.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        active.write_all(b"GET /held HTTP/1.0\r\n\r\n").unwrap();
+        let mut queued = TcpStream::connect(address).unwrap();
+        queued.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        queued.write_all(b"GET /queued HTTP/1.0\r\n\r\n").unwrap();
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut builder = RouterBuilder::new(&[]);
+        let started = entered.clone();
+        let gate = release.clone();
+        builder.add_pattern_with_context(b"GET", b"/held", move |_: &Request, _: &mut RequestValues| {
+            started.store(true, Ordering::Release);
+            while !gate.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(1)); }
+            Ok(Response::new(Status::Ok, Vec::new()).unwrap())
+        }, &[]).unwrap();
+        let called = ran.clone();
+        builder.add_pattern_with_context(b"GET", b"/queued", move |_: &Request, _: &mut RequestValues| {
+            // This callback, not the client, must be able to take the port.
+            assert!(TcpListener::bind(address).is_ok());
+            called.store(true, Ordering::Release);
+            Ok(Response::new(Status::Ok, Vec::new()).unwrap())
+        }, &[]).unwrap();
+        let router = builder.build().unwrap();
+        let stop = AtomicBool::new(false);
+        let stop_ref = &stop;
+        let mut accepted = 0;
+        let result = concurrent(move || {
+            if accepted == 1 && !entered.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            if accepted < 2 {
+                let connection = listener.accept()?;
+                accepted += 1;
+                return Ok(connection);
+            }
+            // One worker is in /held and one complete request is queued.
+            // Finish the active exchange while the acceptor owns the transition.
+            release.store(true, Ordering::Release);
+            let mut wire = Vec::new();
+            active.read_to_end(&mut wire)?;
+            assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+            if fatal { return Err(io::Error::from_raw_os_error(24)); }
+            stop_ref.store(true, Ordering::Release);
+            Err(io::ErrorKind::WouldBlock.into())
+        }, &ServerConfig::default(), &router, &stop,
+            ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::from_secs(5) });
+        if fatal {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
+            let mut byte = [0; 1];
+            match queued.read(&mut byte) {
+                Ok(n) => assert_eq!(n, 0),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionReset),
+            }
+        } else {
+            result.unwrap();
+            let mut wire = Vec::new();
+            queued.read_to_end(&mut wire).unwrap();
+            assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+        }
+        assert_eq!(ran.load(Ordering::Acquire), !fatal);
+        assert!(TcpListener::bind(address).is_ok());
+    }
 }
 
 #[test]
