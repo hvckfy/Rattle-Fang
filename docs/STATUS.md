@@ -9,6 +9,7 @@ Fang is an experimental framework under development. Its [HTTP exchange](../src/
 - There is no installable Fang package.
 - FANG-010 implementation is in progress; publication is blocked because effective tag protection is not verified. The [source release workflow](../.github/workflows/release.yml) targets `v0.1.0`; its [hosted reproduction procedure](../CONTRIBUTING.md#reproduce-the-source-release) distinguishes PR checks from verification of the published assets. No release tag has been pushed.
 - Fang has a verified serial standalone server with cooperative stop, configured body limits, and I/O timeouts. It is not production-ready or recommended for deployment.
+- FANG-017 is in progress. The [context probe](../tests/consumer/context_probe.rt), borrowed-capture rejection, [context exchanges](../tests/consumer/context_loopback.rt), and [abort test](../tests/consumer/context_panic.rt) await hosted verification. The existing verified routing and server APIs do not depend on callers adopting contextual routes.
 
 Upstream [Rattle](https://github.com/anthropics/rattle) is a research preview and warns against using it for production use cases.
 
@@ -98,7 +99,8 @@ The [project plan](../PLAN.md) defines the sequence:
 - Complete: [bounded JSON validation and string helpers](DESIGN.md#bounded-json-implemented-hosted-verification-passed) (FANG-015); exact-head hosted checks passed.
 - Complete: [serial standalone server](DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed) with cooperative stop, configured limits, and timeouts (FANG-016); exact-head hosted checks passed, including downstream lifecycle and extracted-archive reproduction.
 - Planned: bounded concurrent lifecycle (FANG-019).
-- Planned: scoped state/middleware and explicit security policies (FANG-017–018, FANG-022).
+- In progress: request-scoped values and typed application errors (FANG-017).
+- Planned: scoped middleware and explicit security policies (FANG-018, FANG-022).
 - Planned: persistent HTTP/1, chunked bodies, streaming/SSE, files/uploads, transport evaluation, and performance baselines (FANG-020–027).
 
 See the [Gin-referenced feature-parity matrix and acceptance criteria](../PLAN.md#framework-feature-parity-matrix). Planned items are not current capabilities; they become implemented only after the required hosted checks pass.

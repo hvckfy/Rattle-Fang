@@ -170,7 +170,7 @@ Every implementation task requires proof-enabled checks on GitHub-hosted `ubuntu
 
 ### Phase 7: Application state and server lifecycle
 
-- [ ] **FANG-017: Add request-scoped state and application errors** — Planned
+- [ ] **FANG-017: Add request-scoped state and application errors** — In progress; hosted verification pending
   - **Objective:** Allow handlers to share explicit state and carry structured internal errors without leaking them.
   - **Scope:** Design owned/captured handler state and request-scoped values using proven Rattle closure, lifetime, and synchronization contracts; map typed errors to safe responses. Avoid globals and preserve the simple route constructor where possible.
   - **Dependencies:** FANG-014, FANG-016.

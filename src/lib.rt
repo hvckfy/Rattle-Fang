@@ -1,13 +1,15 @@
 #![dialect(Rust)]
 
+mod context;
 mod json;
 mod protocol;
 mod routing;
 mod server;
 
+pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
 pub use crate::json::{quote_json_string, JsonError, JsonText};
 pub use crate::protocol::{Request, Response, Status};
-pub use crate::routing::{Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
+pub use crate::routing::{ContextMiddleware, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
 pub use crate::server::{Server, ServerConfig};
 
 use crate::protocol::{Head, Progress};
@@ -87,7 +89,7 @@ fn exchange(mut stream: TcpStream, start: Instant, service: &Service, config: &S
             match result {
                 None => protocol::response(Some(version)),
                 Some(Ok(response)) => protocol::handler_response(version, &response, request.method()),
-                Some(Err(_)) => protocol::internal_error(version, request.method() == b"HEAD"),
+                Some(Err(error)) => protocol::application_error(version, error, request.method() == b"HEAD"),
             }
         },
         Progress::Reject(is_head) => protocol::bad_request(is_head),
@@ -158,8 +160,9 @@ pub fn serve_one_with_routes(listener: &TcpListener, routes: &[Route]) -> io::Re
 /// Serve a routed exchange with borrowed pre-handler callbacks in slice order.
 ///
 /// Only a validated, matched request enters the chain. `Ok(None)` continues;
-/// `Ok(Some(response))` skips the remaining callbacks and handler. An error from
-/// any callback or the handler sends a fixed 500 without the application label.
+/// `Ok(Some(response))` skips the remaining callbacks and handler. A legacy error
+/// sends a fixed 500 without the application label. Contextual callbacks instead
+/// return payload-free `ApplicationError` classifications.
 /// Like all routed responses, a HEAD response omits body and Content-Length.
 /// I/O deadlines do not bound synchronous application code.
 ///

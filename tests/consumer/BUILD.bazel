@@ -1,5 +1,43 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
-load("@rattle//tests:defs.bzl", "program_test")
+load("@rattle//tests:defs.bzl", "PANICKED", "program_test")
+
+rattle_binary(
+    name = "borrowed_capture",
+    root = "borrowed_capture.rt",
+    srcs = ["borrowed_capture.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    tags = ["manual"],
+)
+
+program_test(
+    name = "context_probe",
+    root = "context_probe.rt",
+    srcs = ["context_probe.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "context_loopback",
+    root = "context_loopback.rt",
+    srcs = ["context_loopback.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+    const_eval = True,
+)
+
+program_test(
+    name = "context_panic",
+    root = "context_panic.rt",
+    srcs = ["context_panic.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+    output = "context_panic.stdout",
+    status = PANICKED,
+)
 
 rattle_binary(
     name = "consumer",

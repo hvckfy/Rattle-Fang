@@ -1,4 +1,4 @@
-use crate::{hex, JsonError, JsonText, RequestError, BODY_LIMIT};
+use crate::{hex, ApplicationError, JsonError, JsonText, RequestError, BODY_LIMIT};
 
 pub(super) const LINE_LIMIT: usize = 2048;
 const HEAD_LIMIT: usize = 8192;
@@ -546,8 +546,12 @@ pub(super) fn too_large(is_head: bool) -> Option<Vec<u8>> {
     serialize(Version::V10, b"413 Content Too Large", &[], b"Content Too Large\n", is_head)
 }
 
-pub(super) fn internal_error(version: Version, is_head: bool) -> Option<Vec<u8>> {
-    serialize(version, b"500 Internal Server Error", &[], b"Internal Server Error\n", is_head)
+pub(super) fn application_error(version: Version, error: ApplicationError, is_head: bool) -> Option<Vec<u8>> {
+    match error {
+        ApplicationError::BadRequest => serialize(version, b"400 Bad Request", &[], b"Bad Request\n", is_head),
+        ApplicationError::NotFound => serialize(version, b"404 Not Found", &[], b"Not Found\n", is_head),
+        ApplicationError::Internal => serialize(version, b"500 Internal Server Error", &[], b"Internal Server Error\n", is_head),
+    }
 }
 
 #[cfg(test)]

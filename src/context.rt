@@ -1,0 +1,45 @@
+use std::any::Any;
+
+const SLOT_LIMIT: usize = 32;
+
+/// Recoverable application failures with fixed, payload-free wire representations.
+#[derive(Debug)]
+pub enum ApplicationError { BadRequest, NotFound, Internal }
+
+#[derive(Debug)]
+pub enum RequestValuesError { Full }
+
+/// Owned values for one contextual dispatch. Capacity counts types, not bytes.
+pub struct RequestValues {
+    slots: Vec<Box<dyn Any>>,
+}
+
+impl RequestValues {
+    pub(super) fn new() -> Self { Self { slots: Vec::new() } }
+
+    /// Replace the value of the same type, even if all 32 distinct slots are occupied.
+    pub fn insert<T: Any + Drop + 'static>(&mut self, value: T) -> Result<(), RequestValuesError> {
+        if let Some(old) = self.get_mut::<T>() {
+            *old = value;
+            return Ok(());
+        }
+        if self.slots.len() >= SLOT_LIMIT { return Err(RequestValuesError::Full); }
+        let slot: Box<dyn Any> = Box::new(value);
+        self.slots.push(slot);
+        Ok(())
+    }
+
+    pub fn get<T: Any + Drop + 'static>(&self) -> Option<&T> {
+        for slot in &self.slots {
+            if let Some(value) = slot.downcast_ref::<T>() { return Some(value); }
+        }
+        None
+    }
+
+    pub fn get_mut<T: Any + Drop + 'static>(&mut self) -> Option<&mut T> {
+        for slot in &mut self.slots {
+            if let Some(value) = slot.downcast_mut::<T>() { return Some(value); }
+        }
+        None
+    }
+}

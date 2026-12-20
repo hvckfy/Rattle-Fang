@@ -119,10 +119,12 @@ jobs:
           bazel shutdown
           cd tests/consumer
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel test "${options[@]}" --test_output=errors //:context_probe_test
+          bash check-borrowed-capture.sh
           bazel build "${options[@]}" //:consumer
           test -f bazel-bin/consumer
           test -x bazel-bin/consumer
-          bazel test "${options[@]}" --test_output=errors //:routing_loopback_test //:group_example_test //:health_example_test //:standalone_server_test
+          bazel test "${options[@]}" --test_output=errors //:routing_loopback_test //:group_example_test //:health_example_test //:standalone_server_test //:context_loopback_test //:context_panic_test
 
   publish:
     needs: [package, reproduce]

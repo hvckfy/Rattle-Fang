@@ -1,0 +1,19 @@
+#![dialect(Rust)]
+
+use fang::{ApplicationError, Request, RequestValues, Response, Route};
+use std::io::{self, Write};
+use std::net::{TcpListener, TcpStream};
+
+fn abort(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    println!("entered contextual handler");
+    io::stdout().flush().map_err(|_| ApplicationError::Internal)?;
+    panic!("expected process abort")
+}
+
+fn main() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+    let route = Route::with_context(b"GET", b"/", abort, &[]).unwrap();
+    fang::serve_one_with_routes(&listener, &[route])
+}

@@ -1,0 +1,14 @@
+#![dialect(Rust)]
+
+use fang::{Request, RequestValues, Response, Route, Status};
+
+fn register(bytes: &[u8]) -> Option<Route> {
+    Route::with_context(b"GET", b"/", move |_: &Request, _: &mut RequestValues| {
+        Ok(Response::new(Status::Ok, bytes.to_vec()).unwrap())
+    }, &[])
+}
+
+fn main() {
+    let bytes = b"temporary".to_vec();
+    let _ = register(&bytes);
+}

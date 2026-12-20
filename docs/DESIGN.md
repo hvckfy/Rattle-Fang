@@ -101,6 +101,16 @@ Fixed parser rejections, route misses and dispatch failures carry no application
 
 `Err(label)` from middleware or the handler ends dispatch. `RequestError` is a static string label; Fang does not send the label, the request target, or diagnostics. It sends `500 Internal Server Error` in the request version with `Connection: close` and body `Internal Server Error\n` (`Content-Length: 22`). For `HEAD`, it omits both body and `Content-Length`. Middleware and handlers run synchronously outside the I/O deadlines. A panic aborts the process; it does not produce a recoverable error or a 500 response.
 
+### Contextual dispatch (In progress; hosted verification pending)
+
+`Route::with_context(method, path, handler, pre)` uses the same keys and first-match precedence as `Route::new`. `RouterBuilder::add_pattern_with_context` and `add_group_pattern_with_context` use the corresponding pattern registration rules. Each owns a reusable `Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static`. A move closure can retain owned application state after registration; it cannot retain short-lived registration borrows. These bounds do not introduce concurrency.
+
+Existing middleware runs first, including inherited group callbacks. Only if it continues on a matched contextual route does dispatch create a `RequestValues`. Each `ContextMiddleware` in the copied `pre` list receives the same request and mutable store, in order. `Ok(None)` continues. `Ok(Some(response))` or `Err(error)` ends the chain without invoking later callbacks. Otherwise the handler receives that store. Its values are dropped before the response is serialized, including on early return and recoverable error. A subsequent dispatch starts empty.
+
+`insert<T>` owns a value, replacing any previous value of exactly that type. `get<T>` and `get_mut<T>` borrow it only from this store and return `None` for an absent type. Up to 32 distinct types fit; replacing a value at capacity succeeds, while adding a different type returns `RequestValuesError::Full` without changing the slots. This bounds entries, not the memory owned by a value. `T` must satisfy `Any + Drop + 'static`. The [pinned Any implementation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/core/src/any.rt) has narrower proof support than arbitrary owned types: use a non-generic struct to hold application data such as a `Vec<u8>`.
+
+`ApplicationError::{BadRequest, NotFound, Internal}` map to fixed 400, 404 and 500 responses in the parsed request version. They carry no label, request data, headers or diagnostic. A `HEAD` response omits both body and `Content-Length`. The configured response cap applies to ordinary and early responses; fixed error templates are exempt. Parser rejections retain their separate 400/413 framing. Legacy `RequestError` still maps only to 500. A panic aborts the process without unwinding; it is not an application error.
+
 ### Testing support (Planned)
 
 Planned: help applications exercise handlers and routes in remote Linux CI. Determine what support is needed from implemented behavior before considering a public testing API.

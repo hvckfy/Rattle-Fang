@@ -1,4 +1,5 @@
 use crate::protocol::{self, Request, Response, Status};
+use crate::{ApplicationError, RequestValues};
 
 /// An application failure label. Fang never serializes this label.
 pub type RequestError = &'static str;
@@ -6,11 +7,22 @@ pub type RequestError = &'static str;
 /// A pre-handler callback: continue with `Ok(None)` or stop with a response or error.
 pub type Middleware = fn(&Request) -> Result<Option<Response>, RequestError>;
 
-/// An exact method-and-path route with a synchronous function handler.
+/// A pre-handler that shares the matched route's request-local values.
+pub type ContextMiddleware = fn(&Request, &mut RequestValues) -> Result<Option<Response>, ApplicationError>;
+
+type LegacyHandler = fn(&Request) -> Result<Response, RequestError>;
+type OwnedHandler = Box<dyn Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static>;
+
+enum Handler {
+    Legacy(LegacyHandler),
+    Context(OwnedHandler, Vec<ContextMiddleware>),
+}
+
+/// An exact method-and-path route with a synchronous handler.
 pub struct Route {
     method: Vec<u8>,
     path: Vec<u8>,
-    handler: fn(&Request) -> Result<Response, RequestError>,
+    handler: Handler,
 }
 
 impl Route {
@@ -21,6 +33,16 @@ impl Route {
     /// `CONNECT` is unsupported. Returns `None` when either key is invalid, unsupported,
     /// or too long.
     pub fn new(method: &[u8], path: &[u8], handler: fn(&Request) -> Result<Response, RequestError>) -> Option<Self> {
+        Self::register(method, path, Handler::Legacy(handler))
+    }
+
+    /// Own the handler and copy the ordered context callbacks.
+    pub fn with_context<F>(method: &[u8], path: &[u8], handler: F, pre: &[ContextMiddleware]) -> Option<Self>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        Self::register(method, path, Handler::Context(Box::new(handler), pre.to_vec()))
+    }
+
+    fn register(method: &[u8], path: &[u8], handler: Handler) -> Option<Self> {
         let key_limit = key_limit();
         if method.len() > key_limit || path.len() > key_limit - method.len()
             || !protocol::routed_method(method) || path.contains(&b'?') || !protocol::target(path) {
@@ -30,10 +52,10 @@ impl Route {
     }
 }
 
-pub(super) fn dispatch(routes: &[Route], middleware: &[Middleware], request: &Request, response_limit: usize) -> Result<Response, RequestError> {
+pub(super) fn dispatch(routes: &[Route], middleware: &[Middleware], request: &Request, response_limit: usize) -> Result<Response, ApplicationError> {
     for route in routes {
         if route.method.as_slice() == request.method() && route.path.as_slice() == request.path() {
-            return invoke(middleware, route.handler, request)?.within_limit(response_limit);
+            return invoke(middleware, &route.handler, request, response_limit);
         }
     }
     not_found()
@@ -42,18 +64,30 @@ pub(super) fn dispatch(routes: &[Route], middleware: &[Middleware], request: &Re
 fn key_limit() -> usize { protocol::LINE_LIMIT - b"  HTTP/1.1\r\n".len() }
 const CAPTURE_LIMIT: usize = 16;
 const ALLOW_LIMIT: usize = 2048;
-type Handler = fn(&Request) -> Result<Response, RequestError>;
 type Capture = (Vec<u8>, usize, usize);
 
-fn not_found() -> Result<Response, RequestError> {
-    Response::new(Status::NotFound, b"Not Found\n".to_vec()).ok_or("invalid not-found response")
+fn not_found() -> Result<Response, ApplicationError> {
+    Response::new(Status::NotFound, b"Not Found\n".to_vec()).ok_or(ApplicationError::Internal)
 }
 
-fn invoke(chain: &[Middleware], handler: Handler, request: &Request) -> Result<Response, RequestError> {
+fn invoke(chain: &[Middleware], handler: &Handler, request: &Request, limit: usize) -> Result<Response, ApplicationError> {
+    invoke_uncapped(chain, handler, request)?.within_limit(limit).map_err(|_| ApplicationError::Internal)
+}
+
+fn invoke_uncapped(chain: &[Middleware], handler: &Handler, request: &Request) -> Result<Response, ApplicationError> {
     for &callback in chain {
-        if let Some(response) = callback(request)? { return Ok(response); }
+        if let Some(response) = callback(request).map_err(|_| ApplicationError::Internal)? { return Ok(response); }
     }
-    handler(request)
+    match handler {
+        Handler::Legacy(f) => f(request).map_err(|_| ApplicationError::Internal),
+        Handler::Context(f, pre) => {
+            let mut values = RequestValues::new();
+            for &callback in pre {
+                if let Some(response) = callback(request, &mut values)? { return Ok(response); }
+            }
+            f(request, &mut values)
+        },
+    }
 }
 
 fn compose_path(prefix: &[u8], local: &[u8]) -> Result<Vec<u8>, RequestError> {
@@ -192,13 +226,27 @@ impl RouterBuilder {
     /// Register a pattern or return an error without changing the table.
     pub fn add_pattern(&mut self, method: &[u8], pattern: &[u8],
         handler: fn(&Request) -> Result<Response, RequestError>, middleware: &[Middleware]) -> Result<(), RequestError> {
-        self.add(method, &[], pattern, handler, &[], middleware)
+        self.add(method, &[], pattern, Handler::Legacy(handler), &[], middleware)
     }
 
     /// Register a pattern below an owned group, without retaining a group borrow.
     pub fn add_group_pattern(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8],
         handler: fn(&Request) -> Result<Response, RequestError>, middleware: &[Middleware]) -> Result<(), RequestError> {
-        self.add(method, &group.prefix, pattern, handler, &group.middleware, middleware)
+        self.add(method, &group.prefix, pattern, Handler::Legacy(handler), &group.middleware, middleware)
+    }
+
+    /// Register an owned handler with one fresh value store per matched dispatch.
+    pub fn add_pattern_with_context<F>(&mut self, method: &[u8], pattern: &[u8], handler: F,
+        pre: &[ContextMiddleware]) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.add(method, &[], pattern, Handler::Context(Box::new(handler), pre.to_vec()), &[], &[])
+    }
+
+    /// Group middleware runs before contextual pre-handlers.
+    pub fn add_group_pattern_with_context<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8],
+        handler: F, pre: &[ContextMiddleware]) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.add(method, &group.prefix, pattern, Handler::Context(Box::new(handler), pre.to_vec()), &group.middleware, &[])
     }
 
     fn add(&mut self, method: &[u8], prefix: &[u8], pattern: &[u8], handler: Handler, group: &[Middleware], local: &[Middleware]) -> Result<(), RequestError> {
@@ -238,7 +286,7 @@ pub struct Router {
 }
 
 impl Router {
-    pub(super) fn dispatch(&self, request: &mut Request, response_limit: usize) -> Result<Response, RequestError> {
+    pub(super) fn dispatch(&self, request: &mut Request, response_limit: usize) -> Result<Response, ApplicationError> {
         let mut winner: Option<&Entry> = None;
         for entry in &self.entries {
             if entry.method.as_slice() == request.method() && entry.matches(request.path(), None) {
@@ -249,7 +297,7 @@ impl Router {
             let mut captures = Vec::new();
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
-            return invoke(&entry.middleware, entry.handler, request)?.within_limit(response_limit);
+            return invoke(&entry.middleware, &entry.handler, request, response_limit);
         }
         let mut allow = Vec::new();
         let mut last: &[u8] = &[];

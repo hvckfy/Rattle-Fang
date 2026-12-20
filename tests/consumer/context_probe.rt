@@ -1,0 +1,88 @@
+#![dialect(Rust)]
+
+use fang::{ApplicationError, Request, RequestValues, Response, Route, Router, Status};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+static CAPTURE_DROPS: AtomicUsize = AtomicUsize::new(0);
+static VALUE_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+struct Label(Vec<u8>);
+struct Other(Vec<u8>);
+
+struct DropProbe(&'static AtomicUsize);
+
+impl DropProbe {
+    fn touch(&self) { let _ = self.0.load(Ordering::SeqCst); }
+}
+
+impl Drop for DropProbe {
+    fn drop(&mut self) { self.0.fetch_add(1, Ordering::SeqCst); }
+}
+
+fn shared<T: Send + Sync>() {}
+
+fn route_with_capture(path: &[u8]) -> Option<Route> {
+    let captured = DropProbe(&CAPTURE_DROPS);
+    Route::with_context(b"GET", path, move |_: &Request, _: &mut RequestValues| {
+        captured.touch();
+        Ok(Response::new(Status::Ok, Vec::new()).unwrap())
+    }, &[])
+}
+
+fn check_owned_destruction() {
+    CAPTURE_DROPS.store(0, Ordering::SeqCst);
+    {
+        let route = route_with_capture(b"/");
+        assert!(route.is_some());
+        assert_eq!(CAPTURE_DROPS.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(CAPTURE_DROPS.load(Ordering::SeqCst), 1);
+    assert!(route_with_capture(b"/bad?query").is_none());
+    assert_eq!(CAPTURE_DROPS.load(Ordering::SeqCst), 2);
+
+}
+
+fn seed(_: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    assert!(values.get::<Label>().is_none());
+    values.insert(Label(b"first".to_vec())).unwrap();
+    assert!(values.get_mut::<Other>().is_none());
+    values.insert(Label(b"second".to_vec())).unwrap();
+    let before = VALUE_DROPS.load(Ordering::SeqCst);
+    values.insert(DropProbe(&VALUE_DROPS)).unwrap();
+    assert_eq!(VALUE_DROPS.load(Ordering::SeqCst), before);
+    values.insert(DropProbe(&VALUE_DROPS)).unwrap();
+    assert_eq!(VALUE_DROPS.load(Ordering::SeqCst), before + 1);
+    Ok(None)
+}
+
+fn register() -> Route {
+    let suffix = b"!".to_vec();
+    Route::with_context(b"GET", b"/", move |_: &Request, values: &mut RequestValues| {
+        values.get_mut::<Label>().unwrap().0.extend_from_slice(&suffix);
+        assert!(values.get::<Other>().is_none());
+        Ok(Response::new(Status::Ok, values.get::<Label>().unwrap().0.as_slice().to_vec()).unwrap())
+    }, &[seed]).unwrap()
+}
+
+fn main() -> io::Result<()> {
+    check_owned_destruction();
+    VALUE_DROPS.store(0, Ordering::SeqCst);
+    shared::<Route>();
+    shared::<Router>();
+    let routes = [register()];
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    for request in 0..2 {
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        client.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+        fang::serve_one_with_routes(&listener, &routes)?;
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire)?;
+        assert_eq!(wire.as_slice(), b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 7\r\n\r\nsecond!");
+        assert_eq!(VALUE_DROPS.load(Ordering::SeqCst), 2 * (request + 1));
+    }
+    Ok(())
+}

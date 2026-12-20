@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+use fang::{ApplicationError, Request, RequestError, RequestValues, RequestValuesError, Response,
+    Route, RouteGroup, Router, RouterBuilder, Server, ServerConfig, Status};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+const OK: &[u8] = b"200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
+const INTERNAL: &[u8] = b"500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n";
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+static REJECTED_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+struct Stage(Vec<u8>);
+impl Drop for Stage {
+    fn drop(&mut self) { DROPS.fetch_add(1, Ordering::SeqCst); }
+}
+
+struct Rejected;
+impl Drop for Rejected {
+    fn drop(&mut self) { REJECTED_DROPS.fetch_add(1, Ordering::SeqCst); }
+}
+
+fn text(bytes: &[u8]) -> Response { Response::new(Status::Ok, bytes.to_vec()).unwrap() }
+
+fn seed(_: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    assert!(values.get::<Stage>().is_none());
+    values.insert(Stage(b"o".to_vec())).unwrap();
+    Ok(None)
+}
+
+fn gate(req: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    assert_eq!(values.get::<Stage>().unwrap().0.as_slice(), b"o");
+    let query = req.raw_query().unwrap_or(b"");
+    if query == b"early" { return Ok(Some(text(b"early"))); }
+    if query == b"bad" { return Err(ApplicationError::BadRequest); }
+    Ok(None)
+}
+
+fn finish(req: &Request, values: &mut RequestValues) -> Result<Response, ApplicationError> {
+    if let Some(id) = req.param(b"id") { assert_eq!(id, b"private-target"); }
+    let stage = values.get_mut::<Stage>().unwrap();
+    assert_eq!(stage.0.as_slice(), b"oK");
+    stage.0[1] = b'k';
+    let query = req.raw_query().unwrap_or(b"");
+    if query == b"missing" { return Err(ApplicationError::NotFound); }
+    if query == b"internal" { return Err(ApplicationError::Internal); }
+    assert!(query.is_empty());
+    Ok(text(&stage.0))
+}
+
+fn continued(req: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    let query = req.raw_query().unwrap_or(b"");
+    assert!(query != b"bad" && query != b"early");
+    values.get_mut::<Stage>().unwrap().0.push(b'K');
+    Ok(None)
+}
+
+fn global(req: &Request) -> Result<Option<Response>, RequestError> {
+    if req.raw_query().unwrap_or(b"") == b"global" { Ok(Some(text(b"global"))) } else { Ok(None) }
+}
+
+fn legacy(_: &Request) -> Result<Response, RequestError> { Err("private-diagnostic") }
+
+enum Table<'a> { Exact(&'a [Route]), Compiled(&'a Router) }
+
+fn receive(client: &mut TcpStream, version: &[u8], tail: &[u8]) -> io::Result<()> {
+    let mut expected = version.to_vec();
+    expected.push(b' ');
+    expected.extend_from_slice(tail);
+    let mut received = Vec::new();
+    client.read_to_end(&mut received)?;
+    assert_eq!(received, expected);
+    Ok(())
+}
+
+fn check(table: &Table, input: &[u8], version: &[u8], tail: &[u8], drops: usize) -> io::Result<()> {
+    let before = DROPS.load(Ordering::SeqCst);
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.write_all(input)?;
+    match table {
+        Table::Exact(routes) => fang::serve_one_with_middleware(&listener, routes, &[global])?,
+        Table::Compiled(router) => fang::serve_one_with_router(&listener, router)?,
+    }
+    receive(&mut client, version, tail)?;
+    assert_eq!(DROPS.load(Ordering::SeqCst) - before, drops);
+    Ok(())
+}
+
+fn errors(table: &Table) -> io::Result<()> {
+    let cases: &[(&[u8], &[u8], &[u8])] = &[
+        (b"bad", b"400 Bad Request", b"12\r\n\r\nBad Request\n"),
+        (b"missing", b"404 Not Found", b"10\r\n\r\nNot Found\n"),
+        (b"internal", b"500 Internal Server Error", b"22\r\n\r\nInternal Server Error\n"),
+    ];
+    let versions: &[&[u8]] = &[b"HTTP/1.0", b"HTTP/1.1"];
+    let methods: &[&[u8]] = &[b"GET", b"HEAD"];
+    for &version in versions {
+        for &method in methods {
+            for &(query, status, payload) in cases {
+                let mut input = method.to_vec();
+                input.extend_from_slice(b" /private-target?");
+                input.extend_from_slice(query);
+                input.push(b' ');
+                input.extend_from_slice(version);
+                input.extend_from_slice(b"\r\nHost:test\r\nContent-Length:12\r\n\r\nprivate-body");
+                let mut expected = status.to_vec();
+                expected.extend_from_slice(b"\r\nConnection: close\r\n");
+                if method == b"HEAD" {
+                    expected.extend_from_slice(b"\r\n");
+                } else {
+                    expected.extend_from_slice(b"Content-Length: ");
+                    expected.extend_from_slice(payload);
+                }
+                check(table, &input, version, &expected, 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Each nominal key is a non-parametric type supported by the pinned Any proof.
+macro_rules! capacity_keys {
+    ($($key:ident),+) => {
+        $(struct $key;)+
+        fn fill(values: &mut RequestValues) {
+            $(values.insert($key).unwrap();)+
+        }
+    };
+}
+
+capacity_keys!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z, AA, AB, AC, AD, AE);
+
+fn capacity(_: &Request, values: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let replaced_before = DROPS.load(Ordering::SeqCst);
+    values.insert(Stage(Vec::new())).unwrap();
+    fill(values);
+    let rejected_before = REJECTED_DROPS.load(Ordering::SeqCst);
+    assert!(matches!(values.insert(Rejected), Err(RequestValuesError::Full)));
+    assert_eq!(REJECTED_DROPS.load(Ordering::SeqCst), rejected_before + 1);
+    assert!(values.get::<Rejected>().is_none());
+    values.insert(Stage(b"ok".to_vec())).unwrap();
+    assert_eq!(DROPS.load(Ordering::SeqCst), replaced_before + 1);
+    Ok(text(&values.get::<Stage>().unwrap().0))
+}
+
+fn caps(router: &Router) -> io::Result<()> {
+    let mut config = ServerConfig::default();
+    config.response_body_limit = 1;
+    let server = Server::bind("127.0.0.1:0", config)?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let client = scope.spawn(|| -> io::Result<()> {
+            let cases: &[(&[u8], &[u8])] = &[
+                (b"GET /private-target HTTP/1.0\r\n\r\n", INTERNAL),
+                (b"GET /private-target?early HTTP/1.0\r\n\r\n", INTERNAL),
+                (b"GET /private-target?bad HTTP/1.0\r\n\r\n",
+                    b"400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n"),
+            ];
+            let result = (|| -> io::Result<()> {
+                for &(input, tail) in cases {
+                    let mut stream = TcpStream::connect(address)?;
+                    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    stream.write_all(input)?;
+                    receive(&mut stream, b"HTTP/1.0", tail)?;
+                }
+                Ok(())
+            })();
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = server.run_with_router(router, &stop);
+        client.join().unwrap()?;
+        served
+    })
+}
+
+fn main() -> io::Result<()> {
+    let exact = [
+        Route::new(b"GET", b"/legacy", legacy).unwrap(),
+        Route::with_context(b"GET", b"/private-target", finish, &[seed, gate, continued]).unwrap(),
+        Route::with_context(b"HEAD", b"/private-target", finish, &[seed, gate, continued]).unwrap(),
+    ];
+    let mut builder = RouterBuilder::new(&[global]);
+    builder.add_pattern_with_context(b"GET", b"/:id", finish, &[seed, gate, continued]).unwrap();
+    builder.add_pattern_with_context(b"HEAD", b"/:id", finish, &[seed, gate, continued]).unwrap();
+    builder.add_pattern(b"GET", b"/legacy", legacy, &[]).unwrap();
+    let group = RouteGroup::new(b"/group", &[]).unwrap();
+    builder.add_group_pattern_with_context(&group, b"GET", b"/full", capacity, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let compiled = Table::Compiled(&router);
+    check(&compiled, b"GET /group/full HTTP/1.0\r\n\r\n", b"HTTP/1.0", OK, 2)?;
+    check(&compiled, b"POST /private-target HTTP/1.0\r\n\r\n", b"HTTP/1.0",
+        b"405 Method Not Allowed\r\nConnection: close\r\nAllow: GET, HEAD\r\nContent-Length: 19\r\n\r\nMethod Not Allowed\n", 0)?;
+    for table in &[Table::Exact(&exact), compiled] {
+        errors(table)?;
+        for _ in 0..2 {
+            check(table, b"GET /private-target HTTP/1.0\r\n\r\n", b"HTTP/1.0", OK, 1)?;
+        }
+        check(table, b"GET /private-target?early HTTP/1.0\r\n\r\n", b"HTTP/1.0",
+            b"200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nearly", 1)?;
+        check(table, b"GET /private-target?global HTTP/1.0\r\n\r\n", b"HTTP/1.0",
+            b"200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\nglobal", 0)?;
+        check(table, b"GET /legacy HTTP/1.0\r\n\r\n", b"HTTP/1.0", INTERNAL, 0)?;
+        check(table, b"GET /no/match HTTP/1.0\r\n\r\n", b"HTTP/1.0",
+            b"404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n", 0)?;
+        check(table, b"GET /private-target HTTP/1.1\r\n\r\n", b"HTTP/1.0",
+            b"400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n", 0)?;
+    }
+    caps(&router)
+}
