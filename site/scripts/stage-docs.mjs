@@ -253,7 +253,7 @@ function frontmatterFor(doc, title, description, tagline) {
     if (tagline) lines.push(`  tagline: ${JSON.stringify(tagline)}`);
     lines.push(
       '  image:',
-      '    file: "~/assets/fang-hero.svg"',
+      '    file: "../../assets/fang-hero.svg"',
       `    alt: ${JSON.stringify('Fang emblem: two stylized fangs on a deep green tile')}`,
       '  actions:',
       `    - text: ${JSON.stringify('Get started')}`,
