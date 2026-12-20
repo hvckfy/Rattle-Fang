@@ -79,16 +79,41 @@ def await_port(server, stdout):
     raise RuntimeError("server did not announce its loopback port")
 
 
-def request_phase(client, port, workload, clients, per_client, batch, logs, phase, env, pid=None):
+def tcp_snapshot(root=Path("/proc/net")):
+    counters = {}
+    for file, group, names in (
+        ("netstat", "TcpExt:", ("ListenOverflows", "ListenDrops", "TCPSynRetrans")),
+        ("snmp", "Tcp:", ("RetransSegs",)),
+    ):
+        try:
+            header, values = (line.split()[1:] for line in (root / file).read_text().splitlines()
+                              if line.startswith(group + " "))
+            fields = dict(zip(header, values, strict=True))
+            for name in names:
+                counters[name] = observed(int(fields[name])) if name in fields else unavailable("field absent")
+        except (OSError, ValueError) as error:
+            counters.update({name: unavailable(f"{file} unreadable or malformed: {error}") for name in names})
+    return counters
+
+
+def request_phase(client, port, workload, clients, per_client, batch, logs, phase, env, pid=None, diagnostic=None):
     stdout = logs / f"{phase}.json"
+    command = [client, "-port", str(port), "-workload", workload, "-clients", str(clients),
+               "-requests", str(per_client), "-batch", str(batch)]
+    if diagnostic:
+        if diagnostic["trace"]:
+            command.append("-trace")
+        command.extend(["-stagger", f"{diagnostic['stagger_ms']}ms"])
+        tcp_before = tcp_snapshot()
     with stdout.open("w") as out, (logs / f"{phase}.stderr.log").open("w") as err:
         before = cpu_snapshot(pid) if pid is not None else None
         completed = subprocess.run(
-            [client, "-port", str(port), "-workload", workload, "-clients", str(clients),
-             "-requests", str(per_client), "-batch", str(batch)],
+            command,
             stdout=out, stderr=err, env=env, timeout=CLIENT_TIMEOUT,
         )
         after = cpu_snapshot(pid) if pid is not None else None
+    if diagnostic:
+        tcp_after = tcp_snapshot()
     raw = json.loads(stdout.read_text())
     times = sorted(raw["latency_ns"])
     expected = clients * per_client
@@ -114,11 +139,25 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
             **{f"p{p}": times[math.ceil(len(times) * p / 100) - 1] / 1e6 for p in (50, 95, 99)},
         } if correct else None,
     }
+    if diagnostic:
+        result.update(
+            max_latency_ms=max(times) / 1e6 if times else None,
+            requests_ge_100ms=sum(t >= 100_000_000 for t in times),
+            requests_ge_1s=sum(t >= 1_000_000_000 for t in times),
+            server_cpu_window={
+                "scope": "server process across entire client subprocess, including startup and JSON output",
+                "seconds": after[1] - before[1] if before and after else None,
+                "delta_ticks": after[0] - before[0] if before and after else None,
+                "ticks_per_second": os.sysconf("SC_CLK_TCK"),
+            },
+            tcp={"scope": "runner network namespace, not per listener", "before": tcp_before, "after": tcp_after},
+        )
     return result, cpu_percent(before, after)
 
 
-def sample(framework, workload, clients, mode, repetition, binaries, output, env):
-    logs = output / f"{workload}-{mode}-{clients}-{repetition}-{framework}"
+def sample(framework, workload, clients, mode, repetition, binaries, output, env, diagnostic=None):
+    prefix = f"{diagnostic['variant']}-" if diagnostic else ""
+    logs = output / f"{prefix}{workload}-{mode}-{clients}-{repetition}-{framework}"
     logs.mkdir()
     batch = 1 if mode == "new-tcp" else 16
     report = {
@@ -131,6 +170,8 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
         "executable_bytes": binaries[framework].stat().st_size,
     }
     stdout = logs / "server.stdout.log"
+    if diagnostic:
+        report["diagnostic"] = diagnostic
     try:
         with stdout.open("w") as out, (logs / "server.stderr.log").open("w") as err:
             server = subprocess.Popen([binaries[framework]], stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
@@ -145,8 +186,9 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                         raise RuntimeError(f"{phase} workload failed")
 
                 report["measurement"], report["server_cpu_percent"] = request_phase(
-                    binaries["client"], port, workload, clients, REQUESTS // clients, batch, logs, "measurement", env,
-                    server.pid,
+                    binaries["client"], port, workload, clients,
+                    (diagnostic["requests"] if diagnostic else REQUESTS) // clients, batch, logs, "measurement", env,
+                    server.pid, diagnostic,
                 )
                 report["server_peak_rss_bytes"] = peak_rss(server.pid)
                 if report["measurement"]["status"] != "passed":
@@ -170,6 +212,11 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
 def summary(report):
     def show(value):
         return "n/a" if value is None else f"{value:.2f}"
+
+    if report["matrix"] == "diagnostic":
+        return (f"## Manual batch diagnostics: {report['status']}\n\n"
+                f"{len(report['samples'])} sample records. See `diagnostic-results.json` and the "
+                "per-sample timelines; this is not a routine or extended comparison.\n")
 
     lines = [
         "## Fang vs. Gin loopback benchmark",
@@ -256,9 +303,37 @@ def metadata(cpus, binaries, output):
     }
 
 
+def diagnostic_cases():
+    for workload in WORKLOADS:
+        for clients in EXTENDED_CLIENTS:
+            for mode in ("keep-alive", "new-tcp"):
+                variants = [("baseline", REQUESTS, 0, True)]
+                if (workload, clients, mode) in (("json", 256, "keep-alive"), ("json", 1024, "new-tcp")):
+                    variants += [("long", 16384, 0, True), ("spread", REQUESTS, 50, True),
+                                 ("untraced", REQUESTS, 0, False)]
+                for repetition in range(1, REPETITIONS + 1):
+                    for variant, requests, stagger_ms, trace in (variants if repetition % 2 else reversed(variants)):
+                        for framework in (("fang", "gin") if repetition % 2 else ("gin", "fang")):
+                            yield (framework, workload, clients, mode, repetition,
+                                   dict(variant=variant, requests=requests, stagger_ms=stagger_ms, trace=trace))
+
+
+def trace_overhead(samples):
+    elapsed = {}
+    for row in samples:
+        key = tuple(row[name] for name in ("framework", "workload", "clients", "mode", "repetition"))
+        elapsed.setdefault(key, {})[row["diagnostic"]["variant"]] = row["measurement"]["elapsed_seconds"]
+    return [
+        {"framework": framework, "workload": workload, "clients": clients, "mode": mode, "repetition": rep,
+         "traced_seconds": pair["baseline"], "untraced_seconds": pair["untraced"],
+         "batch_elapsed_delta_percent": 100 * (pair["baseline"] / pair["untraced"] - 1)}
+        for (framework, workload, clients, mode, rep), pair in elapsed.items() if "untraced" in pair
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--matrix", choices=("routine", "extended"), required=True)
+    parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic"), required=True)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -273,8 +348,24 @@ def main():
     levels = ROUTINE_CLIENTS + EXTENDED_CLIENTS if args.matrix == "extended" else ROUTINE_CLIENTS
 
     def publish():
-        (args.output / "results.json").write_text(json.dumps(report, indent=2) + "\n")
+        filename = "diagnostic-results.json" if args.matrix == "diagnostic" else "results.json"
+        (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
+
+    if args.matrix == "diagnostic":
+        for framework, workload, clients, mode, repetition, diagnostic in diagnostic_cases():
+            row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
+            report["samples"].append(row)
+            if row["status"] != "passed":
+                report["status"] = "failed"
+                publish()
+                print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
+                return 1
+            publish()
+        report["trace_overhead_pairs"] = trace_overhead(report["samples"])
+        report["status"] = "passed"
+        publish()
+        return 0
 
     for workload in WORKLOADS:
         for clients in levels:

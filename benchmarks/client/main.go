@@ -35,10 +35,30 @@ func lookup(name string) (workload, bool) {
 }
 
 type result struct {
-	ElapsedNS   int64    `json:"elapsed_ns"`
-	Connections int      `json:"connections"`
-	LatencyNS   []int64  `json:"latency_ns"`
-	Errors      []string `json:"errors"`
+	ElapsedNS   int64         `json:"elapsed_ns"`
+	Connections int           `json:"connections"`
+	LatencyNS   []int64       `json:"latency_ns"`
+	Errors      []string      `json:"errors"`
+	Workers     []workerTrace `json:"workers,omitempty"`
+}
+
+// All offsets use the same monotonic clock origin: batch barrier release.
+// Worker and request ordinals are zero-based array indices.
+type workerTrace struct {
+	ReadyNS     int64          `json:"ready_ns"`
+	ReleasedNS  int64          `json:"released_ns"`
+	StartedNS   int64          `json:"started_ns"`
+	CompletedNS int64          `json:"completed_ns"`
+	Requests    []requestTrace `json:"requests"`
+}
+
+type requestTrace struct {
+	StartNS      int64 `json:"start_ns"`
+	DialEndNS    int64 `json:"dial_end_ns,omitempty"`
+	ExchangeNS   int64 `json:"exchange_start_ns"`
+	ValidatedNS  int64 `json:"validated_ns"`
+	CloseStartNS int64 `json:"close_start_ns,omitempty"`
+	CloseEndNS   int64 `json:"close_end_ns,omitempty"`
 }
 
 func exchange(conn net.Conn, reader *bufio.Reader, address string, want workload, data []byte, closeAfter bool) error {
@@ -74,7 +94,7 @@ func exchange(conn net.Conn, reader *bufio.Reader, address string, want workload
 }
 
 // Each worker has at most one connection, with no redirects, retries or pipelining.
-func worker(address string, want workload, requests, batch int) result {
+func worker(address string, want workload, requests, batch int, begin time.Time, trace *workerTrace) result {
 	var out result
 	data := make([]byte, len(want.body))
 	for remaining := requests; remaining > 0; {
@@ -86,17 +106,42 @@ func worker(address string, want workload, requests, batch int) result {
 			break
 		}
 		out.Connections++
+		var dialEnd int64
+		if trace != nil {
+			dialEnd = time.Since(begin).Nanoseconds()
+		}
 		reader := bufio.NewReader(conn)
 		for i := 1; i <= onConn; i++ {
+			var request requestTrace
+			if trace != nil {
+				request.StartNS = start.Sub(begin).Nanoseconds()
+				if i == 1 {
+					request.DialEndNS = dialEnd
+				}
+				request.ExchangeNS = time.Since(begin).Nanoseconds()
+			}
 			err = exchange(conn, reader, address, want, data, i == onConn)
 			if err != nil {
 				out.Errors = append(out.Errors, err.Error())
 				break
 			}
-			out.LatencyNS = append(out.LatencyNS, time.Since(start).Nanoseconds())
+			latency := time.Since(start).Nanoseconds()
+			out.LatencyNS = append(out.LatencyNS, latency)
+			if trace != nil {
+				request.ValidatedNS = request.StartNS + latency
+				trace.Requests = append(trace.Requests, request)
+			}
 			start = time.Now()
 		}
+		var last *requestTrace
+		if trace != nil && err == nil {
+			last = &trace.Requests[len(trace.Requests)-1]
+			last.CloseStartNS = time.Since(begin).Nanoseconds()
+		}
 		conn.Close()
+		if last != nil {
+			last.CloseEndNS = time.Since(begin).Nanoseconds()
+		}
 		if err != nil {
 			break
 		}
@@ -105,8 +150,13 @@ func worker(address string, want workload, requests, batch int) result {
 	return out
 }
 
-func measure(address string, want workload, clients, perClient, batch int) result {
+func measure(address string, want workload, clients, perClient, batch int, trace bool, stagger time.Duration) result {
 	results := make([]result, clients)
+	var traces []workerTrace
+	if trace {
+		traces = make([]workerTrace, clients)
+	}
+	var begin time.Time
 	var ready, done sync.WaitGroup
 	ready.Add(clients)
 	done.Add(clients)
@@ -114,16 +164,37 @@ func measure(address string, want workload, clients, perClient, batch int) resul
 	for i := range clients {
 		go func() {
 			defer done.Done()
+			var readyAt time.Time
+			var detail *workerTrace
+			if trace {
+				detail = &traces[i]
+				detail.Requests = make([]requestTrace, 0, perClient)
+				readyAt = time.Now()
+			}
 			ready.Done()
 			<-start
-			results[i] = worker(address, want, perClient, batch)
+			if detail != nil {
+				detail.ReadyNS = readyAt.Sub(begin).Nanoseconds()
+				detail.ReleasedNS = time.Since(begin).Nanoseconds()
+			}
+			if stagger > 0 && clients > 1 {
+				time.Sleep(time.Until(begin.Add(stagger * time.Duration(i) / time.Duration(clients-1))))
+			}
+			if detail != nil {
+				detail.StartedNS = time.Since(begin).Nanoseconds()
+			}
+			results[i] = worker(address, want, perClient, batch, begin, detail)
+			if detail != nil {
+				detail.CompletedNS = time.Since(begin).Nanoseconds()
+			}
 		}()
 	}
 	ready.Wait()
-	begin := time.Now()
+	begin = time.Now()
 	close(start)
 	done.Wait()
 	out := result{ElapsedNS: time.Since(begin).Nanoseconds(), LatencyNS: []int64{}, Errors: []string{}}
+	out.Workers = traces
 	for _, worker := range results {
 		out.Connections += worker.Connections
 		out.LatencyNS = append(out.LatencyNS, worker.LatencyNS...)
@@ -138,14 +209,17 @@ func main() {
 	perClient := flag.Int("requests", 1, "requests per client")
 	batch := flag.Int("batch", 1, "maximum requests per connection")
 	name := flag.String("workload", "plaintext", "plaintext or static JSON workload")
+	trace := flag.Bool("trace", false, "record diagnostic worker timelines")
+	stagger := flag.Duration("stagger", 0, "spread worker starts across this interval")
 	flag.Parse()
 	want, ok := lookup(*name)
 	if *port < 1 || *port > 65535 || *clients < 1 || *clients > 1024 ||
-		*perClient < 1 || *perClient > 4096 || *batch < 1 || *batch > 100 || !ok || flag.NArg() != 0 {
+		*perClient < 1 || *perClient > 4096 || *batch < 1 || *batch > 100 ||
+		*stagger < 0 || *stagger > time.Second || !ok || flag.NArg() != 0 {
 		log.Fatal("invalid loopback benchmark workload")
 	}
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
-	out := measure(address, want, *clients, *perClient, *batch)
+	out := measure(address, want, *clients, *perClient, *batch, *trace, *stagger)
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 		log.Fatal(err)
 	}

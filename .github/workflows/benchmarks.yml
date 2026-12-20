@@ -21,11 +21,12 @@ on:
   workflow_dispatch:
     inputs:
       matrix:
-        description: Routine (1, 16 clients), or extended (also 64, 256, 1024)
+        description: Routine, extended, or separate manual batch diagnostics
         type: choice
         options:
           - routine
           - extended
+          - diagnostic
         default: routine
 
 permissions:
@@ -37,6 +38,7 @@ defaults:
 
 jobs:
   benchmark:
+    name: ${{ inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || 'benchmark' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -100,6 +102,7 @@ jobs:
           BENCHMARK_MATRIX: ${{ inputs.matrix || 'routine' }}
         run: |
           set -o pipefail
+          python3 -I -m unittest discover -s benchmarks -p 'test_run.py'
           python3 -I benchmarks/run.py --matrix "$BENCHMARK_MATRIX" \
             --bin-dir "$RUNNER_TEMP/benchmark-bin" --output "$RUNNER_TEMP/benchmark-output" \
             2>&1 | tee "$RUNNER_TEMP/benchmark-output/harness.log"
@@ -115,7 +118,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fang-benchmarks-${{ github.run_attempt }}
+          name: ${{ inputs.matrix == 'diagnostic' && 'fang-batch-diagnostics' || 'fang-benchmarks' }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/benchmark-output/
           retention-days: 30
           if-no-files-found: ignore
