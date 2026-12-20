@@ -118,7 +118,7 @@ Gin is the functional reference; Echo, Chi, and Axum provide alternative designs
 
 | Capability | Representative framework behavior | Fang state and roadmap |
 | --- | --- | --- |
-| Server and protocol | Gin `Engine.Run`/TLS; Echo `Start`/`Shutdown`; Chi implements `net/http.Handler`; Axum `serve` supports configured HTTP transports. | **Implemented:** bounded HTTP/1 subset, fixed-length request bodies, configurable serial and opt-in bounded concurrent servers with cooperative drain (FANG-016, FANG-019). **Planned:** keep-alive/chunking (FANG-020–021). TLS/HTTP/2/3 are not implemented; evaluate supported integrations in FANG-026. |
+| Server and protocol | Gin `Engine.Run`/TLS; Echo `Start`/`Shutdown`; Chi implements `net/http.Handler`; Axum `serve` supports configured HTTP transports. | **Implemented:** bounded HTTP/1 subset, fixed-length request bodies, configurable serial and opt-in bounded concurrent servers with cooperative drain (FANG-016, FANG-019). **In progress:** opt-in persistence (FANG-020). **Planned:** chunked bodies (FANG-021). TLS/HTTP/2/3 are not implemented; evaluate supported integrations in FANG-026. |
 | Routing | Gin and Echo groups and parameters; Chi `Group`, `Route`, `Mount`; Axum captures, nesting, merge, and fallbacks. | **Implemented:** legacy ordered exact routes and opt-in compiled patterns, captures, groups, precedence, conflicts, and 404/405/`Allow` behavior (FANG-014). |
 | Request and response | Gin/Echo contexts expose request data and response helpers; Chi composes standard request/response types; Axum uses extractors and `IntoResponse`. | **Implemented:** read-only method, target, and path; bounded request/response bodies; request headers/query; validated response status and metadata helpers; owned handler captures and request-scoped typed state (FANG-017). **Planned:** text/HTML/binary and negotiation helpers. |
 | Binding and representation | Gin/Echo bind query, forms, and JSON with validation; Chi uses standard or separate codecs; Axum provides typed query/form/JSON extractors. | **Implemented:** fixed-length body framing, query decoding, and bounded JSON text/string helpers. **Not implemented:** form-body binding, object binding, or XML. |
@@ -190,7 +190,7 @@ Every implementation task requires proof-enabled checks on GitHub-hosted `ubuntu
 
 ### Phase 8: HTTP/1.1 and response delivery
 
-- [ ] **FANG-020: Support persistent HTTP/1 connections** — Planned
+- [ ] **FANG-020: Support persistent HTTP/1 connections** — In progress
   - **Objective:** Reuse connections safely after request framing is complete.
   - **Scope:** HTTP/1.0/1.1 keep-alive semantics, per-request deadlines, bounded requests per connection, idle timeout, and no ambiguous pipelining unless explicitly supported.
   - **Dependencies:** FANG-012, FANG-016, FANG-019.

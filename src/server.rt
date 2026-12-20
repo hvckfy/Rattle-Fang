@@ -1,4 +1,4 @@
-use crate::{exchange, Middleware, Route, Router, Service, BODY_LIMIT};
+use crate::{exchange_bounded, Middleware, Route, Router, Service, BODY_LIMIT};
 use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_TIMEOUT_SECONDS: u64 = 86400;
+const MAX_REQUESTS: usize = 100;
 const POLL_MILLIS: u64 = 10;
 const ENONET: i32 = 64;
 const EPROTO: i32 = 71;
@@ -27,7 +28,7 @@ pub struct ServerConfig {
     pub response_body_limit: usize,
     /// Maximum inactivity during a blocking receive.
     pub idle_timeout: Duration,
-    /// Total budget for receiving the complete request from accept.
+    /// Total receive budget per request, starting at accept for request one.
     pub read_timeout: Duration,
     /// Separate total budget for writing the prepared response.
     pub write_timeout: Duration,
@@ -117,20 +118,33 @@ impl Pool {
     }
 }
 
-/// An owned listener for close-after-one exchanges.
+/// An owned listener. Connections close after one exchange unless explicitly configured for reuse.
 pub struct Server {
     listener: TcpListener,
     config: ServerConfig,
+    max_requests: usize,
 }
 
 impl Server {
     /// Validate before resolving/binding the explicit address. Port zero requests
     /// an OS-assigned port. Bind and nonblocking setup failures are returned.
     pub fn bind<A: ToSocketAddrs>(address: A, config: ServerConfig) -> io::Result<Self> {
+        Self::bind_limited(address, config, 1)
+    }
+
+    /// Permit 2..=100 requests per connection, completing each response before
+    /// dispatching the next request. Idle connections occupy the serving worker
+    /// until activity, peer close, or the configured idle timeout.
+    pub fn bind_with_keep_alive<A: ToSocketAddrs>(address: A, config: ServerConfig, max_requests: usize) -> io::Result<Self> {
+        if max_requests < 2 || max_requests > MAX_REQUESTS { return Err(io::ErrorKind::InvalidInput.into()); }
+        Self::bind_limited(address, config, max_requests)
+    }
+
+    fn bind_limited<A: ToSocketAddrs>(address: A, config: ServerConfig, max_requests: usize) -> io::Result<Self> {
         config.validate()?;
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, config })
+        Ok(Self { listener, config, max_requests })
     }
 
     /// Return the bound address, including the actual port after binding port zero.
@@ -158,8 +172,8 @@ impl Server {
     /// unstarted exchanges are dropped; in-flight callbacks must still return.
     /// Spawn and accept failures discard queued work and join started workers.
     pub fn run_concurrent(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
-        let Server { listener, config } = self;
-        concurrent(move || listener.accept(), &config, router, stop, limits)
+        let Server { listener, config, max_requests } = self;
+        concurrent(move || listener.accept(), &config, router, stop, limits, max_requests)
     }
 
     fn serve(self, service: Service, stop: &AtomicBool) -> io::Result<()> {
@@ -168,7 +182,8 @@ impl Server {
                 Ok((stream, _)) => {
                     let start = Instant::try_now()?;
                     if stop.load(Ordering::Acquire) { break; }
-                    let _ = exchange(stream, start, &service, &self.config);
+                    let _ = exchange_bounded(stream, start, &service, &self.config, self.max_requests,
+                        || !stop.load(Ordering::Acquire));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::try_sleep(Duration::from_millis(POLL_MILLIS))?;
@@ -182,7 +197,7 @@ impl Server {
 }
 
 fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(accept: F, config: &ServerConfig,
-    router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
+    router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
     if limits.workers == 0 || limits.workers > 64 || limits.queue_capacity == 0
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -193,7 +208,10 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>>(accept: F, conf
         for _ in 0..limits.workers {
             if let Err(error) = thread::Builder::new().spawn_scoped(scope, || {
                 while let Some((stream, start)) = pool.next() {
-                    let _ = exchange(stream, start, &service, config);
+                    let _ = exchange_bounded(stream, start, &service, config, max_requests, || {
+                        let queue = pool.queue.lock().unwrap();
+                        !queue.closed && queue.draining.is_none() && !stop.load(Ordering::Acquire)
+                    });
                 }
             }) {
                 pool.close();
@@ -338,13 +356,16 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
         fn drop(&mut self) { self.open(); }
     }
 
-    for fatal in [true, false] {
+    for (fatal, cap) in [(true, 1), (false, 1), (true, 2), (false, 2)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let mut active = TcpStream::connect(address).unwrap();
         active.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        active.write_all(b"GET /held HTTP/1.0\r\n\r\n").unwrap();
+        if cap == 1 { active.write_all(b"GET /held HTTP/1.0\r\n\r\n").unwrap(); }
+        else {
+            active.write_all(b"GET /held HTTP/1.1\r\nHost:x\r\n\r\nGET /forbidden HTTP/1.1\r\nHost:x\r\n\r\n").unwrap();
+        }
         let mut queued = TcpStream::connect(address).unwrap();
         queued.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         queued.write_all(b"GET /queued HTTP/1.0\r\n\r\n").unwrap();
@@ -370,6 +391,7 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
         let router = builder.build().unwrap();
         let stop = AtomicBool::new(false);
         let stop_ref = &stop;
+        let client = &mut active;
         let mut accepted = 0;
         let admission_start = Instant::now();
         let release = ReleaseOnDrop(release);
@@ -387,15 +409,24 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
             }
             // One worker is in /held and one complete request is queued.
             // Finish the active exchange while the acceptor owns the transition.
-            release.open();
-            let mut wire = Vec::new();
-            active.read_to_end(&mut wire)?;
-            assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+            if cap == 1 {
+                release.open();
+                let mut wire = Vec::new();
+                client.read_to_end(&mut wire)?;
+                assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+            }
+            // For a persistent connection, dropping the accept closure releases
+            // /held while admission still owns the transition lock.
             if fatal { return Err(io::Error::from_raw_os_error(24)); }
             stop_ref.store(true, Ordering::Release);
             Err(io::ErrorKind::WouldBlock.into())
         }, &ServerConfig::default(), &router, &stop,
-            ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::from_secs(5) });
+            ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::from_secs(5) }, cap);
+        if cap == 2 {
+            let mut wire = Vec::new();
+            active.read_to_end(&mut wire).unwrap();
+            assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        }
         if fatal {
             assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
             let mut byte = [0; 1];

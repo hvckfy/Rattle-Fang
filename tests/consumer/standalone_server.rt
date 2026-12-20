@@ -285,6 +285,125 @@ fn concurrent_lifecycle(case: StopCase) -> io::Result<()> {
     })
 }
 
+const EMPTY11: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+const CLOSE11: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const GET11: &[u8] = b"GET /echo HTTP/1.1\r\nHost:x\r\n\r\n";
+static FOLLOWUPS: AtomicUsize = AtomicUsize::new(0);
+
+fn counted(_: &Request) -> Result<Response, RequestError> {
+    FOLLOWUPS.fetch_add(1, Ordering::AcqRel);
+    Ok(Response::new(Status::NoContent, Vec::new()).unwrap())
+}
+
+fn failed(_: &Request) -> Result<Response, RequestError> { Err("private label") }
+
+fn prefix(stream: &mut TcpStream, expected: &[u8]) -> io::Result<()> {
+    let mut bytes = vec![0; expected.len()];
+    stream.read_exact(&mut bytes)?;
+    assert_eq!(bytes.as_slice(), expected);
+    Ok(())
+}
+
+fn persistent_clients(address: &SocketAddr, compiled: bool) -> io::Result<()> {
+    let mut client = connect(address)?;
+    client.write_all(GET11)?;
+    prefix(&mut client, EMPTY11)?;
+    // The inter-message idle budget is independent of the total read budget.
+    thread::sleep(Duration::from_millis(650));
+    client.write_all(b"POST /echo HTTP/1.0\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\nab")?;
+    client.write_all(b"\r\nHEAD /echo HTTP/1.1\r\nHost:x\r\n\r\nGET /count HTTP/1.0\r\n\r\n")?;
+    prefix(&mut client, b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\nab\r\n")?;
+    prefix(&mut client, b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
+    closed_without_response(&mut client)?;
+    assert_eq!(FOLLOWUPS.load(Ordering::Acquire), 0);
+
+    let mut client = connect(address)?;
+    client.write_all(b"HEAD /echo HTTP/1.1\r\nHost:x\r\n\r\nGET /count HTTP/1.1\r\nHost:x\r\n\r\nGET /echo HTTP/1.1\r\nHost:x\r\n\r\n")?;
+    prefix(&mut client, b"HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n")?;
+    prefix(&mut client, CLOSE11)?;
+    closed_without_response(&mut client)?;
+    assert_eq!(FOLLOWUPS.load(Ordering::Acquire), 1);
+
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"GET /echo HTTP/1.0\r\nProxy-Connection: keep-alive\r\n\r\n", b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"),
+        (b"GET /echo HTTP/1.1\r\nHost:x\r\nConnection: Keep-Alive, CLOSE\r\n\r\n", CLOSE11),
+        (b"invalid\r\n", b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n"),
+        (b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 5\r\n\r\n", b"HTTP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n"),
+    ];
+    for &(request, expected) in cases {
+        let mut client = connect(address)?;
+        client.write_all(GET11)?;
+        prefix(&mut client, EMPTY11)?;
+        let mut tail = request.to_vec();
+        tail.extend_from_slice(b"GET /count HTTP/1.1\r\nHost:x\r\n\r\n");
+        client.write_all(&tail)?;
+        prefix(&mut client, expected)?;
+        closed_without_response(&mut client)?;
+    }
+    let mut client = connect(address)?;
+    client.write_all(b"GET /fail HTTP/1.1\r\nHost:x\r\n\r\nGET /count HTTP/1.1\r\nHost:x\r\n\r\n")?;
+    if compiled {
+        prefix(&mut client, b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 4\r\n\r\noops")?;
+    } else {
+        prefix(&mut client, b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n")?;
+    }
+    closed_without_response(&mut client)?;
+    assert_eq!(FOLLOWUPS.load(Ordering::Acquire), 1);
+
+    for partial in [false, true] {
+        let mut client = connect(address)?;
+        client.write_all(GET11)?;
+        prefix(&mut client, EMPTY11)?;
+        if partial {
+            client.write_all(b"G")?;
+            thread::sleep(Duration::from_millis(300));
+            client.write_all(b"E")?;
+            client.set_read_timeout(Some(Duration::from_millis(400)))?;
+        }
+        closed_without_response(&mut client)?;
+    }
+    let mut client = connect(address)?;
+    client.write_all(GET11)?;
+    prefix(&mut client, EMPTY11)?;
+    client.shutdown(std::net::Shutdown::Write)?;
+    closed_without_response(&mut client)
+}
+
+fn persistent_lifecycle(compiled: bool) -> io::Result<()> {
+    FOLLOWUPS.store(0, Ordering::Release);
+    let config = ServerConfig { request_body_limit: 4, idle_timeout: Duration::from_secs(2),
+        read_timeout: Duration::from_millis(500), ..ServerConfig::default() };
+    let server = Server::bind_with_keep_alive(LOOPBACK, config, 3)?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            let result = persistent_clients(&address, compiled);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let routes: &[(&[u8], &[u8], fn(&Request) -> Result<Response, RequestError>)] = &[
+            (b"GET", b"/echo", echo), (b"HEAD", b"/echo", echo), (b"POST", b"/echo", echo),
+            (b"GET", b"/fail", failed), (b"GET", b"/count", counted)];
+        let served = if compiled {
+            let mut builder = RouterBuilder::new(&[]);
+            for &(method, path, handler) in routes { builder.add_pattern(method, path, handler, &[]).unwrap(); }
+            builder.set_error_handlers(fang::ErrorHandlers { on_error: Some(|_, _, draft| {
+                draft.set_body(b"oops".to_vec()).unwrap();
+                Some(())
+            }), ..fang::ErrorHandlers::default() });
+            server.run_concurrent(&builder.build().unwrap(), &stop,
+                ConcurrentConfig { workers: 1, queue_capacity: 2, drain_timeout: Duration::ZERO })
+        } else {
+            let mut exact = Vec::new();
+            for &(method, path, handler) in routes { exact.push(Route::new(method, path, handler).unwrap()); }
+            server.run(&exact, &[], &stop)
+        };
+        client.join().unwrap()?;
+        served
+    })
+}
+
 fn main() -> io::Result<()> {
     let mut invalid = ServerConfig::default();
     invalid.request_body_limit = 0;
@@ -293,6 +412,13 @@ fn main() -> io::Result<()> {
     serve_until_idle_stop()?;
     serve_until_total_read_timeout()?;
     serve_until_admitted_stop()?;
+    for cap in [0, 1, 101] {
+        assert!(matches!(Server::bind_with_keep_alive(LOOPBACK, ServerConfig::default(), cap),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+    }
+    assert!(Server::bind_with_keep_alive(LOOPBACK, ServerConfig::default(), 100).is_ok());
+    persistent_lifecycle(false)?;
+    persistent_lifecycle(true)?;
     for case in [StopCase::Drain, StopCase::Discard, StopCase::ReadExpired] {
         concurrent_lifecycle(case)?;
     }

@@ -32,7 +32,7 @@ An absent `Content-Length` means an empty body. Otherwise Fang accepts one lengt
 - `serve_one` success uses the fixed body `OK\n`; response bodies are limited to 64 KiB.
 - A single five-second monotonic read budget starts when `accept` returns and is shared by the head and declared body. Before each blocking read, Fang sets the socket timeout to the remaining budget; after the request is complete, it checks the clock again and discards a late result before dispatch. A scheduler pause can delay a blocking call's return, so this is not a guarantee of prompt thread scheduling. A separate five-second response-write budget starts when the response is ready. Neither budget covers `accept` or handler execution.
 - `serve_one` returns `200 OK` in the request version on success and rejects non-`GET` methods. Malformed heads, unsupported framing, and heads exceeding the line, field-count, or total head limit receive fixed `HTTP/1.0 400 Bad Request` with body `Bad Request\n`. An otherwise valid, complete head declaring more than 65,536 bytes receives `HTTP/1.0 413 Content Too Large` with body `Content Too Large\n`, without waiting for a body. Neither rejection reflects input. All responses include `Connection: close`. A recognized `HEAD` or a 204 receives neither a body nor `Content-Length`; other responses include exact `Content-Length`.
-- Fang consumes exactly the declared body, including any body bytes buffered with the head. Extra bytes are neither dispatched nor drained; closing with unread data may reset TCP. Clients must not pipeline requests. EOF before the complete head or body, timeout, or read failure closes without a response. A write failure can leave a truncated response.
+- Fang consumes exactly the declared body, including any body bytes buffered with the head. In close-after-one mode extra bytes are neither dispatched nor drained; closing with unread data may reset TCP. EOF before the complete head or body, timeout, or read failure closes without a response. A write failure can leave a truncated response.
 
 The APIs are not stable. Upstream Rattle does not guarantee that programs terminate or stay within resource bounds.
 
@@ -76,6 +76,8 @@ Stop is cooperative. A stop racing with admission may permit one exchange, and a
 
 ### Bounded concurrent server
 
+The default `Server::bind` policy remains close-after-one for serial and concurrent servers. Both support the opt-in [persistent connection policy](#persistent-connections).
+
 `Server::run_concurrent(router, stop, limits)` opts a compiled router into concurrent dispatch. `ConcurrentConfig` requires a fixed worker count (1–64), FIFO queue capacity (1–1024), and drain timeout (zero through 24 hours). Invalid limits return `InvalidInput` before any worker starts. Serial APIs and `ServerConfig` are unchanged.
 
 One acceptor owns the nonblocking listener. It timestamps each accepted socket and transfers it to the queue or closes it immediately if the queue is full, without parsing or sending a 503. At most one extra socket is being admitted beyond the queued and active sockets; the kernel listen backlog is separate. Workers remove one socket under the queue lock, then release the lock before I/O or callbacks. The pinned [accept implementation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/net/socket.rt) requests close-on-exec, not nonblocking mode, for accepted sockets. Queue time counts against the total request-read budget. Each exchange closes its own socket by dropping the [owned descriptor](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/os/fd/owned.rt).
@@ -83,6 +85,16 @@ One acceptor owns the nonblocking listener. It timestamps each accepted socket a
 Set the one-way stop flag to end admission. The idle acceptor polls about every 10 ms; admission racing with stop can enqueue one more socket. At the transition to draining, the acceptor excludes dequeues, closes the listener, publishes a monotonic cutoff and wakes workers. Workers may take queued sockets strictly before the cutoff; leftovers are closed without waiting for active handlers. Scheduling may delay disposal. Zero drain time permits no new dequeue after the transition. A fatal accept closes the queue to new dequeues before releasing the listener. Accept and worker startup failures skip drain, wake started workers, wait for them, and return the error.
 
 The cutoff is **not** a deadline for returning from `run_concurrent`. An exchange already taken by a worker keeps its I/O deadlines, and synchronous callbacks must return before shutdown completes. A panic aborts the process. Fang installs no signal handler and does not change the process signal mask. Applications using Rattle's `Signals::new` must register before the first thread spawn attempt, including any call that starts Fang workers.
+
+### Persistent connections
+
+`Server::bind_with_keep_alive(address, config, max_requests)` opts into reuse for either run mode. The cap must be 2–100 inclusive; invalid settings fail before bind. A serial server or concurrent worker remains occupied while its connection waits for another request. All `serve_one*` functions and `Server::bind` retain close-after-one behavior.
+
+HTTP/1.1 permits reuse by default. HTTP/1.0 requires an explicit `keep-alive` token in `Connection`. All field lines contribute comma-separated, case-insensitive tokens; `close` wins. Malformed tokens disable reuse. `Proxy-Connection` does not participate. For a reusable response Fang omits `Connection` in HTTP/1.1 and sends `Connection: keep-alive` in HTTP/1.0. The final permitted response sends `Connection: close`.
+
+The connection retains at most 1,024 bytes of read-ahead. Once a valid head specifies a body, Fang consumes exactly its declared length. It finishes writing that response before parsing or dispatching buffered bytes as a new request. Each message has fresh request, routing, and callback state. HEAD and 204 never contribute payload bytes. Parse and body errors, callback errors (even with a customized error response), invalid drafts, and I/O failures end reuse. Already-written bytes cannot be retracted.
+
+Request one spends its read budget from accept, including queue time. After a response, the idle timeout bounds waiting for the first bytes of the next message. Its read budget starts when bytes are available to process; each subsequent read also has an inactivity bound. Read and write progress do not reset total budgets. Each response starts a new write budget after preparation. A stop or fatal admission transition prevents new follow-up admissions but does not interrupt an admitted callback or blocking read.
 
 ### Response metadata
 
