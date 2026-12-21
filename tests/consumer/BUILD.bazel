@@ -96,6 +96,15 @@ program_test(
 )
 
 program_test(
+    name = "label_preview",
+    root = "label_preview.rt",
+    srcs = ["label_preview.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
     name = "health_example",
     root = "health_example.rt",
     srcs = ["health_example.rt"],
@@ -122,15 +131,6 @@ program_test(
     loopback = True,
 )
 
-program_test(
-    name = "standalone_server",
-    root = "standalone_server.rt",
-    srcs = ["standalone_server.rt"],
-    deps = ["@fang//:fang", "@rattle//library/std"],
-    const_eval = True,
-    interpret = False,
-    loopback = True,
-)
 program_test(
     name = "standalone_server",
     root = "standalone_server.rt",
