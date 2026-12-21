@@ -2,7 +2,7 @@ name: Proof cache
 
 on:
   push:
-    branches: [master]
+    branches: [master, ci/146-warm-base]
 
 permissions:
   contents: read
