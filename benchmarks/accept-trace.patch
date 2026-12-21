@@ -2,7 +2,7 @@ diff --git a/proofs/Lib.antt b/proofs/Lib.antt
 index 72d7b2c..d08001b 100644
 --- a/proofs/Lib.antt
 +++ b/proofs/Lib.antt
-@@ -18 +18,9 @@ pub server-poll_listener-poll-answer-requires-clause-buffer_1_form {𝓁} :
+@@ -18 +18,10 @@ pub server-poll_listener-poll-answer-requires-clause-buffer_1_form {𝓁} :
  server-poll_listener-poll-answer-requires-clause-buffer_1_form _ = next_entry no_entries
 +
 +pub server-monotonic_ns-clock_gettime-requires-clause-buffer_2 {𝓁} :
@@ -12,7 +12,7 @@ index 72d7b2c..d08001b 100644
 +
 +pub server-monotonic_ns-clock_gettime-requires-clause-may_pass {𝓁} :
 +    needs.server-monotonic_ns-clock_gettime-requires-clause-may_pass-goal {𝓁}
-+server-monotonic_ns-clock_gettime-requires-clause-may_pass = λ _. refl
++server-monotonic_ns-clock_gettime-requires-clause-may_pass = refl
 diff --git a/src/server.rt b/src/server.rt
 index ae9c899..3b8f628 100644
 --- a/src/server.rt

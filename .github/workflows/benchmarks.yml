@@ -124,6 +124,27 @@ jobs:
                 git apply --check "$patch"
                 git apply "$patch"
                 test "$(git diff --name-only)" = $'proofs/Lib.antt\nsrc/server.rt'
+                python3 - <<'PY'
+          from pathlib import Path
+
+          proofs = Path("proofs/Lib.antt").read_text()
+          definitions = (
+              "\n".join((
+                  "pub server-monotonic_ns-clock_gettime-requires-clause-buffer_2 {𝓁} :",
+                  "    needs.server-monotonic_ns-clock_gettime-requires-clause-buffer_2-goal {𝓁}",
+                  "unfolding native.List.replicate",
+                  "server-monotonic_ns-clock_gettime-requires-clause-buffer_2 before = refl",
+              )),
+              "\n".join((
+                  "pub server-monotonic_ns-clock_gettime-requires-clause-may_pass {𝓁} :",
+                  "    needs.server-monotonic_ns-clock_gettime-requires-clause-may_pass-goal {𝓁}",
+                  "server-monotonic_ns-clock_gettime-requires-clause-may_pass = refl",
+              )),
+          )
+          if not all(definition in proofs for definition in definitions):
+              raise SystemExit("applied clock proofs are incomplete")
+          PY
+                echo "preflight=both_clock_proofs_present" >> "$out/accept-provenance.log"
               fi
               echo "$arm $(git rev-parse HEAD) $(sha256sum src/server.rt proofs/Lib.antt)" >> "$out/accept-provenance.log"
               cd benchmarks
