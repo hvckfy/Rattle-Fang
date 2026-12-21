@@ -18,7 +18,12 @@ fn main() -> io::Result<()> {
     app.delete(b"/items/:id", |_, _| Response::text("deleted"))?;
     app.get(b"/items/:id", |_, _| Response::text("found"))?;
     app.head(b"/items/:id", |_, _| Response::text("suppressed"))?;
+    app.get(b"/events", |_, _| Ok(Response::sse(|_| panic!("unexpected producer call"))))?;
+    app.head(b"/events", |_, _| Ok(Response::sse(|_| panic!("unexpected producer call"))))?;
     let router = app.into_router()?;
+    assert!(exchange(&router, b"GET /events HTTP/1.1\r\nHost:x\r\n\r\n").is_none());
+    check(&router, b"HEAD /events HTTP/1.1\r\nHost:x\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n");
     let saved = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\n\r\nsaved";
     check(&router, b"POST /items/42?save HTTP/1.1\r\nHost:x\r\nContent-Length:3\r\n\r\nabcGET / HTTP/1.0\r\n\r\n", saved);
     check(&router, b"POST /items/42?save HTTP/1.1\r\nHost:x\r\nTransfer-Encoding:chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n", saved);

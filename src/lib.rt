@@ -11,6 +11,9 @@ mod json;
 mod protocol;
 mod routing;
 mod server;
+mod stream;
+#[cfg(test)]
+mod stream_tests;
 
 pub use crate::app::App;
 pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
@@ -21,6 +24,7 @@ pub use crate::protocol::{Request, Response, Status};
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
 pub use crate::server::{ConcurrentConfig, Server, ServerConfig};
+pub use crate::stream::StreamWriter;
 
 use crate::protocol::{Head, Progress};
 use std::io::{self, Read, Write};
@@ -174,13 +178,25 @@ fn exchange_message<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, 
         || !followup || may_continue())?;
     remaining(start, config.read_timeout, config.idle_timeout)?;
     if followup && !may_continue() { return None; }
-    let (wire, reuse) = response_wire(decision, service, config.response_body_limit, || below_cap && may_continue())?;
-    let write_start = Instant::try_now().ok()?;
-    write_response(stream, &wire, reuse, || remaining(write_start, config.write_timeout, config.write_timeout))
+    match response_wire(decision, service, config.response_body_limit, || below_cap && may_continue())? {
+        Wire::Buffered(wire, reuse) => {
+            let write_start = Instant::try_now().ok()?;
+            write_response(stream, &wire, reuse, || remaining(write_start, config.write_timeout, config.write_timeout))
+        }
+        Wire::Stream(head, is_head, producer) => {
+            stream::send(stream, &head, is_head, producer, config)?;
+            Some(false)
+        }
+    }
+}
+
+enum Wire {
+    Buffered(Vec<u8>, bool),
+    Stream(Vec<u8>, bool, protocol::Producer),
 }
 
 fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
-    may_reuse: F) -> Option<(Vec<u8>, bool)> {
+    may_reuse: F) -> Option<Wire> {
     use crate::routing::Outcome;
     let mut reuse = false;
     let wire = match decision {
@@ -192,11 +208,23 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
             };
             match result {
                 None => protocol::response(Some(version)),
-                Some(Ok(Outcome::Normal(response))) => {
-                    reuse = may_reuse() && request.permits_reuse(version);
-                    protocol::handler_response(version, &response, request.method(), reuse)
+                Some(Ok(outcome)) => {
+                    let (mut response, normal) = match outcome {
+                        Outcome::Normal(r) => (r, true), Outcome::Terminal(r) => (r, false),
+                    };
+                    if let Some(producer) = response.producer.take() {
+                        let is_head = request.method() == b"HEAD";
+                        if !is_head && matches!(version, protocol::Version::V10) {
+                            protocol::application_error(version, ApplicationError::Internal, false)
+                        } else {
+                            let head = protocol::stream_head(version, &response, is_head);
+                            return Some(Wire::Stream(head, is_head, producer));
+                        }
+                    } else {
+                        reuse = normal && may_reuse() && request.permits_reuse(version);
+                        protocol::handler_response(version, &response, request.method(), reuse)
+                    }
                 }
-                Some(Ok(Outcome::Terminal(response))) => protocol::handler_response(version, &response, request.method(), false),
                 Some(Err(error)) => protocol::application_error(version, error, request.method() == b"HEAD"),
             }
         },
@@ -205,7 +233,7 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
         Progress::Unsupported(is_head) => protocol::unsupported(is_head),
         Progress::More => return None,
     }?;
-    Some((wire, reuse))
+    Some(Wire::Buffered(wire, reuse))
 }
 
 // Send FIN after the complete response, before closing with unread input.
@@ -635,16 +663,19 @@ pub fn serve_one_with_router(listener: &TcpListener, router: &Router) -> io::Res
 }
 
 pub mod testing {
-    use crate::{chunk_rejection, protocol::Chunks, response_wire, Head, Progress, Router, Service, BODY_LIMIT};
+    use crate::{chunk_rejection, protocol::Chunks, response_wire, Head, Progress, Router, Service, Wire, BODY_LIMIT};
 
     /// Run one close-framed exchange against a compiled router without opening a socket.
-    /// Incomplete input or serialization failure yields None; parser rejections yield wire bytes.
+    /// Incomplete input, serialization failure, or a required streaming body yields None;
+    /// parser rejections yield wire bytes. Stream producers are never invoked.
     /// Request and response bodies are limited to 65,536 bytes. Bytes after the first message
     /// are ignored. Handler panics abort the process.
     pub fn exchange(router: &Router, bytes: &[u8]) -> Option<Vec<u8>> {
         let decision = first_request(bytes)?;
-        let (wire, _) = response_wire(decision, &Service::Compiled(router), BODY_LIMIT, || false)?;
-        Some(wire)
+        match response_wire(decision, &Service::Compiled(router), BODY_LIMIT, || false)? {
+            Wire::Buffered(wire, _) | Wire::Stream(wire, true, _) => Some(wire),
+            Wire::Stream(_, false, _) => None,
+        }
     }
 
     fn first_request(bytes: &[u8]) -> Option<Progress> {
