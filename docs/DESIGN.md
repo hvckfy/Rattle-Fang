@@ -176,6 +176,10 @@ There is no asynchronous queue or compression. Writes block on the socket; `flus
 
 Each call scans the document again in linear time with a fixed delimiter stack and no heap allocation. It does not copy or revalidate the returned slice. Handlers choose which fields to require, how to check their types and values, and what to return on failure. There is no typed object codec or schema binding.
 
+`JsonText::field_i64(name)` applies the same lookup and converts the value to `i64`, from -9,223,372,036,854,775,808 through 9,223,372,036,854,775,807. An absent member returns `Ok(None)`; JSON `null` does not. Only an optional minus sign followed by digits is an integer. Any fraction or exponent is rejected, even when the number is whole, so `1.0` and `1e3` fail and nothing is rounded. `-0` returns 0.
+
+`JsonIntegerError` carries no input. `Lookup` wraps any `JsonFieldError`, including duplicates, and takes precedence over the value's type. `NotNumber` means the value is a string, boolean, `null`, array or object. `NotInteger` means a number has a fraction or exponent; it takes precedence over `OutOfRange`, however many digits come first. Conversion rescans the value in linear time without heap allocation.
+
 ### REST consumer example
 
 The [label example](../tests/consumer/rest_example.rt) accepts `POST /api/labels/main` with a JSON string containing one to eight lowercase ASCII letters. The request body, including quotes and escapes, must fit in ten bytes. The handler replaces the shared label under a mutex and returns the previous label as a validated JSON string. Global and group middleware pass the label policy through request-local values. This uses string helpers, not object-field binding or typed serialization; neither is implemented.

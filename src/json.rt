@@ -12,6 +12,15 @@ pub enum JsonFieldError {
     Invalid,
 }
 
+/// Integer field errors never include submitted keys or values.
+#[derive(Debug)]
+pub enum JsonIntegerError {
+    Lookup(JsonFieldError),
+    NotNumber,
+    NotInteger,
+    OutOfRange,
+}
+
 /// JSON failures carry neither submitted bytes nor parser diagnostics.
 #[derive(Debug)]
 pub enum JsonError {
@@ -74,6 +83,21 @@ impl<'a> JsonText<'a> {
             }
             None => Ok(None),
         }
+    }
+
+    /// Convert one root member spelled as a JSON integer in the full `i64` range.
+    pub fn field_i64(&self, name: &str) -> Result<Option<i64>, JsonIntegerError> {
+        let bytes = match self.field(name) {
+            Ok(Some(value)) => value.bytes,
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(JsonIntegerError::Lookup(error)),
+        };
+        let first = Cursor { bytes, pos: 0 }.peek();
+        if first != b'-' && !first.is_ascii_digit() { return Err(JsonIntegerError::NotNumber); }
+        if bytes.iter().any(|b| matches!(*b, b'.' | b'e' | b'E')) { return Err(JsonIntegerError::NotInteger); }
+        let text = std::str::from_utf8(bytes).map_err(|_| JsonIntegerError::Lookup(JsonFieldError::Invalid))?;
+        // The JSON grammar leaves an optional minus and digits, so only the range can fail.
+        text.parse::<i64>().map(|n| Some(n)).map_err(|_| JsonIntegerError::OutOfRange)
     }
 
     /// Decode a string root into owned UTF-8 bytes.
@@ -354,6 +378,70 @@ fn field_uses_existing_byte_and_depth_budgets() {
     bytes.push(b'}');
     let doc = JsonText::parse(&bytes).unwrap();
     assert_eq!(doc.field("x").unwrap().unwrap().as_bytes(), &bytes[5..67]);
+}
+
+#[test]
+fn integer_field_covers_the_exact_range() {
+    let cases: &[(&[u8], i64)] = &[
+        (b"{\"n\":0}", 0), (b"{\"n\":-0}", 0), (b"{\"n\": -7 }", -7),
+        (b"{\"n\":9223372036854775807}", i64::MAX), (b"{\"n\":-9223372036854775808}", i64::MIN),
+    ];
+    for &(bytes, expected) in cases {
+        assert_eq!(JsonText::parse(bytes).unwrap().field_i64("n").unwrap().unwrap(), expected);
+    }
+    let outside: &[&[u8]] = &[b"{\"n\":9223372036854775808}", b"{\"n\":-9223372036854775809}",
+        b"{\"n\":18446744073709551616}", b"{\"n\":-18446744073709551616}"];
+    for &bytes in outside {
+        assert!(matches!(JsonText::parse(bytes).unwrap().field_i64("n"), Err(JsonIntegerError::OutOfRange)));
+    }
+}
+
+#[test]
+fn integer_field_classifies_syntax_before_range() {
+    let prefixes: &[&[u8]] = &[b"{\"n\":", b"{\"n\":-"];
+    for &prefix in prefixes {
+        let mut digits = prefix.to_vec();
+        digits.resize(BODY_LIMIT - 3, b'9');
+        let mut whole = digits.clone();
+        whole.push(b'}');
+        assert!(matches!(JsonText::parse(&whole).unwrap().field_i64("n"), Err(JsonIntegerError::OutOfRange)));
+        digits.extend_from_slice(b".0}");
+        assert_eq!(digits.len(), BODY_LIMIT);
+        assert!(matches!(JsonText::parse(&digits).unwrap().field_i64("n"), Err(JsonIntegerError::NotInteger)));
+    }
+    let fractional: &[&[u8]] = &[b"{\"n\":1.0}", b"{\"n\":-0.0}", b"{\"n\":0.5}", b"{\"n\":1e3}",
+        b"{\"n\":1E0}", b"{\"n\":10e-1}", b"{\"n\":1e999999}"];
+    for &bytes in fractional {
+        assert!(matches!(JsonText::parse(bytes).unwrap().field_i64("n"), Err(JsonIntegerError::NotInteger)));
+    }
+    let other: &[&[u8]] = &[b"{\"n\":null}", b"{\"n\":true}", b"{\"n\":false}", b"{\"n\":\"1\"}",
+        b"{\"n\":\"\"}", b"{\"n\":[1]}", b"{\"n\":{\"n\":1}}"];
+    for &bytes in other {
+        assert!(matches!(JsonText::parse(bytes).unwrap().field_i64("n"), Err(JsonIntegerError::NotNumber)));
+    }
+}
+
+#[test]
+fn integer_field_uses_unique_decoded_root_names() {
+    let doc = JsonText::parse(b"{\"a\":{\"n\":1},\"b\":[{\"n\":2}],\"c\":\"\\\"n\\\":3\",\"\\u006e\":4}").unwrap();
+    assert_eq!(doc.field_i64("n").unwrap().unwrap(), 4);
+    assert!(doc.field_i64("N").unwrap().is_none());
+    let nested = JsonText::parse(b"{\"a\":{\"n\":1},\"b\":[{\"n\":2}]}").unwrap();
+    assert!(nested.field_i64("n").unwrap().is_none());
+    assert!(JsonText::parse(b"{}").unwrap().field_i64("n").unwrap().is_none());
+    // Lookup failures win over the type and range of either occurrence.
+    let duplicates: &[&[u8]] = &[b"{\"n\":1,\"\\u006e\":1}", b"{\"\\u006e\":null,\"n\":9223372036854775808}"];
+    for &bytes in duplicates {
+        assert!(matches!(JsonText::parse(bytes).unwrap().field_i64("n"),
+            Err(JsonIntegerError::Lookup(JsonFieldError::DuplicateField))));
+    }
+    assert!(matches!(JsonText::parse(b"7").unwrap().field_i64("n"),
+        Err(JsonIntegerError::Lookup(JsonFieldError::NotObject))));
+    let mut bytes = b"{\"n\":1".to_vec();
+    for _ in 0..32 { bytes.extend_from_slice(b",\"x\":0"); }
+    bytes.push(b'}');
+    assert!(matches!(JsonText::parse(&bytes).unwrap().field_i64("n"),
+        Err(JsonIntegerError::Lookup(JsonFieldError::TooManyFields))));
 }
 
 #[test]
