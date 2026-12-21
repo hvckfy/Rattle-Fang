@@ -1,0 +1,45 @@
+name: Benchmark request
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  # Rerun the benchmark workflow instead of listening for labels there: a run
+  # skipped for another label would replace the required `benchmark` result.
+  request:
+    if: github.event.label.name == 'benchmark'
+    permissions:
+      actions: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Start the workload for the labeled head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/benchmarks.yml/runs?event=pull_request&head_sha=$HEAD_SHA"
+          while true; do
+            read -r id status < <(gh api "$runs" --jq \
+              "[.workflow_runs[] | select(.pull_requests == [] or any(.pull_requests[]; .number == $PR_NUMBER))][0] // empty | \"\(.id) \(.status)\"") || true
+            if [[ -n ${id:-} ]]; then
+              workload=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" --jq \
+                '.jobs[] | select(.name == "Benchmark workload" and (.conclusion == null or .conclusion == "success")) | .status')
+              if [[ -n $workload ]]; then
+                echo "Run $id already includes the workload."
+                exit 0
+              fi
+              if [[ $status == completed ]]; then
+                if ! gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/rerun"; then
+                  echo "::error::Rerun all jobs of run $id by hand. Tokens for fork pull requests cannot start it."
+                  exit 1
+                fi
+                exit 0
+              fi
+            fi
+            sleep 10
+          done

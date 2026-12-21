@@ -39,6 +39,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -56,7 +57,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          # A rerun keeps its original event, so read the current labels.
+          if ! labels=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name'); then
+            echo "::warning::Pull request labels are unavailable; running the benchmark."
+            labels=benchmark
+          fi
+          if grep -Fxq benchmark <<< "$labels"; then
+            echo 'benchmark=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           loader=$(mktemp "$RUNNER_TEMP/ci-classifier-loader.XXXXXX")
           if git show "$BASE_SHA:scripts/run-ci-classifier.sh" > "$loader" &&
              bash "$loader" "$BASE_SHA" "$HEAD_SHA"; then

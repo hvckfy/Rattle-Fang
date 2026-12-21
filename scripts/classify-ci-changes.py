@@ -15,6 +15,8 @@ JOBS = {
     "benchmark": ("benchmarks.yml", "benchmark"),
 }
 SCAN_LIMIT = 8
+# Other pull requests run the workload only with the `benchmark` label.
+SERVER_IO = {"src/server.rt", "src/stream.rt", "src/buffered_body.rt"}
 
 
 def policy_path(path):
@@ -24,11 +26,14 @@ def policy_path(path):
     }
 
 
+def benchmark_path(path):
+    return (path.startswith(("benchmarks/", "MODULE.bazel", ".bazel")) or path in SERVER_IO
+            or path == ".github/workflows/benchmarks.yml")
+
+
 def classify(paths):
     checks = dict.fromkeys(JOBS, False)
     for path in paths:
-        if policy_path(path) or path.rsplit("/", 1)[-1] == ".gitattributes":
-            return dict.fromkeys(JOBS, True)
         if (
             path.startswith("site/")
             or path.lower().endswith((".md", ".mdx"))
@@ -36,15 +41,17 @@ def classify(paths):
                         "scripts/package-source.sh", "LICENSE"}
         ):
             continue
+        if benchmark_path(path):
+            checks["benchmark"] = True
+        if policy_path(path) or path.rsplit("/", 1)[-1] == ".gitattributes":
+            checks.update(exchange=True, consumer=True, baseline=True)
         elif path.startswith("tests/consumer/"):
             checks["consumer"] = True
         elif path.startswith("tests/"):
             checks["exchange"] = True
-        elif path.startswith("benchmarks/"):
-            checks["benchmark"] = True
-        else:
+        elif not path.startswith("benchmarks/"):
             # The consumer depends on the root Fang module. Check unknown paths too.
-            checks.update(exchange=True, consumer=True, benchmark=True)
+            checks.update(exchange=True, consumer=True)
     return checks
 
 
@@ -169,15 +176,19 @@ def select(base, head, event, repository, workflow, get):
         require(isinstance(pr[side]["ref"], str) and pr[side]["ref"])
     common, = git("merge-base", "--all", base, head).decode().splitlines()
     paths = paths_between(common, head)
-    if any(policy_path(path) for path in paths):
-        return dict.fromkeys(JOBS, True)
     applicable = affected(common, head)
+    if any(policy_path(path) for path in paths):
+        return applicable
 
     # A newly opened or reopened PR can be classified from its complete
     # merge-base diff without requiring historical job evidence.
     if event["action"] != "synchronize":
         return applicable
     require(event["after"] == head)
+    pending = {key for key, (file, _) in JOBS.items()
+               if file == workflow and applicable[key]}
+    if not pending:
+        return applicable
 
     history = git("rev-list", "--first-parent", "--parents", f"--max-count={SCAN_LIMIT + 1}",
                   head).decode().splitlines()
@@ -188,10 +199,6 @@ def select(base, head, event, repository, workflow, get):
     start = [row[0] for row in commits[1:]].index(before) + 1
     require(all(len(row) == 2 for row in commits[:start]))
     decisions = applicable.copy()
-    pending = {key for key, (file, _) in JOBS.items()
-               if file == workflow and applicable[key]}
-    if not pending:
-        return decisions
     for index in range(start, len(commits)):
         candidate = commits[index][0]
         for key, changed in affected(candidate, head).items():

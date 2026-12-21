@@ -94,7 +94,7 @@ Gin is the requested comparison target and adds no dependency to Fang itself. Th
 
 ## Reproduce on hosted Linux
 
-The workflow runs the routine matrix on benchmark-affecting PRs and `master` pushes using [GitHub path filters](https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions#onpushpull_requestpull_request_targetpathspaths-ignore); routine docs-only changes do not trigger it. Do not require this path-filtered workflow as an unconditional branch check. To rerun both modes at all five client counts on an authorized branch with the workflow available, dispatch:
+The workflow runs the routine matrix on `master` pushes that match its path filter. On a pull request, it runs when the change touches the benchmark, server I/O or build pins, or when the PR has the `benchmark` label; see the [exact rule](../CONTRIBUTING.md#claim-a-task). To rerun both modes at all five client counts on an authorized branch with the workflow available, dispatch:
 
 ```sh
 gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref master -f matrix=extended

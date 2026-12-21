@@ -91,7 +91,7 @@ class ClassifierTests(unittest.TestCase):
 
     def test_follow_up_reuses_only_verified_jobs(self):
         self.assertEqual(self.decisions(), {
-            "exchange": False, "consumer": False, "baseline": False, "benchmark": True,
+            "exchange": False, "consumer": False, "baseline": False, "benchmark": False,
         })
 
     def test_repeated_docs_push_requires_an_actual_success(self):
@@ -112,11 +112,11 @@ class ClassifierTests(unittest.TestCase):
             self.event["before"] = previous
             self.evidence(previous, run_id=100+i, conclusion="skipped")
         self.assertEqual(self.decisions(), {
-            "exchange": True, "consumer": True, "baseline": False, "benchmark": True,
+            "exchange": True, "consumer": True, "baseline": False, "benchmark": False,
         })
 
     def test_docs_follow_up_cannot_reuse_a_modified_pr_workflow(self):
-        self.write(".github/workflows/exchange.yml")
+        self.write(".github/workflows/benchmarks.yml")
         previous = self.commit()
         self.write("docs/guide.md", "updated\n")
         self.update_head(self.commit())
@@ -170,20 +170,24 @@ class ClassifierTests(unittest.TestCase):
 
     def test_changed_inputs(self):
         for path, enabled in (
-            ("src/lib.rt", {"exchange", "consumer", "benchmark"}),
-            ("proofs/Lib.antt", {"exchange", "consumer", "benchmark"}),
-            ("BUILD.bazel", {"exchange", "consumer", "benchmark"}),
+            ("src/lib.rt", {"exchange", "consumer"}),
+            ("src/server.rt", {"exchange", "consumer", "benchmark"}),
+            ("src/stream.rt", {"exchange", "consumer", "benchmark"}),
+            ("src/buffered_body.rt", {"exchange", "consumer", "benchmark"}),
+            ("proofs/Lib.antt", {"exchange", "consumer"}),
+            ("BUILD.bazel", {"exchange", "consumer"}),
             ("MODULE.bazel", {"exchange", "consumer", "benchmark"}),
             (".bazelversion", {"exchange", "consumer", "benchmark"}),
-            ("docs/unknown\nrule.bzl", {"exchange", "consumer", "benchmark"}),
+            ("docs/unknown\nrule.bzl", {"exchange", "consumer"}),
             ("tests/consumer/app.rt", {"consumer"}),
             ("tests/BUILD.bazel", {"exchange"}),
             ("benchmarks/gin/go.sum", {"benchmark"}),
             ("README.md", {"consumer"}),
             ("docs/guide\nupdated.md", set()),
-            (".github/workflows/docs.yml", set(ALL)),
-            ("scripts/run-ci-classifier.sh", set(ALL)),
-            ("docs/.gitattributes", set(ALL)),
+            (".github/workflows/benchmarks.yml", set(ALL)),
+            (".github/workflows/docs.yml", {"exchange", "consumer", "baseline"}),
+            ("scripts/run-ci-classifier.sh", {"exchange", "consumer", "baseline"}),
+            ("docs/.gitattributes", {"exchange", "consumer", "baseline"}),
         ):
             with self.subTest(path=path):
                 self.git("checkout", "-q", "--detach", self.before)
@@ -247,12 +251,13 @@ class ClassifierTests(unittest.TestCase):
         self.update_head(self.commit())
         self.event["pull_request"]["head"]["sha"] = self.head
         self.assertEqual(self.decisions(), {
-            "exchange": True, "consumer": True, "baseline": False, "benchmark": True,
+            "exchange": True, "consumer": True, "baseline": False, "benchmark": False,
         })
 
         self.event["action"] = "synchronize"
         self.event["before"] = "a" * 40
         self.assertEqual(self.decisions(), ALL)
+        self.assertFalse(self.decisions("benchmarks.yml")["benchmark"])
 
     def test_docs_change_is_an_archive_input(self):
         for sha, has_guide in ((self.before, False), (self.head, True)):
