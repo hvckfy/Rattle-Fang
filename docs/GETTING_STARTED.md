@@ -43,6 +43,10 @@ Malformed input, a non-string root, the wrong media type, and an invalid label a
 
 Call `App::enable_nosniff()` before compiling the application to append `X-Content-Type-Options: nosniff` to normal and early responses from matched routes. It is off by default and does not change parser rejections, path misses, or method mismatches. If a matched response already sets the field or leaves insufficient response-metadata capacity, Fang discards that response and sends its fixed redacted `500 Internal Server Error`; the callback-error policy does not run. The [proof-enabled consumer example](../tests/consumer/nosniff_example.rt) checks the exact wire responses.
 
+## Allow cross-origin requests
+
+Build a `Cors` policy and pass it to `App::enable_cors(policy)` before compiling the application. `Cors::new()` allows no origin; add each browser origin with `allow_origin(b"https://app.example")`, and add methods, request headers, exposed headers, credentials, and a preflight cache lifetime as needed. Each step returns `Result<Cors, RequestError>` and rejects invalid or conflicting settings, such as a wildcard origin with credentials. Fang answers preflights for routed paths itself and adds CORS fields to matched and callback-error responses. CORS does not authenticate or block requests, so keep authentication and CSRF protection on routes that change state. The [consumer example](../tests/consumer/cors_example.rt) shows a complete policy and its exact responses; see [cross-origin resource sharing](DESIGN.md#cross-origin-resource-sharing-implemented-hosted-verification-pending) for the full behavior and limits.
+
 ## Read and write metadata
 
 In a handler, use `request.header_values(name)` for borrowed, trimmed values in wire order. An empty result means no match; a present empty value is a single empty slice. `request.raw_query()` distinguishes a missing query from an empty one. Use `request.query_pairs()` for up to 32 decoded byte pairs, including duplicates. A decoding error is not automatically a 400: choose `Status::BadRequest` to send an application response, or propagate the error for Fang's fixed 500.

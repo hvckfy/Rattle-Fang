@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, Cors, Request, RequestError, RequestValues, Response, Router};
+use std::io;
+
+const TEXT: &[u8] = b"Content-Type: text/plain; charset=utf-8";
+const ALLOW_APP: &[u8] = b"Access-Control-Allow-Origin: https://app.example";
+const ALLOW_LOCAL: &[u8] = b"Access-Control-Allow-Origin: http://localhost:3000";
+const ALLOW_ANY: &[u8] = b"Access-Control-Allow-Origin: *";
+const CREDENTIALS: &[u8] = b"Access-Control-Allow-Credentials: true";
+const EXPOSE: &[u8] = b"Access-Control-Expose-Headers: X-Total";
+const VARY_ORIGIN: &[u8] = b"Vary: Origin";
+const PREFLIGHT_VARY: &[u8] = b"Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
+const NOSNIFF: &[u8] = b"X-Content-Type-Options: nosniff";
+const NO_CONTENT: &[u8] = b"204 No Content";
+
+// The expected close-delimited HTTP/1.1 response; 204 has no Content-Length.
+fn wire(status: &[u8], fields: &[&[u8]], body: &[u8]) -> Vec<u8> {
+    let mut wire = b"HTTP/1.1 ".to_vec();
+    wire.extend_from_slice(status);
+    wire.extend_from_slice(b"\r\nConnection: close\r\n");
+    for field in fields {
+        wire.extend_from_slice(field);
+        wire.extend_from_slice(b"\r\n");
+    }
+    if status != NO_CONTENT {
+        wire.extend_from_slice(b"Content-Length: ");
+        wire.extend_from_slice(body.len().to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+fn check(router: &Router, input: &[u8], expected: &[u8]) {
+    assert_eq!(exchange(router, input).unwrap().as_slice(), expected);
+}
+
+fn policy_error(reason: RequestError) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, reason) }
+
+fn api_policy() -> Result<Cors, RequestError> {
+    Cors::new()
+        .allow_origin(b"https://app.example")?
+        .allow_origin(b"http://localhost:3000")?
+        .allow_method(b"PUT")?
+        .allow_method(b"DELETE")?
+        .allow_header(b"Content-Type")?
+        .allow_header(b"X-Token")?
+        .expose_header(b"X-Total")?
+        .allow_credentials()?
+        .max_age(600)
+}
+
+fn early(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    assert!(req.method() != b"OPTIONS", "a preflight must not enter middleware");
+    if req.path() == b"/early" { Ok(Some(Response::no_content())) } else { Ok(None) }
+}
+
+fn items(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let mut response = Response::text("items")?;
+    response.add_header(b"X-Total", b"2").map_err(|_| ApplicationError::Internal)?;
+    response.add_header(b"Vary", b"Accept").map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
+fn collide(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let mut response = Response::text("mine")?;
+    response.add_header(b"Access-Control-Allow-Origin", b"*").map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
+fn listed_origins() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/items", items)?;
+    app.put(b"/items/:id", |_, _| panic!("a preflight must not enter the handler"))?;
+    app.get(b"/early", |_, _| panic!("middleware answers first"))?;
+    app.get(b"/invalid", |_, _| Err(ApplicationError::BadRequest))?;
+    app.get(b"/collide", collide)?;
+    app.use_middleware(early);
+    app.enable_cors(api_policy().map_err(policy_error)?);
+    let router = app.into_router()?;
+
+    let allowed: &[&[u8]] = &[TEXT, b"X-Total: 2", b"Vary: Accept, Origin", ALLOW_APP, CREDENTIALS, EXPOSE];
+    check(&router, b"GET /items HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\n\r\n", &wire(b"200 OK", allowed, b"items"));
+    let denied: &[&[u8]] = &[TEXT, b"X-Total: 2", b"Vary: Accept, Origin"];
+    let denied_requests: &[&[u8]] = &[
+        b"GET /items HTTP/1.1\r\nHost: x\r\n\r\n",
+        b"GET /items HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\n\r\n",
+        b"GET /items HTTP/1.1\r\nHost: x\r\nOrigin: https://APP.example\r\n\r\n",
+        b"GET /items HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example/\r\n\r\n",
+        b"GET /items HTTP/1.1\r\nHost: x\r\nOrigin: null\r\n\r\n",
+        b"GET /items HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\nOrigin: https://app.example\r\n\r\n",
+    ];
+    for &request in denied_requests { check(&router, request, &wire(b"200 OK", denied, b"items")); }
+
+    let accepted: &[&[u8]] = &[PREFLIGHT_VARY, ALLOW_LOCAL, CREDENTIALS,
+        b"Access-Control-Allow-Methods: GET, HEAD, POST, PUT, DELETE",
+        b"Access-Control-Allow-Headers: Content-Type, X-Token", b"Access-Control-Max-Age: 600"];
+    let accepted_preflights: &[&[u8]] = &[
+        b"OPTIONS /items/7 HTTP/1.1\r\nHost: x\r\nOrigin: http://localhost:3000\r\nAccess-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: content-type,x-token\r\n\r\n",
+        b"OPTIONS /items HTTP/1.1\r\nHost: x\r\nOrigin: http://localhost:3000\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: , \r\n\r\n",
+    ];
+    for &request in accepted_preflights { check(&router, request, &wire(NO_CONTENT, accepted, b"")); }
+    let rejected: &[&[u8]] = &[PREFLIGHT_VARY];
+    let rejected_preflights: &[&[u8]] = &[
+        b"OPTIONS /items/7 HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\nAccess-Control-Request-Method: PUT\r\n\r\n",
+        b"OPTIONS /items/7 HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: PATCH\r\n\r\n",
+        b"OPTIONS /items/7 HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: put\r\n\r\n",
+        b"OPTIONS /items/7 HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: PUT\r\nAccess-Control-Request-Method: PUT\r\n\r\n",
+        b"OPTIONS /items/7 HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: x-token\r\nAccess-Control-Request-Headers: x-other\r\n\r\n",
+    ];
+    for &request in rejected_preflights { check(&router, request, &wire(NO_CONTENT, rejected, b"")); }
+    let not_found: &[&[u8]] = &[];
+    check(&router, b"OPTIONS /missing HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: PUT\r\n\r\n",
+        &wire(b"404 Not Found", not_found, b"Not Found\n"));
+    let not_allowed: &[&[u8]] = &[b"Allow: GET"];
+    check(&router, b"OPTIONS /items HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\n\r\n",
+        &wire(b"405 Method Not Allowed", not_allowed, b"Method Not Allowed\n"));
+
+    let decorated: &[&[u8]] = &[ALLOW_APP, CREDENTIALS, EXPOSE, VARY_ORIGIN];
+    check(&router, b"GET /early HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\n\r\n", &wire(NO_CONTENT, decorated, b""));
+    check(&router, b"GET /invalid HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\n\r\n",
+        &wire(b"400 Bad Request", decorated, b"Bad Request\n"));
+    let redacted: &[&[u8]] = &[];
+    check(&router, b"GET /collide HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\n\r\n",
+        &wire(b"500 Internal Server Error", redacted, b"Internal Server Error\n"));
+    Ok(())
+}
+
+fn any_origin() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/public", |_, _| Response::text("open"))?;
+    app.enable_cors(Cors::new().allow_any_origin().and_then(|cors| cors.allow_method(b"PUT")).map_err(policy_error)?);
+    app.enable_nosniff();
+    let router = app.into_router()?;
+    let open: &[&[u8]] = &[TEXT, ALLOW_ANY, NOSNIFF];
+    check(&router, b"GET /public HTTP/1.1\r\nHost: x\r\nOrigin: https://any.example\r\n\r\n", &wire(b"200 OK", open, b"open"));
+    check(&router, b"GET /public HTTP/1.1\r\nHost: x\r\n\r\n", &wire(b"200 OK", open, b"open"));
+    let accepted: &[&[u8]] = &[PREFLIGHT_VARY, ALLOW_ANY, b"Access-Control-Allow-Methods: GET, HEAD, POST, PUT", NOSNIFF];
+    check(&router, b"OPTIONS /public HTTP/1.1\r\nHost: x\r\nOrigin: null\r\nAccess-Control-Request-Method: PUT\r\n\r\n",
+        &wire(NO_CONTENT, accepted, b""));
+    let rejected: &[&[u8]] = &[PREFLIGHT_VARY, NOSNIFF];
+    check(&router, b"OPTIONS /public HTTP/1.1\r\nHost: x\r\nOrigin: https://any.example\r\nAccess-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: x-token\r\n\r\n",
+        &wire(NO_CONTENT, rejected, b""));
+    Ok(())
+}
+
+fn default_denies() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/", |_, _| Response::text("home"))?;
+    app.enable_cors(Cors::new());
+    let router = app.into_router()?;
+    let home: &[&[u8]] = &[TEXT, VARY_ORIGIN];
+    check(&router, b"GET / HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\n\r\n", &wire(b"200 OK", home, b"home"));
+    let rejected: &[&[u8]] = &[PREFLIGHT_VARY];
+    check(&router, b"OPTIONS / HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: GET\r\n\r\n",
+        &wire(NO_CONTENT, rejected, b""));
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    listed_origins()?;
+    any_origin()?;
+    default_denies()
+}
