@@ -132,16 +132,36 @@ fn decode(raw: &[u8]) -> Result<Vec<u8>, RequestError> {
     Ok(decoded)
 }
 
-/// A response status supported by the initial routed exchange.
+/// A response status an application may select for a routed response.
+///
+/// Statuses with framing or metadata obligations that Fang cannot satisfy for an
+/// arbitrary handler, such as 405 with `Allow` or 3xx with `Location`, are produced
+/// only by dedicated constructors or the router.
 pub enum Status {
     /// Send `200 OK`.
     Ok,
-    /// Send `404 Not Found`.
-    NotFound,
-    /// Send `400 Bad Request`.
-    BadRequest,
+    /// Send `201 Created`.
+    Created,
+    /// Send `202 Accepted`.
+    Accepted,
     /// Send `204 No Content` without a payload or content length.
     NoContent,
+    /// Send `400 Bad Request`.
+    BadRequest,
+    /// Send `401 Unauthorized`. HTTP requires the application to add a `WWW-Authenticate` challenge.
+    Unauthorized,
+    /// Send `403 Forbidden`.
+    Forbidden,
+    /// Send `404 Not Found`.
+    NotFound,
+    /// Send `409 Conflict`.
+    Conflict,
+    /// Send `422 Unprocessable Content`.
+    UnprocessableContent,
+    /// Send `429 Too Many Requests`.
+    TooManyRequests,
+    /// Send `503 Service Unavailable`.
+    ServiceUnavailable,
 }
 
 /// An owned response with a body bounded by the exchange limit.
@@ -226,12 +246,20 @@ impl Response {
         if body.len() > BODY_LIMIT { return None; }
         let reason: &[u8] = match status {
             Status::Ok => b"200 OK",
-            Status::NotFound => b"404 Not Found",
-            Status::BadRequest => b"400 Bad Request",
+            Status::Created => b"201 Created",
+            Status::Accepted => b"202 Accepted",
             Status::NoContent => {
                 if !body.is_empty() { return None; }
                 NO_CONTENT
             }
+            Status::BadRequest => b"400 Bad Request",
+            Status::Unauthorized => b"401 Unauthorized",
+            Status::Forbidden => b"403 Forbidden",
+            Status::NotFound => b"404 Not Found",
+            Status::Conflict => b"409 Conflict",
+            Status::UnprocessableContent => b"422 Unprocessable Content",
+            Status::TooManyRequests => b"429 Too Many Requests",
+            Status::ServiceUnavailable => b"503 Service Unavailable",
         };
         Some(Self::empty_headers(reason, body))
     }
@@ -799,8 +827,13 @@ pub(super) fn error_draft(error: &ApplicationError) -> Response {
 fn error_parts(error: &ApplicationError) -> (&'static [u8], &'static [u8]) {
     match error {
         ApplicationError::BadRequest => (b"400 Bad Request", b"Bad Request\n"),
+        ApplicationError::Forbidden => (b"403 Forbidden", b"Forbidden\n"),
         ApplicationError::NotFound => (b"404 Not Found", b"Not Found\n"),
+        ApplicationError::Conflict => (b"409 Conflict", b"Conflict\n"),
+        ApplicationError::UnprocessableContent => (b"422 Unprocessable Content", b"Unprocessable Content\n"),
+        ApplicationError::TooManyRequests => (b"429 Too Many Requests", b"Too Many Requests\n"),
         ApplicationError::Internal => (b"500 Internal Server Error", b"Internal Server Error\n"),
+        ApplicationError::ServiceUnavailable => (b"503 Service Unavailable", b"Service Unavailable\n"),
     }
 }
 
@@ -1144,6 +1177,64 @@ fn fixed_response_bytes() {
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nOK\n");
     assert_eq!(response(None).unwrap().as_slice(),
         b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n");
+}
+
+#[test]
+fn application_statuses_have_exact_status_lines() {
+    let cases: [(Status, &[u8]); 11] = [
+        (Status::Ok, b"200 OK"), (Status::Created, b"201 Created"), (Status::Accepted, b"202 Accepted"),
+        (Status::BadRequest, b"400 Bad Request"), (Status::Unauthorized, b"401 Unauthorized"),
+        (Status::Forbidden, b"403 Forbidden"), (Status::NotFound, b"404 Not Found"), (Status::Conflict, b"409 Conflict"),
+        (Status::UnprocessableContent, b"422 Unprocessable Content"),
+        (Status::TooManyRequests, b"429 Too Many Requests"), (Status::ServiceUnavailable, b"503 Service Unavailable"),
+    ];
+    for (status, line) in cases {
+        let r = Response::new(status, b"x".to_vec()).unwrap();
+        let mut expected = b"HTTP/1.1 ".to_vec();
+        expected.extend_from_slice(line);
+        expected.extend_from_slice(b"\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
+        assert_eq!(handler_response(Version::V11, &r, b"GET", false).unwrap(), expected);
+        let mut head = b"HTTP/1.1 ".to_vec();
+        head.extend_from_slice(line);
+        head.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+        assert_eq!(handler_response(Version::V11, &r, b"HEAD", false).unwrap(), head);
+    }
+    let created = Response::json(Status::Created, b"{\"id\":1}".to_vec()).unwrap();
+    assert_eq!(handler_response(Version::V10, &created, b"POST", false).unwrap().as_slice(),
+        b"HTTP/1.0 201 Created\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"id\":1}");
+    assert!(Response::new(Status::Created, vec![0; BODY_LIMIT]).is_some());
+    assert!(Response::new(Status::Created, vec![0; BODY_LIMIT + 1]).is_none());
+    let mut challenge = Response::new(Status::Unauthorized, Vec::new()).unwrap();
+    challenge.add_header(b"WWW-Authenticate", b"Bearer").unwrap();
+    assert_eq!(handler_response(Version::V11, &challenge, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n");
+}
+
+#[test]
+fn application_errors_have_fixed_redacted_wire_forms() {
+    let cases: [(ApplicationError, &[u8]); 8] = [
+        (ApplicationError::BadRequest, b"400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n"),
+        (ApplicationError::Forbidden, b"403 Forbidden\r\nConnection: close\r\nContent-Length: 10\r\n\r\nForbidden\n"),
+        (ApplicationError::NotFound, b"404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n"),
+        (ApplicationError::Conflict, b"409 Conflict\r\nConnection: close\r\nContent-Length: 9\r\n\r\nConflict\n"),
+        (ApplicationError::UnprocessableContent,
+            b"422 Unprocessable Content\r\nConnection: close\r\nContent-Length: 22\r\n\r\nUnprocessable Content\n"),
+        (ApplicationError::TooManyRequests,
+            b"429 Too Many Requests\r\nConnection: close\r\nContent-Length: 18\r\n\r\nToo Many Requests\n"),
+        (ApplicationError::Internal,
+            b"500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n"),
+        (ApplicationError::ServiceUnavailable,
+            b"503 Service Unavailable\r\nConnection: close\r\nContent-Length: 20\r\n\r\nService Unavailable\n"),
+    ];
+    for (error, tail) in cases {
+        let mut expected = b"HTTP/1.1 ".to_vec();
+        expected.extend_from_slice(tail);
+        let draft = error_draft(&error);
+        assert_eq!(handler_response(Version::V11, &draft, b"GET", false).unwrap(), expected);
+        assert_eq!(application_error(Version::V11, error, false).unwrap(), expected);
+    }
+    let head = application_error(Version::V10, ApplicationError::Conflict, true).unwrap();
+    assert_eq!(head.as_slice(), b"HTTP/1.0 409 Conflict\r\nConnection: close\r\n\r\n");
 }
 
 #[test]
