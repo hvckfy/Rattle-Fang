@@ -10,6 +10,7 @@ const METADATA_LINES: usize = 32;
 const METADATA_BYTES: usize = 8192;
 const ATTACHMENT_NAME_LIMIT: usize = 128;
 const INVALID_QUERY: RequestError = "invalid query";
+const INVALID_FORM: RequestError = "invalid form";
 const INVALID_METADATA: RequestError = "invalid response metadata";
 const NO_CONTENT: &[u8] = b"204 No Content";
 
@@ -65,16 +66,26 @@ impl Request {
 
     /// Validate one JSON document after checking its single Content-Type field.
     pub fn json(&self) -> Result<JsonText<'_>, JsonError> {
+        if !self.has_media_type(b"application/json") { return Err(JsonError::MediaType); }
+        JsonText::parse(self.body())
+    }
+
+    fn has_media_type(&self, expected: &[u8]) -> bool {
         let mut found = false;
         for (name, value) in &self.headers {
             if !name.eq_ignore_ascii_case(b"content-type") { continue; }
             let suffix = b"; charset=utf-8";
             let media = if value.ends_with(suffix) { &value[..value.len() - suffix.len()] } else { value.as_slice() };
-            if found || !media.eq_ignore_ascii_case(b"application/json") { return Err(JsonError::MediaType); }
+            if found || !media.eq_ignore_ascii_case(expected) { return false; }
             found = true;
         }
-        if !found { return Err(JsonError::MediaType); }
-        JsonText::parse(self.body())
+        found
+    }
+
+    /// Decode at most 32 ordered byte pairs from an application/x-www-form-urlencoded body.
+    pub fn form_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RequestError> {
+        if !self.has_media_type(b"application/x-www-form-urlencoded") { return Err(INVALID_FORM); }
+        decode_pairs(self.body()).ok_or(INVALID_FORM)
     }
 
     /// Borrow each matching field in wire order, without splitting comma lists.
@@ -93,18 +104,20 @@ impl Request {
 
     /// Decode ordered form-style pairs without changing the routing target.
     pub fn query_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RequestError> {
-        let mut pairs = Vec::new();
-        if let Some(raw) = self.raw_query() {
-            for segment in raw.split(|b| *b == b'&') {
-                if segment.is_empty() { continue; }
-                let end = segment.iter().position(|b| *b == b'=').unwrap_or(segment.len());
-                if end == 0 || pairs.len() == PAIR_LIMIT { return Err(INVALID_QUERY); }
-                let start = if end == segment.len() { end } else { end + 1 };
-                pairs.push((decode(&segment[..end])?, decode(&segment[start..])?));
-            }
-        }
-        Ok(pairs)
+        decode_pairs(self.raw_query().unwrap_or(b"")).ok_or(INVALID_QUERY)
     }
+}
+
+fn decode_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut pairs = Vec::new();
+    for segment in raw.split(|b| *b == b'&') {
+        if segment.is_empty() { continue; }
+        let end = segment.iter().position(|b| *b == b'=').unwrap_or(segment.len());
+        if end == 0 || pairs.len() == PAIR_LIMIT { return None; }
+        let start = if end == segment.len() { end } else { end + 1 };
+        pairs.push((decode(&segment[..end])?, decode(&segment[start..])?));
+    }
+    Some(pairs)
 }
 
 fn escaped(raw: &[u8]) -> Option<u8> {
@@ -112,24 +125,24 @@ fn escaped(raw: &[u8]) -> Option<u8> {
     Some(hex(raw[1])? * 16 + hex(raw[2])?)
 }
 
-fn decode(raw: &[u8]) -> Result<Vec<u8>, RequestError> {
+fn decode(raw: &[u8]) -> Option<Vec<u8>> {
     let mut decoded = Vec::new();
     let mut i = 0;
     while i < raw.len() {
         let byte = match raw[i] {
             b'%' => {
-                let b = escaped(&raw[i..]).ok_or(INVALID_QUERY)?;
+                let b = escaped(&raw[i..])?;
                 i += 2;
                 b
             }
             b'+' => b' ',
             b => b,
         };
-        if byte < 32 || byte == 127 { return Err(INVALID_QUERY); }
+        if byte < 32 || byte == 127 { return None; }
         decoded.push(byte);
         i += 1;
     }
-    Ok(decoded)
+    Some(decoded)
 }
 
 /// A response status an application may select for a routed response.
@@ -164,15 +177,37 @@ pub enum Status {
     ServiceUnavailable,
 }
 
-/// An owned response with a body bounded by the exchange limit.
+pub(super) type Producer = Box<dyn Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static>;
+
+/// An owned response draft with a buffered body or a deferred synchronous producer.
 pub struct Response {
     reason: &'static [u8],
     body: Vec<u8>,
+    pub(super) producer: Option<Producer>,
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     header_bytes: usize,
 }
 
 impl Response {
+    /// Create a terminal 200 response. On HTTP/1.1 the worker calls the producer
+    /// after writing the final head. HEAD never calls it; other HTTP/1.0 requests
+    /// receive a fixed 500 instead. Returning an error closes the connection
+    /// without a final chunk or another status. Panicking aborts the process.
+    pub fn stream<F>(producer: F) -> Self
+    where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+        let mut response = Self::empty_headers(b"200 OK", Vec::new());
+        response.producer = Some(Box::new(producer));
+        response
+    }
+
+    /// Create a stream with the SSE media type. Use `send_data` for UTF-8 events.
+    pub fn sse<F>(producer: F) -> Self
+    where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+        let mut response = Self::stream(producer);
+        response.insert(b"Content-Type", b"text/event-stream".to_vec());
+        response
+    }
+
     /// Create a 200 UTF-8 text response. Check the byte cap before copying.
     pub fn text(text: &str) -> Result<Self, ApplicationError> {
         let bytes = text.as_bytes();
@@ -207,6 +242,7 @@ impl Response {
             return Err("invalid response body");
         }
         self.body = body;
+        self.producer = None;
         Ok(())
     }
 
@@ -241,6 +277,12 @@ impl Response {
         Ok(response)
     }
 
+    /// Quote UTF-8 bytes as one JSON string. Quotes and escapes count toward the 64 KiB limit.
+    pub fn json_string(status: Status, value: &[u8]) -> Result<Self, JsonError> {
+        if matches!(status, Status::NoContent) { return Err(JsonError::NoContent); }
+        Self::json(status, crate::quote_json_string(value)?)
+    }
+
     /// Reject bodies above 64 KiB and nonempty bodies for `NoContent`.
     pub fn new(status: Status, body: Vec<u8>) -> Option<Self> {
         if body.len() > BODY_LIMIT { return None; }
@@ -265,7 +307,7 @@ impl Response {
     }
 
     fn empty_headers(reason: &'static [u8], body: Vec<u8>) -> Self {
-        Self { reason, body, headers: Vec::new(), header_bytes: 0 }
+        Self { reason, body, producer: None, headers: Vec::new(), header_bytes: 0 }
     }
 
     pub(super) fn method_not_allowed(allow: Vec<u8>) -> Self {
@@ -789,8 +831,7 @@ impl Head {
     }
 }
 
-fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], body: &[u8], is_head: bool, reuse: bool) -> Option<Vec<u8>> {
-    if body.len() > BODY_LIMIT { return None; }
+fn head_prefix(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], reuse: bool) -> Vec<u8> {
     let prefix = match version { Version::V10 => b"HTTP/1.0 ", Version::V11 => b"HTTP/1.1 " };
     let mut wire = prefix.to_vec();
     wire.extend_from_slice(reason);
@@ -803,6 +844,19 @@ fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], bo
         wire.extend_from_slice(value);
         wire.extend_from_slice(b"\r\n");
     }
+    wire
+}
+
+pub(super) fn stream_head(version: Version, response: &Response, is_head: bool) -> Vec<u8> {
+    let mut wire = head_prefix(version, response.reason, &response.headers, false);
+    if !is_head { wire.extend_from_slice(b"Transfer-Encoding: chunked\r\n"); }
+    wire.extend_from_slice(b"\r\n");
+    wire
+}
+
+fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], body: &[u8], is_head: bool, reuse: bool) -> Option<Vec<u8>> {
+    if body.len() > BODY_LIMIT { return None; }
+    let mut wire = head_prefix(version, reason, headers, reuse);
     let payload = !is_head && reason != NO_CONTENT;
     if payload {
         wire.extend_from_slice(b"Content-Length: ");
@@ -1271,6 +1325,21 @@ fn json_response_preserves_spelling_and_reserves_media_type() {
 }
 
 #[test]
+fn json_string_response_limits_and_head() {
+    let mut value = vec![b'x'; BODY_LIMIT - 8];
+    value.push(0);
+    let response = Response::json_string(Status::Ok, &value).unwrap();
+    assert_eq!(response.body.len(), BODY_LIMIT);
+    assert!(response.body.ends_with(b"\\u0000\""));
+    assert_eq!(handler_response(Version::V11, &response, b"HEAD", false).unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
+    value.push(b'x');
+    assert!(matches!(Response::json_string(Status::Ok, &value), Err(JsonError::TooLarge)));
+    assert!(matches!(Response::json_string(Status::Ok, b"\xff"), Err(JsonError::Invalid)));
+    assert!(matches!(Response::json_string(Status::NoContent, b"\xff"), Err(JsonError::NoContent)));
+}
+
+#[test]
 fn body_replacement_and_policy_invariants() {
     let mut empty = Response::new(Status::NoContent, Vec::new()).unwrap();
     assert!(empty.set_body(vec![0]).is_err());
@@ -1319,6 +1388,51 @@ fn query_decoding_is_ordered_and_byte_oriented() {
     let invalid: &[&[u8]] = &[b"/?first&=x", b"/?a=%", b"/?%1", b"/?a=%zf", b"/?%00",
         b"/?x=%1f", b"/?x=%7F"];
     for &raw in invalid { assert_eq!(Request::from_line(b"GET", raw).query_pairs().err(), Some(INVALID_QUERY)); }
+}
+
+#[test]
+fn form_pairs_require_one_matching_media_type() {
+    let Progress::Complete(_, mut req) = parse(b"GET /?not=body HTTP/1.0\r\ncOnTeNt-TyPe:\tApplication/X-WWW-Form-Urlencoded; charset=utf-8 \t\r\n\r\n") else {
+        panic!("expected trimmed content type")
+    };
+    assert!(req.form_pairs().unwrap().is_empty());
+    req.body = b"&&same=x%26y&same=%ff+%2B%2520&bare&k=a=b&".to_vec();
+    let pairs = req.form_pairs().unwrap();
+    assert_eq!(pairs.len(), 4);
+    assert_eq!(pairs[0].0.as_slice(), b"same");
+    assert_eq!(pairs[0].1.as_slice(), b"x&y");
+    assert_eq!(pairs[1].0.as_slice(), b"same");
+    assert_eq!(pairs[1].1.as_slice(), b"\xff +%20");
+    assert_eq!(pairs[2].0.as_slice(), b"bare");
+    assert!(pairs[2].1.is_empty());
+    assert_eq!(pairs[3].1.as_slice(), b"a=b");
+    req.headers.push((b"Content-Type".to_vec(), b"application/x-www-form-urlencoded".to_vec()));
+    assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
+    req.headers.clear();
+    assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
+    let invalid: &[&[u8]] = &[b"", b"application/json", b"application/x-www-form-urlencoded; charset=UTF-8",
+        b"application/x-www-form-urlencoded;charset=utf-8", b"application/x-www-form-urlencoded, application/x-www-form-urlencoded"];
+    for &value in invalid {
+        req.headers.push((b"content-type".to_vec(), value.to_vec()));
+        assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
+        req.headers.clear();
+    }
+}
+
+#[test]
+fn form_body_rejects_invalid_pairs_without_partial_results() {
+    let mut req = Request::from_line(b"POST", b"/");
+    req.headers.push((b"content-type".to_vec(), b"application/x-www-form-urlencoded".to_vec()));
+    let invalid: &[&[u8]] = &[b"ok&=empty", b"ok&bad=%", b"ok&bad=%GG", b"ok&%00", b"ok&bad=%7F", b"ok&\x1f", b"ok&v=\x7f"];
+    for &body in invalid {
+        req.body = body.to_vec();
+        assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
+    }
+    req.body.clear();
+    for _ in 0..PAIR_LIMIT { req.body.extend_from_slice(b"&&x"); }
+    assert_eq!(req.form_pairs().unwrap().len(), PAIR_LIMIT);
+    req.body.extend_from_slice(b"&extra");
+    assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
 }
 
 #[test]
@@ -1393,6 +1507,33 @@ fn nosniff_requires_one_free_field_and_its_full_wire_size() {
         let mut request = Request::from_line(b"GET", path);
         assert!(matches!(router.dispatch(&mut request, BODY_LIMIT), Err(ApplicationError::Internal)));
     }
+}
+
+#[test]
+fn request_id_metadata_accounts_for_decimal_width() {
+    use crate::{ErrorHandlers, RouterBuilder};
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_request_id();
+    builder.set_error_handlers(ErrorHandlers {
+        not_found: None, method_not_allowed: None,
+        on_error: Some(|_, _, _| panic!("metadata failure must bypass callback-error policy")),
+    });
+    builder.add_pattern(b"GET", b"/", |_| {
+        let mut response = Response::no_content();
+        let room = METADATA_BYTES - b"X: \r\nX-Request-ID: 9\r\n".len();
+        response.add_header(b"X", &vec![b'a'; room])?;
+        Ok(response)
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    for id in 1usize..10 {
+        let mut request = Request::from_line(b"GET", b"/");
+        let crate::routing::Outcome::Normal(response) = router.dispatch(&mut request, BODY_LIMIT).unwrap() else { panic!("terminal response") };
+        let (name, value) = &response.headers[1];
+        assert_eq!(name.as_slice(), b"X-Request-ID");
+        assert_eq!(value.as_slice(), id.to_string().as_bytes());
+    }
+    let mut request = Request::from_line(b"GET", b"/");
+    assert!(matches!(router.dispatch(&mut request, BODY_LIMIT), Err(ApplicationError::Internal)));
 }
 
 #[test]

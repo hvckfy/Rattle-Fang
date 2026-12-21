@@ -1,6 +1,15 @@
 # Contributing to Fang
 
-Follow the [project standards](AGENTS.md). Write code and documentation in English. The [project plan](PLAN.md#phase-1-remote-linux-ci-baseline) defines the work that must precede the Fang implementation.
+Follow the [project standards](AGENTS.md). Write code and documentation in English. The [project plan](PLAN.md) sets priorities and acceptance criteria.
+
+## Claim a task
+
+Use this process for every contribution, including documentation and CI changes.
+
+1. Search [open issues](https://github.com/hvckfy/Rattle-Fang/issues) and [open pull requests](https://github.com/hvckfy/Rattle-Fang/pulls) by feature and roadmap ID. Check assignees, recent comments and draft PRs. If someone is working on the same change, coordinate there before starting another implementation.
+2. Reuse an existing issue or [open a work item](https://github.com/hvckfy/Rattle-Fang/issues/new?template=work-item.md). Describe one deliverable, its acceptance criteria and the relevant `FANG-xxx` ID if one exists. For example, request IDs and CORS can have separate issues under FANG-022. Keep fixes to an existing PR on its issue. Never post vulnerability details or secrets in a public issue.
+3. Before implementation starts, make sure the issue is assigned to the contributor who will do the work. If you have assignment rights, assign yourself. Otherwise, comment with your scope and request assignment to your account, then wait for the maintainer to assign you. A request alone does not authorize implementation. If someone else is assigned, coordinate before proceeding.
+4. Link a draft PR early for longer tasks. If you pause or hand off work, leave a progress note and link the branch or PR. If you stop, remove your assignment or comment that the task is available again.
 
 The [documentation workflow](.github/workflows/docs.yml) runs on pull requests and pushes to `master` using GitHub-hosted `ubuntu-24.04`. Use single-line inline links to exact-case tracked file paths. Enclose destinations containing spaces in angle brackets. Destinations can contain balanced parentheses and take an optional quoted or parenthesized title. For fragment targets, use plain ATX headings with or without closing `#` markers.
 
@@ -14,7 +23,7 @@ The consumer runs when the root README's single executable Rattle sample changes
 
 ## Prepare a change
 
-1. Select the corresponding task in [PLAN.md](PLAN.md). Confirm its scope, dependencies, and acceptance criteria before starting.
+1. Confirm the scope, dependencies and acceptance criteria on the claimed issue. Use the roadmap ID or issue number as the task ID.
 2. Create a task branch named `<type>/<task-id>-<description>`. Use `feat`, `fix`, `refactor`, `docs`, `test`, `ci`, `perf`, or `chore` as the type and a short, hyphenated description.
 3. Keep the change coherent and preserve unrelated work. Update affected tests, documentation, and roadmap entries. Leave unfinished tasks unchecked.
 4. Review the complete diff against the project standards. Exclude secrets, temporary files, unrelated edits, and generated artifacts.
@@ -22,7 +31,7 @@ The consumer runs when the root README's single executable Rattle sample changes
 ## Submit and merge
 
 1. Commit using [Conventional Commits](https://www.conventionalcommits.org/), such as `docs: clarify the CI baseline`. Push the task branch and open a pull request.
-2. In the pull request, reference the roadmap task. Explain the change and report applicable tests and checks with actual results or reasons they did not run. Run required checks only on approved remote Linux CI.
+2. Link the issue in the PR description. Use `Closes #123` when merging into `master` completes the issue. Use `Refs #123` for partial work and record what remains on the issue. Include the roadmap ID when applicable. Explain the change and report applicable tests and checks with actual results or reasons they did not run. Run required checks only on approved remote Linux CI.
 3. Merge only after acceptance criteria, required review, and applicable CI checks are satisfied. Never bypass branch protections or force-push shared history. Do not perform other destructive history operations without approval.
 4. After each successful merge, verify that the intended changes are present on the default branch. For squash or rebase merges, compare the integrated content or patch rather than relying on commit ancestry.
 5. Confirm the task branch has no unique unfinished work and no active dependent branch. Remove the completed local and remote task branches and their clean worktrees, prune stale Git references and worktree registrations, and fast-forward the local default branch. Preserve uncommitted, unique, user-created, and active work; never force cleanup or discard work that has not been verified.

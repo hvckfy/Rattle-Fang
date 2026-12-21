@@ -87,9 +87,46 @@ program_test(
 )
 
 program_test(
+    name = "rest_example",
+    root = "rest_example.rt",
+    srcs = ["rest_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
     name = "group_example",
     root = "group_example.rt",
     srcs = ["group_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "form_example",
+    root = "form_example.rt",
+    srcs = ["form_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "label_preview",
+    root = "label_preview.rt",
+    srcs = ["label_preview.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "sse_example",
+    root = "sse_example.rt",
+    srcs = ["sse_example.rt"],
     deps = ["@fang//:fang", "@rattle//library/std"],
     interpret = False,
     loopback = True,
@@ -136,6 +173,15 @@ program_test(
     srcs = ["referrer_policy_example.rt"],
     deps = ["@fang//:fang", "@rattle//library/std"],
     interpret = False,
+)
+
+program_test(
+    name = "request_id_example",
+    root = "request_id_example.rt",
+    srcs = ["request_id_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
 )
 
 program_test(

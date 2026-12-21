@@ -108,10 +108,12 @@ fn main() -> io::Result<()> {
     app.get(b"/ready", |_, _| Response::text("ready"))?;
     app.enable_referrer_policy(ReferrerPolicy::StrictOriginWhenCrossOrigin);
     app.enable_referrer_policy(ReferrerPolicy::NoReferrer);
+    app.enable_request_id();
     app.enable_nosniff();
     app.enable_cors(Cors::new());
     let router = app.into_router()?;
-    let ordered: &[&[u8]] = &[TEXT, b"Vary: Origin", b"X-Content-Type-Options: nosniff", b"Referrer-Policy: no-referrer"];
+    let ordered: &[&[u8]] = &[TEXT, b"Vary: Origin", b"X-Content-Type-Options: nosniff", b"Referrer-Policy: no-referrer",
+        b"X-Request-ID: 1"];
     assert_eq!(get(&router, b"/ready"), wire(b"200 OK", ordered, b"ready"));
     let preflight: &[&[u8]] = &[b"Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
         b"X-Content-Type-Options: nosniff", b"Referrer-Policy: no-referrer"];

@@ -1,3 +1,7 @@
+## Linked issue
+
+<!-- Required for every PR. Replace this comment with Closes #123 for a complete fix or Refs #123 for partial work. -->
+
 ## Summary
 
 <!-- Explain the reason for the change and its scope. Reference the relevant PLAN.md task when applicable. -->

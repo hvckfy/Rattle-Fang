@@ -62,6 +62,10 @@ The handler borrows a read-only request. `method()` and `target()` expose the or
 
 `raw_query()` borrows everything after the first literal `?`, distinguishing `None` from `Some` with zero bytes. `query_pairs()` returns owned byte pairs in wire order, including duplicates. It splits on literal `&` and the first literal `=` before decoding. Empty segments are skipped; a bare key has an empty value. `%HH` decodes once, `+` becomes space, and `%2B` remains a literal plus. Decoded high bytes need not be UTF-8. An empty key, invalid escape, decoded C0 or DEL, or more than 32 pairs yields a fixed error label and no partial result. The request-line cap bounds decoded size. Invalid wire escapes already fail head validation.
 
+`Request::form_pairs() -> Result<Vec<(Vec<u8>, Vec<u8>)>, RequestError>` applies the same pair rules to `body()`, not the query. It requires exactly one `Content-Type` field: after trimming field-edge spaces and tabs, the media type must match `application/x-www-form-urlencoded` case-insensitively, with no suffix except the literal `; charset=utf-8`. A missing or duplicate field, comma list, other type or parameter, or invalid pair returns `"invalid form"` with no partial result. The suffix does not validate UTF-8. With a matching type, an absent or empty body returns zero pairs.
+
+The transport enforces its configured body cap (default and maximum 65,536 bytes) before dispatch for both fixed-length and chunked requests. Pair decoding cannot increase the byte count. The helper sends no response: handlers can choose a 400 or map failure to Fang’s fixed 500. Multipart and filesystem uploads remain Planned.
+
 `Response::new(status, body)` takes ownership of at most 65,536 bytes. `Status` selects one of 200 `Ok`, 201 `Created`, 202 `Accepted`, 204 `NoContent`, 400 `BadRequest`, 401 `Unauthorized`, 403 `Forbidden`, 404 `NotFound`, 409 `Conflict`, 422 `UnprocessableContent`, 429 `TooManyRequests`, or 503 `ServiceUnavailable`. Construction returns `None` above the body cap or for a nonempty 204. Fang does not add status-specific metadata: a 401 must carry an application-chosen `WWW-Authenticate` challenge added with `add_header`, and `Retry-After` for 429 or 503 is optional. Status 405 and redirects are available only through the router and `Response::redirect`, which add `Allow` and `Location`; a handler cannot select 500 directly and returns `ApplicationError::Internal` instead. Adding variants to this unstable public enum can break exhaustive matches. `HEAD` handlers run normally; metadata is sent, but neither a payload nor `Content-Length` is sent for `HEAD` or 204. Fang writes application responses in the request version. Method tokens are routing keys, not full HTTP method implementations; Fang does not tunnel for `CONNECT`. Handler execution is not subject to either I/O deadline.
 
 ### In-memory attachments
@@ -133,6 +137,14 @@ Fang emits fields in insertion order. Across all helpers, metadata is limited to
 
 Fixed parser rejections, route misses and dispatch failures carry no application metadata.
 
+### Streaming and server-sent events
+
+`Response::stream(producer)` creates a 200 draft; `Response::sse(producer)` also sets `Content-Type: text/event-stream`. Middleware can finish editing the draft before transmission. Replacing the draft or successfully calling `set_body` discards its producer without calling it. HTTP/1.1 streams always close the connection, including when another request is waiting. The finalized head has `Transfer-Encoding: chunked` and no `Content-Length`. On either version, HEAD retains application metadata but omits both framing fields and never calls the producer. Non-HEAD HTTP/1.0 receives a fixed terminal 500 instead.
+
+After writing the complete head and checking the deadline, the exchange worker invokes the producer once with a borrowed `StreamWriter`. `write(bytes)` sends one nonempty chunk; an empty write only checks state. `send_data(text)` sends one UTF-8 SSE event per chunk. It normalizes CR, LF and CRLF to line breaks, prefixes every line (including empty and trailing lines) with `data: ` and appends a blank line. The configured `response_body_limit` bounds **each** raw write or entire encoded event, excluding HTTP chunk framing. Fang checks the size before sending any bytes of that unit, scans borrowed input and uses fixed-size chunk framing scratch. The sum of units may exceed the cap; producer captures, producer allocations and kernel buffers are outside it.
+
+There is no asynchronous queue or compression. Writes block on the socket; `flush()` just checks state and deadline, not packet delivery. One monotonic write budget covers the head, synchronous production, every short write and the final chunk. A producer that does not return cannot be interrupted. After producer success Fang writes `0\r\n\r\n` only if no writer error was latched and budget remains. A size error, expired budget, producer error or failed write closes without attempting another status or a clean terminator. A transport failure can leave a partial chunk. Writes can detect a disconnected peer but not necessarily immediately; a client that closes only its write half can still read the stream. An active stream occupies an existing worker; stopping admission does not interrupt the producer or a blocked write, or establish a hard shutdown deadline.
+
 ### Bounded JSON (implemented; hosted verification passed)
 
 `JsonText::parse(bytes)` borrows one complete UTF-8 JSON document up to 65,536 bytes, including surrounding JSON whitespace. `as_bytes()` returns the original slice. Arrays and objects may nest up to 32 levels; scalars do not count as a level. The validator uses a fixed stack, accepts every JSON root type, and rejects trailing data, a byte-order mark, unescaped controls, invalid UTF-8 and unpaired surrogate escapes. It validates number syntax without converting numbers. Parsing accepts repeated object names and does not apply schema validation.
@@ -143,6 +155,10 @@ Fixed parser rejections, route misses and dispatch failures carry no application
 
 `JsonError` carries no input. `MediaType` means the request field check failed; `Invalid` means malformed JSON or UTF-8; `TooLarge` and `TooDeep` report the byte and container limits; `NotString` and `NoContent` report the string-root and response-status restrictions. A handler can explicitly return `Status::BadRequest` for rejected input or map an error to a static `RequestError` for Fang's fixed 500. These helpers do not send responses themselves. The transport still rejects oversized declared bodies before dispatch with 413.
 
+### JSON string responses
+
+`Response::json_string(status, value)` borrows UTF-8 bytes and returns an owned JSON string response. It rejects `NoContent` before inspecting the value, then quotes the value and revalidates the resulting document through `Response::json`. The 65,536-byte cap includes the enclosing quotes and every escape. A lower configured response cap still applies when serving. The [label preview example](../tests/consumer/label_preview.rt) decodes and validates a string explicitly; Fang does not bind JSON to application types or infer a schema.
+
 ### JSON object field access (hosted verification passed)
 
 `JsonText::field(name)` returns `Ok(None)` for an absent root member and `Ok(Some(value))` for a unique match, including JSON `null`. The value borrows the original bytes without surrounding whitespace; number spelling, string escapes and internal whitespace are preserved. Names compare after JSON escape decoding, without case folding or Unicode normalization. An empty name is valid.
@@ -150,6 +166,16 @@ Fixed parser rejections, route misses and dispatch failures carry no application
 `JsonFieldError::NotObject` means the root is not an object. `TooManyFields` means it contains more than 32 member occurrences, regardless of earlier matches or duplicates. Nested members do not count. Within the limit, `DuplicateField` means the requested decoded name occurs more than once; duplicates of other names do not affect lookup. `Invalid` is reserved for an inconsistent scanner result or range. Malformed input and invalid UTF-8 are rejected by `parse`, not by field lookup.
 
 Each call scans the document again in linear time with a fixed delimiter stack and no heap allocation. It does not copy or revalidate the returned slice. Handlers choose which fields to require, how to check their types and values, and what to return on failure. There is no typed object codec or schema binding.
+
+### REST consumer example
+
+The [label example](../tests/consumer/rest_example.rt) accepts `POST /api/labels/main` with a JSON string containing one to eight lowercase ASCII letters. The request body, including quotes and escapes, must fit in ten bytes. The handler replaces the shared label under a mutex and returns the previous label as a validated JSON string. Global and group middleware pass the label policy through request-local values. This uses string helpers, not object-field binding or typed serialization; neither is implemented.
+
+Run the loopback example from `tests/consumer` on the pinned hosted Linux toolchain:
+
+```sh
+bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:rest_example_test
+```
 
 ### Bounded HTML text escaping (implemented; hosted verification passed)
 
@@ -214,7 +240,7 @@ There is one router-wide policy. Per-route policies, pattern or suffix origin ma
 
 The result contains the full response bytes with `Connection: close`. Parser rejections return the same fixed wire errors as a one-shot server. If input ends before the parser decides, or serialization cannot produce a response, the result is `None`. Bytes after the first completed message are ignored. A panic or heap exhaustion aborts the process.
 
-Use socket tests for peer behavior, timing and deadlines, persistent connections, real segmentation and backpressure, concurrency, admission, and shutdown. The helper does not exercise those paths.
+Use socket tests for streaming bodies, peer behavior, timing and deadlines, persistent connections, real segmentation and backpressure, concurrency, admission, and shutdown. The helper never invokes stream producers: it returns the finalized head for HEAD and `None` when the response requires streaming a body.
 
 ### Examples and guides (Verified)
 
@@ -243,6 +269,10 @@ The [getting-started guide](GETTING_STARTED.md) uses a one-shot loopback example
 `App::enable_nosniff()` opts into appending `X-Content-Type-Options: nosniff` after post-handlers on normal and early matched-route responses, including 204. The compiled router policy is off by default. It does not add the header to parser rejections, path misses, method mismatches, or callback-error responses. If the draft already contains that field (regardless of name case) or lacks room under the [response metadata limits](#response-metadata), Fang discards the draft, sends the fixed redacted 500, and closes the connection without invoking the callback-error policy. The [consumer loopback test](../tests/consumer/nosniff_example.rt) checks the policy's exact wire responses.
 
 `App::enable_referrer_policy(policy)` opts into appending one `Referrer-Policy` field after `nosniff` on the same responses, and on CORS preflights. `ReferrerPolicy` is a closed enum of the eight W3C tokens, from `NoReferrer` (`no-referrer`) to `UnsafeUrl` (`unsafe-url`), so the field value is always one valid token; a later call replaces the policy. It is off by default and has the same exclusions and failure behavior as `nosniff`: a response that already sets `Referrer-Policy` (regardless of name case) or lacks metadata room becomes the fixed redacted 500 without invoking the callback-error policy. A handler cannot override the router policy for one route. The [consumer example](../tests/consumer/referrer_policy_example.rt) checks the disabled case, normal and early responses, ordering, collisions, and the line and byte capacity boundaries.
+
+`App::enable_request_id()` or `RouterBuilder::enable_request_id()` independently enables a server-generated `X-Request-ID` response field. Like `nosniff`, it is off by default and applies only after post-handlers on normal and early matched responses. `X-Request-ID` follows any `nosniff` and `Referrer-Policy` fields regardless of setup order. CORS preflights, parser rejections, 404/405 route misses, callback-error responses, and redacted fallbacks get no generated ID. A case-insensitive collision with a draft header or insufficient metadata capacity discards the entire draft and sends the same fixed redacted 500.
+
+The value is a decimal counter starting at 1 per compiled router, assigned atomically across its workers. The policy ignores inbound `X-Request-ID` and does not expose the generated value to handlers. Values can have gaps on failure or arrive out of order under concurrency. They can repeat across routers, restarts, or after counter wrap; they are not secrets or globally unique identifiers. See the [request ID consumer example](../tests/consumer/request_id_example.rt).
 
 `into_router()` consumes the App and compiles the table. Both invalid registrations and an invalid combined method list return `io::ErrorKind::InvalidInput`. `run_on(address)` compiles before binding, propagates server errors, and serves serially with `ServerConfig::default()` (65,536-byte request and response caps; five-second idle, read, and write budgets). It enables at most 100 requests per connection. `run()` uses `127.0.0.1:8080`. Neither serial convenience method exposes a stop handle or bounds handler execution.
 

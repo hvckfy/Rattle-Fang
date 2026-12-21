@@ -78,6 +78,9 @@ impl App {
     /// Replace the compiled router's Referrer-Policy; see `RouterBuilder::enable_referrer_policy`.
     pub fn enable_referrer_policy(&mut self, policy: ReferrerPolicy) { self.builder.enable_referrer_policy(policy); }
 
+    /// Generate a router-local X-Request-ID response field after matched-route post-handlers.
+    pub fn enable_request_id(&mut self) { self.builder.enable_request_id(); }
+
     /// Replace the compiled router's CORS policy; see `RouterBuilder::enable_cors`.
     pub fn enable_cors(&mut self, policy: Cors) { self.builder.enable_cors(policy); }
 
