@@ -7,7 +7,8 @@ index 72d7b2c..d08001b 100644
 +
 +pub server-monotonic_ns-clock_gettime-requires-clause-buffer_2 {𝓁} :
 +    needs.server-monotonic_ns-clock_gettime-requires-clause-buffer_2-goal {𝓁}
-+server-monotonic_ns-clock_gettime-requires-clause-buffer_2 _ = refl
++unfolding native.List.replicate
++server-monotonic_ns-clock_gettime-requires-clause-buffer_2 before = refl
 +
 +pub server-monotonic_ns-clock_gettime-requires-clause-may_pass {𝓁} :
 +    needs.server-monotonic_ns-clock_gettime-requires-clause-may_pass-goal {𝓁}
