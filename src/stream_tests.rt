@@ -1,0 +1,178 @@
+use crate::{exchange_bounded, ApplicationError, Request, RequestError, RequestValues, Response,
+    Route, ServerConfig, Service, StreamWriter};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-Test: final\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+fn pair(request: &[u8]) -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let timeout = Duration::from_secs(8);
+    let mut client = TcpStream::connect_timeout(&listener.local_addr().unwrap(), timeout).unwrap();
+    client.set_write_timeout(Some(timeout)).unwrap();
+    client.set_read_timeout(Some(timeout)).unwrap();
+    client.write_all(request).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    (client, listener.accept().unwrap().0)
+}
+
+fn draft(req: &Request) -> Result<Response, RequestError> {
+    let mode = req.raw_query().unwrap_or(b"").to_vec();
+    let mut response = Response::stream(move |writer: &mut StreamWriter| {
+        writer.write(b"")?;
+        writer.write(b"12345678")?;
+        match mode.as_slice() {
+            b"ok" => writer.write(b"abcdefgh"),
+            b"large" => { assert!(writer.write(b"123456789").is_err()); Ok(()) }
+            b"sse" => { assert!(writer.send_data("x").is_err()); Ok(()) }
+            b"empty-event" => writer.send_data(""),
+            b"error" => Err("private label"),
+            b"late" => { thread::sleep(Duration::from_millis(300)); assert!(writer.write(b"next").is_err()); Ok(()) }
+            b"late-end" => { thread::sleep(Duration::from_millis(300)); Ok(()) }
+            _ => panic!("suppressed producer ran"),
+        }
+    });
+    response.add_header(b"X-Test", b"final")?;
+    if req.raw_query().unwrap_or(b"") == b"replace" { response.set_body(b"ok".to_vec())?; }
+    Ok(response)
+}
+
+#[test]
+fn terminal_streams_frame_only_complete_admitted_units() {
+    for (mode, suffix) in [
+        ("ok", "8\r\nabcdefgh\r\n0\r\n\r\n"),
+        ("large", ""), ("sse", ""), ("error", ""), ("late", ""), ("late-end", ""),
+        ("empty-event", "8\r\ndata: \n\n\r\n0\r\n\r\n"),
+    ] {
+        let mut req = b"GET /?".to_vec();
+        req.extend_from_slice(mode.as_bytes());
+        req.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n");
+        let (mut client, stream) = pair(&req);
+        let routes = [Route::new(b"GET", b"/", draft).unwrap(),
+            Route::new(b"GET", b"/never", |_| panic!("dispatched after stream")).unwrap()];
+        let mut config = ServerConfig::default();
+        config.response_body_limit = 8;
+        if mode.starts_with("late") { config.write_timeout = Duration::from_millis(200); }
+        let _ = exchange_bounded(stream, Instant::now(), &Service::Exact(&routes, &[]), &config, 2, || true);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        let mut expected = HEAD.to_vec();
+        expected.extend_from_slice(b"8\r\n12345678\r\n");
+        expected.extend_from_slice(suffix.as_bytes());
+        assert_eq!(wire, expected);
+    }
+}
+
+#[test]
+fn unsupported_suppressed_and_replaced_producers_never_run() {
+    for (request, expected) in [
+        ("HEAD / HTTP/1.0\r\n\r\n", "HTTP/1.0 200 OK\r\nConnection: close\r\nX-Test: final\r\n\r\n"),
+        ("HEAD / HTTP/1.1\r\nHost:x\r\n\r\n", "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Test: final\r\n\r\n"),
+        ("GET / HTTP/1.0\r\n\r\n", "HTTP/1.0 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n"),
+        ("GET /?replace HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Test: final\r\nContent-Length: 2\r\n\r\nok"),
+    ] {
+        let (mut client, stream) = pair(request.as_bytes());
+        let routes = [Route::new(b"GET", b"/", draft).unwrap(), Route::new(b"HEAD", b"/", draft).unwrap()];
+        exchange_bounded(stream, Instant::now(), &Service::Exact(&routes, &[]), &ServerConfig::default(), 2, || true).unwrap();
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        assert_eq!(wire.as_slice(), expected.as_bytes());
+    }
+}
+
+fn wait(flag: &AtomicBool) {
+    let start = Instant::now();
+    while !flag.load(Ordering::Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn post_middleware_finishes_or_discards_stream_before_commit() {
+    use crate::{ContextLayer, RouterBuilder};
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_nosniff();
+    builder.set_global_layers(&[ContextLayer { pre: None, post: Some(|req, _, response| {
+        if req.raw_query().is_some() { return Err(ApplicationError::Internal); }
+        response.add_header(b"X-Post", b"yes").map_err(|_| ApplicationError::Internal)
+    }) }]);
+    builder.add_pattern(b"GET", b"/", |req| {
+        let discarded = req.raw_query().is_some();
+        Ok(Response::stream(move |_| {
+            assert!(!discarded);
+            Ok(())
+        }))
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    for (req, expected) in [
+        ("GET / HTTP/1.1\r\nHost:x\r\n\r\n", "HTTP/1.1 200 OK\r\nConnection: close\r\nX-Post: yes\r\nX-Content-Type-Options: nosniff\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+        ("GET /?discard HTTP/1.1\r\nHost:x\r\n\r\n", "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n"),
+    ] {
+        let (mut client, stream) = pair(req.as_bytes());
+        exchange_bounded(stream, Instant::now(), &Service::Compiled(&router), &ServerConfig::default(), 2, || true).unwrap();
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        assert_eq!(wire.as_slice(), expected.as_bytes());
+    }
+}
+
+#[test]
+fn client_observes_first_chunk_while_producer_is_gated() {
+    for disconnect in [false, true] {
+        let (mut client, stream) = pair(b"GET / HTTP/1.1\r\nHost:x\r\n\r\n");
+        let gate = Arc::new(AtomicBool::new(false));
+        let release = gate.clone();
+        let sent = Arc::new(AtomicBool::new(false));
+        let witness = sent.clone();
+        let routes = [Route::with_context(b"GET", b"/", move |_: &Request, _: &mut RequestValues| {
+            let gate = gate.clone();
+            let sent = sent.clone();
+            let mut response = Response::stream(move |w: &mut StreamWriter| {
+                w.write(b"a")?;
+                // Leave unread data when the client drops, forcing a full reset on Linux.
+                w.write(b"b")?;
+                sent.store(true, Ordering::Release);
+                wait(&gate);
+                if disconnect {
+                    for _ in 0..1024 {
+                        if w.write(b"after close").is_err() {
+                            assert!(w.flush().is_err());
+                            return Ok(());
+                        }
+                    }
+                    panic!("peer close not observed");
+                }
+                w.write(b"c")
+            });
+            response.add_header(b"X-Test", b"final").map_err(|_| ApplicationError::Internal)?;
+            Ok(response)
+        }, &[]).unwrap()];
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| exchange_bounded(stream, Instant::now(), &Service::Exact(&routes, &[]),
+                &ServerConfig::default(), 1, || false));
+            let mut expected = HEAD.to_vec();
+            expected.extend_from_slice(b"1\r\na\r\n1\r\n");
+            let mut first = vec![0; expected.len()];
+            client.read_exact(&mut first).unwrap();
+            assert_eq!(first, expected);
+            wait(&witness);
+            if disconnect {
+                drop(client);
+                release.store(true, Ordering::Release);
+                assert!(worker.join().unwrap().is_none());
+            } else {
+                release.store(true, Ordering::Release);
+                let mut tail = Vec::new();
+                client.read_to_end(&mut tail).unwrap();
+                assert_eq!(tail.as_slice(), b"b\r\n1\r\nc\r\n0\r\n\r\n");
+                worker.join().unwrap().unwrap();
+            }
+        });
+    }
+}

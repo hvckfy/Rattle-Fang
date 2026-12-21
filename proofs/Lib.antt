@@ -11,6 +11,7 @@ from Rattle.core.specs.Lemmas.Auto use auto
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 
 pub buffered_partition {ℓ} : {A : Type ℓ} (start count : ℕ) (buf : List A)
     → take count (drop start buf) ++ drop (start + count) buf ≡ drop start buf
@@ -20,14 +21,14 @@ buffered_partition start count buf =
 
 pub ruleset buffered_body-copy_buffered-default_tactic = (auto, buffered_partition)
 
-pub server-poll_listener-poll-answer-requires-clause-buffer_1_not_empty {𝓁} :
-    needs.server-poll_listener-poll-answer-requires-clause-buffer_1_not_empty-goal {𝓁}
-server-poll_listener-poll-answer-requires-clause-buffer_1_not_empty known = grind_qf
+pub server-poll_one-poll-answer-requires-clause-buffer_1_not_empty {𝓁} :
+    needs.server-poll_one-poll-answer-requires-clause-buffer_1_not_empty-goal {𝓁}
+server-poll_one-poll-answer-requires-clause-buffer_1_not_empty known = grind_qf
 
-pub server-poll_listener-poll-answer-requires-clause-buffer_1 {𝓁} :
-    needs.server-poll_listener-poll-answer-requires-clause-buffer_1-goal {𝓁}
-server-poll_listener-poll-answer-requires-clause-buffer_1 _ = refl
+pub server-poll_one-poll-answer-requires-clause-buffer_1 {𝓁} :
+    needs.server-poll_one-poll-answer-requires-clause-buffer_1-goal {𝓁}
+server-poll_one-poll-answer-requires-clause-buffer_1 _ = refl
 
-pub server-poll_listener-poll-answer-requires-clause-buffer_1_form {𝓁} :
-    needs.server-poll_listener-poll-answer-requires-clause-buffer_1_form-goal {𝓁}
-server-poll_listener-poll-answer-requires-clause-buffer_1_form _ = next_entry no_entries
+pub server-poll_one-poll-answer-requires-clause-buffer_1_form {𝓁} :
+    needs.server-poll_one-poll-answer-requires-clause-buffer_1_form-goal {𝓁}
+server-poll_one-poll-answer-requires-clause-buffer_1_form _ = next_entry no_entries

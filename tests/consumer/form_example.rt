@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+use fang::{Request, RequestError, Response, Route, Status};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::time::Duration;
+
+const FORM: &[u8] = b"Content-Type: application/x-www-form-urlencoded\r\n";
+const BAD: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const SAVED: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nsaved";
+
+fn submit(request: &Request) -> Result<Response, RequestError> {
+    let pairs = match request.form_pairs() {
+        Ok(pairs) => pairs,
+        Err(_) => return Ok(Response::new(Status::BadRequest, Vec::new()).unwrap()),
+    };
+    if pairs.is_empty() { return Ok(Response::no_content()); }
+
+    let tags = pairs.len() == 3 && pairs[0].0.as_slice() == b"tag" && pairs[0].1.as_slice() == b"a b"
+        && pairs[1].0.as_slice() == b"tag" && pairs[1].1.as_slice() == b"+&=\xff%20"
+        && pairs[2].0.as_slice() == b"flag" && pairs[2].1.is_empty();
+    let batch = pairs.len() == 32 && pairs.iter().all(|pair| pair.0.as_slice() == b"tag" && pair.1.as_slice() == b"x");
+    let note = pairs.len() == 1 && pairs[0].0.as_slice() == b"note" && pairs[0].1.len() == 65536 - 5
+        && pairs[0].1.iter().all(|byte| *byte == b'n');
+    if tags || batch || note {
+        Ok(Response::new(Status::Ok, b"saved".to_vec()).unwrap())
+    } else {
+        Ok(Response::new(Status::BadRequest, b"unexpected fields".to_vec()).unwrap())
+    }
+}
+
+fn check(fields: &[u8], framing: &[u8], payload: &[u8], expected: &[u8]) -> io::Result<()> {
+    let routes = [Route::new(b"POST", b"/submit", submit).unwrap()];
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let timeout = Duration::from_secs(5);
+    let mut client = TcpStream::connect_timeout(&listener.local_addr()?, timeout)?;
+    client.set_write_timeout(Some(timeout))?;
+    client.set_read_timeout(Some(timeout))?;
+    client.write_all(b"POST /submit HTTP/1.1\r\nHost: localhost\r\n")?;
+    client.write_all(fields)?;
+    client.write_all(framing)?;
+    client.write_all(b"\r\n")?;
+    client.write_all(payload)?;
+    client.shutdown(Shutdown::Write)?;
+    fang::serve_one_with_routes(&listener, &routes)?;
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire)?;
+    assert_eq!(wire.as_slice(), expected);
+    Ok(())
+}
+
+fn fixed(fields: &[u8], body: &[u8], expected: &[u8]) -> io::Result<()> {
+    let mut framing = b"Content-Length: ".to_vec();
+    framing.extend_from_slice(body.len().to_string().as_bytes());
+    framing.extend_from_slice(b"\r\n");
+    check(fields, &framing, body, expected)
+}
+
+fn main() -> io::Result<()> {
+    let tags = b"&&tag=a+b&tag=%2B%26%3D%ff%2520&flag&";
+    fixed(b"cOnTeNt-TyPe:\tApplication/X-WWW-Form-Urlencoded; charset=utf-8 \t\r\n", tags, SAVED)?;
+    // Split a percent escape across chunks; the helper sees only the joined payload.
+    check(FORM, b"Transfer-Encoding: chunked\r\n",
+        b"10\r\n&&tag=a+b&tag=%2\r\n15\r\nB%26%3D%ff%2520&flag&\r\n0\r\n\r\n", SAVED)?;
+    check(FORM, b"", b"", b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
+    let media: &[&[u8]] = &[b"", b"Content-Type: text/plain\r\n",
+        b"Content-Type: application/x-www-form-urlencoded\r\nContent-Type: application/x-www-form-urlencoded\r\n"];
+    for &fields in media { fixed(fields, tags, BAD)?; }
+    let malformed: &[&[u8]] = &[b"tag=ok&flag=%a", b"tag=ok&=v", b"%00key=x", b"tag=%7F"];
+    for &body in malformed { fixed(FORM, body, BAD)?; }
+    let mut batch = Vec::new();
+    for _ in 0..32 { batch.extend_from_slice(b"tag=x&"); }
+    fixed(FORM, &batch, SAVED)?;
+    batch.extend_from_slice(b"tag=x");
+    fixed(FORM, &batch, BAD)?;
+    let mut note = b"note=".to_vec();
+    note.resize(65536, b'n');
+    fixed(FORM, &note, SAVED)?;
+    check(FORM, b"Content-Length: 65537\r\n", b"",
+        b"HTTP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n")
+}

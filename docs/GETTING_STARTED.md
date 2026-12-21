@@ -33,12 +33,28 @@ The health request needs no framing fields; its handler receives an empty `Reque
 
 The listener blocks in `accept` if no client connects. Each call handles one connection, not a stream of requests. The example has no concurrency or graceful shutdown and is not a production server. See the [design](DESIGN.md) for request limits, middleware ordering, and error responses.
 
+## Preview a label from a JSON string
+
+The [label preview example](../tests/consumer/label_preview.rt) registers `POST /labels/preview`. Send a JSON string with `Content-Type: application/json`. The handler calls `request.json()?.decode_string()` and accepts labels from 1 through 16 decoded UTF-8 bytes. For example, `"A\u0022B"` becomes the three-byte label `A"B`; `Response::json_string` returns `"A\"B"` on the wire. The constructor limits the encoded body, quotes and escapes included, to 65,536 bytes.
+
+Malformed input, a non-string root, the wrong media type, and an invalid label all receive the same application-defined 400 with body `"invalid label"`. Fang does not bind fields or validate a schema. A declared body above the transport cap receives 413 before the handler runs. The hosted consumer target is `//:label_preview_test`.
+
 ## Opt in to `nosniff`
 
 Call `App::enable_nosniff()` before compiling the application to append `X-Content-Type-Options: nosniff` to normal and early responses from matched routes. It is off by default and does not change parser rejections, path misses, or method mismatches. If a matched response already sets the field or leaves insufficient response-metadata capacity, Fang discards that response and sends its fixed redacted `500 Internal Server Error`; the callback-error policy does not run. The [proof-enabled consumer example](../tests/consumer/nosniff_example.rt) checks the exact wire responses.
 
+## Generate a response request ID
+
+Call `App::enable_request_id()` before compiling the application. Normal and early matched-route responses then carry `X-Request-ID: 1`, `X-Request-ID: 2`, and so on from that router. Fang does not echo the client's ID or pass the generated ID to callbacks. Leave one metadata line and enough bytes for the complete field after post-handlers and any `nosniff` field; do not set `X-Request-ID` yourself when the policy is enabled. See the [consumer example](../tests/consumer/request_id_example.rt) and [policy scope and counter limits](DESIGN.md#application-setup).
+
+## Allow cross-origin requests
+
+Build a `Cors` policy and pass it to `App::enable_cors(policy)` before compiling the application. `Cors::new()` allows no origin; add each browser origin with `allow_origin(b"https://app.example")`, and add methods, request headers, exposed headers, credentials, and a preflight cache lifetime as needed. Each step returns `Result<Cors, RequestError>` and rejects invalid or conflicting settings, such as a wildcard origin with credentials. Fang answers preflights for routed paths itself and adds CORS fields to matched and callback-error responses. CORS does not authenticate or block requests, so keep authentication and CSRF protection on routes that change state. The [consumer example](../tests/consumer/cors_example.rt) shows a complete policy and its exact responses; see [cross-origin resource sharing](DESIGN.md#cross-origin-resource-sharing-implemented-hosted-verification-pending) for the full behavior and limits.
+
 ## Read and write metadata
 
 In a handler, use `request.header_values(name)` for borrowed, trimmed values in wire order. An empty result means no match; a present empty value is a single empty slice. `request.raw_query()` distinguishes a missing query from an empty one. Use `request.query_pairs()` for up to 32 decoded byte pairs, including duplicates. A decoding error is not automatically a 400: choose `Status::BadRequest` to send an application response, or propagate the error for Fang's fixed 500.
+
+For a URL-encoded POST, the [form example](../tests/consumer/form_example.rt) calls `request.form_pairs()` and chooses a fixed 400 on error instead of echoing input. Send one `Content-Type: application/x-www-form-urlencoded` field, optionally ending in the literal `; charset=utf-8`. The helper reads fixed-length or chunked bodies up to the configured cap (at most 65,536 bytes) and returns at most 32 ordered byte pairs, not UTF-8 strings. Empty keys, malformed percent escapes and decoded C0 or DEL bytes fail. This unstable helper does not parse multipart uploads.
 
 Use `add_header` for an opaque printable ASCII field, `content_type` for one media type, and `set_cookie` for a cookie with fixed security attributes. Together these helpers allow 32 lines and 8 KiB of serialized metadata. Fang does not infer a content type or provide TLS. `Response::redirect` accepts a validated local location and returns an empty 302. A 204 requires an empty body; both 204 and `HEAD` omit the body and `Content-Length` but retain metadata. `Response::json(Status::Created, body)` returns a 201 JSON resource. For authentication middleware, return `Ok(Some(response))` with `Status::Unauthorized` and a `WWW-Authenticate` field; other failures such as `ApplicationError::Forbidden`, `Conflict`, `UnprocessableContent`, `TooManyRequests`, and `ServiceUnavailable` send fixed redacted responses. See [response metadata](DESIGN.md#response-metadata) for the accepted syntax and limits. The API is unstable: new `Status` variants can break exhaustive matches.

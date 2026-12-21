@@ -32,6 +32,7 @@ pub struct ServerConfig {
     /// Requested Linux listen queue limit, 1..=i32::MAX (default 128).
     pub listen_backlog: u32,
     pub request_body_limit: usize,
+    /// Maximum buffered body, raw stream unit, or encoded SSE event (not total stream size).
     pub response_body_limit: usize,
     /// Maximum inactivity during a blocking receive.
     pub idle_timeout: Duration,
@@ -228,11 +229,15 @@ fn listen_result(answer: isize) -> io::Result<()> {
 
 fn poll_listener(fd: i32) -> io::Result<bool> {
     if fd < 0 { return Err(io::Error::from_raw_os_error(EBADF)); }
+    poll_hint(poll_one(fd, POLLIN, POLL_MILLIS as u32))
+}
+
+pub(super) fn poll_one(fd: i32, events: u8, timeout_ms: u32) -> isize {
     // Pinned Linux x86-64 pollfd: descriptor, requested events, zero revents.
     let [a, b, c, d] = fd.to_le_bytes();
-    let mut entry = [a, b, c, d, POLLIN, 0, 0, 0];
-    let answer = linux::poll(&mut entry, 1, POLL_MILLIS as u32);
-    poll_hint(answer)
+    let mut entry = [a, b, c, d, events, 0, 0, 0];
+    let answer = linux::poll(&mut entry, 1, timeout_ms);
+    answer
 }
 
 fn poll_hint(answer: isize) -> io::Result<bool> {
@@ -531,7 +536,8 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
         fn drop(&mut self) { self.open(); }
     }
 
-    for (fatal, cap) in [(true, 1), (false, 1), (true, 2), (false, 2)] {
+    for (fatal, cap, streaming) in [(true, 1, false), (false, 1, false), (true, 2, false), (false, 2, false),
+        (false, 2, true)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -552,6 +558,16 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
         let started = entered.clone();
         let gate = release.clone();
         builder.add_pattern_with_context(b"GET", b"/held", move |_: &Request, _: &mut RequestValues| {
+            if streaming {
+                let entered = started.clone();
+                let release = gate.clone();
+                return Ok(Response::stream(move |writer: &mut crate::StreamWriter| {
+                    writer.write(b"a")?;
+                    entered.store(true, Ordering::Release);
+                    wait_for_test_flag(&release);
+                    writer.write(b"b")
+                }));
+            }
             started.store(true, Ordering::Release);
             wait_for_test_flag(&gate);
             Ok(Response::new(Status::Ok, Vec::new()).unwrap())
@@ -601,7 +617,11 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
         if cap == 2 {
             let mut wire = Vec::new();
             active.read_to_end(&mut wire).unwrap();
-            assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            if streaming {
+                assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\n\r\n");
+            } else {
+                assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+            }
         }
         if fatal {
             assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
