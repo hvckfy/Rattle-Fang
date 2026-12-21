@@ -12,7 +12,7 @@ index 72d7b2c..d08001b 100644
 +
 +pub server-monotonic_ns-clock_gettime-requires-clause-may_pass {𝓁} :
 +    needs.server-monotonic_ns-clock_gettime-requires-clause-may_pass-goal {𝓁}
-+server-monotonic_ns-clock_gettime-requires-clause-may_pass known_1 = known_1
++server-monotonic_ns-clock_gettime-requires-clause-may_pass known_1 = refl
 diff --git a/src/server.rt b/src/server.rt
 index ae9c899..3b8f628 100644
 --- a/src/server.rt

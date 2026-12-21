@@ -138,7 +138,7 @@ jobs:
               "\n".join((
                   "pub server-monotonic_ns-clock_gettime-requires-clause-may_pass {𝓁} :",
                   "    needs.server-monotonic_ns-clock_gettime-requires-clause-may_pass-goal {𝓁}",
-                  "server-monotonic_ns-clock_gettime-requires-clause-may_pass known_1 = known_1",
+                  "server-monotonic_ns-clock_gettime-requires-clause-may_pass known_1 = refl",
               )),
           )
           if not all(definition in proofs for definition in definitions):
