@@ -265,7 +265,8 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 - [ ] **FANG-024: Serve static files and templates safely** — In progress; filesystem-backed serving is blocked on a verified rooted regular-file open contract
   - **Objective:** Support common content delivery without path traversal or unsafe rendering.
   - **Current slice:** Bounded in-memory attachment responses with an application-chosen ASCII filename. The [consumer fixture](tests/consumer/attachment_example.rt) serves fixed bytes on literal GET and HEAD routes.
-  - **Planned:** Rooted static files, MIME/conditional response behavior as supported, and template integration only with contextual escaping and pinned source.
+  - **MIME slice:** [`mime_type_for_name`](docs/DESIGN.md#mime-types-by-name) maps a fixed extension set on application-provided names and falls back to `application/octet-stream`.
+  - **Planned:** Rooted static files, conditional response behavior as supported, and template integration only with contextual escaping and pinned source.
   - **Dependencies:** FANG-013, FANG-016.
   - **Acceptance:** Hosted tests cover traversal/encoded paths, symlink and root policy, missing files, response limits, and HTML escaping. Do not expose arbitrary filesystem paths.
   - **Current blocker:** This applies to filesystem-backed serving. HTML-text escaping is an independent slice; it does not establish file confinement or complete FANG-024.

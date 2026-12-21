@@ -74,6 +74,32 @@ The transport enforces its configured body cap (default and maximum 65,536 bytes
 
 The filename is an advisory label, not a local path. The constructor does not consult the request, open files, infer MIME types, process ranges, or stream the body. Root containment, symlink handling, static-file serving, and templates remain Planned; the filename grammar provides no filesystem guarantees.
 
+### MIME types by name
+
+`mime_type_for_name(name: &[u8]) -> &'static [u8]` chooses a media type from an application-provided name. Pass the result to `content_type(value)`; no response constructor calls it.
+
+| Extension | Media type |
+| --- | --- |
+| `css` | `text/css` |
+| `csv` | `text/csv` |
+| `gif` | `image/gif` |
+| `htm`, `html` | `text/html` |
+| `jpeg`, `jpg` | `image/jpeg` |
+| `js` | `text/javascript` |
+| `json` | `application/json` |
+| `pdf` | `application/pdf` |
+| `png` | `image/png` |
+| `svg` | `image/svg+xml` |
+| `txt` | `text/plain` |
+| `webp` | `image/webp` |
+| `woff2` | `font/woff2` |
+
+The extension is every byte after the last `.`. It must equal a listed entry, ignoring ASCII letter case only. Earlier dots have no effect: `page.html.png` is `image/png` and `page.html.gz` is unknown. A leading dot counts, so `.html` is `text/html`. An empty name, a name without a dot, a trailing dot, and any other extension, including one with spaces, control bytes, path separators or non-ASCII bytes, yield `application/octet-stream`.
+
+The name is opaque bytes. Fang does not validate it, decode percent escapes, split it into path components, or require UTF-8; bytes before the last dot never affect the result. A match says nothing about the content: Fang neither opens files nor inspects the body. Browsers can execute scripts in `text/html` and `image/svg+xml`, so do not derive the type of untrusted content from an untrusted name.
+
+The result never includes a charset because a name does not establish the text encoding. For known UTF-8 text, pass an explicit value such as `text/html; charset=utf-8` to `content_type` instead.
+
 ### Compiled pattern routing (implemented; hosted verification passed)
 
 `RouterBuilder::new(middleware)` starts a table separate from legacy `Route` slices. Register `add_pattern(method, pattern, handler, middleware)`, then consume the builder with `build()`. `serve_one_with_router(listener, router)` borrows the resulting reusable router for one synchronous exchange. It uses the same parser, deadlines, callback results, error redaction, and response framing as exact routing.
