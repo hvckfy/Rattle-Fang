@@ -331,6 +331,7 @@ fn app_error(req: &Request, class: ErrorClass, draft: &mut Response) -> Option<(
         ErrorClass::Typed(ApplicationError::BadRequest) => b"bad",
         ErrorClass::Typed(ApplicationError::NotFound) => b"missing",
         ErrorClass::Typed(ApplicationError::Internal) => b"post",
+        ErrorClass::Typed(_) => panic!("unexpected error class"),
     };
     assert!(req.param(b"id").is_some());
     draft.add_header(b"X-Error", name).unwrap();

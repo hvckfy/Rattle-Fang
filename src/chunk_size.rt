@@ -1,0 +1,15 @@
+#![dialect(Rattle)]
+
+#[total]
+pub(crate) fn step(n: usize, digit: u8, left: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb digit 15)
+            (cond (leb (16 * n + digit) left) (Some (16 * n + digit)) None) None
+    }
+{
+    if digit > 15 { return None; }
+    // A word plus one more hex digit fits in u128 on both supported word widths.
+    let next = 16 * (n as u128) + (digit as u128);
+    if next > left as u128 { return None; }
+    Some(next as usize)
+}

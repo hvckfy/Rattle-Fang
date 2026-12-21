@@ -8,11 +8,14 @@ permissions:
 
 jobs:
   changes:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      exchange: ${{ steps.classify.outputs.exchange }}
-      consumer: ${{ steps.classify.outputs.consumer }}
+      exchange: ${{ steps.classify.outputs.evidence_policy == 'v1' && steps.classify.outputs.exchange || 'true' }}
+      consumer: ${{ steps.classify.outputs.evidence_policy == 'v1' && steps.classify.outputs.consumer || 'true' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -22,6 +25,8 @@ jobs:
       - name: Classify paths with the PR base policy
         id: classify
         env:
+          CI_WORKFLOW: exchange.yml
+          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -31,7 +36,7 @@ jobs:
             exit 0
           fi
           echo "::warning::PR base classification is unavailable or invalid; running all expensive checks."
-          printf '%s\n' exchange=true consumer=true baseline=true release=true >> "$GITHUB_OUTPUT"
+          printf '%s\n' exchange=true consumer=true >> "$GITHUB_OUTPUT"
 
   exchange:
     needs: changes
@@ -49,6 +54,8 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
+      - name: Build Fang with proofs
+        run: bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang
       - name: Test protocol and loopback exchanges
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
@@ -96,11 +103,11 @@ jobs:
         working-directory: tests/consumer
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:standalone_server_test
-      - name: Test App registration and nosniff, and run the README application
+      - name: Test App registration, nosniff and attachments, and run the README application
         working-directory: tests/consumer
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
-            //:app_loopback_test //:nosniff_example_test //:sse_example_test
+            //:app_loopback_test //:nosniff_example_test //:in_process_test //:attachment_example_test //:sse_example_test
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
             //:app_example //:app_concurrent_example
           timeout 20s python3 -I check-app-example.py

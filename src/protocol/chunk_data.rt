@@ -1,0 +1,17 @@
+#![dialect(Rattle)]
+
+use std::vec::Vec;
+
+#[total]
+pub(super) fn consume(body: &mut Vec<u8>, left: usize, byte: u8) -> Option<usize>
+    ensures {
+        cond (eqb left 0)
+            ((result ≡ None) × (body.new ≡ body.old))
+            ((result ≡ Some (left - 1)) × (body.new ≡ body.old ++ [ byte ]))
+    }
+{
+    if left == 0 { return None; }
+    let next = left - 1;
+    body.push(byte);
+    Some(next)
+}
