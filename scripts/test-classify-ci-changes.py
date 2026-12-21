@@ -204,6 +204,9 @@ class ClassifierTests(unittest.TestCase):
             self.assertEqual(self.decisions()["consumer"], changed)
 
     def test_source_renamed_to_docs(self):
+        previous = self.head
+        self.event["before"] = previous
+        self.evidence(previous, run_id=92)
         self.git("mv", "src/fang.rt", "docs/new.md")
         self.update_head(self.commit())
         self.assertTrue(self.decisions()["exchange"])
