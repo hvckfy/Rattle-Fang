@@ -16,6 +16,14 @@ rattle_binary(
 )
 
 program_test(
+    name = "in_process",
+    root = "in_process.rt",
+    srcs = ["in_process.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
     name = "app_loopback",
     root = "app_loopback.rt",
     srcs = ["app_loopback.rt"],
@@ -91,6 +99,15 @@ program_test(
     name = "health_example",
     root = "health_example.rt",
     srcs = ["health_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "attachment_example",
+    root = "attachment_example.rt",
+    srcs = ["attachment_example.rt"],
     deps = ["@fang//:fang", "@rattle//library/std"],
     interpret = False,
     loopback = True,

@@ -1,7 +1,11 @@
 #![dialect(Rust)]
 
 mod app;
+mod buffered_body;
+mod chunk_size;
+mod content_length;
 mod context;
+mod html;
 mod json;
 mod protocol;
 mod routing;
@@ -9,6 +13,7 @@ mod server;
 
 pub use crate::app::App;
 pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
+pub use crate::html::escape_html_text;
 pub use crate::json::{quote_json_string, JsonError, JsonFieldError, JsonText};
 pub use crate::protocol::{Request, Response, Status};
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
@@ -80,12 +85,8 @@ fn read_request<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, star
                     if head.chunked() {
                         return read_chunks(stream, input, start, config, &may_read, version, request);
                     }
-                    let mut offset = 0;
-                    while input.next < input.end && offset < request.body.len() {
-                        request.body[offset] = input.bytes[input.next];
-                        input.next += 1;
-                        offset += 1;
-                    }
+                    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next,
+                        input.end, &mut request.body)?;
                     while offset < request.body.len() {
                         if !may_read() { return None; }
                         stream.set_read_timeout(Some(remaining(start, config.read_timeout, config.idle_timeout)?)).ok()?;
@@ -112,10 +113,17 @@ fn read_chunks<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start
             match chunks.push(byte, &mut request.body, config.request_body_limit) {
                 Ok(false) => (),
                 Ok(true) => return Some(Progress::Complete(version, request)),
-                Err(protocol::ChunkError::Malformed) => return Some(Progress::Reject(request.method() == b"HEAD")),
-                Err(protocol::ChunkError::TooLarge) => return Some(Progress::TooLarge(request.method() == b"HEAD")),
+                Err(error) => return Some(chunk_rejection(error, &request)),
             }
         }
+    }
+}
+
+fn chunk_rejection(error: protocol::ChunkError, request: &Request) -> Progress {
+    let is_head = request.method() == b"HEAD";
+    match error {
+        protocol::ChunkError::Malformed => Progress::Reject(is_head),
+        protocol::ChunkError::TooLarge => Progress::TooLarge(is_head),
     }
 }
 
@@ -150,7 +158,6 @@ fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, start: Instant, serv
 
 fn exchange_message<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, mut start: Instant,
     service: &Service, config: &ServerConfig, followup: bool, below_cap: bool, may_continue: &F) -> Option<bool> {
-    use crate::routing::Outcome;
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -165,18 +172,26 @@ fn exchange_message<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, 
         || !followup || may_continue())?;
     remaining(start, config.read_timeout, config.idle_timeout)?;
     if followup && !may_continue() { return None; }
+    let (wire, reuse) = response_wire(decision, service, config.response_body_limit, || below_cap && may_continue())?;
+    let write_start = Instant::try_now().ok()?;
+    write_response(stream, &wire, reuse, || remaining(write_start, config.write_timeout, config.write_timeout))
+}
+
+fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
+    may_reuse: F) -> Option<(Vec<u8>, bool)> {
+    use crate::routing::Outcome;
     let mut reuse = false;
     let wire = match decision {
         Progress::Complete(version, mut request) => {
             let result = match service {
-                Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, config.response_body_limit).map(Outcome::Normal)),
-                Service::Compiled(router) => Some(router.dispatch(&mut request, config.response_body_limit)),
+                Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, response_body_limit).map(Outcome::Normal)),
+                Service::Compiled(router) => Some(router.dispatch(&mut request, response_body_limit)),
                 Service::Fixed => None,
             };
             match result {
                 None => protocol::response(Some(version)),
                 Some(Ok(Outcome::Normal(response))) => {
-                    reuse = below_cap && may_continue() && request.permits_reuse(version);
+                    reuse = may_reuse() && request.permits_reuse(version);
                     protocol::handler_response(version, &response, request.method(), reuse)
                 }
                 Some(Ok(Outcome::Terminal(response))) => protocol::handler_response(version, &response, request.method(), false),
@@ -188,8 +203,7 @@ fn exchange_message<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, 
         Progress::Unsupported(is_head) => protocol::unsupported(is_head),
         Progress::More => return None,
     }?;
-    let write_start = Instant::try_now().ok()?;
-    write_response(stream, &wire, reuse, || remaining(write_start, config.write_timeout, config.write_timeout))
+    Some((wire, reuse))
 }
 
 // Send FIN after the complete response, before closing with unread input.
@@ -248,6 +262,32 @@ fn complete_but_late_write_is_terminal_not_incomplete() {
     let mut wire = Vec::new();
     client.read_to_end(&mut wire).unwrap();
     assert_eq!(wire.as_slice(), b"y");
+}
+
+#[test]
+fn buffered_body_respects_both_slice_boundaries() {
+    let bytes = b"xABGT";
+    for start in 0..=bytes.len() + 1 {
+        for end in 0..=bytes.len() + 1 {
+            for capacity in 0..=bytes.len() {
+                let mut dst = *b"12345";
+                let original = dst;
+                let mut next = start;
+                let result = buffered_body::copy_buffered(bytes, &mut next, end, &mut dst[..capacity]);
+                if start > end || end > bytes.len() {
+                    assert_eq!(result, None);
+                    assert_eq!(next, start);
+                    assert_eq!(dst, original);
+                } else {
+                    let count = (end - start).min(capacity);
+                    assert_eq!(result, Some(count));
+                    assert_eq!(next, start + count);
+                    assert_eq!(&dst[..count], &bytes[start..next]);
+                    assert_eq!(&dst[count..], &original[count..]);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -590,6 +630,49 @@ pub fn serve_one_with_middleware(listener: &TcpListener, routes: &[Route], middl
 /// Blocking, error and panic behavior is the same as `serve_one_with_middleware`.
 pub fn serve_one_with_router(listener: &TcpListener, router: &Router) -> io::Result<()> {
     accept_one(listener, Service::Compiled(router))
+}
+
+pub mod testing {
+    use crate::{chunk_rejection, protocol::Chunks, response_wire, Head, Progress, Router, Service, BODY_LIMIT};
+
+    /// Run one close-framed exchange against a compiled router without opening a socket.
+    /// Incomplete input or serialization failure yields None; parser rejections yield wire bytes.
+    /// Request and response bodies are limited to 65,536 bytes. Bytes after the first message
+    /// are ignored. Handler panics abort the process.
+    pub fn exchange(router: &Router, bytes: &[u8]) -> Option<Vec<u8>> {
+        let decision = first_request(bytes)?;
+        let (wire, _) = response_wire(decision, &Service::Compiled(router), BODY_LIMIT, || false)?;
+        Some(wire)
+    }
+
+    fn first_request(bytes: &[u8]) -> Option<Progress> {
+        let mut head = Head::new(true, BODY_LIMIT);
+        for (index, &byte) in bytes.iter().enumerate() {
+            match head.push(byte) {
+                Progress::More => (),
+                Progress::Complete(version, mut request) => {
+                    let rest = &bytes[index + 1..];
+                    if head.chunked() {
+                        let mut chunks = Chunks::new();
+                        for &byte in rest {
+                            match chunks.push(byte, &mut request.body, BODY_LIMIT) {
+                                Ok(false) => (),
+                                Ok(true) => return Some(Progress::Complete(version, request)),
+                                Err(error) => return Some(chunk_rejection(error, &request)),
+                            }
+                        }
+                        return None;
+                    }
+                    let length = request.body.len();
+                    if rest.len() < length { return None; }
+                    for i in 0..length { request.body[i] = rest[i]; }
+                    return Some(Progress::Complete(version, request));
+                }
+                decision => return Some(decision),
+            }
+        }
+        None
+    }
 }
 
 fn accept_one(listener: &TcpListener, service: Service) -> io::Result<()> {

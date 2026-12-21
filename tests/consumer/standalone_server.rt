@@ -386,7 +386,7 @@ fn persistent_clients(address: &SocketAddr, compiled: bool) -> io::Result<()> {
 
 fn persistent_lifecycle(compiled: bool) -> io::Result<()> {
     FOLLOWUPS.store(0, Ordering::Release);
-    let config = ServerConfig { request_body_limit: 4, idle_timeout: Duration::from_secs(2),
+    let config = ServerConfig { listen_backlog: 4096, request_body_limit: 4, idle_timeout: Duration::from_secs(2),
         read_timeout: Duration::from_millis(500), ..ServerConfig::default() };
     let server = Server::bind_with_keep_alive(LOOPBACK, config, 3)?;
     let address = server.local_addr()?;

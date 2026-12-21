@@ -14,7 +14,16 @@ fn main() -> io::Result<()> {
             .map_err(|_| ApplicationError::Internal)
     })?;
     let router = app.into_router()?;
-    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let mut config = ServerConfig::default();
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    if let Some(option) = args.next_bytes() {
+        if option != b"--backlog=4096" || args.next_bytes().is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        config.listen_backlog = 4096;
+    }
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
     let port = server.local_addr()?.port();
     let limits = ConcurrentConfig { workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO };
     let stop = AtomicBool::new(false);

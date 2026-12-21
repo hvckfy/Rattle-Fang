@@ -1,0 +1,19 @@
+#![dialect(Rattle)]
+
+use crate::BODY_LIMIT;
+
+#[total]
+pub(crate) fn step(n: usize, byte: u8) -> Option<usize>
+    ensures {
+        result ≡ cond (ltb byte 48) None
+            (cond (ltb 57 byte) None
+                (cond (leb n types.BODY_LIMIT) (Some (10 * n + (byte - 48))) (Some n)))
+    }
+{
+    if byte < b'0' { return None; }
+    if byte > b'9' { return None; }
+    if n > BODY_LIMIT { return Some(n); }
+    let digit = (byte - b'0') as usize;
+    prove! { 10 * n + digit ≤ 10 * types.BODY_LIMIT + 9 };
+    Some(10 * n + digit)
+}
