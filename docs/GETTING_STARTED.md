@@ -33,6 +33,48 @@ The health request needs no framing fields; its handler receives an empty `Reque
 
 The listener blocks in `accept` if no client connects. Each call handles one connection, not a stream of requests. The example has no concurrency or graceful shutdown and is not a production server. See the [design](DESIGN.md) for request limits, middleware ordering, and error responses.
 
+## Test a route without a socket
+
+`fang::testing::exchange(&router, bytes)` passes one raw HTTP/1 request to a compiled router and returns the complete response bytes. It opens no listener and uses the same parser, router, error policies, and serializer as the server. The testing API is unstable. These excerpts from the [in-process consumer test](../tests/consumer/in_process.rt) run in the hosted consumer job as `//:in_process_test`.
+
+Register the route and compile the application with `into_router()`:
+
+```rust
+let mut app = App::new();
+app.post(b"/items/:id", |req, _| {
+    assert_eq!(req.param(b"id").unwrap(), b"42");
+    assert_eq!(req.raw_query().unwrap(), b"save");
+    assert_eq!(req.body(), b"abc");
+    Response::text("saved")
+})?;
+let router = app.into_router()?;
+```
+
+Write the request as it appears on the wire, including CRLF line endings, `Host` for HTTP/1.1, and framing for the body. Then compare every response byte:
+
+```rust
+let input = b"POST /items/42?save HTTP/1.1\r\nHost:x\r\nContent-Length:3\r\n\r\nabc";
+let saved = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\n\r\nsaved";
+assert_eq!(exchange(&router, input).unwrap().as_slice(), saved);
+```
+
+An HTTP error is still a complete response. This request ends its head but omits the `Host` field that HTTP/1.1 requires, so the parser rejects it with a fixed 400:
+
+```rust
+let rejected = b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n";
+assert_eq!(exchange(&router, b"GET / HTTP/1.1\r\n\r\n").unwrap().as_slice(), rejected);
+```
+
+An incomplete request has no response. Here the body stops one byte short of its declared length, so the result is `None` and the handler does not run:
+
+```rust
+assert!(exchange(&router, b"POST /items/42 HTTP/1.0\r\nContent-Length:3\r\n\r\nab").is_none());
+```
+
+`None` does not always mean incomplete input: the helper also returns it when a response cannot be serialized or must stream a body. A panic, including a failed assertion in a handler, aborts the test process.
+
+Each call handles one request, ignores bytes after it, and always closes the exchange. Use a socket test for keep-alive, timeouts, segmented or slow peers, streaming bodies, concurrency, and shutdown. See [testing support](DESIGN.md#testing-support-unstable-api) for the limits.
+
 ## Preview a label from a JSON string
 
 The [label preview example](../tests/consumer/label_preview.rt) registers `POST /labels/preview`. Send a JSON string with `Content-Type: application/json`. The handler calls `request.json()?.decode_string()` and accepts labels from 1 through 16 decoded UTF-8 bytes. For example, `"A\u0022B"` becomes the three-byte label `A"B`; `Response::json_string` returns `"A\"B"` on the wire. The constructor limits the encoded body, quotes and escapes included, to 65,536 bytes.
