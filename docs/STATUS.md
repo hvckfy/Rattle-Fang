@@ -127,6 +127,7 @@ The [project plan](../PLAN.md) defines the sequence:
 - Complete: [bounded JSON validation and string helpers](DESIGN.md#bounded-json-implemented-hosted-verification-passed) (FANG-015); exact-head hosted checks passed.
 - In progress: [bounded root-object field access](DESIGN.md#json-object-field-access-hosted-verification-passed) and a routing consumer that validates a required string (FANG-034). The first increment passed exact-head hosted checks; typed object binding remains unimplemented.
 - In progress: FANG-034 adds a [concurrent REST consumer example and test command](DESIGN.md#rest-consumer-example) for JSON string roots. Object-field binding and typed serialization remain unimplemented.
+- In progress: a [typed JSON record contract](DESIGN.md#typed-json-record-contract) and an [in-process example](../tests/consumer/label_preview.rt) that decodes and encodes one record with existing helpers (FANG-034). Fang provides no record codec API.
 - Complete: [serial standalone server](DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed) with cooperative stop, configured limits, and timeouts (FANG-016); exact-head hosted checks passed, including downstream lifecycle and extracted-archive reproduction.
 - Complete: [bounded concurrent serving and shutdown](DESIGN.md#bounded-concurrent-server) (FANG-019); exact-head hosted checks and archive reproduction passed.
 - Complete: request-scoped values and typed application errors (FANG-017); exact-head hosted checks and archive reproduction passed.

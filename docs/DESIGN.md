@@ -177,6 +177,28 @@ Run the loopback example from `tests/consumer` on the pinned hosted Linux toolch
 bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:rest_example_test
 ```
 
+### Typed JSON record contract
+
+Fang has no typed record codec. This contract defines how application code decodes and encodes one record with the existing helpers, and it is the basis for planned binding and encoding work. The [label record example](../tests/consumer/label_preview.rt) implements it for `name` (required string), `note` (nullable string) and `pinned` (required Boolean) with two plain functions and no new Fang API. The [pinned Rattle guide](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/GUIDE.md) states that the language has no procedural macros, so a codec cannot be derived from a struct; each record names its fields explicitly.
+
+- **Ownership:** The decoder borrows the request body through `JsonText` only during the call. The record owns every decoded value, so it can outlive the request. The encoder borrows the record and returns owned bytes.
+- **Scalars:** A string becomes owned UTF-8 bytes through `decode_string()` and is written with `quote_json_string()`. A Boolean must be exactly `true` or `false`. There is no coercion: `"true"`, `1` and `null` are not Booleans. Integer fields are Planned with an explicit type and range; fractional numbers, arrays and nested objects are outside the contract.
+- **Missing and null:** They are different inputs. A required field rejects absence as missing and `null` as a wrong type. A nullable field decodes both to `None` and encodes `None` as `null`. A record that must tell them apart, such as a partial update, needs a separate representation.
+- **Unknown fields:** The decoder ignores them, even when repeated, and does not preserve them. `JsonText` has no member enumeration, so a decoder cannot detect them.
+- **Duplicates:** A repeated record field is an error, even if the values are equal. Names compare after escape decoding.
+- **Bounds:** Input has the 65,536-byte, 32-level and 32-root-member limits, and unknown members count toward the last. Decoding `n` fields scans the document `n` times. Each quoted string and the final document are limited to 65,536 bytes. The encoder's buffer can exceed that before the final check, by at most the sum of its quoted strings and fixed text.
+- **Encoding order:** The encoder writes every field in a fixed order without extra whitespace. It returns a complete document or an error, and `Response::json` validates that document before a response exists. A failure never sends a partial success.
+
+The decoder checks fields in record order and reports the first failure. Errors name only application-defined fields and never carry submitted bytes. The contract maps failures as follows:
+
+| Failure | Response |
+| --- | --- |
+| Transport rejection, such as an oversized declared body | Fang's fixed response, before the handler runs |
+| Wrong media type, malformed JSON, or a document limit | 400 |
+| Non-object root, too many members, or a missing, duplicate or wrongly typed field | 400 |
+| Decoded value breaks an application rule | 422, chosen by the handler; the example has no such rule |
+| Encoding failure, or `JsonFieldError::Invalid` | Fixed redacted 500 |
+
 ### Bounded HTML text escaping (implemented; hosted verification passed)
 
 `escape_html_text(bytes)` validates UTF-8 and returns owned bytes for ordinary HTML text. It escapes exactly `&` as `&amp;`, `<` as `&lt;`, `>` as `&gt;`, `"` as `&quot;`, and `'` as `&#x27;`. Other bytes, including non-ASCII UTF-8, are copied unchanged, and existing entity spellings such as `&amp;` are escaped literally.

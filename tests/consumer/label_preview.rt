@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, JsonError, Request, RequestValues, Response, Router, Status};
+use fang::{quote_json_string, testing::exchange, App, ApplicationError, JsonError, JsonFieldError, JsonText,
+    Request, RequestValues, Response, Router, Status};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::Duration;
@@ -17,6 +18,149 @@ fn preview(request: &Request, _: &mut RequestValues) -> Result<Response, Applica
             Response::json_string(Status::Ok, &label),
         _ => Response::json_string(Status::BadRequest, b"invalid label"),
     }.map_err(|_| ApplicationError::Internal)
+}
+
+// An explicit record codec: plain functions, owned fields, fixed encoded field order.
+struct Label {
+    name: Vec<u8>,
+    note: Option<Vec<u8>>,
+    pinned: bool,
+}
+
+// Field names are application constants; no variant carries submitted bytes.
+enum DecodeError {
+    Document,
+    Lookup(&'static str, JsonFieldError),
+    Missing(&'static str),
+    WrongType(&'static str),
+}
+
+fn lookup<'a>(doc: &JsonText<'a>, name: &'static str) -> Result<Option<JsonText<'a>>, DecodeError> {
+    doc.field(name).map_err(|error| DecodeError::Lookup(name, error))
+}
+
+fn required<'a>(doc: &JsonText<'a>, name: &'static str) -> Result<JsonText<'a>, DecodeError> {
+    lookup(doc, name)?.ok_or(DecodeError::Missing(name))
+}
+
+fn decode_label(request: &Request) -> Result<Label, DecodeError> {
+    let doc = request.json().map_err(|_| DecodeError::Document)?;
+    let name = required(&doc, "name")?.decode_string().map_err(|_| DecodeError::WrongType("name"))?;
+    let mut note = None;
+    if let Some(value) = lookup(&doc, "note")? {
+        if value.as_bytes() != b"null" {
+            note = Some(value.decode_string().map_err(|_| DecodeError::WrongType("note"))?);
+        }
+    }
+    let flag = required(&doc, "pinned")?;
+    let pinned = flag.as_bytes() == b"true";
+    if !pinned && flag.as_bytes() != b"false" { return Err(DecodeError::WrongType("pinned")); }
+    Ok(Label { name, note, pinned })
+}
+
+fn encode_label(label: &Label) -> Result<Vec<u8>, JsonError> {
+    let mut out = b"{\"name\":".to_vec();
+    out.extend_from_slice(&quote_json_string(&label.name)?);
+    out.extend_from_slice(b",\"note\":");
+    match &label.note {
+        Some(note) => out.extend_from_slice(&quote_json_string(note)?),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b",\"pinned\":");
+    if label.pinned { out.extend_from_slice(b"true"); } else { out.extend_from_slice(b"false"); }
+    out.push(b'}');
+    Ok(out)
+}
+
+fn refuse(error: DecodeError) -> Result<Response, ApplicationError> {
+    let mut reason = Vec::new();
+    match error {
+        DecodeError::Document => reason.extend_from_slice(b"invalid document"),
+        DecodeError::Lookup(_, JsonFieldError::NotObject) => reason.extend_from_slice(b"not an object"),
+        DecodeError::Lookup(_, JsonFieldError::TooManyFields) => reason.extend_from_slice(b"too many fields"),
+        DecodeError::Lookup(name, JsonFieldError::DuplicateField) => {
+            reason.extend_from_slice(b"duplicate ");
+            reason.extend_from_slice(name.as_bytes());
+        }
+        DecodeError::Lookup(_, JsonFieldError::Invalid) => return Err(ApplicationError::Internal),
+        DecodeError::Missing(name) => {
+            reason.extend_from_slice(b"missing ");
+            reason.extend_from_slice(name.as_bytes());
+        }
+        DecodeError::WrongType(name) => {
+            reason.extend_from_slice(b"wrong type ");
+            reason.extend_from_slice(name.as_bytes());
+        }
+    }
+    Response::json_string(Status::BadRequest, &reason).map_err(|_| ApplicationError::Internal)
+}
+
+fn echo_record(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let label = match decode_label(request) {
+        Ok(label) => label,
+        Err(error) => return refuse(error),
+    };
+    // The encoded document is complete before a response exists.
+    let body = encode_label(&label).map_err(|_| ApplicationError::Internal)?;
+    Response::json(Status::Ok, body).map_err(|_| ApplicationError::Internal)
+}
+
+fn post_record(router: &Router, body: &[u8]) -> Vec<u8> {
+    let mut input = b"POST /labels/record HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ".to_vec();
+    input.extend_from_slice(body.len().to_string().as_bytes());
+    input.extend_from_slice(b"\r\n\r\n");
+    input.extend_from_slice(body);
+    exchange(router, &input).unwrap()
+}
+
+fn check_record(router: &Router, body: &[u8], status: &[u8], reply: &[u8]) {
+    let mut expected = b"HTTP/1.1 ".to_vec();
+    expected.extend_from_slice(status);
+    expected.extend_from_slice(b"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ");
+    expected.extend_from_slice(reply.len().to_string().as_bytes());
+    expected.extend_from_slice(b"\r\n\r\n");
+    expected.extend_from_slice(reply);
+    assert_eq!(post_record(router, body), expected);
+}
+
+fn check_records(router: &Router) {
+    let accepted: &[(&[u8], &[u8])] = &[
+        (b"{\"name\":\"a\",\"note\":\"b\",\"pinned\":true}", b"{\"name\":\"a\",\"note\":\"b\",\"pinned\":true}"),
+        (b" {\"pinned\" : false, \"n\\u0061me\":\"\\u0022\\n\"} ",
+            b"{\"name\":\"\\\"\\u000a\",\"note\":null,\"pinned\":false}"),
+        (b"{\"name\":\"\",\"note\":null,\"pinned\":true}", b"{\"name\":\"\",\"note\":null,\"pinned\":true}"),
+        // Unknown members, including repeated ones, are ignored and not echoed.
+        (b"{\"x\":{\"name\":1},\"name\":\"a\",\"x\":2,\"pinned\":true}", b"{\"name\":\"a\",\"note\":null,\"pinned\":true}"),
+    ];
+    for &(body, reply) in accepted { check_record(router, body, b"200 OK", reply); }
+
+    let mut excess = b"{\"name\":\"a\",\"pinned\":true".to_vec();
+    for _ in 0..30 { excess.extend_from_slice(b",\"x\":0"); }
+    let mut full = excess.clone();
+    full.push(b'}');
+    check_record(router, &full, b"200 OK", b"{\"name\":\"a\",\"note\":null,\"pinned\":true}");
+    excess.extend_from_slice(b",\"x\":0}");
+    let rejected: &[(&[u8], &[u8])] = &[
+        (b"{\"name\":\"a\"", b"\"invalid document\""),
+        (b"[]", b"\"not an object\""),
+        (excess.as_slice(), b"\"too many fields\""),
+        (b"{\"pinned\":true}", b"\"missing name\""),
+        (b"{\"name\":\"a\"}", b"\"missing pinned\""),
+        (b"{\"name\":null,\"pinned\":true}", b"\"wrong type name\""),
+        (b"{\"name\":\"a\",\"pinned\":null}", b"\"wrong type pinned\""),
+        (b"{\"name\":\"a\",\"pinned\":\"true\"}", b"\"wrong type pinned\""),
+        (b"{\"name\":\"a\",\"note\":7,\"pinned\":true}", b"\"wrong type note\""),
+        (b"{\"name\":\"a\",\"n\\u0061me\":\"a\",\"pinned\":true}", b"\"duplicate name\""),
+        (b"{\"name\":\"a\",\"note\":null,\"note\":null,\"pinned\":true}", b"\"duplicate note\""),
+    ];
+    for &(body, reply) in rejected { check_record(router, body, b"400 Bad Request", reply); }
+
+    // Two-byte escapes reencode as six bytes, so valid input can exceed the output limit.
+    let mut growing = b"{\"pinned\":true,\"name\":\"".to_vec();
+    for _ in 0..11000 { growing.extend_from_slice(b"\\n"); }
+    growing.extend_from_slice(b"\"}");
+    assert_eq!(post_record(router, &growing).as_slice(),
+        b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n");
 }
 
 fn check(router: &Router, input: &[u8], expected: &[u8]) -> io::Result<()> {
@@ -38,7 +182,9 @@ fn check(router: &Router, input: &[u8], expected: &[u8]) -> io::Result<()> {
 fn main() -> io::Result<()> {
     let mut app = App::new();
     app.post(b"/labels/preview", preview)?;
+    app.post(b"/labels/record", echo_record)?;
     let router = app.into_router()?;
+    check_records(&router);
     let path = b"POST /labels/preview HTTP/1.0\r\n";
     let cases: &[(&[u8], &[u8])] = &[
         (b"Content-Type: application/json\r\nContent-Length: 10\r\n\r\n\"A\\u0022B\"",
