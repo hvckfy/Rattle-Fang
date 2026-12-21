@@ -1,41 +1,50 @@
-"""Select pull request checks from the Git merge-base diff."""
+"""Reuse exact PR-head job results only across irrelevant first-parent changes."""
 
 import argparse
+import json
 import os
 import re
 import subprocess
 from pathlib import Path
 
 
+JOBS = {
+    "exchange": ("exchange.yml", "exchange"),
+    "consumer": ("exchange.yml", "consumer"),
+    "baseline": ("rattle-baseline.yml", "Verify the Rattle runtime prerequisites"),
+    "benchmark": ("benchmarks.yml", "benchmark"),
+}
+SCAN_LIMIT = 8
+
+
+def policy_path(path):
+    return path.startswith(".github/workflows/") or path in {
+        "scripts/classify-ci-changes.py", "scripts/run-ci-classifier.sh",
+        "scripts/test-classify-ci-changes.py",
+    }
+
+
 def classify(paths):
-    checks = dict.fromkeys(("exchange", "consumer", "baseline", "release"), False)
+    checks = dict.fromkeys(JOBS, False)
     for path in paths:
-        if path == ".github/workflows/rattle-baseline.yml":
-            checks["baseline"] = True
-        elif path in {".github/workflows/release.yml", "scripts/package-source.sh", "LICENSE"}:
-            checks["release"] = True
-        elif path.rsplit("/", 1)[-1] == ".gitattributes":
-            # Attributes can affect both checkout and archive contents.
-            checks.update(exchange=True, consumer=True, release=True)
-        elif (
+        if policy_path(path) or path.rsplit("/", 1)[-1] == ".gitattributes":
+            return dict.fromkeys(JOBS, True)
+        if (
             path.startswith("site/")
             or path.lower().endswith((".md", ".mdx"))
-            or path
-            in {
-                ".github/workflows/docs.yml",
-                ".github/workflows/docs-site.yml",
-                "scripts/check-docs.py",
-                "scripts/test-check-docs.py",
-            }
+            or path in {"scripts/check-docs.py", "scripts/test-check-docs.py",
+                        "scripts/package-source.sh", "LICENSE"}
         ):
             continue
         elif path.startswith("tests/consumer/"):
-            checks.update(consumer=True, release=True)
+            checks["consumer"] = True
         elif path.startswith("tests/"):
-            checks.update(exchange=True, release=True)
+            checks["exchange"] = True
+        elif path.startswith("benchmarks/"):
+            checks["benchmark"] = True
         else:
             # The consumer depends on the root Fang module. Check unknown paths too.
-            checks.update(exchange=True, consumer=True, release=True)
+            checks.update(exchange=True, consumer=True, benchmark=True)
     return checks
 
 
@@ -67,6 +76,140 @@ def readme_rattle_sample(revision):
     return marker + sample[0] + "```"
 
 
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def paths_between(left, right):
+    data = git("diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", left, right, "--")
+    return [os.fsdecode(path) for path in data.split(b"\0") if path]
+
+
+def affected(left, right):
+    paths = paths_between(left, right)
+    checks = classify(paths)
+    if "README.md" in paths and (
+        (sample := readme_rattle_sample(left)) is None or sample != readme_rattle_sample(right)
+    ):
+        checks["consumer"] = True
+    return checks
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("unusable evidence")
+
+
+def positive_id(value):
+    require(type(value) is int and value > 0)
+    return value
+
+
+def api(endpoint):
+    return json.loads(subprocess.check_output(
+        ["gh", "api", endpoint], timeout=12, stderr=subprocess.DEVNULL,
+    ))
+
+
+def complete_list(payload, key):
+    items = payload[key]
+    require(isinstance(items, list) and type(payload["total_count"]) is int
+            and payload["total_count"] == len(items) and len(items) < 100)
+    return items
+
+
+def prior_jobs(get, repository, pr, sha, workflow):
+    prefix = f"repos/{repository}/actions"
+    query = f"{prefix}/workflows/{workflow}/runs?event=pull_request&head_sha={sha}&per_page=100"
+    runs = complete_list(get(query), "workflow_runs")
+    require(len(runs) == 1)
+    run = runs[0]
+    run_id = positive_id(run["id"])
+    attempt = positive_id(run["run_attempt"])
+    require(run["event"] == "pull_request" and run["status"] == "completed"
+            and run["conclusion"] == "success" and run["head_sha"] == sha
+            and run["path"] == f".github/workflows/{workflow}"
+            and run["repository"]["full_name"] == repository
+            and positive_id(run["head_repository"]["id"]) == pr["head"]["repo"]["id"]
+            and run["head_branch"] == pr["head"]["ref"])
+    links = run["pull_requests"]
+    require(isinstance(links, list) and len(links) == 1 and positive_id(links[0]["number"]) == pr["number"])
+    for side, expected_sha in (("base", pr["base"]["sha"]), ("head", sha)):
+        ref = links[0][side]
+        require(ref["sha"] == expected_sha and positive_id(ref["repo"]["id"]) == pr[side]["repo"]["id"]
+                and ref["ref"] == pr[side]["ref"])
+
+    jobs = complete_list(get(f"{prefix}/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"), "jobs")
+    results = {}
+    for key, (file, name) in JOBS.items():
+        if file != workflow:
+            continue
+        matches = [job for job in jobs if job["name"] == name]
+        require(len(matches) == 1)
+        job = matches[0]
+        require(positive_id(job["run_id"]) == run_id and positive_id(job["run_attempt"]) == attempt
+                and job["head_sha"] == sha and job["status"] == "completed"
+                and job["conclusion"] in ("success", "skipped"))
+        if job["conclusion"] == "success":
+            require(job["labels"] == ["ubuntu-24.04"] and job["runner_group_name"] == "GitHub Actions")
+        results[key] = job["conclusion"]
+    # Do not use an older attempt if a rerun started during the jobs lookup.
+    require(get(query) == {"total_count": 1, "workflow_runs": [run]})
+    return run_id, attempt, results
+
+
+def select(base, head, event, repository, workflow, get):
+    decisions = dict.fromkeys(JOBS, True)
+    evidence = []
+    pr = event["pull_request"]
+    require(event["action"] == "synchronize" and pr["base"]["sha"] == base
+            and event["after"] == pr["head"]["sha"] == head
+            and pr["base"]["repo"]["full_name"] == repository)
+    positive_id(pr["number"])
+    for side in ("base", "head"):
+        positive_id(pr[side]["repo"]["id"])
+        require(isinstance(pr[side]["ref"], str) and pr[side]["ref"])
+    common, = git("merge-base", "--all", base, head).decode().splitlines()
+    require(not any(policy_path(p) for p in paths_between(common, head)))
+
+    history = git("rev-list", "--first-parent", "--parents", f"--max-count={SCAN_LIMIT + 1}",
+                  head).decode().splitlines()
+    commits = [line.split() for line in history]
+    before = event["before"]
+    # Only a former event head is a starting point. Never search past a rewrite
+    # for some unrelated older green run. Merges are verified afresh.
+    start = [row[0] for row in commits[1:]].index(before) + 1
+    require(all(len(row) == 2 for row in commits[:start]))
+    pending = {key for key, (file, _) in JOBS.items() if file == workflow}
+    require(pending)
+    for index in range(start, len(commits)):
+        candidate = commits[index][0]
+        for key, changed in affected(candidate, head).items():
+            if changed:
+                pending.discard(key)
+        if not pending or candidate == common:
+            break
+        run_id, attempt, results = prior_jobs(get, repository, pr, candidate, workflow)
+        for key in sorted(pending.copy()):
+            if results[key] == "success":
+                evidence.append(f"{key}: reuse PR #{pr['number']} head {candidate}, run {run_id}, attempt {attempt}")
+                decisions[key] = False
+                pending.remove(key)
+        if not pending or len(commits[index]) != 2:
+            break
+    for line in evidence:
+        print(line)
+    return decisions
+
+
+def decisions(base, head, event, repository, workflow, get=api):
+    try:
+        return select(base, head, event, repository, workflow, get)
+    except (ValueError, KeyError, TypeError, IndexError, OSError, subprocess.SubprocessError):
+        print("No conclusive prior PR job evidence; running checks.")
+        return dict.fromkeys(JOBS, True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base")
@@ -75,24 +218,11 @@ def main():
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (args.base, args.head)):
         parser.error("base and head must be full commit SHAs")
 
-    # Report both names for renames, including moves between source and docs.
-    diff = subprocess.run(
-        ["git", "diff", "--name-only", "-z", "--no-renames", f"{args.base}...{args.head}", "--"],
-        check=True,
-        stdout=subprocess.PIPE,
-    )
-    paths = [os.fsdecode(path) for path in diff.stdout.split(b"\0") if path]
-    checks = classify(paths)
-    if "README.md" in paths and (
-        (sample := readme_rattle_sample(args.base)) is None
-        or sample != readme_rattle_sample(args.head)
-    ):
-        # If either sample is missing or ambiguous, retain the expensive checks.
-        checks.update(exchange=True, consumer=True, release=True)
+    checks = decisions(args.base, args.head, json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
+                       os.environ["GITHUB_REPOSITORY"], os.environ["CI_WORKFLOW"])
     outputs = "".join(f"{name}={str(value).lower()}\n" for name, value in checks.items())
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as file:
         file.write(outputs)
-    print(outputs, end="")
 
 
 if __name__ == "__main__":
