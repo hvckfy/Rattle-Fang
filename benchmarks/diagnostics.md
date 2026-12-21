@@ -70,7 +70,7 @@ Four synchronized Fang samples had at least one request lasting one second. Thei
 
 Per-request timelines are available for the three traced samples, including the sample with queue sampling disabled. Every ≥1 s request in those samples spent at least one second in TCP dial; the maximum dial intervals among those tails were 1055.14, 1011.75, and 1058.41 ms. Their maximum exchange-start-to-first-response-byte intervals were 2.51, 1.71, and 10.23 ms. The untraced sample has no per-request attribution. Both staggered 1024-client Fang samples had zero ≥1 s requests and zero overflow, drop, and SYN-retransmission deltas; the other synchronized Fang samples also had zero ≥1 s requests. These short batches show burst-sensitive connection-establishment tails in some samples, not a sustained capacity limit or proof that a particular listener caused the namespace counter deltas. The sparse queue sampler did not capture the transient event that would connect a tail to a full accept queue.
 
-This run does not vary the listener backlog: the pinned `TcpListener::bind` implementation uses a fixed request of 128 and exposes no supported backlog argument or setter. The concurrent accept loop repeatedly calls nonblocking `accept` and admits or closes each result until `WouldBlock`; it does not stop after a fixed batch. Further accept-drain work should first measure accept-to-accept cadence, queue-lock wait, dispatch/handoff time, worker dequeue time, and poll wait separately. A bounded batch is justified only if these measurements show that lock reacquisition or handoff limits draining; it must not add an artificial wait to the current hot path.
+This historical run did not vary the listener backlog. The pinned `TcpListener::bind` uses a fixed request of 128 and exposes no backlog argument or setter; the separate [Fang backlog comparison](#fang-listen-backlog-comparison) varies Fang's own post-bind configuration. The concurrent accept loop repeatedly calls nonblocking `accept` and admits or closes each result until `WouldBlock`; it does not stop after a fixed batch. A bounded batch is justified only if measurements show that lock reacquisition or handoff limits draining; it must not add an artificial wait to the current hot path.
 
 ## Current-poll accept diagnostic
 
@@ -91,3 +91,45 @@ The same run reports 498 requests lasting at least one second, 498 `TCPSynRetran
 The corrected `accept` matrix passed twice on Fang commit `0dacc35c5ae66fd00a3d3ad75f315d2e7807d243`, using the pinned Rattle revision and proof-enabled builds: [run 50719697157](https://github.com/hvckfy/Rattle-Fang/actions/runs/50719697157) and [replication run 50727732181](https://github.com/hvckfy/Rattle-Fang/actions/runs/50727732181), both with artifact `fang-accept-observations-1`. Each run covered 24 fresh processes and 147,456 measured requests with zero errors. All 12 probe samples in each run had measured-window trace coverage, including 66,048 accepted events; recorder overflow and missing-clock counts were zero. Retained trace events were 1,275,061 in the first run and 1,265,879 in the replication. The `accept-results.json` SHA-256 values are `0f129a3cee2b827caf3e919434e2446279fe8588273fa779ad315d3a9402db61` and `3446978493c6c4c8140dffe81bd90539a9b13f9e62cc70e392d2f5be6a320f11`, respectively. Paired stock/probe elapsed deltas ranged from -97.7% to +943.8% in the first run and -83.0% to +4,128.6% in the replication. This repeat confirms usable trace coverage, but the wide and inconsistent paired deltas show substantial instrumentation/workload sensitivity. Neither run tests a runtime optimization or establishes the cause of the synchronized dial tails.
 
 Consecutive accept gaps use observations after the serving clock succeeds; `accepted_time_failure` is not an interval endpoint and breaks the sequence. A separate subset requires a positive identified Recv-Q observation whose entire `ss` command window fits inside the gap; this is evidence of pending accepts **at an observation**, not throughout the gap. Poll/backoff start and return bracket the existing idle-wait helper after guard release, not kernel readiness. A poll hint includes interruption. Guard-release and condition-variable timestamps include scheduling and instrumentation; a worker's exchange interval spans the whole exchange, not just application dispatch. Check raw lanes and trace loss before interpreting percentiles. Only consider a lock-amortization experiment if repeated successful pairs show a material lock/handoff cost specifically in slow bursts relative to matched controls and recorder overhead. Full listener draining already occurs.
+
+## Fang listen backlog comparison
+
+Select `matrix=backlog` in the hosted benchmark workflow. The comparison uses one proof-enabled Fang executable on one runner, with 64 workers, a 1,024-socket application queue, JSON over new loopback TCP connections, and 1,024 clients. Each pair starts fresh servers with the default backlog (128) and `--backlog=4096`; the second repetition reverses their order. Both arms run synchronized and 50 ms staggered starts at 4,096 and 16,384 requests. Neither arm changes any sysctl.
+
+`backlog-results.json` records per-process `diagnostic.requested_backlog`, inode-matched `listener.identity.value.send_q`, kernel settings, traced latency tails, namespace-wide TCP counters before/after the client, response counts/errors, RSS, shutdown time and exit status. Each backlog process also records `shutdown` as `clean`, `harness-timeout/forced-kill`, `server-exited-nonzero`, `not-started`, or `started/unknown` when the server starts but the shutdown result cannot be observed. `shutdown_ms` retains the established duration field for all matrices, and for a forced kill includes the harness timeout rather than only server shutdown time. A backlog process that never starts has `shutdown_ms: null`. Only the backlog matrix continues after a failed process, so `backlog-results.json` retains both settings and all repetitions; the diagnostic and listener matrices still stop on the first failure. The comparison fails if calibration or identity is missing, Send-Q differs from `min(requested, somaxconn)`, or the host cap makes the two limits indistinguishable. Inspect raw dial timelines and missing counter reasons; shared-runner variability, finite batches and shared counters preclude a stable capacity or causal claim.
+
+### First hosted comparison
+
+The manual [backlog run 50701561021, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/50701561021) used Fang commit `0a0e71d7919f8438f442dbc16a4bc7aa875cfa79`, pinned Rattle commit `3237c1496bb7566637d2bacf51c67d8c984d4e56`, and GitHub-hosted `ubuntu-24.04` (AMD EPYC 9V45). The proof-enabled Fang binary used 64 workers and a 1,024-socket application queue. All 16 processes completed their expected request counts without errors and exited cleanly. The 64/256 calibration measured both distinct Send-Q limits; `somaxconn` was 4096, and each server's inode-matched Send-Q equaled its requested limit (128 or 4096).
+
+The table pairs each fresh 128-backlog process with its 4096-backlog process from the same request-count, stagger, and repetition cell. Rates are requests per second; tail counts are requests at or above 100 ms / 1 s.
+
+| Requests | Stagger | Rep | Backlog 128: req/s | Backlog 128: tails | Backlog 4096: req/s | Backlog 4096: tails |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 0 ms | 1 | 27,275 | 0 / 0 | 28,953 | 0 / 0 |
+| 4,096 | 0 ms | 2 | 26,052 | 0 / 0 | 26,319 | 0 / 0 |
+| 4,096 | 50 ms | 1 | 3,559 | 57 / 57 | 29,579 | 0 / 0 |
+| 4,096 | 50 ms | 2 | 3,720 | 44 / 44 | 26,304 | 0 / 0 |
+| 16,384 | 0 ms | 1 | 7,739 | 218 / 218 | 28,989 | 0 / 0 |
+| 16,384 | 0 ms | 2 | 15,509 | 29 / 29 | 29,988 | 0 / 0 |
+| 16,384 | 50 ms | 1 | 6,871 | 585 / 585 | 30,019 | 0 / 0 |
+| 16,384 | 50 ms | 2 | 10,095 | 156 / 155 | 29,572 | 0 / 0 |
+
+Both arms had no 100 ms tails in the two 4,096-request synchronized controls. In the other six paired cells, the 128 arm had 44–585 requests at or above 100 ms, while the 4096 arm had none. This single-run, counterbalanced result is consistent with the requested listen backlog affecting these finite batches under this workload and runner. It does not establish a stable throughput or capacity result or generalize to other workloads or hosts. Shared network-namespace TCP counters remain noncausal observations and are not used to attribute the result.
+
+### Independent same-head replication
+
+The independent [backlog run 50703336477, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/50703336477) used the same Fang and Rattle commits, workflow, and `ubuntu-24.04` runner class as the first run; the runner reported an Intel Xeon 6975P-C. Proofs were enabled, and all 16 process records passed with the expected response counts, zero errors, clean exits, measured listener identities, untruncated sampling, and distinct calibrated Send-Q values of 128 and 4096 under `somaxconn=4096`.
+
+| Requests | Stagger | Rep | Backlog 128: req/s | Backlog 128: tails ≥100 ms | Backlog 4096: req/s | Backlog 4096: tails ≥100 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 0 ms | 1 | 3,867 | 132 | 40,632 | 0 |
+| 4,096 | 0 ms | 2 | 37,029 | 0 | 39,808 | 0 |
+| 4,096 | 50 ms | 1 | 3,584 | 6 | 40,942 | 0 |
+| 4,096 | 50 ms | 2 | 3,757 | 139 | 38,146 | 0 |
+| 16,384 | 0 ms | 1 | 12,668 | 92 | 45,688 | 0 |
+| 16,384 | 0 ms | 2 | 11,918 | 348 | 44,773 | 0 |
+| 16,384 | 50 ms | 1 | 7,492 | 159 | 45,264 | 0 |
+| 16,384 | 50 ms | 2 | 13,194 | 218 | 43,689 | 0 |
+
+This replication again observed at least one 100 ms tail in every 128-backlog cell except one, and none in the 4096-backlog arm. However, the 128-backlog 4,096-request synchronized control varied sharply between repetitions (3,867 and 37,029 requests/s, with 132 and zero tails), demonstrating substantial run-to-run variation. Across both runs, this is repeated workload-specific evidence consistent with a backlog effect on connection-establishment tails, not proof of a universal causal mechanism, a stable throughput gain, or a capacity limit. Namespace-wide overflow, drop, and retransmission deltas are recorded as context only; they do not identify which listener caused an event.

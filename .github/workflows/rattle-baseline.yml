@@ -8,10 +8,13 @@ permissions:
 
 jobs:
   changes:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      baseline: ${{ steps.classify.outputs.baseline }}
+      baseline: ${{ steps.classify.outputs.evidence_policy == 'v1' && steps.classify.outputs.baseline || 'true' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -21,6 +24,8 @@ jobs:
       - name: Classify paths with the PR base policy
         id: classify
         env:
+          CI_WORKFLOW: rattle-baseline.yml
+          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
@@ -30,7 +35,7 @@ jobs:
             exit 0
           fi
           echo "::warning::PR base classification is unavailable or invalid; running all expensive checks."
-          printf '%s\n' exchange=true consumer=true baseline=true release=true >> "$GITHUB_OUTPUT"
+          echo 'baseline=true' >> "$GITHUB_OUTPUT"
 
   smoke:
     needs: changes

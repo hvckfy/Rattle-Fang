@@ -331,6 +331,12 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
     return result, cpu_percent(before, after)
 
 
+def shutdown_classification(timed_out, exit_code):
+    if timed_out:
+        return "harness-timeout/forced-kill"
+    return "clean" if exit_code == 0 else "server-exited-nonzero"
+
+
 def sample(framework, workload, clients, mode, repetition, binaries, output, env, diagnostic=None, calibration=None):
     prefix = f"{diagnostic['variant']}-" if diagnostic else ""
     logs = output / f"{prefix}{workload}-{mode}-{clients}-{repetition}-{framework}"
@@ -345,6 +351,10 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
         "server_peak_rss_bytes": unavailable("measurement did not complete"),
         "executable_bytes": binaries[framework].stat().st_size,
     }
+    backlog = bool(diagnostic and "requested_backlog" in diagnostic)
+    if backlog:
+        report["shutdown"] = "not-started"
+        report["shutdown_ms"] = None
     stdout = logs / "server.stdout.log"
     if diagnostic:
         report["diagnostic"] = diagnostic
@@ -353,7 +363,12 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
 
     try:
         with stdout.open("w") as out, (logs / "server.stderr.log").open("w") as err:
-            server = subprocess.Popen([binaries[framework]], stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
+            command = [binaries[framework]]
+            if diagnostic and diagnostic.get("requested_backlog") == 4096:
+                command.append("--backlog=4096")
+            server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
+            if backlog:
+                report["shutdown"] = "started/unknown"
             if accept_arm:
                 report.update(pid=server.pid, phase_windows_monotonic_ns=windows)
             try:
@@ -368,6 +383,8 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
 
                 if diagnostic and "sampling" in diagnostic:
                     report["listener"] = listener_context(server.pid, port, calibration)
+                    if "requested_backlog" in diagnostic:
+                        verify_backlog(report["listener"], diagnostic["requested_backlog"])
                 report["measurement"], report["server_cpu_percent"] = request_phase(
                     binaries["client"], port, workload, clients,
                     (diagnostic["requests"] if diagnostic else REQUESTS) // clients, batch, logs, "measurement", env,
@@ -378,12 +395,18 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     raise RuntimeError("measured workload failed")
             finally:
                 # EOF requests cooperative shutdown; never leave a stuck server running.
+                stopping = time.monotonic()
+                timed_out = False
                 server.stdin.close()
                 try:
                     report["server_exit_code"] = server.wait(timeout=60 if accept_arm else SERVER_TIMEOUT)
                 except subprocess.TimeoutExpired:
+                    timed_out = True
                     server.kill()
                     report["server_exit_code"] = server.wait()
+                report["shutdown_ms"] = (time.monotonic() - stopping) * 1000
+                if backlog:
+                    report["shutdown"] = shutdown_classification(timed_out, report["server_exit_code"])
         if report["server_exit_code"] != 0:
             raise RuntimeError(f"server did not shut down cleanly: {report['server_exit_code']}")
         report["status"] = "passed"
@@ -404,6 +427,10 @@ def summary(report):
         return (f"## Manual batch diagnostics: {report['status']}\n\n"
                 f"{len(report['samples'])} sample records. See `diagnostic-results.json` and the "
                 "per-sample timelines; this is not a routine or extended comparison.\n")
+    if report["matrix"] == "backlog":
+        return (f"## Fang backlog comparison: {report['status']}\n\n"
+                f"{len(report['samples'])} process records. See `backlog-results.json` for the requested and "
+                "observed limits, batch tails, shared namespace counters, errors and shutdown.\n")
     if report["matrix"] == "listener":
         rows = report["samples"]
         identified = sum(bool(r.get("listener", {}).get("identity", {}).get("value")) for r in rows)
@@ -728,6 +755,27 @@ def accept_overhead(samples):
     return result
 
 
+def verify_backlog(listener, requested):
+    identity = listener["identity"]
+    if identity["status"] != "measured":
+        raise ValueError(f"listener Send-Q unavailable: {identity['reason']}")
+    cap = listener["sysctls"]["net/core/somaxconn"]["value"]
+    expected = min(requested, cap)
+    if identity["value"]["send_q"] != expected:
+        raise ValueError(f"listener Send-Q differs from min({requested}, {cap}) = {expected}")
+    if cap <= 128:
+        raise ValueError("somaxconn prevents a comparison of distinct queue limits")
+
+
+def backlog_cases():
+    for requests, stagger in ((REQUESTS, 0), (REQUESTS, 50), (16384, 0), (16384, 50)):
+        for rep in range(1, REPETITIONS + 1):
+            for backlog in ((128, 4096) if rep % 2 else (4096, 128)):
+                yield "fang", "json", 1024, "new-tcp", rep, dict(
+                    variant=f"backlog-{backlog}-{requests}-{stagger}ms", requested_backlog=backlog,
+                    requests=requests, stagger_ms=stagger, trace=True, sampling=True)
+
+
 def binary_identity(binaries):
     result = {}
     for name, path in binaries.items():
@@ -736,9 +784,40 @@ def binary_identity(binaries):
     return result
 
 
+def run_matrix_cases(matrix, cases, report, publish, run_sample):
+    failed = False
+    for framework, workload, clients, mode, repetition, diagnostic in cases:
+        row = run_sample(framework, workload, clients, mode, repetition, diagnostic)
+        report["samples"].append(row)
+        if matrix == "accept":
+            report["instrumentation_overhead"] = accept_overhead(report["samples"])
+            publish()
+            continue
+        if row["status"] != "passed":
+            report["status"] = "failed"
+            failed = True
+            publish()
+            print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
+            if matrix != "backlog":
+                return 1
+            continue
+        publish()
+    if matrix == "diagnostic":
+        report["trace_overhead_pairs"] = trace_overhead(report["samples"])
+    if matrix == "accept":
+        failed = not accept_samples_passed(report["samples"])
+        if failed:
+            report["status"] = "failed"
+    if not failed:
+        report["status"] = "passed"
+    publish()
+    return 1 if failed else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "accept"), required=True)
+    parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog", "accept"),
+                        required=True)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -754,15 +833,16 @@ def main():
     levels = ROUTINE_CLIENTS + EXTENDED_CLIENTS if args.matrix == "extended" else ROUTINE_CLIENTS
 
     def publish():
-        filename = f"{args.matrix}-results.json" if args.matrix in ("listener", "diagnostic", "accept") else "results.json"
+        filename = (f"{args.matrix}-results.json"
+                    if args.matrix in ("listener", "diagnostic", "backlog", "accept") else "results.json")
         (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
 
-    if args.matrix in ("diagnostic", "listener", "accept"):
-        if args.matrix in ("listener", "accept"):
+    if args.matrix in ("diagnostic", "listener", "backlog", "accept"):
+        if args.matrix != "diagnostic":
             report["metadata"].update(binaries=binary_identity(binaries), fang_proofs=True,
                                       gin_build_flags=["-mod=readonly", "-trimpath"], client_build_flags=["-trimpath"])
-            report["metadata"]["fang_requested_backlog"] = {
+            report["metadata"]["fang_initial_backlog" if args.matrix == "backlog" else "fang_requested_backlog"] = {
                 "requested": 128, "evidence_kind": "pinned upstream stdlib source",
                 "repository": "https://github.com/anthropics/rattle",
                 "commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
@@ -772,28 +852,14 @@ def main():
             report["send_q_calibration"] = calibrate_send_q()
         if args.matrix == "accept":
             report["metadata"]["source_provenance"] = "accept-provenance.log"
-        cases = {"accept": accept_cases, "listener": listener_cases, "diagnostic": diagnostic_cases}[args.matrix]()
-        for framework, workload, clients, mode, repetition, diagnostic in cases:
-            row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic,
-                         report.get("send_q_calibration"))
-            report["samples"].append(row)
-            if args.matrix == "accept":
-                report["instrumentation_overhead"] = accept_overhead(report["samples"])
-                publish()
-                continue
-            if row["status"] != "passed":
-                report["status"] = "failed"
-                publish()
-                print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
-                return 1
-            publish()
-        if args.matrix == "diagnostic":
-            report["trace_overhead_pairs"] = trace_overhead(report["samples"])
-        report["status"] = "passed"
-        if args.matrix == "accept" and not accept_samples_passed(report["samples"]):
-            report["status"] = "failed"
-        publish()
-        return int(report["status"] != "passed")
+        cases = {"listener": listener_cases, "backlog": backlog_cases,
+                 "diagnostic": diagnostic_cases, "accept": accept_cases}[args.matrix]()
+
+        def run_sample(framework, workload, clients, mode, repetition, diagnostic):
+            return sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic,
+                          report.get("send_q_calibration"))
+
+        return run_matrix_cases(args.matrix, cases, report, publish, run_sample)
 
     for workload in WORKLOADS:
         for clients in levels:

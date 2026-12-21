@@ -69,7 +69,7 @@ index ae9c899..3b8f628 100644
 +    }
 +}
 +
- /// Per-connection limits. Both byte caps must be in 1..=65536. Timeouts
+ /// Listener and per-connection limits. Both byte caps must be in 1..=65536. Timeouts
 @@ -73,3 +122,3 @@ pub struct ConcurrentConfig {
  struct Queue {
 -    jobs: VecDeque<(TcpStream, Instant)>,

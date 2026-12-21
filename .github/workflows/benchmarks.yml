@@ -2,20 +2,14 @@ name: Fang benchmarks
 
 on:
   pull_request:
-    paths:
-      - 'src/**'
-      - 'BUILD.bazel'
-      - 'MODULE.bazel'
-      - '.bazelversion'
-      - 'benchmarks/**'
-      - '.github/workflows/benchmarks.yml'
   push:
     branches: [master]
     paths:
       - 'src/**'
+      - 'proofs/**'
       - 'BUILD.bazel'
-      - 'MODULE.bazel'
-      - '.bazelversion'
+      - 'MODULE.bazel*'
+      - '.bazel*'
       - 'benchmarks/**'
       - '.github/workflows/benchmarks.yml'
   workflow_dispatch:
@@ -28,6 +22,7 @@ on:
           - extended
           - diagnostic
           - listener
+          - backlog
           - accept
         default: routine
 
@@ -39,7 +34,40 @@ defaults:
     shell: bash
 
 jobs:
+  changes:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      benchmark: ${{ steps.classify.outputs.evidence_policy == 'v1' && steps.classify.outputs.benchmark || 'true' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify paths with the PR base policy
+        id: classify
+        env:
+          CI_WORKFLOW: benchmarks.yml
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          loader=$(mktemp "$RUNNER_TEMP/ci-classifier-loader.XXXXXX")
+          if git show "$BASE_SHA:scripts/run-ci-classifier.sh" > "$loader" &&
+             bash "$loader" "$BASE_SHA" "$HEAD_SHA"; then
+            exit 0
+          fi
+          echo "::warning::PR base classification is unavailable or invalid; running the benchmark."
+          echo 'benchmark=true' >> "$GITHUB_OUTPUT"
+
   benchmark:
+    needs: changes
+    if: ${{ always() && !cancelled() && needs.changes.outputs.benchmark != 'false' }}
     name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || inputs.matrix == 'accept' && 'Current-poll accept diagnostic' || 'benchmark' }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.matrix == 'accept' && 180 || 90 }}
