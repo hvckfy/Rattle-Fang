@@ -35,11 +35,13 @@ The listener blocks in `accept` if no client connects. Each call handles one con
 
 ## Test a route without a socket
 
-`fang::testing::exchange(&router, bytes)` passes one raw HTTP/1 request to a compiled router and returns the complete response bytes. It opens no listener and uses the same parser, router, error policies, and serializer as the server. The testing API is unstable. These excerpts from the [in-process consumer test](../tests/consumer/in_process.rt) run in the hosted consumer job as `//:in_process_test`.
+`fang::testing::exchange(&router, bytes)` passes one raw HTTP/1 request to a compiled router and returns the complete response bytes. It opens no listener and uses the same parser, router, error policies, and serializer as the server. The testing API is unstable. The snippets below are condensed from the [in-process consumer test](../tests/consumer/in_process.rt), which the hosted consumer job runs as `//:in_process_test`.
 
 Register the route and compile the application with `into_router()`:
 
-```rust
+```rattle
+use fang::{testing::exchange, App, Response};
+
 let mut app = App::new();
 app.post(b"/items/:id", |req, _| {
     assert_eq!(req.param(b"id").unwrap(), b"42");
@@ -52,7 +54,7 @@ let router = app.into_router()?;
 
 Write the request as it appears on the wire, including CRLF line endings, `Host` for HTTP/1.1, and framing for the body. Then compare every response byte:
 
-```rust
+```rattle
 let input = b"POST /items/42?save HTTP/1.1\r\nHost:x\r\nContent-Length:3\r\n\r\nabc";
 let saved = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 5\r\n\r\nsaved";
 assert_eq!(exchange(&router, input).unwrap().as_slice(), saved);
@@ -60,14 +62,14 @@ assert_eq!(exchange(&router, input).unwrap().as_slice(), saved);
 
 An HTTP error is still a complete response. This request ends its head but omits the `Host` field that HTTP/1.1 requires, so the parser rejects it with a fixed 400:
 
-```rust
+```rattle
 let rejected = b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n";
 assert_eq!(exchange(&router, b"GET / HTTP/1.1\r\n\r\n").unwrap().as_slice(), rejected);
 ```
 
 An incomplete request has no response. Here the body stops one byte short of its declared length, so the result is `None` and the handler does not run:
 
-```rust
+```rattle
 assert!(exchange(&router, b"POST /items/42 HTTP/1.0\r\nContent-Length:3\r\n\r\nab").is_none());
 ```
 
