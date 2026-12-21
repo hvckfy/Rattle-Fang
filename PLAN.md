@@ -226,7 +226,8 @@ Every implementation task requires proof-enabled checks on GitHub-hosted `ubuntu
   - **Dependencies:** FANG-013, FANG-016.
   - **Acceptance:** Hosted tests cover traversal/encoded paths, symlink and root policy, missing files, response limits, and HTML escaping. Do not expose arbitrary filesystem paths.
 
-- [ ] **FANG-025: Support bounded form and multipart uploads** — Planned
+- [ ] **FANG-025: Support bounded form and multipart uploads** — In progress
+  - **Current slice:** `Request::form_pairs()` decodes URL-encoded request bodies into at most 32 ordered byte pairs within the transport body cap. Multipart parsing, rooted destinations, file writes and cleanup remain Planned.
   - **Objective:** Handle URL-encoded and multipart input without unbounded buffering.
   - **Scope:** Form helpers, field/file count and size caps, streaming to explicitly rooted destinations, cleanup on parse/write failure.
   - **Dependencies:** FANG-012, FANG-013, FANG-016.

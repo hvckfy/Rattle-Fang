@@ -88,6 +88,15 @@ program_test(
 )
 
 program_test(
+    name = "form_example",
+    root = "form_example.rt",
+    srcs = ["form_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
     name = "health_example",
     root = "health_example.rt",
     srcs = ["health_example.rt"],

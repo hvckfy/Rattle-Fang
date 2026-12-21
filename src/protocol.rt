@@ -7,6 +7,7 @@ const PAIR_LIMIT: usize = 32;
 const METADATA_LINES: usize = 32;
 const METADATA_BYTES: usize = 8192;
 const INVALID_QUERY: RequestError = "invalid query";
+const INVALID_FORM: RequestError = "invalid form";
 const INVALID_METADATA: RequestError = "invalid response metadata";
 const NO_CONTENT: &[u8] = b"204 No Content";
 
@@ -62,16 +63,26 @@ impl Request {
 
     /// Validate one JSON document after checking its single Content-Type field.
     pub fn json(&self) -> Result<JsonText<'_>, JsonError> {
+        if !self.has_media_type(b"application/json") { return Err(JsonError::MediaType); }
+        JsonText::parse(self.body())
+    }
+
+    fn has_media_type(&self, expected: &[u8]) -> bool {
         let mut found = false;
         for (name, value) in &self.headers {
             if !name.eq_ignore_ascii_case(b"content-type") { continue; }
             let suffix = b"; charset=utf-8";
             let media = if value.ends_with(suffix) { &value[..value.len() - suffix.len()] } else { value.as_slice() };
-            if found || !media.eq_ignore_ascii_case(b"application/json") { return Err(JsonError::MediaType); }
+            if found || !media.eq_ignore_ascii_case(expected) { return false; }
             found = true;
         }
-        if !found { return Err(JsonError::MediaType); }
-        JsonText::parse(self.body())
+        found
+    }
+
+    /// Decode at most 32 ordered byte pairs from an application/x-www-form-urlencoded body.
+    pub fn form_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RequestError> {
+        if !self.has_media_type(b"application/x-www-form-urlencoded") { return Err(INVALID_FORM); }
+        decode_pairs(self.body()).ok_or(INVALID_FORM)
     }
 
     /// Borrow each matching field in wire order, without splitting comma lists.
@@ -90,18 +101,20 @@ impl Request {
 
     /// Decode ordered form-style pairs without changing the routing target.
     pub fn query_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RequestError> {
-        let mut pairs = Vec::new();
-        if let Some(raw) = self.raw_query() {
-            for segment in raw.split(|b| *b == b'&') {
-                if segment.is_empty() { continue; }
-                let end = segment.iter().position(|b| *b == b'=').unwrap_or(segment.len());
-                if end == 0 || pairs.len() == PAIR_LIMIT { return Err(INVALID_QUERY); }
-                let start = if end == segment.len() { end } else { end + 1 };
-                pairs.push((decode(&segment[..end])?, decode(&segment[start..])?));
-            }
-        }
-        Ok(pairs)
+        decode_pairs(self.raw_query().unwrap_or(b"")).ok_or(INVALID_QUERY)
     }
+}
+
+fn decode_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut pairs = Vec::new();
+    for segment in raw.split(|b| *b == b'&') {
+        if segment.is_empty() { continue; }
+        let end = segment.iter().position(|b| *b == b'=').unwrap_or(segment.len());
+        if end == 0 || pairs.len() == PAIR_LIMIT { return None; }
+        let start = if end == segment.len() { end } else { end + 1 };
+        pairs.push((decode(&segment[..end])?, decode(&segment[start..])?));
+    }
+    Some(pairs)
 }
 
 fn escaped(raw: &[u8]) -> Option<u8> {
@@ -109,24 +122,24 @@ fn escaped(raw: &[u8]) -> Option<u8> {
     Some(hex(raw[1])? * 16 + hex(raw[2])?)
 }
 
-fn decode(raw: &[u8]) -> Result<Vec<u8>, RequestError> {
+fn decode(raw: &[u8]) -> Option<Vec<u8>> {
     let mut decoded = Vec::new();
     let mut i = 0;
     while i < raw.len() {
         let byte = match raw[i] {
             b'%' => {
-                let b = escaped(&raw[i..]).ok_or(INVALID_QUERY)?;
+                let b = escaped(&raw[i..])?;
                 i += 2;
                 b
             }
             b'+' => b' ',
             b => b,
         };
-        if byte < 32 || byte == 127 { return Err(INVALID_QUERY); }
+        if byte < 32 || byte == 127 { return None; }
         decoded.push(byte);
         i += 1;
     }
-    Ok(decoded)
+    Some(decoded)
 }
 
 /// A response status supported by the initial routed exchange.
@@ -1164,6 +1177,51 @@ fn query_decoding_is_ordered_and_byte_oriented() {
     let invalid: &[&[u8]] = &[b"/?first&=x", b"/?a=%", b"/?%1", b"/?a=%zf", b"/?%00",
         b"/?x=%1f", b"/?x=%7F"];
     for &raw in invalid { assert_eq!(Request::from_line(b"GET", raw).query_pairs().err(), Some(INVALID_QUERY)); }
+}
+
+#[test]
+fn form_pairs_require_one_matching_media_type() {
+    let Progress::Complete(_, mut req) = parse(b"GET /?not=body HTTP/1.0\r\ncOnTeNt-TyPe:\tApplication/X-WWW-Form-Urlencoded; charset=utf-8 \t\r\n\r\n") else {
+        panic!("expected trimmed content type")
+    };
+    assert!(req.form_pairs().unwrap().is_empty());
+    req.body = b"&&same=x%26y&same=%ff+%2B%2520&bare&k=a=b&".to_vec();
+    let pairs = req.form_pairs().unwrap();
+    assert_eq!(pairs.len(), 4);
+    assert_eq!(pairs[0].0.as_slice(), b"same");
+    assert_eq!(pairs[0].1.as_slice(), b"x&y");
+    assert_eq!(pairs[1].0.as_slice(), b"same");
+    assert_eq!(pairs[1].1.as_slice(), b"\xff +%20");
+    assert_eq!(pairs[2].0.as_slice(), b"bare");
+    assert!(pairs[2].1.is_empty());
+    assert_eq!(pairs[3].1.as_slice(), b"a=b");
+    req.headers.push((b"Content-Type".to_vec(), b"application/x-www-form-urlencoded".to_vec()));
+    assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
+    req.headers.clear();
+    assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
+    let invalid: &[&[u8]] = &[b"", b"application/json", b"application/x-www-form-urlencoded; charset=UTF-8",
+        b"application/x-www-form-urlencoded;charset=utf-8", b"application/x-www-form-urlencoded, application/x-www-form-urlencoded"];
+    for &value in invalid {
+        req.headers.push((b"content-type".to_vec(), value.to_vec()));
+        assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
+        req.headers.clear();
+    }
+}
+
+#[test]
+fn form_body_rejects_invalid_pairs_without_partial_results() {
+    let mut req = Request::from_line(b"POST", b"/");
+    req.headers.push((b"content-type".to_vec(), b"application/x-www-form-urlencoded".to_vec()));
+    let invalid: &[&[u8]] = &[b"ok&=empty", b"ok&bad=%", b"ok&bad=%GG", b"ok&%00", b"ok&bad=%7F", b"ok&\x1f", b"ok&v=\x7f"];
+    for &body in invalid {
+        req.body = body.to_vec();
+        assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
+    }
+    req.body.clear();
+    for _ in 0..PAIR_LIMIT { req.body.extend_from_slice(b"&&x"); }
+    assert_eq!(req.form_pairs().unwrap().len(), PAIR_LIMIT);
+    req.body.extend_from_slice(b"&extra");
+    assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
 }
 
 #[test]
