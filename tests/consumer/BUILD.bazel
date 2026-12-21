@@ -176,6 +176,14 @@ program_test(
 )
 
 program_test(
+    name = "query_integer_example",
+    root = "query_integer_example.rt",
+    srcs = ["query_integer_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
     name = "request_id_example",
     root = "request_id_example.rt",
     srcs = ["request_id_example.rt"],

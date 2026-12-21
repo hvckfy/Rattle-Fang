@@ -14,6 +14,21 @@ const INVALID_FORM: RequestError = "invalid form";
 const INVALID_METADATA: RequestError = "invalid response metadata";
 const NO_CONTENT: &[u8] = b"204 No Content";
 
+/// Query integer failures never include submitted names or values.
+#[derive(Debug)]
+pub enum QueryIntegerError {
+    /// The query as a whole does not decode or has more than 32 pairs.
+    InvalidQuery,
+    /// The decoded name occurs more than once, even with equal values.
+    Repeated,
+    /// The name is present without a value.
+    Empty,
+    /// The decoded value contains a byte other than an ASCII digit.
+    NotInteger,
+    /// The value exceeds `u64::MAX`.
+    OutOfRange,
+}
+
 /// Read-only request data borrowed by middleware and route handlers.
 pub struct Request {
     method: Vec<u8>,
@@ -106,6 +121,35 @@ impl Request {
     pub fn query_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RequestError> {
         decode_pairs(self.raw_query().unwrap_or(b"")).ok_or(INVALID_QUERY)
     }
+
+    /// Decode the whole query, then convert the only value of one decoded name to `u64`.
+    ///
+    /// An absent name is `None`. Names compare byte for byte after decoding. A value is
+    /// one or more ASCII digits; leading zeros are allowed, signs and whitespace are not.
+    pub fn query_u64(&self, name: &[u8]) -> Result<Option<u64>, QueryIntegerError> {
+        let pairs = self.query_pairs().map_err(|_| QueryIntegerError::InvalidQuery)?;
+        let mut found = None;
+        for (key, value) in &pairs {
+            if key.as_slice() != name { continue; }
+            if found.is_some() { return Err(QueryIntegerError::Repeated); }
+            found = Some(value.as_slice());
+        }
+        match found {
+            Some(digits) => Ok(Some(parse_u64(digits)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+fn parse_u64(digits: &[u8]) -> Result<u64, QueryIntegerError> {
+    if digits.is_empty() { return Err(QueryIntegerError::Empty); }
+    if !digits.iter().all(|b| b.is_ascii_digit()) { return Err(QueryIntegerError::NotInteger); }
+    let mut n: u64 = 0;
+    for b in digits {
+        n = n.checked_mul(10).and_then(|n| n.checked_add(u64::from(*b - b'0')))
+            .ok_or(QueryIntegerError::OutOfRange)?;
+    }
+    Ok(n)
 }
 
 fn decode_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -1450,6 +1494,55 @@ fn query_limits_count_pairs_not_empty_segments() {
     wire.extend_from_slice(b"\r\n");
     let Progress::Complete(_, request) = parse(&wire) else { panic!("expected maximum request line") };
     assert_eq!(request.query_pairs().unwrap()[0].1.len(), size);
+}
+
+#[test]
+fn query_u64_converts_one_decoded_value() {
+    let absent: &[&[u8]] = &[b"/", b"/?", b"/?&&", b"/?N=1", b"/?nn=1&m=x"];
+    for &raw in absent { assert!(Request::from_line(b"GET", raw).query_u64(b"n").unwrap().is_none()); }
+    let valid: &[(&[u8], u64)] = &[(b"/?n=0", 0), (b"/?a=x&n=7&a=y", 7), (b"/?%6e=%31%32", 12),
+        (b"/?n=18446744073709551615", u64::MAX), (b"/?n=000018446744073709551615", u64::MAX)];
+    for &(raw, expected) in valid {
+        assert_eq!(Request::from_line(b"GET", raw).query_u64(b"n").unwrap(), Some(expected));
+    }
+    let mut zeros = b"/?n=".to_vec();
+    zeros.resize(1000, b'0');
+    assert_eq!(Request::from_line(b"GET", &zeros).query_u64(b"n").unwrap(), Some(0));
+    zeros.push(b'9');
+    assert_eq!(Request::from_line(b"GET", &zeros).query_u64(b"n").unwrap(), Some(9));
+}
+
+#[test]
+fn query_u64_distinguishes_failures_in_order() {
+    let invalid: &[&[u8]] = &[b"/?n=%00", b"/?n=1&x=%7f", b"/?n=1&n=2&=x", b"/?n=1&x=%", b"/?n=x&x=%1f"];
+    for &raw in invalid {
+        assert!(matches!(Request::from_line(b"GET", raw).query_u64(b"n"), Err(QueryIntegerError::InvalidQuery)));
+    }
+    let repeated: &[&[u8]] = &[b"/?n=1&n=1", b"/?n=1&%6E=2", b"/?n&n", b"/?n=x&m=1&n=18446744073709551616"];
+    for &raw in repeated {
+        assert!(matches!(Request::from_line(b"GET", raw).query_u64(b"n"), Err(QueryIntegerError::Repeated)));
+    }
+    let empty: &[&[u8]] = &[b"/?n", b"/?n=", b"/?m=1&n=&"];
+    for &raw in empty {
+        assert!(matches!(Request::from_line(b"GET", raw).query_u64(b"n"), Err(QueryIntegerError::Empty)));
+    }
+    let malformed: &[&[u8]] = &[b"/?n=-1", b"/?n=-0", b"/?n=+1", b"/?n=%2B1", b"/?n=1+", b"/?n=1.0", b"/?n=1e3",
+        b"/?n=0x10", b"/?n=1_000", b"/?n==1", b"/?n=%2531", b"/?n=%ff", b"/?n=%D9%A1", b"/?n=/", b"/?n=:",
+        b"/?n=18446744073709551616x"];
+    for &raw in malformed {
+        assert!(matches!(Request::from_line(b"GET", raw).query_u64(b"n"), Err(QueryIntegerError::NotInteger)));
+    }
+    let mut long = b"/?n=".to_vec();
+    long.resize(1000, b'9');
+    let large: &[&[u8]] = &[b"/?n=18446744073709551616", b"/?n=18446744073709551620", b"/?n=99999999999999999999", long.as_slice()];
+    for &raw in large {
+        assert!(matches!(Request::from_line(b"GET", raw).query_u64(b"n"), Err(QueryIntegerError::OutOfRange)));
+    }
+    let mut full = b"/?n=1".to_vec();
+    for _ in 1..PAIR_LIMIT { full.extend_from_slice(b"&x"); }
+    assert_eq!(Request::from_line(b"GET", &full).query_u64(b"n").unwrap(), Some(1));
+    full.extend_from_slice(b"&x");
+    assert!(matches!(Request::from_line(b"GET", &full).query_u64(b"n"), Err(QueryIntegerError::InvalidQuery)));
 }
 
 #[test]

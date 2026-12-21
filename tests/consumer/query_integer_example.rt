@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, QueryIntegerError, Request, RequestValues, Response, Router, Status};
+use std::io;
+
+const DEFAULT_LIMIT: u64 = 20;
+const MAX_LIMIT: u64 = 100;
+const HEAD_REJECTED: &[u8] = b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n";
+
+fn reject(reason: &[u8]) -> Response {
+    Response::new(Status::BadRequest, reason.to_vec()).unwrap()
+}
+
+fn reason(error: QueryIntegerError) -> &'static [u8] {
+    match error {
+        QueryIntegerError::InvalidQuery => b"invalid query",
+        QueryIntegerError::Repeated => b"repeated",
+        QueryIntegerError::Empty => b"empty",
+        QueryIntegerError::NotInteger => b"not an integer",
+        QueryIntegerError::OutOfRange => b"out of range",
+    }
+}
+
+fn number(n: u64) -> Response {
+    Response::new(Status::Ok, n.to_string().as_bytes().to_vec()).unwrap()
+}
+
+// A page size has a default and an application maximum below the integer range.
+fn page(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Ok(match req.query_u64(b"limit") {
+        Ok(None) => number(DEFAULT_LIMIT),
+        Ok(Some(n)) if n >= 1 && n <= MAX_LIMIT => number(n),
+        Ok(Some(_)) => reject(b"limit must be 1 to 100"),
+        Err(error) => reject(reason(error)),
+    })
+}
+
+// An offset is required and uses the full integer range.
+fn offset(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Ok(match req.query_u64(b"offset") {
+        Ok(None) => reject(b"missing"),
+        Ok(Some(n)) => number(n),
+        Err(error) => reject(reason(error)),
+    })
+}
+
+fn get(router: &Router, target: &[u8]) -> Vec<u8> {
+    let mut input = b"GET ".to_vec();
+    input.extend_from_slice(target);
+    input.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n\r\n");
+    exchange(router, &input).unwrap()
+}
+
+fn check(router: &Router, target: &[u8], status: &[u8], body: &[u8]) {
+    let mut expected = b"HTTP/1.1 ".to_vec();
+    expected.extend_from_slice(status);
+    expected.extend_from_slice(b"\r\nConnection: close\r\nContent-Length: ");
+    expected.extend_from_slice(body.len().to_string().as_bytes());
+    expected.extend_from_slice(b"\r\n\r\n");
+    expected.extend_from_slice(body);
+    assert_eq!(get(router, target), expected);
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/page", page)?;
+    app.get(b"/offset", offset)?;
+    let router = app.into_router()?;
+
+    let accepted: &[(&[u8], &[u8])] = &[(b"/page", b"20"), (b"/page?", b"20"), (b"/page?Limit=5", b"20"),
+        (b"/page?limit=1", b"1"), (b"/page?sort=a&limit=100", b"100"), (b"/page?%6cimit=%35%30", b"50"),
+        (b"/offset?offset=0", b"0"), (b"/offset?offset=007", b"7"),
+        (b"/offset?offset=18446744073709551615", b"18446744073709551615")];
+    for &(target, body) in accepted { check(&router, target, b"200 OK", body); }
+
+    let rejected: &[(&[u8], &[u8])] = &[(b"/offset", b"missing"), (b"/offset?offset", b"empty"),
+        (b"/offset?offset=", b"empty"), (b"/offset?offset=1&offset=1", b"repeated"),
+        (b"/offset?offset=1&%6Fffset=x", b"repeated"), (b"/offset?offset=-1", b"not an integer"),
+        (b"/offset?offset=+1", b"not an integer"), (b"/offset?offset=%2B1", b"not an integer"),
+        (b"/offset?offset=1.0", b"not an integer"), (b"/offset?offset=%2531", b"not an integer"),
+        (b"/offset?offset=%ff", b"not an integer"), (b"/offset?offset=18446744073709551616", b"out of range"),
+        (b"/offset?offset=%00", b"invalid query"), (b"/offset?offset=1&other=%7F", b"invalid query"),
+        (b"/offset?offset=1&=x", b"invalid query"), (b"/page?limit=0", b"limit must be 1 to 100"),
+        (b"/page?limit=101", b"limit must be 1 to 100")];
+    for &(target, body) in rejected { check(&router, target, b"400 Bad Request", body); }
+
+    // Malformed escapes fail request parsing before routing.
+    let malformed: &[&[u8]] = &[b"/offset?offset=%", b"/offset?offset=%3", b"/offset?offset=%zz"];
+    for &target in malformed { assert_eq!(get(&router, target).as_slice(), HEAD_REJECTED); }
+
+    let mut long = b"/offset?offset=".to_vec();
+    long.resize(1500, b'9');
+    check(&router, &long, b"400 Bad Request", b"out of range");
+
+    let mut pairs = b"/offset?offset=3".to_vec();
+    for _ in 1..32 { pairs.extend_from_slice(b"&x"); }
+    check(&router, &pairs, b"200 OK", b"3");
+    pairs.extend_from_slice(b"&x");
+    check(&router, &pairs, b"400 Bad Request", b"invalid query");
+    Ok(())
+}
