@@ -119,7 +119,7 @@ fn nonreading_peer_fills_socket_then_releases_only_worker() {
     use crate::{ConcurrentConfig, Request, RequestValues, Response, RouterBuilder, Server, ServerConfig};
     use std::io::Read;
     use std::net::Shutdown;
-    use std::os::{fd::AsRawFd, linux};
+    use std::os::fd::AsRawFd;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
@@ -138,9 +138,8 @@ fn nonreading_peer_fills_socket_then_releases_only_worker() {
                     // The client is still connected. A zero-time Linux POLLOUT
                     // probe distinguishes kernel backpressure from a delayed reader
                     // whose entire response fit in the send buffer.
-                    let [a, b, c, d] = writer.socket.as_raw_fd().to_le_bytes();
-                    let mut entry = [a, b, c, d, 4, 0, 0, 0];
-                    assert_eq!(linux::poll(&mut entry, 1, 0), 0);
+                    const POLLOUT: u8 = 4;
+                    assert_eq!(crate::server::poll_one(writer.socket.as_raw_fd(), POLLOUT, 0), 0);
                     return Ok(());
                 }
             }

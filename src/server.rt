@@ -207,11 +207,15 @@ impl Server {
 
 fn poll_listener(fd: i32) -> io::Result<bool> {
     if fd < 0 { return Err(io::Error::from_raw_os_error(EBADF)); }
+    poll_hint(poll_one(fd, POLLIN, POLL_MILLIS as u32))
+}
+
+pub(super) fn poll_one(fd: i32, events: u8, timeout_ms: u32) -> isize {
     // Pinned Linux x86-64 pollfd: descriptor, requested events, zero revents.
     let [a, b, c, d] = fd.to_le_bytes();
-    let mut entry = [a, b, c, d, POLLIN, 0, 0, 0];
-    let answer = linux::poll(&mut entry, 1, POLL_MILLIS as u32);
-    poll_hint(answer)
+    let mut entry = [a, b, c, d, events, 0, 0, 0];
+    let answer = linux::poll(&mut entry, 1, timeout_ms);
+    answer
 }
 
 fn poll_hint(answer: isize) -> io::Result<bool> {
