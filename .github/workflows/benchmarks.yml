@@ -65,10 +65,10 @@ jobs:
           echo "::warning::PR base classification is unavailable or invalid; running the benchmark."
           echo 'benchmark=true' >> "$GITHUB_OUTPUT"
 
-  benchmark:
+  benchmark_execution:
     needs: changes
     if: ${{ always() && !cancelled() && needs.changes.outputs.benchmark != 'false' }}
-    name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || inputs.matrix == 'accept' && 'Current-poll accept diagnostic' || 'benchmark' }}
+    name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || inputs.matrix == 'accept' && 'Current-poll accept diagnostic' || 'Benchmark workload' }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.matrix == 'accept' && 180 || 90 }}
     env:
@@ -230,3 +230,19 @@ jobs:
           path: ${{ runner.temp }}/benchmark-output/
           retention-days: 30
           if-no-files-found: ignore
+
+  benchmark:
+    name: benchmark
+    needs: benchmark_execution
+    if: ${{ always() && needs.benchmark_execution.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Propagate benchmark workload result
+        env:
+          WORKLOAD_RESULT: ${{ needs.benchmark_execution.result }}
+        run: |
+          if [[ "$WORKLOAD_RESULT" != success ]]; then
+            echo "::error::Benchmark workload finished with $WORKLOAD_RESULT"
+            exit 1
+          fi

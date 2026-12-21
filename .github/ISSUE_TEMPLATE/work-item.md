@@ -15,4 +15,4 @@ about: Coordinate a feature, fix, test, documentation or CI change before starti
 
 ## Owner and related work
 
-<!-- State the proposed owner. Before implementation starts, request assignment to @hvckfy and wait for confirmation; a comment claim alone is not authorization. Link related issues or PRs. -->
+<!-- Name the contributor who will do the work. They must be assigned before implementation starts. Contributors without assignment rights should request assignment to their account in a comment and wait for maintainer confirmation. A request alone is not authorization. Link related issues or PRs. -->
