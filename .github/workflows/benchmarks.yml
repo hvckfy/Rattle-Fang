@@ -147,6 +147,12 @@ jobs:
                 echo "preflight=both_clock_proofs_present" >> "$out/accept-provenance.log"
               fi
               echo "$arm $(git rev-parse HEAD) $(sha256sum src/server.rt proofs/Lib.antt)" >> "$out/accept-provenance.log"
+            ) >> "$out/accept-tree-setup.log" 2>&1
+          done
+          for arm in stock probe; do
+            tree="$RUNNER_TEMP/accept-$arm"
+            (
+              cd "$tree"
               cd benchmarks
               test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
               test "$(bazel --version)" = "bazel $(cat .bazelversion)"
