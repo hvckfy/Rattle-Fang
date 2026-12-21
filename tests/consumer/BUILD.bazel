@@ -105,6 +105,24 @@ program_test(
 )
 
 program_test(
+    name = "label_preview",
+    root = "label_preview.rt",
+    srcs = ["label_preview.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "sse_example",
+    root = "sse_example.rt",
+    srcs = ["sse_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
     name = "health_example",
     root = "health_example.rt",
     srcs = ["health_example.rt"],
@@ -126,6 +144,23 @@ program_test(
     name = "nosniff_example",
     root = "nosniff_example.rt",
     srcs = ["nosniff_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "cors_example",
+    root = "cors_example.rt",
+    srcs = ["cors_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
+    name = "request_id_example",
+    root = "request_id_example.rt",
+    srcs = ["request_id_example.rt"],
     deps = ["@fang//:fang", "@rattle//library/std"],
     interpret = False,
     loopback = True,

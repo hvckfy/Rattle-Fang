@@ -1,6 +1,16 @@
 use crate::{hex, BODY_LIMIT};
 
 const DEPTH_LIMIT: usize = 32;
+const FIELD_LIMIT: usize = 32;
+
+/// Lookup errors never include submitted keys or values.
+#[derive(Debug)]
+pub enum JsonFieldError {
+    NotObject,
+    TooManyFields,
+    DuplicateField,
+    Invalid,
+}
 
 /// JSON failures carry neither submitted bytes nor parser diagnostics.
 #[derive(Debug)]
@@ -30,13 +40,49 @@ impl<'a> JsonText<'a> {
     /// Include the original surrounding whitespace and numeric spelling.
     pub fn as_bytes(&self) -> &'a [u8] { self.bytes }
 
+    /// Rescan up to 32 root members for one decoded name, borrowing its value.
+    pub fn field(&self, name: &str) -> Result<Option<JsonText<'a>>, JsonFieldError> {
+        let mut c = Cursor { bytes: self.bytes, pos: 0 };
+        c.space();
+        if !c.take(b'{') { return Err(JsonFieldError::NotObject); }
+        c.space();
+        if c.take(b'}') { return Ok(None); }
+        let mut count = 0;
+        let mut found = None;
+        let mut duplicate = false;
+        loop {
+            if count == FIELD_LIMIT { return Err(JsonFieldError::TooManyFields); }
+            count += 1;
+            let matched = c.member(Some(name.as_bytes())).map_err(|_| JsonFieldError::Invalid)?;
+            c.space();
+            let start = c.pos;
+            c.value(DEPTH_LIMIT - 1).map_err(|_| JsonFieldError::Invalid)?;
+            if matched {
+                if found.is_some() { duplicate = true; }
+                else { found = Some((start, c.pos)); }
+            }
+            c.space();
+            if c.take(b'}') { break; }
+            if !c.take(b',') { return Err(JsonFieldError::Invalid); }
+            c.space();
+        }
+        if duplicate { return Err(JsonFieldError::DuplicateField); }
+        match found {
+            Some((start, end)) => {
+                if start >= end || end > self.bytes.len() { return Err(JsonFieldError::Invalid); }
+                Ok(Some(JsonText { bytes: &self.bytes[start..end] }))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Decode a string root into owned UTF-8 bytes.
     pub fn decode_string(&self) -> Result<Vec<u8>, JsonError> {
         let mut c = Cursor { bytes: self.bytes, pos: 0 };
         c.space();
         if c.peek() != b'"' { return Err(JsonError::NotString); }
         let mut out = Vec::new();
-        c.string(Some(&mut out))?;
+        c.string(Some(&mut out), None)?;
         Ok(out)
     }
 }
@@ -143,32 +189,44 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn string(&mut self, mut out: Option<&mut Vec<u8>>) -> Result<(), JsonError> {
-        if !self.take(b'"') { return Err(JsonError::Invalid); }
-        loop {
-            if self.take(b'"') { return Ok(()); }
-            if self.take(b'\\') {
-                let ch = self.escape()?;
-                if let Some(dst) = &mut out {
-                    let mut buf = [0; 4];
-                    dst.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                }
-            } else {
-                let b = self.peek();
-                if b < 32 { return Err(JsonError::Invalid); }
-                self.pos += 1;
-                if let Some(dst) = &mut out { dst.push(b); }
-            }
+    // Raw input is already valid UTF-8. Only escaped scalars need scratch space.
+    fn string_scalar<'b>(&'b mut self, buf: &'b mut [u8; 4]) -> Result<&'b [u8], JsonError> {
+        if self.take(b'\\') {
+            return Ok(self.escape()?.encode_utf8(buf).as_bytes());
         }
+        let start = self.pos;
+        if self.peek() < 32 { return Err(JsonError::Invalid); }
+        self.pos += 1;
+        while matches!(self.peek(), 0x80..=0xbf) { self.pos += 1; }
+        Ok(&self.bytes[start..self.pos])
     }
 
-    fn member(&mut self) -> Result<(), JsonError> {
-        self.string(None)?;
+    fn string(&mut self, mut out: Option<&mut Vec<u8>>, mut name: Option<&[u8]>) -> Result<bool, JsonError> {
+        if !self.take(b'"') { return Err(JsonError::Invalid); }
+        while !self.take(b'"') {
+            let mut buf = [0; 4];
+            let scalar = self.string_scalar(&mut buf)?;
+            if let Some(dst) = &mut out { dst.extend_from_slice(scalar); }
+            if let Some(rest) = name {
+                name = if rest.starts_with(scalar) { Some(&rest[scalar.len()..]) } else { None };
+            }
+        }
+        Ok(matches!(name, Some(rest) if rest.is_empty()))
+    }
+
+    fn member(&mut self, name: Option<&[u8]>) -> Result<bool, JsonError> {
+        let matched = self.string(None, name)?;
         self.space();
-        if self.take(b':') { Ok(()) } else { Err(JsonError::Invalid) }
+        if self.take(b':') { Ok(matched) } else { Err(JsonError::Invalid) }
     }
 
     fn document(&mut self) -> Result<(), JsonError> {
+        self.value(DEPTH_LIMIT)?;
+        self.space();
+        if self.pos == self.bytes.len() { Ok(()) } else { Err(JsonError::Invalid) }
+    }
+
+    fn value(&mut self, limit: usize) -> Result<(), JsonError> {
         // Each pending container stores only its expected closing delimiter.
         let mut end = [0u8; DEPTH_LIMIT];
         let mut depth = 0;
@@ -176,18 +234,18 @@ impl<'a> Cursor<'a> {
             self.space();
             match self.peek() {
                 b'[' | b'{' => {
-                    if depth == DEPTH_LIMIT { return Err(JsonError::TooDeep); }
+                    if depth == limit { return Err(JsonError::TooDeep); }
                     let close = if self.peek() == b'[' { b']' } else { b'}' };
                     self.pos += 1;
                     self.space();
                     if !self.take(close) {
                         end[depth] = close;
                         depth += 1;
-                        if close == b'}' { self.member()?; }
+                        if close == b'}' { self.member(None)?; }
                         continue;
                     }
                 }
-                b'"' => self.string(None)?,
+                b'"' => { self.string(None, None)?; }
                 b't' => self.literal(b"true")?,
                 b'f' => self.literal(b"false")?,
                 b'n' => self.literal(b"null")?,
@@ -196,15 +254,13 @@ impl<'a> Cursor<'a> {
             }
             // A complete value either ends its parent or requires another element.
             loop {
+                if depth == 0 { return Ok(()); }
                 self.space();
-                if depth == 0 {
-                    return if self.pos == self.bytes.len() { Ok(()) } else { Err(JsonError::Invalid) };
-                }
                 let close = end[depth - 1];
                 if self.take(close) { depth -= 1; continue; }
                 if !self.take(b',') { return Err(JsonError::Invalid); }
                 self.space();
-                if close == b'}' { self.member()?; }
+                if close == b'}' { self.member(None)?; }
                 break;
             }
         }
@@ -224,6 +280,80 @@ fn grammar_consumes_one_complete_value() {
         b"\"\\ud800\\ud800\"", b"\"\xc0\x80\"", b"\"\xed\xa0\x80\"", b"\"\xf4\x90\x80\x80\""];
     for &bytes in invalid { assert!(matches!(JsonText::parse(bytes), Err(JsonError::Invalid))); }
     assert!(matches!(JsonText::parse(b"[]").unwrap().decode_string(), Err(JsonError::NotString)));
+}
+
+#[test]
+fn field_returns_only_the_requested_value() {
+    let scalars: &[&[u8]] = &[b"null", b"false", b"0", b"\"{}\"", b"[{}]"];
+    for &bytes in scalars {
+        assert!(matches!(JsonText::parse(bytes).unwrap().field("x"), Err(JsonFieldError::NotObject)));
+    }
+    assert!(JsonText::parse(b" { } ").unwrap().field("").unwrap().is_none());
+    let doc = JsonText::parse(b"\t{\"\": null, \"n\": -0.5E+2 , \"v\": [ {\"n\":0} , 1 ] }\r").unwrap();
+    assert!(doc.field("N").unwrap().is_none());
+    assert_eq!(doc.field("").unwrap().unwrap().as_bytes(), b"null");
+    assert_eq!(doc.field("n").unwrap().unwrap().as_bytes(), b"-0.5E+2");
+    assert_eq!(doc.field("v").unwrap().unwrap().as_bytes(), b"[ {\"n\":0} , 1 ]");
+}
+
+#[test]
+fn field_matches_decoded_names_without_normalization() {
+    let doc = JsonText::parse(b"{\"\\\"\\/\\u0000\":0,\"\\u00e9\":1,\"e\\u0301\":2,\"\\ud83d\\ude03\":3}").unwrap();
+    assert_eq!(doc.field("\"/\x00").unwrap().unwrap().as_bytes(), b"0");
+    assert_eq!(doc.field("é").unwrap().unwrap().as_bytes(), b"1");
+    assert_eq!(doc.field("e\u{301}").unwrap().unwrap().as_bytes(), b"2");
+    assert_eq!(doc.field("😃").unwrap().unwrap().as_bytes(), b"3");
+    let aliases: &[&[u8]] = &[b"{\"\\ud83d\\ude03\":1,\"\xf0\x9f\x98\x83\":2}",
+        b"{\"\xf0\x9f\x98\x83\":1,\"\\ud83d\\ude03\":2}"];
+    for &bytes in aliases {
+        let doc = JsonText::parse(bytes).unwrap();
+        assert!(matches!(doc.field("😃"), Err(JsonFieldError::DuplicateField)));
+        assert!(doc.field("other").unwrap().is_none());
+    }
+}
+
+#[test]
+fn field_counts_root_occurrences_before_reporting_duplicates() {
+    let mut bytes = b"{\"x\":0".to_vec();
+    for _ in 0..30 { bytes.extend_from_slice(b",\"y\":1"); }
+    for count in 31..=33 {
+        bytes.push(b'}');
+        let doc = JsonText::parse(&bytes).unwrap();
+        match count {
+            31 => assert_eq!(doc.field("x").unwrap().unwrap().as_bytes(), b"0"),
+            32 => {
+                assert!(matches!(doc.field("x"), Err(JsonFieldError::DuplicateField)));
+                assert!(doc.field("absent").unwrap().is_none());
+            }
+            _ => assert!(matches!(doc.field("x"), Err(JsonFieldError::TooManyFields))),
+        }
+        if count < 33 {
+            bytes.pop();
+            bytes.extend_from_slice(b",\"x\":2");
+        }
+    }
+    let mut last = b"{".to_vec();
+    for _ in 0..31 { last.extend_from_slice(b"\"y\":1,"); }
+    last.extend_from_slice(b"\"last\":7}");
+    let doc = JsonText::parse(&last).unwrap();
+    assert_eq!(doc.field("last").unwrap().unwrap().as_bytes(), b"7");
+
+    let mut outer = b"{\"nested\":".to_vec();
+    outer.extend_from_slice(&bytes);
+    outer.extend_from_slice(b",\"x\":3}");
+    let doc = JsonText::parse(&outer).unwrap();
+    assert_eq!(doc.field("x").unwrap().unwrap().as_bytes(), b"3");
+}
+
+#[test]
+fn field_uses_existing_byte_and_depth_budgets() {
+    let mut bytes = b"{\"x\":".to_vec();
+    for _ in 0..31 { bytes.push(b'['); }
+    for _ in 0..31 { bytes.push(b']'); }
+    bytes.resize(BODY_LIMIT - 1, b' ');
+    bytes.push(b'}');
+    let doc = JsonText::parse(&bytes).unwrap();
+    assert_eq!(doc.field("x").unwrap().unwrap().as_bytes(), &bytes[5..67]);
 }
 
 #[test]
