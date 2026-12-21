@@ -164,15 +164,37 @@ pub enum Status {
     ServiceUnavailable,
 }
 
-/// An owned response with a body bounded by the exchange limit.
+pub(super) type Producer = Box<dyn Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static>;
+
+/// An owned response draft with a buffered body or a deferred synchronous producer.
 pub struct Response {
     reason: &'static [u8],
     body: Vec<u8>,
+    pub(super) producer: Option<Producer>,
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     header_bytes: usize,
 }
 
 impl Response {
+    /// Create a terminal 200 response. On HTTP/1.1 the worker calls the producer
+    /// after writing the final head. HEAD never calls it; other HTTP/1.0 requests
+    /// receive a fixed 500 instead. Returning an error closes the connection
+    /// without a final chunk or another status. Panicking aborts the process.
+    pub fn stream<F>(producer: F) -> Self
+    where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+        let mut response = Self::empty_headers(b"200 OK", Vec::new());
+        response.producer = Some(Box::new(producer));
+        response
+    }
+
+    /// Create a stream with the SSE media type. Use `send_data` for UTF-8 events.
+    pub fn sse<F>(producer: F) -> Self
+    where F: Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static {
+        let mut response = Self::stream(producer);
+        response.insert(b"Content-Type", b"text/event-stream".to_vec());
+        response
+    }
+
     /// Create a 200 UTF-8 text response. Check the byte cap before copying.
     pub fn text(text: &str) -> Result<Self, ApplicationError> {
         let bytes = text.as_bytes();
@@ -207,6 +229,7 @@ impl Response {
             return Err("invalid response body");
         }
         self.body = body;
+        self.producer = None;
         Ok(())
     }
 
@@ -241,6 +264,12 @@ impl Response {
         Ok(response)
     }
 
+    /// Quote UTF-8 bytes as one JSON string. Quotes and escapes count toward the 64 KiB limit.
+    pub fn json_string(status: Status, value: &[u8]) -> Result<Self, JsonError> {
+        if matches!(status, Status::NoContent) { return Err(JsonError::NoContent); }
+        Self::json(status, crate::quote_json_string(value)?)
+    }
+
     /// Reject bodies above 64 KiB and nonempty bodies for `NoContent`.
     pub fn new(status: Status, body: Vec<u8>) -> Option<Self> {
         if body.len() > BODY_LIMIT { return None; }
@@ -265,7 +294,7 @@ impl Response {
     }
 
     fn empty_headers(reason: &'static [u8], body: Vec<u8>) -> Self {
-        Self { reason, body, headers: Vec::new(), header_bytes: 0 }
+        Self { reason, body, producer: None, headers: Vec::new(), header_bytes: 0 }
     }
 
     pub(super) fn method_not_allowed(allow: Vec<u8>) -> Self {
@@ -304,6 +333,29 @@ impl Response {
             || value.starts_with(b" ") || value.ends_with(b" ")
             || !value.iter().all(|b| *b >= 32 && *b <= 126) { return Err(INVALID_METADATA); }
         self.insert(name, value.to_vec());
+        Ok(())
+    }
+
+    /// Merge one field name into `Vary`, creating the field when absent. A listed name
+    /// (ignoring case) or `*` already covers it. On rejection the draft is unchanged.
+    pub(super) fn vary(&mut self, name: &[u8]) -> Result<(), RequestError> {
+        for i in 0..self.headers.len() {
+            if !self.headers[i].0.eq_ignore_ascii_case(b"Vary") { continue; }
+            let covered = self.headers[i].1.split(|b| *b == b',').any(|item| {
+                let item = trim_ows(item);
+                item == b"*" || item.eq_ignore_ascii_case(name)
+            });
+            if covered { return Ok(()); }
+            let empty = self.headers[i].1.is_empty();
+            let added = if empty { name.len() } else { name.len() + 2 };
+            if added > METADATA_BYTES - self.header_bytes { return Err(INVALID_METADATA); }
+            if !empty { self.headers[i].1.extend_from_slice(b", "); }
+            self.headers[i].1.extend_from_slice(name);
+            self.header_bytes += added;
+            return Ok(());
+        }
+        if !self.fits(b"Vary", &[name]) { return Err(INVALID_METADATA); }
+        self.insert(b"Vary", name.to_vec());
         Ok(())
     }
 
@@ -596,7 +648,7 @@ fn ows(b: u8) -> bool {
     b == b' ' || b == b'\t'
 }
 
-fn trim_ows(mut value: &[u8]) -> &[u8] {
+pub(super) fn trim_ows(mut value: &[u8]) -> &[u8] {
     while !value.is_empty() && ows(value[0]) {
         value = &value[1..];
     }
@@ -606,7 +658,7 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
     value
 }
 
-fn valid_host(value: &[u8]) -> bool {
+pub(super) fn valid_host(value: &[u8]) -> bool {
     let value = trim_ows(value);
     if value.is_empty() { return false; }
 
@@ -766,8 +818,7 @@ impl Head {
     }
 }
 
-fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], body: &[u8], is_head: bool, reuse: bool) -> Option<Vec<u8>> {
-    if body.len() > BODY_LIMIT { return None; }
+fn head_prefix(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], reuse: bool) -> Vec<u8> {
     let prefix = match version { Version::V10 => b"HTTP/1.0 ", Version::V11 => b"HTTP/1.1 " };
     let mut wire = prefix.to_vec();
     wire.extend_from_slice(reason);
@@ -780,6 +831,19 @@ fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], bo
         wire.extend_from_slice(value);
         wire.extend_from_slice(b"\r\n");
     }
+    wire
+}
+
+pub(super) fn stream_head(version: Version, response: &Response, is_head: bool) -> Vec<u8> {
+    let mut wire = head_prefix(version, response.reason, &response.headers, false);
+    if !is_head { wire.extend_from_slice(b"Transfer-Encoding: chunked\r\n"); }
+    wire.extend_from_slice(b"\r\n");
+    wire
+}
+
+fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], body: &[u8], is_head: bool, reuse: bool) -> Option<Vec<u8>> {
+    if body.len() > BODY_LIMIT { return None; }
+    let mut wire = head_prefix(version, reason, headers, reuse);
     let payload = !is_head && reason != NO_CONTENT;
     if payload {
         wire.extend_from_slice(b"Content-Length: ");
@@ -1248,6 +1312,21 @@ fn json_response_preserves_spelling_and_reserves_media_type() {
 }
 
 #[test]
+fn json_string_response_limits_and_head() {
+    let mut value = vec![b'x'; BODY_LIMIT - 8];
+    value.push(0);
+    let response = Response::json_string(Status::Ok, &value).unwrap();
+    assert_eq!(response.body.len(), BODY_LIMIT);
+    assert!(response.body.ends_with(b"\\u0000\""));
+    assert_eq!(handler_response(Version::V11, &response, b"HEAD", false).unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
+    value.push(b'x');
+    assert!(matches!(Response::json_string(Status::Ok, &value), Err(JsonError::TooLarge)));
+    assert!(matches!(Response::json_string(Status::Ok, b"\xff"), Err(JsonError::Invalid)));
+    assert!(matches!(Response::json_string(Status::NoContent, b"\xff"), Err(JsonError::NoContent)));
+}
+
+#[test]
 fn body_replacement_and_policy_invariants() {
     let mut empty = Response::new(Status::NoContent, Vec::new()).unwrap();
     assert!(empty.set_body(vec![0]).is_err());
@@ -1397,6 +1476,33 @@ fn request_id_metadata_accounts_for_decimal_width() {
     }
     let mut request = Request::from_line(b"GET", b"/");
     assert!(matches!(router.dispatch(&mut request, BODY_LIMIT), Err(ApplicationError::Internal)));
+}
+
+#[test]
+fn vary_merges_one_name_within_metadata_limits() {
+    let cases: &[(&[u8], &[u8])] = &[(b"", b"Origin"), (b"Accept", b"Accept, Origin"), (b"accept, ORIGIN", b"accept, ORIGIN"),
+        (b"Accept,*", b"Accept,*"), (b"Originals", b"Originals, Origin")];
+    for &(before, after) in cases {
+        let mut response = Response::no_content();
+        response.add_header(b"vary", before).unwrap();
+        response.vary(b"Origin").unwrap();
+        assert_eq!(response.headers.len(), 1);
+        assert_eq!(response.headers[0].1.as_slice(), after);
+        assert_eq!(response.header_bytes, b"vary: \r\n".len() + after.len());
+    }
+    let mut response = Response::no_content();
+    response.vary(b"Origin").unwrap();
+    assert_eq!(response.headers[0].0.as_slice(), b"Vary");
+    assert_eq!(response.headers[0].1.as_slice(), b"Origin");
+    for spare in [0, 1] {
+        let mut response = Response::no_content();
+        response.add_header(b"Vary", b"Accept").unwrap();
+        let used = b"Vary: Accept\r\nX: \r\n, Origin".len();
+        response.add_header(b"X", &vec![b'a'; METADATA_BYTES - used + spare]).unwrap();
+        assert_eq!(response.vary(b"Origin").is_ok(), spare == 0);
+        let expected: &[u8] = if spare == 0 { b"Accept, Origin" } else { b"Accept" };
+        assert_eq!(response.headers[0].1.as_slice(), expected);
+    }
 }
 
 #[test]

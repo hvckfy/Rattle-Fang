@@ -103,11 +103,11 @@ jobs:
         working-directory: tests/consumer
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:standalone_server_test
-      - name: Test App registration, nosniff and attachments, and run the README application
+      - name: Test App registration, nosniff, CORS and attachments, and run the README application
         working-directory: tests/consumer
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
-            //:app_loopback_test //:nosniff_example_test //:in_process_test //:attachment_example_test //:request_id_example_test
+            //:app_loopback_test //:nosniff_example_test //:cors_example_test //:in_process_test //:attachment_example_test //:sse_example_test //:label_preview_test //:request_id_example_test
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
             //:app_example //:app_concurrent_example
           timeout 20s python3 -I check-app-example.py

@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+
+use fang::{Response, Route};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::time::Duration;
+
+fn main() -> io::Result<()> {
+    let routes = [Route::new(b"GET", b"/events", |_| {
+        Ok(Response::sse(|stream| stream.send_data("one\r\ntwo\n\né\r")))
+    }).unwrap()];
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let timeout = Duration::from_secs(5);
+    let mut client = TcpStream::connect_timeout(&listener.local_addr()?, timeout)?;
+    client.set_write_timeout(Some(timeout))?;
+    client.set_read_timeout(Some(timeout))?;
+    client.write_all(b"GET /events HTTP/1.1\r\nHost:x\r\n\r\n")?;
+    client.shutdown(Shutdown::Write)?;
+    fang::serve_one_with_routes(&listener, &routes)?;
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire)?;
+    assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n2c\r\ndata: one\ndata: two\ndata: \ndata: \xc3\xa9\ndata: \n\n\r\n0\r\n\r\n");
+    Ok(())
+}

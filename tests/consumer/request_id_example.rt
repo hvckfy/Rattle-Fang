@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, ContextLayer, Request, RequestValues, Response, Router};
+use fang::{App, ApplicationError, ContextLayer, Cors, Request, RequestValues, Response, Router};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::Duration;
@@ -83,5 +83,16 @@ fn main() -> io::Result<()> {
     for &(request, expected) in cases {
         assert_eq!(exchange(&router, request)?.as_slice(), expected);
     }
+
+    let mut app = App::new();
+    app.get(b"/ready", ready)?;
+    app.enable_request_id();
+    app.enable_nosniff();
+    app.enable_cors(Cors::new());
+    let router = app.into_router()?;
+    assert_eq!(exchange(&router, b"OPTIONS /ready HTTP/1.1\r\nHost: localhost\r\nOrigin: null\r\nAccess-Control-Request-Method: GET\r\n\r\n")?.as_slice(),
+        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nVary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers\r\nX-Content-Type-Options: nosniff\r\n\r\n");
+    assert_eq!(exchange(&router, input)?.as_slice(),
+        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nVary: Origin\r\nX-Content-Type-Options: nosniff\r\nX-Request-ID: 1\r\n\r\n");
     Ok(())
 }
