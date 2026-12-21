@@ -6,6 +6,9 @@ mod json;
 mod protocol;
 mod routing;
 mod server;
+mod stream;
+#[cfg(test)]
+mod stream_tests;
 
 pub use crate::app::App;
 pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
@@ -14,6 +17,7 @@ pub use crate::protocol::{Request, Response, Status};
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
 pub use crate::server::{ConcurrentConfig, Server, ServerConfig};
+pub use crate::stream::StreamWriter;
 
 use crate::protocol::{Head, Progress};
 use std::io::{self, Read, Write};
@@ -175,11 +179,24 @@ fn exchange_message<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, 
             };
             match result {
                 None => protocol::response(Some(version)),
-                Some(Ok(Outcome::Normal(response))) => {
-                    reuse = below_cap && may_continue() && request.permits_reuse(version);
-                    protocol::handler_response(version, &response, request.method(), reuse)
+                Some(Ok(outcome)) => {
+                    let (mut response, normal) = match outcome {
+                        Outcome::Normal(r) => (r, true), Outcome::Terminal(r) => (r, false),
+                    };
+                    if let Some(producer) = response.producer.take() {
+                        let is_head = request.method() == b"HEAD";
+                        if !is_head && matches!(version, protocol::Version::V10) {
+                            protocol::application_error(version, ApplicationError::Internal, false)
+                        } else {
+                            let head = protocol::stream_head(version, &response, is_head);
+                            stream::send(stream, &head, is_head, producer, config)?;
+                            return Some(false);
+                        }
+                    } else {
+                        reuse = normal && below_cap && may_continue() && request.permits_reuse(version);
+                        protocol::handler_response(version, &response, request.method(), reuse)
+                    }
                 }
-                Some(Ok(Outcome::Terminal(response))) => protocol::handler_response(version, &response, request.method(), false),
                 Some(Err(error)) => protocol::application_error(version, error, request.method() == b"HEAD"),
             }
         },
