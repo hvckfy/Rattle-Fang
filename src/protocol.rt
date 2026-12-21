@@ -1,3 +1,5 @@
+mod chunk_data;
+
 use crate::{hex, ApplicationError, JsonError, JsonText, RequestError, BODY_LIMIT};
 
 pub(super) const LINE_LIMIT: usize = 2048;
@@ -505,12 +507,9 @@ pub(super) enum ChunkError { Malformed, TooLarge }
 
 fn chunk_size(line: &[u8], left: usize) -> Result<usize, ChunkError> {
     let mut c = WireCursor { bytes: line, pos: 0 };
-    let mut size: usize = 0;
-    let mut excessive = false;
+    let mut size = Some(0);
     while let Some(digit) = hex(c.peek()) {
-        let digit = digit as usize;
-        if digit > left || size > (left - digit) / 16 { excessive = true; }
-        if !excessive { size = size * 16 + digit; }
+        if let Some(n) = size { size = crate::chunk_size::step(n, digit, left); }
         c.pos += 1;
     }
     if c.pos == 0 { return Err(ChunkError::Malformed); }
@@ -529,7 +528,7 @@ fn chunk_size(line: &[u8], left: usize) -> Result<usize, ChunkError> {
             c.pos = end;
         }
     }
-    if excessive { Err(ChunkError::TooLarge) } else { Ok(size) }
+    size.ok_or(ChunkError::TooLarge)
 }
 
 enum ChunkState { Size, Data(usize), DataCr, DataLf, FinalCr, FinalLf }
@@ -548,8 +547,8 @@ impl Chunks {
     // True consumes the final LF, never a byte of the next message.
     pub(super) fn push(&mut self, b: u8, body: &mut Vec<u8>, limit: usize) -> Result<bool, ChunkError> {
         if let ChunkState::Data(left) = self.state {
-            body.push(b);
-            self.state = if left == 1 { ChunkState::DataCr } else { ChunkState::Data(left - 1) };
+            let Some(next) = chunk_data::consume(body, left, b) else { return Err(ChunkError::Malformed); };
+            self.state = if next == 0 { ChunkState::DataCr } else { ChunkState::Data(next) };
             return Ok(false);
         }
         if self.overhead == CHUNK_OVERHEAD_LIMIT { return Err(ChunkError::TooLarge); }
@@ -657,10 +656,8 @@ impl Fields {
             if self.length.is_some() || self.transfer.is_some() || value.is_empty() { return false; }
             let mut length: usize = 0;
             for &b in value {
-                if !b.is_ascii_digit() { return false; }
-                // At the 64 KiB cap this step is at most 65536 * 10 + 9,
-                // even for a head full of digits. Above the cap only syntax is checked.
-                if length <= BODY_LIMIT { length = length * 10 + (b - b'0') as usize; }
+                let Some(next) = crate::content_length::step(length, b) else { return false };
+                length = next;
             }
             self.length = Some(length);
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
@@ -933,6 +930,18 @@ fn decode_chunks(wire: &[u8], limit: usize) -> Result<Option<Vec<u8>>, ChunkErro
 }
 
 #[test]
+fn chunk_data_byte_updates_body_and_remaining_together() {
+    let mut body = b"a".to_vec();
+    assert_eq!(chunk_data::consume(&mut body, 0, b'x'), None);
+    assert_eq!(body.as_slice(), b"a");
+    for (left, next) in [(1, 0), (2, 1), (usize::MAX, usize::MAX - 1)] {
+        let mut body = b"a".to_vec();
+        assert_eq!(chunk_data::consume(&mut body, left, b'x'), Some(next));
+        assert_eq!(body.as_slice(), b"ax");
+    }
+}
+
+#[test]
 fn chunk_sizes_and_delimiters_are_strict() {
     let malformed: &[&[u8]] = &[b"+1\r\n", b"-1\r\n", b"0x1\r\n", b" 1\r\n", b"1 \r\n",
         b"\r\n", b"1\n", b"1\rx", b"1;\r\n", b"1;a= \r\n", b"1;a \r\n", b"1;a=bad/value\r\n",
@@ -952,6 +961,9 @@ fn chunk_sizes_and_delimiters_are_strict() {
     for &wire in oversized {
         assert!(matches!(decode_chunks(wire, 2), Err(ChunkError::TooLarge)));
     }
+    assert!(matches!(decode_chunks(b"Ff;tag=ok\r\n", 2), Err(ChunkError::TooLarge)));
+    assert!(matches!(decode_chunks(b"Ffg\r\n", 2), Err(ChunkError::Malformed)));
+    assert!(matches!(decode_chunks(b"Ff;tag=\r\n", 2), Err(ChunkError::Malformed)));
     let mut full = b"10000\r\n".to_vec();
     let end = full.len() + BODY_LIMIT;
     full.resize(end, b'x');
@@ -1022,6 +1034,19 @@ fn rejected_fields_and_framing() {
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nHost:a\r\nHost:b\r\n\r\n"), Progress::Reject(_)));
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nContent-Length:\t000 \r\n\r\n"),
         Progress::Complete(Version::V10, _)));
+}
+
+#[test]
+fn content_length_step_checks_syntax_even_after_the_limit() {
+    use crate::content_length::step;
+    assert_eq!(step(0, b'0'), Some(0));
+    assert_eq!(step(6553, b'6'), Some(65536));
+    assert_eq!(step(65536, b'9'), Some(655369));
+    assert_eq!(step(65537, b'0'), Some(65537));
+    assert_eq!(step(usize::MAX, b'9'), Some(usize::MAX));
+    assert_eq!(step(0, b'/'), None);
+    assert_eq!(step(65537, b':'), None);
+    assert_eq!(step(usize::MAX, 255), None);
 }
 
 #[test]

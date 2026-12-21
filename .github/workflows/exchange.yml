@@ -49,6 +49,8 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
+      - name: Build Fang with proofs
+        run: bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang
       - name: Test protocol and loopback exchanges
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
@@ -100,7 +102,7 @@ jobs:
         working-directory: tests/consumer
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
-            //:app_loopback_test //:nosniff_example_test
+            //:app_loopback_test //:nosniff_example_test //:in_process_test
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
             //:app_example //:app_concurrent_example
           timeout 20s python3 -I check-app-example.py

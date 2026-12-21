@@ -6,7 +6,7 @@ This document describes the implemented core exchange and planned capabilities, 
 
 ## API reference (unstable)
 
-Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [request bodies](#chunked-request-bodies), and [server behavior](#serial-standalone-server-implemented-hosted-verification-passed). These references describe only the behavior and limits documented below.
+Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [request bodies](#chunked-request-bodies), [server behavior](#serial-standalone-server-implemented-hosted-verification-passed), and [testing support](#testing-support-unstable-api). These references describe only the behavior and limits documented below.
 
 ## Purpose (Planned)
 
@@ -82,6 +82,10 @@ The [nested group consumer example](../tests/consumer/group_example.rt) checks c
 
 `Server::bind(address, config)` validates the settings, binds one owned TCP listener, and returns startup/listener errors directly. Use an explicit address such as `127.0.0.1:0`; `local_addr()` reports the assigned port. The listener is nonblocking so `run(routes, middleware, stop)` or `run_with_router(router, stop)` can observe a one-way `AtomicBool` stop flag while idle. The serial loop polls at approximately 10 ms, subject to scheduler delays. It creates no worker threads and serves one close-after-one request per accepted connection.
 
+`ServerConfig.listen_backlog` selects the requested Linux listen queue limit, separately from the concurrent worker queue. The default is 128. Both bind methods reject values outside `1..=2147483647` with `InvalidInput` before resolving the address. Callers that enumerate every `ServerConfig` field must supply the new field; callers using `..ServerConfig::default()` retain the default.
+
+On the official pinned Rattle toolchain, `TcpListener::bind` first opens the listener with backlog 128. Fang immediately calls `listen` again on that same owned socket, before nonblocking setup or reporting readiness. There is a small initial window at the upstream default. Linux can cap either request at `net.core.somaxconn`. A negative descriptor produces `EBADF`; a Linux errno from `listen` propagates, and an unexpected return produces `InvalidData`. On setup error the listener is dropped, not returned. The [upstream initial-backlog API](https://github.com/anthropics/rattle/pull/1439) is a proposal, not a dependency. When an official pinned revision supports the initial parameter, replace the second call after parity checks and proof-enabled CI. [Hosted backlog measurements](../benchmarks/diagnostics.md#fang-listen-backlog-comparison) are pending.
+
 `ServerConfig` defaults both request and application response body caps to 65,536 bytes and idle, total-read, and total-write timeouts to five seconds. Each cap must be in `1..=65536`; each timeout must be positive and no longer than 24 hours. This conservative maximum keeps the per-call socket timeout finite on the supported Linux runner. The request cap is enforced after validating the head and before allocating or reading its body; an over-cap declaration receives the fixed 413. The response cap applies only to callback responses; an over-cap response becomes the fixed redacted 500. Protocol-generated responses are not constrained by the lower application response cap. The request line, request head, field count, response metadata, and JSON limits remain unchanged.
 
 On an accepted connection, idle timeout bounds one receive inactivity interval, while the read timeout is one monotonic total from accept through complete request head and body. Each blocking receive uses the smaller remaining total budget and idle interval; receiving progress does not restart the total. The write timeout is a separate monotonic total beginning after application response preparation. Neither timeout interrupts middleware or handler execution. A timed-out connection closes; a write timeout may leave a partial response.
@@ -92,7 +96,7 @@ Stop is cooperative. A stop racing with admission may permit one exchange, and a
 
 The default `Server::bind` policy remains close-after-one for serial and concurrent servers. Both support the opt-in [persistent connection policy](#persistent-connections).
 
-`Server::run_concurrent(router, stop, limits)` opts a compiled router into concurrent dispatch. `ConcurrentConfig` requires a fixed worker count (1–64), FIFO queue capacity (1–1024), and drain timeout (zero through 24 hours). Invalid limits return `InvalidInput` before any worker starts. Serial APIs and `ServerConfig` are unchanged.
+`Server::run_concurrent(router, stop, limits)` opts a compiled router into concurrent dispatch. `ConcurrentConfig` requires a fixed worker count (1–64), FIFO queue capacity (1–1024), and drain timeout (zero through 24 hours). Invalid limits return `InvalidInput` before any worker starts. These limits do not apply to serial serving.
 
 One acceptor owns the nonblocking listener. It timestamps each accepted socket and transfers it to the queue or closes it immediately if the queue is full, without parsing or sending a 503. At most one extra socket is being admitted beyond the queued and active sockets; the kernel listen backlog is separate. Workers remove one socket under the queue lock, then release the lock before I/O or callbacks. The pinned [accept implementation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/net/socket.rt) requests close-on-exec, not nonblocking mode, for accepted sockets. Queue time counts against the total request-read budget. Each exchange closes its own socket by dropping the [owned descriptor](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/os/fd/owned.rt).
 
@@ -133,6 +137,14 @@ Fixed parser rejections, route misses and dispatch failures carry no application
 
 `JsonError` carries no input. `MediaType` means the request field check failed; `Invalid` means malformed JSON or UTF-8; `TooLarge` and `TooDeep` report the byte and container limits; `NotString` and `NoContent` report the string-root and response-status restrictions. A handler can explicitly return `Status::BadRequest` for rejected input or map an error to a static `RequestError` for Fang's fixed 500. These helpers do not send responses themselves. The transport still rejects oversized declared bodies before dispatch with 413.
 
+### Bounded HTML text escaping (implemented; hosted verification pending)
+
+`escape_html_text(bytes)` validates UTF-8 and returns owned bytes for ordinary HTML text. It escapes exactly `&` as `&amp;`, `<` as `&lt;`, `>` as `&gt;`, `"` as `&quot;`, and `'` as `&#x27;`. Other bytes, including non-ASCII UTF-8, are copied unchanged, and existing entity spellings such as `&amp;` are escaped literally.
+
+The input may be at most 65,536 bytes, and the escaped output is capped at 65,536 bytes. Length is checked before copying each byte or entity; invalid UTF-8 or overflow returns `ApplicationError::BadRequest` without partial output. The helper does not promise recovery from allocation failure.
+
+This helper is not safe for element attributes, URLs, scripts, styles, comments, raw-text elements, or use as a full template engine. It does not produce an HTTP response or a complete HTML document, and it has not passed hosted verification yet.
+
 ### Middleware and error handling (Implemented; API not stable)
 
 `serve_one_with_middleware(listener, routes, middleware)` borrows both slices for one exchange. A malformed request or route miss never enters middleware. After the first route matches, Fang calls each `Middleware` function with the same read-only request, in slice order. `Ok(None)` continues to the next function, or to the handler at the end of the chain. `Ok(Some(response))` sends that response without calling later middleware or the handler. `serve_one_with_routes` uses an empty chain.
@@ -159,9 +171,13 @@ The compiled router can independently configure path-miss, method-miss, and call
 
 A policy may edit the stock response draft and accept it, or decline and preserve the stock response. Accepted drafts preserve the stock status and `Allow` and fit the configured response-body cap, including for `HEAD`. Invalid or oversized drafts become a fixed redacted 500 without another policy call. A matched response that exceeds the cap after post-handlers also becomes a fixed 500; post-added metadata is discarded and the error policy is not called. Defaults and fallbacks do not include request data or diagnostics. Application-authored policy content is the application's responsibility. Parser 400/413 responses, I/O failures, and panics bypass these policies. `Response::set_body` preserves existing headers, so applications must ensure metadata such as `Content-Type` still describes a replacement body.
 
-### Testing support (Planned)
+### Testing support (unstable API)
 
-Planned: help applications exercise handlers and routes in remote Linux CI. Determine what support is needed from implemented behavior before considering a public testing API.
+`fang::testing::exchange(&Router, &[u8]) -> Option<Vec<u8>>` runs one request without a socket. Compile an `App` with `into_router()` and pass raw HTTP/1 bytes to the helper, as in the [consumer test](../tests/consumer/in_process.rt). It uses the production HTTP/1 parser, compiled router with its error policies, and response serializer. Request and response **body** limits are 65,536 bytes each; the usual head and chunk-framing limits also apply.
+
+The result contains the full response bytes with `Connection: close`. Parser rejections return the same fixed wire errors as a one-shot server. If input ends before the parser decides, or serialization cannot produce a response, the result is `None`. Bytes after the first completed message are ignored. A panic or heap exhaustion aborts the process.
+
+Use socket tests for peer behavior, timing and deadlines, persistent connections, real segmentation and backpressure, concurrency, admission, and shutdown. The helper does not exercise those paths.
 
 ### Examples and guides (Verified)
 
