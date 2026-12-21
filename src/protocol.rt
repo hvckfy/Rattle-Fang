@@ -1241,6 +1241,33 @@ fn nosniff_requires_one_free_field_and_its_full_wire_size() {
 }
 
 #[test]
+fn request_id_metadata_accounts_for_decimal_width() {
+    use crate::{ErrorHandlers, RouterBuilder};
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_request_id();
+    builder.set_error_handlers(ErrorHandlers {
+        not_found: None, method_not_allowed: None,
+        on_error: Some(|_, _, _| panic!("metadata failure must bypass callback-error policy")),
+    });
+    builder.add_pattern(b"GET", b"/", |_| {
+        let mut response = Response::no_content();
+        let room = METADATA_BYTES - b"X: \r\nX-Request-ID: 9\r\n".len();
+        response.add_header(b"X", &vec![b'a'; room])?;
+        Ok(response)
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    for id in 1usize..10 {
+        let mut request = Request::from_line(b"GET", b"/");
+        let crate::routing::Outcome::Normal(response) = router.dispatch(&mut request, BODY_LIMIT).unwrap() else { panic!("terminal response") };
+        let (name, value) = &response.headers[1];
+        assert_eq!(name.as_slice(), b"X-Request-ID");
+        assert_eq!(value.as_slice(), id.to_string().as_bytes());
+    }
+    let mut request = Request::from_line(b"GET", b"/");
+    assert!(matches!(router.dispatch(&mut request, BODY_LIMIT), Err(ApplicationError::Internal)));
+}
+
+#[test]
 fn metadata_size_and_count_include_helper_fields() {
     let mut r = Response::new(Status::Ok, Vec::new()).unwrap();
     let cookies = b"Set-Cookie: a=; Path=/; Secure; HttpOnly; SameSite=Lax\r\n";

@@ -1,5 +1,6 @@
 use crate::protocol::{self, Request, Response, Status};
 use crate::{ApplicationError, RequestValues};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// An application failure label. Fang never serializes this label.
 pub type RequestError = &'static str;
@@ -310,6 +311,7 @@ pub struct RouterBuilder {
     global_layers: Vec<ContextLayer>,
     policies: ErrorHandlers,
     nosniff: bool,
+    request_id: bool,
 }
 
 impl RouterBuilder {
@@ -317,13 +319,17 @@ impl RouterBuilder {
     pub fn new(middleware: &[Middleware]) -> Self {
         let mut steps = Vec::new();
         append_legacy(&mut steps, middleware);
-        Self { entries: Vec::new(), middleware: steps, global_layers: Vec::new(), policies: ErrorHandlers::default(), nosniff: false }
+        Self { entries: Vec::new(), middleware: steps, global_layers: Vec::new(), policies: ErrorHandlers::default(),
+            nosniff: false, request_id: false }
     }
 
     /// Append X-Content-Type-Options: nosniff after all matched-route posts, including on early responses.
     /// An existing field or insufficient metadata capacity discards the draft with a fixed 500.
     /// Parser rejects, misses, callback errors and redacted fallbacks are unchanged.
     pub fn enable_nosniff(&mut self) { self.nosniff = true; }
+
+    /// Append a router-local decimal X-Request-ID after posts and nosniff, with the same failure behavior.
+    pub fn enable_request_id(&mut self) { self.request_id = true; }
 
     /// Replace the router-wide matched-route layers, including for previously added routes.
     pub fn set_global_layers(&mut self, layers: &[ContextLayer]) { self.global_layers = layers.to_vec(); }
@@ -402,7 +408,8 @@ impl RouterBuilder {
             if size > ALLOW_LIMIT { return Err("router method list too long"); }
         }
         append_layers(&mut self.middleware, &self.global_layers);
-        Ok(Router { entries: self.entries, global: self.middleware, policies: self.policies, nosniff: self.nosniff })
+        let next_request_id = if self.request_id { Some(AtomicUsize::new(1)) } else { None };
+        Ok(Router { entries: self.entries, global: self.middleware, policies: self.policies, nosniff: self.nosniff, next_request_id })
     }
 }
 
@@ -412,6 +419,7 @@ pub struct Router {
     global: Vec<Step>,
     policies: ErrorHandlers,
     nosniff: bool,
+    next_request_id: Option<AtomicUsize>,
 }
 
 pub(super) enum Outcome {
@@ -453,6 +461,10 @@ impl Router {
                     let mut response = draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal)?;
                     if self.nosniff {
                         response.add_header(b"X-Content-Type-Options", b"nosniff").map_err(|_| ApplicationError::Internal)?;
+                    }
+                    if let Some(counter) = &self.next_request_id {
+                        let id = counter.fetch_add(1, Ordering::Relaxed);
+                        response.add_header(b"X-Request-ID", id.to_string().as_bytes()).map_err(|_| ApplicationError::Internal)?;
                     }
                     Ok(Outcome::Normal(response))
                 }

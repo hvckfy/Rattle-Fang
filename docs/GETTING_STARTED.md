@@ -37,6 +37,10 @@ The listener blocks in `accept` if no client connects. Each call handles one con
 
 Call `App::enable_nosniff()` before compiling the application to append `X-Content-Type-Options: nosniff` to normal and early responses from matched routes. It is off by default and does not change parser rejections, path misses, or method mismatches. If a matched response already sets the field or leaves insufficient response-metadata capacity, Fang discards that response and sends its fixed redacted `500 Internal Server Error`; the callback-error policy does not run. The [proof-enabled consumer example](../tests/consumer/nosniff_example.rt) checks the exact wire responses.
 
+## Generate a response request ID
+
+Call `App::enable_request_id()` before compiling the application. Normal and early matched-route responses then carry `X-Request-ID: 1`, `X-Request-ID: 2`, and so on from that router. Fang does not echo the client's ID or pass the generated ID to callbacks. Leave one metadata line and enough bytes for the complete field after post-handlers and any `nosniff` field; do not set `X-Request-ID` yourself when the policy is enabled. See the [consumer example](../tests/consumer/request_id_example.rt) and [policy scope and counter limits](DESIGN.md#application-setup).
+
 ## Read and write metadata
 
 In a handler, use `request.header_values(name)` for borrowed, trimmed values in wire order. An empty result means no match; a present empty value is a single empty slice. `request.raw_query()` distinguishes a missing query from an empty one. Use `request.query_pairs()` for up to 32 decoded byte pairs, including duplicates. A decoding error is not automatically a 400: choose `Status::BadRequest` to send an application response, or propagate the error for Fang's fixed 500.

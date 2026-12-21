@@ -1,0 +1,87 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ContextLayer, Request, RequestValues, Response, Router};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::time::Duration;
+
+fn early(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    if req.path() == b"/early" { Ok(Some(Response::no_content())) } else { Ok(None) }
+}
+
+fn finalize(req: &Request, _: &mut RequestValues, response: &mut Response) -> Result<(), ApplicationError> {
+    if req.path() == b"/collision" {
+        response.add_header(b"x-ReQuEsT-Id", b"private").unwrap();
+    } else if req.path() == b"/full" {
+        // Leave the last of the 32 metadata lines for nosniff, not the ID.
+        for i in 0usize..31 { response.add_header(i.to_string().as_bytes(), b"").unwrap(); }
+    } else {
+        response.add_header(b"X-Final", b"yes").unwrap();
+    }
+    Ok(())
+}
+
+fn ready(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    assert!(req.path() != b"/early");
+    if req.path() == b"/error" { return Err(ApplicationError::BadRequest); }
+    Ok(Response::no_content())
+}
+
+fn exchange(router: &Router, input: &[u8]) -> io::Result<Vec<u8>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let timeout = Duration::from_secs(5);
+    let mut client = TcpStream::connect_timeout(&listener.local_addr()?, timeout)?;
+    client.set_write_timeout(Some(timeout))?;
+    client.set_read_timeout(Some(timeout))?;
+    client.write_all(input)?;
+    client.shutdown(Shutdown::Write)?;
+    fang::serve_one_with_router(&listener, router)?;
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire)?;
+    Ok(wire)
+}
+
+fn main() -> io::Result<()> {
+    let input = b"GET /ready HTTP/1.1\r\nHost: localhost\r\nX-Request-ID: client\r\n\r\n";
+    let mut app = App::new();
+    app.get(b"/ready", ready)?;
+    let router = app.into_router()?;
+    assert_eq!(exchange(&router, input)?.as_slice(),
+        b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+
+    let mut app = App::new();
+    app.get(b"/ready", ready)?;
+    app.enable_request_id();
+    let router = app.into_router()?;
+    assert_eq!(exchange(&router, input)?.as_slice(),
+        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nX-Request-ID: 1\r\n\r\n");
+
+    let mut app = App::new();
+    app.get(b"/:case", ready)?;
+    app.layer(ContextLayer { pre: Some(early), post: Some(finalize) });
+    app.enable_request_id();
+    app.enable_nosniff();
+    let router = app.into_router()?;
+    assert_eq!(exchange(&router, input)?.as_slice(),
+        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nX-Final: yes\r\nX-Content-Type-Options: nosniff\r\nX-Request-ID: 1\r\n\r\n");
+    assert_eq!(exchange(&router, b"GET /early HTTP/1.1\r\nHost: localhost\r\n\r\n")?.as_slice(),
+        b"HTTP/1.1 204 No Content\r\nConnection: close\r\nX-Final: yes\r\nX-Content-Type-Options: nosniff\r\nX-Request-ID: 2\r\n\r\n");
+
+    let fixed_500 = b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n";
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"GET /collision HTTP/1.1\r\nHost: localhost\r\n\r\n", fixed_500),
+        (b"GET /full HTTP/1.1\r\nHost: localhost\r\n\r\n", fixed_500),
+        (b"GET /error HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n"),
+        (b"GET /ready HTTP/1.1\r\n\r\n",
+            b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n"),
+        (b"GET /no/match HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n"),
+        (b"POST /ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nAllow: GET\r\nContent-Length: 19\r\n\r\nMethod Not Allowed\n"),
+    ];
+    for &(request, expected) in cases {
+        assert_eq!(exchange(&router, request)?.as_slice(), expected);
+    }
+    Ok(())
+}

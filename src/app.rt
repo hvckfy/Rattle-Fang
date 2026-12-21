@@ -75,6 +75,9 @@ impl App {
     /// Enable the compiled router's fixed nosniff policy for successful and early matched responses.
     pub fn enable_nosniff(&mut self) { self.builder.enable_nosniff(); }
 
+    /// Generate a router-local X-Request-ID response field after matched-route post-handlers.
+    pub fn enable_request_id(&mut self) { self.builder.enable_request_id(); }
+
     /// Compile without binding; use the result with a separately configured Server.
     pub fn into_router(self) -> io::Result<Router> { self.builder.build().map_err(invalid_route) }
 
