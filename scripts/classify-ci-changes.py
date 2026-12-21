@@ -190,7 +190,8 @@ def select(base, head, event, repository, workflow, get):
     decisions = applicable.copy()
     pending = {key for key, (file, _) in JOBS.items()
                if file == workflow and applicable[key]}
-    require(pending)
+    if not pending:
+        return decisions
     for index in range(start, len(commits)):
         candidate = commits[index][0]
         for key, changed in affected(candidate, head).items():

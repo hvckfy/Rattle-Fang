@@ -227,7 +227,12 @@ class ClassifierTests(unittest.TestCase):
         self.event.pop("before")
         self.event.pop("after")
         self.assertEqual(self.decisions(), dict.fromkeys(POLICY["JOBS"], False))
+        self.event["action"] = "synchronize"
+        self.event["before"] = self.base
+        self.event["after"] = self.head
+        self.assertEqual(self.decisions(), dict.fromkeys(POLICY["JOBS"], False))
 
+        self.event["action"] = "opened"
         self.git("checkout", "-q", "--detach", self.base)
         self.write("src/fang.rt")
         self.update_head(self.commit())
