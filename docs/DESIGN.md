@@ -133,6 +133,16 @@ Fixed parser rejections, route misses and dispatch failures carry no application
 
 `JsonError` carries no input. `MediaType` means the request field check failed; `Invalid` means malformed JSON or UTF-8; `TooLarge` and `TooDeep` report the byte and container limits; `NotString` and `NoContent` report the string-root and response-status restrictions. A handler can explicitly return `Status::BadRequest` for rejected input or map an error to a static `RequestError` for Fang's fixed 500. These helpers do not send responses themselves. The transport still rejects oversized declared bodies before dispatch with 413.
 
+### REST consumer example
+
+The [label example](../tests/consumer/rest_example.rt) accepts `POST /api/labels/main` with a JSON string containing one to eight lowercase ASCII letters. The request body, including quotes and escapes, must fit in ten bytes. The handler replaces the shared label under a mutex and returns the previous label as a validated JSON string. Global and group middleware pass the label policy through request-local values. This uses string helpers, not object-field binding or typed serialization; neither is implemented.
+
+Run the loopback example from `tests/consumer` on the pinned hosted Linux toolchain:
+
+```sh
+bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:rest_example_test
+```
+
 ### Middleware and error handling (Implemented; API not stable)
 
 `serve_one_with_middleware(listener, routes, middleware)` borrows both slices for one exchange. A malformed request or route miss never enters middleware. After the first route matches, Fang calls each `Middleware` function with the same read-only request, in slice order. `Ok(None)` continues to the next function, or to the handler at the end of the chain. `Ok(Some(response))` sends that response without calling later middleware or the handler. `serve_one_with_routes` uses an empty chain.

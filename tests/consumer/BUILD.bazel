@@ -79,6 +79,16 @@ program_test(
 )
 
 program_test(
+    name = "rest_example",
+    root = "rest_example.rt",
+    srcs = ["rest_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
     name = "group_example",
     root = "group_example.rt",
     srcs = ["group_example.rt"],

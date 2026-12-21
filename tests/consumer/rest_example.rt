@@ -1,0 +1,122 @@
+#![dialect(Rust)]
+
+use fang::{quote_json_string, App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues,
+    Response, RouteGroup, Server, ServerConfig, Status};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+const LABEL_LIMIT: usize = 8;
+const BODY_LIMIT: usize = LABEL_LIMIT + 2;
+
+struct LabelPolicy { limit: usize }
+
+fn begin(_: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    if values.get::<LabelPolicy>().is_some() { return Err(ApplicationError::Internal); }
+    values.insert(LabelPolicy { limit: 0 }).map_err(|_| ApplicationError::Internal)?;
+    Ok(None)
+}
+
+fn select_slot(req: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    if req.param(b"slot") != Some(&b"main"[..]) { return Err(ApplicationError::NotFound); }
+    values.get_mut::<LabelPolicy>().ok_or(ApplicationError::Internal)?.limit = LABEL_LIMIT;
+    Ok(None)
+}
+
+// Replace the slot's label and return its previous value as a JSON string.
+fn label_app() -> io::Result<App> {
+    let mut app = App::new();
+    app.use_middleware(begin);
+    let labels = RouteGroup::new(b"/api/labels", &[]).unwrap()
+        .with_layers(&[ContextLayer { pre: Some(select_slot), post: None }]);
+    let current = Mutex::new(b"unset".to_vec());
+    app.route_in(&labels, b"POST", b"/:slot", move |req: &Request, values: &mut RequestValues| {
+        let limit = values.get::<LabelPolicy>().ok_or(ApplicationError::Internal)?.limit;
+        let label = req.json().and_then(|json| json.decode_string()).map_err(|_| ApplicationError::BadRequest)?;
+        if label.is_empty() || label.len() > limit || !label.iter().all(|b| b.is_ascii_lowercase()) {
+            return Err(ApplicationError::BadRequest);
+        }
+        let previous = {
+            let mut slot = current.lock().unwrap();
+            std::mem::replace(&mut *slot, label)
+        };
+        let body = quote_json_string(&previous).map_err(|_| ApplicationError::Internal)?;
+        Response::json(Status::Ok, body).map_err(|_| ApplicationError::Internal)
+    })?;
+    Ok(app)
+}
+
+fn connect(address: &SocketAddr) -> io::Result<TcpStream> {
+    let timeout = Duration::from_secs(5);
+    let client = TcpStream::connect_timeout(address, timeout)?;
+    client.set_read_timeout(Some(timeout))?;
+    client.set_write_timeout(Some(timeout))?;
+    Ok(client)
+}
+
+fn exchange(client: &mut TcpStream, input: &[u8], expected: &[u8]) -> io::Result<()> {
+    client.write_all(input)?;
+    let mut wire = vec![0; expected.len()];
+    client.read_exact(&mut wire)?;
+    assert_eq!(wire.as_slice(), expected);
+    Ok(())
+}
+
+fn closed_exchange(mut client: TcpStream, input: &[u8], expected: &[u8]) -> io::Result<()> {
+    exchange(&mut client, input, expected)?;
+    assert_eq!(client.read(&mut [0u8; 1])?, 0);
+    Ok(())
+}
+
+fn clients(address: &SocketAddr) -> io::Result<()> {
+    let mut first = connect(address)?;
+    exchange(&mut first, b"POST /api/labels/main HTTP/1.1\r\nHost:x\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n\"\\u0061\"",
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n\"unset\"")?;
+
+    // Keep the first worker occupied while the second changes the same slot.
+    closed_exchange(connect(address)?, b"POST /api/labels/main HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n\"abcdefgh\"",
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n\"a\"")?;
+    let bad = b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n";
+    let rejected: &[(&[u8], &[u8])] = &[
+        (b"POST /api/labels/main HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n[", bad),
+        (b"POST /api/labels/main HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}", bad),
+        (b"POST /api/labels/main HTTP/1.0\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\n\"a\"", bad),
+        (b"POST /api/labels/main HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n\"\"", bad),
+        (b"POST /api/labels/main HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n\"A\"", bad),
+        (b"POST /api/labels/main HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n",
+         b"HTTP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n"),
+        (b"POST /api/labels/unknown HTTP/1.0\r\n\r\n",
+         b"HTTP/1.0 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n"),
+        (b"POST /missing HTTP/1.0\r\n\r\n",
+         b"HTTP/1.0 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n"),
+    ];
+    for &(request, expected) in rejected {
+        closed_exchange(connect(address)?, request, expected)?;
+    }
+    closed_exchange(first, b"POST /api/labels/main HTTP/1.1\r\nHost:x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n\"z\"",
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n\"abcdefgh\"")
+}
+
+fn main() -> io::Result<()> {
+    let router = label_app()?.into_router()?;
+    let mut config = ServerConfig::default();
+    config.request_body_limit = BODY_LIMIT;
+    config.response_body_limit = BODY_LIMIT;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 2)?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    let limits = ConcurrentConfig { workers: 2, queue_capacity: 1, drain_timeout: Duration::ZERO };
+    thread::scope(|scope| -> io::Result<()> {
+        let client = scope.spawn(|| {
+            let result = clients(&address);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = server.run_concurrent(&router, &stop, limits);
+        client.join().unwrap()?;
+        served
+    })
+}
