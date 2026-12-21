@@ -133,6 +133,10 @@ Fixed parser rejections, route misses and dispatch failures carry no application
 
 `JsonError` carries no input. `MediaType` means the request field check failed; `Invalid` means malformed JSON or UTF-8; `TooLarge` and `TooDeep` report the byte and container limits; `NotString` and `NoContent` report the string-root and response-status restrictions. A handler can explicitly return `Status::BadRequest` for rejected input or map an error to a static `RequestError` for Fang's fixed 500. These helpers do not send responses themselves. The transport still rejects oversized declared bodies before dispatch with 413.
 
+### JSON string responses
+
+`Response::json_string(status, value)` borrows UTF-8 bytes and returns an owned JSON string response. It rejects `NoContent` before inspecting the value, then quotes the value and revalidates the resulting document through `Response::json`. The 65,536-byte cap includes the enclosing quotes and every escape. A lower configured response cap still applies when serving. The [label preview example](../tests/consumer/label_preview.rt) decodes and validates a string explicitly; Fang does not bind JSON to application types or infer a schema.
+
 ### Middleware and error handling (Implemented; API not stable)
 
 `serve_one_with_middleware(listener, routes, middleware)` borrows both slices for one exchange. A malformed request or route miss never enters middleware. After the first route matches, Fang calls each `Middleware` function with the same read-only request, in slice order. `Ok(None)` continues to the next function, or to the handler at the end of the chain. `Ok(Some(response))` sends that response without calling later middleware or the handler. `serve_one_with_routes` uses an empty chain.

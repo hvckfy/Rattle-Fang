@@ -33,6 +33,12 @@ The health request needs no framing fields; its handler receives an empty `Reque
 
 The listener blocks in `accept` if no client connects. Each call handles one connection, not a stream of requests. The example has no concurrency or graceful shutdown and is not a production server. See the [design](DESIGN.md) for request limits, middleware ordering, and error responses.
 
+## Preview a label from a JSON string
+
+The [label preview example](../tests/consumer/label_preview.rt) registers `POST /labels/preview`. Send a JSON string with `Content-Type: application/json`. The handler calls `request.json()?.decode_string()` and accepts labels from 1 through 16 decoded UTF-8 bytes. For example, `"A\u0022B"` becomes the three-byte label `A"B`; `Response::json_string` returns `"A\"B"` on the wire. The constructor limits the encoded body, quotes and escapes included, to 65,536 bytes.
+
+Malformed input, a non-string root, the wrong media type, and an invalid label all receive the same application-defined 400 with body `"invalid label"`. Fang does not bind fields or validate a schema. A declared body above the transport cap receives 413 before the handler runs. The hosted consumer target is `//:label_preview_test`.
+
 ## Opt in to `nosniff`
 
 Call `App::enable_nosniff()` before compiling the application to append `X-Content-Type-Options: nosniff` to normal and early responses from matched routes. It is off by default and does not change parser rejections, path misses, or method mismatches. If a matched response already sets the field or leaves insufficient response-metadata capacity, Fang discards that response and sends its fixed redacted `500 Internal Server Error`; the callback-error policy does not run. The [proof-enabled consumer example](../tests/consumer/nosniff_example.rt) checks the exact wire responses.

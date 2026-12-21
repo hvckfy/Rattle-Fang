@@ -203,6 +203,12 @@ impl Response {
         Ok(response)
     }
 
+    /// Quote UTF-8 bytes as one JSON string. Quotes and escapes count toward the 64 KiB limit.
+    pub fn json_string(status: Status, value: &[u8]) -> Result<Self, JsonError> {
+        if matches!(status, Status::NoContent) { return Err(JsonError::NoContent); }
+        Self::json(status, crate::quote_json_string(value)?)
+    }
+
     /// Reject bodies above 64 KiB and nonempty bodies for `NoContent`.
     pub fn new(status: Status, body: Vec<u8>) -> Option<Self> {
         if body.len() > BODY_LIMIT { return None; }
@@ -1113,6 +1119,21 @@ fn json_response_preserves_spelling_and_reserves_media_type() {
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 9\r\n\r\n -2E+999 ");
     assert_eq!(handler_response(Version::V11, &r, b"HEAD", false).unwrap().as_slice(),
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
+}
+
+#[test]
+fn json_string_response_limits_and_head() {
+    let mut value = vec![b'x'; BODY_LIMIT - 8];
+    value.push(0);
+    let response = Response::json_string(Status::Ok, &value).unwrap();
+    assert_eq!(response.body.len(), BODY_LIMIT);
+    assert!(response.body.ends_with(b"\\u0000\""));
+    assert_eq!(handler_response(Version::V11, &response, b"HEAD", false).unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
+    value.push(b'x');
+    assert!(matches!(Response::json_string(Status::Ok, &value), Err(JsonError::TooLarge)));
+    assert!(matches!(Response::json_string(Status::Ok, b"\xff"), Err(JsonError::Invalid)));
+    assert!(matches!(Response::json_string(Status::NoContent, b"\xff"), Err(JsonError::NoContent)));
 }
 
 #[test]
