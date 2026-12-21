@@ -133,7 +133,7 @@ Fixed parser rejections, route misses and dispatch failures carry no application
 
 `JsonError` carries no input. `MediaType` means the request field check failed; `Invalid` means malformed JSON or UTF-8; `TooLarge` and `TooDeep` report the byte and container limits; `NotString` and `NoContent` report the string-root and response-status restrictions. A handler can explicitly return `Status::BadRequest` for rejected input or map an error to a static `RequestError` for Fang's fixed 500. These helpers do not send responses themselves. The transport still rejects oversized declared bodies before dispatch with 413.
 
-### JSON object field access (hosted verification pending)
+### JSON object field access (hosted verification passed)
 
 `JsonText::field(name)` returns `Ok(None)` for an absent root member and `Ok(Some(value))` for a unique match, including JSON `null`. The value borrows the original bytes without surrounding whitespace; number spelling, string escapes and internal whitespace are preserved. Names compare after JSON escape decoding, without case folding or Unicode normalization. An empty name is valid.
 

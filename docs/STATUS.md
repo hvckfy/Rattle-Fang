@@ -113,7 +113,7 @@ The [project plan](../PLAN.md) defines the sequence:
 - Complete: request metadata and safe response helpers (FANG-013); exact-head hosted checks passed.
 - Complete: FANG-014's [compiled router](DESIGN.md#compiled-pattern-routing-implemented-hosted-verification-passed); exact-head hosted checks passed, including root `//:protocol_test` and downstream `//:group_example_test`.
 - Complete: [bounded JSON validation and string helpers](DESIGN.md#bounded-json-implemented-hosted-verification-passed) (FANG-015); exact-head hosted checks passed.
-- In progress: [bounded root-object field access](DESIGN.md#json-object-field-access-hosted-verification-pending) and a routing consumer that validates a required string (FANG-034). Hosted verification is pending; typed object binding and the independent REST example are not implemented.
+- In progress: [bounded root-object field access](DESIGN.md#json-object-field-access-hosted-verification-passed) and a routing consumer that validates a required string (FANG-034). The first increment passed exact-head hosted checks; typed object binding and the independent REST example are not implemented.
 - Complete: [serial standalone server](DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed) with cooperative stop, configured limits, and timeouts (FANG-016); exact-head hosted checks passed, including downstream lifecycle and extracted-archive reproduction.
 - Complete: [bounded concurrent serving and shutdown](DESIGN.md#bounded-concurrent-server) (FANG-019); exact-head hosted checks and archive reproduction passed.
 - Complete: request-scoped values and typed application errors (FANG-017); exact-head hosted checks and archive reproduction passed.
