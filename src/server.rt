@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 const MAX_TIMEOUT_SECONDS: u64 = 86400;
 const MAX_REQUESTS: usize = 100;
+const DEFAULT_LISTEN_BACKLOG: u32 = 128;
 const POLL_MILLIS: u64 = 10;
 const POLLIN: u8 = 1;
 const EBADF: i32 = 9;
@@ -24,10 +25,12 @@ const ECONNABORTED: i32 = 103;
 const EHOSTDOWN: i32 = 112;
 const EHOSTUNREACH: i32 = 113;
 
-/// Per-connection limits. Both byte caps must be in 1..=65536. Timeouts
+/// Listener and per-connection limits. Both byte caps must be in 1..=65536. Timeouts
 /// must be positive and no longer than 24 hours.
 /// Defaults: 65,536 bytes for each cap and five seconds for each timeout.
 pub struct ServerConfig {
+    /// Requested Linux listen queue limit, 1..=i32::MAX (default 128).
+    pub listen_backlog: u32,
     pub request_body_limit: usize,
     pub response_body_limit: usize,
     /// Maximum inactivity during a blocking receive.
@@ -41,13 +44,16 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         let timeout = Duration::from_secs(5);
-        Self { request_body_limit: BODY_LIMIT, response_body_limit: BODY_LIMIT,
+        Self { listen_backlog: DEFAULT_LISTEN_BACKLOG, request_body_limit: BODY_LIMIT, response_body_limit: BODY_LIMIT,
             idle_timeout: timeout, read_timeout: timeout, write_timeout: timeout }
     }
 }
 
 impl ServerConfig {
     fn validate(&self) -> io::Result<()> {
+        if self.listen_backlog == 0 || self.listen_backlog > i32::MAX as u32 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         for limit in [self.request_body_limit, self.response_body_limit] {
             if limit == 0 || limit > BODY_LIMIT { return Err(io::ErrorKind::InvalidInput.into()); }
         }
@@ -131,7 +137,7 @@ pub struct Server {
 
 impl Server {
     /// Validate before resolving/binding the explicit address. Port zero requests
-    /// an OS-assigned port. Bind and nonblocking setup failures are returned.
+    /// an OS-assigned port. Bind, backlog and nonblocking setup failures are returned.
     pub fn bind<A: ToSocketAddrs>(address: A, config: ServerConfig) -> io::Result<Self> {
         Self::bind_limited(address, config, 1)
     }
@@ -147,6 +153,7 @@ impl Server {
     fn bind_limited<A: ToSocketAddrs>(address: A, config: ServerConfig, max_requests: usize) -> io::Result<Self> {
         config.validate()?;
         let listener = TcpListener::bind(address)?;
+        set_listen_backlog(listener.as_raw_fd(), config.listen_backlog)?;
         listener.set_nonblocking(true)?;
         Ok(Self { listener, config, max_requests })
     }
@@ -201,6 +208,21 @@ impl Server {
             }
         }
         Ok(())
+    }
+}
+
+#[never_panics]
+fn set_listen_backlog(fd: i32, backlog: u32) -> io::Result<()> {
+    if fd < 0 { return Err(io::Error::from_raw_os_error(EBADF)); }
+    listen_result(linux::listen(fd as u32, backlog))
+}
+
+#[never_panics]
+fn listen_result(answer: isize) -> io::Result<()> {
+    match answer {
+        0 => Ok(()),
+        _ if answer >= -4095 && answer < 0 => Err(io::Error::from_raw_os_error((answer as i32).wrapping_neg())),
+        _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
 
@@ -317,6 +339,28 @@ fn retry_accept(error: &io::Error) -> bool {
     matches!(error.raw_os_error(),
         Some(ENONET | EPROTO | ENOPROTOOPT | EOPNOTSUPP | ENETDOWN
             | ENETUNREACH | ECONNABORTED | EHOSTDOWN | EHOSTUNREACH))
+}
+
+#[test]
+fn listen_backlog_bounds_and_errors() {
+    let mut config = ServerConfig::default();
+    assert_eq!(config.listen_backlog, 128);
+    for backlog in [1, 128, 4096, i32::MAX as u32] {
+        config.listen_backlog = backlog;
+        assert!(config.validate().is_ok());
+    }
+    for backlog in [0, (i32::MAX as u32) + 1, u32::MAX] {
+        config.listen_backlog = backlog;
+        assert_eq!(config.validate().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(set_listen_backlog(-1, 128).unwrap_err().raw_os_error(), Some(EBADF));
+    assert!(listen_result(0).is_ok());
+    for errno in [1i32, EBADF, 4095] {
+        assert_eq!(listen_result(-(errno as isize)).unwrap_err().raw_os_error(), Some(errno));
+    }
+    for answer in [isize::MIN, -4096, 1, isize::MAX] {
+        assert_eq!(listen_result(answer).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
 }
 
 #[test]
