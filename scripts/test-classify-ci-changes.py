@@ -212,7 +212,8 @@ class ClassifierTests(unittest.TestCase):
         self.event["before"] = previous
         self.event["pull_request"]["base"]["sha"] = self.base
         self.evidence(previous, run_id=92)
-        self.git("mv", "src/fang.rt", "docs/new.md")
+        self.write("docs/new.md")
+        self.git("rm", "-q", "src/fang.rt")
         self.update_head(self.commit())
         self.assertTrue(self.decisions()["exchange"])
 
