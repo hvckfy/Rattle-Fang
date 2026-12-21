@@ -1,0 +1,255 @@
+diff --git a/proofs/Lib.antt b/proofs/Lib.antt
+index 72d7b2c..d08001b 100644
+--- a/proofs/Lib.antt
++++ b/proofs/Lib.antt
+@@ -18 +18,9 @@ pub server-poll_listener-poll-answer-requires-clause-buffer_1_form {𝓁} :
+ server-poll_listener-poll-answer-requires-clause-buffer_1_form _ = next_entry no_entries
++
++pub server-monotonic_ns-clock_gettime-requires-clause-buffer_2 {𝓁} :
++    needs.server-monotonic_ns-clock_gettime-requires-clause-buffer_2-goal {𝓁}
++server-monotonic_ns-clock_gettime-requires-clause-buffer_2 _ = refl
++
++pub server-monotonic_ns-clock_gettime-requires-clause-may_pass {𝓁} :
++    needs.server-monotonic_ns-clock_gettime-requires-clause-may_pass-goal {𝓁}
++server-monotonic_ns-clock_gettime-requires-clause-may_pass _ = refl
+diff --git a/src/server.rt b/src/server.rt
+index ae9c899..3b8f628 100644
+--- a/src/server.rt
++++ b/src/server.rt
+@@ -26,2 +26,51 @@ const EHOSTUNREACH: i32 = 113;
+-
++
++const ACCEPT_EVENTS: usize = 262144;
++const WORKER_EVENTS: usize = 4096;
++const CLOCK_MONOTONIC: u32 = 1;
++
++// Each buffer has one writer. No formatting, growth or telemetry mutex while serving.
++struct Trace {
++    events: Vec<(i64, &'static str, i32, usize, u64, i32)>,
++    cap: usize,
++    overflow: usize,
++    missing: usize,
++}
++
++fn monotonic_ns() -> Option<i64> {
++    let mut bytes = [0; 16];
++    if linux::clock_gettime(CLOCK_MONOTONIC, &mut bytes) != 0 { return None; }
++    let [a, b, c, d, e, f, g, h, i, j, k, l, _, _, _, _] = bytes;
++    let secs = i64::from_le_bytes([a, b, c, d, e, f, g, h]);
++    let nanos = u32::from_le_bytes([i, j, k, l]);
++    if secs < 0 || nanos >= 1_000_000_000 { return None; }
++    secs.checked_mul(1_000_000_000)?.checked_add(nanos as i64)
++}
++
++impl Trace {
++    fn new(cap: usize) -> Self {
++        Self { events: Vec::with_capacity(cap), cap, overflow: 0, missing: 0 }
++    }
++
++    fn mark(&mut self, kind: &'static str, fd: i32, depth: usize) {
++        self.event(kind, fd, depth, 0, -1);
++    }
++
++    fn event(&mut self, kind: &'static str, fd: i32, depth: usize, id: u64, errno: i32) {
++        if self.events.len() >= self.cap {
++            self.overflow = self.overflow.saturating_add(1);
++            return;
++        }
++        let timestamp = monotonic_ns().unwrap_or(-1);
++        if timestamp < 0 { self.missing = self.missing.saturating_add(1); }
++        self.events.push((timestamp, kind, fd, depth, id, errno));
++    }
++
++    fn emit(&self, lane: usize) {
++        for &(timestamp, kind, fd, depth, id, errno) in &self.events {
++            println!("FANG_EVENT 2 {} {} {} {} {} {} {}", lane, timestamp, kind, fd, depth, id, errno);
++        }
++        println!("FANG_END 1 {} {} {} {} {}", lane, self.cap, self.events.len(), self.overflow, self.missing);
++    }
++}
++
+ /// Per-connection limits. Both byte caps must be in 1..=65536. Timeouts
+@@ -73,3 +122,3 @@ pub struct ConcurrentConfig {
+ struct Queue {
+-    jobs: VecDeque<(TcpStream, Instant)>,
++    jobs: VecDeque<(TcpStream, Instant, u64)>,
+     draining: Option<Instant>,
+@@ -91,7 +140,9 @@ impl Pool {
+-
++
+-    fn next(&self) -> Option<(TcpStream, Instant)> {
+-        self.next_locked(self.queue.lock().unwrap())
++    fn next(&self, trace: &mut Trace) -> Option<(TcpStream, Instant, u64)> {
++        trace.mark("worker_lock_start", -1, 0);
++        self.next_locked(self.queue.lock().unwrap(), trace)
+     }
+-
++
+-    fn next_locked(&self, mut queue: MutexGuard<'_, Queue>) -> Option<(TcpStream, Instant)> {
++    fn next_locked(&self, mut queue: MutexGuard<'_, Queue>, trace: &mut Trace) -> Option<(TcpStream, Instant, u64)> {
++        trace.mark("worker_locked", -1, queue.jobs.len());
+         loop {
+@@ -101,5 +152,10 @@ impl Pool {
+             }
+-            if let Some(job) = queue.jobs.pop_front() { return Some(job); }
++            if let Some(job) = queue.jobs.pop_front() {
++                trace.event("dequeue", job.0.as_raw_fd(), queue.jobs.len(), job.2, -1);
++                return Some(job);
++            }
+             if queue.draining.is_some() { return None; }
++            trace.mark("cond_wait_start", -1, queue.jobs.len());
+             queue = self.ready.wait(queue).unwrap();
++            trace.mark("cond_wait_return", -1, queue.jobs.len());
+         }
+@@ -247,10 +303,18 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
+     let pool = Pool::new(limits.queue_capacity);
+-    thread::scope(|scope| {
+-        for _ in 0..limits.workers {
+-            if let Err(error) = thread::Builder::new().spawn_scoped(scope, || {
+-                while let Some((stream, start)) = pool.next() {
+-                    let _ = exchange_bounded(stream, start, &service, config, max_requests, || {
+-                        let queue = pool.queue.lock().unwrap();
++    let mut accept_trace = Trace::new(ACCEPT_EVENTS);
++    let mut workers = Vec::with_capacity(limits.workers);
++    for _ in 0..limits.workers { workers.push(Trace::new(WORKER_EVENTS)); }
++    let result = thread::scope(|scope| {
++        let worker_pool = &pool;
++        let worker_service = &service;
++        for trace in &mut workers {
++            if let Err(error) = thread::Builder::new().spawn_scoped(scope, move || {
++                while let Some((stream, start, id)) = worker_pool.next(trace) {
++                    let fd = stream.as_raw_fd();
++                    trace.event("exchange_start", fd, 0, id, -1);
++                    let _ = exchange_bounded(stream, start, worker_service, config, max_requests, || {
++                        let queue = worker_pool.queue.lock().unwrap();
+                         !queue.closed && queue.draining.is_none() && !stop.load(Ordering::Acquire)
+                     });
++                    trace.event("exchange_return", fd, 0, id, -1);
+                 }
+@@ -261,3 +325,3 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
+         }
+-        let deadline = admit(accept, poll, &pool, stop, &limits);
++        let deadline = admit(&mut accept_trace, accept, poll, &pool, stop, &limits);
+         let result = deadline.and_then(|end| pool.await_drain(end));
+@@ -265,3 +329,6 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
+         result
+-    })
++    });
++    accept_trace.emit(0);
++    for (index, trace) in workers.iter().enumerate() { trace.emit(index + 1); }
++    result
+ }
+@@ -269,5 +336,6 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
+ fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
+-    mut accept: F, mut poll: P, pool: &Pool,
++    trace: &mut Trace, mut accept: F, mut poll: P, pool: &Pool,
+     stop: &AtomicBool, limits: &ConcurrentConfig) -> io::Result<Instant> {
+     let mut hinted = false;
++    let mut next_id = Some(1u64);
+     // Keep the dequeuer excluded from the nonblocking accept through an error
+@@ -275,4 +343,9 @@ fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Re
+     let (mut queue, outcome) = loop {
++        trace.mark("accept_lock_start", -1, 0);
+         let mut queue = pool.queue.lock().unwrap();
+-        if stop.load(Ordering::Acquire) { break (queue, Ok(())); }
++        trace.mark("accept_locked", -1, queue.jobs.len());
++        if stop.load(Ordering::Acquire) {
++            trace.mark("normal_stop", -1, queue.jobs.len());
++            break (queue, Ok(()));
++        }
+         match accept() {
+@@ -280,21 +353,51 @@ fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Re
+                 hinted = false;
+-                let start = match Instant::try_now() {
++                let started = Instant::try_now();
++                let id = next_id.unwrap_or(0);
++                next_id = next_id.and_then(|n| n.checked_add(1));
++                let fd = stream.as_raw_fd();
++                let start = match started {
+                     Ok(now) => now,
+-                    Err(error) => break (queue, Err(error)),
++                    Err(error) => {
++                        trace.event("accepted_time_failure", fd, queue.jobs.len(), id, error.raw_os_error().unwrap_or(-1));
++                        break (queue, Err(error));
++                    }
+                 };
+-                if stop.load(Ordering::Acquire) { break (queue, Ok(())); }
++                trace.event("accepted", fd, queue.jobs.len(), id, -1);
++                if stop.load(Ordering::Acquire) {
++                    trace.event("accepted_stop", fd, queue.jobs.len(), id, -1);
++                    break (queue, Ok(()));
++                }
+                 if queue.jobs.len() < limits.queue_capacity {
+-                    queue.jobs.push_back((stream, start));
++                    queue.jobs.push_back((stream, start, id));
++                    trace.event("enqueued", fd, queue.jobs.len(), id, -1);
+                     pool.ready.notify_one();
++                    trace.event("notified", fd, queue.jobs.len(), id, -1);
++                } else {
++                    trace.event("full", fd, queue.jobs.len(), id, -1);
++                    drop(stream);
+                 }
++                drop(queue);
++                trace.event("accept_released", fd, 0, id, -1);
+             }
+             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+-                if stop.load(Ordering::Acquire) { break (queue, Ok(())); }
++                trace.mark("would_block", -1, queue.jobs.len());
++                if stop.load(Ordering::Acquire) {
++                    trace.mark("normal_stop", -1, queue.jobs.len());
++                    break (queue, Ok(()));
++                }
+                 drop(queue);
+-                if let Err(error) = wait_after_block(&mut hinted, || poll(), thread::try_sleep) {
++                let backoff = hinted;
++                trace.mark(if backoff { "backoff_start" } else { "poll_start" }, -1, 0);
++                let waited = wait_after_block(&mut hinted, || poll(), thread::try_sleep);
++                if let Err(error) = waited {
++                    trace.event("wait_fatal", -1, 0, 0, error.raw_os_error().unwrap_or(-1));
+                     break (pool.queue.lock().unwrap(), Err(error));
+                 }
++                trace.mark(if backoff { "backoff_return" } else if hinted { "poll_hint" } else { "poll_timeout" }, -1, 0);
++            }
++            Err(error) if retry_accept(&error) => trace.mark("retry", -1, queue.jobs.len()),
++            Err(error) => {
++                trace.event("accept_fatal", -1, queue.jobs.len(), 0, error.raw_os_error().unwrap_or(-1));
++                break (queue, Err(error));
+             }
+-            Err(error) if retry_accept(&error) => (),
+-            Err(error) => break (queue, Err(error)),
+         }
+@@ -349,3 +452,3 @@ fn idle_admission_rechecks_accept_and_stop() {
+         let mut polls = 0;
+-        let result = admit(|| {
++        let result = admit(&mut Trace::new(0), || {
+             accepts += 1;
+@@ -380,3 +483,3 @@ fn accept_reports_invalid_descriptor_after_poll_hint() {
+     let mut accepts = 0;
+-    let result = admit(|| {
++    let result = admit(&mut Trace::new(0), || {
+         accepts += 1;
+@@ -450,3 +553,3 @@ fn probe_listener_release(fatal: bool) {
+     let pool = Pool::new(1);
+-    pool.queue.lock().unwrap().jobs.push_back((job, Instant::now()));
++    pool.queue.lock().unwrap().jobs.push_back((job, Instant::now(), 1));
+     let releasing = AtomicBool::new(false);
+@@ -462,3 +565,3 @@ fn probe_listener_release(fatal: bool) {
+             attempted.store(true, Ordering::Release);
+-            assert_eq!(pool.next().is_some(), !fatal);
++            assert_eq!(pool.next(&mut Trace::new(0)).is_some(), !fatal);
+             assert!(TcpListener::bind(address).is_ok());
+@@ -466,3 +569,3 @@ fn probe_listener_release(fatal: bool) {
+         });
+-        let result = admit(move || probe.fail_accept(), || panic!("unexpected poll"), &pool, &AtomicBool::new(!fatal),
++        let result = admit(&mut Trace::new(0), move || probe.fail_accept(), || panic!("unexpected poll"), &pool, &AtomicBool::new(!fatal),
+             &ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::from_secs(60) });
+@@ -593,3 +696,3 @@ fn fatal_accept_joins_waiting_workers() {
+                     parking.store(true, Ordering::Release);
+-                    assert!(pool.next_locked(queue).is_none());
++                    assert!(pool.next_locked(queue, &mut Trace::new(0)).is_none());
+                 });
+@@ -600,3 +703,3 @@ fn fatal_accept_joins_waiting_workers() {
+                 let mut calls = 0;
+-                let result = admit(|| {
++                let result = admit(&mut Trace::new(0), || {
+                     calls += 1;
