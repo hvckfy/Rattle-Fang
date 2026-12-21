@@ -4,11 +4,11 @@ Follow the [project standards](AGENTS.md). Write code and documentation in Engli
 
 ## Claim a task
 
-Contributors, maintainers and agents follow the same process, including for documentation and CI changes.
+Use this process for every contribution, including documentation and CI changes.
 
 1. Search [open issues](https://github.com/hvckfy/Rattle-Fang/issues) and [open pull requests](https://github.com/hvckfy/Rattle-Fang/pulls) by feature and roadmap ID. Check assignees, recent comments and draft PRs. If someone is working on the same change, coordinate there before starting another implementation.
 2. Reuse an existing issue or [open a work item](https://github.com/hvckfy/Rattle-Fang/issues/new?template=work-item.md). Describe one deliverable, its acceptance criteria and the relevant `FANG-xxx` ID if one exists. For example, request IDs and CORS can have separate issues under FANG-022. Keep fixes to an existing PR on its issue. Never post vulnerability details or secrets in a public issue.
-3. Assign yourself if you can. Otherwise comment with the scope you are taking. A clear claim on an unclaimed issue is enough to start within the agreed scope. If two people claim it, coordinate with the first claimant before proceeding. When sharing an account, identify the agent or session and branch in the claim.
+3. Assign yourself if you can. Otherwise comment with the scope you are taking. A clear claim on an unclaimed issue is enough to start within the agreed scope. If two people claim it, coordinate with the first claimant before proceeding. Keep the claim focused on the deliverable and link the PR when available.
 4. Link a draft PR early for longer tasks. If you pause or hand off work, leave a progress note and link the branch or PR. If you stop, remove your assignment or comment that the task is available again.
 
 The [documentation workflow](.github/workflows/docs.yml) runs on pull requests and pushes to `master` using GitHub-hosted `ubuntu-24.04`. Use single-line inline links to exact-case tracked file paths. Enclose destinations containing spaces in angle brackets. Destinations can contain balanced parentheses and take an optional quoted or parenthesized title. For fragment targets, use plain ATX headings with or without closing `#` markers.
