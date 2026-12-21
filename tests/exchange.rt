@@ -27,6 +27,28 @@ fn successful_exchange() -> io::Result<()> {
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nOK\n")
 }
 
+fn compiled_router_wire_parity() -> io::Result<()> {
+    let mut app = fang::App::new();
+    app.get(b"/items/:id", |req, _| {
+        assert_eq!(req.param(b"id").unwrap(), b"42");
+        fang::Response::text("found")
+    })?;
+    let router = app.into_router()?;
+    let request = b"GET /items/42 HTTP/1.1\r\nHost:test\r\n\r\n";
+    let expected = fang::testing::exchange(&router, request).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_write_timeout(Some(Duration::from_secs(5)))?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.write_all(request)?;
+    client.shutdown(Shutdown::Write)?;
+    fang::serve_one_with_router(&listener, &router)?;
+    let mut received = Vec::new();
+    client.read_to_end(&mut received)?;
+    assert_eq!(received, expected);
+    Ok(())
+}
+
 fn rejected_exchange() -> io::Result<()> {
     check(b"POST / HTTP/1.0\r\n", BAD)?;
     check(b"HEAD / HTTP/1.0\r\n",
@@ -97,6 +119,7 @@ fn size_boundaries() -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     successful_exchange()?;
+    compiled_router_wire_parity()?;
     rejected_exchange()?;
     stalled_head_closes_without_response()?;
     size_boundaries()

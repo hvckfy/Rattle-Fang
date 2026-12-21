@@ -1,0 +1,57 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, Request, RequestValues, Response, Router, Server, ServerConfig};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn download(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::attachment(b"Example_1-2.bin", b"\x00\xff\n".to_vec())
+}
+
+fn check(router: &Router, cap: usize, request: &[u8], expected: &[u8]) -> io::Result<()> {
+    let mut config = ServerConfig::default();
+    config.response_body_limit = cap;
+    let server = Server::bind("127.0.0.1:0", config)?;
+    let timeout = Duration::from_secs(5);
+    let mut client = TcpStream::connect_timeout(&server.local_addr()?, timeout)?;
+    client.set_write_timeout(Some(timeout))?;
+    client.set_read_timeout(Some(timeout))?;
+    client.write_all(request)?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let reader = scope.spawn(|| -> io::Result<()> {
+            let mut wire = Vec::new();
+            let received = client.read_to_end(&mut wire);
+            stop.store(true, Ordering::Release);
+            received?;
+            assert_eq!(wire.as_slice(), expected);
+            Ok(())
+        });
+        let served = server.run_with_router(router, &stop);
+        reader.join().unwrap()?;
+        served
+    })
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/download", download)?;
+    app.head(b"/download", download)?;
+    let router = app.into_router()?;
+    let get11 = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"Example_1-2.bin\"\r\nContent-Length: 3\r\n\r\n\x00\xff\n";
+    check(&router, 3, b"GET /download HTTP/1.1\r\nHost: localhost\r\n\r\n", get11)?;
+    check(&router, 3, b"GET /download?filename=other.txt&body=other HTTP/1.1\r\nHost: localhost\r\n\r\n", get11)?;
+    check(&router, 3, b"GET /download HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"Example_1-2.bin\"\r\nContent-Length: 3\r\n\r\n\x00\xff\n")?;
+    check(&router, 3, b"HEAD /download HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"Example_1-2.bin\"\r\n\r\n")?;
+    check(&router, 3, b"HEAD /download HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"Example_1-2.bin\"\r\n\r\n")?;
+    check(&router, 64, b"GET /Example_1-2.bin HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n")?;
+    check(&router, 2, b"GET /download HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n")
+}
