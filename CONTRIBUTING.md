@@ -21,6 +21,10 @@ On a new PR head, the base-version classifier selects only checks affected by th
 
 The consumer runs when the root README's single executable Rattle sample changes or cannot be identified. Fang source, proofs, root build inputs and unknown paths trigger exchange, consumer and benchmark checks. Root tests trigger exchange; consumer tests trigger consumer. Documentation and website checks still run, and the archive is rebuilt and verified for each PR head.
 
+A newer push cancels unfinished Rattle, benchmark and archive runs of the same PR. A cancelled run is never reuse evidence.
+
+The [proof cache workflow](.github/workflows/proof-cache.yml) checks the pinned Rattle standard library proofs on `master` and saves the results, keyed by the Rattle commit and Bazel version. Pull request jobs restore that cache but never save one. It contains no Fang results, so each job that runs still checks Fang's own proofs and executes its tests. If the cache is missing, for example after a toolchain update, the job checks the standard library itself and takes about eight minutes longer. Pushes to `master`, tags and manual runs do not restore the cache, so a release always gets a complete proof check.
+
 ## Prepare a change
 
 1. Confirm the scope, dependencies and acceptance criteria on the claimed issue. Use the roadmap ID or issue number as the task ID.
