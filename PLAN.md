@@ -296,7 +296,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 ### Phase 11: Core performance engineering and network runtime
 
-Measure the public runtime before changing it. Keep benchmark correctness checks separate from noisy shared-runner performance observations. Include changes to accept, admission, workers, and request/response memory use in this core sequence rather than treating performance as an optional extension.
+Measure the public runtime before changing it. Keep benchmark correctness checks separate from noisy shared-runner performance observations. The [benchmark policy](docs/benchmarks.md#when-to-run-benchmarks) states which roadmap work needs benchmark evidence. Include changes to accept, admission, workers, and request/response memory use in this core sequence rather than treating performance as an optional extension.
 
 - [x] **FANG-027: Establish a reproducible Fang vs. Gin baseline** — Complete
   - **Objective:** Measure observable HTTP behavior and end-to-end costs using the actual public application and server APIs.

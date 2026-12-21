@@ -21,7 +21,7 @@ On a new PR head, the base-version classifier selects only checks affected by th
 
 The consumer runs when the root README's single executable Rattle sample changes or cannot be identified. Fang source, proofs, root build inputs and unknown paths trigger exchange and consumer checks. Root tests trigger exchange; consumer tests trigger consumer. Documentation and website checks still run, and the archive is rebuilt and verified for each PR head.
 
-The benchmark workload runs on a pull request that changes `benchmarks/`, the benchmark workflow, the server I/O sources (`src/server.rt`, `src/stream.rt`, `src/buffered_body.rt`), or the Bazel module and version pins (`MODULE.bazel*`, `.bazel*`). For any other pull request, add the `benchmark` label when the change could affect request latency or throughput. The label starts the workload for the current head, and each later push runs it again until the label is removed. Other labels do not affect it. On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If the labels or changed paths cannot be determined, the workload runs. Otherwise the required `benchmark` check is skipped, which does not block merging.
+The benchmark workload runs on a pull request only when the [benchmark policy](docs/benchmarks.md#when-to-run-benchmarks) selects its paths or the PR has the `benchmark` label. The author decides whether the label is needed and states the reason in the PR description; the reviewer checks that decision.
 
 ## Prepare a change
 
