@@ -330,6 +330,29 @@ impl Response {
         Ok(())
     }
 
+    /// Merge one field name into `Vary`, creating the field when absent. A listed name
+    /// (ignoring case) or `*` already covers it. On rejection the draft is unchanged.
+    pub(super) fn vary(&mut self, name: &[u8]) -> Result<(), RequestError> {
+        for i in 0..self.headers.len() {
+            if !self.headers[i].0.eq_ignore_ascii_case(b"Vary") { continue; }
+            let covered = self.headers[i].1.split(|b| *b == b',').any(|item| {
+                let item = trim_ows(item);
+                item == b"*" || item.eq_ignore_ascii_case(name)
+            });
+            if covered { return Ok(()); }
+            let empty = self.headers[i].1.is_empty();
+            let added = if empty { name.len() } else { name.len() + 2 };
+            if added > METADATA_BYTES - self.header_bytes { return Err(INVALID_METADATA); }
+            if !empty { self.headers[i].1.extend_from_slice(b", "); }
+            self.headers[i].1.extend_from_slice(name);
+            self.header_bytes += added;
+            return Ok(());
+        }
+        if !self.fits(b"Vary", &[name]) { return Err(INVALID_METADATA); }
+        self.insert(b"Vary", name.to_vec());
+        Ok(())
+    }
+
     /// Add one media type with an optional literal `; charset=utf-8` suffix.
     pub fn content_type(&mut self, value: &[u8]) -> Result<(), RequestError> {
         let name = b"Content-Type";
@@ -619,7 +642,7 @@ fn ows(b: u8) -> bool {
     b == b' ' || b == b'\t'
 }
 
-fn trim_ows(mut value: &[u8]) -> &[u8] {
+pub(super) fn trim_ows(mut value: &[u8]) -> &[u8] {
     while !value.is_empty() && ows(value[0]) {
         value = &value[1..];
     }
@@ -629,7 +652,7 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
     value
 }
 
-fn valid_host(value: &[u8]) -> bool {
+pub(super) fn valid_host(value: &[u8]) -> bool {
     let value = trim_ows(value);
     if value.is_empty() { return false; }
 
@@ -1404,6 +1427,33 @@ fn nosniff_requires_one_free_field_and_its_full_wire_size() {
     for &path in rejects {
         let mut request = Request::from_line(b"GET", path);
         assert!(matches!(router.dispatch(&mut request, BODY_LIMIT), Err(ApplicationError::Internal)));
+    }
+}
+
+#[test]
+fn vary_merges_one_name_within_metadata_limits() {
+    let cases: &[(&[u8], &[u8])] = &[(b"", b"Origin"), (b"Accept", b"Accept, Origin"), (b"accept, ORIGIN", b"accept, ORIGIN"),
+        (b"Accept,*", b"Accept,*"), (b"Originals", b"Originals, Origin")];
+    for &(before, after) in cases {
+        let mut response = Response::no_content();
+        response.add_header(b"vary", before).unwrap();
+        response.vary(b"Origin").unwrap();
+        assert_eq!(response.headers.len(), 1);
+        assert_eq!(response.headers[0].1.as_slice(), after);
+        assert_eq!(response.header_bytes, b"vary: \r\n".len() + after.len());
+    }
+    let mut response = Response::no_content();
+    response.vary(b"Origin").unwrap();
+    assert_eq!(response.headers[0].0.as_slice(), b"Vary");
+    assert_eq!(response.headers[0].1.as_slice(), b"Origin");
+    for spare in [0, 1] {
+        let mut response = Response::no_content();
+        response.add_header(b"Vary", b"Accept").unwrap();
+        let used = b"Vary: Accept\r\nX: \r\n, Origin".len();
+        response.add_header(b"X", &vec![b'a'; METADATA_BYTES - used + spare]).unwrap();
+        assert_eq!(response.vary(b"Origin").is_ok(), spare == 0);
+        let expected: &[u8] = if spare == 0 { b"Accept, Origin" } else { b"Accept" };
+        assert_eq!(response.headers[0].1.as_slice(), expected);
     }
 }
 

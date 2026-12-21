@@ -6,7 +6,7 @@ This document describes the implemented core exchange and planned capabilities, 
 
 ## API reference (unstable)
 
-Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [request bodies](#chunked-request-bodies), [server behavior](#serial-standalone-server-implemented-hosted-verification-passed), and [testing support](#testing-support-unstable-api). These references describe only the behavior and limits documented below.
+Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [cross-origin resource sharing](#cross-origin-resource-sharing-implemented-hosted-verification-pending), [request bodies](#chunked-request-bodies), [server behavior](#serial-standalone-server-implemented-hosted-verification-passed), and [testing support](#testing-support-unstable-api). These references describe only the behavior and limits documented below.
 
 ## Purpose (Planned)
 
@@ -143,13 +143,21 @@ There is no asynchronous queue or compression. Writes block on the socket; `flus
 
 ### Bounded JSON (implemented; hosted verification passed)
 
-`JsonText::parse(bytes)` borrows one complete UTF-8 JSON document up to 65,536 bytes, including surrounding JSON whitespace. `as_bytes()` returns the original slice. Arrays and objects may nest up to 32 levels; scalars do not count as a level. The validator uses a fixed stack, accepts every JSON root type, and rejects trailing data, a byte-order mark, unescaped controls, invalid UTF-8 and unpaired surrogate escapes. It validates number syntax without converting numbers. Object names may repeat: no lookup, duplicate resolution, binding, schema validation or normalization is performed.
+`JsonText::parse(bytes)` borrows one complete UTF-8 JSON document up to 65,536 bytes, including surrounding JSON whitespace. `as_bytes()` returns the original slice. Arrays and objects may nest up to 32 levels; scalars do not count as a level. The validator uses a fixed stack, accepts every JSON root type, and rejects trailing data, a byte-order mark, unescaped controls, invalid UTF-8 and unpaired surrogate escapes. It validates number syntax without converting numbers. Parsing accepts repeated object names and does not apply schema validation.
 
 `Request::json()` checks for exactly one `Content-Type` before validating the body. `application/json` is ASCII case-insensitive; the only optional suffix is the literal `; charset=utf-8`. HTTP field-edge whitespace is already trimmed. Missing fields, duplicates, comma lists, other types and other parameters fail. `Response::json(status, body)` takes ownership of the validated bytes and sets one `Content-Type: application/json`. It rejects `Status::NoContent`; HEAD retains the media type but omits the body and length.
 
 `JsonText::decode_string()` decodes only a string root into owned UTF-8 bytes. `quote_json_string(bytes)` returns an owned quoted document. It preserves non-ASCII UTF-8, escapes quote and backslash, and writes C0 controls as `\u00xx`. The output limit includes quotes and expansion. Decoded strings can contain NUL and other controls; they are not validated HTTP fields or HTML. The helpers do not promise recovery from allocation failure.
 
 `JsonError` carries no input. `MediaType` means the request field check failed; `Invalid` means malformed JSON or UTF-8; `TooLarge` and `TooDeep` report the byte and container limits; `NotString` and `NoContent` report the string-root and response-status restrictions. A handler can explicitly return `Status::BadRequest` for rejected input or map an error to a static `RequestError` for Fang's fixed 500. These helpers do not send responses themselves. The transport still rejects oversized declared bodies before dispatch with 413.
+
+### JSON object field access (hosted verification passed)
+
+`JsonText::field(name)` returns `Ok(None)` for an absent root member and `Ok(Some(value))` for a unique match, including JSON `null`. The value borrows the original bytes without surrounding whitespace; number spelling, string escapes and internal whitespace are preserved. Names compare after JSON escape decoding, without case folding or Unicode normalization. An empty name is valid.
+
+`JsonFieldError::NotObject` means the root is not an object. `TooManyFields` means it contains more than 32 member occurrences, regardless of earlier matches or duplicates. Nested members do not count. Within the limit, `DuplicateField` means the requested decoded name occurs more than once; duplicates of other names do not affect lookup. `Invalid` is reserved for an inconsistent scanner result or range. Malformed input and invalid UTF-8 are rejected by `parse`, not by field lookup.
+
+Each call scans the document again in linear time with a fixed delimiter stack and no heap allocation. It does not copy or revalidate the returned slice. Handlers choose which fields to require, how to check their types and values, and what to return on failure. There is no typed object codec or schema binding.
 
 ### Bounded HTML text escaping (implemented; hosted verification passed)
 
@@ -184,6 +192,29 @@ Each layer is entered before its pre-handler runs. Successful handler responses 
 The compiled router can independently configure path-miss, method-miss, and callback-error policies. A path miss uses a stock 404; a path matched by other methods uses a stock 405 with the existing sorted, deduplicated `Allow`. Typed callback errors retain their fixed status classification, while legacy failures are classified without retaining their diagnostic label. The not-found and method-not-allowed policies do not run route middleware or receive route captures. A typed `NotFound` is a callback error, not a route miss.
 
 A policy may edit the stock response draft and accept it, or decline and preserve the stock response. Accepted drafts preserve the stock status and `Allow` and fit the configured response-body cap, including for `HEAD`. Invalid or oversized drafts become a fixed redacted 500 without another policy call. A matched response that exceeds the cap after post-handlers also becomes a fixed 500; post-added metadata is discarded and the error policy is not called. Defaults and fallbacks do not include request data or diagnostics. Application-authored policy content is the application's responsibility. Parser 400/413 responses, I/O failures, and panics bypass these policies. `Response::set_body` preserves existing headers, so applications must ensure metadata such as `Content-Type` still describes a replacement body.
+
+### Cross-origin resource sharing (implemented; hosted verification pending)
+
+`App::enable_cors(policy)` or `RouterBuilder::enable_cors(policy)` attaches one owned `Cors` policy to the compiled router; a later call replaces it. CORS is off by default, and exact routes never apply it. The policy only controls whether a browser exposes a response to a cross-origin script. It does not authenticate or block requests: a simple cross-origin request reaches its handler whatever the policy says, and `Origin` is client-supplied. Protect state-changing routes with authentication and CSRF defenses.
+
+`Cors::new()` allows no origin. It permits the CORS-safelisted methods `GET`, `HEAD`, and `POST`, no request headers beyond the browser's safelisted ones, exposes no response headers, sends no credentials, and sets no preflight cache lifetime. Each builder step consumes the policy and returns `Result<Cors, RequestError>`; a rejected step drops the policy, so an invalid or conflicting policy never reaches a router.
+
+- `allow_origin(origin)` adds one serialized origin, `scheme://host` or `scheme://host:port`, in lowercase ASCII as browsers send it. The scheme starts with a letter and contains letters, digits, `+`, `-`, or `.`; the host follows the `Host` field's DNS-label rules; the port has no leading zero and is at most 65535. Paths, trailing slashes, user information, bracketed IP literals, `null`, `*`, and duplicates are rejected. A policy holds at most 64 origins of at most 512 bytes each.
+- `allow_any_origin()` answers with `Access-Control-Allow-Origin: *`. It fails after `allow_origin` or `allow_credentials`, and those fail after it.
+- `allow_method(method)` permits one more case-sensitive token for preflights; `CONNECT`, `*`, and duplicates fail.
+- `allow_header(name)` and `expose_header(name)` add one field-name token. `*` and duplicates (ignoring case) fail; names are sent as configured.
+- `allow_credentials()` sends `Access-Control-Allow-Credentials: true` with each echoed origin.
+- `max_age(seconds)` accepts 0 to 86,400 and sets `Access-Control-Max-Age` on accepted preflights.
+
+Each method, header, and exposed-header list's comma-separated value is at most 1,024 bytes, so the largest accepted preflight, including `nosniff`, fits the [response metadata limits](#response-metadata).
+
+A request's origin is allowed when it has exactly one `Origin` field whose bytes equal a listed origin, or, under `allow_any_origin`, always, including an absent or `null` origin. The choice between echoing the origin, sending `*`, and sending nothing is a `#[total]` Rattle function whose contract states that decision table, including that a credentialed policy never yields `*`.
+
+A preflight is an `OPTIONS` request with at least one `Origin` and one `Access-Control-Request-Method` field whose path matches a route of any method. Fang answers it with a 204 without entering middleware or a handler, including a registered `OPTIONS` route for that path. The response always carries `Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers`. It also carries `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials` when enabled, `Access-Control-Allow-Methods` with every permitted method, `Access-Control-Allow-Headers` when any header is permitted, and `Access-Control-Max-Age` when set, but only if the origin is allowed, there is exactly one requested method and it is permitted, and every nonempty item of every `Access-Control-Request-Headers` field names a permitted header, ignoring case. Otherwise the 204 carries only `Vary` and the browser blocks the request. A preflight to an unrouted path gets the normal 404; an `OPTIONS` request without `Access-Control-Request-Method` is routed normally.
+
+Normal and early matched-route responses and callback-error responses get CORS fields after post-handlers and the callback-error policy, before `nosniff`. For an allowed origin these are `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials` when enabled, and `Access-Control-Expose-Headers` when any header is exposed. A listed-origin policy, including the default, also merges `Origin` into `Vary` on every such response, with or without an `Origin` field, so shared caches keep variants apart; an existing `Vary` that lists `Origin` or `*` is unchanged. A wildcard policy sends `*` on every such response and does not add `Vary`. Path misses, method mismatches, parser rejections, and fixed 500 fallbacks carry no CORS fields, so a browser reports them to cross-origin scripts as network errors. If a response already sets one of these CORS fields or lacks metadata room, Fang discards it, sends the fixed redacted 500, and closes the connection without invoking the callback-error policy.
+
+There is one router-wide policy. Per-route policies, pattern or suffix origin matching, wildcard method and header lists, and `Access-Control-Allow-Private-Network` are not supported. The [consumer example](../tests/consumer/cors_example.rt) checks exact wire responses for listed, wildcard, and default policies, including preflights, early and error responses, and a field collision.
 
 ### Testing support (unstable API)
 

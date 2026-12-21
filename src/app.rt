@@ -1,4 +1,4 @@
-use crate::{ApplicationError, ConcurrentConfig, ContextLayer, ContextMiddleware, Request, RequestError, RequestValues,
+use crate::{ApplicationError, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, Request, RequestError, RequestValues,
     Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig};
 use std::io;
 use std::net::ToSocketAddrs;
@@ -74,6 +74,9 @@ impl App {
 
     /// Enable the compiled router's fixed nosniff policy for successful and early matched responses.
     pub fn enable_nosniff(&mut self) { self.builder.enable_nosniff(); }
+
+    /// Replace the compiled router's CORS policy; see `RouterBuilder::enable_cors`.
+    pub fn enable_cors(&mut self, policy: Cors) { self.builder.enable_cors(policy); }
 
     /// Compile without binding; use the result with a separately configured Server.
     pub fn into_router(self) -> io::Result<Router> { self.builder.build().map_err(invalid_route) }
