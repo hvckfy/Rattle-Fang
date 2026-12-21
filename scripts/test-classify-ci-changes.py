@@ -90,7 +90,9 @@ class ClassifierTests(unittest.TestCase):
                                    get or self.responses.__getitem__)
 
     def test_follow_up_reuses_only_verified_jobs(self):
-        self.assertEqual(self.decisions(), {**ALL, "exchange": False, "consumer": False})
+        self.assertEqual(self.decisions(), {
+            "exchange": False, "consumer": False, "baseline": False, "benchmark": True,
+        })
 
     def test_repeated_docs_push_requires_an_actual_success(self):
         skipped = self.head
@@ -109,7 +111,9 @@ class ClassifierTests(unittest.TestCase):
             self.update_head(self.commit())
             self.event["before"] = previous
             self.evidence(previous, run_id=100+i, conclusion="skipped")
-        self.assertEqual(self.decisions(), ALL)
+        self.assertEqual(self.decisions(), {
+            "exchange": True, "consumer": True, "baseline": False, "benchmark": True,
+        })
 
     def test_docs_follow_up_cannot_reuse_a_modified_pr_workflow(self):
         self.write(".github/workflows/exchange.yml")
@@ -216,8 +220,22 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(self.decisions(), ALL)
 
     def test_rewrite_or_open_has_no_reuse(self):
+        self.git("checkout", "-q", "--detach", self.base)
+        self.write("docs/guide.md", "documentation-only\n")
+        self.update_head(self.commit())
         self.event["action"] = "opened"
-        self.assertEqual(self.decisions(), ALL)
+        self.event.pop("before")
+        self.event.pop("after")
+        self.assertEqual(self.decisions(), dict.fromkeys(POLICY["JOBS"], False))
+
+        self.git("checkout", "-q", "--detach", self.base)
+        self.write("src/fang.rt")
+        self.update_head(self.commit())
+        self.event["pull_request"]["head"]["sha"] = self.head
+        self.assertEqual(self.decisions(), {
+            "exchange": True, "consumer": True, "baseline": False, "benchmark": True,
+        })
+
         self.event["action"] = "synchronize"
         self.event["before"] = "a" * 40
         self.assertEqual(self.decisions(), ALL)

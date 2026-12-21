@@ -159,18 +159,25 @@ def prior_jobs(get, repository, pr, sha, workflow):
 
 
 def select(base, head, event, repository, workflow, get):
-    decisions = dict.fromkeys(JOBS, True)
     evidence = []
     pr = event["pull_request"]
-    require(event["action"] == "synchronize" and pr["base"]["sha"] == base
-            and event["after"] == pr["head"]["sha"] == head
+    require(pr["base"]["sha"] == base and pr["head"]["sha"] == head
             and pr["base"]["repo"]["full_name"] == repository)
     positive_id(pr["number"])
     for side in ("base", "head"):
         positive_id(pr[side]["repo"]["id"])
         require(isinstance(pr[side]["ref"], str) and pr[side]["ref"])
     common, = git("merge-base", "--all", base, head).decode().splitlines()
-    require(not any(policy_path(p) for p in paths_between(common, head)))
+    paths = paths_between(common, head)
+    if any(policy_path(path) for path in paths):
+        return dict.fromkeys(JOBS, True)
+    applicable = affected(common, head)
+
+    # A newly opened or reopened PR can be classified from its complete
+    # merge-base diff without requiring historical job evidence.
+    if event["action"] != "synchronize":
+        return applicable
+    require(event["after"] == head)
 
     history = git("rev-list", "--first-parent", "--parents", f"--max-count={SCAN_LIMIT + 1}",
                   head).decode().splitlines()
@@ -180,7 +187,9 @@ def select(base, head, event, repository, workflow, get):
     # for some unrelated older green run. Merges are verified afresh.
     start = [row[0] for row in commits[1:]].index(before) + 1
     require(all(len(row) == 2 for row in commits[:start]))
-    pending = {key for key, (file, _) in JOBS.items() if file == workflow}
+    decisions = applicable.copy()
+    pending = {key for key, (file, _) in JOBS.items()
+               if file == workflow and applicable[key]}
     require(pending)
     for index in range(start, len(commits)):
         candidate = commits[index][0]
