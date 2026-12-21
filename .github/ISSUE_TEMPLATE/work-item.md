@@ -15,4 +15,4 @@ about: Coordinate a feature, fix, test, documentation or CI change before starti
 
 ## Owner and related work
 
-<!-- Assign yourself or state what you are taking. If proposing work for others, write "Available". Link related issues or PRs. -->
+<!-- State the proposed owner. Before implementation starts, request assignment to @hvckfy and wait for confirmation; a comment claim alone is not authorization. Link related issues or PRs. -->
