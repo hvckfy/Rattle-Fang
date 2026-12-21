@@ -735,11 +735,7 @@ impl Fields {
         } else if name.eq_ignore_ascii_case(b"content-length") {
             let value = trim_ows(value);
             if self.length.is_some() || self.transfer.is_some() || value.is_empty() { return false; }
-            let mut length: usize = 0;
-            for &b in value {
-                let Some(next) = crate::content_length::step(length, b) else { return false };
-                length = next;
-            }
+            let Some(length) = crate::content_length::decode(value) else { return false };
             self.length = Some(length);
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
             if !routed || matches!(version, Version::V10) || self.transfer.is_some() || self.length.is_some() {
@@ -1140,6 +1136,20 @@ fn content_length_step_checks_syntax_even_after_the_limit() {
     assert_eq!(step(0, b'/'), None);
     assert_eq!(step(65537, b':'), None);
     assert_eq!(step(usize::MAX, 255), None);
+}
+
+#[test]
+fn content_length_decode_caps_values_and_checks_every_byte() {
+    use crate::content_length::decode;
+    let accepted: &[(&[u8], usize)] = &[(b"", 0), (b"0", 0), (b"9", 9), (b"000", 0), (b"00012", 12),
+        (b"65535", 65535), (b"65536", 65536), (b"00000000000000000000000065536", 65536),
+        (b"65537", 65537), (b"65540", 65537), (b"655360", 65537), (b"0099999", 65537),
+        (b"18446744073709551615", 65537), (b"18446744073709551616", 65537),
+        (b"184467440737095516160000000000000000000000", 65537)];
+    for (field, expected) in accepted { assert_eq!(decode(field), Some(*expected)); }
+    let rejected: &[&[u8]] = &[b"/", b":", b"-1", b"+1", b"1 2", b"0x10", b"65536,", b"65537/",
+        b"65537:", b"184467440737095516160x", b"184467440737095516160x0", b"1\xff"];
+    for field in rejected { assert_eq!(decode(field), None); }
 }
 
 #[test]
