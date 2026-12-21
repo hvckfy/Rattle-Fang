@@ -1,5 +1,5 @@
-use crate::{ApplicationError, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, Request, RequestError, RequestValues,
-    Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig};
+use crate::{ApplicationError, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ReferrerPolicy, Request, RequestError,
+    RequestValues, Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig};
 use std::io;
 use std::net::ToSocketAddrs;
 use std::sync::atomic::AtomicBool;
@@ -74,6 +74,9 @@ impl App {
 
     /// Enable the compiled router's fixed nosniff policy for successful and early matched responses.
     pub fn enable_nosniff(&mut self) { self.builder.enable_nosniff(); }
+
+    /// Replace the compiled router's Referrer-Policy; see `RouterBuilder::enable_referrer_policy`.
+    pub fn enable_referrer_policy(&mut self, policy: ReferrerPolicy) { self.builder.enable_referrer_policy(policy); }
 
     /// Replace the compiled router's CORS policy; see `RouterBuilder::enable_cors`.
     pub fn enable_cors(&mut self, policy: Cors) { self.builder.enable_cors(policy); }

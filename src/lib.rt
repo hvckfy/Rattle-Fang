@@ -9,6 +9,7 @@ mod cors;
 mod html;
 mod json;
 mod protocol;
+mod referrer_policy;
 mod routing;
 mod server;
 
@@ -18,6 +19,7 @@ pub use crate::cors::Cors;
 pub use crate::html::escape_html_text;
 pub use crate::json::{quote_json_string, JsonError, JsonFieldError, JsonText};
 pub use crate::protocol::{Request, Response, Status};
+pub use crate::referrer_policy::ReferrerPolicy;
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
 pub use crate::server::{ConcurrentConfig, Server, ServerConfig};

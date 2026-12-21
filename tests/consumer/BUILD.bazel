@@ -131,6 +131,14 @@ program_test(
 )
 
 program_test(
+    name = "referrer_policy_example",
+    root = "referrer_policy_example.rt",
+    srcs = ["referrer_policy_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
     name = "standalone_server",
     root = "standalone_server.rt",
     srcs = ["standalone_server.rt"],

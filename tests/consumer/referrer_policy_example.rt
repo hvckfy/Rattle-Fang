@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, Cors, ReferrerPolicy, Request, RequestValues, Response, Router};
+use std::io;
+
+// The documented response metadata limits: 32 field lines and 8,192 bytes of `name: value` plus CRLF.
+const METADATA_LINES: usize = 32;
+const METADATA_BYTES: usize = 8192;
+const TEXT: &[u8] = b"Content-Type: text/plain; charset=utf-8";
+const STRICT: &[u8] = b"Referrer-Policy: strict-origin-when-cross-origin";
+const NO_CONTENT: &[u8] = b"204 No Content";
+
+// The expected close-delimited HTTP/1.1 response; 204 has no Content-Length.
+fn wire(status: &[u8], fields: &[&[u8]], body: &[u8]) -> Vec<u8> {
+    let mut wire = b"HTTP/1.1 ".to_vec();
+    wire.extend_from_slice(status);
+    wire.extend_from_slice(b"\r\nConnection: close\r\n");
+    for field in fields {
+        wire.extend_from_slice(field);
+        wire.extend_from_slice(b"\r\n");
+    }
+    if status != NO_CONTENT {
+        wire.extend_from_slice(b"Content-Length: ");
+        wire.extend_from_slice(body.len().to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+fn get(router: &Router, path: &[u8]) -> Vec<u8> {
+    let mut input = b"GET ".to_vec();
+    input.extend_from_slice(path);
+    input.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\n\r\n");
+    exchange(router, &input).unwrap()
+}
+
+fn early(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    if req.path() == b"/early" { Ok(Some(Response::no_content())) } else { Ok(None) }
+}
+
+// Room left for the policy field after `X: <filler>`; `spare` bytes beyond it overflow.
+fn filler(spare: usize) -> Vec<u8> {
+    vec![b'a'; METADATA_BYTES - b"X: \r\n".len() - STRICT.len() - b"\r\n".len() + spare]
+}
+
+fn fill(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let mut response = Response::no_content();
+    let case = req.param(b"case").unwrap();
+    if case == b"lines" || case == b"full" {
+        let count = if case == b"full" { METADATA_LINES } else { METADATA_LINES - 1 };
+        for i in 0..count {
+            response.add_header(i.to_string().as_bytes(), b"").map_err(|_| ApplicationError::Internal)?;
+        }
+    } else if case == b"collision" {
+        response.add_header(b"referrer-policy", b"no-referrer").map_err(|_| ApplicationError::Internal)?;
+    } else {
+        let spare = if case == b"bytes" { 0 } else { 1 };
+        response.add_header(b"X", &filler(spare)).map_err(|_| ApplicationError::Internal)?;
+    }
+    Ok(response)
+}
+
+fn routes(app: &mut App) -> io::Result<()> {
+    app.get(b"/ready", |_, _| Response::text("ready"))?;
+    app.get(b"/early", |_, _| panic!("middleware answers first"))?;
+    app.get(b"/invalid", |_, _| Err(ApplicationError::BadRequest))?;
+    app.get(b"/fill/:case", fill)?;
+    app.use_middleware(early);
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    routes(&mut app)?;
+    let router = app.into_router()?;
+    let plain: &[&[u8]] = &[TEXT];
+    assert_eq!(get(&router, b"/ready"), wire(b"200 OK", plain, b"ready"));
+
+    let mut app = App::new();
+    routes(&mut app)?;
+    app.enable_referrer_policy(ReferrerPolicy::StrictOriginWhenCrossOrigin);
+    let router = app.into_router()?;
+    let ready: &[&[u8]] = &[TEXT, STRICT];
+    assert_eq!(get(&router, b"/ready"), wire(b"200 OK", ready, b"ready"));
+    let early_fields: &[&[u8]] = &[STRICT];
+    assert_eq!(get(&router, b"/early"), wire(NO_CONTENT, early_fields, b""));
+    let mut filled = b"X: ".to_vec();
+    filled.extend_from_slice(&filler(0));
+    let fits: &[&[u8]] = &[filled.as_slice(), STRICT];
+    assert_eq!(get(&router, b"/fill/bytes"), wire(NO_CONTENT, fits, b""));
+    let mut last_line = STRICT.to_vec();
+    last_line.extend_from_slice(b"\r\n\r\n");
+    assert!(get(&router, b"/fill/lines").ends_with(&last_line));
+
+    let none: &[&[u8]] = &[];
+    let redacted = wire(b"500 Internal Server Error", none, b"Internal Server Error\n");
+    let failures: &[&[u8]] = &[b"/fill/overflow", b"/fill/full", b"/fill/collision"];
+    for &path in failures { assert_eq!(get(&router, path), redacted); }
+    let outside: &[(&[u8], &[u8], &[u8])] = &[
+        (b"/invalid", b"400 Bad Request", b"Bad Request\n"),
+        (b"/missing", b"404 Not Found", b"Not Found\n"),
+    ];
+    for &(path, status, body) in outside { assert_eq!(get(&router, path), wire(status, none, body)); }
+
+    let mut app = App::new();
+    app.get(b"/ready", |_, _| Response::text("ready"))?;
+    app.enable_referrer_policy(ReferrerPolicy::StrictOriginWhenCrossOrigin);
+    app.enable_referrer_policy(ReferrerPolicy::NoReferrer);
+    app.enable_nosniff();
+    app.enable_cors(Cors::new());
+    let router = app.into_router()?;
+    let ordered: &[&[u8]] = &[TEXT, b"Vary: Origin", b"X-Content-Type-Options: nosniff", b"Referrer-Policy: no-referrer"];
+    assert_eq!(get(&router, b"/ready"), wire(b"200 OK", ordered, b"ready"));
+    let preflight: &[&[u8]] = &[b"Vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        b"X-Content-Type-Options: nosniff", b"Referrer-Policy: no-referrer"];
+    let input = b"OPTIONS /ready HTTP/1.1\r\nHost: x\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: GET\r\n\r\n";
+    assert_eq!(exchange(&router, input).unwrap(), wire(NO_CONTENT, preflight, b""));
+    Ok(())
+}

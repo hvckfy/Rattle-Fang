@@ -1,0 +1,52 @@
+/// One of the eight `Referrer-Policy` tokens defined by the W3C Referrer Policy specification.
+///
+/// The set is closed so a router can only send a valid single-token field value.
+#[derive(Clone, Copy, Debug)]
+pub enum ReferrerPolicy {
+    /// `no-referrer`: never send a `Referer`.
+    NoReferrer,
+    /// `no-referrer-when-downgrade`: send the full URL unless HTTPS navigates to HTTP.
+    NoReferrerWhenDowngrade,
+    /// `origin`: send only the origin.
+    Origin,
+    /// `origin-when-cross-origin`: send the full URL same-origin and only the origin cross-origin.
+    OriginWhenCrossOrigin,
+    /// `same-origin`: send the full URL same-origin and nothing cross-origin.
+    SameOrigin,
+    /// `strict-origin`: send only the origin, and nothing when HTTPS navigates to HTTP.
+    StrictOrigin,
+    /// `strict-origin-when-cross-origin`: the browser default; full URL same-origin, origin cross-origin, nothing on downgrade.
+    StrictOriginWhenCrossOrigin,
+    /// `unsafe-url`: always send the full URL, including to HTTP.
+    UnsafeUrl,
+}
+
+impl ReferrerPolicy {
+    pub(crate) fn token(self) -> &'static [u8] {
+        match self {
+            Self::NoReferrer => b"no-referrer",
+            Self::NoReferrerWhenDowngrade => b"no-referrer-when-downgrade",
+            Self::Origin => b"origin",
+            Self::OriginWhenCrossOrigin => b"origin-when-cross-origin",
+            Self::SameOrigin => b"same-origin",
+            Self::StrictOrigin => b"strict-origin",
+            Self::StrictOriginWhenCrossOrigin => b"strict-origin-when-cross-origin",
+            Self::UnsafeUrl => b"unsafe-url",
+        }
+    }
+}
+
+#[test]
+fn every_policy_has_its_specified_token() {
+    let cases: [(ReferrerPolicy, &[u8]); 8] = [
+        (ReferrerPolicy::NoReferrer, b"no-referrer"),
+        (ReferrerPolicy::NoReferrerWhenDowngrade, b"no-referrer-when-downgrade"),
+        (ReferrerPolicy::Origin, b"origin"),
+        (ReferrerPolicy::OriginWhenCrossOrigin, b"origin-when-cross-origin"),
+        (ReferrerPolicy::SameOrigin, b"same-origin"),
+        (ReferrerPolicy::StrictOrigin, b"strict-origin"),
+        (ReferrerPolicy::StrictOriginWhenCrossOrigin, b"strict-origin-when-cross-origin"),
+        (ReferrerPolicy::UnsafeUrl, b"unsafe-url"),
+    ];
+    for (policy, token) in cases { assert_eq!(policy.token(), token); }
+}

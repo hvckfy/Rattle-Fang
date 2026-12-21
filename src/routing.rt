@@ -1,6 +1,6 @@
 use crate::cors::{self, Cors};
 use crate::protocol::{self, Request, Response, Status};
-use crate::{ApplicationError, RequestValues};
+use crate::{ApplicationError, ReferrerPolicy, RequestValues};
 
 /// An application failure label. Fang never serializes this label.
 pub type RequestError = &'static str;
@@ -311,6 +311,7 @@ pub struct RouterBuilder {
     global_layers: Vec<ContextLayer>,
     policies: ErrorHandlers,
     nosniff: bool,
+    referrer_policy: Option<ReferrerPolicy>,
     cors: Option<Cors>,
 }
 
@@ -320,13 +321,17 @@ impl RouterBuilder {
         let mut steps = Vec::new();
         append_legacy(&mut steps, middleware);
         Self { entries: Vec::new(), middleware: steps, global_layers: Vec::new(), policies: ErrorHandlers::default(),
-            nosniff: false, cors: None }
+            nosniff: false, referrer_policy: None, cors: None }
     }
 
     /// Append X-Content-Type-Options: nosniff after all matched-route posts, including on early responses.
     /// An existing field or insufficient metadata capacity discards the draft with a fixed 500.
     /// Parser rejects, misses, callback errors and redacted fallbacks are unchanged.
     pub fn enable_nosniff(&mut self) { self.nosniff = true; }
+
+    /// Replace the router's Referrer-Policy. Its field follows nosniff on the same responses, with the same
+    /// collision and capacity failure.
+    pub fn enable_referrer_policy(&mut self, policy: ReferrerPolicy) { self.referrer_policy = Some(policy); }
 
     /// Replace the router's CORS policy. A preflight to a routed path gets a 204 without entering
     /// middleware or the handler; matched and callback-error responses get CORS fields before nosniff.
@@ -410,7 +415,8 @@ impl RouterBuilder {
             if size > ALLOW_LIMIT { return Err("router method list too long"); }
         }
         append_layers(&mut self.middleware, &self.global_layers);
-        Ok(Router { entries: self.entries, global: self.middleware, policies: self.policies, nosniff: self.nosniff, cors: self.cors })
+        Ok(Router { entries: self.entries, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
+            referrer_policy: self.referrer_policy, cors: self.cors })
     }
 }
 
@@ -420,6 +426,7 @@ pub struct Router {
     global: Vec<Step>,
     policies: ErrorHandlers,
     nosniff: bool,
+    referrer_policy: Option<ReferrerPolicy>,
     cors: Option<Cors>,
 }
 
@@ -453,16 +460,22 @@ impl Router {
         }
     }
 
-    fn add_nosniff(&self, response: &mut Response) -> Result<(), ApplicationError> {
-        if !self.nosniff { return Ok(()); }
-        response.add_header(b"X-Content-Type-Options", b"nosniff").map_err(|_| ApplicationError::Internal)
+    // Fixed security fields for matched normal and early responses and CORS preflights.
+    fn add_security_fields(&self, response: &mut Response) -> Result<(), ApplicationError> {
+        if self.nosniff {
+            response.add_header(b"X-Content-Type-Options", b"nosniff").map_err(|_| ApplicationError::Internal)?;
+        }
+        if let Some(policy) = self.referrer_policy {
+            response.add_header(b"Referrer-Policy", policy.token()).map_err(|_| ApplicationError::Internal)?;
+        }
+        Ok(())
     }
 
     pub(super) fn dispatch(&self, request: &mut Request, response_limit: usize) -> Result<Outcome, ApplicationError> {
         if let Some(policy) = &self.cors {
             if cors::is_preflight(request) && self.entries.iter().any(|entry| entry.matches(request.path(), None)) {
                 let mut response = policy.preflight(request).map_err(|_| ApplicationError::Internal)?;
-                self.add_nosniff(&mut response)?;
+                self.add_security_fields(&mut response)?;
                 return Ok(Outcome::Normal(response));
             }
         }
@@ -480,7 +493,7 @@ impl Router {
                 Ok(draft) => {
                     let mut response = draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal)?;
                     self.add_cors(request, &mut response)?;
-                    self.add_nosniff(&mut response)?;
+                    self.add_security_fields(&mut response)?;
                     Ok(Outcome::Normal(response))
                 }
                 Err(class) => {
