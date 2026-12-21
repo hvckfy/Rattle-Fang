@@ -123,6 +123,14 @@ program_test(
 )
 
 program_test(
+    name = "cors_example",
+    root = "cors_example.rt",
+    srcs = ["cors_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
     name = "standalone_server",
     root = "standalone_server.rt",
     srcs = ["standalone_server.rt"],

@@ -1,0 +1,18 @@
+#![dialect(Rattle)]
+
+/// Choose the `Access-Control-Allow-Origin` form for one request.
+///
+/// `Some(true)` echoes the request's single, exactly listed `Origin`; `Some(false)` sends `*`;
+/// `None` sends no origin, credential, or exposure fields. A credentialed policy never yields `*`.
+#[total]
+pub(crate) fn select(listed: bool, any_origin: bool, credentials: bool) -> Option<bool>
+    ensures { result ≡ cond listed (Some true) (cond any_origin (cond credentials None (Some false)) None) }
+{
+    if listed {
+        Some(true)
+    } else if any_origin {
+        if credentials { None } else { Some(false) }
+    } else {
+        None
+    }
+}
