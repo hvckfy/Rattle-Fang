@@ -1,3 +1,5 @@
+mod chunk_data;
+
 use crate::{hex, ApplicationError, JsonError, JsonText, RequestError, BODY_LIMIT};
 
 pub(super) const LINE_LIMIT: usize = 2048;
@@ -6,6 +8,7 @@ const HEADER_LIMIT: usize = 32;
 const PAIR_LIMIT: usize = 32;
 const METADATA_LINES: usize = 32;
 const METADATA_BYTES: usize = 8192;
+const ATTACHMENT_NAME_LIMIT: usize = 128;
 const INVALID_QUERY: RequestError = "invalid query";
 const INVALID_FORM: RequestError = "invalid form";
 const INVALID_METADATA: RequestError = "invalid response metadata";
@@ -142,16 +145,36 @@ fn decode(raw: &[u8]) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-/// A response status supported by the initial routed exchange.
+/// A response status an application may select for a routed response.
+///
+/// Statuses with framing or metadata obligations that Fang cannot satisfy for an
+/// arbitrary handler, such as 405 with `Allow` or 3xx with `Location`, are produced
+/// only by dedicated constructors or the router.
 pub enum Status {
     /// Send `200 OK`.
     Ok,
-    /// Send `404 Not Found`.
-    NotFound,
-    /// Send `400 Bad Request`.
-    BadRequest,
+    /// Send `201 Created`.
+    Created,
+    /// Send `202 Accepted`.
+    Accepted,
     /// Send `204 No Content` without a payload or content length.
     NoContent,
+    /// Send `400 Bad Request`.
+    BadRequest,
+    /// Send `401 Unauthorized`. HTTP requires the application to add a `WWW-Authenticate` challenge.
+    Unauthorized,
+    /// Send `403 Forbidden`.
+    Forbidden,
+    /// Send `404 Not Found`.
+    NotFound,
+    /// Send `409 Conflict`.
+    Conflict,
+    /// Send `422 Unprocessable Content`.
+    UnprocessableContent,
+    /// Send `429 Too Many Requests`.
+    TooManyRequests,
+    /// Send `503 Service Unavailable`.
+    ServiceUnavailable,
 }
 
 /// An owned response with a body bounded by the exchange limit.
@@ -174,6 +197,21 @@ impl Response {
 
     /// Create an empty 204 without a content type.
     pub fn no_content() -> Self { Self::empty_headers(NO_CONTENT, Vec::new()) }
+
+    /// Send owned bytes as a 200 octet-stream attachment. The filename is an advisory label, not a path.
+    pub fn attachment(filename: &[u8], body: Vec<u8>) -> Result<Self, ApplicationError> {
+        if filename.is_empty() || filename.len() > ATTACHMENT_NAME_LIMIT || !filename[0].is_ascii_alphanumeric()
+            || !filename.iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)) {
+            return Err(ApplicationError::Internal);
+        }
+        let mut response = Self::new(Status::Ok, body).ok_or(ApplicationError::Internal)?;
+        response.content_type(b"application/octet-stream").map_err(|_| ApplicationError::Internal)?;
+        let mut disposition = b"attachment; filename=\"".to_vec();
+        disposition.extend_from_slice(filename);
+        disposition.push(b'"');
+        response.add_header(b"Content-Disposition", &disposition).map_err(|_| ApplicationError::Internal)?;
+        Ok(response)
+    }
 
     /// Replace the body without changing status or headers. On rejection the draft is unchanged.
     /// Existing metadata, including a JSON content type, is not revalidated.
@@ -221,12 +259,20 @@ impl Response {
         if body.len() > BODY_LIMIT { return None; }
         let reason: &[u8] = match status {
             Status::Ok => b"200 OK",
-            Status::NotFound => b"404 Not Found",
-            Status::BadRequest => b"400 Bad Request",
+            Status::Created => b"201 Created",
+            Status::Accepted => b"202 Accepted",
             Status::NoContent => {
                 if !body.is_empty() { return None; }
                 NO_CONTENT
             }
+            Status::BadRequest => b"400 Bad Request",
+            Status::Unauthorized => b"401 Unauthorized",
+            Status::Forbidden => b"403 Forbidden",
+            Status::NotFound => b"404 Not Found",
+            Status::Conflict => b"409 Conflict",
+            Status::UnprocessableContent => b"422 Unprocessable Content",
+            Status::TooManyRequests => b"429 Too Many Requests",
+            Status::ServiceUnavailable => b"503 Service Unavailable",
         };
         Some(Self::empty_headers(reason, body))
     }
@@ -490,12 +536,9 @@ pub(super) enum ChunkError { Malformed, TooLarge }
 
 fn chunk_size(line: &[u8], left: usize) -> Result<usize, ChunkError> {
     let mut c = WireCursor { bytes: line, pos: 0 };
-    let mut size: usize = 0;
-    let mut excessive = false;
+    let mut size = Some(0);
     while let Some(digit) = hex(c.peek()) {
-        let digit = digit as usize;
-        if digit > left || size > (left - digit) / 16 { excessive = true; }
-        if !excessive { size = size * 16 + digit; }
+        if let Some(n) = size { size = crate::chunk_size::step(n, digit, left); }
         c.pos += 1;
     }
     if c.pos == 0 { return Err(ChunkError::Malformed); }
@@ -514,7 +557,7 @@ fn chunk_size(line: &[u8], left: usize) -> Result<usize, ChunkError> {
             c.pos = end;
         }
     }
-    if excessive { Err(ChunkError::TooLarge) } else { Ok(size) }
+    size.ok_or(ChunkError::TooLarge)
 }
 
 enum ChunkState { Size, Data(usize), DataCr, DataLf, FinalCr, FinalLf }
@@ -533,8 +576,8 @@ impl Chunks {
     // True consumes the final LF, never a byte of the next message.
     pub(super) fn push(&mut self, b: u8, body: &mut Vec<u8>, limit: usize) -> Result<bool, ChunkError> {
         if let ChunkState::Data(left) = self.state {
-            body.push(b);
-            self.state = if left == 1 { ChunkState::DataCr } else { ChunkState::Data(left - 1) };
+            let Some(next) = chunk_data::consume(body, left, b) else { return Err(ChunkError::Malformed); };
+            self.state = if next == 0 { ChunkState::DataCr } else { ChunkState::Data(next) };
             return Ok(false);
         }
         if self.overhead == CHUNK_OVERHEAD_LIMIT { return Err(ChunkError::TooLarge); }
@@ -642,10 +685,8 @@ impl Fields {
             if self.length.is_some() || self.transfer.is_some() || value.is_empty() { return false; }
             let mut length: usize = 0;
             for &b in value {
-                if !b.is_ascii_digit() { return false; }
-                // At the 64 KiB cap this step is at most 65536 * 10 + 9,
-                // even for a head full of digits. Above the cap only syntax is checked.
-                if length <= BODY_LIMIT { length = length * 10 + (b - b'0') as usize; }
+                let Some(next) = crate::content_length::step(length, b) else { return false };
+                length = next;
             }
             self.length = Some(length);
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
@@ -799,8 +840,13 @@ pub(super) fn error_draft(error: &ApplicationError) -> Response {
 fn error_parts(error: &ApplicationError) -> (&'static [u8], &'static [u8]) {
     match error {
         ApplicationError::BadRequest => (b"400 Bad Request", b"Bad Request\n"),
+        ApplicationError::Forbidden => (b"403 Forbidden", b"Forbidden\n"),
         ApplicationError::NotFound => (b"404 Not Found", b"Not Found\n"),
+        ApplicationError::Conflict => (b"409 Conflict", b"Conflict\n"),
+        ApplicationError::UnprocessableContent => (b"422 Unprocessable Content", b"Unprocessable Content\n"),
+        ApplicationError::TooManyRequests => (b"429 Too Many Requests", b"Too Many Requests\n"),
         ApplicationError::Internal => (b"500 Internal Server Error", b"Internal Server Error\n"),
+        ApplicationError::ServiceUnavailable => (b"503 Service Unavailable", b"Service Unavailable\n"),
     }
 }
 
@@ -913,6 +959,18 @@ fn decode_chunks(wire: &[u8], limit: usize) -> Result<Option<Vec<u8>>, ChunkErro
 }
 
 #[test]
+fn chunk_data_byte_updates_body_and_remaining_together() {
+    let mut body = b"a".to_vec();
+    assert_eq!(chunk_data::consume(&mut body, 0, b'x'), None);
+    assert_eq!(body.as_slice(), b"a");
+    for (left, next) in [(1, 0), (2, 1), (usize::MAX, usize::MAX - 1)] {
+        let mut body = b"a".to_vec();
+        assert_eq!(chunk_data::consume(&mut body, left, b'x'), Some(next));
+        assert_eq!(body.as_slice(), b"ax");
+    }
+}
+
+#[test]
 fn chunk_sizes_and_delimiters_are_strict() {
     let malformed: &[&[u8]] = &[b"+1\r\n", b"-1\r\n", b"0x1\r\n", b" 1\r\n", b"1 \r\n",
         b"\r\n", b"1\n", b"1\rx", b"1;\r\n", b"1;a= \r\n", b"1;a \r\n", b"1;a=bad/value\r\n",
@@ -932,6 +990,9 @@ fn chunk_sizes_and_delimiters_are_strict() {
     for &wire in oversized {
         assert!(matches!(decode_chunks(wire, 2), Err(ChunkError::TooLarge)));
     }
+    assert!(matches!(decode_chunks(b"Ff;tag=ok\r\n", 2), Err(ChunkError::TooLarge)));
+    assert!(matches!(decode_chunks(b"Ffg\r\n", 2), Err(ChunkError::Malformed)));
+    assert!(matches!(decode_chunks(b"Ff;tag=\r\n", 2), Err(ChunkError::Malformed)));
     let mut full = b"10000\r\n".to_vec();
     let end = full.len() + BODY_LIMIT;
     full.resize(end, b'x');
@@ -1002,6 +1063,19 @@ fn rejected_fields_and_framing() {
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nHost:a\r\nHost:b\r\n\r\n"), Progress::Reject(_)));
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nContent-Length:\t000 \r\n\r\n"),
         Progress::Complete(Version::V10, _)));
+}
+
+#[test]
+fn content_length_step_checks_syntax_even_after_the_limit() {
+    use crate::content_length::step;
+    assert_eq!(step(0, b'0'), Some(0));
+    assert_eq!(step(6553, b'6'), Some(65536));
+    assert_eq!(step(65536, b'9'), Some(655369));
+    assert_eq!(step(65537, b'0'), Some(65537));
+    assert_eq!(step(usize::MAX, b'9'), Some(usize::MAX));
+    assert_eq!(step(0, b'/'), None);
+    assert_eq!(step(65537, b':'), None);
+    assert_eq!(step(usize::MAX, 255), None);
 }
 
 #[test]
@@ -1116,6 +1190,64 @@ fn fixed_response_bytes() {
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nOK\n");
     assert_eq!(response(None).unwrap().as_slice(),
         b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n");
+}
+
+#[test]
+fn application_statuses_have_exact_status_lines() {
+    let cases: [(Status, &[u8]); 11] = [
+        (Status::Ok, b"200 OK"), (Status::Created, b"201 Created"), (Status::Accepted, b"202 Accepted"),
+        (Status::BadRequest, b"400 Bad Request"), (Status::Unauthorized, b"401 Unauthorized"),
+        (Status::Forbidden, b"403 Forbidden"), (Status::NotFound, b"404 Not Found"), (Status::Conflict, b"409 Conflict"),
+        (Status::UnprocessableContent, b"422 Unprocessable Content"),
+        (Status::TooManyRequests, b"429 Too Many Requests"), (Status::ServiceUnavailable, b"503 Service Unavailable"),
+    ];
+    for (status, line) in cases {
+        let r = Response::new(status, b"x".to_vec()).unwrap();
+        let mut expected = b"HTTP/1.1 ".to_vec();
+        expected.extend_from_slice(line);
+        expected.extend_from_slice(b"\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
+        assert_eq!(handler_response(Version::V11, &r, b"GET", false).unwrap(), expected);
+        let mut head = b"HTTP/1.1 ".to_vec();
+        head.extend_from_slice(line);
+        head.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+        assert_eq!(handler_response(Version::V11, &r, b"HEAD", false).unwrap(), head);
+    }
+    let created = Response::json(Status::Created, b"{\"id\":1}".to_vec()).unwrap();
+    assert_eq!(handler_response(Version::V10, &created, b"POST", false).unwrap().as_slice(),
+        b"HTTP/1.0 201 Created\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"id\":1}");
+    assert!(Response::new(Status::Created, vec![0; BODY_LIMIT]).is_some());
+    assert!(Response::new(Status::Created, vec![0; BODY_LIMIT + 1]).is_none());
+    let mut challenge = Response::new(Status::Unauthorized, Vec::new()).unwrap();
+    challenge.add_header(b"WWW-Authenticate", b"Bearer").unwrap();
+    assert_eq!(handler_response(Version::V11, &challenge, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n");
+}
+
+#[test]
+fn application_errors_have_fixed_redacted_wire_forms() {
+    let cases: [(ApplicationError, &[u8]); 8] = [
+        (ApplicationError::BadRequest, b"400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n"),
+        (ApplicationError::Forbidden, b"403 Forbidden\r\nConnection: close\r\nContent-Length: 10\r\n\r\nForbidden\n"),
+        (ApplicationError::NotFound, b"404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n"),
+        (ApplicationError::Conflict, b"409 Conflict\r\nConnection: close\r\nContent-Length: 9\r\n\r\nConflict\n"),
+        (ApplicationError::UnprocessableContent,
+            b"422 Unprocessable Content\r\nConnection: close\r\nContent-Length: 22\r\n\r\nUnprocessable Content\n"),
+        (ApplicationError::TooManyRequests,
+            b"429 Too Many Requests\r\nConnection: close\r\nContent-Length: 18\r\n\r\nToo Many Requests\n"),
+        (ApplicationError::Internal,
+            b"500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n"),
+        (ApplicationError::ServiceUnavailable,
+            b"503 Service Unavailable\r\nConnection: close\r\nContent-Length: 20\r\n\r\nService Unavailable\n"),
+    ];
+    for (error, tail) in cases {
+        let mut expected = b"HTTP/1.1 ".to_vec();
+        expected.extend_from_slice(tail);
+        let draft = error_draft(&error);
+        assert_eq!(handler_response(Version::V11, &draft, b"GET", false).unwrap(), expected);
+        assert_eq!(application_error(Version::V11, error, false).unwrap(), expected);
+    }
+    let head = application_error(Version::V10, ApplicationError::Conflict, true).unwrap();
+    assert_eq!(head.as_slice(), b"HTTP/1.0 409 Conflict\r\nConnection: close\r\n\r\n");
 }
 
 #[test]
@@ -1296,6 +1428,20 @@ fn nosniff_requires_one_free_field_and_its_full_wire_size() {
         let mut request = Request::from_line(b"GET", path);
         assert!(matches!(router.dispatch(&mut request, BODY_LIMIT), Err(ApplicationError::Internal)));
     }
+}
+
+#[test]
+fn attachment_filename_and_body_bounds() {
+    let empty = Response::attachment(b"0", Vec::new()).unwrap();
+    assert_eq!(handler_response(Version::V11, &empty, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"0\"\r\nContent-Length: 0\r\n\r\n");
+    assert!(Response::attachment(b"Z9.a_B-c", vec![0xff; 65536]).is_ok());
+    assert!(Response::attachment(b"x", vec![0; 65537]).is_err());
+    assert!(Response::attachment(&vec![b'x'; 128], Vec::new()).is_ok());
+    assert!(Response::attachment(&vec![b'x'; 129], Vec::new()).is_err());
+    let invalid: &[&[u8]] = &[b"", b".name", b"_name", b"-name", b"a/b", b"a\\b", b"a b",
+        b"a\"", b"a;", b"a%20", b"a\r\nb", b"a\0", b"a\x7f", b"a\xff"];
+    for &name in invalid { assert!(Response::attachment(name, Vec::new()).is_err()); }
 }
 
 #[test]

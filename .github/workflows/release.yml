@@ -13,38 +13,10 @@ env:
   SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
-  changes:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      release: ${{ github.event_name != 'pull_request' && 'true' || steps.classify.outputs.release }}
-    steps:
-      - if: github.event_name == 'pull_request'
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ env.SOURCE_COMMIT }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Classify paths with the PR base policy
-        if: github.event_name == 'pull_request'
-        id: classify
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          loader=$(mktemp "$RUNNER_TEMP/ci-classifier-loader.XXXXXX")
-          if git show "$BASE_SHA:scripts/run-ci-classifier.sh" > "$loader" &&
-             bash "$loader" "$BASE_SHA" "$HEAD_SHA"; then
-            exit 0
-          fi
-          echo "::warning::PR base classification is unavailable or invalid; running all expensive checks."
-          printf '%s\n' exchange=true consumer=true baseline=true release=true >> "$GITHUB_OUTPUT"
-
   package:
-    needs: changes
     if: >-
       always() && !cancelled() && (
-        (github.event_name == 'pull_request' && needs.changes.outputs.release != 'false') ||
+        github.event_name == 'pull_request' ||
         (github.ref == 'refs/tags/v0.1.0' &&
          (github.event_name == 'workflow_dispatch' ||
           (github.event.created && !github.event.deleted && !github.event.forced)))
@@ -161,7 +133,7 @@ jobs:
           test -f bazel-bin/consumer
           test -x bazel-bin/consumer
           bazel test "${options[@]}" --test_output=errors //:routing_loopback_test //:group_example_test //:health_example_test //:form_example_test //:standalone_server_test //:context_loopback_test //:context_panic_test
-          bazel test "${options[@]}" --test_output=errors //:app_loopback_test //:nosniff_example_test
+          bazel test "${options[@]}" --test_output=errors //:app_loopback_test //:nosniff_example_test //:in_process_test //:attachment_example_test
           bazel build "${options[@]}" //:app_example //:app_concurrent_example
           timeout 20s python3 -I check-app-example.py
 
