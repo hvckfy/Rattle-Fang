@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues, Response, RouteGroup, Router, Server, ServerConfig};
+use fang::{App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues, Response, RouteGroup, Router, Server, ServerConfig,
+    Status};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -227,9 +228,71 @@ fn concurrent_app() -> io::Result<()> {
     App::new().run_concurrent_on("127.0.0.1:0", &stop, limits())
 }
 
+fn created(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::json(Status::Created, b"{\"id\":7}".to_vec()).map_err(|_| ApplicationError::Internal)
+}
+
+fn accepted(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::new(Status::Accepted, Vec::new()).ok_or(ApplicationError::Internal)
+}
+
+fn challenge(_: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    let mut response = Response::new(Status::Unauthorized, Vec::new()).ok_or(ApplicationError::Internal)?;
+    response.add_header(b"WWW-Authenticate", b"Bearer").map_err(|_| ApplicationError::Internal)?;
+    Ok(Some(response))
+}
+
+fn protected(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    panic!("an early 401 must skip the handler")
+}
+
+fn failure(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let kind = req.param(b"kind").unwrap();
+    Err(if kind == b"forbidden" { ApplicationError::Forbidden }
+        else if kind == b"conflict" { ApplicationError::Conflict }
+        else if kind == b"invalid" { ApplicationError::UnprocessableContent }
+        else if kind == b"limited" { ApplicationError::TooManyRequests }
+        else if kind == b"unavailable" { ApplicationError::ServiceUnavailable }
+        else { ApplicationError::Internal })
+}
+
+fn status_cases() -> io::Result<()> {
+    let mut app = App::new();
+    app.post(b"/items", created)?;
+    app.get(b"/accepted", accepted)?;
+    let private = RouteGroup::new(b"/private", &[]).unwrap()
+        .with_layers(&[ContextLayer { pre: Some(challenge), post: None }]);
+    app.route_in(&private, b"GET", b"/data", protected)?;
+    app.get(b"/fail/:kind", failure)?;
+    let router = app.into_router()?;
+    check(&router, b"POST /items HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 201 Created\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"id\":7}")?;
+    check(&router, b"GET /accepted HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
+    check(&router, b"GET /private/data HTTP/1.0\r\n\r\n",
+        b"HTTP/1.0 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n")?;
+    let errors: &[(&[u8], &[u8])] = &[
+        (b"forbidden", b"403 Forbidden\r\nConnection: close\r\nContent-Length: 10\r\n\r\nForbidden\n"),
+        (b"conflict", b"409 Conflict\r\nConnection: close\r\nContent-Length: 9\r\n\r\nConflict\n"),
+        (b"invalid", b"422 Unprocessable Content\r\nConnection: close\r\nContent-Length: 22\r\n\r\nUnprocessable Content\n"),
+        (b"limited", b"429 Too Many Requests\r\nConnection: close\r\nContent-Length: 18\r\n\r\nToo Many Requests\n"),
+        (b"unavailable", b"503 Service Unavailable\r\nConnection: close\r\nContent-Length: 20\r\n\r\nService Unavailable\n"),
+    ];
+    for &(kind, tail) in errors {
+        let mut input = b"GET /fail/".to_vec();
+        input.extend_from_slice(kind);
+        input.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\nX-Secret: private\r\n\r\n");
+        let mut expected = b"HTTP/1.1 ".to_vec();
+        expected.extend_from_slice(tail);
+        check(&router, &input, &expected)?;
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     concurrent_app()?;
     serial_health()?;
+    status_cases()?;
     let mut app = App::new();
     app.get(b"/get", handler)?;
     app.post(b"/post", handler)?;

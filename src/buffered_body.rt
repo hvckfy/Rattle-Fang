@@ -1,0 +1,29 @@
+#![dialect(Rattle)]
+
+#[total]
+pub(crate) fn copy_buffered(bytes: &[u8], next: &mut usize, end: usize, dst: &mut [u8]) -> Option<usize>
+    ensures {
+        let valid = cond (leb next.old end) (leb end (length bytes.now)) false in
+        let k = min (end - next.old) (length dst.old) in
+        let buffered = take end bytes.now in
+        let available = drop next.old buffered in
+        cond valid
+            ((result ≡ Some k) × (next.new ≡ next.old + k)
+                × (dst.new ≡ take k available ++ drop k dst.old)
+                × (available ≡ take k available ++ drop next.new buffered))
+            ((result ≡ None) × (next.new ≡ next.old) × (dst.new ≡ dst.old))
+    }
+{
+    let start = *next;
+    if start > end { return None; }
+    if end > bytes.len() { return None; }
+    let available = end - start;
+    let count = if available < dst.len() { available } else { dst.len() };
+    let (buffered, _) = bytes.split_at(end);
+    let (_, window) = buffered.split_at(start);
+    let (source, _) = window.split_at(count);
+    let (target, _) = dst.split_at_mut(count);
+    target.copy_from_slice(source);
+    *next = start + count;
+    Some(count)
+}

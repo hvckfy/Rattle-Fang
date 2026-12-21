@@ -3,8 +3,29 @@ use std::any::Any;
 const SLOT_LIMIT: usize = 32;
 
 /// Recoverable application failures with fixed, payload-free wire representations.
+///
+/// There is no `Unauthorized` class: HTTP requires a 401 to carry a
+/// `WWW-Authenticate` challenge, which a fixed template cannot choose. Return an
+/// early `Status::Unauthorized` response with the application's challenge instead.
 #[derive(Debug)]
-pub enum ApplicationError { BadRequest, NotFound, Internal }
+pub enum ApplicationError {
+    /// Fixed `400 Bad Request`.
+    BadRequest,
+    /// Fixed `403 Forbidden`.
+    Forbidden,
+    /// Fixed `404 Not Found`. A callback error, not a route miss.
+    NotFound,
+    /// Fixed `409 Conflict`.
+    Conflict,
+    /// Fixed `422 Unprocessable Content` for well-formed input that fails validation.
+    UnprocessableContent,
+    /// Fixed `429 Too Many Requests`, without `Retry-After`.
+    TooManyRequests,
+    /// Fixed `500 Internal Server Error`.
+    Internal,
+    /// Fixed `503 Service Unavailable`, without `Retry-After`.
+    ServiceUnavailable,
+}
 
 #[derive(Debug)]
 pub enum RequestValuesError { Full }
