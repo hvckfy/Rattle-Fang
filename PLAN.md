@@ -4,6 +4,8 @@ This is the canonical roadmap for Fang. See [Status](docs/STATUS.md) for what ex
 
 ## Task status
 
+Use [GitHub Issues](https://github.com/hvckfy/Rattle-Fang/issues) to see who is working on each part of a roadmap item. [Claim a task](CONTRIBUTING.md#claim-a-task) before implementation. Closing one issue only completes the scope described in that issue.
+
 Each task has a stable ID. Keep unfinished requirements in this plan and leave tasks unchecked until Done. Use Planned for work not started, In progress for active work, Blocked when a specific missing prerequisite prevents the next necessary action, and Unsupported only when pinned upstream evidence establishes a technical limitation. Record the evidence and exact blocker, and continue independent work. Mark a task Done only when its acceptance criteria, required implementation, tests, and documentation are complete, and any remote Linux CI checks required by that task have passed.
 
 ## MVP

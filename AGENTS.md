@@ -78,6 +78,7 @@ These rules apply to everyone and every tool working in this repository.
 
 ## 13. Workflow and review
 
+- Before editing or delegating, [claim a task](CONTRIBUTING.md#claim-a-task). Search issues and PRs for overlapping work, including work under the same account. If the task is taken, coordinate or pick another unclaimed task within scope. Reuse the parent issue for subtasks. Link it in the PR and verify its status after merge.
 - Inspect project instructions, relevant files, and checks. Verify upstream Rattle assumptions before relying on them.
 - Ask before major architecture changes, new dependencies, scope expansion, or license changes. Implement only the agreed scope and assess how it affects architecture and the public API.
 - Follow the [contribution workflow](CONTRIBUTING.md). Review the complete diff for correctness, architecture, public API, errors, resource ownership, concurrency, security, test quality, documentation, dependencies, and performance.

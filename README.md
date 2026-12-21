@@ -45,6 +45,8 @@ fn main() -> io::Result<()> {
 
 ## Development and license
 
+Want to contribute? [Check open issues](https://github.com/hvckfy/Rattle-Fang/issues) and [claim a task](CONTRIBUTING.md#claim-a-task) before starting. If your change has no issue yet, open one first.
+
 See the [project plan](PLAN.md) for the Gin-referenced feature matrix and sequenced roadmap, the [documentation index](docs/README.md) for current guides, and [CONTRIBUTING](CONTRIBUTING.md) for the hosted verification workflow.
 
 Fang is licensed under [Apache License 2.0](LICENSE). The planned `v0.1.0` source release is not published; its hosted reproduction checks and required tag-protection prerequisite are tracked under FANG-010.
