@@ -1,0 +1,2 @@
+# Select the upstream-pinned nightly foreign-image toolchain.
+build --@rules_rust//rust/toolchain/channel=nightly

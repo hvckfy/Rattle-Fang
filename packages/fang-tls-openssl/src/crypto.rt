@@ -50,3 +50,6 @@ pub fn random_fill(output: &mut [u8]) -> io::Result<()> {
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.len() <= MAX_BYTES && ffi::fang_crypto_constant_time_eq(a, b)
 }
+
+/// Wipe the supplied caller-owned buffer. Does not erase copies elsewhere.
+pub fn cleanse(data: &mut [u8]) { ffi::fang_crypto_cleanse(data); }

@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang_tls_openssl::{constant_time_eq, hmac_sha256, pbkdf2_sha256, random_fill, sha256, TlsStream};
+use fang_tls_openssl::{cleanse, constant_time_eq, hmac_sha256, pbkdf2_sha256, random_fill, sha256, TlsStream};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
@@ -27,6 +27,10 @@ fn crypto() -> io::Result<()> {
     let mut random = [0; 32];
     random_fill(&mut random)?;
     random_fill(&mut [])?;
+    let mut secret = [0x61; 32];
+    cleanse(&mut secret);
+    assert_eq!(secret, [0; 32]);
+    cleanse(&mut []);
     Ok(())
 }
 

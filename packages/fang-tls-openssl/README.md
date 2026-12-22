@@ -6,7 +6,7 @@
 
 Use the repository's pinned prebuilt Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1, and maintained Ubuntu 24.04 OpenSSL 3 system packages (Apache-2.0). The independent hosted workflow invokes [the pinned package installer](ci/install-openssl.sh), which selects the exact security-maintained distribution package and records it in the job log. Do not select an arbitrary OpenSSL installation or downgrade to an older system version. The foreign image's Rust compiler and toolchain are pinned to Rattle's own toolchain configuration; the C shim is built separately.
 
-Build the library in this module using `bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:fang_tls_openssl`. An optional downstream Bazel module can depend on `fang_tls_openssl` at a reviewed commit using a source override with `strip_prefix = "packages/fang-tls-openssl"` (or a local source override during development). Declare the same pinned Rattle toolchain and foreign-image tooling in the consumer root; the module is not published to a registry.
+Build the library in this module using `bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:fang_tls_openssl`. An optional downstream Bazel module can depend on `fang_tls_openssl` at a reviewed commit using a source override with `strip_prefix = "packages/fang-tls-openssl"` (or a local source override during development). Declare the same pinned Rattle toolchain and foreign-image tooling in the consumer root; select the nightly channel with `build --@rules_rust//rust/toolchain/channel=nightly` in the consumer root's .bazelrc. The module is not published to a registry.
 
 A consumer target that links TLS must use `cc_deps = []` and name the imported contracts, `axioms = ["fang_tls_openssl::ffi::*"]`; it should set a sufficient foreign stack and `fallback = False` for the conditional verdict. A normal native driver does not add these attributes or this dependency.
 
@@ -20,7 +20,7 @@ Use `read_with_timeout(&mut self, &mut [u8], Duration)` and `write_with_timeout(
 
 ## Cryptographic primitives
 
-The optional package exposes SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA256 (32-byte output), secure random filling, and equal-length constant-time comparison through OpenSSL. Inputs and random output are bounded to 1 MiB, PBKDF2 to 1..=1,000,000 iterations. Protocol code must enforce its own iteration floor, validate peer data, avoid logging secrets and manage credential memory appropriately. Length equality is public, and no secret storage or automatic wiping of caller buffers is promised.
+The optional package exposes SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA256 (32-byte output), secure random filling, and equal-length constant-time comparison through OpenSSL. Inputs and random output are bounded to 1 MiB, PBKDF2 to 1..=1,000,000 iterations. Protocol code must enforce its own iteration floor, validate peer data, avoid logging secrets and manage credential memory appropriately. Length equality is public. `cleanse(&mut [u8])` delegates to OpenSSL to wipe the supplied buffer only; it cannot erase other copies or guarantee complete credential erasure. No automatic wiping of caller buffers is promised.
 
 ## Proof boundary
 

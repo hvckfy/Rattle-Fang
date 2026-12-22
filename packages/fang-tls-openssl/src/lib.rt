@@ -4,7 +4,7 @@
 
 mod ffi;
 pub mod crypto;
-pub use crypto::{constant_time_eq, hmac_sha256, pbkdf2_sha256, random_fill, sha256};
+pub use crypto::{cleanse, constant_time_eq, hmac_sha256, pbkdf2_sha256, random_fill, sha256};
 
 use std::io;
 use std::net::{SocketAddr, TcpStream};

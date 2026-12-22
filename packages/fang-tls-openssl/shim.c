@@ -364,3 +364,7 @@ bool fang_crypto_constant_time_eq(const uint8_t *a, size_t a_len, const uint8_t 
     if (a_len != b_len || a_len > MAX_BYTES) return false;
     return !a_len || CRYPTO_memcmp(a, b, a_len) == 0;
 }
+
+void fang_crypto_cleanse(uint8_t *data, size_t len) {
+    if (len) OPENSSL_cleanse(data, len);
+}
