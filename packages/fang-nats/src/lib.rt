@@ -1,0 +1,4 @@
+#![dialect(Rust)]
+
+mod protocol;
+pub use crate::protocol::{Error, Message, Frame, decode, publish_frame, MAX_PAYLOAD_BYTES, MAX_HEADER_BYTES, MAX_LINE_BYTES, MAX_SUBJECT_BYTES};
