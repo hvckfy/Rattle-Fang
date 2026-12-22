@@ -5,6 +5,7 @@ use crate::protocol::{Control, body, control, publish_frame, subject_valid};
 use crate::info::{parse_info, quote};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const MAX_SUBSCRIPTIONS: usize = 32;
@@ -12,6 +13,10 @@ pub const MAX_QUEUED_MESSAGES: usize = 64;
 pub const MAX_QUEUED_BYTES: usize = 4 * MAX_PAYLOAD_BYTES;
 const MAX_CREDENTIAL_BYTES: usize = 128;
 const BUFFER_BYTES: usize = 8192;
+
+// A process-wide monotonically increasing identity prevents stale or foreign
+// subscription tokens from naming a fresh session's reused wire SID.
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 pub enum Credentials {
     UserPassword(Vec<u8>, Vec<u8>),
@@ -120,6 +125,18 @@ fn remaining(until: Instant) -> Result<Duration, Error> {
     Ok(left)
 }
 
+fn session_identity(until: Instant) -> Result<u64, Error> {
+    let mut current = NEXT_SESSION.load(Ordering::Relaxed);
+    loop {
+        remaining(until)?;
+        let next = current.checked_add(1).ok_or(Error::Limit)?;
+        match NEXT_SESSION.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(current),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 struct Wire<T: Transport> {
     stream: T,
     buffer: [u8; BUFFER_BYTES],
@@ -187,10 +204,14 @@ impl<T: Transport> Wire<T> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Subscription(u64);
+pub struct Subscription {
+    session: u64,
+    sid: u64,
+}
 
 struct Session<T: Transport> {
     wire: Wire<T>,
+    identity: u64,
     secure: bool,
     max_payload: usize,
     headers: bool,
@@ -219,7 +240,8 @@ impl<T: Transport> Session<T> {
         if let Some(credentials) = &options.credentials { credentials.append(&mut connect)?; }
         connect.extend_from_slice(b"}\r\nPING\r\n");
         wire.send(&connect, until)?;
-        let mut session = Self { wire, secure, max_payload, headers, next_sid: 1, subscriptions: Vec::new(), queue: Vec::new(), queued_bytes: 0 };
+        let identity = session_identity(until)?;
+        let mut session = Self { wire, identity, secure, max_payload, headers, next_sid: 1, subscriptions: Vec::new(), queue: Vec::new(), queued_bytes: 0 };
         loop {
             match session.wire.frame(until)? {
                 Frame::Pong => return Ok(session),
@@ -230,6 +252,7 @@ impl<T: Transport> Session<T> {
     }
 
     fn owns(&self, subscription: Subscription) -> bool {
+        if subscription.session != self.identity { return false; }
         for token in &self.subscriptions {
             if *token == subscription { return true; }
         }
@@ -253,7 +276,7 @@ impl<T: Transport> Session<T> {
                 }
             }
             Frame::Message(message) => {
-                if !self.owns(Subscription(message.sid)) { return Err(Error::Protocol); }
+                if !self.owns(Subscription { session: self.identity, sid: message.sid }) { return Err(Error::Protocol); }
                 let storage = message_size(&message);
                 if self.queue.len() == MAX_QUEUED_MESSAGES || storage > MAX_QUEUED_BYTES-self.queued_bytes {
                     return Err(Error::Backpressure);
@@ -288,7 +311,7 @@ impl<T: Transport> Session<T> {
         command.extend_from_slice(sid.to_string().as_bytes());
         command.extend_from_slice(b"\r\n");
         self.wire.send(&command, until)?;
-        let token = Subscription(sid);
+        let token = Subscription { session: self.identity, sid };
         self.subscriptions.push(token);
         self.flush(until)?;
         Ok(token)
@@ -302,7 +325,7 @@ impl<T: Transport> Session<T> {
         }
         i = 0;
         while i < self.queue.len() {
-            if self.queue[i].sid == token.0 {
+            if self.queue[i].sid == token.sid {
                 let message = self.queue.remove(i);
                 self.queued_bytes -= message_size(&message);
             } else { i += 1; }
@@ -311,7 +334,7 @@ impl<T: Transport> Session<T> {
 
     fn unsubscribe(&mut self, token: Subscription, until: Instant) -> Result<(), Error> {
         let mut command = b"UNSUB ".to_vec();
-        command.extend_from_slice(token.0.to_string().as_bytes());
+        command.extend_from_slice(token.sid.to_string().as_bytes());
         command.extend_from_slice(b"\r\n");
         self.wire.send(&command, until)?;
         self.flush(until)?;
@@ -323,7 +346,7 @@ impl<T: Transport> Session<T> {
         loop {
             let mut i = 0;
             while i < self.queue.len() {
-                if self.queue[i].sid == token.0 {
+                if self.queue[i].sid == token.sid {
                     remaining(until)?;
                     let message = self.queue.remove(i);
                     self.queued_bytes -= message_size(&message);
@@ -340,7 +363,7 @@ impl<T: Transport> Session<T> {
         let command = publish_frame(subject, Some(inbox), payload)?;
         let token = self.subscribe(inbox, None, until)?;
         let mut unsub = b"UNSUB ".to_vec();
-        unsub.extend_from_slice(token.0.to_string().as_bytes());
+        unsub.extend_from_slice(token.sid.to_string().as_bytes());
         unsub.extend_from_slice(b" 1\r\n");
         self.wire.send(&unsub, until)?;
         self.wire.send(&command, until)?;
@@ -501,4 +524,45 @@ impl<T: Transport> Connection<T> {
         };
         self.finish(result)
     }
+}
+
+#[test]
+fn secure_connector_contract_without_real_tls() {
+    struct MockTransport {
+        received: Vec<u8>,
+        position: usize,
+        written: Vec<u8>,
+    }
+    impl Transport for MockTransport {
+        fn read_with_timeout(&mut self, out: &mut [u8], _timeout: Duration) -> Result<usize, Error> {
+            let count = out.len().min(self.received.len()-self.position);
+            out[..count].copy_from_slice(&self.received[self.position..self.position+count]);
+            self.position += count;
+            Ok(count)
+        }
+        fn write_with_timeout(&mut self, bytes: &[u8], _timeout: Duration) -> Result<usize, Error> {
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+    struct MockConnector(bool);
+    impl SecureConnector<MockTransport> for MockConnector {
+        fn open(&self, _timeout: Duration) -> Result<MockTransport, Error> {
+            if !self.0 { return Err(Error::Transport); }
+            Ok(MockTransport {
+                received: b"INFO {\"max_payload\":1024,\"tls_required\":true,\"auth_required\":true} \r\nPONG\r\n".to_vec(),
+                position: 0,
+                written: Vec::new(),
+            })
+        }
+    }
+    let opts = Options::new(Duration::from_secs(3)).unwrap()
+        .with_credentials(Credentials::token(b"a\\\"b").unwrap());
+    // An authenticated connector failure is returned directly: there is no
+    // alternate TCP-open path and no CONNECT is sent to a failed transport.
+    assert!(matches!(Connection::connect_secure(&MockConnector(false), &opts), Err(Error::Transport)));
+    let client = Connection::connect_secure(&MockConnector(true), &opts).unwrap();
+    let session = client.session.unwrap();
+    assert_eq!(session.wire.stream.written.as_slice(),
+        b"CONNECT {\"verbose\":false,\"pedantic\":true,\"lang\":\"rattle\",\"version\":\"0.1.0\",\"protocol\":1,\"tls_required\":true,\"auth_token\":\"a\\\\\\\"b\"}\r\nPING\r\n");
 }

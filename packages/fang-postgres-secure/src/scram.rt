@@ -1,0 +1,296 @@
+use fang_postgres::{AuthResponse, Authenticator, Error};
+use fang_tls_openssl::{cleanse, constant_time_eq, hmac_sha256, pbkdf2_sha256, random_fill, sha256};
+
+const MECHANISM: &[u8] = b"SCRAM-SHA-256";
+const MAX_NONCE: usize = 256;
+const MAX_CHALLENGE: usize = 1024;
+const MAX_SALT: usize = 64;
+const MIN_ITERATIONS: u32 = 4096;
+const MAX_ITERATIONS: u32 = 200000;
+const MAX_PASSWORD: usize = 1024;
+const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn validate_credentials(user: &str, password: &[u8]) -> Result<(), Error> {
+    if user.is_empty() || user.len() > 63 || password.is_empty() || password.len() > MAX_PASSWORD {
+        return Err(Error::InvalidInput);
+    }
+    // This subset avoids silently applying an incomplete SASLprep algorithm.
+    // Printable ASCII is unchanged by normalization. No password is logged.
+    for b in user.as_bytes() { if *b < 0x21 || *b > 0x7e { return Err(Error::InvalidInput); } }
+    for b in password { if *b < 0x20 || *b > 0x7e { return Err(Error::InvalidInput); } }
+    Ok(())
+}
+
+fn encode64(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let a = bytes[i] as usize;
+        let b = if i + 1 < bytes.len() { bytes[i + 1] as usize } else { 0 };
+        let c = if i + 2 < bytes.len() { bytes[i + 2] as usize } else { 0 };
+        out.push(BASE64[a >> 2]);
+        out.push(BASE64[((a & 3) << 4) | (b >> 4)]);
+        out.push(if i + 1 < bytes.len() { BASE64[((b & 15) << 2) | (c >> 6)] } else { b'=' });
+        out.push(if i + 2 < bytes.len() { BASE64[c & 63] } else { b'=' });
+        i += 3;
+    }
+    out
+}
+
+fn digit64(b: u8) -> Result<u8, Error> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(Error::AuthenticationFailed),
+    }
+}
+
+/// Strict padded RFC 4648 base64 for authentication messages. Reject noncanonical
+/// trailing bits, whitespace, padding before the last group and oversized values.
+fn decode64(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    if bytes.is_empty() || bytes.len() > MAX_CHALLENGE || bytes.len() % 4 != 0 {
+        return Err(Error::AuthenticationFailed);
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let a = digit64(bytes[i])?;
+        let b = digit64(bytes[i + 1])?;
+        let last = i + 4 == bytes.len();
+        if out.len() == limit { return Err(Error::Limit); }
+        out.push((a << 2) | (b >> 4));
+        if bytes[i + 2] == b'=' {
+            if !last || bytes[i + 3] != b'=' || b & 15 != 0 { return Err(Error::AuthenticationFailed); }
+        } else {
+            let c = digit64(bytes[i + 2])?;
+            if out.len() == limit { return Err(Error::Limit); }
+            out.push((b << 4) | (c >> 2));
+            if bytes[i + 3] == b'=' {
+                if !last || c & 3 != 0 { return Err(Error::AuthenticationFailed); }
+            } else {
+                let d = digit64(bytes[i + 3])?;
+                if out.len() == limit { return Err(Error::Limit); }
+                out.push((c << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+fn nonce_valid(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_NONCE { return false; }
+    for b in bytes { if *b < 0x21 || *b > 0x7e || *b == b',' { return false; } }
+    true
+}
+
+fn first_bare(user: &str, nonce: &[u8]) -> Vec<u8> {
+    let mut out = b"n=".to_vec();
+    for b in user.as_bytes() {
+        match *b {
+            b',' => out.extend_from_slice(b"=2C"),
+            b'=' => out.extend_from_slice(b"=3D"),
+            c => out.push(c),
+        }
+    }
+    out.extend_from_slice(b",r=");
+    out.extend_from_slice(nonce);
+    out
+}
+
+fn mechanism_offered(mut bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() > MAX_CHALLENGE { return Err(Error::Limit); }
+    let mut found = false;
+    loop {
+        let mut n = 0;
+        while n < bytes.len() && bytes[n] != 0 { n += 1; }
+        if n == bytes.len() { return Err(Error::Protocol); }
+        if n == 0 {
+            if bytes.len() != 1 { return Err(Error::Protocol); }
+            return if found { Ok(()) } else { Err(Error::AuthenticationRequired) };
+        }
+        if &bytes[..n] == MECHANISM {
+            if found { return Err(Error::Protocol); }
+            found = true;
+        }
+        bytes = &bytes[n + 1..];
+    }
+}
+
+fn attribute<'a>(part: &'a [u8], name: u8) -> Result<&'a [u8], Error> {
+    if part.len() < 3 || part[0] != name || part[1] != b'=' { return Err(Error::AuthenticationFailed); }
+    Ok(&part[2..])
+}
+
+fn iterations(bytes: &[u8]) -> Result<u32, Error> {
+    let mut number: u32 = 0;
+    if bytes.is_empty() || bytes[0] == b'0' || bytes.len() > 6 { return Err(Error::AuthenticationFailed); }
+    for b in bytes {
+        if !b.is_ascii_digit() { return Err(Error::AuthenticationFailed); }
+        number = number * 10 + (*b - b'0') as u32;
+        if number > MAX_ITERATIONS { return Err(Error::Limit); }
+    }
+    if number < MIN_ITERATIONS { return Err(Error::AuthenticationFailed); }
+    Ok(number)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage { Initial, ServerFirst, ServerFinal, AuthOk, Done }
+
+// Cleanse these owned buffers when leaving the exchange. This is best effort:
+// the compiler and foreign library can retain copies elsewhere.
+struct Secret32([u8; 32]);
+impl Drop for Secret32 {
+    fn drop(&mut self) { cleanse(&mut self.0); }
+}
+
+/// One SCRAM-SHA-256 exchange on an independently verified TLS transport.
+/// All cryptographic primitives come from the optional OpenSSL adapter.
+pub(crate) struct Scram<'a> {
+    stage: Stage,
+    password: &'a [u8],
+    nonce: Vec<u8>,
+    bare: Vec<u8>,
+    expected_server: [u8; 32],
+}
+
+impl<'a> Scram<'a> {
+    pub(crate) fn new(user: &str, password: &'a [u8]) -> Result<Self, Error> {
+        validate_credentials(user, password)?;
+        let mut nonce = [0; 24];
+        random_fill(&mut nonce).map_err(|_| Error::AuthenticationFailed)?;
+        Self::with_nonce(user, password, &encode64(&nonce))
+    }
+
+    fn with_nonce(user: &str, password: &'a [u8], nonce: &[u8]) -> Result<Self, Error> {
+        validate_credentials(user, password)?;
+        if nonce.len() < 16 || !nonce_valid(nonce) { return Err(Error::InvalidInput); }
+        Ok(Self {
+            stage: Stage::Initial, password, nonce: nonce.to_vec(), bare: first_bare(user, nonce),
+            expected_server: [0; 32],
+        })
+    }
+
+    fn initial(&mut self, mechanisms: &[u8]) -> Result<AuthResponse, Error> {
+        mechanism_offered(mechanisms)?;
+        let mut first = b"n,,".to_vec();
+        first.extend_from_slice(&self.bare);
+        let mut payload = MECHANISM.to_vec();
+        payload.push(0);
+        payload.extend_from_slice(&(first.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&first);
+        self.stage = Stage::ServerFirst;
+        Ok(AuthResponse::Reply(payload))
+    }
+
+    fn server_first(&mut self, bytes: &[u8]) -> Result<AuthResponse, Error> {
+        if bytes.len() > MAX_CHALLENGE { return Err(Error::Limit); }
+        let mut fields = bytes.split(|b| *b == b',');
+        let nonce = attribute(fields.next().ok_or(Error::AuthenticationFailed)?, b'r')?;
+        let salt = decode64(attribute(fields.next().ok_or(Error::AuthenticationFailed)?, b's')?, MAX_SALT)?;
+        let iterations = iterations(attribute(fields.next().ok_or(Error::AuthenticationFailed)?, b'i')?)?;
+        // No extensions are supported; reject a duplicate or mandatory extension.
+        if fields.next().is_some() || !nonce_valid(nonce) || nonce.len() <= self.nonce.len()
+            || !nonce.starts_with(&self.nonce) || salt.len() < 8 { return Err(Error::AuthenticationFailed); }
+
+        let mut final_bare = b"c=biws,r=".to_vec();
+        final_bare.extend_from_slice(nonce);
+        let mut message = self.bare.clone();
+        message.push(b',');
+        message.extend_from_slice(bytes);
+        message.push(b',');
+        message.extend_from_slice(&final_bare);
+
+        let salted = Secret32(pbkdf2_sha256(self.password, &salt, iterations).map_err(|_| Error::AuthenticationFailed)?);
+        let client_key = Secret32(hmac_sha256(&salted.0, b"Client Key").map_err(|_| Error::AuthenticationFailed)?);
+        let stored_key = Secret32(sha256(&client_key.0).map_err(|_| Error::AuthenticationFailed)?);
+        let signature = Secret32(hmac_sha256(&stored_key.0, &message).map_err(|_| Error::AuthenticationFailed)?);
+        let mut proof = [0; 32];
+        for i in 0..32 { proof[i] = client_key.0[i] ^ signature.0[i]; }
+        let server_key = Secret32(hmac_sha256(&salted.0, b"Server Key").map_err(|_| Error::AuthenticationFailed)?);
+        self.expected_server = hmac_sha256(&server_key.0, &message).map_err(|_| Error::AuthenticationFailed)?;
+
+        final_bare.extend_from_slice(b",p=");
+        final_bare.extend_from_slice(&encode64(&proof));
+        cleanse(&mut proof);
+        self.stage = Stage::ServerFinal;
+        Ok(AuthResponse::Reply(final_bare))
+    }
+
+    fn server_final(&mut self, bytes: &[u8]) -> Result<AuthResponse, Error> {
+        if bytes.len() > MAX_CHALLENGE { return Err(Error::Limit); }
+        let verifier = decode64(attribute(bytes, b'v')?, 32)?;
+        if !constant_time_eq(&verifier, &self.expected_server) { return Err(Error::AuthenticationFailed); }
+        self.stage = Stage::AuthOk;
+        Ok(AuthResponse::AwaitNext)
+    }
+}
+
+impl Drop for Scram<'_> {
+    fn drop(&mut self) { cleanse(&mut self.expected_server); }
+}
+
+impl Authenticator for Scram<'_> {
+    fn respond(&mut self, body: &[u8]) -> Result<AuthResponse, Error> {
+        if body.len() < 4 { return Err(Error::Protocol); }
+        let code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        match (self.stage, code) {
+            (Stage::Initial, 10) => self.initial(&body[4..]),
+            (Stage::ServerFirst, 11) => self.server_first(&body[4..]),
+            (Stage::ServerFinal, 12) => self.server_final(&body[4..]),
+            (Stage::AuthOk, 0) if body.len() == 4 => { self.stage = Stage::Done; Ok(AuthResponse::Complete) }
+            _ => Err(Error::AuthenticationFailed),
+        }
+    }
+}
+
+#[test]
+fn rfc7677_exchange() {
+    // Public protocol test vector; never used as production entropy.
+    let mut scram = Scram::with_nonce("user", b"pencil", b"rOprNGfwEbeRWgbNEkqO").unwrap();
+    let AuthResponse::Reply(initial) = scram.respond(b"\0\0\0\x0aSCRAM-SHA-256\0\0").unwrap()
+        else { panic!("expected initial response"); };
+    assert!(initial.ends_with(b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO"));
+    let AuthResponse::Reply(proof) = scram.respond(
+        b"\0\0\0\x0br=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096").unwrap()
+        else { panic!("expected client proof"); };
+    assert_eq!(proof, b"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+    assert!(matches!(scram.respond(b"\0\0\0\x0cv=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="),
+        Ok(AuthResponse::AwaitNext)));
+    assert!(matches!(scram.respond(b"\0\0\0\0"), Ok(AuthResponse::Complete)));
+    assert!(scram.respond(b"\0\0\0\0").is_err());
+}
+
+#[test]
+fn rejects_auth_downgrade_and_malformed_challenges() {
+    let mut scram = Scram::with_nonce("u", b"pw", b"1234567890123456").unwrap();
+    assert!(scram.respond(b"\0\0\0\0").is_err());
+    assert!(scram.respond(b"\0\0\0\x03").is_err());
+    assert!(scram.respond(b"\0\0\0\x0aSCRAM-SHA-256-PLUS\0\0").is_err());
+    assert!(scram.respond(b"\0\0\0\x0aSCRAM-SHA-256\0").is_err());
+    assert!(scram.respond(b"\0\0\0\x0aSCRAM-SHA-256\0\0").is_ok());
+    assert!(scram.respond(b"\0\0\0\x0br=wrongnonce1234567890,s=YWJjZGVmZ2g=,i=4096").is_err());
+    assert!(scram.respond(b"\0\0\0\x0br=1234567890123456extra,s=YWJjZGVmZ2g=,i=999999").is_err());
+    assert!(scram.respond(b"\0\0\0\x0br=1234567890123456extra,s=YWJjZGVmZ2g=,i=1").is_err());
+    assert!(scram.respond(b"\0\0\0\x0br=1234567890123456extra,s=YWJjZGVmZ2g=,i=4096,i=4096").is_err());
+    assert!(scram.respond(b"\0\0\0\x0br=1234567890123456extra,s=YWJjZGVmZ2g=,i=4096").is_ok());
+    assert!(scram.respond(b"\0\0\0\x0cv=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").is_err());
+    assert!(scram.respond(b"\0\0\0\0").is_err());
+}
+
+#[test]
+fn base64_padding_and_identity() {
+    assert_eq!(encode64(b"abc"), b"YWJj");
+    assert_eq!(decode64(b"YQ==", 1), Ok(b"a".to_vec()));
+    assert_eq!(decode64(b"YWI=", 2), Ok(b"ab".to_vec()));
+    assert!(decode64(b"YR==", 1).is_err());
+    assert!(decode64(b"YWJ=", 2).is_err());
+    assert!(decode64(b"YQ==YQ==", 2).is_err());
+    assert!(decode64(b"YWJj", 2).is_err());
+    assert!(decode64(b"YQ = ", 2).is_err());
+    assert_eq!(first_bare("a,b=c", b"nonce"), b"n=a=2Cb=3Dc,r=nonce");
+    assert!(validate_credentials("u", "é".as_bytes()).is_err());
+}

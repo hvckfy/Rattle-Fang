@@ -42,7 +42,7 @@ fn main() {
         b"{\"stream_name\":\"FANG_EVENTS\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\",\"ack_wait\":1000000000,\"max_ack_pending\":1}}").unwrap();
     assert!(created.status.is_none() && !created.payload.is_empty());
 
-    assert!(DurablePull::bind(&mut client, stream, b"missing", &next_inbox(&mut serial)).is_err());
+    assert!(matches!(DurablePull::bind(&mut client, stream, b"missing", &next_inbox(&mut serial)), Err(Error::Server)));
     let durable = DurablePull::bind(&mut client, stream, name, &next_inbox(&mut serial)).unwrap();
     assert!(durable.fetch(&mut client, &next_inbox(&mut serial)).unwrap().is_none());
     let published = client.request(b"events.fixture", &next_inbox(&mut serial), b"\x00\xff").unwrap();
@@ -75,6 +75,6 @@ fn main() {
     // acknowledging other workers' deliveries via AckAll.
     let _created = client.request(b"$JS.API.CONSUMER.CREATE.FANG_EVENTS.allack", &next_inbox(&mut serial),
         b"{\"stream_name\":\"FANG_EVENTS\",\"config\":{\"durable_name\":\"allack\",\"ack_policy\":\"all\"}}").unwrap();
-    assert!(DurablePull::bind(&mut client, stream, b"allack", &next_inbox(&mut serial)).is_err());
+    assert!(matches!(DurablePull::bind(&mut client, stream, b"allack", &next_inbox(&mut serial)), Err(Error::UnsupportedEndpoint)));
     println!("JetStream durable pull ACK/NAK and redelivery integration passed");
 }

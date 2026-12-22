@@ -12,12 +12,23 @@ fn main() {
     let password = std::env::var_bytes(b"FANG_NATS_TEST_PASSWORD").expect("missing fixture password");
     let address: SocketAddr = "127.0.0.1:14222".parse().unwrap();
     let opts = options(password, Duration::from_secs(3));
-    assert!(matches!(Client::connect(address, &options(b"wrong-fixture-password", Duration::from_secs(3))), Err(Error::Authentication)));
+    match Client::connect(address, &options(b"wrong-fixture-password", Duration::from_secs(3))) {
+        Err(error) => assert_eq!(error, Error::Authentication),
+        Ok(_) => panic!("Fixture accepted wrong credentials"),
+    }
     assert!(Client::connect(address, &Options::new(Duration::from_secs(3)).unwrap()).is_err());
     let mut publisher = Client::connect(address, &opts).unwrap();
     let mut subscriber = Client::connect(address, &opts).unwrap();
     let subscription = subscriber.subscribe(b"example.*", None).unwrap();
     let other = subscriber.subscribe(b"other", None).unwrap();
+    let publisher_token = publisher.subscribe(b"publisher.own", None).unwrap();
+    assert!(matches!(publisher.receive(subscription), Err(Error::InvalidInput)));
+    assert!(matches!(publisher.unsubscribe(subscription), Err(Error::InvalidInput)));
+    assert!(matches!(subscriber.receive(publisher_token), Err(Error::InvalidInput)));
+    publisher.publish(b"publisher.own", None, b"still-owned").unwrap();
+    publisher.flush().unwrap();
+    assert_eq!(publisher.receive(publisher_token).unwrap().payload.as_slice(), b"still-owned");
+    publisher.unsubscribe(publisher_token).unwrap();
     publisher.publish(b"example.one", Some(b"reply.subject"), b"\x00\r\n\xff").unwrap();
     publisher.publish(b"other", None, b"other").unwrap();
     publisher.flush().unwrap();
@@ -30,6 +41,15 @@ fn main() {
     subscriber.unsubscribe(subscription).unwrap();
     assert!(matches!(subscriber.receive(subscription), Err(Error::InvalidInput)));
     subscriber.unsubscribe(other).unwrap();
+    subscriber.close();
+    let mut subscriber = Client::connect(address, &opts).unwrap();
+    let current = subscriber.subscribe(b"current", None).unwrap();
+    assert!(matches!(subscriber.receive(subscription), Err(Error::InvalidInput)));
+    assert!(matches!(subscriber.unsubscribe(subscription), Err(Error::InvalidInput)));
+    publisher.publish(b"current", None, b"still-current").unwrap();
+    publisher.flush().unwrap();
+    assert_eq!(subscriber.receive(current).unwrap().payload.as_slice(), b"still-current");
+    subscriber.unsubscribe(current).unwrap();
 
     let mut responder = Client::connect(address, &opts).unwrap();
     let token = responder.subscribe(b"rpc.test", Some(b"workers")).unwrap();

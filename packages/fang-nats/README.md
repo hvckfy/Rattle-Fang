@@ -22,7 +22,7 @@ let message = client.receive(subscription)?;
 client.unsubscribe(subscription)?;
 ```
 
-Supply credential bytes through the application's secret management. See the [real backend integration](tests/backend.rt) for executable examples of independent publisher/subscriber connections, queue group, request/reply, and explicit reconnect. Use a fresh unique reply subject for each request; raw NATS subjects do not authenticate the publisher. Subscription tokens belong only to the client that returned them.
+Supply credential bytes through the application's secret management. See the [real backend integration](tests/backend.rt) for executable examples of independent publisher/subscriber connections, queue group, request/reply, and explicit reconnect. Use a fresh unique reply subject for each request; raw NATS subjects do not authenticate the publisher. Subscription tokens are bound to a non-reused connection identity within the process. A token from another client or a previously closed session is rejected even when the numeric wire SID matches.
 
 ## Semantics
 
@@ -37,8 +37,24 @@ Each operation uses an absolute monotonic deadline from 1 ns to 60 s; connect in
 - INFO metadata parser: at most 16 object/array levels, 1024 values; duplicate recognized keys and escaped top-level keys are rejected.
 - At most 32 subscriptions, 64 queued messages, and 4 MiB of queued subject/reply/header/payload bytes. Object overhead and one incoming transient frame are additional. A full queue closes the connection and returns explicit backpressure rather than allowing unbounded growth or silently dropping data.
 
-The hosted checks use the proof-enabled compiler's Rust dialect for memory safety, not a functional correctness proof of the NATS protocol. The hosted fixture starts a digest-pinned NATS 2.14.11 server with JetStream enabled and exercises Core NATS; no real user credentials or external services are used. At this development stage, wider server compatibility and JetStream behavior are not claimed.
+The hosted checks use the proof-enabled compiler's Rust dialect for memory safety, not a functional correctness proof of the NATS protocol. The hosted fixture starts a digest-pinned NATS 2.14.11 server with JetStream enabled and exercises Core NATS with independent username/password and token authentication fixtures; no real user credentials or external services are used. At this development stage, wider server compatibility, cluster/failover and exactly-once behavior are not claimed.
 
 The official [NATS client protocol](https://docs.nats.io/reference/protocols/client) and [JetStream API](https://docs.nats.io/reference/jetstream/api/) are the protocol references. The maintained [official Rust client](https://github.com/nats-io/nats.rs) targets Rust and has not been verified as a Rattle-compatible, proof-enabled module. No maintained Rattle-compatible NATS package was identified in the community registry. This package implements the wire protocol independently; it imports no existing client code.
 
-Planned authenticated TLS and JetStream durable pull consumers remain in [issue #265](https://github.com/hvckfy/Rattle-Fang/issues/265).
+## Durable JetStream pull consumers
+
+For a server-provisioned stream and durable consumer, use `DurablePull::bind` with the stream and consumer names and a fresh reply subject. Bind validates the server's bounded consumer-info JSON, exact names, durable configuration, pull rather than push delivery and explicit acknowledgement policy. Names are restricted to 64 ASCII alphanumeric, underscore or hyphen bytes. The adapter does not create, update or delete server resources; configure stream retention, ack wait, maximum outstanding acknowledgements and permissions on the server.
+
+```rust
+let durable = DurablePull::bind(&mut client, b"EVENTS", b"worker", inbox1)?;
+if let Some(delivery) = durable.fetch(&mut client, inbox2)? {
+    // Process the payload idempotently; keep application effects separate from ACK.
+    delivery.ack(&mut client, inbox3)?;
+}
+```
+
+Import `DurablePull` from `fang_nats`. Use a unique reply subject for each request and permission-isolate it from unrelated publishers. Fetch requests one currently available message (`batch: 1`, `no_wait: true`), so no pending pull is retained when the server has no message. Empty status 404 returns `None`; other status errors are not silently ignored. The client validates the returned acknowledgement subject's stream/consumer and bounded numerical metadata. ACK consumes the delivery handle and waits for an explicit server acknowledgement response. NAK consumes it, requests redelivery and flushes under one absolute deadline; PONG is not confirmation of durable state. An acknowledgment timeout may mean that the server processed it but the confirmation was lost. Dropping a delivery or disconnecting does not acknowledge it. The server may redeliver according to its configured policy; applications must be idempotent. No exactly-once guarantee, automatic replay, background pull, batch fetch, stream administration or JetStream publish-ack abstraction is claimed.
+
+The [JetStream fixture](tests/jetstream.rt) provisions an isolated stream and explicit-ACK durable consumer, verifies NAK/redelivery, failed ACK on a closed client, reconnect/redelivery, confirmed ACK and no further delivery, and rejects non-explicit consumer policy. The fixture uses the same pinned service and bounded proof-enabled client.
+
+Planned authenticated TLS remains in [issue #265](https://github.com/hvckfy/Rattle-Fang/issues/265).
