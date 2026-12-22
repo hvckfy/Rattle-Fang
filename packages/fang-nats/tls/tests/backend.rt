@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang_nats::{Client, Credentials, Error, Options};
+use fang_nats::{Client, Credentials, DurablePull, Error, Options};
 use fang_nats_tls::TlsConnector;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -39,4 +39,21 @@ fn main() {
     let mut replacement = dns.connect(&opts).unwrap();
     replacement.flush().unwrap();
     println!("authenticated TLS-first Core NATS integration passed");
+
+    // A real durable pull through the same authenticated transport verifies
+    // both optional integration slices together, not just the compiled types.
+    let created = replacement.request(b"$JS.API.STREAM.CREATE.TLS_EVENTS", b"_INBOX.fang.tls.js.1",
+        b"{\"name\":\"TLS_EVENTS\",\"subjects\":[\"tls.events.fixture\"],\"storage\":\"memory\",\"max_msgs\":8}").unwrap();
+    assert!(created.status.is_none() && !created.payload.is_empty());
+    let created = replacement.request(b"$JS.API.CONSUMER.CREATE.TLS_EVENTS.worker", b"_INBOX.fang.tls.js.2",
+        b"{\"stream_name\":\"TLS_EVENTS\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}").unwrap();
+    assert!(created.status.is_none() && !created.payload.is_empty());
+    let durable = DurablePull::bind(&mut replacement, b"TLS_EVENTS", b"worker", b"_INBOX.fang.tls.js.3").unwrap();
+    let published = replacement.request(b"tls.events.fixture", b"_INBOX.fang.tls.js.4", b"secure-event").unwrap();
+    assert!(published.status.is_none() && !published.payload.is_empty());
+    let delivery = durable.fetch(&mut replacement, b"_INBOX.fang.tls.js.5").unwrap().unwrap();
+    assert_eq!(delivery.payload.as_slice(), b"secure-event");
+    delivery.ack(&mut replacement, b"_INBOX.fang.tls.js.6").unwrap();
+    assert!(durable.fetch(&mut replacement, b"_INBOX.fang.tls.js.7").unwrap().is_none());
+    println!("authenticated TLS-first JetStream pull and ACK passed");
 }

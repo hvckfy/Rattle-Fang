@@ -462,6 +462,14 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         and len(times) == expected and raw["connections"] == expected_connections
         and raw["elapsed_ns"] > 0
     )
+    mixed_times = None
+    if workload == "mixed":
+        fast = sorted(raw.get("fast_latency_ns", []))
+        waiting = sorted(raw.get("wait_latency_ns", []))
+        expected_fast = sum((per_client + (client % 2 == 0)) // 2 for client in range(clients))
+        correct = correct and len(fast) == expected_fast and len(waiting) == expected - expected_fast
+        mixed_times = {kind: {"successes": len(values), "p99_ms": values[math.ceil(len(values)*0.99)-1]/1e6 if values else None}
+                       for kind, values in (("fast", fast), ("waiting", waiting))}
     result = {
         "status": "passed" if correct else "failed",
         "expected_requests": expected,
@@ -480,6 +488,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
                if diagnostic and diagnostic.get("extended_tail") else {}),
         } if correct else None,
     }
+    if mixed_times is not None:
+        result["mixed_latency"] = mixed_times
     if diagnostic:
         result.update(
             max_latency_ms=max(times) / 1e6 if times else None,
@@ -514,8 +524,12 @@ def server_command(binary, diagnostic):
             command.append(f"--workers={diagnostic['workers']}")
         if diagnostic.get("adaptive"):
             command.append("--adaptive")
+        if diagnostic.get("deferred"):
+            command.append("--deferred")
         if "wait_ms" in diagnostic:
             command.append(f"--wait-ms={diagnostic['wait_ms']}")
+        if diagnostic.get("mixed"):
+            command.append("--mixed")
     return command
 
 
@@ -1086,19 +1100,29 @@ def waiting_cases():
 
 
 def waiting_async_cases():
-    """Compare equal delays with asynchronous Axum and rotating worker/runtime arms."""
-    arms = tuple(("fang", workers) for workers in WAITING_WORKERS) + (("gin", None), ("axum", None))
+    """Compare equal delays with asynchronous runtimes and owned Fang continuations."""
+    arms = tuple(("fang", workers, False) for workers in WAITING_WORKERS) + (
+        ("gin", None, False), ("axum", None, False), ("fang", 64, True))
+    cells = [(delay, clients, "json") for delay in WAITING_DELAYS for clients in EXTENDED_CLIENTS]
+    # One additional matched mixed-workload cell: clients alternate immediate plaintext
+    # and delayed JSON, with opposite starting phases on alternating clients.
+    cells.append((20, 1024, "mixed"))
     for repetition in range(1, WAITING_ASYNC_REPETITIONS + 1):
         first = (repetition - 1) % len(arms)
-        for delay in WAITING_DELAYS:
-            for clients in EXTENDED_CLIENTS:
-                for framework, workers in arms[first:] + arms[:first]:
-                    variant = f"async-wait-{delay}ms" + (f"-{workers}workers" if workers is not None else "")
-                    options = dict(variant=variant, requests=WAITING_ASYNC_REQUESTS, stagger_ms=0,
-                                   trace=False, wait_ms=delay, extended_tail=True)
-                    if workers is not None:
-                        options["workers"] = workers
-                    yield framework, "json", clients, "keep-alive", repetition, options
+        for delay, clients, workload in cells:
+            for framework, workers, deferred in arms[first:] + arms[:first]:
+                variant = f"async-wait-{delay}ms" + (f"-{workers}workers" if workers is not None else "")
+                options = dict(variant=variant, requests=WAITING_ASYNC_REQUESTS, stagger_ms=0,
+                               trace=False, wait_ms=delay, extended_tail=True)
+                if workers is not None:
+                    options["workers"] = workers
+                if deferred:
+                    options["deferred"] = True
+                    options["variant"] += "-deferred"
+                if workload == "mixed":
+                    options["mixed"] = True
+                    options["variant"] += "-mixed"
+                yield framework, workload, clients, "keep-alive", repetition, options
 
 
 def waiting_summary(report):
@@ -1106,7 +1130,7 @@ def waiting_summary(report):
     for row in report["samples"]:
         diagnostic = row["diagnostic"]
         key = (diagnostic["wait_ms"], row["workload"], row["mode"], row["clients"],
-               row["framework"], diagnostic.get("workers"))
+               row["framework"] + (" deferred" if diagnostic.get("deferred") else ""), diagnostic.get("workers"))
         cells.setdefault(key, []).append(row)
     lines = [
         f"## Waiting handler comparison: {report['status']}", "",
@@ -1118,15 +1142,18 @@ def waiting_summary(report):
     async_wait = report["matrix"] == "waiting-async"
     if async_wait:
         lines[0] = f"## Blocking and asynchronous waiting comparison: {report['status']}"
-        lines[4] += " Axum uses Tokio timers, Gin uses Go timers, Fang uses blocking workers; requested delay is not guaranteed elapsed time."
-        lines[-2] = lines[-2].replace("P99 ms |", "P99 ms | P99.9 ms |")
-        lines[-1] += " ---: |"
+        lines[4] += " Axum uses Tokio timers, Gin uses Go timers, Fang uses blocking workers or owned timer continuations; requested delay is not guaranteed elapsed time."
+        lines[-2] = lines[-2].replace("P99 ms |", "P99 ms | P99.9 ms | Fast P99 ms | Waiting P99 ms |")
+        lines[-1] += " ---: | ---: | ---: |"
     for key, rows in cells.items():
         valid_rows = [row for row in rows if row["status"] == "passed"]
         valid = [latency_metrics(row) for row in valid_rows]
         if async_wait:
             for metrics, row in zip(valid, valid_rows, strict=True):
                 metrics["p99.9_ms"] = row["measurement"]["latency_ms"]["p99.9"]
+                mixed = row["measurement"].get("mixed_latency", {})
+                metrics["fast_p99_ms"] = mixed.get("fast", {}).get("p99_ms")
+                metrics["waiting_p99_ms"] = mixed.get("waiting", {}).get("p99_ms")
         def median(metric, precision):
             values = [sample[metric] for sample in valid]
             return f"{statistics.median(values):,.{precision}f}" if values and None not in values else "n/a"
@@ -1134,7 +1161,7 @@ def waiting_summary(report):
         lines.append("| " + " | ".join(map(str, (delay, workload, mode, clients, framework,
                      workers if workers is not None else "runtime", f"{len(valid)}/{len(rows)}",
                      median("requests_per_second", 0), median("p99_ms", 2),
-                     *([median("p99.9_ms", 2)] if async_wait else []),
+                     *([median("p99.9_ms", 2), median("fast_p99_ms", 2), median("waiting_p99_ms", 2)] if async_wait else []),
                      median("server_cpu_us_per_request", 1), median("server_switches_per_request", 2),
                      median("server_peak_rss_mib", 1)))) + " |")
     lines += ["", f"See `{report['matrix']}-results.json` for raw samples, limits, and failure reasons."]

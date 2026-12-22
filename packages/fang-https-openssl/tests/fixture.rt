@@ -110,6 +110,9 @@ fn main() -> io::Result<()> {
     app.get(b"/write-stream", |_: &Request, _: &mut RequestValues| {
         Ok(Response::stream(|_| panic!("unsupported producer called")))
     })?;
+    app.get(b"/defer", |_: &Request, _: &mut RequestValues| {
+        Response::defer_after(Duration::from_secs(1), || panic!("unsupported deferred continuation called"))
+    })?;
     let first = server.clone();
     let wrong_key = key2.clone();
     app.post(b"/bad-reload", move |_: &Request, _: &mut RequestValues| {

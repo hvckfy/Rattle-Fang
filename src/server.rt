@@ -278,6 +278,7 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
     }
     let mut pool = Pool::new(limits.workers + limits.queue_capacity, Service::Compiled(router), config, stop, max_requests)?;
     if router.websocket_enabled() { pool.enable_websockets(limits.queue_capacity); }
+    pool.enable_deferred(limits.queue_capacity);
     // Workers beyond the number of CPUs take turns. Without a count nobody does.
     let spare = match thread::available_parallelism() {
         Ok(cpus) => limits.workers.saturating_sub(cpus.get()),
@@ -1134,3 +1135,135 @@ fn websocket_upgrade_parks_sessions_and_preserves_http_capacity() {
     }
 }
 
+
+#[test]
+fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
+    use crate::{App, Response};
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::AtomicUsize;
+    fn connect(address: SocketAddr, request: &[u8]) -> TcpStream {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(request).unwrap();
+        client
+    }
+    fn reply(client: &mut TcpStream, prefix: &[u8]) {
+        let mut wire = vec![0; prefix.len()];
+        client.read_exact(&mut wire).unwrap();
+        assert_eq!(wire.as_slice(), prefix);
+    }
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut producer = TcpStream::connect(upstream.local_addr().unwrap()).unwrap();
+    let (source, _) = upstream.accept().unwrap();
+    let source = Arc::new(Mutex::new(Some(source)));
+    let mut late_producer = TcpStream::connect(upstream.local_addr().unwrap()).unwrap();
+    let (late_source, _) = upstream.accept().unwrap();
+    let mut retained_alias = late_source.try_clone().unwrap();
+    let late_source = Arc::new(Mutex::new(Some(late_source)));
+    let started = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let begin = started.clone();
+    let finish = completed.clone();
+    let mut app = App::new();
+    app.get(b"/wait", move |_, _| {
+        let stream = source.lock().unwrap().take().ok_or(crate::ApplicationError::Internal)?;
+        let done = finish.clone();
+        begin.store(true, Ordering::Release);
+        Response::defer_readable(stream, Duration::from_secs(10), move |mut stream| {
+            let mut value = [0; 1];
+            stream.read_exact(&mut value).map_err(|_| crate::ApplicationError::Internal)?;
+            done.fetch_add(1, Ordering::Release);
+            Ok(value.to_vec())
+        })
+    }).unwrap();
+    let finish = completed.clone();
+    app.get(b"/timeout", move |_, _| {
+        let stream = late_source.lock().unwrap().take().ok_or(crate::ApplicationError::Internal)?;
+        let done = finish.clone();
+        Response::defer_readable(stream, Duration::from_millis(100), move |_| {
+            done.fetch_add(1, Ordering::Release);
+            Ok(b"unexpected".to_vec())
+        })
+    }).unwrap();
+    let cancel_start = cancelled.clone();
+    let finish = completed.clone();
+    app.get(b"/cancel", move |_, _| {
+        let done = finish.clone();
+        cancel_start.fetch_add(1, Ordering::Release);
+        Response::defer_after(Duration::from_secs(60), move || {
+            done.fetch_add(1, Ordering::Release);
+            Ok(b"unexpected".to_vec())
+        })
+    }).unwrap();
+    app.get(b"/timer", |_, _| Response::defer_after(Duration::from_millis(20), || Ok(b"timer".to_vec()))).unwrap();
+    app.get(b"/health", |_, _| Response::text("ok")).unwrap();
+    let router = app.into_router().unwrap();
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 4).unwrap();
+    let address = server.local_addr().unwrap();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let router_ref = &router;
+        let stop_ref = &stop;
+        let served = scope.spawn(move || server.run_concurrent(router_ref, stop_ref,
+            ConcurrentConfig { workers: 1, queue_capacity: 4, drain_timeout: Duration::ZERO }));
+        let mut waiting = connect(address, b"GET /wait HTTP/1.0\r\n\r\n");
+        wait_for_test_flag(&started);
+        let mut health = connect(address, b"GET /health HTTP/1.0\r\n\r\n");
+        reply(&mut health, b"HTTP/1.0 200 OK\r\n");
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+        producer.write_all(b"x").unwrap();
+        let mut wire = Vec::new();
+        waiting.read_to_end(&mut wire).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n") && wire.ends_with(b"\r\n\r\nx"));
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+
+        let mut timer = connect(address, b"GET /timer HTTP/1.0\r\n\r\n");
+        let mut wire = Vec::new();
+        timer.read_to_end(&mut wire).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n") && wire.ends_with(b"\r\n\r\ntimer"));
+
+        let mut pipelined = connect(address, b"GET /timer HTTP/1.1\r\nHost:x\r\n\r\nGET /health HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n");
+        let mut wire = Vec::new();
+        pipelined.read_to_end(&mut wire).unwrap();
+        assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ntimerHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nok");
+
+        let mut expired = connect(address, b"GET /timeout HTTP/1.0\r\n\r\n");
+        assert_unanswered(&mut expired);
+        late_producer.write_all(b"late").unwrap();
+        let mut received = [0; 4];
+        let start = Instant::now();
+        loop {
+            match retained_alias.read(&mut received) {
+                Ok(count) => { assert!(count > 0); break; },
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => panic!("retained alias read failed"),
+            }
+        }
+        let mut health = connect(address, b"GET /health HTTP/1.0\r\n\r\n");
+        reply(&mut health, b"HTTP/1.0 200 OK\r\n");
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+
+        let mut pending = Vec::new();
+        for index in 0..4 {
+            pending.push(connect(address, b"GET /cancel HTTP/1.0\r\n\r\n"));
+            let start = Instant::now();
+            while cancelled.load(Ordering::Acquire) <= index {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut refused = connect(address, b"GET /cancel HTTP/1.0\r\n\r\n");
+        reply(&mut refused, b"HTTP/1.0 503 Service Unavailable\r\n");
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+        stop.store(true, Ordering::Release);
+        served.join().unwrap().unwrap();
+        for mut client in pending { assert_unanswered(&mut client); }
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+    });
+}

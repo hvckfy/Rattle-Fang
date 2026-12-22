@@ -67,12 +67,16 @@ fn buffered_transport_does_not_invoke_streaming_callbacks() {
     app.get(b"/stream", |_: &Request, _: &mut RequestValues| {
         Ok(Response::stream(|_| panic!("stream producer called")))
     }).unwrap();
+    app.get(b"/defer", |_: &Request, _: &mut RequestValues| {
+        Response::defer_after(Duration::from_secs(1), || panic!("deferred continuation called"))
+    }).unwrap();
     let router = app.into_router().unwrap();
     for request in [
         &b"POST /read HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\n\r\na"[..],
         &b"POST /read HTTP/1.1\r\nHost:x\r\nContent-Length: 0\r\n\r\n"[..],
         &b"POST /read HTTP/1.1\r\nHost:x\r\n\r\n"[..],
         &b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n"[..],
+        &b"GET /defer HTTP/1.1\r\nHost:x\r\n\r\n"[..],
     ] {
         assert!(run(&router, request, &ServerConfig::default()).unwrap().starts_with(b"HTTP/1.0 501"));
     }
@@ -157,10 +161,13 @@ fn repeated_transport_does_not_dispatch_after_stop() {
 
 
 #[test]
-fn repeated_transport_rejects_empty_streaming_routes_and_pipeline() {
+fn repeated_transport_rejects_unsupported_routes_and_pipeline() {
     let mut app = App::new();
     app.route_with_reader(b"POST", b"/read", BodyLimits { bytes: 32, time: Duration::from_secs(1) },
         |_: &Request, _: &mut RequestValues, _: &mut BodyReader| panic!("streaming request handler called")).unwrap();
+    app.get(b"/defer", |_: &Request, _: &mut RequestValues| {
+        Response::defer_after(Duration::from_secs(1), || panic!("deferred continuation called"))
+    }).unwrap();
     app.get(b"/never", |_: &Request, _: &mut RequestValues| panic!("dispatch after unsupported route")).unwrap();
     let router = app.into_router().unwrap();
     let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
@@ -168,6 +175,7 @@ fn repeated_transport_rejects_empty_streaming_routes_and_pipeline() {
     for input in [
         &b"POST /read HTTP/1.1\r\nHost:x\r\nContent-Length: 0\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n"[..],
         &b"POST /read HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n"[..],
+        &b"GET /defer HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n"[..],
     ] {
         let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
         serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 3, || true).unwrap();
