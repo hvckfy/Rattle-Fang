@@ -290,8 +290,6 @@ jobs:
           } > "$log" 2>&1
       - name: Build the same proof-enabled O3 target from every compared commit
         if: inputs.matrix == 'latency' || needs.changes.outputs.regression == 'true' || (env.FANG_ONLY == 'true' && env.BENCHMARK_REVISIONS != '')
-        env:
-          REVISIONS: ${{ env.BENCHMARK_REVISIONS }}
         run: |
           log="$RUNNER_TEMP/benchmark-output/fang-build.log"
           trap 'cat "$log"' EXIT
@@ -299,7 +297,7 @@ jobs:
             tree="$RUNNER_TEMP/revision"
             bin="$RUNNER_TEMP/benchmark-bin"
             head=$(git rev-parse HEAD)
-            read -ra revisions <<< "$REVISIONS"
+            read -ra revisions <<< "$BENCHMARK_REVISIONS"
             git worktree add --detach "$tree" "$head"
             for revision in "$head" "${revisions[@]}"; do
               [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "not a full commit hash: $revision"; exit 1; }
@@ -318,11 +316,9 @@ jobs:
             cp "$bin/$head" "$bin/fang"
           } > "$log" 2>&1
       - name: Run alternating loopback samples
-        env:
-          REVISIONS: ${{ inputs.revisions || (needs.changes.outputs.regression == 'true' && github.event.pull_request.base.sha) || '' }}
         run: |
           set -o pipefail
-          read -ra revisions <<< "$REVISIONS"
+          read -ra revisions <<< "$BENCHMARK_REVISIONS"
           arguments=(--matrix "$BENCHMARK_MATRIX")
           for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
           command=(python3 -I benchmarks/run.py)

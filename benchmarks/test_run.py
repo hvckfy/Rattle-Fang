@@ -390,6 +390,24 @@ class WaitingTests(unittest.TestCase):
 
 
 class FangOnlyTests(unittest.TestCase):
+    def test_workflow_uses_one_revision_source_for_selection_build_and_runner(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/benchmarks.yml").read_text()
+        source = [line.strip() for line in workflow.splitlines()
+                  if line.strip().startswith("BENCHMARK_REVISIONS:")]
+        self.assertEqual(len(source), 1)
+        self.assertIn("inputs.revisions", source[0])
+        self.assertIn("needs.changes.outputs.regression", source[0])
+        self.assertIn("needs.changes.outputs.fang_regression", source[0])
+        self.assertIn("github.event.pull_request.base.sha", source[0])
+        self.assertNotIn("\n          REVISIONS:", workflow)
+        for step in ("Validate Fang-only revision selection before building",
+                     "Build the same proof-enabled O3 target from every compared commit",
+                     "Run alternating loopback samples"):
+            body = workflow.split(f"- name: {step}\n", 1)[1].split("\n      - ", 1)[0]
+            self.assertIn('read -ra revisions <<< "$BENCHMARK_REVISIONS"', body)
+        runner = workflow.split("- name: Run alternating loopback samples\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn('arguments+=(--revision "$revision")', runner)
+
     def test_revision_validation_and_rotated_matrix_sizes(self):
         head, first, second = "a" * 40, "b" * 40, "c" * 40
         self.assertEqual(fang_only_arms([], head), ("fang",))
