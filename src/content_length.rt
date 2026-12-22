@@ -17,3 +17,17 @@ pub(crate) fn step(n: usize, byte: u8) -> Option<usize>
     prove! { 10 * n + digit ≤ 10 * types.BODY_LIMIT + 9 };
     Some(10 * n + digit)
 }
+
+/// Decodes a complete field. Every value above `BODY_LIMIT` reads as `BODY_LIMIT + 1`.
+#[total]
+pub(crate) fn decode(field: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.capped_decimal (types.BODY_LIMIT + 1) 0 field.now }
+{
+    let mut size: usize = 0;
+    for &byte in field {
+        let Some(updated) = step(size, byte) else { return None };
+        size = updated;
+    }
+    if size > BODY_LIMIT { return Some(BODY_LIMIT + 1); }
+    Some(size)
+}

@@ -24,6 +24,14 @@ program_test(
 )
 
 program_test(
+    name = "cookie_example",
+    root = "cookie_example.rt",
+    srcs = ["cookie_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
     name = "app_loopback",
     root = "app_loopback.rt",
     srcs = ["app_loopback.rt"],
@@ -171,6 +179,14 @@ program_test(
     name = "referrer_policy_example",
     root = "referrer_policy_example.rt",
     srcs = ["referrer_policy_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
+    name = "query_integer_example",
+    root = "query_integer_example.rt",
+    srcs = ["query_integer_example.rt"],
     deps = ["@fang//:fang", "@rattle//library/std"],
     interpret = False,
 )

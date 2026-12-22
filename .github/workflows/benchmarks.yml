@@ -34,6 +34,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 defaults:
   run:
     shell: bash
@@ -44,6 +48,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      pull-requests: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -61,7 +66,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
+          # A rerun keeps its original event, so read the current labels.
+          if ! labels=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.labels[].name'); then
+            echo "::warning::Pull request labels are unavailable; running the benchmark."
+            labels=benchmark
+          fi
+          if grep -Fxq benchmark <<< "$labels"; then
+            echo 'benchmark=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           loader=$(mktemp "$RUNNER_TEMP/ci-classifier-loader.XXXXXX")
           if git show "$BASE_SHA:scripts/run-ci-classifier.sh" > "$loader" &&
              bash "$loader" "$BASE_SHA" "$HEAD_SHA"; then
@@ -99,6 +114,15 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse the restored proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version-file: benchmarks/gin/go.mod

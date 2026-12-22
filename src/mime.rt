@@ -1,0 +1,83 @@
+/// Choose a media type from the bytes after the last `.` in an application-provided name.
+///
+/// Letter case is ignored for ASCII only. An unknown, empty or absent extension yields
+/// `application/octet-stream`. The name is not validated or resolved as a path, and
+/// neither the filesystem nor any content is consulted. No charset is included.
+pub fn mime_type_for_name(name: &[u8]) -> &'static [u8] {
+    let types: &[(&[u8], &'static [u8])] = &[
+        (b"css", b"text/css"),
+        (b"csv", b"text/csv"),
+        (b"gif", b"image/gif"),
+        (b"htm", b"text/html"),
+        (b"html", b"text/html"),
+        (b"jpeg", b"image/jpeg"),
+        (b"jpg", b"image/jpeg"),
+        (b"js", b"text/javascript"),
+        (b"json", b"application/json"),
+        (b"pdf", b"application/pdf"),
+        (b"png", b"image/png"),
+        (b"svg", b"image/svg+xml"),
+        (b"txt", b"text/plain"),
+        (b"webp", b"image/webp"),
+        (b"woff2", b"font/woff2"),
+    ];
+    let mut start = name.len();
+    while start > 0 {
+        if name[start - 1] == b'.' {
+            for &(extension, media) in types {
+                if name[start..].eq_ignore_ascii_case(extension) { return media; }
+            }
+            break;
+        }
+        start -= 1;
+    }
+    b"application/octet-stream"
+}
+
+#[test]
+fn documented_extensions_ignore_ascii_case() {
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"a.css", b"text/css"),
+        (b"a.csv", b"text/csv"),
+        (b"a.gif", b"image/gif"),
+        (b"a.htm", b"text/html"),
+        (b"a.html", b"text/html"),
+        (b"a.jpeg", b"image/jpeg"),
+        (b"a.jpg", b"image/jpeg"),
+        (b"a.js", b"text/javascript"),
+        (b"a.json", b"application/json"),
+        (b"a.pdf", b"application/pdf"),
+        (b"a.png", b"image/png"),
+        (b"a.svg", b"image/svg+xml"),
+        (b"a.txt", b"text/plain"),
+        (b"a.webp", b"image/webp"),
+        (b"a.woff2", b"font/woff2"),
+    ];
+    for &(name, expected) in cases {
+        assert_eq!(mime_type_for_name(name), expected);
+        let mut upper = name.to_vec();
+        upper.as_mut_slice().make_ascii_uppercase();
+        assert_eq!(mime_type_for_name(&upper), expected);
+    }
+    assert_eq!(mime_type_for_name(b"photo.JpG"), b"image/jpeg");
+}
+
+#[test]
+fn only_the_last_extension_is_considered() {
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"page.html.png", b"image/png"),
+        (b"a..txt", b"text/plain"),
+        (b".html", b"text/html"),
+        (b"site.d/page.html", b"text/html"),
+        (b"\xff\x00\r\n.json", b"application/json"),
+    ];
+    for &(name, expected) in cases { assert_eq!(mime_type_for_name(name), expected); }
+}
+
+#[test]
+fn unmatched_names_use_the_binary_fallback() {
+    let names: &[&[u8]] = &[b"", b".", b"..", b"html", b"a.", b"a.html.", b"a.html.gz", b"a.unknown",
+        b"a.htmlx", b"a.ht", b"a.html ", b"a. html", b"a.html\x00", b"a.html/", b"site.html/page",
+        b"a.\xff", b"a.html\xff", b"a.\xc3\xa9", b"a.j\xc5\xbf", b"\xff\xfe"];
+    for &name in names { assert_eq!(mime_type_for_name(name), b"application/octet-stream"); }
+}

@@ -42,7 +42,7 @@ These rules apply to everyone and every tool working in this repository.
 ## 7. Performance
 
 - Prioritize correctness. Minimize unnecessary allocations, copies, synchronization, and blocking. Profile and benchmark before adding complex optimizations.
-- Use reproducible benchmarks for performance changes and investigate measurable regressions. Support performance, production, and platform claims with evidence. Document safety invariants, assumptions, and guarantees for any unsafe code.
+- Follow the [benchmark policy](docs/benchmarks.md#when-to-run-benchmarks) to decide when a change needs a benchmark. Use reproducible benchmarks for performance changes and investigate measurable regressions. Support performance, production, and platform claims with evidence. Document safety invariants, assumptions, and guarantees for any unsafe code.
 
 ## 8. Security
 

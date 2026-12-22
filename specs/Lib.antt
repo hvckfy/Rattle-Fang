@@ -1,0 +1,18 @@
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+
+abbrev pub all_digits : List ℕ → Bool
+all_digits [] = true
+all_digits (byte ∷ rest) = cond (ltb byte 48) false (cond (ltb 57 byte) false (all_digits rest))
+
+-- The unbounded natural number that decimal text spells when it continues the digits of `size`.
+abbrev pub decimal : (size : ℕ) → List ℕ → ℕ
+decimal size [] = size
+decimal size (byte ∷ rest) = decimal (10 * size + (byte - 48)) rest
+
+-- Every value from `cap` up reads as `cap`. A byte that is not a digit has no value, wherever it is.
+abbrev pub capped_decimal : (cap size : ℕ) → List ℕ → Option ℕ
+capped_decimal cap size text = cond (all_digits text) (Some (min (decimal size text) cap)) None

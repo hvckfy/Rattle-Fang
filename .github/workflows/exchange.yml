@@ -6,6 +6,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     permissions:
@@ -54,6 +58,15 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse the restored proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Build Fang with proofs
         run: bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang
       - name: Test protocol and loopback exchanges
@@ -77,6 +90,15 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse the restored proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Prove and exercise typed values and captured handlers
         working-directory: tests/consumer
         run: |
@@ -98,7 +120,7 @@ jobs:
       - name: Run the getting-started health and form examples
         working-directory: tests/consumer
         run: |
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:health_example_test //:form_example_test
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:health_example_test //:form_example_test //:cookie_example_test
       - name: Test the standalone server lifecycle from the consumer
         working-directory: tests/consumer
         run: |
@@ -107,7 +129,7 @@ jobs:
         working-directory: tests/consumer
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
-            //:app_loopback_test //:nosniff_example_test //:cors_example_test //:referrer_policy_example_test //:in_process_test //:attachment_example_test //:sse_example_test //:label_preview_test //:request_id_example_test //:rest_example_test
+            //:app_loopback_test //:nosniff_example_test //:cors_example_test //:referrer_policy_example_test //:in_process_test //:query_integer_example_test //:attachment_example_test //:sse_example_test //:label_preview_test //:request_id_example_test //:rest_example_test
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
             //:app_example //:app_concurrent_example
           timeout 20s python3 -I check-app-example.py

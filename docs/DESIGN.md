@@ -60,7 +60,18 @@ The handler borrows a read-only request. `method()` and `target()` expose the or
 
 `header_values(name)` borrows each matching request-owned value in wire order, ignoring ASCII name case and trimming surrounding spaces and tabs. A missing or invalid name returns no values. An empty field returns one empty slice. Commas and interior whitespace remain intact.
 
+`cookies()` borrows name and value pairs from every `Cookie` field in wire order. It splits each field on `;`, trims spaces and tabs around each pair, and splits at the first `=`. A name must be a nonempty HTTP token and is case-sensitive. A value is raw: it can be empty, contain further `=` bytes, or keep surrounding quotes, and it is never percent-decoded. Because `;` always separates pairs, a quoted value cannot contain it. Repeated names stay in order; a client can send the same name for several paths or domains, so an application that expects one cookie should reject a repeat. No `Cookie` field yields no pairs. An empty field, an empty segment such as a trailing `;`, a pair without `=`, an invalid name, or more than 64 pairs in total yields `"invalid cookie"` with no partial result. Cookies are untrusted client input.
+
 `raw_query()` borrows everything after the first literal `?`, distinguishing `None` from `Some` with zero bytes. `query_pairs()` returns owned byte pairs in wire order, including duplicates. It splits on literal `&` and the first literal `=` before decoding. Empty segments are skipped; a bare key has an empty value. `%HH` decodes once, `+` becomes space, and `%2B` remains a literal plus. Decoded high bytes need not be UTF-8. An empty key, invalid escape, decoded C0 or DEL, or more than 32 pairs yields a fixed error label and no partial result. The request-line cap bounds decoded size. Invalid wire escapes already fail head validation.
+
+`Request::query_u64(name) -> Result<Option<u64>, QueryIntegerError>` converts the only value of one query name to an integer from 0 to 18,446,744,073,709,551,615. It works in a fixed order:
+
+1. Split and decode the entire query with the `query_pairs()` rules. Any failure, including one in an unrelated pair or a 33rd pair, returns `InvalidQuery`.
+2. Compare decoded names byte for byte. No match returns `Ok(None)`; more than one match returns `Repeated`, whatever the values are.
+3. Check the decoded value. A bare name or a name with nothing after `=` returns `Empty`. Any byte other than an ASCII digit returns `NotInteger`, even when the digits before it would overflow.
+4. Convert the digits. A value above the maximum returns `OutOfRange`; it never wraps or saturates.
+
+Percent-encoded digits are accepted because decoding comes first: `%31` is `1`, while `%2531` decodes once to `%31` and is `NotInteger`. A literal `+` decodes to a space, so `+1`, `%2B1`, and `-1` are all `NotInteger`. Leading zeros are allowed, and only the request-line cap limits their number. Errors carry no submitted bytes, and the handler chooses the response. An incomplete or non-hexadecimal escape never reaches a handler: head validation rejects it with the fixed 400. An escape such as `%00` passes head validation and returns `InvalidQuery`. Each call decodes the query again; use `query_pairs()` directly to read several values or repeated names. The [consumer example](../tests/consumer/query_integer_example.rt) maps each outcome to a response.
 
 `Request::form_pairs() -> Result<Vec<(Vec<u8>, Vec<u8>)>, RequestError>` applies the same pair rules to `body()`, not the query. It requires exactly one `Content-Type` field: after trimming field-edge spaces and tabs, the media type must match `application/x-www-form-urlencoded` case-insensitively, with no suffix except the literal `; charset=utf-8`. A missing or duplicate field, comma list, other type or parameter, or invalid pair returns `"invalid form"` with no partial result. The suffix does not validate UTF-8. With a matching type, an absent or empty body returns zero pairs.
 
@@ -73,6 +84,32 @@ The transport enforces its configured body cap (default and maximum 65,536 bytes
 `Response::attachment(filename: &[u8], body: Vec<u8>) -> Result<Response, ApplicationError>` takes ownership of 0–65,536 application-supplied bytes and returns a 200 response with `Content-Type: application/octet-stream` and one `Content-Disposition: attachment; filename="..."` field. The filename must be 1–128 ASCII bytes, start with a letter or digit, and otherwise contain only letters, digits, `.`, `_`, or `-`. Invalid names and oversized bodies return `ApplicationError::Internal`; Fang never rewrites the name. The configured server response cap still applies: an oversized response becomes the existing redacted 500, without attachment metadata. HEAD retains both fields but omits the body and `Content-Length`.
 
 The filename is an advisory label, not a local path. The constructor does not consult the request, open files, infer MIME types, process ranges, or stream the body. Root containment, symlink handling, static-file serving, and templates remain Planned; the filename grammar provides no filesystem guarantees.
+
+### MIME types by name
+
+`mime_type_for_name(name: &[u8]) -> &'static [u8]` chooses a media type from an application-provided name. Pass the result to `content_type(value)`; no response constructor calls it.
+
+| Extension | Media type |
+| --- | --- |
+| `css` | `text/css` |
+| `csv` | `text/csv` |
+| `gif` | `image/gif` |
+| `htm`, `html` | `text/html` |
+| `jpeg`, `jpg` | `image/jpeg` |
+| `js` | `text/javascript` |
+| `json` | `application/json` |
+| `pdf` | `application/pdf` |
+| `png` | `image/png` |
+| `svg` | `image/svg+xml` |
+| `txt` | `text/plain` |
+| `webp` | `image/webp` |
+| `woff2` | `font/woff2` |
+
+The extension is every byte after the last `.`. It must equal a listed entry, ignoring ASCII letter case only. Earlier dots have no effect: `page.html.png` is `image/png` and `page.html.gz` is unknown. A leading dot counts, so `.html` is `text/html`. An empty name, a name without a dot, a trailing dot, and any other extension, including one with spaces, control bytes, path separators or non-ASCII bytes, yield `application/octet-stream`.
+
+The name is opaque bytes. Fang does not validate it, decode percent escapes, split it into path components, or require UTF-8; bytes before the last dot never affect the result. A match says nothing about the content: Fang neither opens files nor inspects the body. Browsers can execute scripts in `text/html` and `image/svg+xml`, so do not derive the type of untrusted content from an untrusted name.
+
+The result never includes a charset because a name does not establish the text encoding. For known UTF-8 text, pass an explicit value such as `text/html; charset=utf-8` to `content_type` instead.
 
 ### Compiled pattern routing (implemented; hosted verification passed)
 
@@ -166,6 +203,10 @@ There is no asynchronous queue or compression. Writes block on the socket; `flus
 `JsonFieldError::NotObject` means the root is not an object. `TooManyFields` means it contains more than 32 member occurrences, regardless of earlier matches or duplicates. Nested members do not count. Within the limit, `DuplicateField` means the requested decoded name occurs more than once; duplicates of other names do not affect lookup. `Invalid` is reserved for an inconsistent scanner result or range. Malformed input and invalid UTF-8 are rejected by `parse`, not by field lookup.
 
 Each call scans the document again in linear time with a fixed delimiter stack and no heap allocation. It does not copy or revalidate the returned slice. Handlers choose which fields to require, how to check their types and values, and what to return on failure. There is no typed object codec or schema binding.
+
+`JsonText::field_i64(name)` applies the same lookup and converts the value to `i64`, from -9,223,372,036,854,775,808 through 9,223,372,036,854,775,807. An absent member returns `Ok(None)`; JSON `null` does not. Only an optional minus sign followed by digits is an integer. Any fraction or exponent is rejected, even when the number is whole, so `1.0` and `1e3` fail and nothing is rounded. `-0` returns 0.
+
+`JsonIntegerError` carries no input. `Lookup` wraps any `JsonFieldError`, including duplicates, and takes precedence over the value's type. `NotNumber` means the value is a string, boolean, `null`, array or object. `NotInteger` means a number has a fraction or exponent; it takes precedence over `OutOfRange`, however many digits come first. Conversion rescans the value in linear time without heap allocation.
 
 ### REST consumer example
 

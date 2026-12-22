@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang::{Middleware, Request, RequestError, Response, Route, Status};
+use fang::{JsonFieldError, JsonIntegerError, Middleware, Request, RequestError, Response, Route, Status};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread;
@@ -379,7 +379,52 @@ fn check_required_name() -> io::Result<()> {
     Ok(())
 }
 
+fn counted(request: &Request) -> Result<Response, RequestError> {
+    let doc = request.json().map_err(|_| "invalid JSON")?;
+    let (status, body) = match doc.field_i64("count") {
+        Ok(Some(count)) => (Status::Ok, count.to_string().as_bytes().to_vec()),
+        Ok(None) => (Status::BadRequest, b"missing".to_vec()),
+        Err(JsonIntegerError::Lookup(JsonFieldError::DuplicateField)) => (Status::BadRequest, b"duplicate".to_vec()),
+        Err(JsonIntegerError::Lookup(_)) => (Status::BadRequest, b"lookup".to_vec()),
+        Err(JsonIntegerError::NotNumber) => (Status::BadRequest, b"type".to_vec()),
+        Err(JsonIntegerError::NotInteger) => (Status::BadRequest, b"syntax".to_vec()),
+        Err(JsonIntegerError::OutOfRange) => (Status::BadRequest, b"range".to_vec()),
+    };
+    Ok(Response::new(status, body).unwrap())
+}
+
+fn check_integer_field() -> io::Result<()> {
+    let routes = [Route::new(b"POST", b"/count", counted).unwrap()];
+    let ok: &[u8] = b"200 OK";
+    let bad: &[u8] = b"400 Bad Request";
+    let cases: &[(&[u8], &[u8], &[u8])] = &[
+        (b"{\"count\":9223372036854775807}", ok, b"9223372036854775807"),
+        (b"{\"count\":-9223372036854775808}", ok, b"-9223372036854775808"),
+        (b"{\"nested\":{\"count\":1},\"\\u0063ount\":-0}", ok, b"0"),
+        (b"{\"count\":9223372036854775808}", bad, b"range"),
+        (b"{\"count\":-9223372036854775809}", bad, b"range"),
+        (b"{\"count\":1.0}", bad, b"syntax"), (b"{\"count\":\"1\"}", bad, b"type"),
+        (b"{\"nested\":{\"count\":1}}", bad, b"missing"),
+        (b"{\"count\":1,\"\\u0063ount\":1}", bad, b"duplicate"), (b"[1]", bad, b"lookup"),
+    ];
+    for &(body, status, reply) in cases {
+        let mut wire = b"POST /count HTTP/1.0\r\nContent-Type:application/json\r\nContent-Length:".to_vec();
+        wire.extend_from_slice(body.len().to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(body);
+        let mut expected = b"HTTP/1.0 ".to_vec();
+        expected.extend_from_slice(status);
+        expected.extend_from_slice(b"\r\nConnection: close\r\nContent-Length: ");
+        expected.extend_from_slice(reply.len().to_string().as_bytes());
+        expected.extend_from_slice(b"\r\n\r\n");
+        expected.extend_from_slice(reply);
+        check(&routes, &wire, &expected)?;
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    check_integer_field()?;
     check_required_name()?;
     check_json()?;
     check_metadata()?;

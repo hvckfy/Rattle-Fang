@@ -1,10 +1,16 @@
 #![dialect(Rust)]
 
-use fang::{testing::exchange, App, Response, Router};
+use fang::{mime_type_for_name, testing::exchange, App, ApplicationError, Response, Router, Status};
 use std::io;
 
 fn check(router: &Router, input: &[u8], expected: &[u8]) {
     assert_eq!(exchange(router, input).unwrap().as_slice(), expected);
+}
+
+fn asset(name: &[u8]) -> Result<Response, ApplicationError> {
+    let mut response = Response::new(Status::Ok, b"\x00\xff".to_vec()).ok_or(ApplicationError::Internal)?;
+    response.content_type(mime_type_for_name(name)).map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
 }
 
 fn main() -> io::Result<()> {
@@ -20,7 +26,13 @@ fn main() -> io::Result<()> {
     app.head(b"/items/:id", |_, _| Response::text("suppressed"))?;
     app.get(b"/events", |_, _| Ok(Response::sse(|_| panic!("unexpected producer call"))))?;
     app.head(b"/events", |_, _| Ok(Response::sse(|_| panic!("unexpected producer call"))))?;
+    app.get(b"/logo", |_, _| asset(b"logo.v2.SVG"))?;
+    app.get(b"/blob", |_, _| asset(b"logo.svg.\xff"))?;
     let router = app.into_router()?;
+    check(&router, b"GET /logo HTTP/1.1\r\nHost:x\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: image/svg+xml\r\nContent-Length: 2\r\n\r\n\x00\xff");
+    check(&router, b"GET /blob HTTP/1.1\r\nHost:x\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: 2\r\n\r\n\x00\xff");
     assert!(exchange(&router, b"GET /events HTTP/1.1\r\nHost:x\r\n\r\n").is_none());
     check(&router, b"HEAD /events HTTP/1.1\r\nHost:x\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n\r\n");
