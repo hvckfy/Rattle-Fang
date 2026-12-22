@@ -1,17 +1,18 @@
 #![dialect(Rust)]
 
-//! Optional close-framed buffered HTTPS listener. The native Fang parser and
-//! router remain independent of OpenSSL. This is a bounded synchronous pilot.
+//! Optional buffered HTTPS listener with explicit bounded HTTP/1 reuse. The
+//! native Fang parser and router remain independent of OpenSSL. Serving is synchronous.
 
 mod ffi;
 
-use fang::{serve_buffered_http1, BufferedHttpTransport, Router, ServerConfig};
+use fang::{serve_buffered_http1_repeated, BufferedHttpTransport, Router, ServerConfig};
 use std::io;
 use std::mem;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::linux;
-use std::sync::Mutex;
+use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+use std::thread;
 use std::time::{Duration, Instant};
 
 pub const MAX_ACTIVE: usize = 64;
@@ -21,6 +22,9 @@ const MAX_CHUNK: usize = 1_048_576;
 const MAX_TIMEOUT_SECONDS: u64 = 86_400;
 const MAX_HANDSHAKE_SECONDS: u64 = 60;
 const SHUTDOWN_MILLIS: u64 = 100;
+const ACCEPT_POLL_MILLIS: u32 = 10;
+const ACCEPT_IDLE_WAIT_MILLIS: u32 = 60_000;
+const MAX_REQUESTS: usize = 100;
 
 fn milliseconds(timeout: Duration) -> io::Result<u64> {
     if timeout.is_zero() || timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
@@ -142,11 +146,11 @@ impl BufferedHttpTransport for Session {
 
 /// A connection-local outcome, not a guarantee of peer delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome { Served, HandshakeRejected, ExchangeFailed }
+pub enum Outcome { Served, HandshakeRejected, ExchangeFailed, Cancelled }
 
 /// Bounded caller-driven synchronous TLS listener. Each active `serve_one`
 /// call reserves a slot before accept. It keeps that slot through handshake,
-/// one buffered request/response, and bounded TLS shutdown. The caller chooses
+/// bounded buffered requests/responses, and bounded TLS shutdown. The caller chooses
 /// its fixed worker count and lifecycle; no implicit workers or wait queue.
 pub struct HttpsServer {
     listener: TcpListener,
@@ -155,6 +159,7 @@ pub struct HttpsServer {
     active: Mutex<usize>,
     capacity: usize,
     handshake_timeout: Duration,
+    max_requests: usize,
     config: ServerConfig,
 }
 
@@ -191,6 +196,21 @@ impl HttpsServer {
     /// No default plaintext path is enabled on this listener.
     pub fn bind(address: SocketAddr, config: ServerConfig, capacity: usize, handshake_timeout: Duration,
         chain: &[u8], key: &[u8]) -> io::Result<Self> {
+        Self::bind_limited(address, config, capacity, handshake_timeout, 1, chain, key)
+    }
+
+    /// Explicitly permit 2..=100 sequential buffered exchanges per TLS session.
+    /// Idle TLS sessions occupy caller workers until bytes, EOF, or timeout.
+    pub fn bind_with_keep_alive(address: SocketAddr, config: ServerConfig, capacity: usize,
+        handshake_timeout: Duration, max_requests: usize, chain: &[u8], key: &[u8]) -> io::Result<Self> {
+        if max_requests < 2 || max_requests > MAX_REQUESTS {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::bind_limited(address, config, capacity, handshake_timeout, max_requests, chain, key)
+    }
+
+    fn bind_limited(address: SocketAddr, config: ServerConfig, capacity: usize, handshake_timeout: Duration,
+        max_requests: usize, chain: &[u8], key: &[u8]) -> io::Result<Self> {
         config.validate()?;
         if config.request_body_budget.is_some() || capacity == 0 || capacity > MAX_ACTIVE
             || handshake_timeout.is_zero() || handshake_timeout > Duration::from_secs(MAX_HANDSHAKE_SECONDS) {
@@ -199,8 +219,9 @@ impl HttpsServer {
         let context = Context::new(chain, key)?;
         let listener = TcpListener::bind(address)?;
         set_backlog(&listener, config.listen_backlog)?;
+        listener.set_nonblocking(true)?;
         Ok(Self { listener, context: Mutex::new(context), reloading: Mutex::new(()),
-            active: Mutex::new(0), capacity, handshake_timeout, config })
+            active: Mutex::new(0), capacity, handshake_timeout, max_requests, config })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> { self.listener.local_addr() }
@@ -226,12 +247,59 @@ impl HttpsServer {
 
     /// Accept and serve one connection. Refuse an excess concurrent call before
     /// accept with WouldBlock. An active handshake or request occupies its
-    /// caller's thread, and a synchronous handler cannot be cancelled by I/O
-    /// deadlines. This API has no implicit persistent/upgrade/streaming path.
+    /// caller's thread. No implicit streaming, upgrade, or asynchronous path.
     pub fn serve_one(&self, router: &Router) -> io::Result<Outcome> {
+        self.serve_connection(router, None)
+    }
+
+    /// Cooperatively stop admitting or dispatching new requests when the
+    /// one-way stop flag is set. Idle accept checks about every 10 ms,
+    /// scheduling permitting. An already-running handshake or TLS I/O may
+    /// run to its configured deadline; synchronous handlers must return.
+    /// A response already dispatched is allowed its write budget. Stop never
+    /// interrupts a foreign call or reuses a partially transferred session.
+    pub fn serve_one_with_stop(&self, router: &Router, stop: &AtomicBool) -> io::Result<Outcome> {
+        self.serve_connection(router, Some(stop))
+    }
+
+    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {
+        let fd = self.listener.as_raw_fd();
+        if fd < 0 { return Err(io::ErrorKind::InvalidInput.into()); }
+        let mut hinted = false;
+        while may_continue() {
+            match self.listener.accept() {
+                Ok(pair) => return Ok(Some(pair)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) => return Err(error),
+            }
+            if hinted {
+                thread::try_sleep(Duration::from_millis(ACCEPT_POLL_MILLIS as u64))?;
+                hinted = false;
+            } else {
+                // Pinned Linux x86-64 pollfd: fd, POLLIN, zero revents.
+                let [a, b, c, d] = fd.to_le_bytes();
+                let mut entry = [a, b, c, d, 1, 0, 0, 0];
+                match linux::poll(&mut entry, 1, wait_ms) {
+                    0 => (),
+                    -4 => { hinted = true; }
+                    value if value > 0 => { hinted = true; }
+                    value if value >= -4095 && value < 0 =>
+                        return Err(io::Error::from_raw_os_error((value as i32).wrapping_neg())),
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn serve_connection(&self, router: &Router, stop: Option<&AtomicBool>) -> io::Result<Outcome> {
+        let may_continue = || match stop { Some(flag) => !flag.load(Ordering::Acquire), None => true };
+        if !may_continue() { return Ok(Outcome::Cancelled); }
         let _permit = self.reserve()?;
-        let (socket, peer) = self.listener.accept()?;
+        let Some((socket, peer)) = self.accept_connection(|| may_continue(),
+            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };
         let start = Instant::try_now()?;
+        if !may_continue() { return Ok(Outcome::Cancelled); }
         let session = {
             let context = self.context.lock().map_err(|_| io::ErrorKind::Other)?;
             Session::new(&context, socket)
@@ -239,14 +307,24 @@ impl HttpsServer {
         let Ok(mut session) = session else { return Ok(Outcome::HandshakeRejected); };
         let elapsed = Instant::try_now()?.checked_duration_since(start).ok_or(io::ErrorKind::Other)?;
         let left = self.handshake_timeout.checked_sub(elapsed).unwrap_or(Duration::ZERO);
-        if left.is_zero() || session.handshake(left).is_err() { return Ok(Outcome::HandshakeRejected); }
+        if left.is_zero() || session.handshake(left).is_err() {
+            return Ok(if may_continue() { Outcome::HandshakeRejected } else { Outcome::Cancelled });
+        }
         let elapsed = Instant::try_now()?.checked_duration_since(start).ok_or(io::ErrorKind::Other)?;
         if elapsed >= self.handshake_timeout { return Ok(Outcome::HandshakeRejected); }
-        if serve_buffered_http1(&mut session, router, peer, &self.config).is_err() {
-            return Ok(Outcome::ExchangeFailed);
-        }
         let shutdown = self.config.write_timeout.min(Duration::from_millis(SHUTDOWN_MILLIS));
-        Ok(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed })
+        if !may_continue() {
+            let _ = session.shutdown(shutdown);
+            return Ok(Outcome::Cancelled);
+        }
+        match serve_buffered_http1_repeated(&mut session, router, peer, &self.config, self.max_requests, || may_continue()) {
+            Ok(()) => Ok(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed }),
+            Err(_) if !may_continue() => {
+                if session.handle != 0 { let _ = session.shutdown(shutdown); }
+                Ok(Outcome::Cancelled)
+            }
+            Err(_) => Ok(Outcome::ExchangeFailed),
+        }
     }
 }
 

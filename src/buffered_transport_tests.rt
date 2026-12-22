@@ -1,4 +1,4 @@
-use crate::{serve_buffered_http1, App, BodyLimits, BodyReader, BufferedHttpTransport, Request, RequestValues, Response,
+use crate::{serve_buffered_http1, serve_buffered_http1_repeated, App, BodyLimits, BodyReader, BufferedHttpTransport, Request, RequestValues, Response,
     ServerConfig, Status};
 use std::io;
 use std::net::SocketAddr;
@@ -112,4 +112,43 @@ fn buffered_transport_rejects_invalid_counts_and_upgrade() {
     }
     assert!(run(&router, b"GET /health HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", &config)
         .unwrap().starts_with(b"HTTP/1.0 400"));
+}
+
+
+#[test]
+fn repeated_transport_preserves_pipeline_and_closes_at_limit() {
+    let mut app = App::new();
+    app.post(b"/echo", |request: &Request, _: &mut RequestValues| {
+        Ok(Response::new(Status::Ok, request.body().to_vec()).unwrap())
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig::default();
+    let input = b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabcPOST /echo HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ndef\r\n0\r\n\r\nPOST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nghi";
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2, || true).unwrap();
+    assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\ndef");
+    assert!(serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 0, || true).is_err());
+    assert!(serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 101, || true).is_err());
+}
+
+#[test]
+fn repeated_transport_does_not_dispatch_after_stop() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = stopped.clone();
+    let mut app = App::new();
+    app.get(b"/stop", move |_: &Request, _: &mut RequestValues| {
+        flag.store(true, Ordering::Release);
+        Response::text("stopping")
+    }).unwrap();
+    app.get(b"/never", |_: &Request, _: &mut RequestValues| panic!("dispatch after stop")).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig::default();
+    let input = b"GET /stop HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n";
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    assert!(matches!(serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2,
+        || !stopped.load(Ordering::Acquire)), Err(error) if error.kind() == io::ErrorKind::Interrupted));
+    assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 8\r\n\r\nstopping");
 }
