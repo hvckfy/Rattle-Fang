@@ -8,7 +8,7 @@ use std::time::Duration;
 
 fn main() -> io::Result<()> {
     let mut config = ServerConfig::default();
-    let mut workers = 64;
+    let mut workers = 2;
     let mut wait_ms = 0u64;
     let mut args = std::env::args();
     let _ = args.next_bytes();
