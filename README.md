@@ -4,7 +4,7 @@
 
 Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle), an experimental language with machine-checked contracts and proofs. Fang implements bounded HTTP/1 serving and application development helpers, with explicit resource limits and a proof-enabled hosted Linux build. Fang is not production-ready and its API is unstable; Rattle itself warns against production use. Proof coverage and external assumptions are described in [status](docs/STATUS.md) and the [design reference](docs/DESIGN.md).
 
-The descriptions below cover the current default branch. The published `v0.1.0` is a reproducible **source-only** MVP at its own tagged commit, not a release of every newer feature on `master`. Download the archive and SHA-256 manifest from the release page. No registry publication is confirmed.
+The descriptions below cover the current default branch. The published `v0.1.0` is a reproducible **source-only** MVP at its own tagged commit, not a release of every newer feature on `master`. Download the archive and SHA-256 manifest from the release page, or resolve the same source through the [unofficial community Rattle Registry](https://rattle.onle.gs/).
 
 ## Current capabilities on master
 
@@ -36,7 +36,7 @@ The independent experimental modules below are available from the default-branch
 
 ## Quick start
 
-A separate Rattle project can use a Fang checkout through Bazel's `local_path_override`; the tested arrangement is in [the consumer module](tests/consumer/MODULE.bazel). It requires the pinned Rattle toolchain and Bazel version documented in [status](docs/STATUS.md#rattle-baseline). There is no confirmed registry package. To use the released MVP rather than current development, use the tagged source archive.
+To depend on published `v0.1.0`, use `bazel_dep(name = "fang", version = "0.1.0")` with the [community registry configuration](docs/GETTING_STARTED.md#installation). The entry points to the immutable source archive; the pinned Rattle module and prebuilt compiler still require the [documented toolchain override](docs/STATUS.md#rattle-baseline). For current development, use a Fang checkout through Bazel's `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). That checkout-based build, not a registry-resolved build, is the verified CI path.
 
 The [App example](tests/consumer/app_example.rt) registers `GET /healthz` and serves it on `127.0.0.1:8080`:
 

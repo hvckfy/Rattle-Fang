@@ -6,7 +6,25 @@ For a bounded opt-in deferred response in the fixed concurrent server, see [owne
 
 ## Installation
 
-The published [v0.1.0 release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) provides a source archive and separate SHA-256 manifest, not a compiler or executable. No registry entry is confirmed. This guide describes the default branch, including features added after the release. Use Bazel's `local_path_override` to resolve the chosen Fang source checkout; see the [consumer module](../tests/consumer/MODULE.bazel) and [pinned Rattle toolchain requirements](STATUS.md#rattle-baseline).
+The published [v0.1.0 release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) provides a source archive and separate SHA-256 manifest, not a compiler or executable. It is also indexed by the [unofficial community Rattle Registry](https://rattle.onle.gs/), independently of the canonical GitHub release. This guide describes the default branch, including features added after the release.
+
+For the published version, add the registries to your project's `.bazelrc`, in this order as documented by the [registry maintainers](https://github.com/papaonlegs/rattle-registry#use-it):
+
+```text
+common --registry=https://rattle.onle.gs
+common --registry=https://bcr.bazel.build
+```
+
+Declare the dependency in `MODULE.bazel`:
+
+```starlark
+bazel_dep(name = "fang", version = "0.1.0")
+bazel_dep(name = "rattle")
+```
+
+The registry resolves Fang, not the Rattle toolchain itself. Supply the pinned Rattle module with its prebuilt compiler using `--override_module="rattle=$RATTLE_WORKSPACE"` and Bazel 9.3.1; follow the [toolchain requirements](STATUS.md#rattle-baseline) and the [consumer build target](../tests/consumer/BUILD.bazel) for a Rattle application. The published [registry source record](https://rattle.onle.gs/modules/fang/0.1.0/source.json) points to the canonical archive and its SHA-256 integrity digest. This configuration is the registry-documented resolution path, not a Fang-hosted registry-consumer test result.
+
+For the latest development behavior or a local copy of the tagged source, use Bazel's `local_path_override` to resolve Fang instead. See the [checkout-based consumer module](../tests/consumer/MODULE.bazel), which is the tested installation arrangement in Fang CI.
 
 From `tests/consumer`, the hosted Linux job builds and exercises the exact README source:
 
