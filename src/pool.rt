@@ -9,7 +9,7 @@ use crate::{close_budget, discard_unread, exchange_message, Input, Next, Service
 use std::collections::VecDeque;
 use std::io;
 use std::mem;
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -26,6 +26,7 @@ const WATCHERS: usize = 2;
 
 struct Connection {
     stream: TcpStream,
+    peer: Option<SocketAddr>,
     /// Start of the wait for a request, then of the request. The first request
     /// includes its wait.
     since: Instant,
@@ -198,7 +199,7 @@ impl<'a> Pool<'a> {
     }
 
     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
-    pub(super) fn admit(&self, stream: TcpStream, now: Instant) {
+    pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
         let taken = self.take_slot();
         let Some((index, evicted)) = taken else { return };
         // Closing with unread bytes would reset the response.
@@ -207,7 +208,7 @@ impl<'a> Pool<'a> {
         self.park(Lease {
             index,
             turn,
-            connection: Connection { stream, since: now, served: 0, registered: false },
+            connection: Connection { stream, peer, since: now, served: 0, registered: false },
         });
     }
 
@@ -271,7 +272,8 @@ impl<'a> Pool<'a> {
         loop {
             let served = lease.connection.served;
             let start = lease.connection.since;
-            let next = exchange_message(&mut lease.connection.stream, input, start, &self.service, self.config,
+            let peer = lease.connection.peer;
+            let next = exchange_message(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
                 followup, served + 1 < self.max_requests, &|| self.may_continue(),
                 &|| if followup { self.may_continue() } else { served == 0 || self.may_start() });
             let Some(next) = next else { return self.finish(lease) };
@@ -501,7 +503,7 @@ fn probe_listener_release(fatal: bool) {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-    pool.admit(stream, Instant::now());
+    pool.admit(stream, None, Instant::now());
     let releasing = AtomicBool::new(false);
     let attempted = AtomicBool::new(false);
     let probe = ListenerProbe { socket: listener, releasing: &releasing, attempted: &attempted };
@@ -540,12 +542,12 @@ fn late_report_does_not_reach_the_next_connection_of_a_slot() {
     let stop = AtomicBool::new(false);
     let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     let start = Instant::now();
-    pool.admit(first, start);
+    pool.admit(first, None, start);
     // A worker takes the report, but the slot changes hands before it acts.
     let token = pool.readiness.wait().unwrap().unwrap();
     pool.sweep(start.checked_add(config.read_timeout).unwrap()).unwrap();
     assert_unanswered(&mut expired);
-    pool.admit(second, Instant::now());
+    pool.admit(second, None, Instant::now());
     assert!(pool.claim(token).is_none());
     assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
     let mut wire = Vec::new();
@@ -561,7 +563,7 @@ fn answered(pool: &Pool, listener: &std::net::TcpListener) -> (TcpStream, Instan
     client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     client.write_all(KEPT_REQUEST).unwrap();
     let (stream, _) = listener.accept().unwrap();
-    pool.admit(stream, Instant::now());
+    pool.admit(stream, None, Instant::now());
     assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
     let mut wire = vec![0; KEPT_RESPONSE.len()];
     client.read_exact(&mut wire).unwrap();
@@ -731,7 +733,7 @@ fn a_new_connection_replaces_the_oldest_answered_one() {
                 assert!(start.elapsed() < Duration::from_secs(5), "the byte did not arrive");
             }
         }
-        pool.admit(stream, Instant::now());
+        pool.admit(stream, None, Instant::now());
         {
             let room = pool.room.lock().unwrap();
             assert!(room.lingering.len() <= room.free.len());
@@ -760,7 +762,7 @@ fn lingering_ends_at_the_time_and_byte_limits() {
     let pool = Pool::new(1, Service::Fixed, &config, &stop, 2).unwrap();
     for floods in [false, true] {
         let (mut client, stream) = requested(&listener);
-        pool.admit(stream, Instant::now());
+        pool.admit(stream, None, Instant::now());
         assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
@@ -803,7 +805,7 @@ fn a_worker_looks_for_a_ready_report_before_it_rests() {
         scope.spawn(|| wait_for_test_flag(&served));
         // Every place is taken, but nobody has come to wait yet.
         for _ in 0..WATCHERS { assert!(pool.join_watch(false)); }
-        pool.admit(stream, Instant::now());
+        pool.admit(stream, None, Instant::now());
         assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
         served.store(true, Ordering::Release);
     });

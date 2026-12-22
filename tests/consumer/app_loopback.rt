@@ -115,9 +115,15 @@ fn health_post(_: &Request, values: &mut RequestValues, response: &mut Response)
     response.add_header(b"X-App-Layer", b"yes").map_err(|_| ApplicationError::Internal)
 }
 
+fn peer_handler(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    assert_eq!(req.header_values(b"X-Forwarded-For").len(), 1);
+    Response::text(&req.peer_addr().unwrap().to_string())
+}
+
 fn health_app() -> io::Result<App> {
     let mut app = App::new();
     app.get(b"/health", health_handler)?;
+    app.get(b"/peer", peer_handler)?;
     app.use_middleware(health_pre);
     app.layer(ContextLayer { pre: None, post: Some(health_post) });
     Ok(app)
@@ -131,6 +137,37 @@ fn request_health(client: &mut TcpStream) -> io::Result<()> {
     let mut bytes = vec![0; expected.len()];
     client.read_exact(&mut bytes)?;
     assert_eq!(bytes.as_slice(), expected);
+    Ok(())
+}
+
+/// Forwarded fields must not change the address that the handler sees.
+fn request_peer(client: &mut TcpStream) -> io::Result<()> {
+    client.write_all(b"GET /peer HTTP/1.1\r\nHost:x\r\nX-Forwarded-For: 203.0.113.7\r\nForwarded: for=203.0.113.7\r\n\r\n")?;
+    let address = client.local_addr()?.to_string();
+    let mut expected = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-App-Layer: yes\r\nContent-Length: ".to_vec();
+    expected.extend_from_slice(address.len().to_string().as_bytes());
+    expected.extend_from_slice(b"\r\n\r\n");
+    expected.extend_from_slice(address.as_bytes());
+    let mut bytes = vec![0; expected.len()];
+    client.read_exact(&mut bytes)?;
+    assert_eq!(bytes, expected);
+    Ok(())
+}
+
+fn one_shot_peer() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/peer", peer_handler)?;
+    let router = app.into_router()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.write_all(b"GET /peer HTTP/1.0\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")?;
+    fang::serve_one_with_router(&listener, &router)?;
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire)?;
+    let mut expected = b"\r\n\r\n".to_vec();
+    expected.extend_from_slice(client.local_addr()?.to_string().as_bytes());
+    assert!(wire.ends_with(&expected));
     Ok(())
 }
 
@@ -153,7 +190,8 @@ fn serial_health() -> io::Result<()> {
                         Err(error) => return Err(error),
                     }
                 };
-                request_health(&mut stream)
+                request_health(&mut stream)?;
+                request_peer(&mut stream)
             })();
             stop.store(true, Ordering::Release);
             result
@@ -180,7 +218,11 @@ fn concurrent_clients(address: &SocketAddr) -> io::Result<()> {
     let mut second = TcpStream::connect_timeout(address, timeout)?;
     request_health(&mut second)?;
     // The second connection was served while the first one stayed open.
-    request_health(&mut first)
+    request_health(&mut first)?;
+    // Interleaved connections keep their own addresses.
+    request_peer(&mut first)?;
+    request_peer(&mut second)?;
+    request_peer(&mut first)
 }
 
 fn concurrent_app() -> io::Result<()> {
@@ -292,6 +334,7 @@ fn status_cases() -> io::Result<()> {
 fn main() -> io::Result<()> {
     concurrent_app()?;
     serial_health()?;
+    one_shot_peer()?;
     status_cases()?;
     let mut app = App::new();
     app.get(b"/get", handler)?;
