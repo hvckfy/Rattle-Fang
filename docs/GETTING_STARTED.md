@@ -102,6 +102,16 @@ Call `App::enable_nosniff()` before compiling the application to append `X-Conte
 
 To control what browsers send in `Referer`, call `App::enable_referrer_policy(ReferrerPolicy::StrictOriginWhenCrossOrigin)` or another `ReferrerPolicy` value. The field follows the same rules as `nosniff`, including the 500 when a matched response already sets it.
 
+## Run behind a reverse proxy
+
+A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP/1.1 to Fang. The [nginx configuration](../tests/consumer/proxy-nginx.conf) shows the settings that matter:
+
+- **Connections:** Each idle upstream connection occupies one Fang worker. Keep the total `keepalive` count of all nginx worker processes below `ConcurrentConfig::workers`. Close idle connections before Fang's five-second idle timeout, so that nginx does not reuse a connection that Fang is closing.
+- **Server-sent events:** With buffering on, nginx holds small events until more data arrives or the stream ends. Set `proxy_buffering off`, or add `X-Accel-Buffering: no` to the response with `add_header`.
+- **Slow clients:** With buffering off, a slow client slows the Fang stream, and the stream must still finish within Fang's write timeout.
+
+The hosted `consumer` check runs a [fixture](../tests/consumer/proxy_fixture.rt) directly and through nginx 1.30.9, pinned by image digest. The [check](../tests/consumer/check-proxy.py) compares status, application fields and body for GET and HEAD, and covers connection reuse, event timing, slow and stalled readers, and client cancellation. It runs over plain loopback HTTP and does not cover TLS, HTTP/2, request bodies or performance.
+
 ## Generate a response request ID
 
 Call `App::enable_request_id()` before compiling the application. Normal and early matched-route responses then carry `X-Request-ID: 1`, `X-Request-ID: 2`, and so on from that router. Fang does not echo the client's ID or pass the generated ID to callbacks. Leave one metadata line and enough bytes for the complete field after post-handlers and any `nosniff` and `Referrer-Policy` fields; do not set `X-Request-ID` yourself when the policy is enabled. See the [consumer example](../tests/consumer/request_id_example.rt) and [policy scope and counter limits](DESIGN.md#application-setup).
