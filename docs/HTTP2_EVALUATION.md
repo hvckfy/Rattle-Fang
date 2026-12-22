@@ -1,6 +1,6 @@
 # HTTP/2 and gRPC evaluation (Planned)
 
-This is the proposed FANG-026 design for [#180](https://github.com/hvckfy/Rattle-Fang/issues/180), not an implemented transport or public API. The smallest useful target is an opt-in cleartext HTTP/2 server for trusted internal networks, followed by unary gRPC. No browser, HTTP/3, encrypted HTTP/2, extended CONNECT, server push, gRPC-Web, automatic retries or compression support is claimed. Implementation requires review of the following limits and proof-enabled hosted experiments.
+This is the evaluated FANG-026 design from closed feasibility issue [#180](https://github.com/hvckfy/Rattle-Fang/issues/180), not an implemented HTTP/2 transport or public API. The follow-on implementation gates remain planned; an HTTP/2 frontend reverse proxy and the separate buffered HTTP/1 HTTPS pilot do not establish native HTTP/2 support. The smallest useful target is an opt-in cleartext HTTP/2 server for trusted internal networks, followed by unary gRPC. No browser, HTTP/3, encrypted HTTP/2, extended CONNECT, server push, gRPC-Web, automatic retries or compression support is claimed. Implementation requires review of the following limits and proof-enabled hosted experiments.
 
 ## Current implementation boundary
 

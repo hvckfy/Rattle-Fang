@@ -1,6 +1,6 @@
 # Optional HTTPS transport evaluation (FANG-026)
 
-[Issue #221](https://github.com/hvckfy/Rattle-Fang/issues/221) reopens TLS serving. Plain HTTP and the optional outbound [OpenSSL adapter](../packages/fang-tls-openssl/README.md) already have separate paths. The [optional buffered HTTPS pilot](../packages/fang-https-openssl/README.md) is a separate integration with initial hosted verification; the outbound client does not make Fang an HTTPS server.
+[Issue #221](https://github.com/hvckfy/Rattle-Fang/issues/221) completed the initial optional buffered HTTPS scope. Plain HTTP and the optional outbound [OpenSSL adapter](../packages/fang-tls-openssl/README.md) already have separate paths. The [optional buffered HTTPS pilot](../packages/fang-https-openssl/README.md) is a separate merged integration with hosted verification; the outbound client does not make Fang an HTTPS server.
 
 ## Implementation candidates
 
@@ -44,11 +44,11 @@ The native core and plaintext application proofs remain unchanged in scope. An H
 
 ## Hosted verification and remaining gates
 
-All checks run on standard GitHub-hosted Ubuntu 24.04 with the pinned official Rattle compiler, the maintained OpenSSL system pin, and explicit foreign verdict evidence. No local builds or tests. The [initial hosted run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51143598345) at `800468236f846aa44dfff64aa05370495fd10cc3` passed the conditional verdict build, unit tests and 24 actual HTTPS connections. Re-run the gates on every changed head.
+All checks run on standard GitHub-hosted Ubuntu 24.04 with the pinned official Rattle compiler, the maintained OpenSSL system pin, and explicit foreign verdict evidence. No local builds or tests. The [initial hosted run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51143598345) at `800468236f846aa44dfff64aa05370495fd10cc3` passed the conditional verdict build, unit tests and 24 actual HTTPS connections. Re-run the gates on every changed head. The pilot has passed its scoped hosted verification; the subsequent requirements below describe future extension gates, not already available protocol features. Persistent HTTPS is separately tracked in [#287](https://github.com/hvckfy/Rattle-Fang/issues/287).
 
 - Use independent OpenSSL/curl clients and test TLS 1.2/1.3, ALPN http/1.1/absent/incompatible, cleartext on the TLS port, incomplete/slow handshakes, timeout and shutdown, and stale or closed handles. Verify wrong CA/name/expired certificates are rejected by independently configured clients, not by assuming the server authenticates itself for them.
 - Load matching/unmatched/oversized credentials, reject invalid reload without losing the live certificate, exercise generation replacement and existing session lifetime. Verify resource/worker caps, connection refusal and successful progress despite stalled peers.
 - Compare observable complete HTTP request/response behavior with the current parser and router, malformed heads, chunked/fixed-body bounds, peer metadata, HEAD/errors, and unsupported streaming/upgrade rejection. Verify ordinary native proof/consumer/archive checks and no additional default dependency. Run matched benchmarks for changes in default request paths; publish actual runner evidence before claiming any performance result.
-- Treat persistence, streaming, WebSockets over TLS, SNI and HTTP/2 as separate unsupported features until independently verified. Keep the existing [reverse-proxy guide](GETTING_STARTED.md#run-behind-a-reverse-proxy) as the current deployed TLS option.
+- Treat persistence, streaming, WebSockets over TLS, SNI and HTTP/2 as separate unsupported features until independently verified. Keep the existing [reverse-proxy guide](GETTING_STARTED.md#run-behind-a-reverse-proxy) as an alternative external TLS termination boundary; neither path is a claim of production readiness.
 
 Policy sources: [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446.html), [RFC 7301](https://www.rfc-editor.org/rfc/rfc7301.html), [RFC 8996](https://www.rfc-editor.org/rfc/rfc8996.html), and [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113.html).
