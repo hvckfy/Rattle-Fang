@@ -1,0 +1,266 @@
+use crate::{quote_json_string, ApplicationError, JsonError, JsonFieldError, JsonIntegerError, JsonText, Response,
+    Status, BODY_LIMIT};
+
+/// Why a JSON object is not a valid record. Field names come from the application;
+/// submitted names and values are never included.
+#[derive(Debug)]
+pub enum JsonRecordError {
+    /// The media type is wrong, or the body is not one JSON document within the limits.
+    Document,
+    NotObject,
+    /// The object has more than 32 members.
+    TooManyFields,
+    Missing(&'static str),
+    Duplicate(&'static str),
+    /// Another JSON type, or a number with a fraction or exponent.
+    WrongType(&'static str),
+    /// An integer outside the `i64` range.
+    OutOfRange(&'static str),
+    /// The value breaks an application rule. Only the application creates this error.
+    Invalid(&'static str),
+    /// Field lookup failed inside Fang.
+    Internal,
+}
+
+impl JsonRecordError {
+    /// Build `{"error":<kind>,"field":<name>}` with status 422 for `Invalid` and 400 otherwise.
+    /// The field is omitted for errors of the whole document.
+    pub fn response(&self) -> Result<Response, ApplicationError> {
+        let (kind, field) = match self {
+            Self::Document => ("invalid_document", None),
+            Self::NotObject => ("not_an_object", None),
+            Self::TooManyFields => ("too_many_fields", None),
+            Self::Missing(name) => ("missing", Some(*name)),
+            Self::Duplicate(name) => ("duplicate", Some(*name)),
+            Self::WrongType(name) => ("wrong_type", Some(*name)),
+            Self::OutOfRange(name) => ("out_of_range", Some(*name)),
+            Self::Invalid(name) => ("invalid", Some(*name)),
+            Self::Internal => return Err(ApplicationError::Internal),
+        };
+        let status = if matches!(self, Self::Invalid(_)) { Status::UnprocessableContent } else { Status::BadRequest };
+        report(status, kind, field).map_err(|_| ApplicationError::Internal)
+    }
+}
+
+fn report(status: Status, kind: &str, field: Option<&str>) -> Result<Response, JsonError> {
+    let mut writer = JsonWriter::new().string("error", kind.as_bytes())?;
+    if let Some(name) = field { writer = writer.string("field", name.as_bytes())?; }
+    Response::json(status, writer.finish())
+}
+
+/// Reads fields of one flat JSON object into owned values. Unknown fields are ignored.
+/// Each call scans the document again. The optional forms return `None` for an absent
+/// field and for `null`.
+pub struct JsonObject<'a> {
+    document: JsonText<'a>,
+}
+
+impl<'a> JsonObject<'a> {
+    /// The first field call reports a document that is not an object.
+    pub fn new(document: JsonText<'a>) -> Self { Self { document } }
+
+    /// Decode a required string into UTF-8 bytes. It can be empty.
+    pub fn string(&self, name: &'static str) -> Result<Vec<u8>, JsonRecordError> {
+        decode_string(name, &self.required(name)?)
+    }
+
+    pub fn optional_string(&self, name: &'static str) -> Result<Option<Vec<u8>>, JsonRecordError> {
+        match self.optional(name)? {
+            Some(value) => Ok(Some(decode_string(name, &value)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Convert a required number without a fraction or exponent.
+    pub fn integer(&self, name: &'static str) -> Result<i64, JsonRecordError> {
+        match self.document.field_i64(name) {
+            Ok(value) => value.ok_or(JsonRecordError::Missing(name)),
+            Err(JsonIntegerError::Lookup(error)) => Err(lookup_error(name, error)),
+            Err(JsonIntegerError::NotNumber | JsonIntegerError::NotInteger) => Err(JsonRecordError::WrongType(name)),
+            Err(JsonIntegerError::OutOfRange) => Err(JsonRecordError::OutOfRange(name)),
+        }
+    }
+
+    pub fn optional_integer(&self, name: &'static str) -> Result<Option<i64>, JsonRecordError> {
+        if self.optional(name)?.is_none() { return Ok(None); }
+        Ok(Some(self.integer(name)?))
+    }
+
+    /// Accept exactly `true` or `false`.
+    pub fn boolean(&self, name: &'static str) -> Result<bool, JsonRecordError> {
+        decode_boolean(name, &self.required(name)?)
+    }
+
+    pub fn optional_boolean(&self, name: &'static str) -> Result<Option<bool>, JsonRecordError> {
+        match self.optional(name)? {
+            Some(value) => Ok(Some(decode_boolean(name, &value)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn required(&self, name: &'static str) -> Result<JsonText<'a>, JsonRecordError> {
+        self.lookup(name)?.ok_or(JsonRecordError::Missing(name))
+    }
+
+    fn optional(&self, name: &'static str) -> Result<Option<JsonText<'a>>, JsonRecordError> {
+        let found = self.lookup(name)?;
+        if let Some(value) = &found {
+            if value.as_bytes() == b"null" { return Ok(None); }
+        }
+        Ok(found)
+    }
+
+    fn lookup(&self, name: &'static str) -> Result<Option<JsonText<'a>>, JsonRecordError> {
+        self.document.field(name).map_err(|error| lookup_error(name, error))
+    }
+}
+
+fn lookup_error(name: &'static str, error: JsonFieldError) -> JsonRecordError {
+    match error {
+        JsonFieldError::NotObject => JsonRecordError::NotObject,
+        JsonFieldError::TooManyFields => JsonRecordError::TooManyFields,
+        JsonFieldError::DuplicateField => JsonRecordError::Duplicate(name),
+        JsonFieldError::Invalid => JsonRecordError::Internal,
+    }
+}
+
+fn decode_string(name: &'static str, value: &JsonText) -> Result<Vec<u8>, JsonRecordError> {
+    value.decode_string().map_err(|_| JsonRecordError::WrongType(name))
+}
+
+fn decode_boolean(name: &'static str, value: &JsonText) -> Result<bool, JsonRecordError> {
+    match value.as_bytes() {
+        b"true" => Ok(true),
+        b"false" => Ok(false),
+        _ => Err(JsonRecordError::WrongType(name)),
+    }
+}
+
+/// Writes one flat JSON object of at most 65,536 bytes, with fields in call order.
+/// A failed call consumes the writer, so a partial document cannot be sent.
+/// Repeated names are not detected.
+pub struct JsonWriter {
+    // Always leaves room for the closing brace.
+    out: Vec<u8>,
+}
+
+impl JsonWriter {
+    pub fn new() -> Self { Self { out: vec![b'{'] } }
+
+    /// Quote UTF-8 bytes.
+    pub fn string(self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
+        let text = quote_json_string(value)?;
+        self.member(name, &text)
+    }
+
+    pub fn integer(self, name: &str, value: i64) -> Result<Self, JsonError> {
+        self.member(name, value.to_string().as_bytes())
+    }
+
+    pub fn boolean(self, name: &str, value: bool) -> Result<Self, JsonError> {
+        let text: &[u8] = if value { b"true" } else { b"false" };
+        self.member(name, text)
+    }
+
+    pub fn null(self, name: &str) -> Result<Self, JsonError> { self.member(name, b"null") }
+
+    /// Return the complete document, ready for `Response::json`.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.out.push(b'}');
+        self.out
+    }
+
+    fn member(mut self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
+        let key = quote_json_string(name.as_bytes())?;
+        let is_first = self.out.len() == 1;
+        let separators = if is_first { 1 } else { 2 };
+        if key.len() + value.len() + separators > BODY_LIMIT - 1 - self.out.len() { return Err(JsonError::TooLarge); }
+        if !is_first { self.out.push(b','); }
+        self.out.extend_from_slice(&key);
+        self.out.push(b':');
+        self.out.extend_from_slice(value);
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+fn object(text: &[u8]) -> JsonObject<'_> { JsonObject::new(JsonText::parse(text).unwrap()) }
+
+#[test]
+fn record_fields_decode_to_owned_values() {
+    let all = object(b" {\"s\":\"\\u0041\",\"i\": -7 ,\"b\":true,\"other\":[],\"other\":{}} ");
+    assert_eq!(all.string("s").unwrap().as_slice(), b"A");
+    assert_eq!(all.optional_string("s").unwrap().unwrap().as_slice(), b"A");
+    assert_eq!(all.integer("i").unwrap(), -7);
+    assert_eq!(all.optional_integer("i").unwrap(), Some(-7));
+    assert!(all.boolean("b").unwrap());
+    assert_eq!(all.optional_boolean("b").unwrap(), Some(true));
+
+    for text in [b"{}".as_slice(), b"{\"x\":null}".as_slice()] {
+        let none = object(text);
+        assert!(none.optional_string("x").unwrap().is_none());
+        assert!(none.optional_integer("x").unwrap().is_none());
+        assert!(none.optional_boolean("x").unwrap().is_none());
+    }
+}
+
+#[test]
+fn record_errors_separate_missing_duplicate_and_wrong_fields() {
+    let empty = object(b"{}");
+    assert!(matches!(empty.string("x"), Err(JsonRecordError::Missing("x"))));
+    assert!(matches!(empty.integer("x"), Err(JsonRecordError::Missing("x"))));
+    assert!(matches!(empty.boolean("x"), Err(JsonRecordError::Missing("x"))));
+
+    let twice = object(b"{\"x\":null,\"\\u0078\":null}");
+    assert!(matches!(twice.optional_string("x"), Err(JsonRecordError::Duplicate("x"))));
+    assert!(matches!(twice.integer("x"), Err(JsonRecordError::Duplicate("x"))));
+    assert!(matches!(twice.boolean("x"), Err(JsonRecordError::Duplicate("x"))));
+
+    let null = object(b"{\"x\":null}");
+    assert!(matches!(null.string("x"), Err(JsonRecordError::WrongType("x"))));
+    assert!(matches!(null.integer("x"), Err(JsonRecordError::WrongType("x"))));
+    assert!(matches!(null.boolean("x"), Err(JsonRecordError::WrongType("x"))));
+
+    let text = object(b"{\"x\":\"true\"}");
+    assert!(matches!(text.optional_integer("x"), Err(JsonRecordError::WrongType("x"))));
+    assert!(matches!(text.optional_boolean("x"), Err(JsonRecordError::WrongType("x"))));
+    assert!(matches!(object(b"{\"x\":1.0}").integer("x"), Err(JsonRecordError::WrongType("x"))));
+    assert!(matches!(object(b"{\"x\":1}").optional_string("x"), Err(JsonRecordError::WrongType("x"))));
+    assert!(matches!(object(b"{\"x\":9223372036854775808}").integer("x"), Err(JsonRecordError::OutOfRange("x"))));
+
+    assert!(matches!(object(b"[]").string("x"), Err(JsonRecordError::NotObject)));
+    let mut wide = b"{\"x\":0".to_vec();
+    for _ in 0..32 { wide.extend_from_slice(b",\"y\":0"); }
+    wide.push(b'}');
+    assert!(matches!(object(&wide).integer("x"), Err(JsonRecordError::TooManyFields)));
+}
+
+#[test]
+fn writer_keeps_order_and_reads_back() {
+    assert_eq!(JsonWriter::new().finish().as_slice(), b"{}");
+    let text = JsonWriter::new().string("s\"", b"a\n\xc3\xa9").unwrap().integer("min", i64::MIN).unwrap()
+        .integer("max", i64::MAX).unwrap().boolean("t", true).unwrap().boolean("f", false).unwrap().null("n").unwrap()
+        .finish();
+    assert_eq!(text.as_slice(),
+        b"{\"s\\\"\":\"a\\u000a\xc3\xa9\",\"min\":-9223372036854775808,\"max\":9223372036854775807,\"t\":true,\"f\":false,\"n\":null}");
+    let back = object(&text);
+    assert_eq!(back.string("s\"").unwrap().as_slice(), b"a\n\xc3\xa9");
+    assert_eq!(back.integer("min").unwrap(), i64::MIN);
+    assert_eq!(back.integer("max").unwrap(), i64::MAX);
+    assert!(matches!(JsonWriter::new().string("s", b"\xff"), Err(JsonError::Invalid)));
+}
+
+#[test]
+fn writer_limit_covers_the_complete_document() {
+    // `{"a":"` and `"}` take 8 bytes. A second field `,"b":0` takes 6.
+    let mut value = Vec::new();
+    value.resize(BODY_LIMIT - 14, b'x');
+    let text = JsonWriter::new().string("a", &value).unwrap().integer("b", 0).unwrap().finish();
+    assert_eq!(text.len(), BODY_LIMIT);
+    assert!(JsonText::parse(&text).is_ok());
+    assert!(matches!(JsonWriter::new().string("a", &value).unwrap().integer("b", 10), Err(JsonError::TooLarge)));
+    value.resize(BODY_LIMIT - 8, b'x');
+    assert_eq!(JsonWriter::new().string("a", &value).unwrap().finish().len(), BODY_LIMIT);
+    value.push(b'x');
+    assert!(matches!(JsonWriter::new().string("a", &value), Err(JsonError::TooLarge)));
+}
