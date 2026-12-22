@@ -18,10 +18,10 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args();
     let _ = args.next_bytes();
     if let Some(option) = args.next_bytes() {
-        if option != b"--backlog=4096" || args.next_bytes().is_some() {
+        if option != b"--backlog=128" || args.next_bytes().is_some() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        config.listen_backlog = 4096;
+        config.listen_backlog = 128;
     }
     let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
     let port = server.local_addr()?.port();

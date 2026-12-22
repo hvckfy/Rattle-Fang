@@ -142,6 +142,18 @@ class DiagnosticTests(unittest.TestCase):
                                 {"fang": binary, "client": binary}, output, {}, diagnostic)
                 return report, server
 
+    def test_only_the_128_arm_overrides_the_default_backlog(self):
+        for requested, options in ((128, ["--backlog=128"]), (4096, [])):
+            with self.subTest(requested=requested):
+                diagnostic = {"variant": "backlog", "requested_backlog": requested, "requests": 4096}
+                with patch("run.subprocess.Popen", side_effect=OSError("not started")) as popen, \
+                        tempfile.TemporaryDirectory() as temp:
+                    binary = Path(temp) / "fang"
+                    binary.write_bytes(b"x")
+                    sample("fang", "json", 1, "new-tcp", 1, {"fang": binary, "client": binary}, Path(temp), {},
+                           diagnostic)
+                self.assertEqual(popen.call_args.args[0], [binary, *options])
+
     def test_sample_backlog_shutdown_paths_and_schema_gate(self):
         backlog = {"variant": "backlog-128-4096-0ms", "requested_backlog": 128, "requests": 4096}
         for waits, status, exit_code, shutdown, reason in (
