@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import resource
+import re
 import socket
 import statistics
 import subprocess
@@ -47,6 +48,8 @@ KERATINE_CLIENTS = (1, 16, 64)
 TARGETS = {"gin": "Gin", "axum": "Axum"}
 ROUTINE_TARGETS = {**TARGETS, "keratine": "Keratine"}
 TARGET_MATRICES = ("routine", "extended", "latency", "waiting-async")
+FANG_ONLY_MATRICES = ("fang-routine", "fang-extended", "fang-latency")
+MAX_FANG_REVISIONS = 5
 SERVER_TIMEOUT = 10
 CLIENT_TIMEOUT = 120
 SS_INTERVAL = 0.020
@@ -580,12 +583,18 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     report["listener"] = listener_context(server.pid, port, calibration)
                     if "requested_backlog" in diagnostic:
                         verify_backlog(report["listener"], diagnostic["requested_backlog"])
+                if diagnostic and diagnostic.get("fang_only"):
+                    # Observe the actual listener before measurement; do not sample it in the timed window.
+                    report["fang_only_listener"] = listener_context(server.pid, port, calibration)
+                    verify_backlog(report["fang_only_listener"], diagnostic["requested_backlog"])
                 report["measurement"], report["server_cpu_percent"] = request_phase(
                     binaries["client"], port, workload, clients,
                     (diagnostic["requests"] if diagnostic else REQUESTS) // clients, batch, logs, "measurement", env,
                     server.pid, diagnostic, report.get("listener"),
                 )
                 report["server_peak_rss_bytes"] = peak_rss(server.pid)
+                if diagnostic and diagnostic.get("fang_only"):
+                    report["memory_after"] = process_memory(server.pid, logs, "after")
                 if diagnostic and diagnostic.get("memory_profile"):
                     report["memory"]["after"] = process_memory(
                         server.pid, logs, "after", repetition == 1, attribute_stacks=True)
@@ -652,7 +661,7 @@ def summary(report):
         return (f"## Stock listener observation: workload {report['status']}\n\n"
                 f"{len(rows)} process records; {identified} listeners identified; {sampled} with queue readings. "
                  "Inspect coverage and missing reasons in `listener-results.json` before interpreting queues.\n")
-    if report["matrix"] == "latency":
+    if report["matrix"] == "latency" or report["matrix"] in FANG_ONLY_MATRICES:
         return latency_summary(report)
     if report["matrix"] in ("waiting", "waiting-async"):
         return waiting_summary(report)
@@ -721,21 +730,18 @@ def compare(workload, mode, clients, samples, target):
 
 
 def metadata(cpus, binaries, output):
+    fang_only = "gin" not in binaries
+    go_executables = [binaries["client"]] if fang_only else [binaries["gin"], binaries["client"]]
     with (output / "go-build-info.log").open("w") as log:
-        subprocess.run(["go", "version", "-m", binaries["gin"], binaries["client"]], stdout=log, check=True)
+        subprocess.run(["go", "version", "-m", *go_executables], stdout=log, check=True)
     cpu_info = Path("/proc/cpuinfo").read_text().splitlines()
     quota = Path("/sys/fs/cgroup/cpu.max")
-    return {
+    result = {
         "fang_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "rattle_commit": os.environ["RATTLE_COMMIT"],
         "bazel_version": subprocess.check_output(["bazel", "--version"], text=True).strip(),
         "go_version": subprocess.check_output(["go", "version"], text=True).strip(),
-        "gin_version": "v1.12.0",
-        "gin_commit": "73726dc606796a025971fe451f0aa6f1b9b847f6",
         "go_build_info": "go-build-info.log",
-        "axum_version": "0.8.9",
-        "rustc_version": subprocess.check_output(["rustc", "--version"], cwd=Path(__file__).parent / "axum",
-                                                 text=True).strip(),
         "python_version": platform.python_version(),
         "runner": "ubuntu-24.04",
         "runner_image": os.getenv("ImageVersion"),
@@ -752,6 +758,11 @@ def metadata(cpus, binaries, output):
         "fang_queue_capacity": 1024,
         "fang_server_connection_request_cap": 100,
     }
+    if not fang_only:
+        result.update(gin_version="v1.12.0", gin_commit="73726dc606796a025971fe451f0aa6f1b9b847f6",
+                      axum_version="0.8.9", rustc_version=subprocess.check_output(
+                          ["rustc", "--version"], cwd=Path(__file__).parent / "axum", text=True).strip())
+    return result
 
 
 def diagnostic_cases():
@@ -1168,16 +1179,44 @@ def waiting_summary(report):
     return "\n".join(lines) + "\n"
 
 
-def latency_cases(arms):
+def latency_cases(arms, clients_levels=LATENCY_CLIENTS, requests=LATENCY_REQUESTS,
+                  repetitions=LATENCY_REPETITIONS, variant="latency"):
     """Visit every cell in each repetition and rotate its arms, so runner drift reaches all of them."""
-    for repetition in range(1, LATENCY_REPETITIONS + 1):
+    for repetition in range(1, repetitions + 1):
         first = (repetition - 1) % len(arms)
         for workload in WORKLOADS:
             for mode in ("keep-alive", "new-tcp"):
-                for clients in LATENCY_CLIENTS:
+                for clients in clients_levels:
                     for arm in arms[first:] + arms[:first]:
                         yield arm, workload, clients, mode, repetition, dict(
-                            variant="latency", requests=LATENCY_REQUESTS, stagger_ms=0, trace=False)
+                            variant=variant, requests=requests, stagger_ms=0, trace=False)
+
+
+def fang_only_arms(revisions, head):
+    """Validate labels before constructing paths or samples; no non-Fang arm is permitted."""
+    if len(revisions) > MAX_FANG_REVISIONS:
+        raise ValueError(f"at most {MAX_FANG_REVISIONS} reference revisions")
+    if any(not re.fullmatch(r"[0-9a-f]{40}", revision) for revision in revisions):
+        raise ValueError("references must be full lowercase commit hashes")
+    if len(set(revisions)) != len(revisions) or head in revisions:
+        raise ValueError("reference revisions must be distinct and differ from the selected head")
+    return ("fang", *revisions)
+
+
+def fang_only_cells(matrix, arms):
+    if matrix == "fang-latency":
+        return LATENCY_CLIENTS, LATENCY_REQUESTS, LATENCY_REPETITIONS
+    if matrix == "fang-routine":
+        return ROUTINE_CLIENTS, REQUESTS, max(REPETITIONS, len(arms))
+    if matrix == "fang-extended":
+        return ROUTINE_CLIENTS + EXTENDED_CLIENTS, REQUESTS, max(REPETITIONS, len(arms))
+    raise ValueError("not a Fang-only matrix")
+
+
+def fang_only_cases(matrix, arms):
+    levels, requests, repetitions = fang_only_cells(matrix, arms)
+    for *case, diagnostic in latency_cases(arms, levels, requests, repetitions, matrix):
+        yield (*case, dict(diagnostic, fang_only=True, extended_tail=True, requested_backlog=4096))
 
 
 def latency_metrics(row):
@@ -1186,7 +1225,7 @@ def latency_metrics(row):
     ticks = measurement["server_cpu_window"]["delta_ticks"]
     before, after = (measurement["server_context_switches"][side]["value"] for side in ("before", "after"))
     rss = row["server_peak_rss_bytes"]["value"]
-    return dict(
+    result = dict(
         requests_per_second=measurement["requests_per_second"],
         **{f"{name}_ms": measurement["latency_ms"][name] for name in ("p50", "p95", "p99")},
         server_cpu_us_per_request=(
@@ -1196,6 +1235,11 @@ def latency_metrics(row):
         server_switches_per_request=None if before is None or after is None else (after - before) / requests,
         server_peak_rss_mib=None if rss is None else rss / 2**20,
     )
+    if row.get("diagnostic", {}).get("fang_only"):
+        result["p99.9_ms"] = measurement["latency_ms"].get("p99.9")
+        pss = row.get("memory_after", {}).get("smaps_rollup", {}).get("value") or {}
+        result["server_pss_after_mib"] = pss["Pss"] / 2**20 if "Pss" in pss else None
+    return result
 
 
 def percent_change(value, base):
@@ -1229,7 +1273,7 @@ def latency_comparisons(samples, reference):
                 requests_ge_100ms=sum(m["requests_ge_100ms"] for m in measured),
                 requests_ge_1s=sum(m["requests_ge_1s"] for m in measured),
                 values={name: spread([run[name] for run in runs.values()]) for name in names},
-                change_percent=None if arm == reference else {
+                change_percent=None if reference is None or arm == reference else {
                     name: spread([percent_change(run[name], base[repetition][name])
                                   for repetition, run in runs.items() if repetition in base])
                     for name in names},
@@ -1238,6 +1282,7 @@ def latency_comparisons(samples, reference):
 
 
 def latency_summary(report):
+    fang_only = report["matrix"] in FANG_ONLY_MATRICES
     def median(value, digits):
         return "n/a" if value is None else f"{value['median']:,.{digits}f}"
 
@@ -1249,36 +1294,49 @@ def latency_summary(report):
         return arm if arm in ("fang", *TARGETS) else f"`{arm[:9]}`"
 
     lines = [
-        f"## Latency comparison: {report['status']}", "",
+        f"## {'Fang-only ' + report['matrix'].removeprefix('fang-') + ' benchmark' if fang_only else 'Latency comparison'}: {report['status']}", "",
         f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']} · "
-        f"{len(report['samples'])} samples of {LATENCY_REQUESTS:,} requests", "",
+        f"{len(report['samples'])} samples of {report.get('requests_per_sample', LATENCY_REQUESTS):,} requests", "",
         "Medians over the repetitions of each cell, with the range in parentheses. Counts and errors are totals.", "",
         "| Payload | Mode | Clients | Server | Passed | Req/s | P50 ms | P95 ms | P99 ms | ≥100 ms | ≥1 s | Errors "
         "| Server CPU µs/req | Switches/req | Peak MiB |",
         "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    if fang_only:
+        lines[-2] = lines[-2].replace("P99 ms |", "P99 ms | P99.9 ms |") + " PSS after MiB |"
+        lines[-1] += " ---: | ---: |"
     for cell in report["comparisons"]:
         values = cell["values"].get
         lines.append("| " + " | ".join(map(str, (
             cell["workload"], cell["mode"], cell["clients"], label(cell["framework"]),
             f"{cell['passed']}/{cell['samples']}", median(values("requests_per_second"), 0),
             median(values("p50_ms"), 3), median(values("p95_ms"), 2), ranged(values("p99_ms"), ".2f"),
+            *([ranged(values("p99.9_ms"), ".2f")] if fang_only else []),
             cell["requests_ge_100ms"], cell["requests_ge_1s"], cell["errors"],
             median(values("server_cpu_us_per_request"), 1), median(values("server_switches_per_request"), 2),
-            median(values("server_peak_rss_mib"), 1)))) + " |")
+            median(values("server_peak_rss_mib"), 1),
+            *([median(values("server_pss_after_mib"), 1)] if fang_only else [])))) + " |")
+    if fang_only and report["reference"] is None:
+        lines += ["", "Single Fang revision: no comparison or speedup is inferred."]
+        lines += ["", f"See `{report['matrix']}-results.json` and per-sample logs for raw latency and unavailable metrics."]
+        return "\n".join(lines) + "\n"
     lines += [
         "", f"### Percent change relative to {label(report['reference'])}", "",
         "Medians of the changes within each repetition, with the range in parentheses.", "",
         "| Payload | Mode | Clients | Server | Req/s | P50 | P95 | P99 | Server CPU/req |",
         "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
+    change_metrics = ("requests_per_second", "p50_ms", "p95_ms", "p99_ms", "server_cpu_us_per_request")
+    if fang_only:
+        lines[-2] += " P99.9 | Peak RSS | PSS after |"
+        lines[-1] += " ---: | ---: | ---: |"
+        change_metrics += ("p99.9_ms", "server_peak_rss_mib", "server_pss_after_mib")
     for cell in report["comparisons"]:
         if cell["change_percent"] is not None:
             lines.append("| " + " | ".join(map(str, (
                 cell["workload"], cell["mode"], cell["clients"], label(cell["framework"]),
-                *(ranged(cell["change_percent"].get(name), "+.1f") for name in (
-                    "requests_per_second", "p50_ms", "p95_ms", "p99_ms", "server_cpu_us_per_request"))))) + " |")
-    lines += ["", "See `latency-results.json` and the per-sample logs for raw latency and unavailable metrics."]
+                *(ranged(cell["change_percent"].get(name), "+.1f") for name in change_metrics)))) + " |")
+    lines += ["", f"See `{report['matrix']}-results.json` and the per-sample logs for raw latency and unavailable metrics."]
     return "\n".join(lines) + "\n"
 
 
@@ -1300,13 +1358,13 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
             failed = True
             publish()
             print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
-            if matrix not in ("backlog", "latency", "waiting", "waiting-async", "memory", "keratine", "adaptive"):
+            if matrix not in ("backlog", "latency", "waiting", "waiting-async", "memory", "keratine", "adaptive", *FANG_ONLY_MATRICES):
                 return 1
             continue
         publish()
     if matrix == "diagnostic":
         report["trace_overhead_pairs"] = trace_overhead(report["samples"])
-    if matrix == "latency":
+    if matrix == "latency" or matrix in FANG_ONLY_MATRICES:
         report["comparisons"] = latency_comparisons(report["samples"], report["reference"])
     if not failed:
         report["status"] = "passed"
@@ -1317,18 +1375,27 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog",
-                                             "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive"), required=True)
+                                             "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive",
+                                             *FANG_ONLY_MATRICES), required=True)
     parser.add_argument("--revision", action="append", default=[], metavar="COMMIT",
-                        help="another Fang executable in the bin directory; the first is the latency reference")
+                        help="another Fang executable in the bin directory; first is the paired reference")
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.revision and args.matrix != "latency":
-        parser.error("--revision requires the latency matrix")
+    fang_only = args.matrix in FANG_ONLY_MATRICES
+    if args.revision and args.matrix != "latency" and not fang_only:
+        parser.error("--revision requires the latency or a Fang-only matrix")
     args.output.mkdir(parents=True, exist_ok=True)
-    names = ("fang", *args.revision) + (
-        tuple(ROUTINE_TARGETS) if args.matrix in ("routine", "extended") else
-        tuple(TARGETS) if args.matrix in TARGET_MATRICES else ("gin",)) + ("client",)
+    if fang_only:
+        try:
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            names = fang_only_arms(args.revision, head) + ("client",)
+        except ValueError as error:
+            parser.error(str(error))
+    else:
+        names = ("fang", *args.revision) + (
+            tuple(ROUTINE_TARGETS) if args.matrix in ("routine", "extended") else
+            tuple(TARGETS) if args.matrix in TARGET_MATRICES else ("gin",)) + ("client",)
     if args.matrix == "keratine":
         names = ("fang", "keratine", "gin", "client")
     binaries = {name: args.bin_dir.resolve() / name for name in names}
@@ -1342,7 +1409,7 @@ def main():
 
     def publish():
         filename = (f"{args.matrix}-results.json"
-                    if args.matrix in ("listener", "diagnostic", "backlog", "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive") else "results.json")
+                    if args.matrix in ("listener", "diagnostic", "backlog", "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive", *FANG_ONLY_MATRICES) else "results.json")
         (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
 
@@ -1377,17 +1444,29 @@ def main():
         cases = {"memory": memory_cases, "waiting": waiting_cases, "waiting-async": waiting_async_cases, "adaptive": adaptive_cases}[args.matrix]()
         return run_matrix_cases(args.matrix, cases, report, publish, run_waiting_sample)
 
-    if args.matrix == "latency":
-        report["reference"] = args.revision[0] if args.revision else "gin"
+    if args.matrix == "latency" or fang_only:
+        report["reference"] = args.revision[0] if args.revision else (None if fang_only else "gin")
         report["metadata"]["binaries"] = binary_identity(binaries)
+        if fang_only:
+            levels, requests, repetitions = fang_only_cells(args.matrix, names[:-1])
+            report.update(requests_per_sample=requests, repetitions=repetitions, clients=list(levels))
+            report["metadata"]["revision_by_arm"] = {"fang": report["metadata"]["fang_commit"], **{r: r for r in args.revision}}
+            report["send_q_calibration"] = calibrate_send_q()
+            report["metadata"]["requested_backlog"] = 4096
+            report["metadata"]["pss_scope"] = "post-measurement procfs smaps_rollup snapshot; not peak PSS"
         tracking = report["metadata"]["connection_tracking"] = {"before": connection_tracking()}
 
         def run_latency_sample(framework, workload, clients, mode, repetition, diagnostic):
-            row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
+            if fang_only:
+                row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env,
+                             diagnostic, report["send_q_calibration"])
+            else:
+                row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
             tracking["after"] = connection_tracking()
             return row
 
-        return run_matrix_cases(args.matrix, latency_cases(names[:-1]), report, publish, run_latency_sample)
+        cases = fang_only_cases(args.matrix, names[:-1]) if fang_only else latency_cases(names[:-1])
+        return run_matrix_cases(args.matrix, cases, report, publish, run_latency_sample)
 
     if args.matrix in ("diagnostic", "listener", "backlog"):
         if args.matrix != "diagnostic":

@@ -24,6 +24,9 @@ on:
           - listener
           - backlog
           - latency
+          - fang-routine
+          - fang-extended
+          - fang-latency
           - waiting
           - waiting-async
           - keratine
@@ -32,7 +35,7 @@ on:
           - adaptive
         default: routine
       revisions:
-        description: Full Fang commit hashes for the latency matrix; the first is the reference
+        description: Full Fang commit hashes for latency or Fang-only matrices; first is reference (empty = one Fang in Fang-only)
         type: string
         default: ''
 
@@ -63,6 +66,8 @@ jobs:
       keratine: ${{ steps.classify.outputs.keratine }}
       sse: ${{ steps.classify.outputs.sse }}
       regression: ${{ steps.classify.outputs.regression }}
+      fang_only: ${{ steps.classify.outputs.fang_only }}
+      fang_regression: ${{ steps.classify.outputs.fang_regression }}
       memory: ${{ steps.classify.outputs.memory }}
       adaptive: ${{ steps.classify.outputs.adaptive }}
     steps:
@@ -120,6 +125,18 @@ jobs:
             echo 'benchmark=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Existing comparison labels keep their established precedence.
+          # The paired Fang-only request wins if both new labels are present.
+          if grep -Fxq benchmark-fang-regression <<< "$labels"; then
+            echo 'fang_regression=true' >> "$GITHUB_OUTPUT"
+            echo 'benchmark=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -Fxq benchmark-fang-only <<< "$labels"; then
+            echo 'fang_only=true' >> "$GITHUB_OUTPUT"
+            echo 'benchmark=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if grep -Fxq benchmark <<< "$labels"; then
             echo 'benchmark=true' >> "$GITHUB_OUTPUT"
             exit 0
@@ -137,14 +154,16 @@ jobs:
     if: ${{ always() && !cancelled() && needs.changes.outputs.benchmark != 'false' }}
     name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || 'Benchmark workload' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.matrix == 'latency' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'keratine' || inputs.matrix == 'memory' || inputs.matrix == 'adaptive' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.adaptive == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.keratine == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
+    timeout-minutes: ${{ (inputs.matrix == 'latency' || inputs.matrix == 'fang-latency' || inputs.matrix == 'fang-extended' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'keratine' || inputs.matrix == 'memory' || inputs.matrix == 'adaptive' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.adaptive == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.keratine == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
     env:
       GOTOOLCHAIN: local
       GOOS: linux
       GOARCH: amd64
       GOAMD64: v1
       CGO_ENABLED: '0'
-      BENCHMARK_MATRIX: ${{ inputs.matrix || (needs.changes.outputs.regression == 'true' && 'latency') || (needs.changes.outputs.sse == 'true' && 'sse') || (needs.changes.outputs.adaptive == 'true' && 'adaptive') || (needs.changes.outputs.memory == 'true' && 'memory') || (needs.changes.outputs.keratine == 'true' && 'keratine') || (needs.changes.outputs.waiting_async == 'true' && 'waiting-async') || (needs.changes.outputs.waiting == 'true' && 'waiting') || 'routine' }}
+      BENCHMARK_MATRIX: ${{ inputs.matrix || (needs.changes.outputs.regression == 'true' && 'latency') || (needs.changes.outputs.sse == 'true' && 'sse') || (needs.changes.outputs.adaptive == 'true' && 'adaptive') || (needs.changes.outputs.memory == 'true' && 'memory') || (needs.changes.outputs.keratine == 'true' && 'keratine') || (needs.changes.outputs.waiting_async == 'true' && 'waiting-async') || (needs.changes.outputs.waiting == 'true' && 'waiting') || ((needs.changes.outputs.fang_only == 'true' || needs.changes.outputs.fang_regression == 'true') && 'fang-routine') || 'routine' }}
+      FANG_ONLY: ${{ startsWith(inputs.matrix, 'fang-') || needs.changes.outputs.fang_only == 'true' || needs.changes.outputs.fang_regression == 'true' }}
+      BENCHMARK_REVISIONS: ${{ inputs.revisions || ((needs.changes.outputs.regression == 'true' || needs.changes.outputs.fang_regression == 'true') && github.event.pull_request.base.sha) || '' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -156,6 +175,31 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
           mkdir -p "$RUNNER_TEMP/benchmark-output" "$RUNNER_TEMP/benchmark-bin"
+      - name: Validate Fang-only revision selection before building
+        if: env.FANG_ONLY == 'true'
+        run: |
+          head=$(git rev-parse HEAD)
+          if [[ "$BENCHMARK_REVISIONS" == *$'\n'* ]]; then
+            echo "::error::Use space-separated reference hashes on one line."
+            exit 1
+          fi
+          read -ra revisions <<< "$BENCHMARK_REVISIONS"
+          if (( ${#revisions[@]} > 5 )); then
+            echo "::error::Fang-only mode permits at most five reference revisions."
+            exit 1
+          fi
+          declare -A seen
+          for revision in "${revisions[@]}"; do
+            if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Use full lowercase commit hashes."
+              exit 1
+            fi
+            if [[ "$revision" == "$head" || ${seen[$revision]+set} ]]; then
+              echo "::error::Reference hashes must be distinct and differ from the selected head."
+              exit 1
+            fi
+            seen[$revision]=1
+          done
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -177,7 +221,7 @@ jobs:
           cache: false
       - name: Test the harness
         run: python3 -I -m unittest discover -s benchmarks -p 'test_run.py'
-      - name: Test the request generator and build the Go executables
+      - name: Test and build the Go request generator
         run: |
           log="$RUNNER_TEMP/benchmark-output/go-build.log"
           trap 'cat "$log"' EXIT
@@ -186,6 +230,13 @@ jobs:
             test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
             go test benchmarks/client/main.go benchmarks/client/main_test.go
             go build -trimpath -o "$RUNNER_TEMP/benchmark-bin/client" benchmarks/client/main.go
+          } > "$log" 2>&1
+      - name: Build the Gin executable
+        if: env.FANG_ONLY != 'true'
+        run: |
+          log="$RUNNER_TEMP/benchmark-output/gin-build.log"
+          trap 'cat "$log"' EXIT
+          {
             (
               cd benchmarks/gin
               go build -mod=readonly -trimpath -o "$RUNNER_TEMP/benchmark-bin/gin" .
@@ -194,6 +245,7 @@ jobs:
             git diff --exit-code -- benchmarks/gin/go.mod benchmarks/gin/go.sum
           } > "$log" 2>&1
       - name: Build the Axum executable
+        if: env.FANG_ONLY != 'true'
         working-directory: benchmarks/axum
         run: |
           log="$RUNNER_TEMP/benchmark-output/rust-build.log"
@@ -223,7 +275,7 @@ jobs:
             install -m 755 bazel-bin/keratine_server "$RUNNER_TEMP/benchmark-bin/keratine"
           } > "$log" 2>&1
       - name: Build the proof-enabled O3 Fang executable
-        if: inputs.matrix != 'latency' && needs.changes.outputs.regression != 'true'
+        if: inputs.matrix != 'latency' && needs.changes.outputs.regression != 'true' && (env.FANG_ONLY != 'true' || env.BENCHMARK_REVISIONS == '')
         working-directory: benchmarks
         run: |
           log="$RUNNER_TEMP/benchmark-output/fang-build.log"
@@ -237,9 +289,7 @@ jobs:
             install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/benchmark-bin/fang"
           } > "$log" 2>&1
       - name: Build the same proof-enabled O3 target from every compared commit
-        if: inputs.matrix == 'latency' || needs.changes.outputs.regression == 'true'
-        env:
-          REVISIONS: ${{ inputs.revisions || (needs.changes.outputs.regression == 'true' && github.event.pull_request.base.sha) || '' }}
+        if: inputs.matrix == 'latency' || needs.changes.outputs.regression == 'true' || (env.FANG_ONLY == 'true' && env.BENCHMARK_REVISIONS != '')
         run: |
           log="$RUNNER_TEMP/benchmark-output/fang-build.log"
           trap 'cat "$log"' EXIT
@@ -247,12 +297,13 @@ jobs:
             tree="$RUNNER_TEMP/revision"
             bin="$RUNNER_TEMP/benchmark-bin"
             head=$(git rev-parse HEAD)
-            read -ra revisions <<< "$REVISIONS"
+            read -ra revisions <<< "$BENCHMARK_REVISIONS"
             git worktree add --detach "$tree" "$head"
             for revision in "$head" "${revisions[@]}"; do
               [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "not a full commit hash: $revision"; exit 1; }
               git fetch --depth=1 origin "$revision"
               git -C "$tree" checkout --detach "$revision"
+              test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
               (
                 cd "$tree/benchmarks"
                 test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
@@ -265,15 +316,13 @@ jobs:
             cp "$bin/$head" "$bin/fang"
           } > "$log" 2>&1
       - name: Run alternating loopback samples
-        env:
-          REVISIONS: ${{ inputs.revisions || (needs.changes.outputs.regression == 'true' && github.event.pull_request.base.sha) || '' }}
         run: |
           set -o pipefail
-          read -ra revisions <<< "$REVISIONS"
+          read -ra revisions <<< "$BENCHMARK_REVISIONS"
           arguments=(--matrix "$BENCHMARK_MATRIX")
           for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
           command=(python3 -I benchmarks/run.py)
-          if [[ "$BENCHMARK_MATRIX" == extended || "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == keratine || "$BENCHMARK_MATRIX" == memory || "$BENCHMARK_MATRIX" == adaptive ]]; then
+          if [[ "$FANG_ONLY" == true || "$BENCHMARK_MATRIX" == extended || "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == keratine || "$BENCHMARK_MATRIX" == memory || "$BENCHMARK_MATRIX" == adaptive ]]; then
             # The runner tracks loopback connections for two minutes after they close. This matrix opens
             # enough to fill that table, and the kernel then drops new connections to every server.
             sudo ip netns add latency
