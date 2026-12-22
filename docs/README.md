@@ -17,13 +17,13 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Design direction](DESIGN.md) | Current unstable API reference, implemented features, limits, and non-goals. |
 | [Owned HTTP continuations](ASYNC_HANDLERS.md) | Experimental timer and readable-socket continuation contract and pinned runtime inventory. |
 | [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Planned transport, stream ownership, resource limits and implementation gates. |
-| [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | Verified buffered HTTPS pilot, transport choices, ownership and remaining security gates. |
+| [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | Verified buffered/persistent HTTP/1 HTTPS, transport choices, ownership and remaining security gates. |
 | [URL-encoded form input](FORM_INPUT.md) | Implemented URL-encoded form-body decoding, limits and failure cases. |
 | [WebSocket diagnostics](../benchmarks/websocket/README.md) | Matched echo/session measurements and limits. |
 | [Redis/Valkey](../packages/fang-redis/README.md) and [TLS](../packages/fang-redis/tls/README.md) | Bounded RESP2 client, pipeline and pool; optional authenticated TLS. |
 | [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed query and pool; optional TLS and SCRAM. |
 | [NATS/JetStream](../packages/fang-nats/README.md) and [TLS-first](../packages/fang-nats/tls/README.md) | Bounded messaging, durable pull and acknowledgements; optional authenticated TLS. |
-| [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts and bounded buffered HTTPS; separate from core. |
+| [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts and bounded buffered/persistent HTTP/1 HTTPS; separate from core. |
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
 | [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling and explicit application-stage counters. |
 | [Project standards](../AGENTS.md) | Engineering, review, and CI standards. |

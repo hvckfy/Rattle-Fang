@@ -1017,55 +1017,91 @@ pub fn serve_one_with_router(listener: &TcpListener, router: &Router) -> io::Res
 /// is not cancellable by the I/O deadline.
 ///
 /// The initial seam deliberately supports neither persistent exchanges, route
-/// streaming bodies, response producers, deferred responses nor upgrades. Streaming routes with a
-/// body receive the fixed 501 without entering the handler; an unsupported
+/// streaming bodies, response producers, deferred continuations nor upgrades. Streaming routes receive the fixed 501 without entering the handler; an unsupported
 /// response producer is dropped without running it. The caller must not
 /// enable an ignored shared request-body budget: use bounded admission times
 /// `request_body_limit` to cap buffered body storage.
 pub fn serve_buffered_http1<T: BufferedHttpTransport>(transport: &mut T, router: &Router,
     peer: SocketAddr, config: &ServerConfig) -> io::Result<()> {
+    serve_buffered_http1_repeated(transport, router, peer, config, 1, || true)
+}
+
+/// Drive at most 1..=100 sequential buffered exchanges on one authenticated
+/// transport, preserving unconsumed bytes between requests. The caller must
+/// close on return. A clean EOF between requests ends the session normally;
+/// invalid/incomplete requests and failed I/O never permit another request.
+/// HTTP/1 reuse is determined by the native response and request rules.
+/// The first request receives a fresh read budget; each subsequent request
+/// waits within the idle budget for its first bytes, then receives its own
+/// read budget. Each response has a separate write budget.
+///
+/// The caller provides cooperative admission/cancellation. A false result
+/// prevents another dispatch; an already-started callback/response may finish
+/// within its own I/O constraints. A transport operation already underway
+/// may run until its deadline; no hard real-time cancellation is promised.
+/// Streaming request handlers, response producers, deferred continuations and upgrades remain excluded.
+pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
+    transport: &mut T, router: &Router, peer: SocketAddr, config: &ServerConfig,
+    max_requests: usize, may_continue: F) -> io::Result<()> {
     config.validate()?;
-    if config.request_body_budget.is_some() {
+    if config.request_body_budget.is_some() || max_requests == 0 || max_requests > 100 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let start = Instant::try_now()?;
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
-    let (head, decision) = read_head(transport, &mut input, start, true, config, || true, false)
-        .ok_or(io::ErrorKind::InvalidData)?;
-    let unsupported_body = match &decision {
-        Progress::Complete(_, request) if head.has_body() => router.body_limits(request).is_some(),
-        _ => false,
-    };
-    let mut held = Reservation::new(None);
-    let response = if unsupported_body {
-        let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
-        remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
-        protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?
-    } else {
-        let mut decision = read_body(transport, &mut input, start, config, &mut held, || true, &head, decision)
-            .ok_or(io::ErrorKind::InvalidData)?;
-        remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
-        let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
-        if let Progress::Complete(_, request) = &mut decision { request.set_peer(Some(peer)); }
-        let mut body = BodyReader::memory(&[]);
-        match response_wire(decision, &Service::Compiled(router), config.response_body_limit, &mut body, || false)
-            .ok_or(io::ErrorKind::InvalidData)? {
-            Wire::Buffered(response, _) => response,
-            Wire::Stream(_, _, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) => protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?,
+    for index in 0..max_requests {
+        if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
+        if index != 0 && input.next == input.end {
+            let idle_start = Instant::try_now()?;
+            let got = transport.read_with_timeout(&mut input.bytes, config.idle_timeout)?;
+            if got > input.bytes.len() { return Err(io::ErrorKind::InvalidData.into()); }
+            remaining(idle_start, config.idle_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
+            if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
+            if got == 0 { return Ok(()); }
+            input.next = 0;
+            input.end = got;
         }
-    };
-    drop(held);
-    let write_start = Instant::try_now()?;
-    let mut offset = 0;
-    while offset < response.len() {
-        let left = remaining(write_start, config.write_timeout, config.write_timeout).ok_or(io::ErrorKind::TimedOut)?;
-        let count = transport.write_with_timeout(&response[offset..], left)?;
-        if count == 0 || count > response.len() - offset {
-            return Err(io::ErrorKind::InvalidData.into());
+        let start = Instant::try_now()?;
+        let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)
+            .ok_or(if may_continue() { io::ErrorKind::InvalidData } else { io::ErrorKind::Interrupted })?;
+        let unsupported_body = match &decision {
+            Progress::Complete(_, request) => router.body_limits(request).is_some(),
+            _ => false,
+        };
+        let mut held = Reservation::new(None);
+        let (response, reuse) = if unsupported_body {
+            let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
+            remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
+            if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
+            (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false)
+        } else {
+            let mut decision = read_body(transport, &mut input, start, config, &mut held, || may_continue(), &head, decision)
+                .ok_or(if may_continue() { io::ErrorKind::InvalidData } else { io::ErrorKind::Interrupted })?;
+            remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
+            if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
+            let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
+            if let Progress::Complete(_, request) = &mut decision { request.set_peer(Some(peer)); }
+            let mut body = BodyReader::memory(&[]);
+            match response_wire(decision, &Service::Compiled(router), config.response_body_limit, &mut body,
+                || index + 1 < max_requests && may_continue()).ok_or(io::ErrorKind::InvalidData)? {
+                Wire::Buffered(response, next) => (response, matches!(next, Next::Request)),
+                Wire::Stream(_, _, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) => (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false),
+            }
+        };
+        drop(held);
+        let write_start = Instant::try_now()?;
+        let mut offset = 0;
+        while offset < response.len() {
+            let left = remaining(write_start, config.write_timeout, config.write_timeout).ok_or(io::ErrorKind::TimedOut)?;
+            let count = transport.write_with_timeout(&response[offset..], left)?;
+            if count == 0 || count > response.len() - offset {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            offset += count;
         }
-        offset += count;
+        remaining(write_start, config.write_timeout, config.write_timeout).ok_or(io::ErrorKind::TimedOut)?;
+        if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
+        if !reuse { return Ok(()); }
     }
-    remaining(write_start, config.write_timeout, config.write_timeout).ok_or(io::ErrorKind::TimedOut)?;
     Ok(())
 }
 

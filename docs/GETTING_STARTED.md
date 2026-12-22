@@ -106,7 +106,7 @@ To control what browsers send in `Referer`, call `App::enable_referrer_policy(Re
 
 ## Run behind a reverse proxy
 
-A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP/1.1 to Fang. That is distinct from the separate [buffered HTTPS pilot](../packages/fang-https-openssl/README.md), which supports one HTTP/1 exchange per TLS connection, not native HTTP/2 or WSS. The [nginx configuration](../tests/consumer/proxy-nginx.conf) shows the settings that matter:
+A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP/1.1 to Fang. That is distinct from the separate [buffered HTTPS pilot](../packages/fang-https-openssl/README.md), which supports one HTTP/1 exchange by default or opt-in 2–100 sequential exchanges per TLS connection, not native HTTP/2 or WSS. The [nginx configuration](../tests/consumer/proxy-nginx.conf) shows the settings that matter:
 
 - **Connections:** Each idle upstream connection holds one connection slot and one file descriptor of a concurrent server, but no worker; it occupies a serial server. Keep the total `keepalive` count of all nginx worker processes well below `workers + queue_capacity`. Close idle connections before Fang's five-second idle timeout, so that nginx does not reuse a connection that Fang is closing.
 - **Server-sent events:** With buffering on, nginx can hold small events until more data arrives or the stream ends. Set `proxy_buffering off`, or add `X-Accel-Buffering: no` to the response with `add_header`.
