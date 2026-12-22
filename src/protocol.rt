@@ -323,7 +323,8 @@ pub enum Status {
     Accepted,
     /// Send `204 No Content` without a payload or content length.
     NoContent,
-    /// Send `205 Reset Content` with `Content-Length: 0` and no payload.
+    /// Send `205 Reset Content` with no payload. A non-HEAD response carries
+    /// `Content-Length: 0`; a HEAD response omits the length.
     ResetContent,
     /// Send `304 Not Modified` without a payload or content length. Fang does not
     /// evaluate conditional request fields; the application decides when to send it.
@@ -413,8 +414,9 @@ impl Status {
 
 /// The redirect status chosen for `Response::redirect_with`.
 ///
-/// Clients repeat the method and body only for 307 and 308. For 301 and 302 they
-/// may change POST to GET, and for 303 they follow with GET or HEAD.
+/// A client that follows a 307 or 308 automatically must not change the method or
+/// drop the body. For 301 and 302 it may change POST to GET, or keep the method;
+/// it follows a 303 with GET or HEAD.
 pub enum Redirect {
     /// Send `301 Moved Permanently`.
     MovedPermanently,
