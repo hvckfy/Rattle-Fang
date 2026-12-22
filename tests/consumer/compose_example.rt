@@ -1,8 +1,9 @@
 #![dialect(Rust)]
 
-use fang::{testing::exchange, App, ApplicationError, ContextLayer, ErrorClass, ErrorHandlers, Request, RequestValues,
-    Response, RouteGroup, Router, Routes, Status};
+use fang::{testing::exchange, App, ApplicationError, BodyLimits, BodyReader, ContextLayer, ErrorClass, ErrorHandlers, Request,
+    RequestValues, Response, RouteGroup, Router, Routes, Status};
 use std::io;
+use std::time::Duration;
 
 // The order in which pre-handlers ran, returned in the body by every handler.
 struct Trace(Vec<u8>);
@@ -72,6 +73,25 @@ fn group(group: Result<RouteGroup, &'static str>) -> io::Result<RouteGroup> {
 
 fn failing(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> { Err(ApplicationError::Conflict) }
 
+// A body-reader route with a limit of eight bytes. The body `bad` fails with a typed error.
+fn limits() -> BodyLimits { BodyLimits { bytes: 8, time: Duration::from_secs(5) } }
+
+fn upload(req: &Request, values: &mut RequestValues, body: &mut BodyReader) -> Result<Response, ApplicationError> {
+    let mut received = Vec::new();
+    let mut buffer = [0; 4];
+    loop {
+        let count = body.read(&mut buffer).map_err(|_| ApplicationError::BadRequest)?;
+        if count == 0 { break; }
+        received.extend_from_slice(&buffer[..count]);
+    }
+    if received.as_slice() == b"bad" { return Err(ApplicationError::UnprocessableContent); }
+    let mut response = echo(300, &[b"id".to_vec()], req, values)?;
+    let mut text = b"len=".to_vec();
+    text.extend_from_slice(received.len().to_string().as_bytes());
+    response.add_header(b"X-Received", &text).map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
 /// A module as an application would write it: it knows nothing about its prefix.
 fn items(with_layer: bool) -> io::Result<Routes> {
     let mut routes = Routes::new();
@@ -85,6 +105,7 @@ fn items(with_layer: bool) -> io::Result<Routes> {
     let tags = group(RouteGroup::new(b"/tags", &[]))?.with_layers(&[inner_layer()]);
     routes.route_in(&tags, b"GET", b"/:tag", |req, values| echo(100, &[b"tag".to_vec()], req, values))?;
     routes.get(b"/fail", failing)?;
+    routes.route_with_reader(b"POST", b"/upload/:id", limits(), upload)?;
     Ok(routes)
 }
 
@@ -109,6 +130,7 @@ fn flat(prefix: &[u8], layers: &[ContextLayer]) -> io::Result<App> {
         let tags = group(RouteGroup::new(b"/tags", &[]))?.with_layers(&[inner_layer()]);
         app.route_in(&tags, b"GET", b"/:tag", |req, values| echo(100, &[b"tag".to_vec()], req, values))?;
         app.get(b"/fail", failing)?;
+        app.route_with_reader(b"POST", b"/upload/:id", limits(), upload)?;
         return Ok(app);
     }
     let base = group(RouteGroup::new(prefix, &[]))?.with_layers(layers);
@@ -121,6 +143,7 @@ fn flat(prefix: &[u8], layers: &[ContextLayer]) -> io::Result<App> {
     let tags = group(base.nested(b"/tags", &[]))?.with_layers(&[inner_layer()]);
     app.route_in(&tags, b"GET", b"/:tag", |req, values| echo(100, &[b"tag".to_vec()], req, values))?;
     app.route_in(&base, b"GET", b"/fail", failing)?;
+    app.route_with_reader_in(&base, b"POST", b"/upload/:id", limits(), upload)?;
     Ok(app)
 }
 
@@ -176,6 +199,23 @@ fn compare(prefix: &[u8], layers: &[ContextLayer], with_layer: bool) -> io::Resu
         }
         for path in outside { assert_eq!(send(&flat, method, path), send(&mounted, method, path)); }
     }
+    // Body-reader routes: within the limit, at it, above it, chunked, a typed error and a wrong method.
+    let bodies: [&[u8]; 6] = [b"Content-Length: 3\r\n\r\nabc", b"Content-Length: 8\r\n\r\n12345678",
+        b"Content-Length: 9\r\n\r\n123456789", b"Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n",
+        b"Content-Length: 3\r\n\r\nbad", b"Content-Length: 0\r\n\r\n"];
+    let mut target = prefix.to_vec();
+    target.extend_from_slice(b"/upload/7");
+    let upload_methods: [&[u8]; 2] = [b"POST", b"PUT"];
+    for method in upload_methods {
+        for body in bodies {
+            let mut input = method.to_vec();
+            input.push(b' ');
+            input.extend_from_slice(&target);
+            input.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\n");
+            input.extend_from_slice(body);
+            assert_eq!(exchange(&flat, &input), exchange(&mounted, &input));
+        }
+    }
     Ok(())
 }
 
@@ -226,6 +266,31 @@ fn main() -> io::Result<()> {
     check(&router, b"GET", b"/own/fail", &conflict(b"module policy\n"));
     check(&router, b"GET", b"/inherited/fail", &conflict(b"app policy\n"));
     check(&router, b"GET", b"/outer/inner/fail", &conflict(b"module policy\n"));
+    // Body-reader routes keep their limits and use the error policy of their module.
+    let post = |path: &[u8], body: &[u8]| {
+        let mut input = b"POST ".to_vec();
+        input.extend_from_slice(path);
+        input.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\nContent-Length: ");
+        input.extend_from_slice(body.len().to_string().as_bytes());
+        input.extend_from_slice(b"\r\n\r\n");
+        input.extend_from_slice(body);
+        exchange(&router, &input).unwrap()
+    };
+    let unprocessable = |body: &[u8]| {
+        let mut wire = b"HTTP/1.1 422 Unprocessable Content\r\nConnection: close\r\nContent-Length: ".to_vec();
+        wire.extend_from_slice(body.len().to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(body);
+        wire
+    };
+    assert_eq!(post(b"/own/upload/1", b"bad"), unprocessable(b"module policy\n"));
+    assert_eq!(post(b"/outer/inner/upload/1", b"bad"), unprocessable(b"module policy\n"));
+    assert_eq!(post(b"/inherited/upload/1", b"bad"), unprocessable(b"app policy\n"));
+    assert_eq!(post(b"/own/upload/1", b"12345678"),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-Received: len=8\r\nContent-Length: 9\r\n\r\n300  id=1".to_vec());
+    let too_large = b"HTTP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n";
+    assert_eq!(post(b"/own/upload/1", b"123456789"), too_large.to_vec());
+    assert_eq!(post(b"/inherited/upload/1", b"123456789"), too_large.to_vec());
 
     // Nested modules keep the order: outer module, mount, inner module.
     let mut outer = Routes::new();
