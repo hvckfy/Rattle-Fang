@@ -1,0 +1,123 @@
+//! Bounded worker policy, independent of thread and socket ownership.
+//! The acceptor supplies a consistent scheduler snapshot and applies a decision
+//! under the corresponding locks. Decisions never reserve or retire a worker.
+
+use std::time::{Duration, Instant};
+
+pub(super) struct Demand {
+    /// Started workers, including workers that have not yet returned.
+    pub(super) live: usize,
+    /// Workers that hold no connection, including readiness watchers.
+    pub(super) watchers: usize,
+    /// Uncalled resting workers. These are the only workers eligible to retire.
+    pub(super) resting: usize,
+    /// Parked connections observed ready without consuming their readiness report.
+    pub(super) ready: usize,
+}
+
+#[derive(Debug)]
+pub(super) enum ScaleDecision {
+    Hold,
+    Grow(usize),
+    Retire(usize),
+}
+
+pub(super) struct ScalePolicy {
+    minimum: usize,
+    maximum: usize,
+    quiet_for: Duration,
+    quiet_since: Option<Instant>,
+}
+
+impl ScalePolicy {
+    /// These are explicit bounds, not a change to the fixed worker configuration.
+    pub(super) fn new(minimum: usize, maximum: usize, quiet_for: Duration) -> Option<Self> {
+        if minimum == 0 || maximum < minimum || maximum > 1024 || quiet_for.is_zero() {
+            return None;
+        }
+        Some(Self { minimum, maximum, quiet_for, quiet_since: None })
+    }
+
+    /// Grow only when there is observed work and no free worker. A batch cannot
+    /// exceed either the observed demand or the current worker count, which
+    /// bounds the cost of a single growth step. Retire only resting workers
+    /// after a sustained quiet interval; readiness watchers are not retired.
+    pub(super) fn decide(&mut self, now: Instant, demand: Demand) -> ScaleDecision {
+        let Demand { live, watchers, resting, ready } = demand;
+        if live < self.minimum || live > self.maximum || watchers > live || resting > live - watchers {
+            self.quiet_since = None;
+            return ScaleDecision::Hold;
+        }
+        if ready != 0 {
+            self.quiet_since = None;
+            if watchers == 0 && resting == 0 && live < self.maximum {
+                return ScaleDecision::Grow(ready.min(live).min(self.maximum - live));
+            }
+            return ScaleDecision::Hold;
+        }
+        if live == self.minimum || resting == 0 {
+            self.quiet_since = None;
+            return ScaleDecision::Hold;
+        }
+        let Some(since) = self.quiet_since else {
+            self.quiet_since = Some(now);
+            return ScaleDecision::Hold;
+        };
+        let Some(elapsed) = now.checked_duration_since(since) else {
+            self.quiet_since = Some(now);
+            return ScaleDecision::Hold;
+        };
+        if elapsed < self.quiet_for { return ScaleDecision::Hold; }
+        self.quiet_since = None;
+        ScaleDecision::Retire(resting.min(live - self.minimum))
+    }
+}
+
+#[cfg(test)]
+fn demand(live: usize, watchers: usize, resting: usize, ready: usize) -> Demand {
+    Demand { live, watchers, resting, ready }
+}
+
+#[test]
+fn grows_only_under_observed_pressure_and_within_bounds() {
+    let now = Instant::now();
+    let mut policy = ScalePolicy::new(64, 1024, Duration::from_secs(5)).unwrap();
+    assert!(matches!(policy.decide(now, demand(64, 0, 0, 0)), ScaleDecision::Hold));
+    assert!(matches!(policy.decide(now, demand(64, 1, 0, 100)), ScaleDecision::Hold));
+    assert!(matches!(policy.decide(now, demand(64, 0, 1, 100)), ScaleDecision::Hold));
+    assert!(matches!(policy.decide(now, demand(64, 0, 0, 3)), ScaleDecision::Grow(3)));
+    assert!(matches!(policy.decide(now, demand(64, 0, 0, 100)), ScaleDecision::Grow(64)));
+    assert!(matches!(policy.decide(now, demand(1000, 0, 0, 1000)), ScaleDecision::Grow(24)));
+    assert!(matches!(policy.decide(now, demand(1024, 0, 0, 1000)), ScaleDecision::Hold));
+}
+
+#[test]
+fn retires_only_resting_workers_after_continuous_quiet() {
+    let now = Instant::now();
+    let later = |seconds| now.checked_add(Duration::from_secs(seconds)).unwrap();
+    let mut policy = ScalePolicy::new(64, 1024, Duration::from_secs(5)).unwrap();
+    assert!(matches!(policy.decide(now, demand(256, 2, 200, 0)), ScaleDecision::Hold));
+    assert!(matches!(policy.decide(later(4), demand(256, 2, 200, 0)), ScaleDecision::Hold));
+    // A burst resets the quiet window even if an idle worker can take it.
+    assert!(matches!(policy.decide(later(5), demand(256, 2, 200, 1)), ScaleDecision::Hold));
+    assert!(matches!(policy.decide(later(6), demand(256, 2, 200, 0)), ScaleDecision::Hold));
+    assert!(matches!(policy.decide(later(10), demand(256, 2, 200, 0)), ScaleDecision::Hold));
+    assert!(matches!(policy.decide(later(11), demand(256, 2, 200, 0)), ScaleDecision::Retire(192)));
+    assert!(matches!(policy.decide(later(12), demand(64, 2, 60, 0)), ScaleDecision::Hold));
+    assert!(matches!(policy.decide(later(13), demand(256, 2, 3, 0)), ScaleDecision::Hold));
+    assert!(matches!(policy.decide(later(18), demand(256, 2, 3, 0)), ScaleDecision::Retire(3)));
+}
+
+#[test]
+fn rejects_bad_limits_and_inconsistent_snapshots() {
+    let quiet = Duration::from_secs(5);
+    assert!(ScalePolicy::new(0, 64, quiet).is_none());
+    assert!(ScalePolicy::new(64, 32, quiet).is_none());
+    assert!(ScalePolicy::new(64, 1025, quiet).is_none());
+    assert!(ScalePolicy::new(64, 1024, Duration::ZERO).is_none());
+    let mut policy = ScalePolicy::new(64, 1024, quiet).unwrap();
+    let now = Instant::now();
+    for invalid in [demand(0, 0, 0, 100), demand(1025, 0, 0, 100), demand(64, 2, 63, 100)] {
+        assert!(matches!(policy.decide(now, invalid), ScaleDecision::Hold));
+    }
+}
