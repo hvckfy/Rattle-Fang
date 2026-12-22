@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_library(
+    name = "fang_redis_tls",
+    deps = ["@fang_redis//:fang_redis", "@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_binary(
+    name = "backend_tls",
+    root = "tests/backend.rt",
+    srcs = ["tests/backend.rt"],
+    deps = [":fang_redis_tls", "@fang_redis//:fang_redis", "@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["fang_tls_openssl::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+)
