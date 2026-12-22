@@ -246,9 +246,27 @@ fn outranks(a: &[Segment], b: &[Segment]) -> bool {
 struct Entry {
     websocket: bool,
     method: Vec<u8>,
+    // The full path and the index where its pattern starts; everything before is literal.
+    path: Vec<u8>,
+    pattern_start: usize,
     segments: Vec<Segment>,
     middleware: Vec<Step>,
     handler: Handler,
+    // The callback-error policy of the innermost mounted `Routes` that set one.
+    on_error: Option<ErrorPolicy>,
+}
+
+fn compile_entry(method: &[u8], path: Vec<u8>, pattern_start: usize, handler: Handler, middleware: Vec<Step>,
+    on_error: Option<ErrorPolicy>, websocket: bool) -> Result<Entry, RequestError> {
+    if path.len() > key_limit() || method.len() > key_limit() - path.len() || !protocol::routed_method(method) {
+        return Err("invalid route method or key length");
+    }
+    let segments = compile(&path, pattern_start)?;
+    Ok(Entry { websocket, method: method.to_vec(), path, pattern_start, segments, middleware, handler, on_error })
+}
+
+fn conflicts(entries: &[Entry], entry: &Entry) -> bool {
+    entries.iter().any(|e| e.method == entry.method && same_shape(&entry.segments, &e.segments))
 }
 
 fn enter(chain: &[Step], request: &Request, values: &mut RequestValues,
@@ -432,17 +450,42 @@ impl RouterBuilder {
     fn add(&mut self, method: &[u8], prefix: &[u8], pattern: &[u8], handler: Handler,
         group: &[Step], local: &[Middleware], layers: &[ContextLayer], websocket: bool) -> Result<(), RequestError> {
         let path = compose_path(prefix, pattern)?;
-        if method.len() > key_limit() - path.len() || !protocol::routed_method(method) {
-            return Err("invalid route method or key length");
-        }
-        let segments = compile(&path, prefix.len() + 1)?;
-        if self.entries.iter().any(|e| e.method.as_slice() == method && same_shape(&segments, &e.segments)) {
-            return Err("duplicate route shape");
-        }
         let mut middleware = group.to_vec();
         append_legacy(&mut middleware, local);
         append_layers(&mut middleware, layers);
-        self.entries.push(Entry { websocket, method: method.to_vec(), segments, middleware, handler });
+        let entry = compile_entry(method, path, prefix.len() + 1, handler, middleware, None, websocket)?;
+        if conflicts(&self.entries, &entry) { return Err("duplicate route shape"); }
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Add the routes of `module` below a literal `prefix`, or at the root for an empty prefix.
+    ///
+    /// Each mounted route enters `layers`, then the module's router-wide layers, then its own
+    /// group and route callbacks, all after this builder's router-wide steps. A module's
+    /// callback-error policy, if set, replaces this builder's for its routes. Only the module's
+    /// routes, router-wide layers and callback-error policy are used. A conflict with any
+    /// route already registered here, or an invalid prefix or key, rejects the whole module
+    /// and leaves this builder unchanged.
+    pub(super) fn mount(&mut self, prefix: &[u8], layers: &[ContextLayer], module: RouterBuilder) -> Result<(), RequestError> {
+        if !prefix.is_empty() { compose_path(&[], prefix)?; }
+        let RouterBuilder { entries, global_layers, policies, .. } = module;
+        let mut outer = Vec::new();
+        append_layers(&mut outer, layers);
+        append_layers(&mut outer, &global_layers);
+        let mut mounted: Vec<Entry> = Vec::new();
+        for entry in entries {
+            let Entry { websocket, method, path, pattern_start, segments: _, middleware, handler, on_error } = entry;
+            let mut full = prefix.to_vec();
+            full.extend_from_slice(&path);
+            let mut steps = outer.as_slice().to_vec();
+            steps.extend_from_slice(&middleware);
+            let entry = compile_entry(&method, full, prefix.len() + pattern_start, handler, steps,
+                on_error.or(policies.on_error), websocket)?;
+            if conflicts(&self.entries, &entry) || conflicts(&mounted, &entry) { return Err("duplicate route shape"); }
+            mounted.push(entry);
+        }
+        for entry in mounted { self.entries.push(entry); }
         Ok(())
     }
 
@@ -494,12 +537,13 @@ fn finish_policy(stock: Response, draft: Response, accepted: Option<()>, limit: 
 impl Router {
     pub(super) fn websocket_enabled(&self) -> bool { self.websocket }
 
-    fn error(&self, request: &Request, class: ErrorClass, limit: usize) -> Result<Response, ApplicationError> {
+    fn error(&self, request: &Request, class: ErrorClass, limit: usize, own: Option<ErrorPolicy>)
+        -> Result<Response, ApplicationError> {
         let stock = match &class {
             ErrorClass::Legacy => protocol::error_draft(&ApplicationError::Internal),
             ErrorClass::Typed(error) => protocol::error_draft(error),
         };
-        let Some(policy) = self.policies.on_error else { return Ok(stock); };
+        let Some(policy) = own.or(self.policies.on_error) else { return Ok(stock); };
         let mut draft = stock.copy_draft();
         let accepted = policy(request, class, &mut draft);
         finish_policy(stock, draft, accepted, limit)
@@ -570,7 +614,7 @@ impl Router {
                     Ok(Outcome::Normal(response))
                 }
                 Err(class) => {
-                    let mut response = self.error(request, class, response_limit)?;
+                    let mut response = self.error(request, class, response_limit, entry.on_error)?;
                     self.add_cors(request, &mut response)?;
                     Ok(Outcome::Terminal(response))
                 }

@@ -116,7 +116,7 @@ jobs:
       - name: Test matched, unmatched and invalid requests from the consumer
         working-directory: tests/consumer
         run: |
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:routing_loopback_test //:group_example_test //:context_loopback_test //:context_panic_test
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:routing_loopback_test //:group_example_test //:compose_example_test //:context_loopback_test //:context_panic_test
       - name: Run the getting-started health and form examples
         working-directory: tests/consumer
         run: |

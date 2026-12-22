@@ -46,6 +46,14 @@ program_test(
 )
 
 program_test(
+    name = "compose_example",
+    root = "compose_example.rt",
+    srcs = ["compose_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
     name = "cookie_example",
     root = "cookie_example.rt",
     srcs = ["cookie_example.rt"],
