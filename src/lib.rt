@@ -10,6 +10,7 @@ mod context;
 mod cors;
 mod html;
 mod http2_frame;
+mod http2_state;
 mod input_error;
 mod hpack;
 mod hpack_integer;

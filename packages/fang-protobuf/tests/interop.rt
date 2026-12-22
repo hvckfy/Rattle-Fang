@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+
+use fang_protobuf::{Error, PackedWriter, Reader, Writer};
+use std::fs;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Sample {
+    i32_value: i32,
+    i64_value: i64,
+    u32_value: u32,
+    u64_value: u64,
+    zig32: i32,
+    zig64: i64,
+    f32_value: u32,
+    f64_value: u64,
+    sf32: i32,
+    sf64: i64,
+    truth: bool,
+    choice: i32,
+    text: String,
+    blob: Vec<u8>,
+    float: u32,
+    double: u64,
+    child_present: bool,
+    child_a: u32,
+    child_b: Vec<u8>,
+    zigs: Vec<i32>,
+    fixeds: Vec<u64>,
+    floats: Vec<u32>,
+    enums: Vec<i32>,
+    blobs: Vec<Vec<u8>>,
+    omitted: u32,
+}
+
+impl Sample {
+    fn empty() -> Self {
+        Self {
+            i32_value: 0,
+            i64_value: 0,
+            u32_value: 0,
+            u64_value: 0,
+            zig32: 0,
+            zig64: 0,
+            f32_value: 0,
+            f64_value: 0,
+            sf32: 0,
+            sf64: 0,
+            truth: false,
+            choice: 0,
+            text: String::new(),
+            blob: Vec::new(),
+            float: 0,
+            double: 0,
+            child_present: false, child_a: 0, child_b: Vec::new(),
+            zigs: Vec::new(),
+            fixeds: Vec::new(),
+            floats: Vec::new(),
+            enums: Vec::new(),
+            blobs: Vec::new(), omitted: 0,
+        }
+    }
+
+    fn expected() -> Self {
+        Self {
+            i32_value: i32::MIN,
+            i64_value: i64::MIN,
+            u32_value: u32::MAX,
+            u64_value: u64::MAX,
+            zig32: -123456,
+            zig64: -1234567890123,
+            f32_value: 0xdead_beef,
+            f64_value: 0xdead_beef_cafe_babe,
+            sf32: -123456,
+            sf64: -1234567890123,
+            truth: true,
+            choice: 99,
+            text: "привет".to_string(),
+            blob: b"\x00\xff".to_vec(),
+            float: 0xbfc0_0000,
+            double: 0x4004_0000_0000_0000,
+            child_present: true, child_a: 123, child_b: b"merge".to_vec(),
+            zigs: vec![-1, 150, -9],
+            fixeds: vec![1, u64::MAX, 42],
+            floats: vec![0x3fc0_0000, 0xc020_0000, 0x4040_0000],
+            enums: vec![1, 99, -1],
+            blobs: vec![b"one".to_vec(), b"".to_vec(), b"\x00".to_vec()], omitted: 0,
+        }
+    }
+
+    // Explicit schema mapping: initialize proto3 defaults, overwrite singular
+    // scalar fields, merge singular messages, append repeated fields.
+    fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let mut reader = Reader::new(bytes)?;
+        let mut value = Self::empty();
+        while let Some(field) = reader.next()? {
+            match field.number() {
+                1 => value.i32_value = field.int32()?,
+                2 => value.i64_value = field.int64()?,
+                3 => value.u32_value = field.uint32()?,
+                4 => value.u64_value = field.uint64()?,
+                5 => value.zig32 = field.sint32()?,
+                6 => value.zig64 = field.sint64()?,
+                7 => value.f32_value = field.fixed32()?,
+                8 => value.f64_value = field.fixed64()?,
+                9 => value.sf32 = field.sfixed32()?,
+                10 => value.sf64 = field.sfixed64()?,
+                11 => value.truth = field.boolean()?,
+                12 => value.choice = field.enum_number()?,
+                13 => value.text = field.string()?.to_string(),
+                14 => value.blob = field.bytes()?.to_vec(),
+                15 => value.float = field.float_bits()?,
+                16 => value.double = field.double_bits()?,
+                17 => {
+                    value.child_present = true;
+                    let mut child = field.message()?;
+                    while let Some(part) = child.next()? {
+                        match part.number() {
+                            1 => value.child_a = part.uint32()?,
+                            2 => value.child_b = part.bytes()?.to_vec(),
+                            _ => (),
+                        }
+                    }
+                }
+                18 => {
+                    if field.wire_type() == 2 {
+                        let mut packed = field.packed()?;
+                        while let Some(item) = packed.next_sint32()? { value.zigs.push(item); }
+                    } else { value.zigs.push(field.sint32()?); }
+                }
+                19 => {
+                    if field.wire_type() == 2 {
+                        let mut packed = field.packed()?;
+                        while let Some(item) = packed.next_fixed64()? { value.fixeds.push(item); }
+                    } else { value.fixeds.push(field.fixed64()?); }
+                }
+                20 => {
+                    if field.wire_type() == 2 {
+                        let mut packed = field.packed()?;
+                        while let Some(item) = packed.next_float_bits()? { value.floats.push(item); }
+                    } else { value.floats.push(field.float_bits()?); }
+                }
+                21 => {
+                    if field.wire_type() == 2 {
+                        let mut packed = field.packed()?;
+                        while let Some(item) = packed.next_enum_number()? { value.enums.push(item); }
+                    } else { value.enums.push(field.enum_number()?); }
+                }
+                22 => value.blobs.push(field.bytes()?.to_vec()),
+                23 => value.omitted = field.uint32()?,
+                _ => (),
+            }
+        }
+        Ok(value)
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut w = Writer::new();
+        w.int32(1, self.i32_value)?;
+        w.int64(2, self.i64_value)?;
+        w.uint32(3, self.u32_value)?;
+        w.uint64(4, self.u64_value)?;
+        w.sint32(5, self.zig32)?;
+        w.sint64(6, self.zig64)?;
+        w.fixed32(7, self.f32_value)?;
+        w.fixed64(8, self.f64_value)?;
+        w.sfixed32(9, self.sf32)?;
+        w.sfixed64(10, self.sf64)?;
+        w.boolean(11, self.truth)?;
+        w.enum_number(12, self.choice)?;
+        w.string(13, self.text.as_str())?;
+        w.bytes(14, &self.blob)?;
+        w.float_bits(15, self.float)?;
+        w.double_bits(16, self.double)?;
+        if self.child_present {
+            w.message(17, |child| {
+                child.uint32(1, self.child_a)?;
+                child.bytes(2, &self.child_b)
+            })?;
+        }
+        let mut packed = PackedWriter::new();
+        for v in &self.zigs { packed.sint32(*v)?; }
+        w.packed(18, &packed)?;
+        let mut packed = PackedWriter::new();
+        for v in &self.fixeds { packed.fixed64(*v)?; }
+        w.packed(19, &packed)?;
+        let mut packed = PackedWriter::new();
+        for v in &self.floats { packed.float_bits(*v)?; }
+        w.packed(20, &packed)?;
+        let mut packed = PackedWriter::new();
+        for v in &self.enums { packed.enum_number(*v)?; }
+        w.packed(21, &packed)?;
+        for blob in &self.blobs { w.bytes(22, blob)?; }
+        w.uint32(23, self.omitted)?;
+        Ok(w.finish())
+    }
+}
+
+fn main() {
+    let incoming = fs::read("incoming.bin").unwrap();
+    let decoded = Sample::parse(&incoming).unwrap();
+    assert_eq!(decoded, Sample::expected());
+    assert_eq!(Sample::parse(b"").unwrap(), Sample::empty());
+    let encoded = decoded.encode().unwrap();
+    assert_eq!(Sample::parse(&encoded).unwrap(), decoded);
+    fs::write("outgoing.bin", encoded).unwrap();
+    fs::write("default.bin", Sample::empty().encode().unwrap()).unwrap();
+    println!("explicit protobuf scalar, merge, unknown and repeated semantics verified");
+}
