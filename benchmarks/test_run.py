@@ -10,7 +10,7 @@ from run import (SERVER_TIMEOUT, accept_cases, accept_measurement_covered, accep
                  accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
-                 trace_overhead, unavailable, verify_backlog)
+                 server_command, trace_overhead, unavailable, verify_backlog, waiting_cases)
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -429,6 +429,35 @@ def latency_row(arm, repetition, rps=1000.0, p99=1.0, status="passed", clients=1
             server_cpu_window=dict(delta_ticks=cpu_ticks, ticks_per_second=100),
             server_context_switches=dict(before=observed(500), after=observed(2500)),
             client_cpu=dict(seconds=0.25)))
+
+
+class WaitingTests(unittest.TestCase):
+    def test_waiting_matrix_covers_worker_counts_delays_and_rotates(self):
+        cases = list(waiting_cases())
+        self.assertEqual(len(cases), 400)
+        positions = {}
+        for start in range(0, len(cases), 4):
+            block = cases[start:start + 4]
+            self.assertEqual(len({(case[1:5], case[5]["wait_ms"], case[5]["requests"])
+                                  for case in block}), 1)
+            arms = {(case[0], case[5].get("workers")) for case in block}
+            self.assertEqual(arms, {("fang", 64), ("fang", 256), ("fang", 1024), ("gin", None)})
+            for position, (framework, workload, clients, mode, _, options) in enumerate(block):
+                self.assertEqual(options["requests"] % clients, 0)
+                self.assertFalse(options["trace"])
+                key = (framework, options.get("workers"), workload, mode, clients, options["wait_ms"])
+                positions.setdefault(key, []).append(position)
+        self.assertEqual(len(positions), 100)
+        self.assertTrue(all(sorted(seen) == [0, 1, 2, 3] for seen in positions.values()))
+        self.assertEqual({(case[5]["wait_ms"], case[2]) for case in cases if case[5]["wait_ms"]},
+                         {(delay, clients) for delay in (1, 20, 100) for clients in (64, 256, 1024)})
+
+    def test_waiting_server_options_do_not_change_stock_command(self):
+        self.assertEqual(server_command("server", None), ["server"])
+        self.assertEqual(server_command("server", {"requested_backlog": 128}), ["server", "--backlog=128"])
+        self.assertEqual(server_command("fang", {"wait_ms": 20, "workers": 256}),
+                         ["fang", "--workers=256", "--wait-ms=20"])
+        self.assertEqual(server_command("gin", {"wait_ms": 20}), ["gin", "--wait-ms=20"])
 
 
 class LatencyTests(unittest.TestCase):

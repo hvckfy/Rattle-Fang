@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const MAX_TIMEOUT_SECONDS: u64 = 86400;
 const MAX_REQUESTS: usize = 100;
+const MAX_WORKERS: usize = 1024;
 const DEFAULT_LISTEN_BACKLOG: u32 = 4096;
 const POLL_MILLIS: u64 = 10;
 const POLLIN: u8 = 1;
@@ -76,7 +77,7 @@ impl ServerConfig {
 /// Limits for opt-in concurrent serving. Zero drain time closes every connection
 /// whose next request has not started.
 pub struct ConcurrentConfig {
-    /// Fixed worker count, 1..=64.
+    /// Fixed worker count, 1..=1024. The operating system may refuse thread creation.
     pub workers: usize,
     /// Connection slots beyond the worker count, 1..=1024. A connection that waits
     /// for its first or next request holds a slot, not a worker.
@@ -231,7 +232,7 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
 fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
     accept: F, poll: P, config: &ServerConfig,
     router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
-    if limits.workers == 0 || limits.workers > 64 || limits.queue_capacity == 0
+    if limits.workers == 0 || limits.workers > MAX_WORKERS || limits.queue_capacity == 0
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
         return Err(io::ErrorKind::InvalidInput.into());
     }

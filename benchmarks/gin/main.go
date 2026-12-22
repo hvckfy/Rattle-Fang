@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -15,18 +16,35 @@ import (
 )
 
 func run() error {
+	waitMS := flag.Int("wait-ms", 0, "fixed handler delay in milliseconds")
+	flag.Parse()
+	if flag.NArg() != 0 || (*waitMS != 0 && *waitMS != 1 && *waitMS != 20 && *waitMS != 100) {
+		return errors.New("invalid benchmark arguments")
+	}
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
 	if err := router.SetTrustedProxies(nil); err != nil {
 		return err
 	}
-	router.GET("/plaintext", func(c *gin.Context) {
-		c.String(http.StatusOK, "Hello, World!")
-	})
 	jsonBody := []byte(`{"message":"Hello, World!"}`)
-	router.GET("/json", func(c *gin.Context) {
-		c.Data(http.StatusOK, "application/json", jsonBody)
-	})
+	if *waitMS == 0 {
+		router.GET("/plaintext", func(c *gin.Context) {
+			c.String(http.StatusOK, "Hello, World!")
+		})
+		router.GET("/json", func(c *gin.Context) {
+			c.Data(http.StatusOK, "application/json", jsonBody)
+		})
+	} else {
+		delay := time.Duration(*waitMS) * time.Millisecond
+		router.GET("/plaintext", func(c *gin.Context) {
+			time.Sleep(delay)
+			c.String(http.StatusOK, "Hello, World!")
+		})
+		router.GET("/json", func(c *gin.Context) {
+			time.Sleep(delay)
+			c.Data(http.StatusOK, "application/json", jsonBody)
+		})
+	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err

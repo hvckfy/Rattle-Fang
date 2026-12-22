@@ -24,6 +24,9 @@ EXTENDED_CLIENTS = (64, 256, 1024)
 LATENCY_REQUESTS = 65536
 LATENCY_REPETITIONS = 6
 LATENCY_CLIENTS = (16, 64, 256, 1024)
+WAITING_REPETITIONS = 4
+WAITING_DELAYS = (1, 20, 100)
+WAITING_WORKERS = (64, 256, 1024)
 WORKLOADS = ("plaintext", "json")
 TARGETS = {"gin": "Gin", "axum": "Axum"}
 TARGET_MATRICES = ("routine", "extended", "latency")
@@ -375,6 +378,18 @@ def shutdown_classification(timed_out, exit_code):
     return "clean" if exit_code == 0 else "server-exited-nonzero"
 
 
+def server_command(binary, diagnostic):
+    command = [binary]
+    if diagnostic:
+        if diagnostic.get("requested_backlog") == 128:
+            command.append("--backlog=128")
+        if "workers" in diagnostic:
+            command.append(f"--workers={diagnostic['workers']}")
+        if "wait_ms" in diagnostic:
+            command.append(f"--wait-ms={diagnostic['wait_ms']}")
+    return command
+
+
 def sample(framework, workload, clients, mode, repetition, binaries, output, env, diagnostic=None, calibration=None):
     prefix = f"{diagnostic['variant']}-" if diagnostic else ""
     logs = output / f"{prefix}{workload}-{mode}-{clients}-{repetition}-{framework}"
@@ -401,9 +416,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
 
     try:
         with stdout.open("w") as out, (logs / "server.stderr.log").open("w") as err:
-            command = [binaries[framework]]
-            if diagnostic and diagnostic.get("requested_backlog") == 128:
-                command.append("--backlog=128")
+            command = server_command(binaries[framework], diagnostic)
             server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
             if backlog:
                 report["shutdown"] = "started/unknown"
@@ -482,6 +495,8 @@ def summary(report):
                 "outcomes, recorder coverage and instrumentation overhead. No optimization is tested.\n")
     if report["matrix"] == "latency":
         return latency_summary(report)
+    if report["matrix"] == "waiting":
+        return waiting_summary(report)
 
     lines = [
         "## Fang, Gin and Axum loopback benchmark",
@@ -820,6 +835,53 @@ def backlog_cases():
                     requests=requests, stagger_ms=stagger, trace=True, sampling=True)
 
 
+def waiting_cases():
+    """Compare explicit worker counts and Gin using identical delays and request sequences."""
+    arms = tuple(("fang", workers) for workers in WAITING_WORKERS) + (("gin", None),)
+    cells = [(0, workload, mode, clients, LATENCY_REQUESTS)
+             for workload in WORKLOADS for mode in ("keep-alive", "new-tcp") for clients in LATENCY_CLIENTS]
+    cells += [(delay, "json", "keep-alive", clients, REQUESTS)
+              for delay in WAITING_DELAYS for clients in EXTENDED_CLIENTS]
+    for repetition in range(1, WAITING_REPETITIONS + 1):
+        first = (repetition - 1) % len(arms)
+        for delay, workload, mode, clients, requests in cells:
+            for framework, workers in arms[first:] + arms[:first]:
+                variant = f"wait-{delay}ms" + (f"-{workers}workers" if workers is not None else "")
+                options = dict(variant=variant, requests=requests, stagger_ms=0, trace=False, wait_ms=delay)
+                if workers is not None:
+                    options["workers"] = workers
+                yield framework, workload, clients, mode, repetition, options
+
+
+def waiting_summary(report):
+    cells = {}
+    for row in report["samples"]:
+        diagnostic = row["diagnostic"]
+        key = (diagnostic["wait_ms"], row["workload"], row["mode"], row["clients"],
+               row["framework"], diagnostic.get("workers"))
+        cells.setdefault(key, []).append(row)
+    lines = [
+        f"## Waiting handler comparison: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']}", "",
+        "Medians of passed samples only. Failed process starts or requests remain in the artifact.", "",
+        "| Wait ms | Payload | Mode | Clients | Server | Workers | Passed | Req/s | P99 ms | Server CPU µs/req | Switches/req | Peak MiB |",
+        "| ---: | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for key, rows in cells.items():
+        valid = [latency_metrics(row) for row in rows if row["status"] == "passed"]
+        def median(metric, precision):
+            values = [sample[metric] for sample in valid]
+            return f"{statistics.median(values):,.{precision}f}" if values and None not in values else "n/a"
+        delay, workload, mode, clients, framework, workers = key
+        lines.append("| " + " | ".join(map(str, (delay, workload, mode, clients, framework,
+                     workers if workers is not None else "runtime", f"{len(valid)}/{len(rows)}",
+                     median("requests_per_second", 0), median("p99_ms", 2),
+                     median("server_cpu_us_per_request", 1), median("server_switches_per_request", 2),
+                     median("server_peak_rss_mib", 1)))) + " |")
+    lines += ["", "See `waiting-results.json` for raw samples, limits, and failure reasons."]
+    return "\n".join(lines) + "\n"
+
+
 def latency_cases(arms):
     """Visit every cell in each repetition and rotate its arms, so runner drift reaches all of them."""
     for repetition in range(1, LATENCY_REPETITIONS + 1):
@@ -956,7 +1018,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
             failed = True
             publish()
             print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
-            if matrix not in ("backlog", "latency"):
+            if matrix not in ("backlog", "latency", "waiting"):
                 return 1
             continue
         publish()
@@ -977,7 +1039,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog", "accept",
-                                             "latency"), required=True)
+                                             "latency", "waiting"), required=True)
     parser.add_argument("--revision", action="append", default=[], metavar="COMMIT",
                         help="another Fang executable in the bin directory; the first is the latency reference")
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -999,9 +1061,20 @@ def main():
 
     def publish():
         filename = (f"{args.matrix}-results.json"
-                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency") else "results.json")
+                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting") else "results.json")
         (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
+
+    if args.matrix == "waiting":
+        report["metadata"]["binaries"] = binary_identity(binaries)
+        report["metadata"]["worker_candidates"] = WAITING_WORKERS
+        report["metadata"]["pids_max"] = (Path("/sys/fs/cgroup/pids.max").read_text().strip()
+                                          if Path("/sys/fs/cgroup/pids.max").is_file() else None)
+
+        def run_waiting_sample(framework, workload, clients, mode, repetition, diagnostic):
+            return sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
+
+        return run_matrix_cases(args.matrix, waiting_cases(), report, publish, run_waiting_sample)
 
     if args.matrix == "latency":
         report["reference"] = args.revision[0] if args.revision else "gin"

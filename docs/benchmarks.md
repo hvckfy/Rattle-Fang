@@ -191,6 +191,16 @@ Runs [51053833303](https://github.com/hvckfy/Rattle-Fang/actions/runs/5105383330
 
 These requests are small and the handlers return at once. The results do not show how the servers compare with large bodies, many headers or routes, or handlers that wait. A handler that waits holds a Fang worker, and there are 64 workers. Axum handlers can wait without a thread.
 
+### Waiting handler matrix
+
+Select `matrix=waiting` to compare synchronous waiting handlers at different worker counts. A pull request with the `benchmark-waiting` label selects this matrix instead of the routine workload. The diagnostic uses the same fixed responses and validates the same bytes as the latency matrix.
+
+- Fang starts 64, 256 or 1,024 explicitly configured workers with the same 1,024 extra connection slots. Gin uses its normal runtime. No Axum sample is included in this diagnostic.
+- The zero-delay cells use both payloads and connection modes at 16, 64, 256 and 1,024 clients with 65,536 requests. The waiting cells use static JSON and keep-alive at 64, 256 and 1,024 clients with 4,096 requests, sleeping 1, 20 or 100 ms inside each handler.
+- Four repetitions rotate the four arms. The report retains every sample, including errors and thread-start failures, and summarizes successful samples only. It reports throughput, P99, CPU time, context switches and peak RSS. The runner's PID limit is recorded where available.
+
+A sleep is a controlled surrogate for a blocking operation, not a database or asynchronous-handler benchmark. This matrix does not measure long-lived SSE or establish any worker-count recommendation. Compare the ordinary 64-worker results separately against the base latency matrix before judging a change.
+
 ## Workload
 
 - [Fang](../benchmarks/fang_server.rt), [Gin](../benchmarks/gin/main.go) and [Axum](../benchmarks/axum/src/main.rs) register the two endpoints below with no middleware or access logging. Each request is bodyless HTTP/1.1 and expects `200`, without compression or TLS.

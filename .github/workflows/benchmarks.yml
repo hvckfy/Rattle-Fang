@@ -25,6 +25,7 @@ on:
           - backlog
           - accept
           - latency
+          - waiting
         default: routine
       revisions:
         description: Full Fang commit hashes for the latency matrix; the first is the reference
@@ -53,6 +54,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       benchmark: ${{ steps.classify.outputs.evidence_policy == 'v1' && steps.classify.outputs.benchmark || 'true' }}
+      waiting: ${{ steps.classify.outputs.waiting }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -73,6 +75,11 @@ jobs:
             echo "::warning::Pull request labels are unavailable; running the benchmark."
             labels=benchmark
           fi
+          if grep -Fxq benchmark-waiting <<< "$labels"; then
+            echo 'waiting=true' >> "$GITHUB_OUTPUT"
+            echo 'benchmark=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if grep -Fxq benchmark <<< "$labels"; then
             echo 'benchmark=true' >> "$GITHUB_OUTPUT"
             exit 0
@@ -90,7 +97,7 @@ jobs:
     if: ${{ always() && !cancelled() && needs.changes.outputs.benchmark != 'false' }}
     name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || inputs.matrix == 'accept' && 'Current-poll accept diagnostic' || 'Benchmark workload' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.matrix == 'accept' || inputs.matrix == 'latency') && 180 || 90 }}
+    timeout-minutes: ${{ (inputs.matrix == 'accept' || inputs.matrix == 'latency' || inputs.matrix == 'waiting' || needs.changes.outputs.waiting == 'true') && 180 || 90 }}
     env:
       GOTOOLCHAIN: local
       GOOS: linux
@@ -266,7 +273,7 @@ jobs:
           done
       - name: Run alternating loopback samples
         env:
-          BENCHMARK_MATRIX: ${{ inputs.matrix || 'routine' }}
+          BENCHMARK_MATRIX: ${{ inputs.matrix || (needs.changes.outputs.waiting == 'true' && 'waiting') || 'routine' }}
           REVISIONS: ${{ inputs.revisions }}
         run: |
           set -o pipefail
@@ -274,7 +281,7 @@ jobs:
           arguments=(--matrix "$BENCHMARK_MATRIX")
           for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
           command=(python3 -I benchmarks/run.py)
-          if [[ "$BENCHMARK_MATRIX" == latency ]]; then
+          if [[ "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting ]]; then
             # The runner tracks loopback connections for two minutes after they close. This matrix opens
             # enough to fill that table, and the kernel then drops new connections to every server.
             sudo ip netns add latency
