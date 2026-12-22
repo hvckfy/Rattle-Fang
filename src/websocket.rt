@@ -20,6 +20,7 @@ pub enum WebSocketError {
     Transport,
     Stopped,
     Closed,
+    Backpressure,
 }
 
 fn session_error(error: FrameError) -> WebSocketError {
@@ -610,6 +611,147 @@ fn fragmented_message_errors_and_bound() {
     assert!(matches!(messages.push(h, p), Ok(FrameEvent::Pending)));
     let (h, p) = test_frame(true, 2, b"b");
     assert!(matches!(messages.push(h, p), Err(FrameError::Protocol)));
+}
+
+/// State held by a parked upgraded connection. It keeps only received bytes,
+/// rather than eagerly reserving a declared payload for an idle peer.
+pub(super) struct Decoder {
+    header_bytes: [u8; 14],
+    header_count: usize,
+    header: Option<ClientHeader>,
+    payload: Vec<u8>,
+    messages: Messages,
+}
+
+impl Decoder {
+    pub(super) fn new() -> Self {
+        Self { header_bytes: [0; 14], header_count: 0, header: None, payload: Vec::new(), messages: Messages::new() }
+    }
+
+    /// Consume at most the supplied bytes and return at most one frame event.
+    /// The caller can process the remainder in the same bounded readiness turn.
+    /// A protocol error is terminal, so partially consumed inputs are not retried.
+    pub(super) fn feed(&mut self, input: &[u8]) -> Result<(usize, Option<FrameEvent>), FrameError> {
+        let mut used = 0;
+        if self.header.is_none() {
+            while used < input.len() {
+                if self.header_count == self.header_bytes.len() { return Err(FrameError::Protocol); }
+                self.header_bytes[self.header_count] = input[used];
+                self.header_count += 1;
+                used += 1;
+                if let Some(header) = client_header(&self.header_bytes[..self.header_count])? {
+                    self.header = Some(header);
+                    break;
+                }
+            }
+        }
+        let Some(header) = &self.header else { return Ok((used, None)); };
+        let count = (header.length - self.payload.len()).min(input.len() - used);
+        self.payload.extend_from_slice(&input[used..used + count]);
+        used += count;
+        if self.payload.len() != header.length { return Ok((used, None)); }
+        let header = self.header.take().ok_or(FrameError::Protocol)?;
+        let payload = std::mem::take(&mut self.payload);
+        self.header_count = 0;
+        let event = self.messages.push(header, payload)?;
+        Ok((used, Some(event)))
+    }
+}
+
+/// The bounded serialized output of a parked connection. An empty queue has no
+/// backing allocation; a slow reader cannot grow it past one maximum frame
+/// plus its header. A callback can enqueue smaller frames within that budget.
+pub(super) struct PendingWrites {
+    bytes: Vec<u8>,
+    sent: usize,
+}
+
+const WRITE_QUEUE_LIMIT: usize = FRAME_LIMIT + 10;
+
+impl PendingWrites {
+    pub(super) fn new() -> Self { Self { bytes: Vec::new(), sent: 0 } }
+
+    pub(super) fn pending(&self) -> &[u8] { &self.bytes[self.sent..] }
+
+    pub(super) fn enqueue(&mut self, opcode: u8, data: &[u8]) -> Result<(), WebSocketError> {
+        let (header, count) = server_header(true, opcode, data.len()).map_err(session_error)?;
+        let length = count + data.len();
+        if length > WRITE_QUEUE_LIMIT - self.pending().len() { return Err(WebSocketError::Backpressure); }
+        let needed = self.pending().len() + length;
+        if self.sent != 0 || self.bytes.capacity() < needed {
+            let capacity = self.bytes.capacity().saturating_mul(2).max(needed).min(WRITE_QUEUE_LIMIT);
+            let mut next = Vec::with_capacity(capacity);
+            next.extend_from_slice(self.pending());
+            self.bytes = next;
+            self.sent = 0;
+        }
+        self.bytes.extend_from_slice(&header[..count]);
+        self.bytes.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Account for an observed nonblocking send. A fully sent queue releases its
+    /// allocation instead of retaining a maximum-sized buffer on an idle socket.
+    pub(super) fn advance(&mut self, count: usize) -> Result<(), WebSocketError> {
+        if count > self.pending().len() { return Err(WebSocketError::Transport); }
+        self.sent += count;
+        if self.sent == self.bytes.len() {
+            self.bytes = Vec::new();
+            self.sent = 0;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn decoder_parks_partial_headers_and_payloads() {
+    let wire = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    let mut decoder = Decoder::new();
+    for byte in &wire[..wire.len() - 1] {
+        let (used, event) = decoder.feed(&[*byte]).unwrap();
+        assert_eq!(used, 1);
+        assert!(event.is_none());
+    }
+    let (used, event) = decoder.feed(&wire[wire.len() - 1..]).unwrap();
+    assert_eq!(used, 1);
+    let Some(FrameEvent::Text(text)) = event else { panic!("expected message"); };
+    assert_eq!(text.as_slice(), b"Hello");
+    let (used, event) = decoder.feed(&[0x89, 0x80, 1, 2, 3, 4, 0x8a, 0x80, 0, 0, 0, 0]).unwrap();
+    assert_eq!(used, 6);
+    assert!(matches!(event, Some(FrameEvent::Ping(bytes)) if bytes.is_empty()));
+    let (used, event) = decoder.feed(&[0x8a, 0x80, 0, 0, 0, 0]).unwrap();
+    assert_eq!(used, 6);
+    assert!(matches!(event, Some(FrameEvent::Pong(bytes)) if bytes.is_empty()));
+}
+
+#[test]
+fn decoder_does_not_reserve_unreceived_payload() {
+    let mut decoder = Decoder::new();
+    let (used, event) = decoder.feed(&[0x82, 0xff, 0, 0, 0, 0, 0, 1, 0, 0, 1, 2, 3, 4]).unwrap();
+    assert_eq!(used, 14);
+    assert!(event.is_none());
+    assert_eq!(decoder.payload.capacity(), 0);
+    let (used, event) = decoder.feed(&[7]).unwrap();
+    assert_eq!(used, 1);
+    assert!(event.is_none());
+    assert_eq!(decoder.payload.len(), 1);
+    assert!(decoder.payload.capacity() < FRAME_LIMIT);
+}
+
+#[test]
+fn parked_output_is_bounded_and_releases_capacity() {
+    let mut output = PendingWrites::new();
+    output.enqueue(2, &vec![0; FRAME_LIMIT]).unwrap();
+    assert_eq!(output.pending().len(), WRITE_QUEUE_LIMIT);
+    assert!(matches!(output.enqueue(9, b"x"), Err(WebSocketError::Backpressure)));
+    output.advance(WRITE_QUEUE_LIMIT).unwrap();
+    assert!(output.pending().is_empty());
+    assert_eq!(output.bytes.capacity(), 0);
+    output.enqueue(1, b"aa").unwrap();
+    output.advance(2).unwrap();
+    output.enqueue(10, b"b").unwrap();
+    assert_eq!(output.pending(), b"aa\x8a\x01b");
+    assert!(matches!(output.advance(6), Err(WebSocketError::Transport)));
 }
 
 #[test]
