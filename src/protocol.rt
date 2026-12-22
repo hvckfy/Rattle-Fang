@@ -9,11 +9,13 @@ pub(super) const LINE_LIMIT: usize = 2048;
 const HEAD_LIMIT: usize = 8192;
 const HEADER_LIMIT: usize = 32;
 const PAIR_LIMIT: usize = 32;
+const COOKIE_LIMIT: usize = 64;
 const METADATA_LINES: usize = 32;
 const METADATA_BYTES: usize = 8192;
 const ATTACHMENT_NAME_LIMIT: usize = 128;
 const INVALID_QUERY: RequestError = "invalid query";
 const INVALID_FORM: RequestError = "invalid form";
+const INVALID_COOKIE: RequestError = "invalid cookie";
 const INVALID_METADATA: RequestError = "invalid response metadata";
 const NO_CONTENT: &[u8] = b"204 No Content";
 
@@ -122,6 +124,22 @@ impl Request {
             if field.eq_ignore_ascii_case(name) { values.push(value.as_slice()); }
         }
         values
+    }
+
+    /// Borrow at most 64 ordered name and value pairs from all `Cookie` fields.
+    /// Names are case-sensitive and can repeat. Values are raw, including any quotes.
+    pub fn cookies(&self) -> Result<Vec<(&[u8], &[u8])>, RequestError> {
+        let mut cookies = Vec::new();
+        for (field, value) in &self.headers {
+            if !field.eq_ignore_ascii_case(b"Cookie") { continue; }
+            for pair in value.split(|b| *b == b';') {
+                let pair = trim_ows(pair);
+                let end = pair.iter().position(|b| *b == b'=').ok_or(INVALID_COOKIE)?;
+                if !method_token(&pair[..end]) || cookies.len() == COOKIE_LIMIT { return Err(INVALID_COOKIE); }
+                cookies.push((&pair[..end], &pair[end + 1..]));
+            }
+        }
+        Ok(cookies)
     }
 
     /// Borrow the query after the first `?`, including an explicitly empty query.

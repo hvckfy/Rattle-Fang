@@ -1,0 +1,114 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, Request, RequestValues, Response, Router, Status};
+use std::io;
+
+const THEME: &[u8] = b"theme";
+
+fn choose(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let mut response = Response::no_content();
+    response.set_cookie(THEME, b"dark").map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
+// The application expects one theme, so it refuses to pick from repeated names.
+fn show(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let cookies = request.cookies().map_err(|_| ApplicationError::BadRequest)?;
+    let mut theme = None;
+    for (name, value) in &cookies {
+        if *name != THEME { continue; }
+        if theme.is_some() { return Err(ApplicationError::BadRequest); }
+        theme = Some(*value);
+    }
+    Response::new(Status::Ok, theme.unwrap_or(b"light").to_vec()).ok_or(ApplicationError::Internal)
+}
+
+// Report every pair in order to make the accepted grammar visible.
+fn list(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let cookies = request.cookies().map_err(|_| ApplicationError::BadRequest)?;
+    let mut body = Vec::new();
+    for (name, value) in &cookies {
+        body.push(b'[');
+        body.extend_from_slice(name);
+        body.push(b'|');
+        body.extend_from_slice(value);
+        body.push(b']');
+    }
+    Response::new(Status::Ok, body).ok_or(ApplicationError::Internal)
+}
+
+fn get(router: &Router, path: &[u8], fields: &[u8]) -> Vec<u8> {
+    let mut input = b"GET ".to_vec();
+    input.extend_from_slice(path);
+    input.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n");
+    input.extend_from_slice(fields);
+    input.extend_from_slice(b"\r\n");
+    exchange(router, &input).unwrap()
+}
+
+fn check(router: &Router, path: &[u8], fields: &[u8], body: &[u8]) {
+    let mut expected = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ".to_vec();
+    expected.extend_from_slice(body.len().to_string().as_bytes());
+    expected.extend_from_slice(b"\r\n\r\n");
+    expected.extend_from_slice(body);
+    assert_eq!(get(router, path, fields), expected);
+}
+
+fn refuse(router: &Router, path: &[u8], fields: &[u8]) {
+    assert_eq!(get(router, path, fields).as_slice(),
+        b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n");
+}
+
+// Send back only the pair, as a client does after dropping the attributes.
+fn round_trip(router: &Router) {
+    let response = get(router, b"/theme/dark", b"");
+    let prefix = b"HTTP/1.1 204 No Content\r\nConnection: close\r\nSet-Cookie: ";
+    assert!(response.starts_with(prefix));
+    let field = &response[prefix.len()..];
+    let end = field.iter().position(|b| *b == b';').unwrap();
+    let mut request = b"Cookie: ".to_vec();
+    request.extend_from_slice(&field[..end]);
+    request.extend_from_slice(b"\r\n");
+    check(router, b"/theme", &request, b"dark");
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/theme", show)?;
+    app.get(b"/theme/dark", choose)?;
+    app.get(b"/cookies", list)?;
+    let router = app.into_router()?;
+
+    round_trip(&router);
+    check(&router, b"/theme", b"", b"light");
+    check(&router, b"/theme", b"Cookie: Theme=dark\r\n", b"light");
+    refuse(&router, b"/theme", b"Cookie: theme=dark; theme=light\r\n");
+
+    let accepted: &[(&[u8], &[u8])] = &[
+        (b"", b""),
+        (b"Cookie: a=1\r\n", b"[a|1]"),
+        (b"cOOKIE:a=1;b=2 ; \tc=3\t\r\n", b"[a|1][b|2][c|3]"),
+        (b"Cookie: a=1; b=2\r\nX: y\r\nCookie: a=3\r\n", b"[a|1][b|2][a|3]"),
+        (b"Cookie: a=; b=\"q r\"; c=x=y%3B,z\r\n", b"[a|][b|\"q r\"][c|x=y%3B,z]"),
+        (b"Cookie: a= 1\r\n", b"[a| 1]"),
+    ];
+    for &(fields, body) in accepted { check(&router, b"/cookies", fields, body); }
+
+    let malformed: &[&[u8]] = &[b"Cookie:\r\n", b"Cookie: a\r\n", b"Cookie: =1\r\n", b"Cookie: a=1;\r\n",
+        b"Cookie: ;a=1\r\n", b"Cookie: a=1;;b=2\r\n", b"Cookie: a =1\r\n", b"Cookie: a b=1\r\n",
+        b"Cookie: a=\"x;y\"\r\n", b"Cookie: a=1\r\nCookie: b\r\n"];
+    for &fields in malformed { refuse(&router, b"/cookies", fields); }
+
+    // The limit covers all fields together.
+    let mut fields = b"Cookie: c=1".to_vec();
+    let mut listed = b"[c|1]".to_vec();
+    for _ in 1..64 {
+        fields.extend_from_slice(b"; c=1");
+        listed.extend_from_slice(b"[c|1]");
+    }
+    fields.extend_from_slice(b"\r\n");
+    check(&router, b"/cookies", &fields, &listed);
+    fields.extend_from_slice(b"Cookie: c=1\r\n");
+    refuse(&router, b"/cookies", &fields);
+    Ok(())
+}
