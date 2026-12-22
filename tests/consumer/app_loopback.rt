@@ -238,14 +238,14 @@ fn adaptive_app() -> io::Result<()> {
         });
         let served = app.run_adaptive_on(address, &stop, AdaptiveConfig {
             minimum_workers: 2, maximum_workers: 4, queue_capacity: 2,
-            quiet_for: Duration::from_secs(1), drain_timeout: Duration::from_secs(5),
+            quiet_for: Duration::from_secs(1), release_retired_memory: false, drain_timeout: Duration::from_secs(5),
         });
         let requests = clients.join().unwrap();
         served?;
         requests
     })?;
     let invalid = AdaptiveConfig { minimum_workers: 1, maximum_workers: 4, queue_capacity: 1,
-        quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO };
+        quiet_for: Duration::from_secs(1), release_retired_memory: false, drain_timeout: Duration::ZERO };
     assert_eq!(App::new().run_adaptive_on("127.0.0.1:0", &stop, invalid).unwrap_err().kind(),
         io::ErrorKind::InvalidInput);
     Ok(())
@@ -271,7 +271,7 @@ fn concurrent_app() -> io::Result<()> {
     invalid.workers = 0;
     assert_eq!(App::new().run_concurrent_on("127.0.0.1:0", &stop, invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     let mut invalid = limits();
-    invalid.workers = 65;
+    invalid.workers = 1025;
     assert_eq!(App::new().run_concurrent_on("127.0.0.1:0", &stop, invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     let mut invalid = limits();
     invalid.queue_capacity = 0;
@@ -285,11 +285,12 @@ fn concurrent_app() -> io::Result<()> {
     let mut minimum = limits();
     minimum.workers = 1;
     App::new().run_concurrent_on("127.0.0.1:0", &stop, minimum)?;
-    let mut maximum = limits();
-    maximum.workers = 64;
-    maximum.queue_capacity = 1024;
-    maximum.drain_timeout = Duration::from_secs(86400);
-    App::new().run_concurrent_on("127.0.0.1:0", &stop, maximum)?;
+    let mut expanded = limits();
+    // Exercise a worker count above the old cap without requiring 1,024 OS threads in CI.
+    expanded.workers = 65;
+    expanded.queue_capacity = 1024;
+    expanded.drain_timeout = Duration::from_secs(86400);
+    App::new().run_concurrent_on("127.0.0.1:0", &stop, expanded)?;
     assert!(App::new().run_concurrent_on("127.0.0.1:not-a-port", &stop, limits()).is_err());
     let occupied = TcpListener::bind("127.0.0.1:0")?;
     assert_eq!(App::new().run_concurrent_on(occupied.local_addr()?, &stop, limits()).unwrap_err().kind(), io::ErrorKind::AddrInUse);

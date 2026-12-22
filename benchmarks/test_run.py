@@ -6,11 +6,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
-from run import (SERVER_TIMEOUT, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
+from run import (SERVER_TIMEOUT, adaptive_cases, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
                  accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
-                 trace_overhead, unavailable, verify_backlog)
+                 memory_cases, process_memory, server_command, sse_cases, trace_overhead, unavailable,
+                 verify_backlog, waiting_cases)
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -429,6 +430,87 @@ def latency_row(arm, repetition, rps=1000.0, p99=1.0, status="passed", clients=1
             server_cpu_window=dict(delta_ticks=cpu_ticks, ticks_per_second=100),
             server_context_switches=dict(before=observed(500), after=observed(2500)),
             client_cpu=dict(seconds=0.25)))
+
+
+class WaitingTests(unittest.TestCase):
+    def test_memory_matrix_rotates_worker_counts(self):
+        cases = list(memory_cases())
+        self.assertEqual(len(cases), 75)
+        positions = {}
+        for start in range(0, 75, 5):
+            block = cases[start:start + 5]
+            self.assertEqual({case[5]["workers"] for case in block}, {64, 256, 512, 768, 1024})
+            self.assertEqual(len({(case[2], case[4], case[5]["wait_ms"]) for case in block}), 1)
+            for position, case in enumerate(block):
+                self.assertTrue(case[5]["memory_profile"])
+                positions.setdefault((case[2], case[5]["wait_ms"], case[5]["workers"]), []).append(position)
+        self.assertEqual(len(positions), 15)
+        self.assertTrue(all(sorted(seen) == list(range(5)) for seen in positions.values()))
+
+    def test_memory_snapshot_reports_bytes_and_thread_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "42").mkdir()
+            (root / "42/status").write_text("VmRSS:\t128 kB\nVmSize:\t1024 kB\nThreads:\t66\n")
+            (root / "42/smaps_rollup").write_text("Rss: 128 kB\nPrivate_Dirty: 64 kB\n")
+            (root / "42/smaps").write_text("example mapping\n")
+            result = process_memory(42, root, "ready", keep_maps=True, proc=root)
+            self.assertEqual(result["status"]["value"], dict(VmRSS=131072, VmSize=1048576, Threads=66))
+            self.assertEqual(result["smaps_rollup"]["value"]["Private_Dirty"], 65536)
+            self.assertEqual((root / "ready.smaps").read_text(), "example mapping\n")
+            self.assertEqual(process_memory(43, root, "missing", proc=root)["status"]["status"], "unavailable")
+
+    def test_sse_matrix_rotates_all_four_arms(self):
+        cases = list(sse_cases())
+        self.assertEqual(len(cases), 16)
+        for start in range(0, 16, 4):
+            block = cases[start:start + 4]
+            self.assertEqual({case[:2] for case in block}, {('fang', 64), ('fang', 256), ('fang', 1024), ('gin', None)})
+            self.assertEqual(len({case[2] for case in block}), 1)
+        for arm in {case[:2] for case in cases}:
+            self.assertEqual(sorted(i % 4 for i, case in enumerate(cases) if case[:2] == arm), [0, 1, 2, 3])
+
+    def test_waiting_matrix_covers_worker_counts_delays_and_rotates(self):
+        cases = list(waiting_cases())
+        self.assertEqual(len(cases), 400)
+        positions = {}
+        for start in range(0, len(cases), 4):
+            block = cases[start:start + 4]
+            self.assertEqual(len({(case[1:5], case[5]["wait_ms"], case[5]["requests"])
+                                  for case in block}), 1)
+            arms = {(case[0], case[5].get("workers")) for case in block}
+            self.assertEqual(arms, {("fang", 64), ("fang", 256), ("fang", 1024), ("gin", None)})
+            for position, (framework, workload, clients, mode, _, options) in enumerate(block):
+                self.assertEqual(options["requests"] % clients, 0)
+                self.assertFalse(options["trace"])
+                key = (framework, options.get("workers"), workload, mode, clients, options["wait_ms"])
+                positions.setdefault(key, []).append(position)
+        self.assertEqual(len(positions), 100)
+        self.assertTrue(all(sorted(seen) == [0, 1, 2, 3] for seen in positions.values()))
+        self.assertEqual({(case[5]["wait_ms"], case[2]) for case in cases if case[5]["wait_ms"]},
+                         {(delay, clients) for delay in (1, 20, 100) for clients in (64, 256, 1024)})
+
+    def test_adaptive_matrix_rotates_arms_and_preserves_burst_load(self):
+        cases = list(adaptive_cases())
+        self.assertEqual(len(cases), 32)
+        order = ["fixed-64", "fixed-1024", "adaptive", "adaptive-trim"]
+        for start in range(0, len(cases), 4):
+            group = cases[start:start + 4]
+            first = group[0][4] - 1
+            self.assertEqual([row[-1]["variant"] for row in group], order[first:] + order[:first])
+            self.assertEqual(len({(row[1:5], row[-1]["requests"], row[-1]["wait_ms"]) for row in group}), 1)
+            self.assertTrue(all(row[-1]["adaptive_profile"] for row in group))
+        self.assertEqual(server_command("fang", {"adaptive": True, "trim": True, "wait_ms": 20}),
+                         ["fang", "--adaptive-trim", "--wait-ms=20"])
+        self.assertEqual(server_command("fang", {"adaptive": True, "wait_ms": 20}),
+                         ["fang", "--adaptive", "--wait-ms=20"])
+
+    def test_waiting_server_options_do_not_change_stock_command(self):
+        self.assertEqual(server_command("server", None), ["server"])
+        self.assertEqual(server_command("server", {"requested_backlog": 128}), ["server", "--backlog=128"])
+        self.assertEqual(server_command("fang", {"wait_ms": 20, "workers": 256}),
+                         ["fang", "--workers=256", "--wait-ms=20"])
+        self.assertEqual(server_command("gin", {"wait_ms": 20}), ["gin", "--wait-ms=20"])
 
 
 class LatencyTests(unittest.TestCase):
