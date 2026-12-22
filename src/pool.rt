@@ -3,6 +3,7 @@
 //! A connection that waits for a request holds a slot, not a worker. When bytes
 //! or a close arrive, the shared readiness set reports it to one worker.
 
+use crate::body_budget::BodyBudget;
 use crate::readiness::{self, Readiness, BELL};
 use crate::server::ServerConfig;
 use crate::{close_budget, discard_unread, exchange_message, Input, Next, Service, CLOSE_DRAIN_BYTES};
@@ -88,6 +89,7 @@ pub(super) struct Pool<'a> {
     failure: Mutex<Option<io::Error>>,
     service: Service<'a>,
     config: &'a ServerConfig,
+    budget: Option<BodyBudget>,
     stop: &'a AtomicBool,
     max_requests: usize,
 }
@@ -113,6 +115,7 @@ impl<'a> Pool<'a> {
             failure: Mutex::new(None),
             service,
             config,
+            budget: config.request_body_budget.map(BodyBudget::new),
             stop,
             max_requests,
         })
@@ -274,7 +277,7 @@ impl<'a> Pool<'a> {
             let start = lease.connection.since;
             let peer = lease.connection.peer;
             let next = exchange_message(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
-                followup, served + 1 < self.max_requests, &|| self.may_continue(),
+                self.budget.as_ref(), followup, served + 1 < self.max_requests, &|| self.may_continue(),
                 &|| if followup { self.may_continue() } else { served == 0 || self.may_start() });
             let Some(next) = next else { return self.finish(lease) };
             lease.connection.served = served + 1;

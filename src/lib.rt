@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 mod app;
+mod body_budget;
 mod buffered_body;
 mod chunk_size;
 mod content_length;
@@ -36,6 +37,7 @@ pub use crate::server::{ConcurrentConfig, Server, ServerConfig};
 pub use crate::stream::StreamWriter;
 pub use crate::trusted_proxies::TrustedProxies;
 
+use crate::body_budget::{BodyBudget, Reservation};
 use crate::protocol::{Head, Progress};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -91,7 +93,7 @@ impl Input {
 
 // Bytes in next..end belong to this connection, not necessarily this message.
 fn read_request<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, routed: bool,
-    config: &ServerConfig, may_read: F) -> Option<Progress> {
+    config: &ServerConfig, held: &mut Reservation, may_read: F) -> Option<Progress> {
     let mut head = Head::new(routed, config.request_body_limit);
     loop {
         input.ready(stream, start, config, &may_read)?;
@@ -102,9 +104,11 @@ fn read_request<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, star
                 Progress::More => (),
                 Progress::Complete(version, mut request) => {
                     if head.chunked() {
-                        return read_chunks(stream, input, start, config, &may_read, version, request);
+                        return read_chunks(stream, input, start, config, held, &may_read, version, request);
                     }
                     let length = head.length();
+                    // Refuse now rather than after the client has sent a part.
+                    if !held.hold(length) { return Some(Progress::Busy(request.method() == b"HEAD")); }
                     let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next,
                         input.end, &mut request.body)?;
                     while offset < length {
@@ -124,11 +128,14 @@ fn read_request<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, star
 }
 
 fn read_chunks<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, config: &ServerConfig,
-    may_read: &F, version: protocol::Version, mut request: Request) -> Option<Progress> {
+    held: &mut Reservation, may_read: &F, version: protocol::Version, mut request: Request) -> Option<Progress> {
     let mut chunks = protocol::Chunks::new();
     loop {
         input.ready(stream, start, config, may_read)?;
         while input.next < input.end {
+            if !held.grow(request.body.len(), config.request_body_limit) {
+                return Some(Progress::Busy(request.method() == b"HEAD"));
+            }
             let byte = input.bytes[input.next];
             input.next += 1;
             match chunks.push(byte, &mut request.body, config.request_body_limit) {
@@ -164,7 +171,8 @@ fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, peer: Option<SocketA
     let mut wrote = false;
     let mut result = Some(());
     for index in 0..max_requests {
-        match exchange_message(&mut stream, &mut input, peer, start, service, config, index != 0,
+        // One connection at a time never holds more than one body, which its own limit bounds.
+        match exchange_message(&mut stream, &mut input, peer, start, service, config, None, index != 0,
             index + 1 < max_requests, &may_continue, &|| index == 0 || may_continue()) {
             Some(Next::Request) => wrote = true,
             Some(Next::Close) => return result,
@@ -187,8 +195,8 @@ enum Next {
 /// `may_continue` allows another request after this one. `may_dispatch` allows this
 /// one to go on while its bytes arrive.
 fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
-    peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig, followup: bool,
-    below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
+    peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
+    budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -199,12 +207,16 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
         }
         start = Instant::try_now().ok()?;
     }
-    let mut decision = read_request(stream, input, start, !matches!(service, Service::Fixed), config,
+    let mut held = Reservation::new(budget);
+    let mut decision = read_request(stream, input, start, !matches!(service, Service::Fixed), config, &mut held,
         || may_dispatch())?;
     remaining(start, config.read_timeout, config.idle_timeout)?;
     if !may_dispatch() { return None; }
     if let Progress::Complete(_, request) = &mut decision { request.set_peer(peer); }
-    match response_wire(decision, service, config.response_body_limit, || below_cap && may_continue())? {
+    let wire = response_wire(decision, service, config.response_body_limit, || below_cap && may_continue())?;
+    // The request is gone, so a client that reads slowly holds none of the budget.
+    drop(held);
+    match wire {
         Wire::Buffered(wire, next) => {
             let write_start = Instant::try_now().ok()?;
             let reuse = write_response(stream, &wire, matches!(next, Next::Request),
@@ -263,6 +275,8 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
         },
         Progress::Reject(is_head) => protocol::bad_request(is_head),
         Progress::TooLarge(is_head) => protocol::too_large(is_head),
+        Progress::Busy(is_head) => protocol::application_error(protocol::Version::V10,
+            ApplicationError::ServiceUnavailable, is_head),
         Progress::Unsupported(is_head) => protocol::unsupported(is_head),
         Progress::More => return None,
     }?;
@@ -398,13 +412,89 @@ fn only_a_silent_client_that_announced_its_last_request_is_closed_at_once() {
         client.write_all(request).unwrap();
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let next = exchange_message(&mut stream, &mut input, None, Instant::now(), &Service::Exact(&[], &[]), &config,
-            false, true, &|| {
+            None, false, true, &|| {
                 let mut writer = &client;
                 if has_late_bytes { writer.write_all(b"GET ").unwrap(); }
                 true
             }, &|| true).unwrap();
         assert_eq!(matches!(next, Next::Close), expected);
         assert_eq!(matches!(next, Next::StagedClose), !expected);
+    }
+}
+
+/// Handle one message under a budget that a second connection may already use.
+#[cfg(test)]
+fn exchange_under(budget: &BodyBudget, request: &[u8]) -> (Option<Next>, Vec<u8>) {
+    let config = ServerConfig { request_body_limit: 4096, idle_timeout: Duration::from_millis(50), ..ServerConfig::default() };
+    let routes = [Route::new(b"POST", b"/", |request| {
+        Ok(Response::new(Status::Ok, request.body().len().to_string().as_bytes().to_vec()).unwrap())
+    }).unwrap()];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    client.write_all(request).unwrap();
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let next = exchange_message(&mut stream, &mut input, None, Instant::now(), &Service::Exact(&routes, &[]), &config,
+        Some(budget), false, true, &|| true, &|| true);
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    (next, wire)
+}
+
+#[test]
+fn body_budget_refuses_a_body_that_does_not_fit_and_recovers() {
+    let busy = b"HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 20\r\n\r\nService Unavailable\n";
+    let fixed = b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc";
+    let mut chunked = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n401\r\n".to_vec();
+    chunked.extend_from_slice(&[b'x'; 1025]);
+    chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+    let budget = BodyBudget::new(4096);
+
+    let mut other = Reservation::new(Some(&budget));
+    assert!(other.hold(4094));
+    let (next, wire) = exchange_under(&budget, fixed);
+    assert!(matches!(next, Some(Next::StagedClose)));
+    assert_eq!(wire.as_slice(), busy);
+    let (_, wire) = exchange_under(&budget, b"HEAD / HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\n");
+    assert_eq!(wire.as_slice(), b"HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\n\r\n");
+    // A request without a body needs no room.
+    let (_, wire) = exchange_under(&budget, b"POST / HTTP/1.1\r\nHost:x\r\n\r\n");
+    assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n0");
+    assert_eq!(budget.left(), 2);
+    drop(other);
+
+    // A chunked body starts with 1,024 bytes and is refused when it needs the next step.
+    let mut other = Reservation::new(Some(&budget));
+    assert!(other.hold(2049));
+    let (next, wire) = exchange_under(&budget, &chunked);
+    assert!(matches!(next, Some(Next::StagedClose)));
+    assert_eq!(wire.as_slice(), busy);
+    assert_eq!(budget.left(), 2047);
+    drop(other);
+
+    let (next, wire) = exchange_under(&budget, fixed);
+    assert!(matches!(next, Some(Next::Request)));
+    assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n3");
+    let (_, wire) = exchange_under(&budget, &chunked);
+    assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n1025");
+    assert_eq!(budget.left(), 4096);
+}
+
+#[test]
+fn body_budget_is_returned_when_a_request_fails() {
+    let budget = BodyBudget::new(4096);
+    let failures: &[&[u8]] = &[
+        // Late bodies, a malformed one, and one that is too large.
+        b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 4096\r\n\r\nabc",
+        b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nab",
+        b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n",
+        b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n1001\r\n",
+    ];
+    for &request in failures {
+        let (next, _) = exchange_under(&budget, request);
+        assert!(!matches!(next, Some(Next::Request)));
+        assert_eq!(budget.left(), 4096);
     }
 }
 
@@ -462,15 +552,18 @@ fn check_pipeline_splits(first: &[u8], first_body: &[u8], second: &[u8], second_
         client.write_all(&pipeline[split..]).unwrap();
         drop(client);
         let start = Instant::try_now().unwrap();
-        let Some(Progress::Complete(_, one)) = read_request(&mut stream, &mut input, start, true, &config, || true)
+        let Some(Progress::Complete(_, one)) = read_request(&mut stream, &mut input, start, true, &config,
+            &mut Reservation::new(None), || true)
             else { panic!("missing first request") };
         assert_eq!(one.target(), b"/one");
         assert_eq!(one.body(), first_body);
-        let Some(Progress::Complete(_, two)) = read_request(&mut stream, &mut input, start, true, &config, || true)
+        let Some(Progress::Complete(_, two)) = read_request(&mut stream, &mut input, start, true, &config,
+            &mut Reservation::new(None), || true)
             else { panic!("missing second request") };
         assert_eq!(two.target(), b"/two");
         assert_eq!(two.body(), second_body);
-        assert!(read_request(&mut stream, &mut input, start, true, &config, || true).is_none());
+        assert!(read_request(&mut stream, &mut input, start, true, &config,
+            &mut Reservation::new(None), || true).is_none());
     }
 }
 
@@ -690,7 +783,7 @@ fn check_cancelled_refill(seed: &[u8], suffix: &[u8]) {
     ];
     let may_continue = || !entered.swap(true, Ordering::AcqRel);
     let result = exchange_message(&mut stream, &mut input, None, Instant::now(), &Service::Exact(&routes, &[]),
-        &config, true, true, &may_continue, &may_continue);
+        &config, None, true, true, &may_continue, &may_continue);
     assert!(result.is_none());
     assert_eq!(input.next, seed.len());
     // A missing gate consumes the suffix even if the pre-dispatch gate
