@@ -34,6 +34,12 @@ impl App {
         self.route(b"GET", pattern, handler)
     }
 
+    /// Register an explicit GET WebSocket upgrade route.
+    pub fn websocket<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.builder.add_websocket_with_context(pattern, handler, &[]).map_err(invalid_route)
+    }
+
     pub fn post<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
     where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
         self.route(b"POST", pattern, handler)

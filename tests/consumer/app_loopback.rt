@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use fang::{App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues, Response, RouteGroup, Router, Server, ServerConfig,
-    Status};
+    Status, WebSocketEvent, WebSocketMessage};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -331,7 +331,49 @@ fn status_cases() -> io::Result<()> {
     Ok(())
 }
 
+
+fn websocket_api() -> io::Result<()> {
+    let mut app = App::new();
+    app.websocket(b"/ws", |_, _| Response::websocket(None, |event, writer| match event {
+        WebSocketEvent::Message(WebSocketMessage::Text(text)) => writer.send_text(text.as_str()),
+        _ => Ok(()),
+    }))?;
+    let router = app.into_router()?;
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default())?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let client = scope.spawn(|| -> io::Result<()> {
+            let result = (|| -> io::Result<()> {
+                let mut client = TcpStream::connect(address)?;
+                client.set_read_timeout(Some(Duration::from_secs(5)))?;
+                client.write_all(b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?;
+                let expected = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+                let mut head = vec![0; expected.len()];
+                client.read_exact(&mut head)?;
+                assert_eq!(head.as_slice(), expected);
+                client.write_all(&[0x81, 0x82, 0, 0, 0, 0, b'h', b'i'])?;
+                let mut echo = [0; 4];
+                client.read_exact(&mut echo)?;
+                assert_eq!(echo, [0x81, 2, b'h', b'i']);
+                client.write_all(&[0x88, 0x82, 0, 0, 0, 0, 3, 232])?;
+                client.read_exact(&mut echo)?;
+                assert_eq!(echo, [0x88, 2, 3, 232]);
+                Ok(())
+            })();
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = server.run_concurrent(&router, &stop,
+            ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO });
+        let checked = client.join().unwrap();
+        served?;
+        checked
+    })
+}
+
 fn main() -> io::Result<()> {
+    websocket_api()?;
     concurrent_app()?;
     serial_health()?;
     one_shot_peer()?;

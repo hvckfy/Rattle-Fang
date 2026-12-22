@@ -1,8 +1,7 @@
 //! Bounded wire primitives for RFC 6455. These do not upgrade a connection or own a socket.
 
-use crate::{Input, ServerConfig, remaining, write_response};
+use crate::ServerConfig;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// A complete WebSocket message, reassembled and validated before delivery.
@@ -29,197 +28,6 @@ fn session_error(error: FrameError) -> WebSocketError {
         FrameError::TooLarge => WebSocketError::TooLarge,
         FrameError::InvalidUtf8 => WebSocketError::InvalidUtf8,
     }
-}
-
-/// A synchronous session with exclusive access to the upgraded socket and the
-/// unread HTTP buffer. No background send queue is created.
-pub struct WebSocket<'a> {
-    stream: &'a mut TcpStream,
-    input: &'a mut Input,
-    config: &'a ServerConfig,
-    stop: &'a AtomicBool,
-    open: &'a AtomicBool,
-    messages: Messages,
-    closed: bool,
-}
-
-impl<'a> WebSocket<'a> {
-    pub(super) fn new(stream: &'a mut TcpStream, input: &'a mut Input, config: &'a ServerConfig,
-        stop: &'a AtomicBool, open: &'a AtomicBool) -> Self {
-        Self { stream, input, config, stop, open, messages: Messages::new(), closed: false }
-    }
-
-    fn running(&self) -> bool {
-        self.open.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire)
-    }
-
-    fn read_bytes(&mut self, out: &mut [u8], start: Instant) -> Result<(), WebSocketError> {
-        let mut offset = 0;
-        while offset < out.len() {
-            if !self.running() { return Err(WebSocketError::Stopped); }
-            remaining(start, self.config.read_timeout, self.config.idle_timeout).ok_or(WebSocketError::Transport)?;
-            let stop = self.stop;
-            let open = self.open;
-            self.input.ready(self.stream, start, self.config,
-                &|| open.load(Ordering::Acquire) && !stop.load(Ordering::Acquire))
-                .ok_or(WebSocketError::Transport)?;
-            let count = (self.input.end - self.input.next).min(out.len() - offset);
-            for i in 0..count { out[offset + i] = self.input.bytes[self.input.next + i]; }
-            self.input.next += count;
-            offset += count;
-        }
-        Ok(())
-    }
-
-    fn read_event(&mut self, start: Instant) -> Result<FrameEvent, WebSocketError> {
-        let mut bytes = [0u8; 14];
-        let mut count = 0;
-        let header = loop {
-            if let Some(header) = client_header(&bytes[..count]).map_err(session_error)? { break header; }
-            if count == bytes.len() { return Err(WebSocketError::Protocol); }
-            self.read_bytes(&mut bytes[count..count + 1], start)?;
-            count += 1;
-        };
-        let mut payload = vec![0; header.length];
-        self.read_bytes(&mut payload, start)?;
-        self.messages.push(header, payload).map_err(session_error)
-    }
-
-    fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), WebSocketError> {
-        let (header, count) = server_header(true, opcode, payload.len()).map_err(session_error)?;
-        let start = Instant::try_now().map_err(|_| WebSocketError::Transport)?;
-        let timeout = self.config.write_timeout;
-        if write_response(self.stream, &header[..count], true, || remaining(start, timeout, timeout)) != Some(true)
-            || write_response(self.stream, payload, true, || remaining(start, timeout, timeout)) != Some(true) {
-            self.closed = true;
-            return Err(WebSocketError::Transport);
-        }
-        Ok(())
-    }
-
-    fn can_send(&self) -> Result<(), WebSocketError> {
-        if self.closed { Err(WebSocketError::Closed) }
-        else if !self.running() { Err(WebSocketError::Stopped) }
-        else { Ok(()) }
-    }
-
-    /// Send one complete UTF-8 message within the frame limit.
-    pub fn send_text(&mut self, text: &str) -> Result<(), WebSocketError> {
-        self.can_send()?;
-        self.write_frame(1, text.as_bytes())
-    }
-
-    /// Send one complete binary message within the frame limit.
-    pub fn send_binary(&mut self, bytes: &[u8]) -> Result<(), WebSocketError> {
-        self.can_send()?;
-        self.write_frame(2, bytes)
-    }
-
-    /// Send an unfragmented ping of at most 125 bytes.
-    pub fn ping(&mut self, bytes: &[u8]) -> Result<(), WebSocketError> {
-        self.can_send()?;
-        self.write_frame(9, bytes)
-    }
-
-    fn fail(&mut self, error: &WebSocketError) {
-        let code: u16 = match error {
-            WebSocketError::Protocol => 1002,
-            WebSocketError::InvalidUtf8 => 1007,
-            WebSocketError::TooLarge => 1009,
-            WebSocketError::Stopped => 1001,
-            _ => { self.closed = true; return; }
-        };
-        if !self.closed {
-            let _ = self.write_frame(8, &[(code >> 8) as u8, (code & 0xff) as u8]);
-        }
-        self.closed = true;
-    }
-
-    /// Receive a whole message; answer ping and close frames internally. One
-    /// read budget includes all fragments and any intervening control frames.
-    /// A valid peer close is acknowledged and produces None.
-    pub fn receive(&mut self) -> Result<Option<WebSocketMessage>, WebSocketError> {
-        if self.closed { return Ok(None); }
-        let start = Instant::try_now().map_err(|_| WebSocketError::Transport)?;
-        loop {
-            let event = match self.read_event(start) {
-                Ok(event) => event,
-                Err(error) => {
-                    self.fail(&error);
-                    return Err(error);
-                }
-            };
-            match event {
-                FrameEvent::Pending | FrameEvent::Pong(_) => (),
-                FrameEvent::Ping(bytes) => self.write_frame(10, &bytes)?,
-                FrameEvent::Close(bytes) => {
-                    let result = self.write_frame(8, &bytes);
-                    self.closed = true;
-                    result?;
-                    return Ok(None);
-                }
-                FrameEvent::Text(bytes) => {
-                    let text = std::str::from_utf8(&bytes).map_err(|_| WebSocketError::InvalidUtf8)?;
-                    return Ok(Some(WebSocketMessage::Text(text.to_string())));
-                }
-                FrameEvent::Binary(bytes) => return Ok(Some(WebSocketMessage::Binary(bytes))),
-            }
-        }
-    }
-
-    /// Initiate a close and wait within one read budget for the peer's close.
-    /// The caller can no longer send data afterwards. Transport loss ends the
-    /// session even if the close handshake could not finish.
-    pub fn close(&mut self, code: u16, reason: &str) -> Result<(), WebSocketError> {
-        if self.closed { return Ok(()); }
-        if reason.as_bytes().len() > 123 { return Err(WebSocketError::TooLarge); }
-        let mut payload = vec![(code >> 8) as u8, (code & 0xff) as u8];
-        payload.extend_from_slice(reason.as_bytes());
-        validate_close(&payload).map_err(session_error)?;
-        let sent = self.write_frame(8, &payload);
-        self.closed = true;
-        sent?;
-        if !self.running() { return Ok(()); }
-        let start = Instant::try_now().map_err(|_| WebSocketError::Transport)?;
-        loop {
-            match self.read_event(start)? {
-                FrameEvent::Close(_) => return Ok(()),
-                FrameEvent::Ping(bytes) => self.write_frame(10, &bytes)?,
-                _ => (),
-            }
-        }
-    }
-}
-
-#[test]
-fn session_consumes_buffered_bytes_before_socket_and_replies_to_close() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::time::Duration;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let (mut stream, _) = listener.accept().unwrap();
-    let stop = AtomicBool::new(false);
-    let open = AtomicBool::new(true);
-    let config = ServerConfig::default();
-    let mut input = Input { bytes: [0; 1024], next: 10, end: 21 };
-    let wire = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
-    for i in 0..wire.len() { input.bytes[10 + i] = wire[i]; }
-    let mut session = WebSocket::new(&mut stream, &mut input, &config, &stop, &open);
-    let Some(WebSocketMessage::Text(text)) = session.receive().unwrap() else { panic!("expected text"); };
-    assert_eq!(text.as_bytes(), b"Hello");
-    session.send_text("ok").unwrap();
-    let mut echoed = [0; 4];
-    client.read_exact(&mut echoed).unwrap();
-    assert_eq!(echoed, [0x81, 2, b'o', b'k']);
-    // Empty ping followed by a masked normal close. The peer can pipeline both.
-    client.write_all(&[0x89, 0x80, 1, 2, 3, 4, 0x88, 0x82, 0, 0, 0, 0, 3, 232]).unwrap();
-    assert!(session.receive().unwrap().is_none());
-    let mut control = [0; 6];
-    client.read_exact(&mut control).unwrap();
-    assert_eq!(control, [0x8a, 0, 0x88, 2, 3, 232]);
-    assert!(matches!(session.send_text("late"), Err(WebSocketError::Closed)));
 }
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -702,6 +510,11 @@ impl WebSocketWriter<'_> {
 
 pub(super) type EventHandler = Box<dyn Fn(WebSocketEvent, &mut WebSocketWriter) -> Result<(), WebSocketError>
     + Send + Sync + 'static>;
+
+pub(super) struct UpgradeDraft {
+    pub(super) origin: Option<Vec<u8>>,
+    pub(super) handler: EventHandler,
+}
 
 /// The connection owns this state while parked. Neither a worker nor the
 /// worker's HTTP buffer is retained. The slot owner drives at most one bounded
