@@ -9,6 +9,7 @@ mod content_length;
 mod context;
 mod cors;
 mod html;
+mod http2_frame;
 mod input_error;
 mod json;
 mod json_record;
