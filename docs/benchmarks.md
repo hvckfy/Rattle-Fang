@@ -121,32 +121,32 @@ Two causes explain the highest P99 values:
 
 ### Shared readiness
 
-Runs [50964082101](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964082101) and [50964088804](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964088804) compare the [shared readiness scheduler](DESIGN.md#bounded-concurrent-server) at [`760ea0f`](https://github.com/hvckfy/Rattle-Fang/commit/760ea0fda6946c27d5105e948f9ba6d587ea3963) with [`aa135b5`](https://github.com/hvckfy/Rattle-Fang/commit/aa135b5c4d1a8fc29c7fa94b5d5c1fe89257ed62), which gives each connection a worker. The first run uses a listen backlog of 128 on an AMD EPYC 7763. The second sets 4,096 on both sides and ran on an Intel Xeon 6973P-C, so compare changes, not values, between the two halves of the table. All 768 samples, including those of Gin, passed with zero errors. P99 values are medians of six samples, changes are medians of six paired changes, and requests of 1 s or more are totals.
+Runs [51034553019](https://github.com/hvckfy/Rattle-Fang/actions/runs/51034553019) (AMD EPYC 7763), [51034544430](https://github.com/hvckfy/Rattle-Fang/actions/runs/51034544430) and [51034561147](https://github.com/hvckfy/Rattle-Fang/actions/runs/51034561147) (both Intel Xeon Platinum 8573C) compare the [shared readiness scheduler](DESIGN.md#bounded-concurrent-server) at [`469a1e9`](https://github.com/hvckfy/Rattle-Fang/commit/469a1e9982ffa3be38b117c5d2a2e48c7c24e1cb) with [`d0b6e36`](https://github.com/hvckfy/Rattle-Fang/commit/d0b6e36d437884e47602ddb54ce0e61d46b27943), which gives each connection a worker. Both sides use the default settings, including the listen backlog of 4,096. All 864 samples, including those of Gin, passed with zero errors, and no request took 1 s. The table shows the first two runs. P99 values are medians of six samples, written as before → after / Gin, and changes are medians of six paired changes.
 
-| Mode | Clients | Payload | P99 ms, backlog 128 | Change | Req/s change | Requests ≥1 s | P99 ms, backlog 4,096 | Change | Req/s change |
-| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Keep-alive | 16 | Plaintext | 1.69 → 0.82 | -52% | +18% | 0 → 0 | 0.87 → 0.43 | -50% | +8% |
-| Keep-alive | 16 | Static JSON | 1.68 → 0.82 | -51% | +17% | 0 → 0 | 0.87 → 0.44 | -48% | +6% |
-| Keep-alive | 64 | Plaintext | 8.03 → 2.88 | -64% | +37% | 0 → 0 | 3.96 → 1.63 | -58% | +20% |
-| Keep-alive | 64 | Static JSON | 7.94 → 2.82 | -65% | +37% | 0 → 0 | 4.00 → 1.61 | -59% | +22% |
-| Keep-alive | 256 | Plaintext | 48.67 → 10.62 | -78% | +27% | 0 → 0 | 21.39 → 5.47 | -75% | +13% |
-| Keep-alive | 256 | Static JSON | 48.26 → 10.92 | -78% | +28% | 0 → 0 | 21.40 → 5.39 | -75% | +9% |
-| Keep-alive | 1,024 | Plaintext | 217.00 → 40.52 | -81% | +18% | 5 → 0 | 93.87 → 23.75 | -75% | +11% |
-| Keep-alive | 1,024 | Static JSON | 216.21 → 43.84 | -80% | +17% | 0 → 0 | 90.71 → 21.18 | -77% | +10% |
-| New TCP | 16 | Plaintext | 3.62 → 2.21 | -40% | +23% | 0 → 0 | 1.99 → 1.10 | -43% | +34% |
-| New TCP | 16 | Static JSON | 3.67 → 2.19 | -40% | +24% | 0 → 0 | 1.95 → 1.06 | -47% | +35% |
-| New TCP | 64 | Plaintext | 11.07 → 8.15 | -26% | +25% | 0 → 0 | 5.17 → 3.63 | -30% | +29% |
-| New TCP | 64 | Static JSON | 11.29 → 8.16 | -28% | +26% | 0 → 0 | 5.33 → 3.62 | -31% | +29% |
-| New TCP | 256 | Plaintext | 22.57 → 34.15 | +53% | +17% | 809 → 828 | 10.01 → 16.53 | +59% | +14% |
-| New TCP | 256 | Static JSON | 23.03 → 37.79 | +65% | +15% | 647 → 628 | 9.95 → 16.63 | +63% | +10% |
-| New TCP | 1,024 | Plaintext | 66.77 → 1,023.29 | +1446% | +6% | 2,404 → 4,678 | 27.83 → 49.33 | +79% | +11% |
-| New TCP | 1,024 | Static JSON | 66.61 → 1,039.10 | +1467% | +18% | 2,981 → 5,656 | 28.23 → 49.20 | +67% | +11% |
+| Mode | Clients | Payload | P99 ms, EPYC 7763 | Change | Req/s change | P99 ms, Xeon 8573C | Change | Req/s change |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Keep-alive | 16 | Plaintext | 1.68 → 0.83 / 1.25 | -51% | +17% | 1.14 → 0.61 / 0.90 | -47% | +6% |
+| Keep-alive | 16 | Static JSON | 1.68 → 0.81 / 1.24 | -51% | +17% | 1.10 → 0.58 / 0.92 | -48% | +7% |
+| Keep-alive | 64 | Plaintext | 7.76 → 2.97 / 4.25 | -63% | +36% | 5.24 → 2.17 / 2.96 | -57% | +23% |
+| Keep-alive | 64 | Static JSON | 7.88 → 2.83 / 4.25 | -64% | +36% | 5.08 → 2.17 / 2.87 | -58% | +24% |
+| Keep-alive | 256 | Plaintext | 47.27 → 10.30 / 16.44 | -78% | +25% | 27.86 → 7.13 / 10.28 | -74% | +14% |
+| Keep-alive | 256 | Static JSON | 47.50 → 10.21 / 16.34 | -79% | +27% | 27.78 → 6.95 / 10.79 | -76% | +16% |
+| Keep-alive | 1,024 | Plaintext | 209.61 → 39.01 / 58.15 | -82% | +22% | 119.78 → 28.36 / 37.30 | -77% | +12% |
+| Keep-alive | 1,024 | Static JSON | 212.52 → 40.15 / 56.43 | -81% | +20% | 124.74 → 27.07 / 39.07 | -78% | +12% |
+| New TCP | 16 | Plaintext | 3.65 → 2.20 / 2.78 | -40% | +23% | 2.44 → 1.37 / 1.82 | -44% | +30% |
+| New TCP | 16 | Static JSON | 3.64 → 2.16 / 2.80 | -41% | +23% | 2.52 → 1.38 / 1.82 | -45% | +31% |
+| New TCP | 64 | Plaintext | 10.96 → 7.97 / 10.27 | -28% | +26% | 6.89 → 4.76 / 5.99 | -30% | +27% |
+| New TCP | 64 | Static JSON | 11.05 → 8.08 / 10.38 | -27% | +25% | 6.77 → 4.57 / 6.18 | -32% | +28% |
+| New TCP | 256 | Plaintext | 23.06 → 39.30 / 47.07 | +73% | +18% | 12.85 → 21.62 / 26.42 | +71% | +10% |
+| New TCP | 256 | Static JSON | 23.24 → 39.59 / 46.65 | +71% | +17% | 12.70 → 21.75 / 25.97 | +73% | +10% |
+| New TCP | 1,024 | Plaintext | 61.17 → 118.76 / 167.78 | +96% | +16% | 35.63 → 71.39 / 91.05 | +100% | +10% |
+| New TCP | 1,024 | Static JSON | 61.98 → 126.31 / 171.26 | +100% | +16% | 35.25 → 66.89 / 96.72 | +93% | +7% |
 
-- **Keep-alive:** P99 falls by 48% to 81% in every cell. P50 rises, because requests wait evenly instead of behind a few favored connections.
-- **New TCP with 16 and 64 clients:** P99 falls by 26% to 47%.
-- **New TCP with 256 and 1,024 clients:** at the same backlog of 4,096, P99 rises by 59% to 79%, although P50 falls and throughput rises. Garbage collection in the load generator causes part of it: [without it](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964076211), the rise is 30% with 256 clients and 5% with 1,024. The cause of the rest is not established.
-- **Backlog of 128:** the listen queue still overflows. With 1,024 new-TCP clients about twice as many requests take 1 s or more as before. No sample with a backlog of 4,096 has such a request.
-- **Variation between runners:** two runs of the previous revision `0733c60` on other processors ([50954466627](https://github.com/hvckfy/Rattle-Fang/actions/runs/50954466627), [50954473325](https://github.com/hvckfy/Rattle-Fang/actions/runs/50954473325)) also lost 13% to 31% of the throughput with 1,024 keep-alive clients and a backlog of 128.
+- **Keep-alive:** P99 falls by 47% to 82% in every cell of the three runs. P50 rises, because requests wait evenly instead of behind a few favored connections.
+- **New TCP with 16 and 64 clients:** P99 falls by 27% to 45%.
+- **Known limitation, new TCP with 256 and 1,024 clients:** P99 rises by 63% to 73% with 256 clients and by 74% to 100% with 1,024, although P50 falls and throughput rises. It stays below the P99 of Gin in every cell. Garbage collection in the load generator causes part of the rise: [without it](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964076211), at `760ea0f`, the rise is 30% with 256 clients and 5% with 1,024. The cause of the rest is not established.
+- **Listen backlog of 128:** in [run 50964082101](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964082101) the listen queue overflowed, and about twice as many requests as before took 1 s or more with 1,024 new-TCP clients. The same can happen when `net.core.somaxconn` or the configuration limits the queue.
+- **Variation between runners:** two runs of the earlier revision `0733c60` on other processors ([50954466627](https://github.com/hvckfy/Rattle-Fang/actions/runs/50954466627), [50954473325](https://github.com/hvckfy/Rattle-Fang/actions/runs/50954473325)) lost 13% to 31% of the throughput with 1,024 keep-alive clients and a backlog of 128. In the three runs above, throughput rises in every cell.
 
 Handlers in this matrix do almost no work. [Run 50970115646](https://github.com/hvckfy/Rattle-Fang/actions/runs/50970115646) measures handlers that compute, with keep-alive connections, a backlog of 4,096, three CPUs for the server and the fourth for the clients. Values are medians of five samples. The last column is the same scheduler at `85d97cf`, whose workers do not take turns.
 
