@@ -4,13 +4,13 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌+◌
 from Rattle.fang.crate.given use content_length-decode-given
 from Rattle.fang.specs use capped_decimal
-from Rattle.fang.types use BODY_LIMIT
+from Rattle.fang.types use MAX_BODY_LIMIT
 from std.Path use ◌≡◌
 
 -- Reading the rest from the current size gives what reading the whole field from zero does.
 abbrev pub content_length-decode {𝓁} : content_length-decode-given {𝓁, _}
 content_length-decode = record {
   loop-byte = λ now.
-      capped_decimal (BODY_LIMIT + 1) now.size now.byte-iterator
-      ≡ capped_decimal (BODY_LIMIT + 1) 0 now.field.now;
+      capped_decimal (MAX_BODY_LIMIT + 1) now.size now.byte-iterator
+      ≡ capped_decimal (MAX_BODY_LIMIT + 1) 0 now.field.now;
 }

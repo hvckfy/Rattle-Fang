@@ -1,33 +1,33 @@
 #![dialect(Rattle)]
 
-use crate::BODY_LIMIT;
+use crate::MAX_BODY_LIMIT;
 
 #[total]
 pub(crate) fn step(n: usize, byte: u8) -> Option<usize>
     ensures {
         result ≡ cond (ltb byte 48) None
             (cond (ltb 57 byte) None
-                (cond (leb n types.BODY_LIMIT) (Some (10 * n + (byte - 48))) (Some n)))
+                (cond (leb n types.MAX_BODY_LIMIT) (Some (10 * n + (byte - 48))) (Some n)))
     }
 {
     if byte < b'0' { return None; }
     if byte > b'9' { return None; }
-    if n > BODY_LIMIT { return Some(n); }
+    if n > MAX_BODY_LIMIT { return Some(n); }
     let digit = (byte - b'0') as usize;
-    prove! { 10 * n + digit ≤ 10 * types.BODY_LIMIT + 9 };
+    prove! { 10 * n + digit ≤ 10 * types.MAX_BODY_LIMIT + 9 };
     Some(10 * n + digit)
 }
 
-/// Decodes a complete field. Every value above `BODY_LIMIT` reads as `BODY_LIMIT + 1`.
+/// Decodes a complete field. Every value above `MAX_BODY_LIMIT` reads as `MAX_BODY_LIMIT + 1`.
 #[total]
 pub(crate) fn decode(field: &[u8]) -> Option<usize>
-    ensures { result ≡ specs.capped_decimal (types.BODY_LIMIT + 1) 0 field.now }
+    ensures { result ≡ specs.capped_decimal (types.MAX_BODY_LIMIT + 1) 0 field.now }
 {
     let mut size: usize = 0;
     for &byte in field {
         let Some(updated) = step(size, byte) else { return None };
         size = updated;
     }
-    if size > BODY_LIMIT { return Some(BODY_LIMIT + 1); }
+    if size > MAX_BODY_LIMIT { return Some(MAX_BODY_LIMIT + 1); }
     Some(size)
 }
