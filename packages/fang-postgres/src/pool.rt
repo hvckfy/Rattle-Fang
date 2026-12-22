@@ -1,50 +1,65 @@
-use crate::{connection::Deadline, wire, Connection, Error, TransactionStatus};
+use crate::{connection::Deadline, wire, Connection, Error, LoopbackTransport, Session, TransactionStatus, Transport};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 pub const MAX_CONNECTIONS: usize = 32;
 
-struct State {
+struct State<T: Transport> {
     // Includes idle sessions, outstanding leases and reserved connection attempts.
     live: usize,
-    idle: Vec<Connection>,
+    idle: Vec<Session<T>>,
 }
 
-/// A bounded, lazy synchronous pool. Only the explicit loopback development
-/// transport is available at present; no credentials are stored.
-pub struct Pool {
-    port: u16,
-    user: String,
-    database: String,
+/// A bounded, lazy synchronous pool with an explicit transport connector.
+pub struct SessionPool<T: Transport + Send + 'static> {
+    connector: Box<dyn Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static>,
     capacity: usize,
     operation_timeout: Duration,
-    state: Mutex<State>,
+    state: Mutex<State<T>>,
     room: Condvar,
 }
 
-impl Pool {
+pub type Pool = SessionPool<LoopbackTransport>;
+pub type Lease<'a> = SessionLease<'a, LoopbackTransport>;
+
+impl SessionPool<LoopbackTransport> {
     /// Configure up to MAX_CONNECTIONS slots. A slot opens its socket lazily on
     /// checkout, with a deadline shared by admission and connection startup.
     pub fn loopback_trust(port: u16, user: &str, database: &str, capacity: usize, operation_timeout: Duration)
         -> Result<Self, Error> {
         if port == 0 || capacity == 0 || capacity > MAX_CONNECTIONS { return Err(Error::InvalidInput); }
         wire::startup(user, database)?;
+        let user = String::from(user);
+        let database = String::from(database);
+        Self::with_connector(capacity, operation_timeout, move |timeout| {
+            Connection::connect_loopback_trust(port, user.as_str(), database.as_str(), timeout)
+        })
+    }
+}
+
+impl<T: Transport + Send + 'static> SessionPool<T> {
+    /// Configure an explicit connector that establishes a fresh, synchronized
+    /// idle session within the supplied timeout. The connector owns any
+    /// security policy and credential lifetime; the pool never retries a query.
+    pub fn with_connector<F>(capacity: usize, operation_timeout: Duration, connector: F) -> Result<Self, Error>
+    where F: Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static {
+        if capacity == 0 || capacity > MAX_CONNECTIONS { return Err(Error::InvalidInput); }
         Deadline::new(operation_timeout)?;
         Ok(Self {
-            port, user: String::from(user), database: String::from(database), capacity, operation_timeout,
+            connector: Box::new(connector), capacity, operation_timeout,
             state: Mutex::new(State { live: 0, idle: Vec::new() }), room: Condvar::new(),
         })
     }
 
     /// Wait for a slot until the exact monotonic checkout deadline, without
     /// polling or holding the mutex while connecting or executing SQL.
-    pub fn checkout(&self, timeout: Duration) -> Result<Lease<'_>, Error> {
+    pub fn checkout(&self, timeout: Duration) -> Result<SessionLease<'_, T>, Error> {
         let deadline = Deadline::new(timeout)?;
         let mut state = self.state.lock().map_err(|_| Error::Closed)?;
         loop {
             let remaining = deadline.remaining()?;
             if let Some(conn) = state.idle.pop() {
-                return Ok(Lease { pool: self, connection: Some(conn) });
+                return Ok(SessionLease { pool: self, connection: Some(conn) });
             }
             if state.live < self.capacity {
                 state.live += 1;
@@ -52,8 +67,7 @@ impl Pool {
                 // Admission is reserved before releasing the mutex. On failure,
                 // the socket (if any) closes before that slot becomes available.
                 let connect_timeout = if remaining < self.operation_timeout { remaining } else { self.operation_timeout };
-                let connected = Connection::connect_loopback_trust(
-                    self.port, self.user.as_str(), self.database.as_str(), connect_timeout);
+                let connected = (self.connector)(connect_timeout);
                 match connected {
                     Ok(mut conn) => {
                         if let Err(error) = deadline.remaining() {
@@ -61,8 +75,13 @@ impl Pool {
                             self.remove_slot()?;
                             return Err(error);
                         }
+                        if conn.transaction_status() != Some(TransactionStatus::Idle) {
+                            drop(conn);
+                            self.remove_slot()?;
+                            return Err(Error::TransactionState);
+                        }
                         conn.set_default_timeout(self.operation_timeout);
-                        return Ok(Lease { pool: self, connection: Some(conn) });
+                        return Ok(SessionLease { pool: self, connection: Some(conn) });
                     }
                     Err(error) => {
                         self.remove_slot()?;
@@ -83,7 +102,7 @@ impl Pool {
         Ok(())
     }
 
-    fn return_idle(&self, conn: Connection) -> Result<(), Error> {
+    fn return_idle(&self, conn: Session<T>) -> Result<(), Error> {
         let mut state = self.state.lock().map_err(|_| Error::Closed)?;
         state.idle.push(conn);
         self.room.notify_one();
@@ -94,13 +113,13 @@ impl Pool {
 /// Exclusive lease of one PostgreSQL session. Call release to reset and reuse
 /// an idle session. Drop never executes SQL and always closes an unreleased
 /// socket, including any active or failed transaction.
-pub struct Lease<'a> {
-    pool: &'a Pool,
-    connection: Option<Connection>,
+pub struct SessionLease<'a, T: Transport + Send + 'static> {
+    pool: &'a SessionPool<T>,
+    connection: Option<Session<T>>,
 }
 
-impl Lease<'_> {
-    pub fn connection(&mut self) -> Result<&mut Connection, Error> {
+impl<T: Transport + Send + 'static> SessionLease<'_, T> {
+    pub fn connection(&mut self) -> Result<&mut Session<T>, Error> {
         self.connection.as_mut().ok_or(Error::Closed)
     }
 
@@ -130,7 +149,7 @@ impl Lease<'_> {
     }
 }
 
-impl Drop for Lease<'_> {
+impl<T: Transport + Send + 'static> Drop for SessionLease<'_, T> {
     fn drop(&mut self) {
         if let Some(conn) = self.connection.take() {
             drop(conn);

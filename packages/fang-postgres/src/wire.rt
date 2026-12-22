@@ -116,6 +116,12 @@ fn append_frame(out: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) fn auth_message(payload: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    append_frame(&mut out, b'p', payload)?;
+    Ok(out)
+}
+
 pub(crate) fn startup(user: &str, database: &str) -> Result<Vec<u8>, Error> {
     if user.is_empty() || database.is_empty() || user.len() > MAX_IDENTITY_BYTES
         || database.len() > MAX_IDENTITY_BYTES {
