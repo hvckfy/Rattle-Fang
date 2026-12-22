@@ -4,6 +4,7 @@ mod multipart;
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
 use crate::{hex, ApplicationError, JsonError, JsonObject, JsonRecordError, JsonText, RequestError, BODY_LIMIT};
+use std::net::SocketAddr;
 
 pub(super) const LINE_LIMIT: usize = 2048;
 const HEAD_LIMIT: usize = 8192;
@@ -36,6 +37,7 @@ pub enum QueryIntegerError {
 
 /// Read-only request data borrowed by middleware and route handlers.
 pub struct Request {
+    pub(super) peer: Option<SocketAddr>,
     method: Vec<u8>,
     target: Vec<u8>,
     path_end: usize,
@@ -72,8 +74,13 @@ impl Request {
 
     fn from_line(method: &[u8], target: &[u8]) -> Self {
         let path_end = target.iter().position(|b| *b == b'?').unwrap_or(target.len());
-        Self { method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(), headers: Vec::new(), body: Vec::new() }
+        Self { peer: None, method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(), headers: Vec::new(), body: Vec::new() }
     }
+
+    /// Return the address and port of the peer of this connection, as reported by the listener.
+    /// Behind a proxy this is the proxy. Header fields never change it.
+    /// Requests from `testing::exchange` have no peer.
+    pub fn peer_addr(&self) -> Option<SocketAddr> { self.peer }
 
     /// Return the original validated method token.
     pub fn method(&self) -> &[u8] { &self.method }

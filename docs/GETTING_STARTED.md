@@ -108,6 +108,7 @@ A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP
 
 - **Connections:** Each idle upstream connection holds one connection slot and one file descriptor of a concurrent server, and it occupies a serial server. Keep the total `keepalive` count of all nginx worker processes well below `workers + queue_capacity`. Close idle connections before Fang's five-second idle timeout, so that nginx does not reuse a connection that Fang is closing.
 - **Server-sent events:** With buffering on, nginx can hold small events until more data arrives or the stream ends. Set `proxy_buffering off`, or add `X-Accel-Buffering: no` to the response with `add_header`.
+- **Client address:** `request.peer_addr()` returns the address of nginx, not of the client. Fang does not interpret `X-Forwarded-For`. An application that reads this field itself must accept it only from its own proxy, because any client can send it.
 - **Slow clients:** With buffering off, a slow client slows the Fang stream, and the stream must still finish within Fang's write timeout.
 
 The hosted `consumer` check runs a [fixture](../tests/consumer/proxy_fixture.rt) directly and through nginx 1.30.9, pinned by image digest. The [check](../tests/consumer/check-proxy.py) compares status, application fields and body for GET and HEAD, and covers connection reuse, event timing, slow and stalled readers, and client cancellation. It runs over plain loopback HTTP and does not cover TLS, HTTP/2, request bodies or performance.
