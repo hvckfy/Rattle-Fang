@@ -257,11 +257,15 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
   - **Dependencies:** FANG-013, FANG-018, FANG-019.
   - **Acceptance:** Each included policy has default/allow/deny/boundary tests and an executable consumer example; proxy metadata is ignored unless explicitly trusted.
 
-- [ ] **FANG-023: Add bounded streaming responses and SSE** — Planned
+- [ ] **FANG-023: Add bounded streaming responses and SSE** — In progress; streaming and SSE implemented and hosted checks passed
   - **Objective:** Deliver incremental response data with explicit backpressure and disconnect behavior.
   - **Scope:** Streaming writer contract, flush semantics, disconnect/error handling, bounded buffering, and SSE framing; keep compression separate.
   - **Dependencies:** FANG-019, FANG-020.
   - **Acceptance:** Hosted loopback tests verify partial delivery, exact framing, slow client, disconnect, memory bounds, and shutdown interaction; one independent consumer example runs.
+  - [x] **Chunked streams and SSE:** `Response::stream` and `Response::sse` with a shared write deadline, a per-unit size cap and failure latching ([design](docs/DESIGN.md#streaming-and-server-sent-events)). Delivered by PR #54, merged as `65c8faf42a585315149fe1f70fd22a5dd1d9d7dd`. At its exact head `854c3c6b94cdb9683eba6194dbf015c520762edd`, the proof-enabled [exchange job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50828104908/job/156868033966), [consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50828104885/job/156868034180) and [archive reproduction](https://github.com/hvckfy/Rattle-Fang/actions/runs/50828104977/job/156868094036) passed in attempt 1. The root tests in `src/stream_tests.rt` and `src/stream.rt` cover exact framing and the per-unit cap, a first chunk observed while the producer waits, a reset client, and a peer that stops reading while the stream fills its socket. The independent [SSE consumer](tests/consumer/sse_example.rt) checks the exact wire bytes.
+  - [x] **Shutdown with active streams:** `expanded_workers_keep_http_available_and_bound_stream_overload` in `src/server.rt` stops a concurrent server while 65 event streams are active and checks that each finishes its final chunk. Added by PR #227 (merged as `2cdf40a193a16d030302fddcb1ac3b66457aa3e8`); at its head `e32a78cef18fd2befa02f6a5bacc4c70c73fed8e` the proof-enabled [exchange job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51092932592/job/157767549004) passed in attempt 1.
+  - [ ] **Stop and disconnect signal for producers:** a producer learns of a stop or a lost client only when a write fails, and a producer that does not write cannot be told to end. Handler interruption is proposed in #212; a signal for stream producers is not designed yet.
+  - [ ] **Cancellation and backpressure guide:** #127.
 
 ### Phase 9: Files and protocol integrations
 
