@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+use fang_proto::*;
+use std::fs;
+
+fn main() {
+    let source = fs::read("incoming.bin").unwrap();
+    let value = Msg_demo_dSample::decode(&source).unwrap();
+    assert_eq!(value.f_type, -123);
+    assert_eq!(value.f_value, Some(0));
+    assert_eq!(value.f_zigs, vec![-1, 150, -9]);
+    assert_eq!(value.f_fixeds, vec![1, 42]);
+    assert_eq!(value.f_choice, 99);
+    assert_eq!(value.f_text, "hello");
+    assert_eq!(value.f_blob, b"\x00\xff".to_vec());
+    assert_eq!(value.f_ratio, 0x4004_0000_0000_0000);
+    assert_eq!(value.f_fraction, 0x3fc0_0000);
+    assert_eq!(value.f_active, true);
+    let mut child = Msg_demo_dChild::new();
+    child.f_a = 7;
+    child.f_b = b"merge".to_vec();
+    assert_eq!(&value.f_child, &Some(child));
+    assert_eq!(value.f_children.len(), 1);
+    let mut inner = Msg_demo_dSample_dInner::new();
+    inner.f_id = 42;
+    assert_eq!(&value.f_inner, &Some(inner));
+    assert_eq!(Rpc__ddemo_dGreeter_dGreet, "/demo.Greeter/Greet");
+    assert_eq!(Enum_demo_dChoice_dCHOICE__READY, 1);
+    let encoded = value.encode().unwrap();
+    assert_eq!(Msg_demo_dSample::decode(&encoded).unwrap(), value);
+    fs::write("outgoing.bin", encoded).unwrap();
+    let empty = Msg_demo_dSample::new();
+    assert_eq!(empty.encode().unwrap(), Vec::<u8>::new());
+}

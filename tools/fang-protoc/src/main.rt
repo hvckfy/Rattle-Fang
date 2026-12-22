@@ -1,0 +1,502 @@
+#![dialect(Rust)]
+
+//! A bounded native protoc plugin. Descriptor protocol, not a .proto parser.
+use fang_protobuf::{Error as WireError, Reader, Writer, MAX_MESSAGE_BYTES};
+use std::io;
+
+#[derive(Debug)]
+enum Problem {
+    Wire(WireError),
+    Schema(&'static str),
+}
+impl From<WireError> for Problem {
+    fn from(error: WireError) -> Self { Self::Wire(error) }
+}
+type Answer<T> = Result<T, Problem>;
+
+fn fail<T>(message: &'static str) -> Answer<T> { Err(Problem::Schema(message)) }
+
+fn identifier(name: &str) -> bool {
+    if name.is_empty() { return false; }
+    let mut first = true;
+    for byte in name.as_bytes() {
+        let b = *byte;
+        let alpha = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_';
+        if !alpha && (first || b < b'0' || b > b'9') { return false; }
+        first = false;
+    }
+    true
+}
+
+fn qualified(package: &str, name: &str) -> Answer<String> {
+    if !identifier(name) { return fail("invalid descriptor identifier"); }
+    if package.is_empty() { Ok(name.to_string()) } else { Ok(format!("{}.{}", package, name)) }
+}
+
+// Escape underscores before adding separators, so different full names cannot
+// collapse to the same Rattle identifier. Prefixes avoid language keywords.
+fn mangled(prefix: &str, name: &str) -> String {
+    let mut out = prefix.to_string();
+    for byte in name.as_bytes() {
+        match *byte {
+            b'.' => out.push_str("_d"),
+            b'_' => out.push_str("__"),
+            b => out.push(b as char),
+        }
+    }
+    out
+}
+
+fn package_valid(package: &str) -> bool {
+    if package.is_empty() { return true; }
+    for component in package.split('.') {
+        if !identifier(component) { return false; }
+    }
+    true
+}
+
+struct Member {
+    name: String, number: u32, kind: u32, label: u32,
+    type_name: String, optional: bool, packed: bool, oneof: bool,
+}
+fn member(mut r: Reader<'_>) -> Answer<Member> {
+    let mut f = Member { name: String::new(), number: 0, kind: 0, label: 0,
+        type_name: String::new(), optional: false, packed: true, oneof: false };
+    while let Some(p) = r.next()? {
+        match p.number() {
+            1 => f.name = p.string()?.to_string(),
+            3 => f.number = p.uint32()?,
+            4 => f.label = p.uint32()?,
+            5 => f.kind = p.uint32()?,
+            6 => f.type_name = p.string()?.to_string(),
+            8 => {
+                let mut options = p.message()?;
+                while let Some(q) = options.next()? {
+                    if q.number() == 2 { f.packed = q.boolean()?; }
+                }
+            },
+            9 => { p.uint32()?; f.oneof = true; },
+            17 => f.optional = p.boolean()?,
+            2 | 7 => return fail("extensions and explicit defaults are unsupported"),
+            _ => (),
+        }
+    }
+    if !identifier(&f.name) || f.number == 0 || f.number > fang_protobuf::MAX_FIELD_NUMBER
+        || (f.label != 1 && f.label != 3) { return fail("invalid or unsupported field descriptor"); }
+    if f.oneof && !f.optional { return fail("oneof is unsupported in this version"); }
+    if f.optional && (f.label != 1 || !f.oneof) { return fail("invalid proto3 optional descriptor"); }
+    if f.kind == 10 || f.kind == 0 || f.kind > 18 { return fail("unsupported field type"); }
+    Ok(f)
+}
+
+struct Message { name: String, fields: Vec<Member> }
+struct EnumValue { name: String, number: i32 }
+struct EnumType { name: String, values: Vec<EnumValue> }
+struct Method { path: String, input: String, output: String, client_stream: bool, server_stream: bool }
+struct Schema { messages: Vec<Message>, enums: Vec<EnumType>, methods: Vec<Method> }
+impl Schema {
+    fn new() -> Self { Self { messages: Vec::new(), enums: Vec::new(), methods: Vec::new() } }
+}
+
+fn enum_type(mut r: Reader<'_>, parent: &str, schema: &mut Schema) -> Answer<()> {
+    let mut name = String::new();
+    let mut values = Vec::new();
+    while let Some(p) = r.next()? {
+        if p.number() == 1 { name = p.string()?.to_string(); }
+        if p.number() == 2 {
+            let mut item = p.message()?;
+            let mut n = String::new();
+            let mut number = 0;
+            while let Some(q) = item.next()? {
+                if q.number() == 1 { n = q.string()?.to_string(); }
+                if q.number() == 2 { number = q.int32()?; }
+            }
+            if !identifier(&n) { return fail("invalid enum value name"); }
+            values.push(EnumValue { name: n, number });
+        }
+    }
+    let full = qualified(parent, &name)?;
+    if values.is_empty() { return fail("empty enum"); }
+    for (i, v) in values.iter().enumerate() {
+        if i == 0 && v.number != 0 { return fail("proto3 enum must start with zero"); }
+        for (j, other) in values.iter().enumerate() {
+            if i != j && v.name == other.name { return fail("duplicate enum value name"); }
+        }
+    }
+    schema.enums.push(EnumType { name: full, values });
+    Ok(())
+}
+
+fn message(mut r: Reader<'_>, parent: &str, schema: &mut Schema) -> Answer<()> {
+    let mut name = String::new();
+    let mut fields = Vec::new();
+    let mut children = Vec::new();
+    let mut enums = Vec::new();
+    while let Some(p) = r.next()? {
+        match p.number() {
+            1 => name = p.string()?.to_string(),
+            2 => fields.push(member(p.message()?)?),
+            3 => children.push(p.message()?),
+            4 => enums.push(p.message()?),
+            5 | 6 => return fail("extensions are unsupported"),
+            7 => {
+                let mut options = p.message()?;
+                while let Some(q) = options.next()? {
+                    if q.number() == 7 && q.boolean()? { return fail("map fields are unsupported in this version"); }
+                }
+            },
+            _ => (),
+        }
+    }
+    let full = qualified(parent, &name)?;
+    for (i, field) in fields.iter().enumerate() {
+        for (j, other) in fields.iter().enumerate() {
+            if i != j && (field.name == other.name || field.number == other.number) {
+                return fail("duplicate field name or number");
+            }
+        }
+    }
+    for child in children { message(child, &full, schema)?; }
+    for item in enums { enum_type(item, &full, schema)?; }
+    schema.messages.push(Message { name: full, fields });
+    Ok(())
+}
+
+fn service(mut r: Reader<'_>, package: &str, schema: &mut Schema) -> Answer<()> {
+    let mut name = String::new();
+    let mut methods = Vec::new();
+    while let Some(p) = r.next()? {
+        if p.number() == 1 { name = p.string()?.to_string(); }
+        if p.number() == 2 { methods.push(p.message()?); }
+    }
+    let full = qualified(package, &name)?;
+    for mut item in methods {
+        let mut method = String::new();
+        let mut input = String::new();
+        let mut output = String::new();
+        let mut client_stream = false;
+        let mut server_stream = false;
+        while let Some(p) = item.next()? {
+            match p.number() {
+                1 => method = p.string()?.to_string(),
+                2 => input = p.string()?.to_string(),
+                3 => output = p.string()?.to_string(),
+                5 => client_stream = p.boolean()?,
+                6 => server_stream = p.boolean()?,
+                _ => (),
+            }
+        }
+        if !identifier(&method) { return fail("invalid service method name"); }
+        schema.methods.push(Method { path: format!("/{}/{}", full, method), input, output, client_stream, server_stream });
+    }
+    Ok(())
+}
+
+fn file(mut r: Reader<'_>, selected: &[String], schema: &mut Schema) -> Answer<String> {
+    let mut name = String::new();
+    let mut package = String::new();
+    let mut syntax = String::new();
+    let mut imports = Vec::new();
+    let mut messages = Vec::new();
+    let mut enums = Vec::new();
+    let mut services = Vec::new();
+    while let Some(p) = r.next()? {
+        match p.number() {
+            1 => name = p.string()?.to_string(),
+            2 => package = p.string()?.to_string(),
+            3 => imports.push(p.string()?.to_string()),
+            4 => messages.push(p.message()?),
+            5 => enums.push(p.message()?),
+            6 => services.push(p.message()?),
+            7 => return fail("extensions are unsupported"),
+            12 => syntax = p.string()?.to_string(),
+            _ => (),
+        }
+    }
+    if !selected.iter().any(|s| *s == name) { return fail("all imported descriptors must be explicitly selected"); }
+    for dep in &imports {
+        if !selected.iter().any(|s| s == dep) { return fail("all imported descriptors must be explicitly selected"); }
+    }
+    if syntax != "proto3" { return fail("only proto3 syntax is supported"); }
+    if !package_valid(&package) { return fail("invalid package name"); }
+    for item in messages { message(item, &package, schema)?; }
+    for item in enums { enum_type(item, &package, schema)?; }
+    for item in services { service(item, &package, schema)?; }
+    Ok(name)
+}
+
+fn parse(bytes: &[u8]) -> Answer<Schema> {
+    let mut r = Reader::new(bytes)?;
+    let mut selected = Vec::new();
+    let mut descriptors = Vec::new();
+    while let Some(p) = r.next()? {
+        match p.number() {
+            1 => selected.push(p.string()?.to_string()),
+            2 => if !p.string()?.is_empty() { return fail("plugin parameters are unsupported"); },
+            15 => descriptors.push(p.message()?),
+            _ => (),
+        }
+    }
+    if selected.is_empty() || selected.len() != descriptors.len() { return fail("select all imported files in the invocation"); }
+    let mut schema = Schema::new();
+    let mut seen = Vec::new();
+    for descriptor in descriptors {
+        let name = file(descriptor, &selected, &mut schema)?;
+        if seen.iter().any(|s| *s == name) { return fail("duplicate file descriptor"); }
+        seen.push(name);
+    }
+    Ok(schema)
+}
+
+// The native wire codec is deliberately bounded. The compiler plugin shares
+// that ceiling and buffers only a complete request and complete response.
+fn input() -> Option<Vec<u8>> {
+    let mut result = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match io::read(0, &mut chunk) {
+            Ok(0) => return Some(result),
+            Ok(count) => {
+                if count > chunk.len() || count > MAX_MESSAGE_BYTES - result.len() { return None; }
+                result.extend_from_slice(&chunk[..count]);
+            },
+            Err(errno) => if errno.0 != 4 { return None; },
+        }
+    }
+}
+
+fn main() {
+    let Some(bytes) = input() else {
+        eprintln!("protoc request is unreadable or exceeds the bounded message limit");
+        std::process::exit(1);
+    };
+    let schema = match parse(&bytes) {
+        Ok(value) => value,
+        Err(Problem::Schema(reason)) => {
+            let mut response = Writer::new();
+            response.string(1, reason).unwrap();
+            io::write_all(1, response.as_bytes()).unwrap();
+            return;
+        },
+        Err(Problem::Wire(_error)) => {
+            eprintln!("malformed or over-limit protoc descriptor request");
+            std::process::exit(1);
+        },
+    };
+    let mut response = Writer::new();
+    match emit(&schema) {
+        Ok(source) => {
+            if response.message(15, |f| { f.string(1, "fang_proto.rt")?; f.string(15, &source) }).is_err() {
+                response = Writer::new();
+                response.string(1, "generated source exceeds the bounded response size").unwrap();
+            } else {
+                // FEATURE_PROTO3_OPTIONAL, supported by generated Option values.
+                if response.varint(2, 1).is_err() {
+                    response = Writer::new();
+                    response.string(1, "generated source exceeds the bounded response size").unwrap();
+                }
+            }
+        },
+        Err(Problem::Schema(reason)) => { response.string(1, reason).unwrap(); },
+        Err(Problem::Wire(_error)) => { response.string(1, "generated source exceeds wire limits").unwrap(); },
+    }
+    io::write_all(1, response.as_bytes()).unwrap();
+}
+
+fn referenced(name: &str) -> Answer<&str> {
+    let Some(rest) = name.strip_prefix(".") else { return fail("expected fully qualified type reference"); };
+    if rest.is_empty() || !package_valid(rest) { return fail("invalid type reference"); }
+    Ok(rest)
+}
+
+fn message_name(name: &str) -> Answer<String> { Ok(mangled("Msg_", referenced(name)?)) }
+
+fn scalar_type(kind: u32) -> Answer<&'static str> {
+    match kind {
+        1 | 4 | 6 => Ok("u64"),
+        2 | 7 | 13 => Ok("u32"),
+        3 | 16 | 18 => Ok("i64"),
+        5 | 14 | 15 | 17 => Ok("i32"),
+        8 => Ok("bool"),
+        9 => Ok("String"),
+        12 => Ok("Vec<u8>"),
+        _ => fail("unknown scalar type"),
+    }
+}
+
+fn accessor(kind: u32) -> Answer<&'static str> {
+    match kind {
+        1 => Ok("double_bits"), 2 => Ok("float_bits"), 3 => Ok("int64"),
+        4 => Ok("uint64"), 5 => Ok("int32"), 6 => Ok("fixed64"),
+        7 => Ok("fixed32"), 8 => Ok("boolean"), 9 => Ok("string"),
+        12 => Ok("bytes"), 13 => Ok("uint32"), 14 => Ok("enum_number"),
+        15 => Ok("sfixed32"), 16 => Ok("sfixed64"), 17 => Ok("sint32"), 18 => Ok("sint64"),
+        _ => fail("unknown scalar accessor"),
+    }
+}
+
+fn field_type(f: &Member) -> Answer<String> {
+    let base = if f.kind == 11 { message_name(&f.type_name)? } else { scalar_type(f.kind)?.to_string() };
+    if f.label == 3 { Ok(format!("Vec<{}>", base)) }
+    else if f.optional || f.kind == 11 { Ok(format!("Option<{}>", base)) }
+    else { Ok(base) }
+}
+
+fn field_initial(f: &Member) -> &'static str {
+    if f.label == 3 { "Vec::new()" }
+    else if f.optional || f.kind == 11 { "None" }
+    else if f.kind == 9 { "String::new()" }
+    else if f.kind == 12 { "Vec::new()" }
+    else if f.kind == 8 { "false" }
+    else { "0" }
+}
+
+fn scalar_read(f: &Member) -> Answer<String> {
+    let suffix = if f.kind == 9 { ".to_string()" } else if f.kind == 12 { ".to_vec()" } else { "" };
+    Ok(format!("field.{}()?{}", accessor(f.kind)?, suffix))
+}
+
+fn decode_field(f: &Member) -> Answer<String> {
+    let name = format!("self.f_{}", f.name);
+    if f.kind == 11 {
+        let ty = message_name(&f.type_name)?;
+        if f.label == 3 {
+            return Ok(format!("let mut child = {}::new(); child.merge(field.message()?)?; {}.push(child);", ty, name));
+        }
+        return Ok(format!("if let Some(child) = &mut {} {{ child.merge(field.message()?)?; }} else {{ let mut child = {}::new(); child.merge(field.message()?)?; {} = Some(child); }}", name, ty, name));
+    }
+    let read = scalar_read(f)?;
+    if f.label == 3 {
+        if f.kind != 9 && f.kind != 12 {
+            return Ok(format!("if field.wire_type() == 2 {{ let mut packed = field.packed()?; while let Some(value) = packed.next_{}()? {{ {}.push(value); }} }} else {{ {}.push({}); }}", accessor(f.kind)?, name, name, read));
+        }
+        return Ok(format!("{}.push({});", name, read));
+    }
+    if f.optional { Ok(format!("{} = Some({});", name, read)) }
+    else { Ok(format!("{} = {};", name, read)) }
+}
+
+fn encode_field(f: &Member) -> Answer<String> {
+    let name = format!("self.f_{}", f.name);
+    if f.kind == 11 {
+        if f.label == 3 {
+            return Ok(format!("for child in &{} {{ writer.message({}, |nested| child.write(nested))?; }}", name, f.number));
+        }
+        return Ok(format!("if let Some(child) = &{} {{ writer.message({}, |nested| child.write(nested))?; }}", name, f.number));
+    }
+    let method = accessor(f.kind)?;
+    if f.label == 3 {
+        if f.kind != 9 && f.kind != 12 && f.packed {
+            return Ok(format!("if !{}.is_empty() {{ let mut packed = PackedWriter::new(); for item in &{} {{ packed.{}(*item)?; }} writer.packed({}, &packed)?; }}", name, name, method, f.number));
+        }
+        let item = if f.kind == 9 || f.kind == 12 { "item" } else { "*item" };
+        return Ok(format!("for item in &{} {{ writer.{}({}, {})?; }}", name, method, f.number, item));
+    }
+    if f.optional {
+        let item = if f.kind == 9 || f.kind == 12 { "item" } else { "*item" };
+        return Ok(format!("if let Some(item) = &{} {{ writer.{}({}, {})?; }}", name, method, f.number, item));
+    }
+    if f.kind == 9 || f.kind == 12 {
+        return Ok(format!("if !{}.is_empty() {{ writer.{}({}, &{})?; }}", name, method, f.number, name));
+    }
+    let test = if f.kind == 8 { name.clone() } else { format!("{} != 0", name) };
+    Ok(format!("if {} {{ writer.{}({}, {})?; }}", test, method, f.number, name))
+}
+
+fn validate(schema: &Schema) -> Answer<()> {
+    for (i, m) in schema.messages.iter().enumerate() {
+        for (j, other) in schema.messages.iter().enumerate() {
+            if i != j && m.name == other.name { return fail("duplicate message type"); }
+        }
+        for f in &m.fields {
+            if f.kind == 11 {
+                let target = referenced(&f.type_name)?;
+                if !schema.messages.iter().any(|m| m.name == target) { return fail("unknown imported message type"); }
+            } else if f.kind == 14 {
+                let target = referenced(&f.type_name)?;
+                if !schema.enums.iter().any(|e| e.name == target) { return fail("unknown imported enum type"); }
+            }
+        }
+    }
+    // Reject recursive graphs, including repeated recursive messages. This
+    // limits generated value layout and call graphs without boxing machinery.
+    let mut resolved: Vec<String> = Vec::new();
+    for _ in 0..schema.messages.len() {
+        for m in &schema.messages {
+            if resolved.iter().any(|n| n == &m.name) { continue; }
+            let mut ready = true;
+            for f in &m.fields {
+                if f.kind == 11 {
+                    let target = referenced(&f.type_name)?;
+                    if !resolved.iter().any(|n| *n == target) { ready = false; }
+                }
+            }
+            if ready { resolved.push(m.name.clone()); }
+        }
+    }
+    if resolved.len() != schema.messages.len() { return fail("recursive messages are unsupported"); }
+    for (i, e) in schema.enums.iter().enumerate() {
+        for (j, other) in schema.enums.iter().enumerate() {
+            if i != j && e.name == other.name { return fail("duplicate enum type"); }
+        }
+        if schema.messages.iter().any(|m| m.name == e.name) { return fail("duplicate type name"); }
+    }
+    for (i, method) in schema.methods.iter().enumerate() {
+        for (j, other) in schema.methods.iter().enumerate() {
+            if i != j && method.path == other.path { return fail("duplicate method"); }
+        }
+        let input = referenced(&method.input)?;
+        let output = referenced(&method.output)?;
+        if !schema.messages.iter().any(|m| m.name == input) || !schema.messages.iter().any(|m| m.name == output) {
+            return fail("unknown RPC message type");
+        }
+    }
+    Ok(())
+}
+
+fn append(out: &mut String, text: &str) -> Answer<()> {
+    if text.len() > MAX_MESSAGE_BYTES - out.len() { return fail("generated source exceeds the bounded response size"); }
+    out.push_str(text);
+    Ok(())
+}
+
+fn emit(schema: &Schema) -> Answer<String> {
+    validate(schema)?;
+    let mut out = "#![dialect(Rust)]\n\nuse fang_protobuf::{Error, Reader, Writer, PackedWriter};\n\n".to_string();
+    for e in &schema.enums {
+        for value in &e.values {
+            let full = format!("{}.{}", e.name, value.name);
+            append(&mut out, &format!("pub const {}: i32 = {};\n", mangled("Enum_", &full), value.number))?;
+        }
+    }
+    for m in &schema.messages {
+        let name = mangled("Msg_", &m.name);
+        append(&mut out, &format!("#[derive(Debug, PartialEq, Eq)]\npub struct {} {{\n", name))?;
+        for f in &m.fields {
+            append(&mut out, &format!("    pub f_{}: {},\n", f.name, field_type(f)?))?;
+        }
+        append(&mut out, &format!("}}\nimpl {} {{\n    pub fn new() -> Self {{ Self {{\n", name))?;
+        for f in &m.fields {
+            append(&mut out, &format!("        f_{}: {},\n", f.name, field_initial(f)))?;
+        }
+        append(&mut out, "    } }\n    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {\n        let mut value = Self::new(); value.merge(Reader::new(bytes)?)?; Ok(value)\n    }\n    fn merge(&mut self, mut reader: Reader<'_>) -> Result<(), Error> {\n        while let Some(field) = reader.next()? { match field.number() {\n")?;
+        for f in &m.fields {
+            append(&mut out, &format!("            {} => {{ {} }},\n", f.number, decode_field(f)?))?;
+        }
+        append(&mut out, "            _ => (),\n        } } Ok(())\n    }\n    pub fn encode(&self) -> Result<Vec<u8>, Error> {\n        let mut writer = Writer::new(); self.write(&mut writer)?; Ok(writer.finish())\n    }\n    fn write(&self, writer: &mut Writer) -> Result<(), Error> {\n")?;
+        for f in &m.fields {
+            append(&mut out, &format!("        {}\n", encode_field(f)?))?;
+        }
+        append(&mut out, "        Ok(())\n    }\n}\n\n")?;
+    }
+    for method in &schema.methods {
+        // The method path consists only of validated package and identifiers.
+        let mut key = String::new();
+        for byte in method.path.as_bytes() {
+            if *byte == b'/' { key.push('.'); } else { key.push(*byte as char); }
+        }
+        let id = mangled("Rpc_", &key);
+        append(&mut out, &format!("pub const {}: &str = \"{}\";\npub type {}_Input = {};\npub type {}_Output = {};\npub const {}_ClientStreaming: bool = {};\npub const {}_ServerStreaming: bool = {};\n", id, method.path, id, message_name(&method.input)?, id, message_name(&method.output)?, id, method.client_stream, id, method.server_stream))?;
+    }
+    Ok(out)
+}
