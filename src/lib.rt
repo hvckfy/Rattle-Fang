@@ -41,7 +41,10 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
+/// Default body cap of a server, and the fixed cap of the JSON and HTML helpers.
 const BODY_LIMIT: usize = 65536;
+/// Largest body cap that a server accepts.
+const MAX_BODY_LIMIT: usize = 67108864;
 const CLOSE_DRAIN_BYTES: usize = 65536;
 const CLOSE_DRAIN_MILLIS: u64 = 100;
 
@@ -101,10 +104,12 @@ fn read_request<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, star
                     if head.chunked() {
                         return read_chunks(stream, input, start, config, &may_read, version, request);
                     }
+                    let length = head.length();
                     let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next,
                         input.end, &mut request.body)?;
-                    while offset < request.body.len() {
+                    while offset < length {
                         if !may_read() { return None; }
+                        if offset == request.body.len() { request.body.resize(length.min(2 * offset), 0); }
                         stream.set_read_timeout(Some(remaining(start, config.read_timeout, config.idle_timeout)?)).ok()?;
                         let count = stream.read(&mut request.body[offset..]).ok()?;
                         if count == 0 { return None; }

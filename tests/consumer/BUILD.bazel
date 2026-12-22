@@ -241,3 +241,12 @@ program_test(
     interpret = False,
     loopback = True,
 )
+
+program_test(
+    name = "large_body_example",
+    root = "large_body_example.rt",
+    srcs = ["large_body_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
