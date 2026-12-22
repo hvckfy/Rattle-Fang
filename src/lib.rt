@@ -21,7 +21,7 @@ pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
 pub use crate::cors::Cors;
 pub use crate::html::escape_html_text;
 pub use crate::json::{quote_json_string, JsonError, JsonFieldError, JsonIntegerError, JsonText};
-pub use crate::protocol::{QueryIntegerError, Request, Response, Status};
+pub use crate::protocol::{MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Request, Response, Status};
 pub use crate::referrer_policy::ReferrerPolicy;
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};

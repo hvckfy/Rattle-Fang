@@ -115,6 +115,14 @@ program_test(
 )
 
 program_test(
+    name = "upload_example",
+    root = "upload_example.rt",
+    srcs = ["upload_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
     name = "label_preview",
     root = "label_preview.rt",
     srcs = ["label_preview.rt"],

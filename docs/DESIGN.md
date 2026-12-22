@@ -73,9 +73,27 @@ Percent-encoded digits are accepted because decoding comes first: `%31` is `1`, 
 
 `Request::form_pairs() -> Result<Vec<(Vec<u8>, Vec<u8>)>, RequestError>` applies the same pair rules to `body()`, not the query. It requires exactly one `Content-Type` field: after trimming field-edge spaces and tabs, the media type must match `application/x-www-form-urlencoded` case-insensitively, with no suffix except the literal `; charset=utf-8`. A missing or duplicate field, comma list, other type or parameter, or invalid pair returns `"invalid form"` with no partial result. The suffix does not validate UTF-8. With a matching type, an absent or empty body returns zero pairs.
 
-The transport enforces its configured body cap (default and maximum 65,536 bytes) before dispatch for both fixed-length and chunked requests. Pair decoding cannot increase the byte count. The helper sends no response: handlers can choose a 400 or map failure to Fang’s fixed 500. Multipart and filesystem uploads remain Planned.
+`Request::multipart(&limits)` reads a `multipart/form-data` body into owned parts; see [multipart form data](#multipart-form-data).
+
+The transport enforces its configured body cap (default and maximum 65,536 bytes) before dispatch for both fixed-length and chunked requests. Pair decoding cannot increase the byte count. The helper sends no response: handlers can choose a 400 or map failure to Fang’s fixed 500. Filesystem uploads remain Planned.
 
 `Response::new(status, body)` takes ownership of at most 65,536 bytes. `Status` selects one of 200 `Ok`, 201 `Created`, 202 `Accepted`, 204 `NoContent`, 400 `BadRequest`, 401 `Unauthorized`, 403 `Forbidden`, 404 `NotFound`, 409 `Conflict`, 422 `UnprocessableContent`, 429 `TooManyRequests`, or 503 `ServiceUnavailable`. Construction returns `None` above the body cap or for a nonempty 204. Fang does not add status-specific metadata: a 401 must carry an application-chosen `WWW-Authenticate` challenge added with `add_header`, and `Retry-After` for 429 or 503 is optional. Status 405 and redirects are available only through the router and `Response::redirect`, which add `Allow` and `Location`; a handler cannot select 500 directly and returns `ApplicationError::Internal` instead. Adding variants to this unstable public enum can break exhaustive matches. `HEAD` handlers run normally; metadata is sent, but neither a payload nor `Content-Length` is sent for `HEAD` or 204. Fang writes application responses in the request version. Method tokens are routing keys, not full HTTP method implementations; Fang does not tunnel for `CONNECT`. Handler execution is not subject to either I/O deadline.
+
+### Multipart form data
+
+`Request::multipart(&limits) -> Result<Vec<MultipartPart>, MultipartError>` copies the parts of a complete `multipart/form-data` body into memory in wire order. It runs after transport framing, so fixed-length and chunked bodies behave alike. It opens no files. The [upload example](../tests/consumer/upload_example.rt) reads one text field and one file.
+
+Each `MultipartPart` owns its `name`, optional `filename`, optional `content_type` and `data`. A part with a filename is a file, even if the name is empty, as when a browser submits a file input without a selection. Names can repeat. All values are untrusted: a filename is display text that can contain `../`, separators or a drive letter and must never select a path, and Fang does not compare the declared media type with the content.
+
+`MultipartLimits` sets inclusive limits for the number of fields and files, the content bytes of each field and file, and the total content bytes. Defaults are 32 fields of 16,384 bytes, 8 files of 65,536 bytes and 65,536 bytes in total. The server's request body limit applies first and also counts delimiters and part headers, so one default request cannot carry a 65,536-byte file.
+
+- **Boundary:** The request needs exactly one `Content-Type` field with one `boundary` parameter. Parameters can appear in any order; their names and the media type ignore ASCII case, and whitespace is allowed only around `;`. The value is a token or a quoted string of 1–70 characters from the RFC 2046 boundary set and cannot end with a space. Other well-formed parameters are ignored, with at most 8 in total and no repeated name.
+- **Framing:** The first delimiter starts the body, and only an optional CRLF can follow the closing delimiter. A preamble, an epilogue, whitespace padding, bare LF line endings, and any other bytes after a complete delimiter are errors. Content that only resembles a delimiter is preserved. A closing delimiter without parts yields no parts.
+- **Part headers:** A header block has at most 2,048 bytes and 8 fields, without line folding. It needs one `Content-Disposition: form-data` field with one nonempty `name`; `name` and `filename` are limited to 256 bytes each. Repeated parameters and extended ones such as `filename*` are errors. In quoted values `\"` and `\\` are escapes and any other backslash is literal; percent sequences such as `%22` are not decoded. `Content-Type` can appear once and is returned as sent. `Content-Transfer-Encoding` can appear once and must be `7bit`, `8bit` or `binary`. Other fields are ignored.
+
+`MediaType` reports an unusable request type or boundary, `Malformed` reports invalid or truncated framing and metadata, and `Limit` reports an exceeded caller limit or part header bound. Errors carry no input, and any error discards all parts. The helper sends no response; the handler chooses the status.
+
+Streaming to storage, `multipart/mixed` and nested parts are not supported. Memory use is bounded by the buffered request body plus one copy of its content.
 
 ### In-memory attachments
 

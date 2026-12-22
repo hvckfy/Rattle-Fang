@@ -1,0 +1,438 @@
+use super::{method_token, trim_ows, WireCursor, BODY_LIMIT};
+
+const BOUNDARY_LIMIT: usize = 70;
+const PARAMETER_LIMIT: usize = 8;
+const PART_HEAD_LIMIT: usize = 2048;
+const PART_HEADER_LIMIT: usize = 8;
+const PART_NAME_LIMIT: usize = 256;
+const HEAD_END: &[u8] = b"\r\n\r\n";
+
+/// Multipart failures never include submitted names or bytes.
+#[derive(Debug)]
+pub enum MultipartError {
+    /// The request does not have one `multipart/form-data` type with a valid boundary.
+    MediaType,
+    /// Framing or part metadata is malformed, truncated or unsupported.
+    Malformed,
+    /// The body exceeds one of the caller's limits or a fixed metadata bound.
+    Limit,
+}
+
+/// Inclusive limits for one multipart body. A part with a filename is a file.
+/// Defaults: 32 fields of 16 KiB, 8 files of 64 KiB, and 64 KiB of content in total.
+/// The server's request body limit also applies and counts framing and part headers.
+pub struct MultipartLimits {
+    pub fields: usize,
+    pub files: usize,
+    pub field_bytes: usize,
+    pub file_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl Default for MultipartLimits {
+    fn default() -> Self {
+        Self { fields: 32, files: 8, field_bytes: 16384, file_bytes: BODY_LIMIT, total_bytes: BODY_LIMIT }
+    }
+}
+
+/// One owned form field or file. All of it is untrusted client input.
+pub struct MultipartPart {
+    /// Nonempty control name. Names can repeat.
+    pub name: Vec<u8>,
+    /// Client-supplied display text, present only for a file. Never use it as a path.
+    pub filename: Option<Vec<u8>>,
+    /// The part's declared media type, neither parsed nor checked against the content.
+    pub content_type: Option<Vec<u8>>,
+    pub data: Vec<u8>,
+}
+
+/// Return the boundary of a complete `multipart/form-data` field value.
+pub(super) fn boundary(value: &[u8]) -> Option<Vec<u8>> {
+    let parameters = labeled_parameters(value, b"multipart/form-data")?;
+    let text = find(&parameters, b"boundary")?;
+    if text.is_empty() || text.len() > BOUNDARY_LIMIT || text[text.len() - 1] == b' '
+        || !text.iter().all(|b| b.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(b)) { return None; }
+    Some(text.to_vec())
+}
+
+pub(super) fn assemble(boundary: &[u8], body: &[u8], limits: &MultipartLimits) -> Result<Vec<MultipartPart>, MultipartError> {
+    let mut assembler = Assembler::new(boundary, limits);
+    assembler.push(body)?;
+    assembler.finish()
+}
+
+fn find<'a>(parameters: &'a [(Vec<u8>, Vec<u8>)], name: &[u8]) -> Option<&'a [u8]> {
+    for (key, value) in parameters {
+        if key.eq_ignore_ascii_case(name) { return Some(value.as_slice()); }
+    }
+    None
+}
+
+// Parse a case-insensitive label and its `; name=value` parameters. Names are unique.
+fn labeled_parameters(value: &[u8], label: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    if value.len() < label.len() || !value[..label.len()].eq_ignore_ascii_case(label) { return None; }
+    let mut c = WireCursor { bytes: value, pos: label.len() };
+    let mut parameters = Vec::new();
+    loop {
+        c.space();
+        if c.pos == value.len() { return Some(parameters); }
+        if parameters.len() == PARAMETER_LIMIT || !c.take(b';') { return None; }
+        c.space();
+        let start = c.pos;
+        if !c.name() { return None; }
+        let name = &value[start..c.pos];
+        if find(&parameters, name).is_some() || !c.take(b'=') { return None; }
+        let start = c.pos;
+        if !c.value() { return None; }
+        parameters.push((name.to_vec(), unquote(&value[start..c.pos])));
+    }
+}
+
+// Browsers send a backslash literally and curl escapes it. Only `\"` and `\\` are
+// escapes, so a client path such as `C:\a.txt` keeps its bytes.
+fn unquote(raw: &[u8]) -> Vec<u8> {
+    if !raw.starts_with(b"\"") || raw.len() < 2 { return raw.to_vec(); }
+    let inner = &raw[1..raw.len() - 1];
+    let mut text = Vec::new();
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() && (inner[i + 1] == b'"' || inner[i + 1] == b'\\') { i += 1; }
+        text.push(inner[i]);
+        i += 1;
+    }
+    text
+}
+
+#[derive(Clone, Copy)]
+enum FrameState {
+    // The number of delimiter bytes matched after the last content byte.
+    Content(usize),
+    Delimiter,
+    PartLf,
+    CloseDash,
+    Closed,
+    FinalLf,
+    Done,
+}
+
+// Finds delimiter lines one byte at a time, so input can be split anywhere.
+// Held bytes are always a prefix of the delimiter and need no other storage.
+struct Framer {
+    delimiter: Vec<u8>,
+    state: FrameState,
+    in_part: bool,
+}
+
+impl Framer {
+    fn new(boundary: &[u8]) -> Self {
+        let mut delimiter = b"\r\n--".to_vec();
+        delimiter.extend_from_slice(boundary);
+        // The first delimiter line has no preceding CRLF.
+        Self { delimiter, state: FrameState::Content(2), in_part: false }
+    }
+
+    // Append content to `part`. `Some(true)` means a delimiter line ended that part.
+    fn push(&mut self, byte: u8, part: &mut Vec<u8>) -> Option<bool> {
+        match self.state {
+            FrameState::Content(matched) => {
+                if byte == self.delimiter[matched] {
+                    self.state = if matched + 1 == self.delimiter.len() { FrameState::Delimiter }
+                        else { FrameState::Content(matched + 1) };
+                    return Some(false);
+                }
+                if !self.in_part { return None; }
+                part.extend_from_slice(&self.delimiter[..matched]);
+                // CR occurs only at the start of the delimiter.
+                if byte == b'\r' {
+                    self.state = FrameState::Content(1);
+                } else {
+                    part.push(byte);
+                    self.state = FrameState::Content(0);
+                }
+                Some(false)
+            }
+            FrameState::Delimiter if byte == b'\r' => self.advance(FrameState::PartLf),
+            FrameState::Delimiter if byte == b'-' => self.advance(FrameState::CloseDash),
+            FrameState::PartLf if byte == b'\n' => {
+                self.state = FrameState::Content(0);
+                let ended = self.in_part;
+                self.in_part = true;
+                Some(ended)
+            }
+            FrameState::CloseDash if byte == b'-' => {
+                self.state = FrameState::Closed;
+                Some(self.in_part)
+            }
+            FrameState::Closed if byte == b'\r' => self.advance(FrameState::FinalLf),
+            FrameState::FinalLf if byte == b'\n' => self.advance(FrameState::Done),
+            _ => None,
+        }
+    }
+
+    fn advance(&mut self, state: FrameState) -> Option<bool> {
+        self.state = state;
+        Some(false)
+    }
+
+    fn finished(&self) -> bool { matches!(self.state, FrameState::Closed | FrameState::Done) }
+}
+
+struct PartHead {
+    name: Vec<u8>,
+    filename: Option<Vec<u8>>,
+    content_type: Option<Vec<u8>>,
+}
+
+struct Assembler<'a> {
+    framer: Framer,
+    limits: &'a MultipartLimits,
+    part: Vec<u8>,
+    parts: Vec<MultipartPart>,
+    files: usize,
+    total: usize,
+}
+
+impl<'a> Assembler<'a> {
+    fn new(boundary: &[u8], limits: &'a MultipartLimits) -> Self {
+        Self { framer: Framer::new(boundary), limits, part: Vec::new(), parts: Vec::new(), files: 0, total: 0 }
+    }
+
+    fn push(&mut self, input: &[u8]) -> Result<(), MultipartError> {
+        for &byte in input {
+            if self.framer.push(byte, &mut self.part).ok_or(MultipartError::Malformed)? { self.complete_part()?; }
+        }
+        Ok(())
+    }
+
+    fn complete_part(&mut self) -> Result<(), MultipartError> {
+        let end = head_end(&self.part)?;
+        let head = part_head(&self.part[..end])?;
+        let data = &self.part[end + HEAD_END.len()..];
+        let is_file = head.filename.is_some();
+        let (count, most, size) = if is_file { (self.files, self.limits.files, self.limits.file_bytes) }
+            else { (self.parts.len() - self.files, self.limits.fields, self.limits.field_bytes) };
+        if count >= most || data.len() > size || self.total > self.limits.total_bytes
+            || data.len() > self.limits.total_bytes - self.total { return Err(MultipartError::Limit); }
+        self.total += data.len();
+        if is_file { self.files += 1; }
+        self.parts.push(MultipartPart { name: head.name, filename: head.filename,
+            content_type: head.content_type, data: data.to_vec() });
+        self.part.clear();
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<MultipartPart>, MultipartError> {
+        if self.framer.finished() { Ok(self.parts) } else { Err(MultipartError::Malformed) }
+    }
+}
+
+fn head_end(part: &[u8]) -> Result<usize, MultipartError> {
+    let mut end = 0;
+    while end <= PART_HEAD_LIMIT && end < part.len() {
+        if part[end..].starts_with(HEAD_END) { return Ok(end); }
+        end += 1;
+    }
+    Err(if end > PART_HEAD_LIMIT { MultipartError::Limit } else { MultipartError::Malformed })
+}
+
+fn part_head(raw: &[u8]) -> Result<PartHead, MultipartError> {
+    let mut disposition = None;
+    let mut content_type = None;
+    let mut encoded = false;
+    let mut count = 0;
+    let mut rest = raw;
+    loop {
+        if count == PART_HEADER_LIMIT { return Err(MultipartError::Limit); }
+        count += 1;
+        let end = rest.iter().position(|b| *b == b'\r').unwrap_or(rest.len());
+        let line = &rest[..end];
+        let colon = line.iter().position(|b| *b == b':').ok_or(MultipartError::Malformed)?;
+        let name = &line[..colon];
+        let value = trim_ows(&line[colon + 1..]);
+        if !method_token(name) || !value.iter().all(|b| *b == b'\t' || (*b >= b' ' && *b != 127)) {
+            return Err(MultipartError::Malformed);
+        }
+        if name.eq_ignore_ascii_case(b"Content-Disposition") {
+            if disposition.is_some() { return Err(MultipartError::Malformed); }
+            disposition = Some(form_data(value)?);
+        } else if name.eq_ignore_ascii_case(b"Content-Type") {
+            if content_type.is_some() || value.is_empty() { return Err(MultipartError::Malformed); }
+            content_type = Some(value.to_vec());
+        } else if name.eq_ignore_ascii_case(b"Content-Transfer-Encoding") {
+            // Only identity encodings leave the content as sent.
+            let labels: &[&[u8]] = &[b"7bit", b"8bit", b"binary"];
+            if encoded || !labels.iter().any(|label| value.eq_ignore_ascii_case(*label)) {
+                return Err(MultipartError::Malformed);
+            }
+            encoded = true;
+        }
+        if end == rest.len() { break; }
+        if !rest[end..].starts_with(b"\r\n") { return Err(MultipartError::Malformed); }
+        rest = &rest[end + 2..];
+    }
+    let (name, filename) = disposition.ok_or(MultipartError::Malformed)?;
+    Ok(PartHead { name, filename, content_type })
+}
+
+fn form_data(value: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), MultipartError> {
+    let parameters = labeled_parameters(value, b"form-data").ok_or(MultipartError::Malformed)?;
+    // Extended parameters would give one part two competing names.
+    if parameters.iter().any(|(key, _)| key.ends_with(b"*")) { return Err(MultipartError::Malformed); }
+    let name = find(&parameters, b"name").ok_or(MultipartError::Malformed)?;
+    if name.is_empty() { return Err(MultipartError::Malformed); }
+    let filename = find(&parameters, b"filename");
+    if name.len() > PART_NAME_LIMIT || filename.map_or(false, |text| text.len() > PART_NAME_LIMIT) {
+        return Err(MultipartError::Limit);
+    }
+    Ok((name.to_vec(), filename.map(|text| text.to_vec())))
+}
+
+#[test]
+fn boundary_accepts_token_and_quoted_forms() {
+    let mut longest = b"multipart/form-data; boundary=".to_vec();
+    longest.resize(longest.len() + 70, b'b');
+    let accepted: &[(&[u8], &[u8])] = &[
+        (b"multipart/form-data; boundary=abc", b"abc"),
+        (b"MultiPart/Form-Data;BOUNDARY=aBc", b"aBc"),
+        (b"multipart/form-data \t; \tcharset=utf-8;boundary=\"a b:c/d=e?f(g),h\"", b"a b:c/d=e?f(g),h"),
+        (b"multipart/form-data; note=\"; boundary=x\\\"\"; boundary=----Web'Kit+_.-", b"----Web'Kit+_.-"),
+        (longest.as_slice(), &[b'b'; 70]),
+    ];
+    for &(value, expected) in accepted { assert_eq!(boundary(value).unwrap().as_slice(), expected); }
+
+    longest.push(b'b');
+    assert!(boundary(&longest).is_none());
+    let rejected: &[&[u8]] = &[b"", b"multipart/form-data", b"multipart/form-data;", b"multipart/form-data; boundary",
+        b"multipart/form-data; boundary=", b"multipart/form-data; boundary=\"\"", b"multipart/form-data; boundary=\"a ",
+        b"multipart/form-data; boundary=\"a \"", b"multipart/form-data; boundary=a b", b"multipart/form-data; boundary =a",
+        b"multipart/form-data; boundary= a", b"multipart/form-data; boundary=a/b", b"multipart/form-data; boundary=\"a\\\\b\"",
+        b"multipart/form-data; boundary=\"a\tb\"", b"multipart/form-data; boundary=\"a\x00b\"",
+        b"multipart/form-data; boundary=a; Boundary=a", b"multipart/form-data; boundary=a;",
+        b"multipart/form-data, boundary=a", b"multipart/form-dataX; boundary=a", b"multipart/mixed; boundary=a"];
+    for value in rejected { assert!(boundary(value).is_none()); }
+}
+
+#[cfg(test)]
+fn check_parts(parts: &[MultipartPart], expected: &[(&[u8], Option<&[u8]>, &[u8])]) {
+    assert_eq!(parts.len(), expected.len());
+    for (part, (name, filename, data)) in parts.iter().zip(expected.iter()) {
+        assert_eq!(part.name.as_slice(), *name);
+        assert_eq!(part.filename.as_ref().map(|text| text.as_slice()), *filename);
+        assert_eq!(part.data.as_slice(), *data);
+    }
+}
+
+#[test]
+fn every_input_split_yields_the_same_parts() {
+    let body = b"--b-\r\nContent-Disposition: form-data; name=t\r\n\r\n\r\n--b\r\r\n--b_\r\n\r\n--b-\r\nContent-Disposition: form-data; name=t; filename=\"\"\r\n\r\n\r\n--b---\r\n";
+    let expected: &[(&[u8], Option<&[u8]>, &[u8])] = &[
+        (b"t", None, b"\r\n--b\r\r\n--b_\r\n"), (b"t", Some(b""), b"")];
+    let limits = MultipartLimits::default();
+    for split in 0..=body.len() {
+        let mut assembler = Assembler::new(b"b-", &limits);
+        assembler.push(&body[..split]).unwrap();
+        assembler.push(&body[split..]).unwrap();
+        check_parts(&assembler.finish().unwrap(), expected);
+    }
+    let mut assembler = Assembler::new(b"b-", &limits);
+    for byte in body { assembler.push(&[*byte]).unwrap(); }
+    check_parts(&assembler.finish().unwrap(), expected);
+
+    // The last CRLF is optional. Every shorter input is truncated.
+    for end in 0..body.len() {
+        let complete = end == body.len() - 2;
+        assert_eq!(assemble(b"b-", &body[..end], &limits).is_ok(), complete);
+    }
+}
+
+#[test]
+fn framing_rejects_ambiguous_delimiter_lines() {
+    let limits = MultipartLimits::default();
+    assert!(assemble(b"b", b"--b--", &limits).unwrap().is_empty());
+    let head = b"Content-Disposition: form-data; name=a\r\n\r\nx";
+    let cases: &[(&[u8], &[u8])] = &[(b"\r\n--b\r\n", b"\r\n--b--"), (b"note\r\n--b\r\n", b"\r\n--b--"),
+        (b"--b\n", b"\r\n--b--"), (b"--b \r\n", b"\r\n--b--"), (b"--c\r\n", b"\r\n--b--"),
+        (b"--b\r\n", b"\r\n--b"), (b"--b\r\n", b"\r\n--b-"), (b"--b\r\n", b"\r\n--bx\r\n--b--"),
+        (b"--b\r\n", b"\r\n--b--x"), (b"--b\r\n", b"\r\n--b--\r\n\r\n"), (b"--b\r\n", b"\n--b--")];
+    for &(prefix, suffix) in cases {
+        let mut body = prefix.to_vec();
+        body.extend_from_slice(head);
+        body.extend_from_slice(suffix);
+        assert!(matches!(assemble(b"b", &body, &limits), Err(MultipartError::Malformed)));
+    }
+}
+
+#[test]
+fn part_heads_keep_untrusted_names_as_bytes() {
+    let accepted: &[(&[u8], &[u8], Option<&[u8]>)] = &[
+        (b"Content-Disposition: form-data; name=a", b"a", None),
+        (b"content-disposition:FORM-DATA;NAME=\"a b\";filename=\"../../etc/passwd\"", b"a b", Some(b"../../etc/passwd")),
+        (b"Content-Disposition: form-data; filename=\"C:\\dir\\a.txt\"; name=\"\xc3\xa9\"", b"\xc3\xa9", Some(b"C:\\dir\\a.txt")),
+        (b"Content-Disposition: form-data; name=\"a\\\"b\\\\c%22\"; x=y", b"a\"b\\c%22", None),
+        (b"X-Any: 1\r\nContent-Disposition: form-data; name=a\r\nContent-Transfer-Encoding: BINARY\r\nX-Any: 2", b"a", None),
+    ];
+    for &(raw, name, filename) in accepted {
+        let head = part_head(raw).unwrap();
+        assert_eq!(head.name.as_slice(), name);
+        assert_eq!(head.filename.as_ref().map(|text| text.as_slice()), filename);
+    }
+    let typed = part_head(b"Content-Disposition: form-data; name=a\r\nContent-Type: \t text/plain; charset=x ").unwrap();
+    assert_eq!(typed.content_type.unwrap().as_slice(), b"text/plain; charset=x");
+
+    let malformed: &[&[u8]] = &[b"", b"Content-Type: text/plain", b"Content-Disposition: attachment; name=a",
+        b"Content-Disposition: form-data", b"Content-Disposition: form-data; filename=a",
+        b"Content-Disposition: form-data; name=", b"Content-Disposition: form-data; name=\"\"",
+        b"Content-Disposition: form-data; name=\"a", b"Content-Disposition: form-data; name=\"a\\\"",
+        b"Content-Disposition: form-data; name=\"a\"b", b"Content-Disposition: form-data; name=a; Name=a",
+        b"Content-Disposition: form-data; name=a; filename=b; filename=c",
+        b"Content-Disposition: form-data; name=a; filename*=UTF-8''b", b"Content-Disposition: form-data; name=\"a\x00\"",
+        b"Content-Disposition: form-data; name=a\r\nContent-Disposition: form-data; name=a",
+        b"Content-Disposition: form-data; name=a\r\nContent-Type:", b"Content-Disposition: form-data; name=a\r\nContent-Type: a\r\nContent-Type: a",
+        b"Content-Disposition: form-data; name=a\r\nContent-Transfer-Encoding: base64",
+        b"Content-Disposition: form-data;\r\n name=a", b"Content-Disposition : form-data; name=a",
+        b"Content-Disposition: form-data; name=a\nX: y", b"Content-Disposition: form-data; name=a\rX: y"];
+    for raw in malformed { assert!(matches!(part_head(raw), Err(MultipartError::Malformed))); }
+}
+
+#[test]
+fn part_metadata_bounds_are_exact() {
+    for (size, valid) in [(256usize, true), (257, false)] {
+        let fields: &[&[u8]] = &[b"Content-Disposition: form-data; name=", b"Content-Disposition: form-data; name=a; filename="];
+        for &field in fields {
+            let mut raw = field.to_vec();
+            raw.resize(field.len() + size, b'n');
+            match part_head(&raw) {
+                Ok(_) => assert!(valid),
+                Err(error) => assert!(!valid && matches!(error, MultipartError::Limit)),
+            }
+        }
+    }
+    let mut raw = b"Content-Disposition: form-data; name=a".to_vec();
+    for _ in 1..8 { raw.extend_from_slice(b"\r\nX: y"); }
+    assert!(part_head(&raw).is_ok());
+    raw.extend_from_slice(b"\r\nX: y");
+    assert!(matches!(part_head(&raw), Err(MultipartError::Limit)));
+
+    let mut part = Vec::new();
+    part.resize(2048, b'x');
+    part.extend_from_slice(HEAD_END);
+    assert_eq!(head_end(&part).unwrap(), 2048);
+    part.insert(0, b'x');
+    assert!(matches!(head_end(&part), Err(MultipartError::Limit)));
+    assert!(matches!(head_end(b"x\r\n\r"), Err(MultipartError::Malformed)));
+}
+
+#[test]
+fn assembly_enforces_each_limit_at_its_boundary() {
+    let body = b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\n12\r\n--b\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n--b\r\nContent-Disposition: form-data; name=f; filename=f\r\n\r\n345\r\n--b--";
+    let exact = MultipartLimits { fields: 2, files: 1, field_bytes: 2, file_bytes: 3, total_bytes: 5 };
+    check_parts(&assemble(b"b", body, &exact).unwrap(), &[(b"a", None, b"12"), (b"a", None, b""), (b"f", Some(b"f"), b"345")]);
+    let short = [
+        MultipartLimits { fields: 1, files: 1, field_bytes: 2, file_bytes: 3, total_bytes: 5 },
+        MultipartLimits { fields: 2, files: 0, field_bytes: 2, file_bytes: 3, total_bytes: 5 },
+        MultipartLimits { fields: 2, files: 1, field_bytes: 1, file_bytes: 3, total_bytes: 5 },
+        MultipartLimits { fields: 2, files: 1, field_bytes: 2, file_bytes: 2, total_bytes: 5 },
+        MultipartLimits { fields: 2, files: 1, field_bytes: 2, file_bytes: 3, total_bytes: 4 },
+    ];
+    for limits in &short { assert!(matches!(assemble(b"b", body, limits), Err(MultipartError::Limit))); }
+}

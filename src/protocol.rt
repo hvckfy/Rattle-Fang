@@ -1,4 +1,7 @@
 mod chunk_data;
+mod multipart;
+
+pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
 use crate::{hex, ApplicationError, JsonError, JsonText, RequestError, BODY_LIMIT};
 
@@ -101,6 +104,15 @@ impl Request {
     pub fn form_pairs(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, RequestError> {
         if !self.has_media_type(b"application/x-www-form-urlencoded") { return Err(INVALID_FORM); }
         decode_pairs(self.body()).ok_or(INVALID_FORM)
+    }
+
+    /// Copy the ordered parts of a `multipart/form-data` body into memory within `limits`.
+    /// Any failure discards every part. Filenames are display text, not paths.
+    pub fn multipart(&self, limits: &MultipartLimits) -> Result<Vec<MultipartPart>, MultipartError> {
+        let types = self.header_values(b"Content-Type");
+        if types.len() != 1 { return Err(MultipartError::MediaType); }
+        let boundary = multipart::boundary(types[0]).ok_or(MultipartError::MediaType)?;
+        multipart::assemble(&boundary, self.body(), limits)
     }
 
     /// Borrow each matching field in wire order, without splitting comma lists.

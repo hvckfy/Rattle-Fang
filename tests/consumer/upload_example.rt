@@ -1,0 +1,132 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, MultipartError, MultipartLimits, Request, RequestValues, Response, Router, Status};
+use std::io;
+
+const TYPE: &[u8] = b"Content-Type: multipart/form-data; boundary=\"x y\"\r\n";
+const LIMITS: MultipartLimits = MultipartLimits { fields: 1, files: 1, field_bytes: 16, file_bytes: 1024, total_bytes: 1024 };
+
+fn reject(reason: &[u8]) -> Result<Response, ApplicationError> {
+    Response::new(Status::BadRequest, reason.to_vec()).ok_or(ApplicationError::Internal)
+}
+
+// Return the uploaded bytes under a name that the application chooses.
+fn upload(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let parts = match request.multipart(&LIMITS) {
+        Ok(parts) => parts,
+        Err(MultipartError::MediaType) => return reject(b"media type"),
+        Err(MultipartError::Malformed) => return reject(b"malformed"),
+        Err(MultipartError::Limit) => return reject(b"limit"),
+    };
+    let mut title = false;
+    let mut file = None;
+    for part in parts {
+        if part.name.as_slice() == b"title" && part.filename.is_none() && !part.data.is_empty() {
+            title = true;
+        } else if part.name.as_slice() == b"file" && part.filename.is_some() {
+            file = Some(part.data);
+        } else {
+            return reject(b"unexpected part");
+        }
+    }
+    if !title { return reject(b"missing part"); }
+    match file {
+        Some(data) => Response::attachment(b"upload.bin", data),
+        None => reject(b"missing part"),
+    }
+}
+
+fn post(router: &Router, fields: &[u8], framing: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut input = b"POST /upload HTTP/1.1\r\nHost: x\r\n".to_vec();
+    input.extend_from_slice(fields);
+    input.extend_from_slice(framing);
+    input.extend_from_slice(b"\r\n");
+    input.extend_from_slice(payload);
+    exchange(router, &input).unwrap()
+}
+
+fn send(router: &Router, fields: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut framing = b"Content-Length: ".to_vec();
+    framing.extend_from_slice(body.len().to_string().as_bytes());
+    framing.extend_from_slice(b"\r\n");
+    post(router, fields, &framing, body)
+}
+
+fn refused(reason: &[u8]) -> Vec<u8> {
+    let mut wire = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: ".to_vec();
+    wire.extend_from_slice(reason.len().to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend_from_slice(reason);
+    wire
+}
+
+fn accepted(data: &[u8]) -> Vec<u8> {
+    let mut wire = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"upload.bin\"\r\nContent-Length: ".to_vec();
+    wire.extend_from_slice(data.len().to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend_from_slice(data);
+    wire
+}
+
+fn form(title: &[u8], data: &[u8], close: &[u8]) -> Vec<u8> {
+    let mut body = b"--x y\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n".to_vec();
+    body.extend_from_slice(title);
+    body.extend_from_slice(b"\r\n--x y\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../etc/passwd\"\r\nContent-Type: image/png\r\n\r\n");
+    body.extend_from_slice(data);
+    body.extend_from_slice(close);
+    body
+}
+
+fn chunked(body: &[u8], size: usize) -> Vec<u8> {
+    let mut wire = Vec::new();
+    let mut start = 0;
+    while start < body.len() {
+        let end = if body.len() - start > size { start + size } else { body.len() };
+        let digit = end - start;
+        assert!(digit < 10);
+        wire.push(b'0' + digit as u8);
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(&body[start..end]);
+        wire.extend_from_slice(b"\r\n");
+        start = end;
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    wire
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.post(b"/upload", upload)?;
+    let router = app.into_router()?;
+
+    // Binary content, delimiter lookalikes and a path-like filename are plain data.
+    let data = b"\x00\xff\r\n--x\r\n--x z\r\n";
+    let close = b"\r\n--x y--\r\n";
+    let body = form(b"photo", data, close);
+    assert_eq!(send(&router, TYPE, &body), accepted(data));
+    for size in 1..10 {
+        assert_eq!(post(&router, TYPE, b"Transfer-Encoding: chunked\r\n", &chunked(&body, size)), accepted(data));
+    }
+    assert_eq!(send(&router, TYPE, &form(b"photo", b"", close)), accepted(b""));
+
+    let types: &[&[u8]] = &[b"", b"Content-Type: multipart/form-data\r\n", b"Content-Type: application/json\r\n",
+        b"Content-Type: multipart/form-data; boundary=\"x y\"\r\nContent-Type: multipart/form-data; boundary=\"x y\"\r\n"];
+    for &fields in types { assert_eq!(send(&router, fields, &body), refused(b"media type")); }
+
+    let endings: &[&[u8]] = &[b"", b"\r\n--x y", b"\r\n--x y-", b"\r\n--x y--\r\nmore", b"\r\n--x y --"];
+    for &ending in endings { assert_eq!(send(&router, TYPE, &form(b"photo", data, ending)), refused(b"malformed")); }
+
+    let mut most = Vec::new();
+    most.resize(1019, b'd');
+    assert_eq!(send(&router, TYPE, &form(b"photo", &most, close)), accepted(&most));
+    most.push(b'd');
+    assert_eq!(send(&router, TYPE, &form(b"photo", &most, close)), refused(b"limit"));
+    assert_eq!(send(&router, TYPE, &form(b"seventeen letters", data, close)), refused(b"limit"));
+
+    let mut repeated = form(b"photo", data, b"\r\n");
+    repeated.extend_from_slice(&body);
+    assert_eq!(send(&router, TYPE, &repeated), refused(b"limit"));
+    assert_eq!(send(&router, TYPE, &form(b"", data, close)), refused(b"unexpected part"));
+    assert_eq!(send(&router, TYPE, b"--x y--"), refused(b"missing part"));
+    Ok(())
+}
