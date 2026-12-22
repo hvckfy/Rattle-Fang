@@ -91,7 +91,7 @@ The servers and the clients share a network namespace of their own. In the runne
 
 ### Baseline
 
-[Run 50932990660](https://github.com/hvckfy/Rattle-Fang/actions/runs/50932990660) passed all 288 samples with zero errors on `ubuntu-24.04` image `20261129.29.1` with an Intel Xeon 6975P-C. It measured Fang commit [`c41e79bbd6dd674c1f5f5c2318f8025a41c1af80`](https://github.com/hvckfy/Rattle-Fang/commit/c41e79bbd6dd674c1f5f5c2318f8025a41c1af80) with the default listen backlog of 128. Values are medians of six samples, written as Fang / Gin. The last column is a total over the six samples.
+[Run 50932990660](https://github.com/hvckfy/Rattle-Fang/actions/runs/50932990660) passed all 288 samples with zero errors on `ubuntu-24.04` image `20261129.29.1` with an Intel Xeon 6975P-C. It measured Fang commit [`c41e79bbd6dd674c1f5f5c2318f8025a41c1af80`](https://github.com/hvckfy/Rattle-Fang/commit/c41e79bbd6dd674c1f5f5c2318f8025a41c1af80) with a listen backlog of 128, the default at that commit. Values are medians of six samples, written as Fang / Gin. The last column is a total over the six samples.
 
 | Payload | Mode | Clients | Req/s | P50 ms | P95 ms | P99 ms | Server CPU µs/request | Requests ≥1 s |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
