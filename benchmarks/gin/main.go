@@ -17,6 +17,7 @@ import (
 
 func run() error {
 	waitMS := flag.Int("wait-ms", 0, "fixed handler delay in milliseconds")
+	sse := flag.Bool("sse", false, "register the held event stream fixture")
 	flag.Parse()
 	if flag.NArg() != 0 || (*waitMS != 0 && *waitMS != 1 && *waitMS != 20 && *waitMS != 100) {
 		return errors.New("invalid benchmark arguments")
@@ -43,6 +44,17 @@ func run() error {
 		router.GET("/json", func(c *gin.Context) {
 			time.Sleep(delay)
 			c.Data(http.StatusOK, "application/json", jsonBody)
+		})
+	}
+	if *sse {
+		router.GET("/events", func(c *gin.Context) {
+			c.Header("Content-Type", "text/event-stream")
+			if _, err := c.Writer.WriteString("data: ready\n\n"); err != nil {
+				return
+			}
+			c.Writer.Flush()
+			time.Sleep(3 * time.Second)
+			_, _ = c.Writer.WriteString("data: done\n\n")
 		})
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")

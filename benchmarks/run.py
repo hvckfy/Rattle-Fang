@@ -4,6 +4,7 @@
 import argparse
 from bisect import bisect_left
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -27,6 +28,9 @@ LATENCY_CLIENTS = (16, 64, 256, 1024)
 WAITING_REPETITIONS = 4
 WAITING_DELAYS = (1, 20, 100)
 WAITING_WORKERS = (64, 256, 1024)
+SSE_STREAMS = 64
+SSE_HOLD_SECONDS = 3
+SSE_PROBES = 16
 WORKLOADS = ("plaintext", "json")
 TARGETS = {"gin": "Gin", "axum": "Axum"}
 TARGET_MATRICES = ("routine", "extended", "latency")
@@ -497,6 +501,8 @@ def summary(report):
         return latency_summary(report)
     if report["matrix"] == "waiting":
         return waiting_summary(report)
+    if report["matrix"] == "sse":
+        return sse_summary(report)
 
     lines = [
         "## Fang, Gin and Axum loopback benchmark",
@@ -835,6 +841,105 @@ def backlog_cases():
                     requests=requests, stagger_ms=stagger, trace=True, sampling=True)
 
 
+def sse_cases():
+    arms = tuple(("fang", workers) for workers in WAITING_WORKERS) + (("gin", None),)
+    for repetition in range(1, WAITING_REPETITIONS + 1):
+        first = (repetition - 1) % len(arms)
+        for framework, workers in arms[first:] + arms[:first]:
+            yield framework, workers, repetition
+
+
+def sse_sample(framework, workers, repetition, binaries, output, env):
+    name = f"sse-{framework}-{workers if workers is not None else 'runtime'}-{repetition}"
+    logs = output / name
+    logs.mkdir()
+    report = dict(framework=framework, workers=workers, repetition=repetition, logs=name,
+                  streams=SSE_STREAMS, hold_seconds=SSE_HOLD_SECONDS, ready_streams=0, finished_streams=0,
+                  probe_clients=SSE_PROBES, status="failed", reason=None, probe=None,
+                  setup_ms=None, server_exit_code=None, server_peak_rss_bytes=unavailable("not measured"))
+    command = [binaries[framework], "--sse"]
+    if workers is not None:
+        command.append(f"--workers={workers}")
+    connections = []
+    responses = []
+    try:
+        with (logs / "server.stdout.log").open("w") as out, (logs / "server.stderr.log").open("w") as err:
+            server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
+            try:
+                port = await_port(server, logs / "server.stdout.log")
+                readiness, _ = request_phase(binaries["client"], port, "json", 1, 1, 1,
+                                             logs, "readiness", env)
+                if readiness["status"] != "passed":
+                    raise RuntimeError("readiness workload failed")
+                started = time.monotonic()
+                for _ in range(SSE_STREAMS):
+                    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+                    connections.append(connection)
+                    connection.request("GET", "/events", headers={"Connection": "close"})
+                    response = connection.getresponse()
+                    responses.append(response)
+                    if (response.status != 200 or response.getheader("Content-Type") != "text/event-stream"
+                            or response.read(len(b"data: ready\n\n")) != b"data: ready\n\n"):
+                        raise RuntimeError("event stream did not produce the initial event")
+                    report["ready_streams"] += 1
+                report["setup_ms"] = (time.monotonic() - started) * 1000
+                # All 64 initial events must arrive well before the first hold
+                # can end. A slow setup is not comparable and is retained as a failure.
+                if report["setup_ms"] >= (SSE_HOLD_SECONDS - 1) * 1000:
+                    raise RuntimeError("event stream setup consumed the hold interval")
+                report["probe"], _ = request_phase(binaries["client"], port, "json", SSE_PROBES, 1, 1,
+                                                    logs, "probe", env)
+                report["server_peak_rss_bytes"] = peak_rss(server.pid)
+                for response in responses:
+                    if response.read() != b"data: done\n\n":
+                        raise RuntimeError("event stream did not finish with the expected event")
+                    report["finished_streams"] += 1
+                if report["probe"]["status"] != "passed":
+                    raise RuntimeError("HTTP probe workload failed")
+            finally:
+                for response in responses:
+                    response.close()
+                for connection in connections:
+                    connection.close()
+                server.stdin.close()
+                try:
+                    report["server_exit_code"] = server.wait(timeout=SERVER_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    report["server_exit_code"] = server.wait()
+        if report["server_exit_code"] != 0:
+            raise RuntimeError("server did not stop cleanly")
+        report["status"] = "passed"
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, http.client.HTTPException) as error:
+        report["reason"] = str(error)
+    return report
+
+
+def sse_summary(report):
+    cells = {}
+    for row in report["samples"]:
+        cells.setdefault((row["framework"], row["workers"]), []).append(row)
+    lines = [
+        f"## Held event stream comparison: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']}", "",
+        f"{SSE_STREAMS} open streams, {SSE_HOLD_SECONDS}s hold, {SSE_PROBES} concurrent normal HTTP probes.",
+        "The table reports the median of each sample's probe P99; failed samples are retained.", "",
+        "| Server | Workers | Passed | Setup ms | Probe P99 ms | Peak MiB |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for (framework, workers), rows in cells.items():
+        valid = [row for row in rows if row["status"] == "passed"]
+        def median(values):
+            return f"{statistics.median(values):.2f}" if values and None not in values else "n/a"
+        rss = [row["server_peak_rss_bytes"]["value"] for row in valid]
+        lines.append("| " + " | ".join(map(str, (framework, workers if workers is not None else "runtime",
+                     f"{len(valid)}/{len(rows)}", median([row["setup_ms"] for row in valid]),
+                     median([row["probe"]["latency_ms"]["p99"] for row in valid]),
+                     median([value / 2**20 if value is not None else None for value in rss])))) + " |")
+    lines += ["", "See `sse-results.json` and raw client logs for the complete samples."]
+    return "\n".join(lines) + "\n"
+
+
 def waiting_cases():
     """Compare explicit worker counts and Gin using identical delays and request sequences."""
     arms = tuple(("fang", workers) for workers in WAITING_WORKERS) + (("gin", None),)
@@ -1039,7 +1144,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog", "accept",
-                                             "latency", "waiting"), required=True)
+                                             "latency", "waiting", "sse"), required=True)
     parser.add_argument("--revision", action="append", default=[], metavar="COMMIT",
                         help="another Fang executable in the bin directory; the first is the latency reference")
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -1061,9 +1166,18 @@ def main():
 
     def publish():
         filename = (f"{args.matrix}-results.json"
-                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting") else "results.json")
+                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting", "sse") else "results.json")
         (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
+
+    if args.matrix == "sse":
+        report["metadata"]["binaries"] = binary_identity(binaries)
+        for framework, workers, repetition in sse_cases():
+            report["samples"].append(sse_sample(framework, workers, repetition, binaries, args.output, env))
+            publish()
+        report["status"] = "passed" if all(row["status"] == "passed" for row in report["samples"]) else "failed"
+        publish()
+        return 0 if report["status"] == "passed" else 1
 
     if args.matrix == "waiting":
         report["metadata"]["binaries"] = binary_identity(binaries)

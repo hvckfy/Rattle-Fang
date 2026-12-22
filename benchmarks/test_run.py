@@ -10,7 +10,7 @@ from run import (SERVER_TIMEOUT, accept_cases, accept_measurement_covered, accep
                  accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
-                 server_command, trace_overhead, unavailable, verify_backlog, waiting_cases)
+                 server_command, sse_cases, trace_overhead, unavailable, verify_backlog, waiting_cases)
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -432,6 +432,16 @@ def latency_row(arm, repetition, rps=1000.0, p99=1.0, status="passed", clients=1
 
 
 class WaitingTests(unittest.TestCase):
+    def test_sse_matrix_rotates_all_four_arms(self):
+        cases = list(sse_cases())
+        self.assertEqual(len(cases), 16)
+        for start in range(0, 16, 4):
+            block = cases[start:start + 4]
+            self.assertEqual({case[:2] for case in block}, {('fang', 64), ('fang', 256), ('fang', 1024), ('gin', None)})
+            self.assertEqual(len({case[2] for case in block}), 1)
+        for arm in {case[:2] for case in cases}:
+            self.assertEqual(sorted(i % 4 for i, case in enumerate(cases) if case[:2] == arm), [0, 1, 2, 3])
+
     def test_waiting_matrix_covers_worker_counts_delays_and_rotates(self):
         cases = list(waiting_cases())
         self.assertEqual(len(cases), 400)
