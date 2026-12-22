@@ -1,0 +1,554 @@
+//! Separate opt-in cleartext HTTP/2 listener. The I/O owner alone holds
+//! sockets and session state. Scoped workers receive only complete requests.
+
+use crate::body_budget::BodyBudget;
+use crate::http2_session::{Completion, Fatal, Identity, Session, Work};
+use crate::readiness::{self, Readiness, Wake};
+use crate::Router;
+use std::collections::VecDeque;
+use std::io;
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_CONNECTIONS: usize = 64;
+const MAX_WORKERS: usize = 16;
+const WAITING: usize = 32;
+const APPLICATION_BYTES: usize = 16 * 1024 * 1024;
+const TICK: u64 = 10;
+const WIRE_TIMEOUT: u64 = 5000;
+const IDLE_TIMEOUT: u64 = 30000;
+const TURN_FRAMES: usize = 4;
+const TURN_BYTES: usize = 65536;
+const ACCEPT_TURN: usize = 8;
+const LISTENER: u64 = 1;
+const MAILBOX: u64 = 2;
+const SLOT_BITS: u32 = 6;
+const MAX_GENERATION: u64 = (u64::MAX >> SLOT_BITS) - 1;
+
+/// Experimental HTTP/2 listener limits. This is separate from the existing
+/// HTTP/1 server and cannot change its defaults. The initial prototype uses
+/// 64 KiB buffered request and response bodies, fixed 16 streams per connection,
+/// 16 MiB aggregate logical application slots and a 32-task waiting mailbox.
+pub struct Http2Config {
+    /// Active sockets, 1..=64; excess connections close unparsed.
+    pub connections: usize,
+    /// Fixed application workers, 1..=16; the separate I/O owner is not counted.
+    pub workers: usize,
+    /// Maximum socket drain time after observed stop, 0..=60 seconds.
+    pub drain_timeout: Duration,
+}
+
+impl Default for Http2Config {
+    fn default() -> Self {
+        Self { connections: MAX_CONNECTIONS, workers: 4, drain_timeout: Duration::from_secs(5) }
+    }
+}
+
+impl Http2Config {
+    fn validate(&self) -> io::Result<()> {
+        if self.connections == 0 || self.connections > MAX_CONNECTIONS
+            || self.workers == 0 || self.workers > MAX_WORKERS
+            || self.drain_timeout > Duration::from_secs(60) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+}
+
+/// A distinct prior-knowledge HTTP/2 listener for trusted cleartext networks.
+/// No HTTP/1 Upgrade, protocol guessing, ALPN or TLS occurs on this listener.
+pub struct Http2Server {
+    listener: TcpListener,
+    config: Http2Config,
+}
+
+impl Http2Server {
+    pub fn bind<A: ToSocketAddrs>(address: A, config: Http2Config) -> io::Result<Self> {
+        config.validate()?;
+        let listener = TcpListener::bind(address)?;
+        crate::server::set_listen_backlog(listener.as_raw_fd(), 4096)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self { listener, config })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> { self.listener.local_addr() }
+
+    /// The stop flag is one-way. GOAWAY freezes the last potentially processed
+    /// request; accepted callbacks can complete within the drain window.
+    /// The listener and remaining sockets close at its expiry. A synchronous
+    /// application callback cannot be forcibly interrupted, so joining workers
+    /// may still wait for it to return. No hard process-stop guarantee.
+    pub fn run(self, router: &Router, stop: &AtomicBool) -> io::Result<()> {
+        let Http2Server { listener, config } = self;
+        let origin = Instant::try_now()?;
+        let budget = BodyBudget::new(APPLICATION_BYTES);
+        let readiness = Readiness::new()?;
+        let wake = Wake::new()?;
+        readiness.add(listener.as_raw_fd(), LISTENER)?;
+        readiness.add(wake.fd(), MAILBOX)?;
+        let mailbox = Mailbox::new(&wake, config.workers);
+        thread::scope(|scope| {
+            for _ in 0..config.workers {
+                if let Err(error) = thread::Builder::new().spawn_scoped(scope, || mailbox.worker(router, origin)) {
+                    mailbox.close();
+                    return Err(error);
+                }
+            }
+            let answer = serve(listener, &config, &readiness, &wake, &mailbox, &budget, stop, origin);
+            mailbox.close();
+            answer
+        })
+    }
+}
+
+fn now(origin: Instant) -> io::Result<u64> {
+    let time = Instant::try_now()?.checked_duration_since(origin).ok_or(io::ErrorKind::InvalidData)?;
+    Ok(time.as_millis().min(u128::from(u64::MAX)) as u64)
+}
+
+fn expired(start: u64, now: u64, milliseconds: u64) -> bool {
+    now.saturating_sub(start) >= milliseconds
+}
+
+struct Queue<'a> {
+    waiting: VecDeque<Work<'a>>,
+    complete: VecDeque<Completion<'a>>,
+    outstanding: usize,
+    closed: bool,
+    failed: bool,
+}
+
+/// A position is reserved in the completion queue for every waiting or
+/// executing Work. Completing never waits for space or a socket. Only the
+/// owner submits work and removes completions, so a successful can_submit
+/// remains valid until submit. Cancellation rights live with each Work.
+struct Mailbox<'a> {
+    queue: Mutex<Queue<'a>>,
+    changed: Condvar,
+    wake: &'a Wake,
+    limit: usize,
+}
+
+impl<'a> Mailbox<'a> {
+    fn new(wake: &'a Wake, workers: usize) -> Self {
+        Self { queue: Mutex::new(Queue { waiting: VecDeque::new(), complete: VecDeque::new(),
+            outstanding: 0, closed: false, failed: false }), changed: Condvar::new(),
+            wake, limit: workers + WAITING }
+    }
+
+    fn can_submit(&self) -> bool {
+        let queue = self.queue.lock().unwrap();
+        !queue.closed && !queue.failed && queue.waiting.len() < WAITING && queue.outstanding < self.limit
+    }
+
+    fn submit(&self, work: Work<'a>) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if queue.closed || queue.failed || queue.waiting.len() >= WAITING || queue.outstanding >= self.limit {
+            return false;
+        }
+        queue.outstanding += 1;
+        queue.waiting.push_back(work);
+        self.changed.notify_one();
+        true
+    }
+
+    fn take(&self) -> Option<Completion<'a>> {
+        let mut queue = self.queue.lock().unwrap();
+        let result = queue.complete.pop_front();
+        if result.is_some() { queue.outstanding -= 1; }
+        result
+    }
+
+    fn failed(&self) -> bool { self.queue.lock().unwrap().failed }
+
+    fn worker(&self, router: &Router, origin: Instant) {
+        loop {
+            let work = {
+                let mut queue = self.queue.lock().unwrap();
+                while queue.waiting.is_empty() && !queue.closed { queue = self.changed.wait(queue).unwrap(); }
+                if queue.closed { return; }
+                let Some(work) = queue.waiting.pop_front() else { return; };
+                work
+            };
+            let time = match now(origin) {
+                Ok(value) => value,
+                Err(_) => {
+                    let mut queue = self.queue.lock().unwrap();
+                    queue.outstanding -= 1;
+                    queue.failed = true;
+                    drop(queue);
+                    let _ = self.wake.ring();
+                    return;
+                }
+            };
+            let completion = work.run_at(router, time);
+            {
+                let mut queue = self.queue.lock().unwrap();
+                if queue.closed {
+                    queue.outstanding -= 1;
+                    return;
+                }
+                // Reserved positions make this impossible in a consistent
+                // queue. Fail closed rather than blocking a completed worker.
+                if queue.complete.len() >= self.limit {
+                    queue.outstanding -= 1;
+                    queue.failed = true;
+                } else {
+                    queue.complete.push_back(completion);
+                }
+            }
+            if self.wake.ring().is_err() {
+                self.queue.lock().unwrap().failed = true;
+                // The event owner's finite deadline tick observes this.
+                return;
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.closed = true;
+        let cancelled = queue.waiting.len() + queue.complete.len();
+        queue.outstanding -= cancelled;
+        queue.waiting.clear();
+        queue.complete.clear();
+        self.changed.notify_all();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Input {
+    Preface,
+    Header,
+    Payload,
+}
+
+enum PeerError {
+    Close,
+    Fatal(Fatal),
+}
+
+struct Peer<'a> {
+    socket: TcpStream,
+    session: Session<'a>,
+    input: Vec<u8>,
+    phase: Input,
+    want: usize,
+    accepted: u64,
+    activity: u64,
+    read_started: Option<u64>,
+    write_started: Option<u64>,
+    armed: bool,
+    read_interest: bool,
+    write_interest: bool,
+}
+
+impl<'a> Peer<'a> {
+    fn new(socket: TcpStream, address: SocketAddr, identity: Identity, budget: &'a BodyBudget, time: u64) -> Result<Self, Fatal> {
+        let session = Session::new(identity, budget, Some(address), time)?;
+        Ok(Self { socket, session, input: Vec::new(), phase: Input::Preface,
+            want: crate::http2_frame::PREFACE.len(), accepted: time, activity: time,
+            read_started: Some(time), write_started: None, armed: true,
+            read_interest: true, write_interest: false })
+    }
+
+    fn fd(&self) -> i32 { self.socket.as_raw_fd() }
+
+    fn read_turn(&mut self, time: u64) -> Result<(), PeerError> {
+        let mut frames = 0;
+        let mut bytes = 0;
+        let mut scratch = [0u8; 4096];
+        while self.session.can_read() && frames < TURN_FRAMES {
+            if self.input.len() == self.want {
+                match self.phase {
+                    Input::Preface => {
+                        let count = self.session.preface(&self.input).map_err(PeerError::Fatal)?;
+                        if count != Some(self.want) { return Err(PeerError::Close); }
+                        self.input.clear();
+                        self.phase = Input::Header;
+                        self.want = crate::http2_frame::HEADER_BYTES;
+                        self.read_started = None;
+                    }
+                    Input::Header => {
+                        let length = self.session.frame_length(&self.input).map_err(PeerError::Fatal)?;
+                        let Some(length) = length else { return Err(PeerError::Close); };
+                        if length < crate::http2_frame::HEADER_BYTES { return Err(PeerError::Close); }
+                        self.want = length;
+                        self.phase = Input::Payload;
+                    }
+                    Input::Payload => {
+                        self.session.receive(&self.input, time).map_err(PeerError::Fatal)?;
+                        self.input.clear();
+                        self.phase = Input::Header;
+                        self.want = crate::http2_frame::HEADER_BYTES;
+                        self.read_started = None;
+                        frames += 1;
+                    }
+                }
+                continue;
+            }
+            if bytes >= TURN_BYTES { break; }
+            let count = (self.want - self.input.len()).min(scratch.len()).min(TURN_BYTES - bytes);
+            if count == 0 { break; }
+            match readiness::receive(&self.socket, &mut scratch[..count]) {
+                Ok(0) => return Err(PeerError::Close),
+                Ok(received) => {
+                    if received > count { return Err(PeerError::Close); }
+                    if self.read_started.is_none() { self.read_started = Some(time); }
+                    self.input.extend_from_slice(&scratch[..received]);
+                    self.activity = time;
+                    bytes += received;
+                }
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => break,
+                Err(_) => return Err(PeerError::Close),
+            }
+        }
+        Ok(())
+    }
+
+    fn write_turn(&mut self, time: u64) -> Result<(), PeerError> {
+        let mut frames = 0;
+        let mut bytes = 0;
+        while frames < TURN_FRAMES && bytes < TURN_BYTES {
+            let output = self.session.output().map_err(PeerError::Fatal)?;
+            let Some(output) = output else { self.write_started = None; break; };
+            if self.write_started.is_none() { self.write_started = Some(time); }
+            let count = output.len().min(TURN_BYTES - bytes);
+            if count == 0 { return Err(PeerError::Close); }
+            match readiness::send(&self.socket, &output[..count]) {
+                Ok(0) => return Err(PeerError::Close),
+                Ok(written) => {
+                    if written > count { return Err(PeerError::Close); }
+                    self.session.wrote(written).map_err(PeerError::Fatal)?;
+                    self.activity = time;
+                    bytes += written;
+                    if !self.session.has_current_output() {
+                        frames += 1;
+                        self.write_started = None;
+                    }
+                }
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => break,
+                Err(_) => return Err(PeerError::Close),
+            }
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self, mailbox: &Mailbox<'a>, time: u64) -> Result<(), PeerError> {
+        for _ in 0..TURN_FRAMES {
+            if !self.session.has_work() { break; }
+            if mailbox.can_submit() {
+                let Some(work) = self.session.take_work_at(time) else { break; };
+                if !mailbox.submit(work) { return Err(PeerError::Close); }
+            } else {
+                self.session.refuse_ready().map_err(PeerError::Fatal)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self, time: u64) -> Result<(), PeerError> {
+        if !self.session.handshake_ready() && expired(self.accepted, time, WIRE_TIMEOUT) {
+            return Err(PeerError::Close);
+        }
+        if matches!(self.read_started, Some(start) if expired(start, time, WIRE_TIMEOUT))
+            || matches!(self.write_started, Some(start) if expired(start, time, WIRE_TIMEOUT)) {
+            return Err(PeerError::Close);
+        }
+        self.session.expire(time).map_err(PeerError::Fatal)?;
+        if self.session.is_idle() && expired(self.activity, time, IDLE_TIMEOUT) {
+            self.session.begin_drain().map_err(PeerError::Fatal)?;
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, error: PeerError) -> bool {
+        match error {
+            PeerError::Close => false,
+            PeerError::Fatal(fatal) => {
+                if !self.session.fail(fatal.0) { return false; }
+                self.input.clear();
+                self.read_started = None;
+                self.write_started = None;
+                true
+            }
+        }
+    }
+
+    /// A one-shot event transfers the slot to this owner. Only rearm when
+    /// consumed or the required interest changes; idle sockets never spin
+    /// on EPOLLOUT when they have no sendable frame.
+    fn arm(&mut self, readiness: &Readiness, token: u64, time: u64) -> io::Result<bool> {
+        if self.session.drained() { return Ok(false); }
+        let write = match self.session.output() {
+            Ok(output) => output.is_some(),
+            Err(fatal) => {
+                if !self.handle(PeerError::Fatal(fatal)) { return Ok(false); }
+                self.session.output().map_err(|_| io::ErrorKind::InvalidData)?.is_some()
+            }
+        };
+        let read = self.session.can_read();
+        if write && self.write_started.is_none() { self.write_started = Some(time); }
+        if !write { self.write_started = None; }
+        if !read && !write { return Ok(false); }
+        if !self.armed || read != self.read_interest || write != self.write_interest {
+            readiness.arm_socket(self.fd(), token, read, write)?;
+            self.armed = true;
+            self.read_interest = read;
+            self.write_interest = write;
+        }
+        Ok(true)
+    }
+}
+
+struct Slot<'a> {
+    generation: u64,
+    peer: Option<Peer<'a>>,
+}
+
+fn token(index: usize, generation: u64) -> u64 { (generation << SLOT_BITS) | index as u64 }
+
+fn retire(slot: &mut Slot<'_>) {
+    // Dropping the owned socket removes epoll registration; dropping its
+    // Session cancels queued application gates without freeing running Work.
+    slot.peer = None;
+}
+
+fn accept_peers<'a>(listener: &TcpListener, slots: &mut [Slot<'a>], readiness: &Readiness,
+    budget: &'a BodyBudget, time: u64) -> io::Result<bool> {
+    for _ in 0..ACCEPT_TURN {
+        let (socket, address) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted || crate::server::retry_accept(&error) => continue,
+            Err(error) if crate::server::is_shortage(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let Some(index) = slots.iter().position(|slot| slot.peer.is_none() && slot.generation < MAX_GENERATION) else { continue; };
+        let slot = &mut slots[index];
+        slot.generation += 1;
+        if socket.set_nonblocking(true).is_err() || socket.set_nodelay(true).is_err() { continue; }
+        let identity = Identity::new(index, slot.generation);
+        let peer = match Peer::new(socket, address, identity, budget, time) { Ok(peer) => peer, Err(_) => continue };
+        readiness.add(peer.fd(), token(index, slot.generation))?;
+        slot.peer = Some(peer);
+    }
+    Ok(true)
+}
+
+fn complete<'a>(slots: &mut [Slot<'a>], mailbox: &Mailbox<'a>, readiness: &Readiness, time: u64) -> io::Result<()> {
+    while let Some(completion) = mailbox.take() {
+        let index = completion.identity.slot();
+        let generation = completion.identity.generation();
+        if index >= slots.len() || slots[index].generation != generation { continue; }
+        let slot = &mut slots[index];
+        let keep = if let Some(peer) = &mut slot.peer {
+            let keep = match peer.session.complete_at(completion, time) {
+                Ok(()) => true,
+                Err(error) => peer.handle(PeerError::Fatal(error)),
+            };
+            keep && peer.arm(readiness, token(index, generation), time)?
+        } else { false };
+        if !keep { retire(slot); }
+    }
+    Ok(())
+}
+
+fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness, wake: &Wake,
+    mailbox: &Mailbox<'a>, budget: &'a BodyBudget, stop: &AtomicBool, origin: Instant) -> io::Result<()> {
+    let mut listener = Some(listener);
+    let mut listener_backoff = false;
+    let mut slots = Vec::new();
+    for _ in 0..config.connections { slots.push(Slot { generation: 0, peer: None }); }
+    let mut drain: Option<u64> = None;
+    let mut tick = 0;
+    loop {
+        let time = now(origin)?;
+        if mailbox.failed() { return Err(io::ErrorKind::Other.into()); }
+        if drain.is_none() && stop.load(Ordering::Acquire) {
+            if let Some(listener) = listener.take() { let _ = readiness.remove(listener.as_raw_fd()); }
+            drain = Some(time.saturating_add(config.drain_timeout.as_millis() as u64));
+            for index in 0..slots.len() {
+                let slot = &mut slots[index];
+                let generation = slot.generation;
+                let keep = if let Some(peer) = &mut slot.peer {
+                    let keep = match peer.session.begin_drain() {
+                        Ok(()) => true, Err(error) => peer.handle(PeerError::Fatal(error)),
+                    };
+                    keep && peer.arm(readiness, token(index, generation), time)?
+                } else { false };
+                if !keep { retire(slot); }
+            }
+        }
+        if matches!(drain, Some(end) if time >= end) { return Ok(()); }
+        if listener.is_none() && slots.iter().all(|slot| slot.peer.is_none()) { return Ok(()); }
+        complete(&mut slots, mailbox, readiness, time)?;
+        if time >= tick {
+            tick = time.saturating_add(TICK);
+            if listener_backoff {
+                if let Some(listener) = &listener { readiness.arm(listener.as_raw_fd(), LISTENER)?; }
+                listener_backoff = false;
+            }
+            for index in 0..slots.len() {
+                let slot = &mut slots[index];
+                let generation = slot.generation;
+                let keep = if let Some(peer) = &mut slot.peer {
+                    let keep = match peer.tick(time).and_then(|_| peer.submit(mailbox, time)) {
+                        Ok(()) => true, Err(error) => peer.handle(error),
+                    };
+                    keep && peer.arm(readiness, token(index, generation), time)?
+                } else { false };
+                if !keep { retire(slot); }
+            }
+        }
+        let Some(event) = readiness.wait_for(TICK as u32)? else { continue; };
+        let time = now(origin)?;
+        if event == LISTENER {
+            if let Some(listener) = &listener {
+                if !stop.load(Ordering::Acquire) {
+                    if accept_peers(listener, &mut slots, readiness, budget, time)? {
+                        readiness.arm(listener.as_raw_fd(), LISTENER)?;
+                    } else { listener_backoff = true; }
+                }
+            }
+        } else if event == MAILBOX {
+            wake.drain()?;
+            complete(&mut slots, mailbox, readiness, time)?;
+            readiness.arm(wake.fd(), MAILBOX)?;
+        } else {
+            let index = (event & ((1 << SLOT_BITS) - 1)) as usize;
+            let generation = event >> SLOT_BITS;
+            if index >= slots.len() || slots[index].generation != generation { continue; }
+            let slot = &mut slots[index];
+            let keep = if let Some(peer) = &mut slot.peer {
+                peer.armed = false;
+                let keep = match peer.tick(time).and_then(|_| peer.read_turn(time))
+                    .and_then(|_| peer.submit(mailbox, time)).and_then(|_| peer.write_turn(time)) {
+                    Ok(()) => true, Err(error) => peer.handle(error),
+                };
+                keep && peer.arm(readiness, token(index, generation), time)?
+            } else { false };
+            if !keep { retire(slot); }
+        }
+    }
+}
+
+#[test]
+fn http2_listener_configuration_and_generation_tokens_are_bounded() {
+    let good = Http2Config::default();
+    assert!(good.validate().is_ok());
+    assert!(Http2Config { connections: 65, workers: 4, drain_timeout: Duration::ZERO }.validate().is_err());
+    assert!(Http2Config { connections: 1, workers: 0, drain_timeout: Duration::ZERO }.validate().is_err());
+    assert!(Http2Config { connections: 1, workers: 1, drain_timeout: Duration::from_secs(61) }.validate().is_err());
+    let last = token(63, MAX_GENERATION);
+    assert_ne!(last, LISTENER);
+    assert_ne!(last, MAILBOX);
+    assert_ne!(last, crate::readiness::BELL);
+    assert_eq!(last >> SLOT_BITS, MAX_GENERATION);
+    assert_eq!(last & 63, 63);
+    assert_ne!(token(0, 1), token(0, 2));
+}

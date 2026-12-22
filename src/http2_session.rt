@@ -9,6 +9,7 @@ use crate::http2_state::{self as state, Connection, ControlBudget, DataAdmission
 use crate::{hpack, protocol, BodyReader, Request, Response, Router};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 const BODY_LIMIT: usize = 65536;
 const STREAM_BYTES: usize = 2 * BODY_LIMIT;
@@ -24,6 +25,10 @@ const ENHANCE: u32 = 11;
 const END_STREAM: u8 = 1;
 const END_HEADERS: u8 = 4;
 const ACK: u8 = 1;
+const CANCEL: u32 = 8;
+const READ_MILLIS: u64 = 5000;
+const WRITE_MILLIS: u64 = 5000;
+const CALLBACK_MILLIS: u64 = 30000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Fatal(pub(super) u32);
@@ -33,6 +38,7 @@ struct Pending<'a> {
     disposition: HeaderAdmission,
     end: bool,
     reservation: Option<Reservation<'a>>,
+    deadline: u64,
 }
 
 struct Reply<'a> {
@@ -49,13 +55,14 @@ struct Reply<'a> {
 enum Phase<'a> {
     Collect { head: RequestHead, body: Vec<u8>, reservation: Reservation<'a> },
     Ready { request: Request, reservation: Reservation<'a> },
-    Running,
+    Running(Option<Arc<Mutex<TaskGate>>>),
     Reply(Reply<'a>),
 }
 
 struct Slot<'a> {
     id: u32,
     phase: Phase<'a>,
+    deadline: u64,
 }
 
 /// Scheduler-owned slot and nonwrapping generation. The scheduler must
@@ -74,6 +81,9 @@ impl Identity {
     pub(super) fn generation(&self) -> u64 { self.generation }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskGate { Queued, Started, Cancelled }
+
 /// The reservation moves with the request to the application's bounded
 /// mailbox, then with the result back to the owner. Its drop returns the
 /// global budget even if the connection/stream is already gone.
@@ -82,9 +92,12 @@ pub(super) struct Work<'a> {
     pub(super) id: u32,
     request: Request,
     reservation: Reservation<'a>,
+    gate: Arc<Mutex<TaskGate>>,
+    deadline: u64,
 }
 
 enum WorkResult {
+    Cancelled,
     Draft(Response),
     Status(&'static [u8]),
 }
@@ -100,10 +113,19 @@ pub(super) struct Completion<'a> {
 impl<'a> Work<'a> {
     /// Called only on an application worker. The initial HTTP/2 subset
     /// supports buffered callbacks, not BodyReader-based streaming callbacks.
-    pub(super) fn run(self, router: &Router) -> Completion<'a> {
-        let Work { identity, id, mut request, reservation } = self;
+    #[cfg(test)]
+    fn run(self, router: &Router) -> Completion<'a> { self.run_at(router, 0) }
+
+    pub(super) fn run_at(self, router: &Router, now: u64) -> Completion<'a> {
+        let Work { identity, id, mut request, reservation, gate, deadline } = self;
+        let admitted = {
+            let mut gate = gate.lock().unwrap();
+            if *gate == TaskGate::Queued && now < deadline { *gate = TaskGate::Started; true }
+            else { *gate = TaskGate::Cancelled; false }
+        };
         let method = request.method().to_vec();
-        let result = if router.body_limits(&request).is_some() {
+        let result = if !admitted { WorkResult::Cancelled }
+        else if router.body_limits(&request).is_some() {
             WorkResult::Status(b"501")
         } else {
             let mut reader = BodyReader::memory(&[]);
@@ -255,6 +277,10 @@ impl<'a> Session<'a> {
         self.slots.iter().position(|entry| entry.id == id)
     }
 
+    fn cancel_gate(phase: &Phase<'a>) {
+        if let Phase::Running(Some(gate)) = phase { *gate.lock().unwrap() = TaskGate::Cancelled; }
+    }
+
     fn remove(&mut self, id: u32) {
         if let Some(index) = self.index(id) {
             if let Some(last) = self.slots.pop() {
@@ -268,6 +294,7 @@ impl<'a> Session<'a> {
     /// continuations finish. Its body and reservation can then be released.
     fn discard(&mut self, id: u32) {
         self.state.abort_stream(id);
+        if let Some(index) = self.index(id) { Self::cancel_gate(&self.slots[index].phase); }
         if self.header_lock == Some(id) {
             if let Some(index) = self.index(id) {
                 if let Phase::Reply(reply) = &mut self.slots[index].phase {
@@ -364,7 +391,7 @@ impl<'a> Session<'a> {
         match decoded.payload {
             Payload::Data(bytes) => self.data(id, header.length(), bytes, header.ends_stream()),
             Payload::Headers { fragment, .. } => self.headers(id, header.ends_stream(), header.ends_headers(), fragment, now),
-            Payload::Continuation(fragment) => self.continuation(header.ends_headers(), fragment),
+            Payload::Continuation(fragment) => self.continuation(header.ends_headers(), fragment, now),
             Payload::Settings { ack, entries } => {
                 match self.state.settings(ack, entries) {
                     Ok(()) => if ack { Ok(()) } else { self.queue(Control::SettingsAck) },
@@ -392,11 +419,11 @@ impl<'a> Session<'a> {
         let admitted = self.slots.len() < STREAM_LIMIT && reservation.hold(STREAM_BYTES);
         let disposition = self.state.begin_headers(id, remote_end, admitted, now).map_err(|error| Fatal(error.code.wire()))?;
         let reservation = if disposition == HeaderAdmission::Opened { Some(reservation) } else { None };
-        self.pending = Some(Pending { id, disposition, end: remote_end, reservation });
-        self.continuation(end_headers, fragment)
+        self.pending = Some(Pending { id, disposition, end: remote_end, reservation, deadline: now.saturating_add(READ_MILLIS) });
+        self.continuation(end_headers, fragment, now)
     }
 
-    fn continuation(&mut self, end: bool, fragment: &[u8]) -> Result<(), Fatal> {
+    fn continuation(&mut self, end: bool, fragment: &[u8], now: u64) -> Result<(), Fatal> {
         let result = self.hpack.push(fragment, end).map_err(|error| Fatal(if matches!(error, hpack::Error::Limit) { ENHANCE } else { COMPRESSION }))?;
         let Some(decoded) = result else { return Ok(()); };
         let Some(pending) = self.pending.take() else { return Err(Fatal(PROTOCOL)); };
@@ -413,7 +440,7 @@ impl<'a> Session<'a> {
                 match head {
                     Ok(head) => {
                         if self.slots.len() >= STREAM_LIMIT { return Err(Fatal(INTERNAL)); }
-                        self.slots.push(Slot { id, phase: Phase::Collect { head, body: Vec::new(), reservation } });
+                        self.slots.push(Slot { id, phase: Phase::Collect { head, body: Vec::new(), reservation }, deadline: pending.deadline });
                         if pending.end { self.ready(id)?; }
                         Ok(())
                     }
@@ -427,7 +454,7 @@ impl<'a> Session<'a> {
                         match fixed(status, self.state.peer_header_list()) {
                             Ok(output) => {
                                 if !self.state.mark_early_processed(id) { return Err(Fatal(INTERNAL)); }
-                                self.reply(id, output, Some(reservation), !pending.end)
+                                self.reply(id, output, Some(reservation), !pending.end, now)
                             },
                             Err(_) => self.reset_local(id, INTERNAL),
                         }
@@ -491,7 +518,7 @@ impl<'a> Session<'a> {
 
     fn ready(&mut self, id: u32) -> Result<(), Fatal> {
         let Some(index) = self.index(id) else { return Err(Fatal(INTERNAL)); };
-        let phase = std::mem::replace(&mut self.slots[index].phase, Phase::Running);
+        let phase = std::mem::replace(&mut self.slots[index].phase, Phase::Running(None));
         let Phase::Collect { head, body, reservation } = phase else { return Err(Fatal(INTERNAL)); };
         match head.finish(body, self.peer) {
             Ok(request) => { self.slots[index].phase = Phase::Ready { request, reservation }; Ok(()) }
@@ -501,13 +528,18 @@ impl<'a> Session<'a> {
 
     /// The scheduler calls this only after reserving bounded task and
     /// completion positions. No callback runs on the I/O owner.
-    pub(super) fn take_work(&mut self) -> Option<Work<'a>> {
+    #[cfg(test)]
+    fn take_work(&mut self) -> Option<Work<'a>> { self.take_work_at(0) }
+
+    pub(super) fn take_work_at(&mut self, now: u64) -> Option<Work<'a>> {
         if self.draining || self.fatal { return None; }
         let index = self.slots.iter().position(|slot| matches!(&slot.phase, Phase::Ready { .. }))?;
         let id = self.slots[index].id;
-        if !self.state.dispatch(id) { return None; }
-        let phase = std::mem::replace(&mut self.slots[index].phase, Phase::Running);
-        if let Phase::Ready { request, reservation } = phase { Some(Work { identity: self.identity, id, request, reservation }) } else { None }
+        if now >= self.slots[index].deadline || !self.state.dispatch(id) { return None; }
+        let gate = Arc::new(Mutex::new(TaskGate::Queued));
+        let phase = std::mem::replace(&mut self.slots[index].phase, Phase::Running(Some(gate.clone())));
+        self.slots[index].deadline = now.saturating_add(CALLBACK_MILLIS);
+        if let Phase::Ready { request, reservation } = phase { Some(Work { identity: self.identity, id, request, reservation, gate, deadline: self.slots[index].deadline }) } else { None }
     }
 
     pub(super) fn has_work(&self) -> bool {
@@ -516,13 +548,18 @@ impl<'a> Session<'a> {
 
     /// A completion for a reset or previously closed stream is dropped with
     /// its own reservation. Never deliver an obsolete callback result.
-    pub(super) fn complete(&mut self, completion: Completion<'a>) -> Result<(), Fatal> {
+    #[cfg(test)]
+    fn complete(&mut self, completion: Completion<'a>) -> Result<(), Fatal> { self.complete_at(completion, 0) }
+
+    pub(super) fn complete_at(&mut self, completion: Completion<'a>, now: u64) -> Result<(), Fatal> {
         let Completion { identity, id, method, result, reservation } = completion;
         if identity != self.identity || self.fatal || !self.state.can_publish(id) { return Ok(()); }
         let Some(index) = self.index(id) else { return Ok(()); };
-        if !matches!(&self.slots[index].phase, Phase::Running) { return Ok(()); }
+        if !matches!(&self.slots[index].phase, Phase::Running(Some(_))) { return Ok(()); }
+        if now >= self.slots[index].deadline { return self.reset_local(id, CANCEL); }
         let limit = self.state.peer_header_list();
         let response = match result {
+            WorkResult::Cancelled => return self.reset_local(id, CANCEL),
             WorkResult::Draft(draft) => match fields::response(draft, &method, BODY_LIMIT, limit) {
                 Ok(response) => Ok(response),
                 Err(fields::Error::Unsupported) => fixed(b"501", limit),
@@ -531,12 +568,12 @@ impl<'a> Session<'a> {
             WorkResult::Status(status) => fixed(status, limit),
         };
         match response {
-            Ok(response) => self.reply(id, response, Some(reservation), false),
+            Ok(response) => self.reply(id, response, Some(reservation), false, now),
             Err(_) => self.reset_local(id, INTERNAL),
         }
     }
 
-    fn reply(&mut self, id: u32, output: EncodedResponse, reservation: Option<Reservation<'a>>, reset_after: bool) -> Result<(), Fatal> {
+    fn reply(&mut self, id: u32, output: EncodedResponse, reservation: Option<Reservation<'a>>, reset_after: bool, now: u64) -> Result<(), Fatal> {
         // The literal encoder never uses a dynamic table. Send a size update
         // to zero at the start of every field block, including after a peer
         // lowers SETTINGS_HEADER_TABLE_SIZE or an earlier block was cancelled.
@@ -546,10 +583,12 @@ impl<'a> Session<'a> {
         block.extend_from_slice(&output.field_block);
         let phase = Phase::Reply(Reply { fields: block, body: output.body, header_pos: 0,
             header_done: false, body_pos: 0, reservation, reset_after, cancelled: false });
-        if let Some(index) = self.index(id) { self.slots[index].phase = phase; }
-        else {
+        if let Some(index) = self.index(id) {
+            self.slots[index].phase = phase;
+            self.slots[index].deadline = now.saturating_add(WRITE_MILLIS);
+        } else {
             if self.slots.len() >= STREAM_LIMIT { return Err(Fatal(INTERNAL)); }
-            self.slots.push(Slot { id, phase });
+            self.slots.push(Slot { id, phase, deadline: now.saturating_add(WRITE_MILLIS) });
         }
         Ok(())
     }
@@ -742,6 +781,48 @@ impl<'a> Session<'a> {
         self.draining && self.slots.is_empty() && self.current.is_none() && self.controls.is_empty()
     }
 
+    /// The scheduler refuses a complete request if it cannot reserve a task
+    /// and matching completion mailbox position. It was never dispatched.
+    pub(super) fn refuse_ready(&mut self) -> Result<(), Fatal> {
+        if let Some(index) = self.slots.iter().position(|slot| matches!(&slot.phase, Phase::Ready { .. })) {
+            self.reset_local(self.slots[index].id, REFUSED)?;
+        }
+        Ok(())
+    }
+
+    /// Enforce absolute deadlines rather than extending them on every byte.
+    /// The transport separately bounds partial wire frames and initial
+    /// preface/SETTINGS. A partial outgoing frame cannot be interrupted.
+    pub(super) fn expire(&mut self, now: u64) -> Result<(), Fatal> {
+        if self.fatal { return Ok(()); }
+        if matches!(&self.pending, Some(pending) if now >= pending.deadline) {
+            return Err(Fatal(CANCEL));
+        }
+        let mut expired = Vec::new();
+        for slot in &self.slots { if now >= slot.deadline { expired.push(slot.id); } }
+        for id in expired {
+            if self.header_lock == Some(id)
+                || matches!(&self.current, Some(current) if current.offset != 0
+                    && matches!(current.sent, Sent::Data { id: current_id, .. } if current_id == id)) {
+                return Err(Fatal(CANCEL));
+            }
+            self.reset_local(id, CANCEL)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn handshake_ready(&self) -> bool {
+        self.preface && self.settings_sent && self.state.settings_ready()
+    }
+
+    pub(super) fn is_idle(&self) -> bool {
+        self.slots.is_empty() && self.pending.is_none() && self.controls.is_empty() && self.current.is_none()
+    }
+
+    pub(super) fn has_current_output(&self) -> bool { self.current.is_some() }
+
+    pub(super) fn can_read(&self) -> bool { !self.fatal }
+
     /// Connection errors terminate. The owner may send a bounded GOAWAY only
     /// if no partial frame or exclusive header block would be interrupted and
     /// the initial server SETTINGS has already been sent; otherwise close.
@@ -754,10 +835,17 @@ impl<'a> Session<'a> {
         self.current = None;
         self.controls.clear();
         self.control_budget = ControlBudget::new();
+        for slot in &self.slots { Self::cancel_gate(&slot.phase); }
         self.slots.clear();
         self.pending = None;
         let last = self.state.begin_drain();
         self.queue(Control::Goaway(last, code)).is_ok()
+    }
+}
+
+impl<'a> Drop for Session<'a> {
+    fn drop(&mut self) {
+        for slot in &self.slots { Self::cancel_gate(&slot.phase); }
     }
 }
 
@@ -1188,4 +1276,44 @@ fn unsupported_producer_is_discarded_on_worker_before_completion() {
     session.complete(completion).unwrap();
     assert_eq!(parsed_status(&take_wire(&mut session).unwrap()), b"501");
     assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn queued_work_cancelled_or_expired_before_callback_never_invokes_handler() {
+    fn forbidden(_: &Request) -> Result<Response, crate::RequestError> { panic!("cancelled callback invoked") }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"GET", b"/", forbidden, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work_at(0).unwrap();
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 1).unwrap();
+    let completion = work.run_at(&router, 2);
+    assert!(matches!(&completion.result, WorkResult::Cancelled));
+    session.complete_at(completion, 2).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &request_block(b"GET", &[])), 3).unwrap();
+    let work = session.take_work_at(3).unwrap();
+    let completion = work.run_at(&router, 30003);
+    assert!(matches!(&completion.result, WorkResult::Cancelled));
+    session.complete_at(completion, 30003).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn absolute_stream_deadline_does_not_extend_on_data_progress() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS, 1, &request_block(b"POST", &[])), 1).unwrap();
+    session.receive(&client(Kind::Data, 0, 1, b"x"), 4999).unwrap();
+    session.expire(5000).unwrap();
+    assert_eq!(budget.left(), 0);
+    session.expire(5001).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+    let mut saw_reset = false;
+    while let Some(wire) = take_wire(&mut session) {
+        if kind(&wire) == Kind::Reset { saw_reset = true; break; }
+    }
+    assert!(saw_reset);
 }
