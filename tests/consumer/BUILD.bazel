@@ -200,6 +200,14 @@ program_test(
 )
 
 program_test(
+    name = "record_example",
+    root = "record_example.rt",
+    srcs = ["record_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
     name = "request_id_example",
     root = "request_id_example.rt",
     srcs = ["request_id_example.rt"],

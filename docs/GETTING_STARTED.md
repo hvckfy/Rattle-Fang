@@ -81,7 +81,20 @@ Each call handles one request, ignores bytes after it, and always closes the exc
 
 The [label preview example](../tests/consumer/label_preview.rt) registers `POST /labels/preview`. Send a JSON string with `Content-Type: application/json`. The handler calls `request.json()?.decode_string()` and accepts labels from 1 through 16 decoded UTF-8 bytes. For example, `"A\u0022B"` becomes the three-byte label `A"B`; `Response::json_string` returns `"A\"B"` on the wire. The constructor limits the encoded body, quotes and escapes included, to 65,536 bytes.
 
-Malformed input, a non-string root, the wrong media type, and an invalid label all receive the same application-defined 400 with body `"invalid label"`. Fang does not bind fields or validate a schema. A declared body above the transport cap receives 413 before the handler runs. The hosted consumer target is `//:label_preview_test`.
+Malformed input, a non-string root, the wrong media type, and an invalid label all receive the same application-defined 400 with body `"invalid label"`. A declared body above the transport cap receives 413 before the handler runs. The hosted consumer target is `//:label_preview_test`.
+
+## Update a typed JSON record
+
+The [task example](../tests/consumer/record_example.rt) updates a record with `PUT /tasks/:id` and reads it back with `GET`. Name each field once to decode it, and check application rules before changing state:
+
+```rattle
+let object = request.json_object()?;
+let title = object.string("title")?;
+let priority = object.integer("priority")?;
+if priority < 0 || priority > 100 { return Err(JsonRecordError::Invalid("priority")); }
+```
+
+`JsonRecordError::response()` turns a failure into a 400 or 422 with a body such as `{"error":"missing","field":"title"}`. Build a reply with `JsonWriter` and pass it to `Response::json`. The [record contract](DESIGN.md#typed-json-record-contract) lists field types, limits and errors. The hosted consumer target is `//:record_example_test`.
 
 ## Opt in to `nosniff`
 

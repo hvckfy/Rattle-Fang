@@ -3,7 +3,7 @@ mod multipart;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
-use crate::{hex, ApplicationError, JsonError, JsonText, RequestError, BODY_LIMIT};
+use crate::{hex, ApplicationError, JsonError, JsonObject, JsonRecordError, JsonText, RequestError, BODY_LIMIT};
 
 pub(super) const LINE_LIMIT: usize = 2048;
 const HEAD_LIMIT: usize = 8192;
@@ -88,6 +88,11 @@ impl Request {
     pub fn json(&self) -> Result<JsonText<'_>, JsonError> {
         if !self.has_media_type(b"application/json") { return Err(JsonError::MediaType); }
         JsonText::parse(self.body())
+    }
+
+    /// Validate the body like `json`, then read its root object field by field.
+    pub fn json_object(&self) -> Result<JsonObject<'_>, JsonRecordError> {
+        Ok(JsonObject::new(self.json().map_err(|_| JsonRecordError::Document)?))
     }
 
     fn has_media_type(&self, expected: &[u8]) -> bool {
