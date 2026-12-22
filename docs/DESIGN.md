@@ -469,6 +469,10 @@ Use socket tests for streaming bodies, peer behavior, timing and deadlines, pers
 
 The [getting-started guide](GETTING_STARTED.md) uses a one-shot loopback example from a separate consumer module. The proof-enabled [consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50560839371/job/156010804541) executes the example and checks the exact response. The guide documents the verified setup and one-shot limitations; the API is not stable.
 
+## Owned HTTP continuations (experimental)
+
+The fixed concurrent server offers opt-in `Response::defer_after` and `Response::defer_readable`, parking an owned bounded response on an actual one-shot timer or readable TCP descriptor and releasing its worker until readiness. Admission shares the WebSocket parking allowance; expired/stopped pending drafts are dropped and generation-tagged registrations prevent stale wakeups. The [contract and matched verification](ASYNC_HANDLERS.md) document limits, nonblocking owned TCP requirements and one-shot callbacks. Serial, adaptive and buffered HTTPS paths do not support deferred responses. This is not a general Future executor, async database driver or hard cancellation guarantee for an active callback.
+
 ## Optional package boundaries
 
 The default Fang target has no dependency on the independent [Redis/Valkey](../packages/fang-redis/README.md), [PostgreSQL](../packages/fang-postgres/README.md), or [NATS/JetStream](../packages/fang-nats/README.md) modules. Their public APIs are bounded synchronous clients, not general asynchronous HTTP handlers. Optional authenticated transports use the separately versioned [OpenSSL adapter](../packages/fang-tls-openssl/README.md) and explicit foreign assumptions. The [buffered HTTPS pilot](../packages/fang-https-openssl/README.md) is a separate serving module. It does not add TLS, persistent HTTPS, HTTP/2, WSS or streaming capabilities to native Fang. See [status](STATUS.md#verified-current-features-on-master) and each package for exact verified scope.

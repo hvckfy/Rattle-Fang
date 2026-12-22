@@ -15,6 +15,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
 | [Design direction](DESIGN.md) | Current unstable API reference, implemented features, limits, and non-goals. |
+| [Owned HTTP continuations](ASYNC_HANDLERS.md) | Experimental timer and readable-socket continuation contract and pinned runtime inventory. |
 | [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Planned transport, stream ownership, resource limits and implementation gates. |
 | [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | Verified buffered HTTPS pilot, transport choices, ownership and remaining security gates. |
 | [URL-encoded form input](FORM_INPUT.md) | Implemented URL-encoded form-body decoding, limits and failure cases. |

@@ -2,6 +2,8 @@
 
 Start with the [README application](../README.md#quick-start). Its `get` handler returns UTF-8 text with a trailing newline; `run()` listens on IPv4 loopback port 8080 until the process exits or the server loop fails. The application serves connections one at a time. An idle persistent client can occupy the server until its idle timeout. For bounded concurrent serving and cooperative shutdown, use `app.run_concurrent_on(address, &stop, limits)`. To change limits, timeouts or the number of requests per connection, call `app.configure(config)` and `app.set_requests_per_connection(count)` first. For a free port or a stop flag with serial serving, use `app.bind(address)?`: it returns the bound application with `local_addr()`, `run(&stop)` and `run_concurrent(&stop, limits)`. The [configuration example](../tests/consumer/app_config_example.rt) shows all of them.
 
+For a bounded opt-in deferred response in the fixed concurrent server, see [owned HTTP continuations](ASYNC_HANDLERS.md). The timer or owned readable-socket wait releases its worker; the continuation must execute synchronously when resumed and cannot be arbitrarily preempted. The serial quickstart, adaptive serving and buffered HTTPS use their existing synchronous contracts.
+
 ## Installation
 
 The published [v0.1.0 release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) provides a source archive and separate SHA-256 manifest, not a compiler or executable. No registry entry is confirmed. This guide describes the default branch, including features added after the release. Use Bazel's `local_path_override` to resolve the chosen Fang source checkout; see the [consumer module](../tests/consumer/MODULE.bazel) and [pinned Rattle toolchain requirements](STATUS.md#rattle-baseline).

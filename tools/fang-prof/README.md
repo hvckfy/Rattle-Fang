@@ -31,7 +31,7 @@ The separate Bazel module `fang_prof` exposes a `Meter` for one fixed applicatio
 
 Use [fixture.rt](fixture.rt) as the exact consumer example. The fixture selects distinct baseline and instrumented callbacks during route registration, so the baseline takes no meter, sampling branch, lock or timing call on its request path. It times a fixed waiting handler, a CPU-intensive handler and a handler that constructs a bounded response buffer. Export aggregate totals after the server ends. Do not send raw user data or dynamically generated labels to a profile collector.
 
-Handler duration includes synchronous waiting in that operation, and buffer size is supplied by the code. Process CPU and elapsed handler time are distinct quantities. The standalone observer cannot infer internal stages from aggregate process counters.
+Handler duration includes synchronous waiting in that operation, and buffer size is supplied by the code. For [owned HTTP continuations](../../docs/ASYNC_HANDLERS.md), the existing handler span covers the initial application call, not the later resumed callback; process totals still include both. Process CPU and elapsed handler time are distinct quantities. The standalone observer cannot infer internal stages from aggregate process counters.
 
 ## Isolated core instrumentation
 

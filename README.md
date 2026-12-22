@@ -12,6 +12,7 @@ The descriptions below cover the current default branch. The published `v0.1.0` 
 - Owned `App`, exact and compiled method/path routing, raw path captures, nested groups, synchronous scoped middleware, request-local typed values, configurable application errors and response policies.
 - Headers, query parameters, cookies, URL-encoded and multipart input, typed text/integer/Boolean input, bounded JSON text, nested JSON objects and arrays, JSON writers, response metadata, in-memory attachments and HTML text escaping.
 - Configurable serial or bounded concurrent serving, cooperative stop, fixed or [adaptive workers](docs/DESIGN.md#adaptive-worker-pool), parked idle connections, route-specific body reading, chunked response streams and server-sent events.
+- Opt-in [owned HTTP continuations](docs/ASYNC_HANDLERS.md) park a response on a one-shot timer or owned readable TCP stream without retaining a worker in the fixed concurrent server. Serial/adaptive serving and buffered HTTPS do not support deferred drafts; this is not a general Future executor or asynchronous DB driver.
 - Explicit concurrent [WebSocket sessions](docs/DESIGN.md#websocket-upgrades) with bounded frames/messages, origin policy, admission and backpressure; idle sessions are parked. Selected independent Autobahn conformance checks passed.
 - Opt-in CORS, request IDs, `nosniff`, Referrer-Policy and trusted proxy client-address handling. These are not authentication, sessions or a complete security policy.
 - Separate [optional buffered HTTPS pilot](packages/fang-https-openssl/README.md) with one HTTP/1 exchange per TLS connection. No TLS dependency is added to ordinary Fang; reusable HTTPS, WSS, HTTP/2/3 and general asynchronous callbacks are not current core capabilities.
@@ -30,7 +31,7 @@ The independent experimental modules below are available from the default-branch
 
 ## Performance
 
-[Fang, Gin, Axum and Keratine comparisons](docs/benchmarks.md) cover matched HTTP loopback workloads and specialized diagnostics, including [asynchronous-wait comparisons](docs/benchmarks.md#blocking-and-asynchronous-waiting-comparison), [CPU affinity](docs/benchmarks.md#two-cpus-each-for-server-and-client) and memory. [WebSocket diagnostics](benchmarks/websocket/README.md) are separate. Results are linked to exact revisions/runs; shared runners, client contention and different scheduling/resource policies limit general conclusions. These are not claims of universal performance superiority.
+[Fang, Gin, Axum and Keratine comparisons](docs/benchmarks.md) cover matched HTTP loopback workloads and specialized diagnostics, including [blocking and owned-continuation waiting comparisons](docs/ASYNC_HANDLERS.md#hosted-evaluation-results), [CPU affinity](docs/benchmarks.md#two-cpus-each-for-server-and-client) and memory. [WebSocket diagnostics](benchmarks/websocket/README.md) are separate. Results are linked to exact revisions/runs; shared runners, client contention and different scheduling/resource policies limit general conclusions. These are not claims of universal performance superiority.
 
 ## Quick start
 
