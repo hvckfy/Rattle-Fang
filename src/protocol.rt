@@ -7,7 +7,8 @@ use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonOb
     RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::{BodyReader, MAX_STREAM_LIMIT};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::time::Duration;
 
 pub(super) const LINE_LIMIT: usize = 2048;
 const HEAD_LIMIT: usize = 8192;
@@ -333,6 +334,7 @@ pub struct Response {
     body: Vec<u8>,
     pub(super) producer: Option<Producer>,
     pub(super) upgrade: Option<crate::websocket::UpgradeDraft>,
+    pub(super) deferred: Option<Box<crate::suspend::Plan>>,
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     header_bytes: usize,
 }
@@ -352,6 +354,29 @@ impl Response {
         response.upgrade = Some(crate::websocket::UpgradeDraft {
             origin: expected_origin.map(|origin| origin.to_vec()), handler: Box::new(handler),
         });
+        Ok(response)
+    }
+
+    /// Suspend a fixed-concurrent HTTP connection until a relative Linux timer
+    /// reports. The continuation runs once on a worker and supplies the body.
+    /// No worker waits for the timer. Delay must be nonzero and at most 60 s.
+    pub fn defer_after<F>(delay: Duration, resume: F) -> Result<Self, ApplicationError>
+    where F: FnOnce() -> Result<Vec<u8>, ApplicationError> + Send + Sync + 'static {
+        if !crate::suspend::valid_wait(delay) { return Err(ApplicationError::Internal); }
+        let mut response = Self::empty_headers(b"200 OK", Vec::new());
+        response.deferred = Some(Box::new(crate::suspend::Plan::After(delay, Box::new(resume))));
+        Ok(response)
+    }
+
+    /// Suspend until the owned TCP socket reports readability or its deadline
+    /// expires. The continuation receives that nonblocking socket and supplies
+    /// the body; it must handle EOF, WouldBlock, or errors without blocking.
+    /// This does not connect a socket or provide a general asynchronous runtime.
+    pub fn defer_readable<F>(stream: TcpStream, timeout: Duration, resume: F) -> Result<Self, ApplicationError>
+    where F: FnOnce(TcpStream) -> Result<Vec<u8>, ApplicationError> + Send + Sync + 'static {
+        if !crate::suspend::valid_wait(timeout) { return Err(ApplicationError::Internal); }
+        let mut response = Self::empty_headers(b"200 OK", Vec::new());
+        response.deferred = Some(Box::new(crate::suspend::Plan::Readable(stream, timeout, Box::new(resume))));
         Ok(response)
     }
 
@@ -404,7 +429,7 @@ impl Response {
     /// Replace the body without changing status or headers. On rejection the draft is unchanged.
     /// Existing metadata, including a JSON content type, is not revalidated.
     pub fn set_body(&mut self, body: Vec<u8>) -> Result<(), RequestError> {
-        if self.upgrade.is_some() || body.len() > MAX_BODY_LIMIT || (self.reason == NO_CONTENT && !body.is_empty()) {
+        if self.upgrade.is_some() || self.deferred.is_some() || body.len() > MAX_BODY_LIMIT || (self.reason == NO_CONTENT && !body.is_empty()) {
             return Err("invalid response body");
         }
         self.body = body;
@@ -419,7 +444,7 @@ impl Response {
     }
 
     pub(super) fn valid_policy_draft(&self, stock: &Self, limit: usize) -> bool {
-        self.upgrade.is_none() && self.reason == stock.reason && self.body.len() <= limit && self.allow() == stock.allow()
+        self.upgrade.is_none() && self.deferred.is_none() && self.reason == stock.reason && self.body.len() <= limit && self.allow() == stock.allow()
     }
 
     // All field insertion paths reject duplicate Allow, ignoring case.
@@ -474,7 +499,7 @@ impl Response {
     }
 
     fn empty_headers(reason: &'static [u8], body: Vec<u8>) -> Self {
-        Self { reason, body, producer: None, upgrade: None, headers: Vec::new(), header_bytes: 0 }
+        Self { reason, body, producer: None, upgrade: None, deferred: None, headers: Vec::new(), header_bytes: 0 }
     }
 
     pub(super) fn method_not_allowed(allow: Vec<u8>) -> Self {
