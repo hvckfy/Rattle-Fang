@@ -214,6 +214,23 @@ impl Connection {
 
     pub(super) fn active(&self) -> usize { self.streams.len() }
 
+    #[cfg(test)]
+    pub(super) fn receive_available(&self) -> i64 { self.receive_window }
+
+    pub(super) fn has_stream(&self, id: u32) -> bool { self.index(id).is_some() }
+
+    pub(super) fn is_idle(&self, id: u32) -> bool { self.idle(id) }
+
+    /// Maximum nonempty DATA payload currently selectable on this stream,
+    /// without reserving or mutating either flow-control window.
+    pub(super) fn send_allowance(&self, id: u32, limit: usize) -> usize {
+        if self.selected.is_some() || self.send_window <= 0 { return 0; }
+        let Some(index) = self.index(id) else { return 0; };
+        let entry = &self.streams[index];
+        if !entry.headers || entry.local_end || entry.send_window <= 0 { return 0; }
+        limit.min(self.max_send_frame()).min(self.send_window as usize).min(entry.send_window as usize)
+    }
+
     pub(super) fn max_send_frame(&self) -> usize { self.peer_frame.min(MAX_FRAME) }
 
     pub(super) fn peer_header_list(&self) -> Option<u32> { self.peer_header_list }
