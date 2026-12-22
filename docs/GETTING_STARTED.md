@@ -1,6 +1,6 @@
 # Serve a health endpoint
 
-Start with the [README application](../README.md#quick-start). Its `get` handler returns UTF-8 text with a trailing newline; `run()` listens on IPv4 loopback port 8080 until the process exits or the server loop fails. The application serves connections one at a time. An idle persistent client can occupy the server until its idle timeout. For bounded concurrent serving and cooperative shutdown, use `app.run_concurrent_on(address, &stop, limits)`. For serial serving with a stop flag, bind a `Server` yourself and pass `app.into_router()?` to `run_with_router`.
+Start with the [README application](../README.md#quick-start). Its `get` handler returns UTF-8 text with a trailing newline; `run()` listens on IPv4 loopback port 8080 until the process exits or the server loop fails. The application serves connections one at a time. An idle persistent client can occupy the server until its idle timeout. For bounded concurrent serving and cooperative shutdown, use `app.run_concurrent_on(address, &stop, limits)`. To change limits, timeouts or the number of requests per connection, call `app.configure(config)` and `app.set_requests_per_connection(count)` first. For a free port or a stop flag with serial serving, use `app.bind(address)?`: it returns the bound application with `local_addr()`, `run(&stop)` and `run_concurrent(&stop, limits)`. The [configuration example](../tests/consumer/app_config_example.rt) shows all of them.
 
 ## Installation
 

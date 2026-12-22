@@ -26,7 +26,7 @@ mod stream_tests;
 mod text_input;
 mod trusted_proxies;
 
-pub use crate::app::App;
+pub use crate::app::{App, BoundApp};
 pub use crate::body_reader::{BodyError, BodyLimits, BodyReader};
 pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
 pub use crate::cors::Cors;
