@@ -1,0 +1,77 @@
+name: Tail trace
+
+on:
+  push:
+    branches: [chore/192-tail-trace]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+      REVISIONS: >-
+        d0b6e36d437884e47602ddb54ce0e61d46b27943
+        cfa98d2f26c5204de315f9a335f2eea02c15848d
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: benchmarks/gin/go.mod
+          cache: false
+      - name: Check the probes with Gin before the long build
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -qq -y bpftrace > /dev/null
+          bpftrace --version; uname -r; grep -m1 'model name' /proc/cpuinfo
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          mkdir -p "$RUNNER_TEMP/bin"
+          go build -trimpath -o "$RUNNER_TEMP/client" benchmarks/client/main.go
+          (cd benchmarks/gin && go build -mod=readonly -trimpath -o "$RUNNER_TEMP/bin/gin" .)
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" REPETITIONS=1 \
+            python3 -I .github/side/tail_checks.py .github/side/stages.bt "$RUNNER_TEMP/client" \
+            "gin=$RUNNER_TEMP/bin/gin"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse the restored proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the servers
+        run: |
+          tree="$RUNNER_TEMP/revision"
+          git worktree add --detach "$tree" HEAD
+          read -ra revisions <<< "$REVISIONS"
+          for revision in "${revisions[@]}"; do
+            git fetch --depth=1 origin "$revision"
+            git -C "$tree" checkout --force --detach "$revision"
+            (
+              cd "$tree/benchmarks"
+              bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+                --sandbox_default_allow_network=false //:fang_server
+              install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/$revision"
+            )
+          done
+      - name: Trace new connections in a separate network namespace
+        run: |
+          read -ra revisions <<< "$REVISIONS"
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" \
+            python3 -I .github/side/tail_checks.py .github/side/stages.bt "$RUNNER_TEMP/client" \
+            "before=$RUNNER_TEMP/bin/${revisions[0]}" "after=$RUNNER_TEMP/bin/${revisions[1]}" "gin=$RUNNER_TEMP/bin/gin"

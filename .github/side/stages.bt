@@ -1,0 +1,59 @@
+// Where new loopback connections spend their time. $1 is the server port.
+// est: the handshake ends. req: the request arrives. acc: accept returns.
+// snt: the server sends the response. The client then reads it.
+tracepoint:sock:inet_sock_set_state
+/args->sport == $1 && args->newstate == 1/
+{ @est[(uint64)args->skaddr] = nsecs; }
+
+kprobe:sock_def_readable
+/@est[arg0] && !@req[arg0]/
+{ @req[arg0] = nsecs; @arrived++; @place[arg0] = @arrived; }
+
+kretprobe:inet_csk_accept
+/@est[retval]/
+{ @acc[retval] = nsecs; }
+
+kprobe:tcp_sendmsg
+/@req[arg0] && @acc[arg0]/
+{
+  $sk = (struct sock *)arg0;
+  $port = bswap($sk->__sk_common.skc_dport);
+  $from = @acc[arg0] > @req[arg0] ? @acc[arg0] : @req[arg0];
+  @snt[$port] = nsecs;
+  @begin[$port] = @est[arg0];
+  @dial[$port] = @req[arg0] - @est[arg0];
+  @queue[$port] = $from - @req[arg0];
+  @serve[$port] = nsecs - $from;
+  @answered++;
+  $gap = (int64)@answered - (int64)@place[arg0];
+  @overtaken = hist($gap > 0 ? $gap : 0);
+  delete(@est[arg0]); delete(@req[arg0]); delete(@acc[arg0]); delete(@place[arg0]);
+}
+
+kprobe:tcp_recvmsg
+{
+  $sk = (struct sock *)arg0;
+  if (bswap($sk->__sk_common.skc_dport) == $1) { @reader[tid] = $sk->__sk_common.skc_num; }
+}
+
+kretprobe:tcp_recvmsg
+/@reader[tid]/
+{
+  $port = @reader[tid];
+  delete(@reader[tid]);
+  if ((int32)retval > 0 && @snt[$port]) {
+    $total = (nsecs - @begin[$port]) / 250000;
+    @requests[$total] = count();
+    @dial_ns[$total] = sum(@dial[$port]);
+    @queue_ns[$total] = sum(@queue[$port]);
+    @serve_ns[$total] = sum(@serve[$port]);
+    @read_ns[$total] = sum(nsecs - @snt[$port]);
+    @server_side[(@queue[$port] + @serve[$port]) / 250000] = count();
+    delete(@snt[$port]); delete(@begin[$port]); delete(@dial[$port]); delete(@queue[$port]); delete(@serve[$port]);
+  }
+}
+
+END {
+  clear(@est); clear(@req); clear(@acc); clear(@place); clear(@snt); clear(@begin);
+  clear(@dial); clear(@queue); clear(@serve); clear(@reader); clear(@arrived); clear(@answered);
+}
