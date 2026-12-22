@@ -46,3 +46,13 @@ server-poll_one-poll-answer-requires-clause-buffer_1 _ = refl
 pub server-poll_one-poll-answer-requires-clause-buffer_1_form {𝓁} :
     needs.server-poll_one-poll-answer-requires-clause-buffer_1_form-goal {𝓁}
 server-poll_one-poll-answer-requires-clause-buffer_1_form _ = next_entry no_entries
+
+-- Linux timerfd_settime consumes and returns fixed-size x86-64 itimerspecs.
+-- The input is a literal of 32 bytes and the output is a zeroed 32-byte array.
+pub suspend-timer-timerfd_settime-requires-clause-bytes_3 {𝓁} :
+    needs.suspend-timer-timerfd_settime-requires-clause-bytes_3-goal {𝓁}
+suspend-timer-timerfd_settime-requires-clause-bytes_3 _ = refl
+
+pub suspend-timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
+    needs.suspend-timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
+suspend-timer-timerfd_settime-requires-clause-buffer_4 _ = refl

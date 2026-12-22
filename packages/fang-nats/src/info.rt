@@ -242,3 +242,116 @@ fn metadata_limits() {
     assert!(parse_info(b"{\"unknown\":[1,]}").is_err());
     assert!(parse_info(b"{}{}").is_err());
 }
+
+fn consumer_config(json: &mut Json<'_>, expected: &[u8]) -> Result<(), Error> {
+    json.count()?;
+    json.take(b'{')?;
+    let mut durable = false;
+    let mut ack = false;
+    let mut deliver = false;
+    let mut group = false;
+    if json.next()? != b'}' {
+        loop {
+            let (start,end) = json.string(true)?;
+            json.take(b':')?;
+            match &json.bytes[start..end] {
+                b"durable_name" => {
+                    if durable { return Err(Error::Protocol); }
+                    json.count()?;
+                    let (a,b) = json.string(true)?;
+                    if &json.bytes[a..b] != expected { return Err(Error::Protocol); }
+                    durable = true;
+                }
+                b"ack_policy" => {
+                    if ack { return Err(Error::Protocol); }
+                    json.count()?;
+                    let (a,b) = json.string(true)?;
+                    if &json.bytes[a..b] != b"explicit" { return Err(Error::UnsupportedEndpoint); }
+                    ack = true;
+                }
+                b"deliver_subject" => {
+                    if deliver { return Err(Error::Protocol); }
+                    json.count()?;
+                    let (a,b) = json.string(true)?;
+                    if a != b { return Err(Error::UnsupportedEndpoint); }
+                    deliver = true;
+                }
+                b"deliver_group" => {
+                    if group { return Err(Error::Protocol); }
+                    json.count()?;
+                    let (a,b) = json.string(true)?;
+                    if a != b { return Err(Error::UnsupportedEndpoint); }
+                    group = true;
+                }
+                _ => json.skip(2)?,
+            }
+            if json.next()? == b'}' { break; }
+            json.take(b',')?;
+        }
+    }
+    json.take(b'}')?;
+    if !durable || !ack { return Err(Error::Protocol); }
+    Ok(())
+}
+
+pub(crate) fn validate_consumer(bytes: &[u8], stream: &[u8], consumer: &[u8]) -> Result<(), Error> {
+    if bytes.len() > MAX_LINE_BYTES { return Err(Error::Limit); }
+    let mut json = Json { bytes, pos: 0, values: 1 };
+    let mut kind = false;
+    let mut stream_found = false;
+    let mut name = false;
+    let mut config = false;
+    json.take(b'{')?;
+    if json.next()? != b'}' {
+        loop {
+            let (start,end) = json.string(true)?;
+            json.take(b':')?;
+            match &bytes[start..end] {
+                b"error" => return Err(Error::Server),
+                b"type" => {
+                    if kind { return Err(Error::Protocol); }
+                    json.count()?;
+                    let (a,b) = json.string(true)?;
+                    if &bytes[a..b] != b"io.nats.jetstream.api.v1.consumer_info_response" { return Err(Error::Protocol); }
+                    kind = true;
+                }
+                b"stream_name" => {
+                    if stream_found { return Err(Error::Protocol); }
+                    json.count()?;
+                    let (a,b) = json.string(true)?;
+                    if &bytes[a..b] != stream { return Err(Error::Protocol); }
+                    stream_found = true;
+                }
+                b"name" => {
+                    if name { return Err(Error::Protocol); }
+                    json.count()?;
+                    let (a,b) = json.string(true)?;
+                    if &bytes[a..b] != consumer { return Err(Error::Protocol); }
+                    name = true;
+                }
+                b"config" => {
+                    if config { return Err(Error::Protocol); }
+                    consumer_config(&mut json, consumer)?;
+                    config = true;
+                }
+                _ => json.skip(1)?,
+            }
+            if json.next()? == b'}' { break; }
+            json.take(b',')?;
+        }
+    }
+    json.take(b'}')?;
+    json.ws();
+    if json.pos != bytes.len() || !kind || !stream_found || !name || !config { return Err(Error::Protocol); }
+    Ok(())
+}
+
+#[test]
+fn durable_config_requires_explicit_pull_ack() {
+    let good = b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}";
+    assert!(validate_consumer(good, b"orders", b"worker").is_ok());
+    assert!(validate_consumer(good, b"orders", b"other").is_err());
+    assert!(validate_consumer(b"{\"error\":{\"code\":404}}", b"orders", b"worker").is_err());
+    assert!(validate_consumer(b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"all\"}}", b"orders", b"worker").is_err());
+    assert!(validate_consumer(b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\",\"deliver_subject\":\"push\"}}", b"orders", b"worker").is_err());
+}
