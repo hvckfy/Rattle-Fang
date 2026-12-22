@@ -25,7 +25,7 @@ const TURN_MICROS: u64 = 100;
 /// Workers that wait for reports at the same time. Every report wakes a waiting
 /// worker, although a busy one could often take it a moment later. With one
 /// watcher, every report on a quiet server would also need a handover.
-const WATCHERS: usize = 2;
+const WATCHERS: usize = 1;
 
 struct Connection {
     stream: TcpStream,
