@@ -29,18 +29,18 @@ fn io_error(error: io::Error) -> Error {
 
 /// A single deadline covers all partial reads/writes; a peer cannot extend it
 /// indefinitely by delivering one byte before each socket timeout.
-struct Deadline {
+pub(crate) struct Deadline {
     start: Instant,
     timeout: Duration,
 }
 
 impl Deadline {
-    fn new(timeout: Duration) -> Result<Self, Error> {
+    pub(crate) fn new(timeout: Duration) -> Result<Self, Error> {
         if timeout == Duration::ZERO || timeout > MAX_OPERATION { return Err(Error::InvalidInput); }
         Ok(Self { start: Instant::now(), timeout })
     }
 
-    fn remaining(&self) -> Result<Duration, Error> {
+    pub(crate) fn remaining(&self) -> Result<Duration, Error> {
         let spent = self.start.elapsed();
         if spent >= self.timeout { return Err(Error::Timeout); }
         Ok(self.timeout - spent)
@@ -132,6 +132,8 @@ impl Connection {
         }
         Err(Error::Limit)
     }
+
+    pub(crate) fn set_default_timeout(&mut self, timeout: Duration) { self.timeout = timeout; }
 
     /// The last ReadyForQuery state, or None after a fatal/protocol/transport failure.
     pub fn transaction_status(&self) -> Option<TransactionStatus> {

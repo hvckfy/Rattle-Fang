@@ -1,0 +1,147 @@
+use crate::{connection::Deadline, wire, Connection, Error, TransactionStatus};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+pub const MAX_CONNECTIONS: usize = 32;
+
+struct State {
+    // Includes idle sessions, outstanding leases and reserved connection attempts.
+    live: usize,
+    idle: Vec<Connection>,
+}
+
+/// A bounded, lazy synchronous pool. Only the explicit loopback development
+/// transport is available at present; no credentials are stored.
+pub struct Pool {
+    port: u16,
+    user: String,
+    database: String,
+    capacity: usize,
+    operation_timeout: Duration,
+    state: Mutex<State>,
+    room: Condvar,
+}
+
+impl Pool {
+    /// Configure up to MAX_CONNECTIONS slots. A slot opens its socket lazily on
+    /// checkout, with a deadline shared by admission and connection startup.
+    pub fn loopback_trust(port: u16, user: &str, database: &str, capacity: usize, operation_timeout: Duration)
+        -> Result<Self, Error> {
+        if port == 0 || capacity == 0 || capacity > MAX_CONNECTIONS { return Err(Error::InvalidInput); }
+        wire::startup(user, database)?;
+        Deadline::new(operation_timeout)?;
+        Ok(Self {
+            port, user: String::from(user), database: String::from(database), capacity, operation_timeout,
+            state: Mutex::new(State { live: 0, idle: Vec::new() }), room: Condvar::new(),
+        })
+    }
+
+    /// Wait for a slot until the exact monotonic checkout deadline, without
+    /// polling or holding the mutex while connecting or executing SQL.
+    pub fn checkout(&self, timeout: Duration) -> Result<Lease<'_>, Error> {
+        let deadline = Deadline::new(timeout)?;
+        let mut state = self.state.lock().map_err(|_| Error::Closed)?;
+        loop {
+            let remaining = deadline.remaining()?;
+            if let Some(conn) = state.idle.pop() {
+                return Ok(Lease { pool: self, connection: Some(conn) });
+            }
+            if state.live < self.capacity {
+                state.live += 1;
+                drop(state);
+                // Admission is reserved before releasing the mutex. On failure,
+                // the socket (if any) closes before that slot becomes available.
+                let connect_timeout = if remaining < self.operation_timeout { remaining } else { self.operation_timeout };
+                let connected = Connection::connect_loopback_trust(
+                    self.port, self.user.as_str(), self.database.as_str(), connect_timeout);
+                match connected {
+                    Ok(mut conn) => {
+                        if let Err(error) = deadline.remaining() {
+                            drop(conn);
+                            self.remove_slot()?;
+                            return Err(error);
+                        }
+                        conn.set_default_timeout(self.operation_timeout);
+                        return Ok(Lease { pool: self, connection: Some(conn) });
+                    }
+                    Err(error) => {
+                        self.remove_slot()?;
+                        return Err(error);
+                    }
+                }
+            }
+            let (guard, _) = self.room.wait_timeout(state, remaining).map_err(|_| Error::Closed)?;
+            state = guard;
+        }
+    }
+
+    fn remove_slot(&self) -> Result<(), Error> {
+        let mut state = self.state.lock().map_err(|_| Error::Closed)?;
+        if state.live == 0 { return Err(Error::Protocol); }
+        state.live -= 1;
+        self.room.notify_one();
+        Ok(())
+    }
+
+    fn return_idle(&self, conn: Connection) -> Result<(), Error> {
+        let mut state = self.state.lock().map_err(|_| Error::Closed)?;
+        state.idle.push(conn);
+        self.room.notify_one();
+        Ok(())
+    }
+}
+
+/// Exclusive lease of one PostgreSQL session. Call release to reset and reuse
+/// an idle session. Drop never executes SQL and always closes an unreleased
+/// socket, including any active or failed transaction.
+pub struct Lease<'a> {
+    pool: &'a Pool,
+    connection: Option<Connection>,
+}
+
+impl Lease<'_> {
+    pub fn connection(&mut self) -> Result<&mut Connection, Error> {
+        self.connection.as_mut().ok_or(Error::Closed)
+    }
+
+    /// Reset the session with DISCARD ALL before making it available to another
+    /// caller. If it is not idle or reset fails, close it and release the slot.
+    /// No transaction, temporary table or other session state is deliberately reused.
+    pub fn release(mut self) -> Result<(), Error> {
+        let mut conn = self.connection.take().ok_or(Error::Closed)?;
+        let answer = match conn.transaction_status() {
+            Some(TransactionStatus::Idle) => {
+                match conn.query("DISCARD ALL", &[]) {
+                    Ok(_) if conn.transaction_status() == Some(TransactionStatus::Idle) => Ok(()),
+                    Ok(_) => Err(Error::Protocol),
+                    Err(error) => Err(error),
+                }
+            }
+            _ => Err(Error::TransactionState),
+        };
+        match answer {
+            Ok(()) => self.pool.return_idle(conn),
+            Err(error) => {
+                drop(conn);
+                self.pool.remove_slot()?;
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.connection.take() {
+            drop(conn);
+            let _ = self.pool.remove_slot();
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_capacity_before_connecting() {
+    assert!(Pool::loopback_trust(5432, "u", "d", 0, Duration::from_secs(1)).is_err());
+    assert!(Pool::loopback_trust(5432, "u", "d", MAX_CONNECTIONS + 1, Duration::from_secs(1)).is_err());
+    assert!(Pool::loopback_trust(0, "u", "d", 1, Duration::from_secs(1)).is_err());
+}

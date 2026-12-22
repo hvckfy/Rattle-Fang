@@ -57,8 +57,11 @@ jobs:
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_postgres //:backend_test
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_postgres //:backend_test //:peer_test
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:protocol_test
+      - name: Exercise malformed peer and deadline cases
+        working-directory: packages/fang-postgres
+        run: timeout 30 ./bazel-bin/peer_test
       - name: Start isolated PostgreSQL services
         env:
           POSTGRES_IMAGE: postgres:17.6-bookworm
