@@ -246,7 +246,8 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let pool = Pool::new(limits.workers + limits.queue_capacity, Service::Compiled(router), config, stop, max_requests)?;
+    let mut pool = Pool::new(limits.workers + limits.queue_capacity, Service::Compiled(router), config, stop, max_requests)?;
+    if router.websocket_enabled() { pool.enable_websockets(limits.queue_capacity); }
     // Workers beyond the number of CPUs take turns. Without a count nobody does.
     let spare = match thread::available_parallelism() {
         Ok(cpus) => limits.workers.saturating_sub(cpus.get()),
@@ -735,6 +736,103 @@ fn stop_ends_a_shortage() {
     }, || panic!("unexpected poll"), &ServerConfig::default(), &router, &stop,
         ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO }, 1).unwrap();
     assert_eq!(calls, 1);
+}
+
+#[test]
+fn websocket_upgrade_parks_sessions_and_preserves_http_capacity() {
+    use crate::{App, Response, WebSocketEvent, WebSocketMessage};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    fn connect(address: SocketAddr, request: &[u8]) -> TcpStream {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(request).unwrap();
+        client
+    }
+
+    fn reply(client: &mut TcpStream, prefix: &[u8]) {
+        let mut wire = vec![0; prefix.len()];
+        client.read_exact(&mut wire).unwrap();
+        assert_eq!(wire.as_slice(), prefix);
+    }
+
+    const REQUEST: &[u8] = b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://example.test\r\n\r\n";
+    const ACCEPT: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    let count = Arc::new(AtomicUsize::new(0));
+    let regular = count.clone();
+    let mut app = App::new();
+    app.get(b"/health", move |_, _| {
+        regular.fetch_add(1, Ordering::Release);
+        Response::text("ok")
+    }).unwrap();
+    app.websocket(b"/ws", |_, _| Response::websocket(Some(b"https://example.test"), |event, writer| {
+        match event {
+            WebSocketEvent::Message(WebSocketMessage::Text(text)) => writer.send_text(text.as_str()),
+            WebSocketEvent::Message(WebSocketMessage::Binary(bytes)) => writer.send_binary(&bytes),
+            _ => Ok(()),
+        }
+    })).unwrap();
+    let router = app.into_router().unwrap();
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default()).unwrap();
+    let address = server.local_addr().unwrap();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let stop_ref = &stop;
+        let router_ref = &router;
+        let served = scope.spawn(move || server.run_concurrent(router_ref, stop_ref,
+            ConcurrentConfig { workers: 2, queue_capacity: 4, drain_timeout: Duration::ZERO }));
+        let mut rejected = connect(address, b"GET /health HTTP/1.1\r\nHost:x\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        reply(&mut rejected, b"HTTP/1.1 400 Bad Request\r\n");
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        let mut rejected_origin = connect(address, b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://other.test\r\n\r\n");
+        reply(&mut rejected_origin, b"HTTP/1.1 403 Forbidden\r\n");
+        let mut rejected_version = connect(address, b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\nOrigin: https://example.test\r\n\r\n");
+        reply(&mut rejected_version, b"HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nSec-WebSocket-Version: 13\r\n");
+        drop(rejected);
+        drop(rejected_origin);
+        drop(rejected_version);
+
+        let mut clients = Vec::new();
+        // Pipeline the RFC example's first masked frame behind the HTTP head.
+        let mut request = REQUEST.to_vec();
+        request.extend_from_slice(&[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]);
+        let mut first = connect(address, &request);
+        reply(&mut first, ACCEPT);
+        reply(&mut first, b"\x81\x05Hello");
+        clients.push(first);
+        for _ in 1..4 {
+            let mut client = connect(address, REQUEST);
+            reply(&mut client, ACCEPT);
+            clients.push(client);
+        }
+
+        // Four idle WebSockets have not retained either of the two workers.
+        let mut health = connect(address, b"GET /health HTTP/1.0\r\n\r\n");
+        reply(&mut health, b"HTTP/1.0 200 OK\r\n");
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        let mut refused = connect(address, REQUEST);
+        reply(&mut refused, b"HTTP/1.1 503 Service Unavailable\r\n");
+        drop(refused);
+        drop(health);
+
+        for mut client in clients {
+            client.write_all(&[0x89, 0x80, 1, 2, 3, 4, 0x88, 0x82, 0, 0, 0, 0, 3, 232]).unwrap();
+            reply(&mut client, &[0x8a, 0, 0x88, 2, 3, 232]);
+            let mut tail = [0; 1];
+            assert_eq!(client.read(&mut tail).unwrap(), 0);
+        }
+
+        let mut final_client = connect(address, REQUEST);
+        reply(&mut final_client, ACCEPT);
+        stop.store(true, Ordering::Release);
+        served.join().unwrap().unwrap();
+        let mut tail = Vec::new();
+        final_client.read_to_end(&mut tail).unwrap();
+        assert!(tail.is_empty() || tail.as_slice() == [0x88, 2, 3, 233]);
+    });
 }
 
 #[test]

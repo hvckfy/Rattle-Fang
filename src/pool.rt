@@ -6,7 +6,8 @@
 use crate::body_budget::BodyBudget;
 use crate::readiness::{self, Readiness, BELL};
 use crate::server::ServerConfig;
-use crate::{close_budget, discard_unread, exchange_message, Input, Next, Service, CLOSE_DRAIN_BYTES};
+use crate::{close_budget, discard_unread, exchange_message_mode, remaining, write_response, Input, Next, Service, CLOSE_DRAIN_BYTES};
+use crate::websocket::{EventHandler, Session, SessionOutcome, WebSocketError};
 use std::collections::VecDeque;
 use std::io;
 use std::mem;
@@ -34,6 +35,7 @@ struct Connection {
     /// Completed responses.
     served: usize,
     registered: bool,
+    session: Option<Box<Session>>,
 }
 
 /// Keeps a connection while it waits and no thread owns it.
@@ -61,6 +63,7 @@ struct Linger {
 /// Answered connections use the room that waiting and active ones leave, so there
 /// are never more of them than free slots.
 struct Room {
+    upgrades: usize,
     free: Vec<usize>,
     lingering: VecDeque<Linger>,
 }
@@ -92,6 +95,7 @@ pub(super) struct Pool<'a> {
     budget: Option<BodyBudget>,
     stop: &'a AtomicBool,
     max_requests: usize,
+    upgrade_limit: usize,
 }
 
 impl<'a> Pool<'a> {
@@ -111,14 +115,26 @@ impl<'a> Pool<'a> {
             open: AtomicBool::new(true),
             closed: AtomicBool::new(false),
             slots,
-            room: Mutex::new(Room { free, lingering: VecDeque::new() }),
+            room: Mutex::new(Room { upgrades: 0, free, lingering: VecDeque::new() }),
             failure: Mutex::new(None),
             service,
             config,
             budget: config.request_body_budget.map(BodyBudget::new),
             stop,
             max_requests,
+            upgrade_limit: 0,
         })
+    }
+
+    /// Reserve at most the extra connection-slot count for upgraded sessions,
+    /// leaving the worker-count slots available for ordinary HTTP admission.
+    pub(super) fn enable_websockets(&mut self, limit: usize) { self.upgrade_limit = limit; }
+
+    fn reserve_upgrade(&self) -> bool {
+        let mut room = self.room.lock().unwrap();
+        if room.upgrades >= self.upgrade_limit || !self.may_continue() { return false; }
+        room.upgrades += 1;
+        true
     }
 
     /// Serve ready connections until `close`. `spare` counts the workers beyond the number of CPUs.
@@ -211,7 +227,7 @@ impl<'a> Pool<'a> {
         self.park(Lease {
             index,
             turn,
-            connection: Connection { stream, peer, since: now, served: 0, registered: false },
+            connection: Connection { stream, peer, since: now, served: 0, registered: false, session: None },
         });
     }
 
@@ -241,7 +257,11 @@ impl<'a> Pool<'a> {
         // Holding the slot keeps the descriptor open until its report is armed,
         // and keeps a worker that gets the report from finding an empty slot.
         if !self.closed.load(Ordering::Acquire) {
-            let armed = if connection.registered { self.readiness.arm(fd, token) } else { self.readiness.add(fd, token) };
+            let wants_write = connection.session.as_ref().map_or(false, |session| session.wants_write());
+            let armed = if connection.registered {
+                if wants_write { self.readiness.arm_socket(fd, token, false, true) }
+                else { self.readiness.arm(fd, token) }
+            } else { self.readiness.add(fd, token) };
             if armed.is_ok() {
                 connection.registered = true;
                 slot.parked = Some(connection);
@@ -253,6 +273,7 @@ impl<'a> Pool<'a> {
     }
 
     fn serve(&self, mut lease: Lease, input: &mut Input) {
+        if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }
         if !self.may_start() { return self.finish(lease); }
         input.next = 0;
         input.end = match readiness::receive(&lease.connection.stream, &mut input.bytes) {
@@ -276,20 +297,67 @@ impl<'a> Pool<'a> {
             let served = lease.connection.served;
             let start = lease.connection.since;
             let peer = lease.connection.peer;
-            let next = exchange_message(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
+            let next = exchange_message_mode(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
                 self.budget.as_ref(), followup, served + 1 < self.max_requests, &|| self.may_continue(),
-                &|| if followup { self.may_continue() } else { served == 0 || self.may_start() });
+                &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0);
             let Some(next) = next else { return self.finish(lease) };
             lease.connection.served = served + 1;
             match next {
                 Next::Request => followup = true,
                 Next::Close => return self.release(lease),
                 Next::StagedClose => return self.finish(lease),
+                Next::Upgrade(head, handler) => return self.upgrade(lease, input, head, handler),
             }
             if input.next == input.end {
                 let Ok(now) = Instant::try_now() else { return self.finish(lease) };
                 lease.connection.since = now;
                 return self.park(lease);
+            }
+        }
+    }
+
+    /// Commit the upgrade only after a bounded session slot is reserved. The
+    /// active lease remains the sole owner of the socket and unread HTTP bytes.
+    fn upgrade(&self, mut lease: Lease, input: &mut Input, head: Vec<u8>, handler: EventHandler) {
+        let Ok(start) = Instant::try_now() else { return self.finish(lease); };
+        if !self.reserve_upgrade() {
+            if let Some(wire) = crate::protocol::application_error(crate::protocol::Version::V11,
+                crate::ApplicationError::ServiceUnavailable, false) {
+                let _ = write_response(&mut lease.connection.stream, &wire, false,
+                    || remaining(start, self.config.write_timeout, self.config.write_timeout));
+            }
+            return self.finish(lease);
+        }
+        let buffered = input.bytes[input.next..input.end].to_vec();
+        input.next = 0;
+        input.end = 0;
+        lease.connection.session = Some(Box::new(Session::new(handler, buffered, start)));
+        if write_response(&mut lease.connection.stream, &head, true,
+            || remaining(start, self.config.write_timeout, self.config.write_timeout)) != Some(true) {
+            return self.release(lease);
+        }
+        if let Some(session) = &mut lease.connection.session {
+            if let Err(error) = session.open() {
+                session.abort(&lease.connection.stream, &error);
+                return self.release(lease);
+            }
+        }
+        self.serve_websocket(lease, input);
+    }
+
+    fn serve_websocket(&self, mut lease: Lease, input: &mut Input) {
+        let connection = &mut lease.connection;
+        let Some(session) = &mut connection.session else { return self.release(lease); };
+        if !self.may_continue() {
+            session.abort(&connection.stream, &WebSocketError::Stopped);
+            return self.release(lease);
+        }
+        match session.drive(&connection.stream, &mut input.bytes, self.config) {
+            Ok(SessionOutcome::Park) => self.park(lease),
+            Ok(SessionOutcome::Closed) => self.release(lease),
+            Err(error) => {
+                session.abort(&connection.stream, &error);
+                self.release(lease);
             }
         }
     }
@@ -312,9 +380,12 @@ impl<'a> Pool<'a> {
     /// Close a connection that needs no further attention.
     fn release(&self, lease: Lease) {
         let Lease { index, turn, connection } = lease;
+        let upgraded = connection.session.is_some();
         drop(connection);
         self.retire(index, turn);
-        self.room.lock().unwrap().free.push(index);
+        let mut room = self.room.lock().unwrap();
+        if upgraded { room.upgrades -= 1; }
+        room.free.push(index);
     }
 
     /// Ignore every later report about the connection that leaves this slot.
@@ -323,7 +394,11 @@ impl<'a> Pool<'a> {
     }
 
     /// End a connection without waiting for its peer.
-    fn finish(&self, lease: Lease) {
+    fn finish(&self, mut lease: Lease) {
+        if let Some(session) = &mut lease.connection.session {
+            if !self.may_continue() { session.abort(&lease.connection.stream, &WebSocketError::Stopped); }
+            return self.release(lease);
+        }
         if !self.lingers(&lease.connection) { return self.release(lease); }
         let Lease { index, turn, connection } = lease;
         let parted = part(connection);
@@ -386,8 +461,16 @@ impl<'a> Pool<'a> {
         // The bell's counter is zero, so the kernel has no reason to refuse this.
         let _ = self.readiness.ring();
         for index in 0..self.slots.len() {
-            let parked = self.slots[index].lock().unwrap().parked.take();
-            let Some(connection) = parked else { continue };
+            let (turn, parked) = {
+                let mut slot = self.slots[index].lock().unwrap();
+                (slot.turn, slot.parked.take())
+            };
+            let Some(mut connection) = parked else { continue };
+            if let Some(session) = &mut connection.session {
+                session.abort(&connection.stream, &WebSocketError::Stopped);
+                self.release(Lease { index, turn, connection });
+                continue;
+            }
             if !self.lingers(&connection) { continue; }
             if let Some(linger) = part(connection) { lingering.push_back(linger); }
         }
@@ -426,6 +509,7 @@ impl<'a> Pool<'a> {
     }
 
     fn is_over(&self, connection: &Connection, now: Instant) -> bool {
+        if let Some(session) = &connection.session { return !self.may_continue() || session.expired(now, self.config); }
         let is_followup = connection.served != 0;
         let idle = self.config.idle_timeout;
         let read = self.config.read_timeout;
