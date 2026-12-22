@@ -8,7 +8,7 @@ TLS 1.2 and 1.3 are supported; OpenSSL verifies the configured peer identity and
 
 The module is version 0.1.0; it uses Fang Redis 0.1.0 and Fang TLS OpenSSL 0.1.0 with the same pinned Rattle toolchain. The module's local path overrides exercise the checked-out versions in hosted CI, not a released package. OpenSSL is foreign trusted code and is not proven by Rattle; the TLS dependency documents its exact toolchain/linker/foreign assumptions. No production security certification or end-to-end cryptographic proof is claimed.
 
-The service fixture creates ephemeral CA and server certificates for pinned Redis and Valkey, tests matching DNS and IP identities, rejects unrelated CAs and mismatched identities, exercises auth, binary values, pipeline, forced connection dropout, replacement acquisition without replaying a non-idempotent command, and pool disposal. No remote services or actual credentials are used by tests.
+The service fixture creates ephemeral CA and server certificates for pinned Redis and Valkey, tests matching DNS and IP identities, rejects unrelated CAs and mismatched identities, exercises auth, binary values, pipeline, forced connection dropout, replacement acquisition without replaying a non-idempotent command, and pool disposal. No remote services or actual credentials are used by tests. [Exact hosted run 51143362959](https://github.com/hvckfy/Rattle-Fang/actions/runs/51143362959) on `a01870e` passed both pinned Redis 7.2.17 and Valkey 8.0.14 TLS services with the security-fixed OpenSSL packages `3.0.13-0ubuntu3.18` and conditional verdict.
 
 ## Consumer setup
 

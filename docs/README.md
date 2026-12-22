@@ -1,6 +1,6 @@
 # Fang documentation
 
-The bounded HTTP exchange, routing, middleware, and one-shot example are verified. The project is experimental, has no stable API or installable package, and is not production-ready. These documents describe what the repository contains and what work is Planned.
+Fang's current default branch implements bounded HTTP/1, routing, middleware, concurrent serving, streaming, WebSockets and optional experimental integrations. The API is unstable and the framework is not production-ready. These pages describe the current default branch; the published [v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) is a source-only MVP at its own tag, not a release of all subsequent features. No registry publication is confirmed.
 
 The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) presents these repository documents. It does not maintain a separate copy of their Markdown.
 
@@ -12,13 +12,18 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Project plan](../PLAN.md) | MVP, framework feature-parity matrix, tasks, dependencies, and acceptance criteria. |
 | [Status](STATUS.md) | Factual current state of the repository and planned work. |
 | [Getting started](GETTING_STARTED.md) | Run the checkout-based health endpoint example in hosted CI. |
-| [Benchmarks](benchmarks.md) | Loopback comparison with Gin and Axum: methodology, hosted reproduction, and verified results status. |
+| [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
-| [Design direction](DESIGN.md) | Planned purpose, target qualities, feature areas, and non-goals. |
-| [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Planned transport, stream ownership, resource limits and implementation gates. |
-| [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | TLS implementations, server adapter proposal, ownership and security gates. |
-| [URL-encoded form input](FORM_INPUT.md) | Proposed, planned FANG-025 contract for bounded form-body decoding. |
+| [Design direction](DESIGN.md) | Current unstable API reference, implemented features, limits, and non-goals. |
 | [Owned HTTP continuations](ASYNC_HANDLERS.md) | Experimental timer and readable-socket continuation contract and pinned runtime inventory. |
+| [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Planned transport, stream ownership, resource limits and implementation gates. |
+| [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | Verified buffered HTTPS pilot, transport choices, ownership and remaining security gates. |
+| [URL-encoded form input](FORM_INPUT.md) | Implemented URL-encoded form-body decoding, limits and failure cases. |
+| [WebSocket diagnostics](../benchmarks/websocket/README.md) | Matched echo/session measurements and limits. |
+| [Redis/Valkey](../packages/fang-redis/README.md) and [TLS](../packages/fang-redis/tls/README.md) | Bounded RESP2 client, pipeline and pool; optional authenticated TLS. |
+| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed query and pool; optional TLS and SCRAM. |
+| [NATS/JetStream](../packages/fang-nats/README.md) and [TLS-first](../packages/fang-nats/tls/README.md) | Bounded messaging, durable pull and acknowledgements; optional authenticated TLS. |
+| [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts and bounded buffered HTTPS; separate from core. |
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
 | [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling and explicit application-stage counters. |
 | [Project standards](../AGENTS.md) | Engineering, review, and CI standards. |
