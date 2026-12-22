@@ -23,6 +23,7 @@ mod pool;
 mod protocol;
 mod readiness;
 mod referrer_policy;
+mod http2_fields;
 mod routing;
 mod server;
 mod stream;

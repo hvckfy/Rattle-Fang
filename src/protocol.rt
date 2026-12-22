@@ -87,6 +87,18 @@ impl Request {
             headers: Vec::new(), body: Vec::new(), upgrade: false }
     }
 
+    /// Internal transport bridge: HTTP/2 validates all field semantics and
+    /// buffered body length before moving them here. No HTTP/1 parsing path
+    /// uses this constructor, and pseudo-fields never enter ordinary headers.
+    pub(super) fn from_http2_parts(method: Vec<u8>, target: Vec<u8>, headers: Vec<(Vec<u8>, Vec<u8>)>,
+        body: Vec<u8>, peer: Option<SocketAddr>) -> Self {
+        let path_end = target.iter().position(|byte| *byte == b'?').unwrap_or(target.len());
+        let mut request = Self { peer: None, client: None, method, target, path_end,
+            captures: Vec::new(), headers, body, upgrade: false };
+        request.set_peer(peer);
+        request
+    }
+
     /// Record the connection's peer, which is also the client until a trusted-proxy policy decides.
     pub(super) fn set_peer(&mut self, peer: Option<SocketAddr>) {
         self.peer = peer;
@@ -435,6 +447,14 @@ impl Response {
         self.body = body;
         self.producer = None;
         Ok(())
+    }
+
+    /// Internal HTTP/2 buffered bridge. Streaming, upgrade and deferred
+    /// producers are not invoked by this conversion; the caller handles the
+    /// unsupported draft without serializing an HTTP/1 response.
+    pub(super) fn into_http2_parts(self) -> Option<(&'static [u8], Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)> {
+        if self.producer.is_some() || self.upgrade.is_some() || self.deferred.is_some() { return None; }
+        Some((self.reason, self.headers, self.body))
     }
 
     pub(super) fn copy_draft(&self) -> Self {
