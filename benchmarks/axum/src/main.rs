@@ -10,18 +10,24 @@ use tokio::{net::TcpSocket, runtime::Runtime, task::spawn_blocking};
 // Match the default of Fang and the kernel limit that Go uses. Tokio asks for 1,024.
 const LISTEN_BACKLOG: u32 = 4096;
 
-fn wait_ms() -> io::Result<u64> {
+fn wait_ms() -> io::Result<(u64, bool)> {
     let mut args = std::env::args().skip(1);
-    match (args.next().as_deref(), args.next()) {
-        (None, None) | (Some("--wait-ms=0"), None) => Ok(0),
-        (Some("--wait-ms=1"), None) => Ok(1),
-        (Some("--wait-ms=20"), None) => Ok(20),
-        (Some("--wait-ms=100"), None) => Ok(100),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "expected --wait-ms=0, 1, 20 or 100")),
-    }
+    let delay = match args.next().as_deref() {
+        None | Some("--wait-ms=0") => 0,
+        Some("--wait-ms=1") => 1,
+        Some("--wait-ms=20") => 20,
+        Some("--wait-ms=100") => 100,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected --wait-ms=0, 1, 20 or 100")),
+    };
+    let mixed = match (args.next().as_deref(), args.next()) {
+        (None, None) => false,
+        (Some("--mixed"), None) => true,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected optional --mixed")),
+    };
+    Ok((delay, mixed))
 }
 
-async fn serve(delay: u64) -> io::Result<()> {
+async fn serve(delay: u64, mixed: bool) -> io::Result<()> {
     let app = if delay == 0 {
         Router::new()
             .route("/plaintext", get(async || "Hello, World!"))
@@ -38,7 +44,7 @@ async fn serve(delay: u64) -> io::Result<()> {
         let duration = Duration::from_millis(delay);
         Router::new()
             .route("/plaintext", get(move || async move {
-                tokio::time::sleep(duration).await;
+                if !mixed { tokio::time::sleep(duration).await; }
                 "Hello, World!"
             }))
             .route("/json", get(move || async move {
@@ -60,6 +66,6 @@ async fn serve(delay: u64) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    let delay = wait_ms()?;
-    Runtime::new()?.block_on(serve(delay))
+    let (delay, mixed) = wait_ms()?;
+    Runtime::new()?.block_on(serve(delay, mixed))
 }

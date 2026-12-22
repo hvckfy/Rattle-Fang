@@ -1159,9 +1159,10 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
     let source = Arc::new(Mutex::new(Some(source)));
     let mut late_producer = TcpStream::connect(upstream.local_addr().unwrap()).unwrap();
     let (late_source, _) = upstream.accept().unwrap();
+    let mut retained_alias = late_source.try_clone().unwrap();
     let late_source = Arc::new(Mutex::new(Some(late_source)));
     let started = Arc::new(AtomicBool::new(false));
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicUsize::new(0));
     let completed = Arc::new(AtomicUsize::new(0));
     let begin = started.clone();
     let finish = completed.clone();
@@ -1190,7 +1191,7 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
     let finish = completed.clone();
     app.get(b"/cancel", move |_, _| {
         let done = finish.clone();
-        cancel_start.store(true, Ordering::Release);
+        cancel_start.fetch_add(1, Ordering::Release);
         Response::defer_after(Duration::from_secs(60), move || {
             done.fetch_add(1, Ordering::Release);
             Ok(b"unexpected".to_vec())
@@ -1225,16 +1226,38 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
 
         let mut expired = connect(address, b"GET /timeout HTTP/1.0\r\n\r\n");
         assert_unanswered(&mut expired);
-        let _ = late_producer.write_all(b"late");
+        late_producer.write_all(b"late").unwrap();
+        let mut received = [0; 4];
+        let start = Instant::now();
+        loop {
+            match retained_alias.read(&mut received) {
+                Ok(count) => { assert!(count > 0); break; },
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => panic!("retained alias read failed"),
+            }
+        }
         let mut health = connect(address, b"GET /health HTTP/1.0\r\n\r\n");
         reply(&mut health, b"HTTP/1.0 200 OK\r\n");
         assert_eq!(completed.load(Ordering::Acquire), 1);
 
-        let mut pending = connect(address, b"GET /cancel HTTP/1.0\r\n\r\n");
-        wait_for_test_flag(&cancelled);
+        let mut pending = Vec::new();
+        for index in 0..4 {
+            pending.push(connect(address, b"GET /cancel HTTP/1.0\r\n\r\n"));
+            let start = Instant::now();
+            while cancelled.load(Ordering::Acquire) <= index {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut refused = connect(address, b"GET /cancel HTTP/1.0\r\n\r\n");
+        reply(&mut refused, b"HTTP/1.0 503 Service Unavailable\r\n");
+        assert_eq!(completed.load(Ordering::Acquire), 1);
         stop.store(true, Ordering::Release);
         served.join().unwrap().unwrap();
-        assert_unanswered(&mut pending);
+        for mut client in pending { assert_unanswered(&mut client); }
         assert_eq!(completed.load(Ordering::Acquire), 1);
     });
 }

@@ -23,6 +23,9 @@ the continuation receives it in nonblocking mode and must handle readiness,
 EOF, WouldBlock and errors without blocking. This is not an asynchronous
 connect, write, general Future executor or database driver. Captured state
 is owned by the closure; applications remain responsible for bounding it.
+Nonblocking mode affects other handles to the same socket description; a caller
+should not use those handles concurrently. Socket wait registrations are explicitly
+removed before ownership leaves the pool, including cancellation.
 The server retains only the bounded unread receive-buffer suffix, response
 metadata, one wait descriptor and the continuation. A pending wait shares the
 queue-sized parking allowance with WebSocket upgrades; excess admission returns
@@ -49,3 +52,15 @@ expose epoll and timerfd operations. This prototype uses those owned
 descriptors and the existing shared readiness set, not a no-op waker polling
 loop, sleeping handler or unbounded additional worker pool. No ready-made
 general reactor/executor was established by this inventory.
+
+## Hosted comparison
+
+The waiting-async matrix includes the existing blocking Fang worker counts,
+Gin and Axum, and one 64-worker Fang deferred arm. All arms use the same
+request counts at delays of 1, 20 and 100 ms and 64, 256 and 1024 clients.
+At 20 ms and 1024 clients, a separate mixed cell alternates immediate plaintext
+and delayed JSON on every connection, starting in opposite phases on alternate
+clients. The retained per-class P99 separates ordinary traffic from deliberate
+waits. These are closed-loop loopback workloads; reported elapsed delay and
+latency include scheduler, client, and response-processing costs. The actual
+hosted artifact, rather than the specified delay, determines the results.

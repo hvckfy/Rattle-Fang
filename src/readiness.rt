@@ -9,6 +9,7 @@ const CLOSE_ON_EXEC: u32 = 0x80000;
 const NONBLOCKING: u32 = 0x800;
 const CONTROL_ADD: u32 = 1;
 const CONTROL_MODIFY: u32 = 3;
+const CONTROL_DELETE: u32 = 2;
 const READABLE: u32 = 1;
 const WRITABLE: u32 = 4;
 const ONE_SHOT: u32 = 0x4000_0000;
@@ -73,6 +74,11 @@ impl Readiness {
         let event = encode(ONE_SHOT, token);
         let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
         checked(answer).map(|_| ())
+    }
+
+    /// Unregister a caller-owned wait source before giving up its descriptor.
+    pub(super) fn remove(&self, fd: RawFd) -> io::Result<()> {
+        checked(linux::epoll_ctl_del(self.events.as_raw_fd() as u32, CONTROL_DELETE, fd as u32)).map(|_| ())
     }
 
     /// Wait for the oldest report. None means that a signal interrupted the wait.

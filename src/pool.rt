@@ -45,6 +45,7 @@ struct Connection {
 struct Suspended {
     active: crate::suspend::Active,
     buffered: Vec<u8>,
+    registered: bool,
 }
 
 /// Keeps a connection while it waits and no thread owns it.
@@ -476,15 +477,18 @@ impl<'a> Pool<'a> {
         let buffered = input.bytes[input.next..input.end].to_vec();
         input.next = 0;
         input.end = 0;
-        lease.connection.deferred = Some(Box::new(Suspended { active, buffered }));
+        lease.connection.deferred = Some(Box::new(Suspended { active, buffered, registered: false }));
         // A stale event from the previous registration cannot match this wait.
         let mut slot = self.slots[lease.index].lock().unwrap();
         lease.turn = lease.turn.wrapping_add(1);
         slot.turn = lease.turn;
         let token = (u64::from(lease.turn) << 32) | lease.index as u64;
-        if !self.closed.load(Ordering::Acquire)
-            && self.readiness.add(source, token | DEFERRED_TOKEN).is_ok()
-            && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {
+        let armed = !self.closed.load(Ordering::Acquire)
+            && self.readiness.add(source, token | DEFERRED_TOKEN).is_ok();
+        if armed {
+            if let Some(pending) = &mut lease.connection.deferred { pending.registered = true; }
+        }
+        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {
             slot.parked = Some(lease.connection);
             return;
         }
@@ -492,9 +496,16 @@ impl<'a> Pool<'a> {
         self.release(lease);
     }
 
+    fn remove_wait(&self, pending: &Suspended) {
+        if pending.registered && pending.active.is_socket() {
+            let _ = self.readiness.remove(pending.active.fd());
+        }
+    }
+
     fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {
         let Some(pending) = lease.connection.deferred.take() else { return self.release(lease); };
         self.unreserve_deferred();
+        self.remove_wait(&pending);
         // Ignore the other descriptor's report after taking this continuation.
         {
             let mut slot = self.slots[lease.index].lock().unwrap();
@@ -503,7 +514,7 @@ impl<'a> Pool<'a> {
         }
         if !self.may_continue() { return self.release(lease); }
         let Ok(now) = Instant::try_now() else { return self.release(lease); };
-        let Suspended { active, buffered } = *pending;
+        let Suspended { active, buffered, .. } = *pending;
         let Some((wire, reuse, may_close)) = active.finish(now, self.config.response_body_limit, || self.may_continue())
             else { return self.release(lease); };
         let Ok(start) = Instant::try_now() else { return self.release(lease); };
@@ -594,6 +605,7 @@ impl<'a> Pool<'a> {
         let Lease { index, turn, connection } = lease;
         let upgraded = connection.session.is_some();
         let deferred = connection.deferred.is_some();
+        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }
         drop(connection);
         self.retire(index, turn);
         let mut room = self.room.lock().unwrap();

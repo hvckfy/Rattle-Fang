@@ -29,9 +29,13 @@ pub(super) fn valid_wait(wait: Duration) -> bool { !wait.is_zero() && wait <= Du
 fn timer(delay: Duration) -> io::Result<OwnedFd> {
     let descriptor = owned(linux::timerfd_create(CLOCK_MONOTONIC, CLOSE_ON_EXEC | NONBLOCKING))?;
     // Linux x86-64 itimerspec: interval zero, then relative value (seconds, nanoseconds).
-    let mut value = [0u8; 32];
-    value[16..24].copy_from_slice(&delay.as_secs().to_le_bytes());
-    value[24..32].copy_from_slice(&(delay.subsec_nanos() as u64).to_le_bytes());
+    let seconds = delay.as_secs().to_le_bytes();
+    let nanos = (delay.subsec_nanos() as u64).to_le_bytes();
+    let value = [
+        0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        seconds[0], seconds[1], seconds[2], seconds[3], seconds[4], seconds[5], seconds[6], seconds[7],
+        nanos[0], nanos[1], nanos[2], nanos[3], nanos[4], nanos[5], nanos[6], nanos[7],
+    ];
     let mut old = [0u8; 32];
     checked(linux::timerfd_settime(descriptor.as_raw_fd() as u32, 0, Some(&value), &mut old))?;
     Ok(descriptor)
@@ -88,6 +92,10 @@ impl Active {
             ActiveWait::Readable(stream, _) => stream.as_raw_fd(),
         }
     }
+
+    // A caller may retain another handle to the same socket description. Its
+    // epoll registration cannot be left behind when this owner's descriptor closes.
+    pub(super) fn is_socket(&self) -> bool { matches!(&self.wait, ActiveWait::Readable(_, _)) }
 
     pub(super) fn expired(&self, now: Instant) -> bool { now >= self.deadline }
 
