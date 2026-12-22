@@ -4,7 +4,7 @@ An independently versioned optional Core NATS package. The Fang core module does
 
 ## Usage
 
-Use the module's `MODULE.bazel` and Bazel 9.3.1 with the proof-enabled pinned Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`. For a checkout-based consumer, declare `bazel_dep(name = "fang_nats", version = "0.1.0")` and a local path override to this package, then use `@fang_nats//:fang_nats` as a target dependency. No foreign dependencies are present in the native module. The package is not yet a published registry module.
+Use the module's `MODULE.bazel` and Bazel 9.3.1 with the proof-enabled pinned Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`. For a checkout-based consumer, declare `bazel_dep(name = "fang_nats", version = "0.1.0")` and a local path override to this package, then use `@fang_nats//:fang_nats` as a target dependency. No foreign dependencies are present in the native module. The package is not a published registry module and is newer than the v0.1.0 core source tag.
 
 ```rust
 use fang_nats::{Client, Credentials, Options};
@@ -59,4 +59,4 @@ The separately pinned [Fang 0.1.0 application example](examples/consumer/publish
 
 The [JetStream fixture](tests/jetstream.rt) provisions an isolated stream and explicit-ACK durable consumer, verifies foreign-client fetch/ACK/NAK rejection, stale delivery and binding rejection, NAK/redelivery, failed ACK on a closed client, reconnect/redelivery, confirmed ACK and no further delivery, and rejects non-explicit consumer policy. The fixture uses the same pinned service and bounded proof-enabled client.
 
-The separate [TLS-first fixture](tls/tests/backend.rt) also exercises durable binding, one-message pull and confirmed ACK over an authenticated connection.
+The separate [TLS-first fixture](tls/tests/backend.rt) also exercises durable binding, one-message pull and confirmed ACK over an authenticated connection. The [native/Fang integration run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51155626317) and [authenticated TLS-first integration run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51155626335) passed on exact `0558e107`, with real pinned NATS 2.14.11 and explicit OpenSSL foreign assumptions in the TLS job.

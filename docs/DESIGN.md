@@ -2,15 +2,15 @@
 
 ## Status
 
-This document describes the implemented core exchange and planned capabilities, not a supported public API. The [project plan](../PLAN.md) defines scope and dependencies.
+This document describes the current default-branch core API, limits and planned capabilities, not a supported public API or the exact feature set of the published v0.1.0 source tag. The [status page](STATUS.md) distinguishes the tag from newer development and links independent package verification. The [project plan](../PLAN.md) defines scope and dependencies.
 
 ## API reference (unstable)
 
 Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [cross-origin resource sharing](#cross-origin-resource-sharing-implemented-hosted-verification-passed), [client address](#client-address-and-trusted-proxies), [request bodies](#chunked-request-bodies), [server behavior](#serial-standalone-server-implemented-hosted-verification-passed), and [testing support](#testing-support-unstable-api). These references describe only the behavior and limits documented below.
 
-## Purpose (Planned)
+## Purpose
 
-Planned: build a lightweight, high-performance HTTP web framework for Rattle. Take inspiration from Gin's simplicity and developer experience without copying its internals. Design the request and response model around verified Rattle capabilities, not Rust compatibility.
+Fang aims to be a lightweight, high-performance HTTP web framework for Rattle. Take inspiration from Gin's simplicity and developer experience without copying its internals. Design the request and response model around verified Rattle capabilities, not Rust compatibility.
 
 ## Target qualities (Planned)
 
@@ -24,7 +24,7 @@ Planned: build a lightweight, high-performance HTTP web framework for Rattle. Ta
 
 ### Core HTTP exchange (Implemented)
 
-The exchange uses blocking `std::net` TCP sockets and accepts one connection per `serve_one` call. Accept can block while idle. The selected upstream revision has no asynchronous network runtime; the exchange does not provide cancellation, graceful shutdown, or concurrent handling. Socket operations and socket drops require unconfined code. The baseline workflow runs the pinned upstream TCP loopback test as a toolchain capability check; it does not establish Fang HTTP behavior or resource bounds.
+The baseline single-exchange API uses blocking `std::net` TCP sockets and accepts one connection per `serve_one` call. Accept can block while idle. No ready-made general network reactor/executor was established at the selected upstream revision; that one-shot API does not provide cancellation, graceful shutdown, or concurrent handling; separate server entry points below provide bounded concurrent admission and cooperative stop. Socket operations and socket drops require unconfined code. The baseline workflow runs the pinned upstream TCP loopback test as a toolchain capability check; it does not establish Fang HTTP behavior or resource bounds.
 
 `serve_one` accepts only `GET`; the routed entry point accepts method tokens as described below. Both accept one request per connection using HTTP/1.0 or HTTP/1.1 and an origin-form target. They require exactly three request-line tokens separated by single spaces; the version token is case-sensitive and must be exactly `HTTP/1.0` or `HTTP/1.1`. The target begins `/`. In the path, Fang accepts RFC 3986 [`pchar`](https://www.rfc-editor.org/rfc/rfc3986#section-3.3) and `/`; in the optional query, `pchar`, `/`, and `?`. A percent sign must begin a valid `%HH` triplet. Fragments, raw whitespace, controls, and non-ASCII bytes are rejected. Fang preserves target bytes without decoding or normalization and never maps them to a filesystem path.
 
@@ -257,7 +257,7 @@ Fang emits fields in insertion order. Across all helpers, metadata is limited to
 - `add_header(name, value)` accepts a nonempty HTTP token and an opaque printable ASCII value. Empty is valid; leading or trailing space, tabs, controls, DEL, and non-ASCII are not. Names are unique ignoring ASCII case. `Content-Type`, `Location`, and `Set-Cookie` require their own helpers. `Connection`, `Content-Length`, `Transfer-Encoding`, `Trailer`, `Upgrade`, `TE`, `Keep-Alive`, and `Proxy-Connection` cannot be set.
 - `content_type(value)` adds one `type/subtype`, optionally followed by exactly `; charset=utf-8`. Each component is 1–127 bytes, starts with an ASCII letter or digit and otherwise allows only ASCII letters, digits and `!#$&-^_.+`. There is no implicit media type.
 - `Response::redirect(location)` returns an empty 302 with one `Location`, or `None`. The path must be `/` or start with a single `/` and contain nonempty ASCII unreserved segments (letters, digits, `-._~`); a trailing slash is allowed, but `.` and `..` segments are not. The optional query uses the request-target query grammar and excludes percent-encoded C0 and DEL bytes. No absolute or network-path URLs, fragments, backslashes, or path escapes are accepted. The response does not control how a client follows a 302 or what a destination handler does.
-- `set_cookie(name, value)` emits a separate `Set-Cookie` line for each distinct case-sensitive token name. Values can be empty or contain unquoted RFC cookie-octets: printable ASCII other than space, `"`, comma, semicolon, or backslash. Each cookie has exactly `Path=/; Secure; HttpOnly; SameSite=Lax`. Fang emits the header; it supplies neither TLS nor a guarantee that a browser accepts the cookie.
+- `set_cookie(name, value)` emits a separate `Set-Cookie` line for each distinct case-sensitive token name. Values can be empty or contain unquoted RFC cookie-octets: printable ASCII other than space, `"`, comma, semicolon, or backslash. Each cookie has exactly `Path=/; Secure; HttpOnly; SameSite=Lax`. Fang emits the header; the cookie helper does not establish TLS or guarantee that a browser accepts the cookie.
 
 Fixed parser rejections, route misses and dispatch failures carry no application metadata.
 
@@ -469,6 +469,14 @@ Use socket tests for streaming bodies, peer behavior, timing and deadlines, pers
 
 The [getting-started guide](GETTING_STARTED.md) uses a one-shot loopback example from a separate consumer module. The proof-enabled [consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50560839371/job/156010804541) executes the example and checks the exact response. The guide documents the verified setup and one-shot limitations; the API is not stable.
 
+## Owned HTTP continuations (experimental)
+
+The fixed concurrent server offers opt-in `Response::defer_after` and `Response::defer_readable`, parking an owned bounded response on an actual one-shot timer or readable TCP descriptor and releasing its worker until readiness. Admission shares the WebSocket parking allowance; expired/stopped pending drafts are dropped and generation-tagged registrations prevent stale wakeups. The [contract and matched verification](ASYNC_HANDLERS.md) document limits, nonblocking owned TCP requirements and one-shot callbacks. Serial, adaptive and buffered HTTPS paths do not support deferred responses. This is not a general Future executor, async database driver or hard cancellation guarantee for an active callback.
+
+## Optional package boundaries
+
+The default Fang target has no dependency on the independent [Redis/Valkey](../packages/fang-redis/README.md), [PostgreSQL](../packages/fang-postgres/README.md), or [NATS/JetStream](../packages/fang-nats/README.md) modules. Their public APIs are bounded synchronous clients, not general asynchronous HTTP handlers. Optional authenticated transports use the separately versioned [OpenSSL adapter](../packages/fang-tls-openssl/README.md) and explicit foreign assumptions. The [buffered HTTPS pilot](../packages/fang-https-openssl/README.md) is a separate serving module. It does not add TLS, persistent HTTPS, HTTP/2, WSS or streaming capabilities to native Fang. See [status](STATUS.md#verified-current-features-on-master) and each package for exact verified scope.
+
 ## Constraints
 
 - The mandatory Rattle CI baseline runs on approved remote Linux runners only. See the [project standards](../AGENTS.md) for the platform rule and security requirements.
@@ -480,7 +488,7 @@ The [getting-started guide](GETTING_STARTED.md) uses a one-shot loopback example
 - Rust API compatibility or reuse of Rust web framework crates.
 - Desktop, mobile, or graphical interfaces.
 - Deployment, hosting, or orchestration tooling.
-- Public API stability before the MVP is complete.
+- Public API stability before an explicit stability milestone. The published experimental MVP does not stabilize APIs.
 - macOS build support.
 
 ## Application setup

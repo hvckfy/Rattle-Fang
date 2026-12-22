@@ -13,6 +13,8 @@ about: Coordinate a feature, fix, test, documentation or CI change before starti
 
 <!-- What observable result would show this is complete? Include relevant checks or examples. -->
 
+Documentation: <!-- Name the expected Markdown updates (README/API/configuration/installation, index/status/design/PLAN/bench/package docs as applicable) or the concrete reason no changes are expected. The implementing PR must review and update affected docs. -->
+
 Benchmark: <!-- Needed or not, and why. See docs/benchmarks.md#when-to-run-benchmarks. -->
 
 ## Owner and related work

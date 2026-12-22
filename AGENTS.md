@@ -4,7 +4,7 @@ These rules apply to everyone and every tool working in this repository.
 
 ## 1. Project scope
 
-- Fang is a lightweight, high-performance HTTP web framework planned for Rattle. Take inspiration from Gin's simplicity and developer experience, not its internals.
+- Fang is an experimental HTTP framework for Rattle with a verified bounded HTTP/1 implementation; performance claims require measured evidence. Take inspiration from Gin's simplicity and developer experience, not its internals.
 - Production-quality open source is a goal, not a readiness claim. Implement the framework incrementally according to [PLAN.md](PLAN.md). The upstream Rattle toolchain baseline does not build Fang; Fang-specific checks must name their targets explicitly. Distinguish implemented and verified behavior from planned work. Do not imply that a supported or stable public API, examples, installable package, release, or production-ready deployment exists unless the roadmap verifies it.
 - Follow explicit user requirements and verified repository facts. When instructions conflict or assumptions lack evidence, resolve them before proceeding. Use [PLAN.md](PLAN.md) as the canonical roadmap and [the docs index](docs/README.md) to find supporting documents.
 
@@ -58,7 +58,9 @@ These rules apply to everyone and every tool working in this repository.
 
 - Write concise, active, technically accurate English. Omit marketing, emojis, filler, dates, authorship, conversation, chronology, decision logs, and AI logs.
 - Use the present tense for implemented behavior. Label unrealized work as Planned and keep it separate in the plan, status, or design documents.
-- Describe real behavior, limitations, and errors. Update affected docs with the change, use exact-case relative links for internal references, and exercise realistic executable examples in CI.
+- Describe real behavior, limitations, and errors. Use exact-case relative links for internal references, and exercise realistic executable examples in CI.
+- Every PR must review affected Markdown and update it in the same PR when behavior, public API, configuration, installation, dependencies, limits, verification or release status changes. Review root `README.md` for capability/API/configuration/installation changes, and the documentation index, status, design, plan, benchmark and optional-package documentation as applicable. Distinguish published tags from unreleased default-branch changes, and link exact verification evidence rather than treating plans or pending PRs as current behavior.
+- The PR description must list the documentation reviewed and changed, or give a concrete reason why the change has no documentation impact. Reviewers check factual claims against the implementation and verified evidence, and request changes before merge when documentation is stale or incomplete. Do not edit unrelated files just to satisfy this rule.
 
 ## 11. Repository documentation structure
 

@@ -35,8 +35,7 @@ queue-sized parking allowance with WebSocket upgrades; excess admission returns
 
 Waits must be nonzero and at most 60 seconds. A timer has additional bounded
 scheduling grace of at most the configured read timeout and 60 seconds. Socket
-waits expire at their supplied deadline. Stop, timeout and kernel HUP/error
-cancel pending continuations by dropping their owned state. An orderly peer
+waits expire at their supplied deadline. Stop, timeout and HUP/error on the client connection cancel pending continuations by dropping their owned state. HUP/error on the owned readable TCP source resumes its continuation; the callback handles EOF or error without blocking. An orderly peer
 half-close is not treated as cancellation; a peer FIN alone can be ambiguous,
 so a disconnected peer may retain a slot until readiness or deadline.
 A continuation already running is not preempted. Generation-tagged one-shot
@@ -110,3 +109,7 @@ Fang, 46.15 for Gin and 46.86 for Axum. Delayed JSON P99 was 55.84, 66.93
 and 64.31 ms respectively. This is an opt-in resource/latency trade-off, not
 a universal speed or CPU win. The comparison measures this exact revision,
 not subsequent source revisions or arbitrary database/future workloads.
+
+## Final ordinary HTTP regression
+
+The final synchronized merged implementation `61ab3eefdb29440b0cf43b5f8881880663234225` is compared with base `1e34c56cc68cf96c482f8d3a55b8c2d5c244d103` in [run 51157463293](https://github.com/hvckfy/Rattle-Fang/actions/runs/51157463293), with [raw artifact](https://github.com/hvckfy/Rattle-Fang/actions/runs/51157463293/artifacts/17591435705). All 384 matched samples and 25,165,824 measured requests passed with zero errors or unattempted requests. Geometric means of the 16 paired cell medians changed throughput −0.322%, P99 +0.339%, CPU/request +0.233% and RSS +0.837% (approximately 32 KiB). Cell medians varied. This matched runner did not establish a material ordinary default-path slowdown. The earlier 300-sample waiting/mixed result remains scoped to its exact recorded revision, not this later regression run. The ordinary synchronous API and defaults are unchanged.
