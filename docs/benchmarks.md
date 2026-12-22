@@ -52,6 +52,29 @@ A second manual extended run on current `master`, [run 50647136389, attempt 1](h
 
 JSON object serialization and request binding remain excluded because Fang and Gin do not provide equivalent benchmark operations here. The JSON endpoint measures delivery of pre-encoded bytes, not a serializer comparison.
 
+## When to run benchmarks
+
+Benchmark a change that can affect work done on every request or connection.
+
+| Trigger | Applies to |
+| --- | --- |
+| Automatic on pull requests | Changes to `benchmarks/**`, `.github/workflows/benchmarks.yml`, `src/server.rt`, `src/stream.rt`, `src/buffered_body.rt`, `MODULE.bazel*` or `.bazel*`. |
+| Automatic on `master` | Pushes that match the path filter in the [workflow](../.github/workflows/benchmarks.yml). |
+| `benchmark` label required | Changes to request parsing, route dispatch, middleware execution, response serialization, buffering, workers, queueing, admission or timeouts outside the automatic paths; opt-in features that run on each request, to check that the disabled path adds no noticeable cost; proof work that changes production code on these paths; any pull request that claims a performance effect. |
+| Not needed | Documentation, tests, proofs that leave production code unchanged, and helpers that run only when a handler calls them. |
+
+The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect. On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
+
+On an issue, the label means that the work is expected to provide benchmark evidence. By roadmap item:
+
+- **FANG-030, FANG-031:** expected.
+- **FANG-022:** when a policy runs on each request.
+- **FANG-035:** only when production code changes.
+- **FANG-024, FANG-025, FANG-034:** normally not needed.
+- **FANG-010:** one manual `extended` run before a release, for information and not as a release gate.
+
+One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
+
 ## Workload
 
 - Both [Fang](../benchmarks/fang_server.rt) and [Gin](../benchmarks/gin/main.go) register the two endpoints below with no middleware or access logging. Each request is bodyless HTTP/1.1 and expects `200`, without compression or TLS.
@@ -94,7 +117,7 @@ Gin is the requested comparison target and adds no dependency to Fang itself. Th
 
 ## Reproduce on hosted Linux
 
-The workflow runs the routine matrix on benchmark-affecting PRs and `master` pushes using [GitHub path filters](https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions#onpushpull_requestpull_request_targetpathspaths-ignore); routine docs-only changes do not trigger it. Do not require this path-filtered workflow as an unconditional branch check. To rerun both modes at all five client counts on an authorized branch with the workflow available, dispatch:
+The workflow runs the routine matrix on `master` pushes that match its path filter. Pull requests follow the [benchmark policy](#when-to-run-benchmarks). To rerun both modes at all five client counts on an authorized branch with the workflow available, dispatch:
 
 ```sh
 gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref master -f matrix=extended

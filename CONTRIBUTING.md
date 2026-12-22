@@ -19,7 +19,9 @@ The [documentation website workflow](.github/workflows/docs-site.yml) builds the
 
 On a new PR head, the base-version classifier selects only checks affected by the complete merge-base diff; a docs-only head does not run unrelated code checks. On a linear update, it starts at the event's previous head and looks back at most eight first-parent commits. It compares each candidate directly with the new head. To skip a previously applicable job it requires a unique successful PR workflow run for the candidate, the same PR, repositories, refs and base SHA, and a successful named hosted job in the current attempt. An intermediate skipped job is not evidence; the search may continue to an earlier head. The classification log identifies the reused SHA, run ID and attempt. Missing or conflicting evidence runs applicable jobs instead. Merges, rewritten history, and changes to workflows or classifier policy require fresh checks.
 
-The consumer runs when the root README's single executable Rattle sample changes or cannot be identified. Fang source, proofs, root build inputs and unknown paths trigger exchange, consumer and benchmark checks. Root tests trigger exchange; consumer tests trigger consumer. Documentation and website checks still run, and the archive is rebuilt and verified for each PR head.
+The consumer runs when the root README's single executable Rattle sample changes or cannot be identified. Fang source, proofs, root build inputs and unknown paths trigger exchange and consumer checks. Root tests trigger exchange; consumer tests trigger consumer. Documentation and website checks still run, and the archive is rebuilt and verified for each PR head.
+
+The benchmark workload runs on a pull request only when the [benchmark policy](docs/benchmarks.md#when-to-run-benchmarks) selects its paths or the PR has the `benchmark` label. The author decides whether the label is needed and states the reason in the PR description; the reviewer checks that decision.
 
 A newer push cancels unfinished Rattle, benchmark and archive runs of the same PR. A cancelled run is never reuse evidence.
 
