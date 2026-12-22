@@ -31,14 +31,14 @@ The [proof cache workflow](.github/workflows/proof-cache.yml) checks the pinned 
 
 1. Confirm the scope, dependencies and acceptance criteria on the claimed issue. Use the roadmap ID or issue number as the task ID.
 2. Create a task branch named `<type>/<task-id>-<description>`. Use `feat`, `fix`, `refactor`, `docs`, `test`, `ci`, `perf`, or `chore` as the type and a short, hyphenated description.
-3. Keep the change coherent and preserve unrelated work. Update affected tests, documentation, and roadmap entries. Leave unfinished tasks unchecked.
+3. Keep the change coherent and preserve unrelated work. Review affected Markdown and update tests, documentation and roadmap entries in the same PR. Changes to capability, public API, configuration or installation must review the root README; review the docs index, status, design, plan, benchmarks and relevant package README as applicable. Distinguish published release behavior from unreleased default-branch features. Leave unfinished tasks unchecked. If no documentation changes are warranted, explain the concrete reason in the PR rather than making blanket edits.
 4. Review the complete diff against the project standards. Exclude secrets, temporary files, unrelated edits, and generated artifacts.
 
 ## Submit and merge
 
 1. Commit using [Conventional Commits](https://www.conventionalcommits.org/), such as `docs: clarify the CI baseline`. Push the task branch and open a pull request.
 2. Link the issue in the PR description. Use `Closes #123` when merging into `master` completes the issue. Use `Refs #123` for partial work and record what remains on the issue. Include the roadmap ID when applicable. Explain the change and report applicable tests and checks with actual results or reasons they did not run. Run required checks only on approved remote Linux CI.
-3. Merge only after acceptance criteria, required review, and applicable CI checks are satisfied. Never bypass branch protections or force-push shared history. Do not perform other destructive history operations without approval.
+3. Reviewers verify the documentation-impact statement against the actual change and check claims, limits, links, examples and verification evidence. Request changes when affected Markdown is missing or stale. Merge only after acceptance criteria, required review, and applicable CI checks are satisfied. Never bypass branch protections or force-push shared history. Do not perform other destructive history operations without approval.
 4. After each successful merge, verify that the intended changes are present on the default branch. For squash or rebase merges, compare the integrated content or patch rather than relying on commit ancestry.
 5. Confirm the task branch has no unique unfinished work and no active dependent branch. Remove the completed local and remote task branches and their clean worktrees, prune stale Git references and worktree registrations, and fast-forward the local default branch. Preserve uncommitted, unique, user-created, and active work; never force cleanup or discard work that has not been verified.
 
