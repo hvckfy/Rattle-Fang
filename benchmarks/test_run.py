@@ -10,7 +10,7 @@ from run import (SERVER_TIMEOUT, accept_cases, accept_measurement_covered, accep
                  accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
-                 memory_cases, process_memory, server_command, sse_cases, trace_overhead, unavailable,
+                 memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
                  verify_backlog, waiting_cases)
 
 
@@ -459,6 +459,36 @@ class WaitingTests(unittest.TestCase):
             self.assertEqual(result["smaps_rollup"]["value"]["Private_Dirty"], 65536)
             self.assertEqual((root / "ready.smaps").read_text(), "example mapping\n")
             self.assertEqual(process_memory(43, root, "missing", proc=root)["status"]["status"], "unavailable")
+
+    def test_stack_mapping_attribution_deduplicates_and_reports_coverage(self):
+        maps = (
+            "1000-3000 rw-p 00000000 00:00 0\nRss: 8 kB\nPss: 6 kB\nPrivate_Dirty: 4 kB\n"
+            "4000-8000 rw-p 00000000 00:00 0 [stack]\nRss: 4 kB\nPss: 4 kB\nPrivate_Dirty: 4 kB\n"
+            "9000-a000 rw-p 00000000 08:02 2 /file\nRss: 4 kB\n"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tasks = root / "42/task"
+            for tid, line in enumerate(("0 0x0 0x0 0x0 0x0 0x0 0x0 0x2000 0x10",
+                                        "-1 0x2100 0x10", "-1 0x7000 0x10",
+                                        "running", "-1 0x9500 0x10", "bad record", None)):
+                task = tasks / str(tid)
+                task.mkdir(parents=True)
+                if line is not None:
+                    (task / "syscall").write_text(line)
+            result = stack_mapping_residency(42, maps, root)
+            self.assertEqual(result["status"], "measured")
+            value = result["value"]
+            self.assertEqual(value["coverage"], dict(threads=7, sampled=7, matched=3, running=1,
+                                                     inaccessible=1, malformed=1, outside_candidate=1, capped=0))
+            self.assertEqual(value["unique_mappings"], 2)
+            self.assertEqual(value["size_bytes"], 24576)
+            self.assertEqual(value["rss_bytes"], 12288)
+            self.assertEqual(value["pss_bytes"], 10240)
+            self.assertEqual(value["private_dirty_bytes"], 8192)
+            empty = stack_mapping_residency(42, "1000-3000 r--p 00000000 00:00 0", root)
+            self.assertEqual(empty["status"], "unavailable")
+            self.assertEqual(empty["coverage"]["matched"], 0)
 
     def test_sse_matrix_rotates_all_four_arms(self):
         cases = list(sse_cases())

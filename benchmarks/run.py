@@ -2,7 +2,7 @@
 """Run the pinned loopback benchmark executables on a GitHub-hosted Linux runner."""
 
 import argparse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 import hashlib
 import http.client
 import json
@@ -30,6 +30,8 @@ WAITING_DELAYS = (1, 20, 100)
 WAITING_WORKERS = (64, 256, 1024)
 MEMORY_WORKERS = (64, 256, 512, 768, 1024)
 MEMORY_REPETITIONS = len(MEMORY_WORKERS)
+MEMORY_QUIET_SECONDS = 1.0
+STACK_THREAD_LIMIT = 2048
 SSE_STREAMS = 64
 SSE_HOLD_SECONDS = 3
 SSE_PROBES = 16
@@ -101,7 +103,86 @@ def peak_rss(pid):
     return unavailable("server VmHWM was not readable or not reported")
 
 
-def process_memory(pid, logs, phase, keep_maps=False, proc=Path("/proc")):
+def stack_mapping_residency(pid, smaps, proc=Path("/proc")):
+    """Bounded, passive attribution to VMAs containing sampled thread stack pointers.
+
+    A VMA can include TLS or other data. This is not exact stack usage or an
+    allocator attribution. Missing/active threads and unmapped pointers remain
+    visible, and raw syscall arguments, pointers and TIDs are not exported.
+    """
+    mappings = []
+    current = None
+    for line in smaps.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) >= 5 and "-" in fields[0] and len(fields[1]) == 4:
+            try:
+                start, end = (int(value, 16) for value in fields[0].split("-", 1))
+            except ValueError:
+                continue
+            name = fields[5] if len(fields) == 6 else ""
+            current = dict(start=start, end=end, size_bytes=end - start,
+                           candidate=(fields[1] == "rw-p" and
+                                      (not name or name == "[stack]" or name.startswith("[anon:"))))
+            mappings.append(current)
+        elif current is not None and len(fields) == 3 and fields[2] == "kB":
+            metric = {"Rss:": "rss_bytes", "Pss:": "pss_bytes",
+                      "Private_Dirty:": "private_dirty_bytes"}.get(fields[0])
+            if metric:
+                try:
+                    current[metric] = int(fields[1]) * 1024
+                except ValueError:
+                    pass
+    if not mappings:
+        return unavailable("no readable smaps VMA headers")
+    mappings.sort(key=lambda item: item["start"])
+    starts = [item["start"] for item in mappings]
+    try:
+        tasks = sorted((proc / str(pid) / "task").iterdir())
+    except OSError as error:
+        return unavailable(f"thread enumeration unavailable: {error.strerror}")
+    coverage = dict(threads=len(tasks), sampled=0, matched=0, running=0,
+                    inaccessible=0, malformed=0, outside_candidate=0, capped=0)
+    matched = set()
+    for task in tasks[:STACK_THREAD_LIMIT]:
+        coverage["sampled"] += 1
+        try:
+            # The final two fields of a stopped-in-syscall record are SP and IP.
+            # Running threads can change state between observations; do not stop them.
+            fields = (task / "syscall").read_text().split()
+        except OSError:
+            coverage["inaccessible"] += 1
+            continue
+        if fields == ["running"]:
+            coverage["running"] += 1
+            continue
+        try:
+            if len(fields) not in (3, 9):
+                raise ValueError("unexpected syscall record")
+            number = int(fields[0])
+            if (len(fields) == 3) != (number == -1):
+                raise ValueError("unexpected syscall fields")
+            pointer = int(fields[-2], 16)
+        except (ValueError, IndexError):
+            coverage["malformed"] += 1
+            continue
+        index = bisect_right(starts, pointer) - 1
+        if index < 0 or pointer >= mappings[index]["end"] or not mappings[index]["candidate"]:
+            coverage["outside_candidate"] += 1
+            continue
+        coverage["matched"] += 1
+        matched.add(index)
+    coverage["capped"] = max(0, len(tasks) - STACK_THREAD_LIMIT)
+    result = dict(coverage=coverage, unique_mappings=len(matched))
+    if not matched:
+        return dict(unavailable("no thread stack pointer matched a private writable anonymous VMA"),
+                    **result)
+    for metric in ("size_bytes", "rss_bytes", "pss_bytes", "private_dirty_bytes"):
+        values = [mappings[index].get(metric) for index in matched]
+        result[metric] = sum(values) if None not in values else None
+    return observed(result)
+
+
+def process_memory(pid, logs, phase, keep_maps=False, proc=Path("/proc"), attribute_stacks=False):
     """Snapshot residency outside measured request time; maps may be unavailable."""
     root = proc / str(pid)
     report = {}
@@ -124,12 +205,19 @@ def process_memory(pid, logs, phase, keep_maps=False, proc=Path("/proc")):
             report[source] = observed(values) if values else unavailable("memory fields were absent")
         except (OSError, ValueError) as error:
             report[source] = unavailable(f"memory snapshot unavailable: {error}")
-    if keep_maps:
+    if keep_maps or attribute_stacks:
         try:
-            (logs / f"{phase}.smaps").write_text((root / "smaps").read_text())
-            report["maps"] = observed(f"{phase}.smaps")
+            maps = (root / "smaps").read_text()
+            if keep_maps:
+                (logs / f"{phase}.smaps").write_text(maps)
+                report["maps"] = observed(f"{phase}.smaps")
+            if attribute_stacks:
+                report["stack_mappings"] = stack_mapping_residency(pid, maps, proc)
         except OSError as error:
-            report["maps"] = unavailable(f"memory map snapshot unavailable: {error}")
+            if keep_maps:
+                report["maps"] = unavailable(f"memory map snapshot unavailable: {error}")
+            if attribute_stacks:
+                report["stack_mappings"] = unavailable("memory map snapshot unavailable")
     return report
 
 
@@ -470,7 +558,8 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     if report[phase]["status"] != "passed":
                         raise RuntimeError(f"{phase} workload failed")
                     if phase == "readiness" and diagnostic and diagnostic.get("memory_profile"):
-                        report["memory"] = {"ready": process_memory(server.pid, logs, "ready", repetition == 1)}
+                        report["memory"] = {"ready": process_memory(
+                            server.pid, logs, "ready", repetition == 1, attribute_stacks=True)}
 
                 if diagnostic and "sampling" in diagnostic:
                     report["listener"] = listener_context(server.pid, port, calibration)
@@ -483,7 +572,13 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                 )
                 report["server_peak_rss_bytes"] = peak_rss(server.pid)
                 if diagnostic and diagnostic.get("memory_profile"):
-                    report["memory"]["after"] = process_memory(server.pid, logs, "after", repetition == 1)
+                    report["memory"]["after"] = process_memory(
+                        server.pid, logs, "after", repetition == 1, attribute_stacks=True)
+                    quiet_start = time.monotonic()
+                    time.sleep(MEMORY_QUIET_SECONDS)
+                    report["memory"]["quiet_elapsed_seconds"] = time.monotonic() - quiet_start
+                    report["memory"]["quiet"] = process_memory(
+                        server.pid, logs, "quiet", repetition == 1, attribute_stacks=True)
                 if report["measurement"]["status"] != "passed":
                     raise RuntimeError("measured workload failed")
             finally:
@@ -900,7 +995,8 @@ def memory_summary(report):
     lines = [
         f"## Worker memory comparison: {report['status']}", "",
         f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']}", "",
-        "Memory snapshots occur outside measured request time; the ready snapshot follows one health request.", "",
+        "Memory snapshots occur outside measured request time; the ready snapshot follows one health request.",
+        "Stack-containing VMAs are a sampled attribution, not exact stack or allocator usage. See per-sample coverage.", "",
         "| Wait ms | Clients | Workers | Passed | Req/s | P99 ms | Ready RSS MiB | Peak RSS MiB | Threads |",
         "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
@@ -918,6 +1014,26 @@ def memory_summary(report):
                      median([mib(ready(row, "VmRSS")) for row in valid]),
                      median([mib(row["server_peak_rss_bytes"]["value"]) for row in valid]),
                      median([ready(row, "Threads") for row in valid], 0)))) + " |")
+    lines += ["", "### Post-workload attribution", "",
+              "Medians where all passed samples have the metric; mappings are deduplicated and can include TLS.",
+              "The quiet snapshot follows a one-second pause after the post-workload snapshot. It is not a trim intervention.",
+              "", "| Wait ms | Clients | Workers | After RSS MiB | Quiet RSS MiB | Matched thread pointers % (after) | Stack-containing VMA RSS MiB (after) | Stack-containing VMA virtual MiB (after) |",
+              "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for (delay, clients, workers), rows in cells.items():
+        valid = [row for row in rows if row["status"] == "passed"]
+        def memory_value(row, phase, group, metric):
+            return ((row.get("memory", {}).get(phase, {}).get(group, {}).get("value") or {}).get(metric))
+        def coverage_ratio(row):
+            mapping = row.get("memory", {}).get("after", {}).get("stack_mappings", {})
+            coverage = (mapping.get("value") or mapping).get("coverage", {})
+            sampled = coverage.get("sampled", 0)
+            return 100 * coverage.get("matched", 0) / sampled if sampled else None
+        lines.append("| " + " | ".join(map(str, (delay, clients, workers,
+            median([mib(memory_value(row, "after", "status", "VmRSS")) for row in valid]),
+            median([mib(memory_value(row, "quiet", "status", "VmRSS")) for row in valid]),
+            median([coverage_ratio(row) for row in valid]) + "%" if valid and all(coverage_ratio(row) is not None for row in valid) else "n/a",
+            median([mib(memory_value(row, "after", "stack_mappings", "rss_bytes")) for row in valid]),
+            median([mib(memory_value(row, "after", "stack_mappings", "size_bytes")) for row in valid])))) + " |")
     lines += ["", "See `memory-results.json` and the per-sample map snapshots. VmStk alone is not a measurement of every worker stack."]
     return "\n".join(lines) + "\n"
 
