@@ -36,7 +36,10 @@ enum {
     MAX_CA_BYTES = 8388608,
     MAX_NAME = 253,
     MAX_PATH_BYTES = 4095,
-    MAX_ITERATIONS = 1000000
+    MAX_ITERATIONS = 1000000,
+    MAX_CERT_LIST = 262144,
+    MAX_CHAIN_DEPTH = 16,
+    MIN_SECURITY_LEVEL = 2
 };
 #define MAX_TIMEOUT_MS UINT64_C(86400000)
 
@@ -240,12 +243,12 @@ uint64_t fang_tls_open(int32_t fd, const uint8_t *identity, size_t identity_len,
     if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1 ||
         SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1) goto done;
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    SSL_CTX_set_security_level(ctx, 2);
+    SSL_CTX_set_security_level(ctx, MIN_SECURITY_LEVEL);
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
     // Retain a modest bound on certificate-chain length in the peer handshake.
-    SSL_CTX_set_verify_depth(ctx, 16);
-    SSL_CTX_set_max_cert_list(ctx, 262144);
+    SSL_CTX_set_verify_depth(ctx, MAX_CHAIN_DEPTH);
+    SSL_CTX_set_max_cert_list(ctx, MAX_CERT_LIST);
     *error = VERIFY;
     if (!load_ca(ctx, path)) goto done;
     ssl = SSL_new(ctx);
