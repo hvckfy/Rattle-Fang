@@ -95,7 +95,7 @@ Each `MultipartPart` owns its `name`, optional `filename`, optional `content_typ
 
 `MediaType` reports an unusable request type or boundary, `Malformed` reports invalid or truncated framing and metadata, and `Limit` reports an exceeded caller limit or part header bound. Errors carry no input, and any error discards all parts. The helper sends no response; the handler chooses the status.
 
-Streaming to storage, `multipart/mixed` and nested parts are not supported. Memory use is bounded by the buffered request body plus one copy of its content.
+Streaming to storage, `multipart/mixed` and nested parts are not supported. While parsing, the parts and one assembly buffer can together hold up to twice the body size in addition to the buffered request body.
 
 ### In-memory attachments
 
