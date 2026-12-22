@@ -377,8 +377,12 @@ fn main() -> io::Result<()> {
     check(&router, b"GET /get HTTP/1.1\r\n\r\n",
         b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n")?;
 
-    let mut large = String::new();
-    for _ in 0..32768 { large.push_str("é"); }
+    // Double two bytes up to exactly 64 MiB.
+    let mut large = String::from("é");
+    for _ in 0..25 {
+        let half = large.clone();
+        large.push_str(&half);
+    }
     assert!(Response::text(&large).is_ok());
     large.push_str("x");
     assert!(matches!(Response::text(&large), Err(ApplicationError::Internal)));

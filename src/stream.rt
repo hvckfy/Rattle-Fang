@@ -59,9 +59,9 @@ impl<'a> StreamWriter<'a> {
     }
 
     fn prefix(&mut self, mut length: usize) -> Result<(), RequestError> {
-        // ServerConfig caps the unit at 65536 (five hexadecimal digits).
-        let mut frame = *b"00000\r\n";
-        let mut i = 5;
+        // ServerConfig caps the unit at 64 MiB (seven hexadecimal digits).
+        let mut frame = *b"0000000\r\n";
+        let mut i = 7;
         while length != 0 {
             i -= 1;
             frame[i] = b"0123456789abcdef"[length % 16];

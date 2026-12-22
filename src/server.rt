@@ -1,5 +1,5 @@
 use crate::pool::Pool;
-use crate::{exchange_bounded, Middleware, Route, Router, Service, BODY_LIMIT};
+use crate::{exchange_bounded, Middleware, Route, Router, Service, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::Input;
 use std::io;
@@ -31,14 +31,20 @@ const ENOBUFS: i32 = 105;
 const EHOSTDOWN: i32 = 112;
 const EHOSTUNREACH: i32 = 113;
 
-/// Listener and per-connection limits. Both byte caps must be in 1..=65536. Timeouts
-/// must be positive and no longer than 24 hours.
+/// Listener and per-connection limits. Both byte caps must be in 1..=67108864 (64 MiB).
+/// Timeouts must be positive and no longer than 24 hours.
 /// Defaults: 65,536 bytes for each cap and five seconds for each timeout.
 pub struct ServerConfig {
     /// Requested Linux listen queue limit, 1..=i32::MAX (default 4096).
     /// Linux caps it at `net.core.somaxconn`.
     pub listen_backlog: u32,
+    /// Maximum decoded request body. Each worker can hold one body in memory. The complete body
+    /// must arrive within `read_timeout`, so raise both together.
     pub request_body_limit: usize,
+    /// Request body bytes that all connections of a concurrent server may hold together. None, the
+    /// default, sets no such limit. Must be at least `request_body_limit`. A request whose body does
+    /// not fit gets a fixed 503 and its connection closes. Serial serving holds one body at a time.
+    pub request_body_budget: Option<usize>,
     /// Maximum buffered body, raw stream unit, or encoded SSE event (not total stream size).
     pub response_body_limit: usize,
     /// Maximum inactivity during a receive, and maximum wait for the first bytes of a request.
@@ -52,8 +58,8 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         let timeout = Duration::from_secs(5);
-        Self { listen_backlog: DEFAULT_LISTEN_BACKLOG, request_body_limit: BODY_LIMIT, response_body_limit: BODY_LIMIT,
-            idle_timeout: timeout, read_timeout: timeout, write_timeout: timeout }
+        Self { listen_backlog: DEFAULT_LISTEN_BACKLOG, request_body_limit: BODY_LIMIT,
+            request_body_budget: None, response_body_limit: BODY_LIMIT, idle_timeout: timeout, read_timeout: timeout, write_timeout: timeout }
     }
 }
 
@@ -63,7 +69,11 @@ impl ServerConfig {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         for limit in [self.request_body_limit, self.response_body_limit] {
-            if limit == 0 || limit > BODY_LIMIT { return Err(io::ErrorKind::InvalidInput.into()); }
+            if limit == 0 || limit > MAX_BODY_LIMIT { return Err(io::ErrorKind::InvalidInput.into()); }
+        }
+        // Otherwise a body within its own limit could never be accepted.
+        if matches!(self.request_body_budget, Some(budget) if budget < self.request_body_limit) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
         for timeout in [self.idle_timeout, self.read_timeout, self.write_timeout] {
             if timeout.is_zero() || timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
@@ -635,13 +645,21 @@ fn fatal_accept_joins_waiting_workers() {
 fn configuration_rejects_out_of_range_limits() {
     let mut config = ServerConfig::default();
     assert!(config.validate().is_ok());
-    for bad in [0, BODY_LIMIT + 1] {
+    for limit in [1, BODY_LIMIT + 1, MAX_BODY_LIMIT] {
+        assert!(ServerConfig { request_body_limit: limit, response_body_limit: limit, ..ServerConfig::default() }
+            .validate().is_ok());
+    }
+    for bad in [0, MAX_BODY_LIMIT + 1] {
         config.request_body_limit = bad;
         assert!(config.validate().is_err());
         config.request_body_limit = 1;
         config.response_body_limit = bad;
         assert!(config.validate().is_err());
         config.response_body_limit = 1;
+    }
+    for (budget, expected) in [(BODY_LIMIT - 1, false), (BODY_LIMIT, true), (usize::MAX, true)] {
+        let config = ServerConfig { request_body_budget: Some(budget), ..ServerConfig::default() };
+        assert_eq!(config.validate().is_ok(), expected);
     }
     assert!(ServerConfig {
         idle_timeout: Duration::from_secs(MAX_TIMEOUT_SECONDS),

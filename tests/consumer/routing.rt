@@ -472,6 +472,6 @@ fn main() -> io::Result<()> {
     assert!(Route::new(b"GET", &vec![b'/'; 2034], unexpected).is_none());
     assert!(Response::new(Status::NotFound, Vec::new()).is_some());
     assert!(Response::new(Status::Ok, vec![0; 65536]).is_some());
-    assert!(Response::new(Status::Ok, vec![0; 65537]).is_none());
+    assert!(Response::new(Status::Ok, vec![0; 67108865]).is_none());
     Ok(())
 }

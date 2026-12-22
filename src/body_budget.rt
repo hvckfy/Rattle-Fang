@@ -1,0 +1,94 @@
+//! Request body bytes that all connections of a concurrent server may hold together.
+
+use std::sync::Mutex;
+
+/// First reservation of a chunked body, whose length is not known in advance.
+const FIRST_STEP: usize = 1024;
+
+pub(super) struct BodyBudget {
+    left: Mutex<usize>,
+}
+
+impl BodyBudget {
+    pub(super) fn new(bytes: usize) -> Self { Self { left: Mutex::new(bytes) } }
+
+    fn take(&self, bytes: usize) -> bool {
+        let mut left = self.left.lock().unwrap();
+        if bytes > *left { return false; }
+        *left -= bytes;
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn left(&self) -> usize { *self.left.lock().unwrap() }
+}
+
+/// Bytes held for one body. Dropping the reservation returns them.
+pub(super) struct Reservation<'a> {
+    budget: Option<&'a BodyBudget>,
+    bytes: usize,
+}
+
+impl<'a> Reservation<'a> {
+    /// Without a budget, every reservation succeeds.
+    pub(super) fn new(budget: Option<&'a BodyBudget>) -> Self { Self { budget, bytes: 0 } }
+
+    /// Hold at least `bytes`. False leaves the reservation unchanged.
+    pub(super) fn hold(&mut self, bytes: usize) -> bool {
+        if bytes <= self.bytes { return true; }
+        if let Some(budget) = self.budget {
+            if !budget.take(bytes - self.bytes) { return false; }
+        }
+        self.bytes = bytes;
+        true
+    }
+
+    /// Make room for the byte that follows `used` ones of a body with at most `limit`.
+    /// The reservation doubles, so a long body asks rarely.
+    pub(super) fn grow(&mut self, used: usize, limit: usize) -> bool {
+        used < self.bytes || self.hold(limit.min(FIRST_STEP.max(2 * self.bytes)))
+    }
+}
+
+impl<'a> Drop for Reservation<'a> {
+    fn drop(&mut self) {
+        if let Some(budget) = self.budget { *budget.left.lock().unwrap() += self.bytes; }
+    }
+}
+
+#[test]
+fn reservations_share_one_budget_and_return_it_once() {
+    let budget = BodyBudget::new(10);
+    let mut first = Reservation::new(Some(&budget));
+    let mut second = Reservation::new(Some(&budget));
+    assert!(first.hold(6));
+    assert!(first.hold(4));
+    assert_eq!(budget.left(), 4);
+    assert!(!second.hold(5));
+    assert_eq!(budget.left(), 4);
+    assert!(second.hold(4));
+    assert!(!first.hold(7));
+    assert_eq!(budget.left(), 0);
+    drop(first);
+    assert_eq!(budget.left(), 6);
+    assert!(second.hold(10));
+    drop(second);
+    assert_eq!(budget.left(), 10);
+}
+
+#[test]
+fn a_growing_reservation_doubles_up_to_the_body_limit() {
+    let budget = BodyBudget::new(5000);
+    let mut held = Reservation::new(Some(&budget));
+    for (used, left) in [(0, 3976), (1023, 3976), (1024, 2952), (2047, 2952), (2048, 2000), (2999, 2000), (3000, 2000)] {
+        assert!(held.grow(used, 3000));
+        assert_eq!(budget.left(), left);
+    }
+    let mut other = Reservation::new(Some(&budget));
+    assert!(other.grow(0, 3000));
+    assert!(!other.grow(1024, 3000));
+    drop(other);
+    drop(held);
+    assert_eq!(budget.left(), 5000);
+    assert!(Reservation::new(None).hold(usize::MAX));
+}
