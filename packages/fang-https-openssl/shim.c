@@ -139,11 +139,56 @@ static bool skip_white(BIO *bio) {
     }
 }
 
-static bool starts(BIO *bio, const char *prefix) {
+// Read exactly one bounded, headerless PEM block. OpenSSL's generic PEM reader
+// can skip unrecognized prefixes, so identify and validate the framing first.
+static bool pem_block(BIO *bio, const char *begin, const char *end,
+                      unsigned char **der, long *der_len) {
     char *data = NULL;
-    long n = BIO_get_mem_data(bio, &data);
-    size_t len = strlen(prefix);
-    return n >= 0 && len <= (size_t)n && memcmp(data, prefix, len) == 0;
+    long pending = BIO_get_mem_data(bio, &data);
+    if (pending <= 0) return false;
+    size_t n = (size_t)pending, pos = 0, lines = 0;
+    bool complete = false;
+    while (pos < n) {
+        size_t start = pos;
+        while (pos < n && data[pos] != '\n') ++pos;
+        size_t length = pos - start;
+        if (length && data[start + length - 1] == '\r') --length;
+        if (pos < n) ++pos;
+        if (!lines) {
+            if (length != strlen(begin) || memcmp(data + start, begin, length) != 0) return false;
+        } else if (length == strlen(end) && memcmp(data + start, end, length) == 0) {
+            if (lines < 2) return false;
+            complete = true;
+            break;
+        } else {
+            if (!length) return false;
+            for (size_t i = 0; i < length; ++i) {
+                unsigned char c = (unsigned char)data[start + i];
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=')) return false;
+            }
+        }
+        ++lines;
+    }
+    if (!complete) return false;
+    BIO *block = BIO_new_mem_buf(data, (int)pos);
+    if (!block) return false;
+    char *name = NULL, *header = NULL;
+    bool ok = PEM_read_bio(block, &name, &header, der, der_len) == 1 &&
+              header && !*header && *der && *der_len > 0;
+    BIO_free(block);
+    OPENSSL_free(name);
+    OPENSSL_free(header);
+    if (ok) {
+        unsigned char discard[256];
+        size_t left = pos;
+        while (left) {
+            int take = left > sizeof discard ? (int)sizeof discard : (int)left;
+            if (BIO_read(bio, discard, take) != take) { ok = false; break; }
+            left -= (size_t)take;
+        }
+    }
+    return ok;
 }
 
 static bool valid_dates(X509 *cert) {
@@ -151,36 +196,44 @@ static bool valid_dates(X509 *cert) {
            X509_cmp_current_time(X509_get0_notAfter(cert)) > 0;
 }
 
-// An encrypted key never causes an interactive prompt.
-static int no_password(char *buffer, int size, int rwflag, void *arg) {
-    (void)buffer;
-    (void)size;
-    (void)rwflag;
-    (void)arg;
-    return 0;
-}
-
 static bool load_chain(SSL_CTX *ctx, const uint8_t *bytes, size_t len) {
     BIO *bio = BIO_new_mem_buf(bytes, (int)len);
     if (!bio) return false;
     X509 *previous = NULL;
     bool ok = false;
-    unsigned int count = 0;
+    unsigned int count = 0, subordinate_cas = 0;
     for (;;) {
         if (!skip_white(bio)) goto done;
         if (BIO_ctrl_pending(bio) == 0) { ok = count > 0; break; }
-        if (count == MAX_CHAIN || !starts(bio, "-----BEGIN CERTIFICATE-----")) goto done;
-        X509 *cert = PEM_read_bio_X509(bio, NULL, no_password, NULL);
-        if (!cert) goto done;
-        bool accepted = valid_dates(cert);
+        if (count == MAX_CHAIN) goto done;
+        unsigned char *der = NULL;
+        long len_der = 0;
+        bool pem_ok = pem_block(bio, "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----", &der, &len_der);
+        const unsigned char *cursor = der;
+        X509 *cert = pem_ok ? d2i_X509(NULL, &cursor, len_der) : NULL;
+        bool consumed = cert && cursor == der + len_der;
+        OPENSSL_free(der);
+        if (!consumed) { X509_free(cert); goto done; }
+        bool accepted = valid_dates(cert) && !(X509_get_extension_flags(cert) & EXFLAG_INVALID);
         if (accepted && !count) {
-            accepted = X509_check_purpose(cert, X509_PURPOSE_SSL_SERVER, 0) == 1 &&
+            // All configured signing suites require a signing-capable leaf.
+            accepted = X509_check_ca(cert) == 0 &&
+                       X509_check_purpose(cert, X509_PURPOSE_SSL_SERVER, 0) == 1 &&
+                       (X509_get_ext_by_NID(cert, NID_key_usage, -1) < 0 ||
+                        (X509_get_key_usage(cert) & KU_DIGITAL_SIGNATURE)) &&
                        SSL_CTX_use_certificate(ctx, cert) == 1;
         } else if (accepted) {
             EVP_PKEY *pubkey = X509_get_pubkey(cert);
-            accepted = pubkey && X509_check_issued(cert, previous) == X509_V_OK &&
+            BASIC_CONSTRAINTS *constraints = X509_get_ext_d2i(cert, NID_basic_constraints, NULL, NULL);
+            long pathlen = X509_get_pathlen(cert);
+            accepted = constraints && constraints->ca && X509_check_ca(cert) == 1 &&
+                       X509_check_purpose(cert, X509_PURPOSE_SSL_SERVER, 1) == 1 &&
+                       (pathlen < 0 || (unsigned long)pathlen >= subordinate_cas) &&
+                       pubkey && X509_check_issued(cert, previous) == X509_V_OK &&
                        X509_verify(previous, pubkey) == 1 && SSL_CTX_add1_chain_cert(ctx, cert) == 1;
+            BASIC_CONSTRAINTS_free(constraints);
             EVP_PKEY_free(pubkey);
+            if (X509_NAME_cmp(X509_get_subject_name(cert), X509_get_issuer_name(cert)) != 0) ++subordinate_cas;
         }
         if (!accepted) { X509_free(cert); goto done; }
         X509_free(previous);
@@ -198,14 +251,23 @@ static bool load_key(SSL_CTX *ctx, const uint8_t *bytes, size_t len) {
     if (!bio) return false;
     bool ok = false;
     EVP_PKEY *key = NULL;
-    // The pilot accepts only an unencrypted PKCS#8 PEM key. Traditional PEM
-    // formats can have encrypted payloads without an encrypted-key header.
-    if (!skip_white(bio) || !starts(bio, "-----BEGIN PRIVATE KEY-----")) goto done;
-    key = PEM_read_bio_PrivateKey(bio, NULL, no_password, NULL);
-    if (!key || !skip_white(bio) || BIO_ctrl_pending(bio) != 0) goto done;
-    ok = SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
+    PKCS8_PRIV_KEY_INFO *info = NULL;
+    unsigned char *der = NULL;
+    long der_len = 0;
+    // Accept exactly one unencrypted PKCS#8 private key. No password callback,
+    // implicit alternate key decoding, or foreign filesystem access.
+    if (!skip_white(bio) || !pem_block(bio, "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", &der, &der_len) ||
+        !skip_white(bio) || BIO_ctrl_pending(bio) != 0) goto done;
+    const unsigned char *cursor = der;
+    info = d2i_PKCS8_PRIV_KEY_INFO(NULL, &cursor, der_len);
+    if (!info || cursor != der + der_len) goto done;
+    key = EVP_PKCS82PKEY(info);
+    ok = key && SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
 done:
     EVP_PKEY_free(key);
+    PKCS8_PRIV_KEY_INFO_free(info);
+    if (der_len > 0) OPENSSL_clear_free(der, (size_t)der_len);
+    else OPENSSL_free(der);
     BIO_free(bio);
     return ok;
 }
@@ -239,7 +301,8 @@ uint64_t fang_https_context(const uint8_t *chain, size_t chain_len,
                             const uint8_t *key, size_t key_len, int32_t *error) {
     *error = INVALID;
     if (!chain || !key || !chain_len || !key_len ||
-        chain_len > MAX_PEM_BYTES || key_len > MAX_KEY_BYTES) return 0;
+        chain_len > MAX_PEM_BYTES || key_len > MAX_KEY_BYTES ||
+        memchr(chain, 0, chain_len) || memchr(key, 0, key_len)) return 0;
     *error = FAILURE;
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) return 0;

@@ -1,4 +1,5 @@
 """Independent HTTPS clients for the hosted optional server fixture."""
+import base64
 import hashlib
 import pathlib
 import socket
@@ -56,7 +57,48 @@ def credentials(directory):
             "-startdate", "20000101000000Z", "-enddate", "20000102000000Z",
             "-extfile", ext, "-out", expired)
     assert keys[0].read_text().startswith("-----BEGIN PRIVATE KEY-----")
-    return root, wrong, chains, keys, expired, fingerprints
+    # A non-CA certificate can sign a child cryptographically; that must not
+    # make it an admissible issuer. A root with pathLen=0 cannot issue a CA.
+    def issue(name, issuer, issuer_key, csr, extension):
+        output = directory / (name + ".pem")
+        extension_file = directory / (name + ".ext")
+        extension_file.write_text(extension)
+        openssl("x509", "-req", "-in", csr, "-CA", issuer, "-CAkey", issuer_key,
+                "-set_serial", str(101 + len(list(directory.glob("*.pem")))),
+                "-days", "1", "-extfile", extension_file, "-out", output)
+        return output
+
+    intermediate_key = directory / "intermediate.key"
+    intermediate_csr = directory / "intermediate.csr"
+    openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", intermediate_key)
+    openssl("req", "-new", "-key", intermediate_key, "-subj", "/CN=Intermediate", "-out", intermediate_csr)
+    non_ca = issue("non-ca", root, root_key, intermediate_csr,
+                   "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyCertSign\n")
+    bad_leaf = issue("bad-leaf", non_ca, intermediate_key, directory / "leaf1.csr", ext.read_text())
+    bad_issuer = directory / "bad-issuer.pem"
+    bad_issuer.write_bytes(bad_leaf.read_bytes() + non_ca.read_bytes() + root.read_bytes())
+    limited = directory / "limited.pem"
+    openssl("req", "-x509", "-new", "-key", root_key, "-days", "1",
+            "-subj", "/CN=Limited CA", "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", limited)
+    intermediate = issue("intermediate", limited, root_key, intermediate_csr,
+                         "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n")
+    limited_leaf = issue("limited-leaf", intermediate, intermediate_key, directory / "leaf1.csr", ext.read_text())
+    bad_pathlen = directory / "bad-pathlen.pem"
+    bad_pathlen.write_bytes(limited_leaf.read_bytes() + intermediate.read_bytes() + limited.read_bytes())
+    no_sign = issue("no-sign", root, root_key, directory / "leaf1.csr",
+                    ext.read_text().replace("digitalSignature", "keyEncipherment"))
+
+    def extra_der(src, label, dest):
+        lines = src.read_bytes().strip().splitlines()
+        der = base64.b64decode(b"".join(lines[1:-1])) + b"\x00"
+        dest.write_bytes(b"-----BEGIN " + label + b"-----\n" +
+                         base64.encodebytes(der) + b"-----END " + label + b"-----\n")
+        return dest
+
+    bad_der = extra_der(directory / "leaf1.pem", b"CERTIFICATE", directory / "bad-der.pem")
+    bad_key_der = extra_der(keys[0], b"PRIVATE KEY", directory / "bad-key-der.pem")
+    return root, wrong, chains, keys, expired, fingerprints, [bad_issuer, bad_pathlen, no_sign, bad_der, bad_key_der]
 
 
 class Fixture:
@@ -175,9 +217,9 @@ def exercise(f, first, second, wrong):
 def main(executable):
     with tempfile.TemporaryDirectory() as temporary:
         directory = pathlib.Path(temporary)
-        root, wrong, chains, keys, expired, fingerprints = credentials(directory)
+        root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
-                                    str(keys[1]), str(expired), str(CONNECTIONS)],
+                                    str(keys[1]), str(expired), str(root), str(directory / "ca.key"), *map(str, invalid), str(CONNECTIONS)],
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         try:
             # The entire test process is also bounded by its hosted job timeout.

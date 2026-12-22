@@ -33,6 +33,13 @@ fn main() -> io::Result<()> {
     let chain2 = fs::read(argument(&mut args)?.as_str())?;
     let key2 = fs::read(argument(&mut args)?.as_str())?;
     let expired = fs::read(argument(&mut args)?.as_str())?;
+    let ca = fs::read(argument(&mut args)?.as_str())?;
+    let ca_key = fs::read(argument(&mut args)?.as_str())?;
+    let bad_issuer = fs::read(argument(&mut args)?.as_str())?;
+    let bad_pathlen = fs::read(argument(&mut args)?.as_str())?;
+    let no_sign = fs::read(argument(&mut args)?.as_str())?;
+    let bad_der = fs::read(argument(&mut args)?.as_str())?;
+    let bad_key_der = fs::read(argument(&mut args)?.as_str())?;
     let count = argument(&mut args)?.parse::<usize>().map_err(|_| io::ErrorKind::InvalidInput)?;
     if count == 0 || count > 100 || args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }
 
@@ -42,10 +49,39 @@ fn main() -> io::Result<()> {
     assert!(HttpsServer::bind(address, ServerConfig::default(), 1, timeout, &chain1, &key2).is_err());
     assert!(HttpsServer::bind(address, ServerConfig::default(), 1, timeout, &expired, &key1).is_err());
     assert!(HttpsServer::bind(address, ServerConfig::default(), 1, timeout, b"not pem", &key1).is_err());
+    assert!(HttpsServer::bind(address, ServerConfig::default(), 1, timeout, &ca, &ca_key).is_err());
+    let mut nul_chain = chain1.clone();
+    nul_chain.push(0);
+    assert!(HttpsServer::bind(address, ServerConfig::default(), 1, timeout, &nul_chain, &key1).is_err());
     assert!(HttpsServer::bind(address, ServerConfig::default(), 1, timeout,
         &vec![0; MAX_CERTIFICATE_BYTES+1], &key1).is_err());
+    let mut nul_key = key1.clone();
+    nul_key.push(0);
+    assert!(HttpsServer::bind(address, ServerConfig::default(), 1, timeout, &chain1, &nul_key).is_err());
+    let mut prefixed_chain = b"-----BEGIN CERTIFICATE-----invalid\n".to_vec();
+    prefixed_chain.extend_from_slice(&chain1);
+    let mut prefixed_key = b"-----BEGIN PRIVATE KEY-----invalid\n".to_vec();
+    prefixed_key.extend_from_slice(&key1);
+    let mut trailing_chain = chain1.clone();
+    trailing_chain.extend_from_slice(b"trailing");
+    let mut trailing_key = key1.clone();
+    trailing_key.extend_from_slice(b"trailing");
     let config = ServerConfig { request_body_limit: 64, ..ServerConfig::default() };
     let server = Arc::new(HttpsServer::bind(address, config, 2, timeout, &chain1, &key1)?);
+
+    // Each failed reload must leave the valid original generation available.
+    assert!(server.reload(&ca, &ca_key).is_err());
+    assert!(server.reload(&bad_issuer, &key1).is_err());
+    assert!(server.reload(&bad_pathlen, &key1).is_err());
+    assert!(server.reload(&no_sign, &key1).is_err());
+    assert!(server.reload(&bad_der, &key1).is_err());
+    assert!(server.reload(&chain1, &bad_key_der).is_err());
+    assert!(server.reload(&nul_chain, &key1).is_err());
+    assert!(server.reload(&chain1, &nul_key).is_err());
+    assert!(server.reload(&prefixed_chain, &key1).is_err());
+    assert!(server.reload(&chain1, &prefixed_key).is_err());
+    assert!(server.reload(&trailing_chain, &key1).is_err());
+    assert!(server.reload(&chain1, &trailing_key).is_err());
 
     let mut app = App::new();
     app.get(b"/health", |request: &Request, _: &mut RequestValues| {
