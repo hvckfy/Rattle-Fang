@@ -144,7 +144,7 @@ Runs [51034553019](https://github.com/hvckfy/Rattle-Fang/actions/runs/5103455301
 
 - **Keep-alive:** P99 falls by 47% to 82% in every cell of the three runs. P50 rises, because requests wait evenly instead of behind a few favored connections.
 - **New TCP with 16 and 64 clients:** P99 falls by 27% to 45%.
-- **Known limitation, new TCP with 256 and 1,024 clients:** P99 rises by 63% to 73% with 256 clients and by 74% to 100% with 1,024, although P50 falls and throughput rises. It stays below the P99 of Gin in every cell. Garbage collection in the load generator causes part of the rise: [without it](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964076211), at `760ea0f`, the rise is 30% with 256 clients and 5% with 1,024. The cause of the rest is not established.
+- **New TCP with 256 and 1,024 clients:** the P99 that clients see rises by 63% to 73% with 256 clients and by 74% to 100% with 1,024, although P50 falls and throughput rises. It stays below the P99 of Gin in every cell. The time inside the server falls: [the slowest requests wait in the load generator](#where-new-connections-wait).
 - **Listen backlog of 128:** in [run 50964082101](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964082101) the listen queue overflowed, and about twice as many requests as before took 1 s or more with 1,024 new-TCP clients. The same can happen when `net.core.somaxconn` or the configuration limits the queue.
 - **Variation between runners:** two runs of the earlier revision `0733c60` on other processors ([50954466627](https://github.com/hvckfy/Rattle-Fang/actions/runs/50954466627), [50954473325](https://github.com/hvckfy/Rattle-Fang/actions/runs/50954473325)) lost 13% to 31% of the throughput with 1,024 keep-alive clients and a backlog of 128. In the three runs above, throughput rises in every cell.
 
@@ -158,6 +158,57 @@ Handlers in this matrix do almost no work. [Run 50970115646](https://github.com/
 | 16 | 111 µs | 1.57 → 0.73 | -54% | 8.66 |
 | 64 | 111 µs | 6.19 → 2.68 | -57% | 42.08 |
 | 256 | 111 µs | 122.81 → 11.71 | -90% | 69.33 |
+
+### Where new connections wait
+
+[Run 51051736625](https://github.com/hvckfy/Rattle-Fang/actions/runs/51051736625) repeats the new-TCP comparison on three runners (one AMD EPYC 7763, two AMD EPYC 9V45). Before is `d0b6e36`, after is [`cfa98d2`](https://github.com/hvckfy/Rattle-Fang/commit/cfa98d2f26c5204de315f9a335f2eea02c15848d) with the shared readiness scheduler. [Kernel probes](https://github.com/hvckfy/Rattle-Fang/blob/3e81f1f2f5ffe2756dfb11682bbe0ca93f4e9574/.github/side/stages.bt) record when a request arrives at the server socket and when the server sends the response. The time between them is the server time. The client P99 comes from separate samples without probes. Each range covers the medians of the three runners, with five samples each.
+
+| Server CPUs | Client GC | Clients | Server P99 ms, before | Server P99 ms, after | Client P99 ms, before | Client P99 ms, after |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Shared | On | 256 | 9.0–14.8 | 4.0–6.5 | 12.9–24.5 | 23.4–40.4 |
+| Shared | On | 1,024 | 39.3–61.0 | 11.8–14.5 | 38.4–63.0 | 80.1–127.6 |
+| Shared | Off | 256 | 7.5–11.5 | 5.8–9.3 | 11.0–20.8 | 13.8–26.3 |
+| Shared | Off | 1,024 | 32.0–59.0 | 13.5–19.3 | 33.8–60.2 | 37.5–62.6 |
+| One of its own | On | 64 | 2.8–7.0 | 2.0–4.0 | 4.9–7.9 | 6.0–8.8 |
+| One of its own | On | 256 | 12.0–19.5 | 8.8–17.0 | 11.5–20.6 | 17.1–32.0 |
+| One of its own | On | 1,024 | 45.5–74.8 | 36.3–55.3 | 43.3–68.7 | 58.7–105.7 |
+
+- **The server answers sooner:** its P99 falls in every cell on every runner. In the first two rows, the slowest 1% of the requests after the change spend 1 to 3 ms in the server. They spend 21 to 39 ms with 256 clients and 75 to 114 ms with 1,024 in the client process, mostly between the end of the handshake and the arrival of the request.
+- **Sharing the CPUs is only part of the cause:** the client P99 also rises when the server has one CPU of its own and the client has the other three. Client garbage collection was on in these rows. A separate CPU without garbage collection was not measured.
+- **Garbage collection adds to it:** without it, the client P99 is 17% to 27% higher than before with 256 clients and 4% to 12% higher with 1,024.
+- **Service order is not the cause:** with 256 clients on shared CPUs, 66% to 68% of the requests are answered before every later arrival, against 5% before the change. With 1,024 clients it is 90% to 94%, against 2% to 3% ([run 51059543371](https://github.com/hvckfy/Rattle-Fang/actions/runs/51059543371), two Xeon models).
+- **Limits:** the probes lower throughput by 7% to 17% for Fang. They do not see the time before the handshake ends. In some cells a few inconsistent timestamps make averages unusable, so the text uses averages only from cells without them.
+
+#### Two CPUs each for server and client
+
+[Run 51128963542](https://github.com/hvckfy/Rattle-Fang/actions/runs/51128963542) compares shared CPUs with a split: the server gets both logical CPUs of one core and the client gets the other core. After is `8c43652`. The low-priority column is the same binary started with `nice -n 19`. Values are client P99 in ms for new TCP connections, as the range of the medians on three runners (Xeon 8370C, Xeon 6973P-C, EPYC 9V74) with six samples each. No request failed.
+
+| CPUs | Clients | Fang before | Fang after | Fang after, low priority | Gin | Axum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 256 | 12.6–17.0 | 21.8–28.3 | 15.8–21.7 | 24.1–33.7 | 24.6–31.5 |
+| Shared | 1,024 | 34.7–45.1 | 65.7–97.8 | 51.6–66.8 | 92.3–122.8 | 91.3–108.2 |
+| Split | 256 | 11.9–17.5 | 16.9–23.5 | 17.3–23.3 | 15.5–23.0 | 16.1–22.7 |
+| Split | 1,024 | 50.2–63.1 | 48.5–66.5 | 47.9–64.8 | 46.8–66.0 | 48.8–65.1 |
+
+- **The split cells are client-limited:** the client uses 1.93 to 1.98 of its 2 CPUs, and Fang uses 0.75 to 0.85 of its 2. These cells do not measure what a server can do. With 1,024 clients all servers have about the same P99.
+- **Priority matters only on shared CPUs:** there, a low server priority lowers P99 by 20% to 38%. In the split it changes P99 by less than 3%. Fang does not lower its own priority, because any other program on the host could then take its CPU time.
+
+#### Equal request rates
+
+In the comparisons above, each client starts a request as soon as it has the last response, so a faster server gets a higher load. Runs [51069219762](https://github.com/hvckfy/Rattle-Fang/actions/runs/51069219762) and [51076028704](https://github.com/hvckfy/Rattle-Fang/actions/runs/51076028704) instead schedule requests at a fixed rate and count the latency from the scheduled time. The rates are 50% to 95% of the throughput of Fang before the change with 256 clients. After is `cfa98d2`.
+
+- With 256 and 1,024 clients, P99 after the change is lower in 33 of 36 cells. The three others vary widely between samples.
+- At 95%, the median P99 is 1.8 to 27.3 ms after the change and 7.9 to 183.0 ms before it.
+
+#### Changes that did not help
+
+Each was compared on three runners and none is in Fang. Runs: [waits](https://github.com/hvckfy/Rattle-Fang/actions/runs/51062583132), [extra CPU time](https://github.com/hvckfy/Rattle-Fang/actions/runs/51069219762), [the others](https://github.com/hvckfy/Rattle-Fang/actions/runs/51128963542). The changes are relative to the server without them.
+
+- **Wait up to 1, 5 or 20 ms for the first request on a worker:** with client garbage collection and shared CPUs, 20 ms lowers P99 by 4% to 23%. 1 and 5 ms do not lower it reliably.
+- **Yield after every request:** P99 for new connections changes by -5% to +14%. P99 for keep-alive rises by 11% to 51%.
+- **Yield and wait up to 20 ms:** P99 for 256 and 1,024 clients falls by up to 15%, and P99 for keep-alive rises by 9% to 47%.
+- **2 or 4 workers instead of 64:** P99 for 256 and 1,024 clients changes by -6% to +7%. P99 for keep-alive falls by 3% to 15%, but handlers that wait need more workers.
+- **10, 20 or 40 µs of extra CPU time per request:** P99 rises, so lower throughput alone does not explain the earlier P99.
 
 ### Axum
 
