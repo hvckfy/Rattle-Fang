@@ -158,7 +158,8 @@ def switch_delta(before, after):
     differences = [(right[key][0] - left[key][0], right[key][1] - left[key][1]) for key in common]
     if any(v < 0 or i < 0 for v, i in differences):
         return unavailable("context switch counter decreased")
-    result = {"voluntary": sum(v for v, _ in differences),
+    result = {"scope": "threads observed surviving both snapshots; transient threads may be absent",
+              "voluntary": sum(v for v, _ in differences),
               "involuntary": sum(i for _, i in differences),
               "observed_surviving_threads": len(common),
               "new_observed_threads": len(right.keys() - left.keys()),
@@ -242,7 +243,7 @@ class Perf:
             self.reason = "perf executable not installed"
             return
         command = (["perf", "stat", "--no-big-num", "-x", ";", "-e", ",".join(EVENTS),
-                    "-p", str(pid), "--", "sleep", str(duration)] if mode == "stat" else
+                    "-p", str(pid), "--no-inherit", "--", "sleep", str(duration)] if mode == "stat" else
                    ["perf", "record", "-e", "cpu-clock", "-F", "49", "-p", str(pid),
                     "--no-inherit", "-o", str(self.data), "--", "sleep", str(duration)])
         try:
@@ -263,7 +264,15 @@ class Perf:
             self.process.wait()
             return unavailable("perf timed out")
         if code != 0:
-            return unavailable("perf denied, unsupported, or failed; no permissions changed")
+            try:
+                message = bounded_text(self.output).lower()
+                if "permission" in message or "access to performance" in message or "perf_event_paranoid" in message:
+                    return unavailable("perf denied by kernel or runner permissions; no permissions changed")
+                if "not supported" in message or "unknown event" in message:
+                    return unavailable("requested perf event or recording mode unsupported")
+            except (OSError, ValueError):
+                pass
+            return unavailable("perf failed; no permissions changed")
         try:
             if self.mode == "stat":
                 return measured(parse_stat(bounded_text(self.output)))
@@ -316,17 +325,66 @@ def profile(pid, duration, interval, perf_mode, proc=Path("/proc")):
 
 
 def summary(report):
-    lines = ["# Fang process profile", "", f"Process: {report['pid']} | {report['status']}; {len(report['samples'])} snapshots",
+    def value(entry, unit=""):
+        if entry["value"] is None:
+            return f"unavailable ({entry['reason']})"
+        return f"{entry['value']}{unit}"
+
+    lines = ["# Fang process profile", "",
+             f"Process {report['pid']} | {report['status']} | {len(report['samples'])} snapshots",
              "", "## CPU and context switches", ""]
-    for key in ("cpu", "context_switches"):
-        value = report[key]
-        lines.append("- " + key + ": " + json.dumps(value, sort_keys=True))
-    lines += ["", "## Final memory snapshot (bytes)", ""]
+    cpu = report["cpu"]
+    if cpu["status"] == "measured":
+        c = cpu["value"]
+        lines += [f"- Elapsed: {c['elapsed_seconds']:.4f} s",
+                  f"- User CPU: {c['user_seconds']:.4f} s; system CPU: {c['system_seconds']:.4f} s",
+                  f"- CPU utilization: {c['cpu_percent_of_one_core']:.2f}% of one logical CPU",
+                  f"- Tick resolution: {c['tick_seconds']:.4f} s"]
+    else:
+        lines.append("- CPU: " + value(cpu))
+    switches = report["context_switches"]
+    if switches["value"] is not None:
+        c = switches["value"]
+        lines += [f"- Context switches ({switches['status']}): {c['voluntary']} voluntary; {c['involuntary']} involuntary",
+                  f"- Observed surviving threads: {c['observed_surviving_threads']}; new/retired observed threads: "
+                  f"{c['new_observed_threads']}/{c['retired_observed_threads']}"]
+    else:
+        lines.append("- Context switches: " + value(switches))
     memory = report["samples"][-1]
-    for key in ("threads", "status_memory_bytes", "smaps_rollup_bytes", "virtual_mappings"):
-        lines.append("- " + key + ": " + json.dumps(memory[key], sort_keys=True))
-    lines += ["", "## Optional perf", "", "- " + json.dumps(report["perf"], sort_keys=True),
-              "", "Virtual mapping totals are not resident bytes. Context switches may be incomplete with thread churn.",
+    lines += ["", "## Final memory snapshot", "", f"Threads: {memory['threads']}", "",
+              "| Metric | Bytes |", "| --- | ---: |"]
+    for source in ("status_memory_bytes", "smaps_rollup_bytes"):
+        record = memory[source]
+        if record["value"] is None:
+            lines.append(f"| {source} | {value(record)} |")
+        else:
+            for name, entry in record["value"].items():
+                lines.append(f"| {name} | {value(entry)} |")
+    lines += ["", "## Virtual mapping categories", ""]
+    mappings = memory["virtual_mappings"]
+    if mappings["value"] is not None:
+        lines += ["| Category | Mappings | Virtual bytes |", "| --- | ---: | ---: |"]
+        for name, counts in mappings["value"].items():
+            lines.append(f"| {name} | {counts['count']} | {counts['virtual_bytes']} |")
+    else:
+        lines.append(value(mappings))
+    lines += ["", "## Optional perf", "", f"Mode: {report['perf']['mode']}"]
+    perf = report["perf"]["result"]
+    if perf["value"] is None:
+        lines.append(value(perf))
+    elif report["perf"]["mode"] == "stat":
+        for name, entry in perf["value"].items():
+            if entry["value"] is not None:
+                c = entry["value"]
+                lines.append(f"- {name}: {c['count']} {c['unit']} (running percent: {c['running_percent']})")
+            else:
+                lines.append(f"- {name}: {value(entry)}")
+    elif report["perf"]["mode"] == "flat":
+        lines += ["| Flat symbol | Sample share |", "| --- | ---: |"]
+        for row in perf["value"]["symbols"]:
+            lines.append(f"| {row['symbol']} | {row['sample_percent']:.2f}% |")
+    lines += ["", "Call stacks: " + value(report["perf"]["call_stacks"]),
+              "", "Virtual mapping totals are not resident bytes. Context switches may omit transient threads.",
               "The observer itself consumes CPU and does not establish internal request-stage attribution.", ""]
     return "\n".join(lines)
 

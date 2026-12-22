@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 
 import fang_prof as prof
+import prepare_core
 
 
 class ProfileTests(unittest.TestCase):
@@ -53,6 +54,12 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(prof.parse_symbols("50.00%;[.] work\n10.00%;/private/path\n"),
                          [{"symbol": "[.] work", "sample_percent": 50.0},
                           {"symbol": "[unresolved]", "sample_percent": 10.0}])
+
+    def test_anchor_rejects_missing_or_ambiguous_source(self):
+        self.assertEqual(prepare_core.replace_once("one anchor two", "anchor", "span"), "one span two")
+        for text in ("unrelated", "anchor anchor"):
+            with self.assertRaises(ValueError):
+                prepare_core.replace_once(text, "anchor", "span")
 
     def test_collection_bound(self):
         with tempfile.TemporaryDirectory() as temporary:

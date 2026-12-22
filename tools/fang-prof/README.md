@@ -31,10 +31,32 @@ The separate Bazel module `fang_prof` exposes a `Meter` for one fixed applicatio
 
 Use [fixture.rt](fixture.rt) as the exact consumer example. The fixture selects distinct baseline and instrumented callbacks during route registration, so the baseline takes no meter, sampling branch, lock or timing call on its request path. It times a fixed waiting handler, a CPU-intensive handler and a handler that constructs a bounded response buffer. Export aggregate totals after the server ends. Do not send raw user data or dynamically generated labels to a profile collector.
 
-Only explicit application operations are timed. Handler duration includes any synchronous waiting in that operation, and buffer size is supplied by the code. Total process CPU and elapsed handler time are distinct quantities. This initial toolkit does not time the internal HTTP parser, router dispatch, serializer, socket I/O, readiness, admission or worker wait separately. It does not instrument the allocator, attribute per-thread stack RSS or distinguish inlined compiler frames. Those require verified internal instrumentation or toolchain support; the standalone observer does not infer them from aggregate counters.
+Handler duration includes synchronous waiting in that operation, and buffer size is supplied by the code. Process CPU and elapsed handler time are distinct quantities. The standalone observer cannot infer internal stages from aggregate process counters.
+
+## Isolated core instrumentation
+
+For investigation of core request stages, [prepare_core.py](prepare_core.py) materializes a fresh copy from the exact Git checkout and injects fixed spans at checked source anchors. The source checkout is not modified and the ordinary Fang target does not contain these calls or counters. The generated copy must build with the same compiler and proofs; a missing or ambiguous anchor fails preparation rather than silently skipping a stage. Hosted CI executes root protocol and loopback tests on this copy before building the instrumented fixture.
+
+The spans measure elapsed duration for every sixteenth call to each fixed operation:
+
+| Stage | Measured scope |
+| --- | --- |
+| Head buffer | Parsing a buffered head fragment and cursor handling, excluding socket fill. Bytes are offered to the fragment, not necessarily consumed. |
+| Body read | Buffered request-body/framing work, including any body socket reads. |
+| Route lookup | Finding the best complete method/path match. |
+| Dispatch | Compiled routing and response policy, including middleware and handler spans. |
+| Pre/post middleware and contextual pre | Entered pre chains, individual posts and contextual pre callbacks. |
+| Handler | Application callback, including any synchronous waiting it performs. |
+| Serialize | Buffered response serialization; bytes are offered body bytes, not measured allocations. |
+| Socket fill/receive/write | Input refill, nonblocking socket receive and buffered response write, respectively. |
+| Readiness and worker wait | Epoll report calls and worker wait/rest logic, not kernel scheduler attribution. |
+| Admission and slot claim | Server connection admission and slot lookup, not TCP handshake or listen-queue dwell. |
+| Body reservation | Request body-budget reservation calls and offered logical bytes, not allocator accounting. |
+
+These aggregates overlap, use different sampling tickets and include wall-clock waiting. Do not sum them into exclusive CPU time or extrapolate them to a per-request trace. They do not cover every stream/WebSocket operation, kernel waits, exact allocation sites, per-thread stack RSS or inlined compiler frames. The generated instrumentation deliberately shares no production code path when disabled.
 
 ## Hosted verification
 
-The [profiler workflow](../../.github/workflows/profiler.yml) installs the pinned compiler on GitHub-hosted Ubuntu Linux. It tests parser bounds, uses the independent Bazel module to build the fixture with proofs enabled and O3, and executes the same validated request sequence for both baseline and instrumented callback arms, in alternating order. Three repetitions for each workload report median throughput and P99 with no performance pass/fail threshold. Separate external-observation arms capture procfs and optional perf. The fixed observation interval can contain idle time, so external profiles are not normalized per request or treated as pure handler timings.
+The [profiler workflow](../../.github/workflows/profiler.yml) installs the pinned compiler on GitHub-hosted Ubuntu Linux. It tests parser bounds, uses the independent Bazel module to build the fixture with proofs enabled and O3, and executes the same validated request sequence for both baseline and instrumented callback arms, in rotated order. Three repetitions for each workload rotate baseline, application-meter and isolated-core-meter arms and report median throughput and P99 with no performance pass/fail threshold. The buffer workload validates a bounded 16 KiB POST body and a 64 KiB response, and all workloads validate the middleware response header. Separate external-observation arms capture procfs and optional perf. The fixed observation interval can contain idle time, so external profiles are not normalized per request or treated as pure handler timings.
 
 Inspect the `fang-prof-<attempt>` artifact for `comparison.json` and the individual external `profile.json` and `summary.md` files. CPU, wait and buffer work are deliberately different workloads. Do not generalize a shared-runner comparison to production or claim that all internal stages have been attributed. The initial workflow must pass before these examples are described as hosted-verified.

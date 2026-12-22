@@ -3,6 +3,9 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import http.client
+import hashlib
+import os
+import platform
 import json
 from pathlib import Path
 import selectors
@@ -37,10 +40,11 @@ def load(port, workload):
         try:
             for index in range(PER_CLIENT):
                 begin = time.monotonic_ns()
-                connection.request("GET", "/" + workload,
+                connection.request("POST" if workload == "buffer" else "GET", "/" + workload,
+                                   body=b"b" * 16384 if workload == "buffer" else None,
                                    headers={"Connection": "close" if (index + 1) % 16 == 0 else "keep-alive"})
                 response = connection.getresponse()
-                if response.status != 200 or response.read() != payload:
+                if response.status != 200 or response.getheader("X-Profile-Fixture") != "yes" or response.read() != payload:
                     raise RuntimeError("incorrect response")
                 durations.append(time.monotonic_ns() - begin)
         finally:
@@ -56,19 +60,24 @@ def load(port, workload):
             "p99_ns": durations[(len(durations) * 99 + 99) // 100 - 1]}
 
 
-def parse_stages(stdout):
+def parse_stages(stdout, prefix, names):
     stages = {}
     for line in stdout.splitlines():
-        if line.startswith("STAGE "):
+        if line.startswith(prefix + " "):
             _, name, *numbers = line.split()
-            if name not in ("wait_handler", "cpu_handler", "response_buffer_handler") or name in stages:
+            if name not in names or name in stages:
                 raise RuntimeError("invalid stage")
             stages[name] = dict(zip(("calls", "selected", "measured", "missing_clock",
                                      "total_ns", "max_ns", "observed_bytes"), map(int, numbers), strict=True))
     return stages
 
 
-def one(binary, workload, instrumented, mode, directory):
+CORE_NAMES = ('head_buffer', 'body_read', 'socket_fill', 'socket_write', 'route_lookup', 'dispatch',
+              'pre_middleware', 'post_middleware', 'context_pre', 'handler', 'serialize', 'readiness',
+              'socket_receive', 'worker_wait', 'admission', 'slot_claim', 'body_reservation')
+
+
+def one(binary, workload, instrumented, mode, directory, core=False):
     directory.mkdir()
     with (directory / "stderr.log").open("w") as err:
         server = subprocess.Popen([str(binary)] + (["--instrument"] if instrumented else []),
@@ -105,7 +114,21 @@ def one(binary, workload, instrumented, mode, directory):
             if server.poll() is None:
                 server.kill()
                 server.wait()
-    stages = parse_stages(stdout)
+    stages = parse_stages(stdout, "STAGE", ("wait_handler", "cpu_handler", "response_buffer_handler"))
+    core_stages = parse_stages(stdout, "CORE_STAGE", CORE_NAMES)
+    if core:
+        assert set(core_stages) == set(CORE_NAMES), core_stages
+        for stage in core_stages.values():
+            assert stage["measured"] + stage["missing_clock"] == stage["selected"], stage
+            assert stage["total_ns"] >= stage["max_ns"], stage
+        for name in ("head_buffer", "dispatch", "handler", "serialize", "post_middleware", "socket_write"):
+            assert core_stages[name]["calls"] >= CLIENTS * PER_CLIENT, (name, core_stages[name])
+            assert core_stages[name]["measured"] > 0, (name, core_stages[name])
+        if workload == "buffer":
+            assert core_stages["serialize"]["observed_bytes"] > 0
+            assert core_stages["body_reservation"]["observed_bytes"] > 0
+    else:
+        assert not core_stages, core_stages
     if instrumented:
         stage = stages[{"wait": "wait_handler", "cpu": "cpu_handler", "buffer": "response_buffer_handler"}[workload]]
         assert stage["calls"] == CLIENTS * PER_CLIENT, stage
@@ -118,8 +141,8 @@ def one(binary, workload, instrumented, mode, directory):
                 assert other["calls"] == 0, stages
     else:
         assert not stages, stages
-    result.update(workload=workload, arm="instrumented" if instrumented else "baseline",
-                  external_mode=mode, stages=stages)
+    result.update(workload=workload, arm="core_instrumented" if core else "instrumented" if instrumented else "baseline",
+                  external_mode=mode, stages=stages, core_stages=core_stages)
     if mode is not None:
         report = json.loads((directory / "process" / "profile.json").read_text())
         assert report["status"] == "complete"
@@ -148,16 +171,22 @@ def elf_capabilities(binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--core-binary", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output.mkdir()
     binary = args.binary.resolve()
+    core_binary = args.core_binary.resolve() if args.core_binary else None
     rows = []
     for workload in WORKLOADS:
         for rep in range(REPS):
-            for instrumented in ((False, True) if rep % 2 == 0 else (True, False)):
-                rows.append(one(binary, workload, instrumented, None,
-                                args.output / f"{workload}-{rep}-{int(instrumented)}"))
+            arms = ["baseline", "instrumented", "core_instrumented"] if core_binary else ["baseline", "instrumented"]
+            # Each arm occupies each position once over three repetitions.
+            order = arms[rep % len(arms):] + arms[:rep % len(arms)]
+            for arm in order:
+                core = arm == "core_instrumented"
+                rows.append(one(core_binary if core else binary, workload, arm == "instrumented", None,
+                                args.output / f"{workload}-{rep}-{arm}", core=core))
         rows.append(one(binary, workload, False, "none", args.output / f"{workload}-external"))
     for mode in ("stat", "flat"):
         rows.append(one(binary, "cpu", False, mode, args.output / f"cpu-{mode}"))
@@ -165,12 +194,17 @@ def main():
         paranoid = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
     except OSError:
         paranoid = None
-    summary = {"schema_version": 1, "clients": CLIENTS, "requests_per_client": PER_CLIENT,
+    summary = {"schema_version": 1, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+               "toolchain": os.environ.get("RATTLE_COMMIT"), "runner": platform.machine(),
+               "cpu_affinity": sorted(os.sched_getaffinity(0)),
+               "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+               "core_binary_sha256": hashlib.sha256(core_binary.read_bytes()).hexdigest() if core_binary else None,
+               "clients": CLIENTS, "requests_per_client": PER_CLIENT,
                "repetitions": REPS, "perf_event_paranoid": paranoid, "elf": elf_capabilities(binary),
                "samples": rows, "comparison": {}}
     for workload in WORKLOADS:
         med = {}
-        for arm in ("baseline", "instrumented"):
+        for arm in (("baseline", "instrumented", "core_instrumented") if core_binary else ("baseline", "instrumented")):
             group = [r for r in rows if r["workload"] == workload and r["arm"] == arm and r["external_mode"] is None]
             med[arm] = {"rps": statistics.median(r["requests_per_second"] for r in group),
                         "p99_ns": statistics.median(r["p99_ns"] for r in group)}

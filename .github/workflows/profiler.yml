@@ -61,10 +61,26 @@ jobs:
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:profile_fixture
+      - name: Materialize isolated core instrumentation
+        run: |
+          python3 -I tools/fang-prof/prepare_core.py --source "$GITHUB_WORKSPACE" \
+            --destination "$RUNNER_TEMP/fang-prof-core"
+          git diff --exit-code
+      - name: Check proofs and semantics of isolated core instrumentation
+        run: |
+          cd "$RUNNER_TEMP/fang-prof-core"
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:protocol_test //tests:exchange_loopback_test
+      - name: Build isolated proof-enabled core profile fixture
+        run: |
+          cd "$RUNNER_TEMP/fang-prof-core/tools/fang-prof"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:profile_fixture
       - name: Profile matched known workloads
         working-directory: tools/fang-prof
         run: |
           python3 -I exercise.py --binary bazel-bin/profile_fixture \
+            --core-binary "$RUNNER_TEMP/fang-prof-core/tools/fang-prof/bazel-bin/profile_fixture" \
             --output "$RUNNER_TEMP/fang-prof-output"
       - name: Retain structured profiles
         if: always()
