@@ -274,3 +274,11 @@ program_test(
     deps = ["@fang//:fang", "@rattle//library/std"],
     interpret = False,
 )
+
+program_test(
+    name = "input_example",
+    root = "input_example.rt",
+    srcs = ["input_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)

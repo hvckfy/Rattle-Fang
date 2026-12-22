@@ -1,4 +1,6 @@
-use crate::{ApplicationError, JsonWriter, Response, Status};
+use crate::{ApplicationError, JsonArray, JsonError, JsonWriter, Response, Status};
+
+const ERROR_LIMIT: usize = 32;
 
 /// The rule that a submitted value breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,18 +33,72 @@ impl InputError {
     /// Build `{"error":<kind>,"field":<path>}` with status 422 for `Invalid` and 400 otherwise.
     /// An empty path is omitted.
     pub fn response(&self) -> Result<Response, ApplicationError> {
-        let (status, kind) = match self.kind {
-            InputErrorKind::Document => (Status::BadRequest, "invalid_document"),
-            InputErrorKind::Missing => (Status::BadRequest, "missing"),
-            InputErrorKind::Duplicate => (Status::BadRequest, "duplicate"),
-            InputErrorKind::WrongType => (Status::BadRequest, "wrong_type"),
-            InputErrorKind::OutOfRange => (Status::BadRequest, "out_of_range"),
-            InputErrorKind::Invalid => (Status::UnprocessableContent, "invalid"),
-        };
-        let mut writer = JsonWriter::new().string("error", kind.as_bytes()).map_err(|_| ApplicationError::Internal)?;
-        if !self.path.is_empty() {
-            writer = writer.string("field", &self.path).map_err(|_| ApplicationError::Internal)?;
-        }
-        Response::json(status, writer.finish()).map_err(|_| ApplicationError::Internal)
+        let body = self.writer().map_err(|_| ApplicationError::Internal)?.finish();
+        Response::json(status(self.kind == InputErrorKind::Invalid), body).map_err(|_| ApplicationError::Internal)
     }
+
+    fn writer(&self) -> Result<JsonWriter, JsonError> {
+        let kind = match self.kind {
+            InputErrorKind::Document => "invalid_document",
+            InputErrorKind::Missing => "missing",
+            InputErrorKind::Duplicate => "duplicate",
+            InputErrorKind::WrongType => "wrong_type",
+            InputErrorKind::OutOfRange => "out_of_range",
+            InputErrorKind::Invalid => "invalid",
+        };
+        let writer = JsonWriter::new().string("error", kind.as_bytes())?;
+        if self.path.is_empty() { Ok(writer) } else { writer.string("field", &self.path) }
+    }
+}
+
+/// Collects rejected values, so that one response can report several fields.
+/// It keeps the first 32 errors and ignores the rest.
+#[derive(Debug)]
+pub struct InputErrors {
+    errors: Vec<InputError>,
+}
+
+impl InputErrors {
+    pub fn new() -> Self { Self { errors: Vec::new() } }
+
+    /// Return an accepted value, or record its error and return `None`.
+    pub fn keep<T>(&mut self, result: Result<T, InputError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                if self.errors.len() < ERROR_LIMIT { self.errors.push(error); }
+                None
+            }
+        }
+    }
+
+    pub fn as_slice(&self) -> &[InputError] { &self.errors }
+
+    /// Build `{"errors":[...]}` with the objects of `InputError::response`, in the order of the calls.
+    /// The status is 422 if every error is `Invalid` and 400 otherwise.
+    pub fn response(&self) -> Result<Response, ApplicationError> {
+        let mut list = JsonArray::new();
+        let mut is_rule = true;
+        for error in &self.errors {
+            if error.kind != InputErrorKind::Invalid { is_rule = false; }
+            let item = error.writer().map_err(|_| ApplicationError::Internal)?;
+            list = list.object(item).map_err(|_| ApplicationError::Internal)?;
+        }
+        let body = JsonWriter::new().array("errors", list).map_err(|_| ApplicationError::Internal)?.finish();
+        Response::json(status(is_rule), body).map_err(|_| ApplicationError::Internal)
+    }
+}
+
+fn status(is_rule: bool) -> Status { if is_rule { Status::UnprocessableContent } else { Status::BadRequest } }
+
+#[test]
+fn collected_errors_are_bounded() {
+    let mut errors = InputErrors::new();
+    assert_eq!(errors.keep(Ok(7)), Some(7));
+    assert!(errors.as_slice().is_empty());
+    for _ in 0..40 {
+        assert!(errors.keep::<u64>(Err(InputError::new(InputErrorKind::Missing, b"x".to_vec()))).is_none());
+    }
+    assert_eq!(errors.as_slice().len(), ERROR_LIMIT);
+    assert!(errors.response().is_ok());
 }
