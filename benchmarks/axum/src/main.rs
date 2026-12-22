@@ -1,7 +1,13 @@
-use std::io::{self, Read};
+use std::{
+    io::{self, Read},
+    net::{Ipv4Addr, SocketAddr},
+};
 
 use axum::{Router, http::header::CONTENT_TYPE, routing::get};
-use tokio::{net::TcpListener, runtime::Runtime, task::spawn_blocking};
+use tokio::{net::TcpSocket, runtime::Runtime, task::spawn_blocking};
+
+// Match the default of Fang and the kernel limit that Go uses. Tokio asks for 1,024.
+const LISTEN_BACKLOG: u32 = 4096;
 
 async fn serve() -> io::Result<()> {
     let app = Router::new()
@@ -15,7 +21,9 @@ async fn serve() -> io::Result<()> {
                 )
             }),
         );
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    let listener = socket.listen(LISTEN_BACKLOG)?;
     println!("READY {}", listener.local_addr()?.port());
     // The supervisor closes stdin after all clients disconnect.
     let stopped = spawn_blocking(|| io::stdin().read(&mut [0]));
