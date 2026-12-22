@@ -1,0 +1,48 @@
+use crate::{ApplicationError, JsonWriter, Response, Status};
+
+/// The rule that a submitted value breaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputErrorKind {
+    /// The input as a whole cannot be read, so there is no field.
+    Document,
+    Missing,
+    Duplicate,
+    WrongType,
+    OutOfRange,
+    /// The value breaks an application rule.
+    Invalid,
+}
+
+/// One rejected value. It names the field and never contains the submitted value.
+#[derive(Debug)]
+pub struct InputError {
+    kind: InputErrorKind,
+    path: Vec<u8>,
+}
+
+impl InputError {
+    /// The path must be UTF-8, such as `items[2].price`. It is empty for the whole input.
+    pub fn new(kind: InputErrorKind, path: Vec<u8>) -> Self { Self { kind, path } }
+
+    pub fn kind(&self) -> InputErrorKind { self.kind }
+
+    pub fn path(&self) -> &[u8] { &self.path }
+
+    /// Build `{"error":<kind>,"field":<path>}` with status 422 for `Invalid` and 400 otherwise.
+    /// An empty path is omitted.
+    pub fn response(&self) -> Result<Response, ApplicationError> {
+        let (status, kind) = match self.kind {
+            InputErrorKind::Document => (Status::BadRequest, "invalid_document"),
+            InputErrorKind::Missing => (Status::BadRequest, "missing"),
+            InputErrorKind::Duplicate => (Status::BadRequest, "duplicate"),
+            InputErrorKind::WrongType => (Status::BadRequest, "wrong_type"),
+            InputErrorKind::OutOfRange => (Status::BadRequest, "out_of_range"),
+            InputErrorKind::Invalid => (Status::UnprocessableContent, "invalid"),
+        };
+        let mut writer = JsonWriter::new().string("error", kind.as_bytes()).map_err(|_| ApplicationError::Internal)?;
+        if !self.path.is_empty() {
+            writer = writer.string("field", &self.path).map_err(|_| ApplicationError::Internal)?;
+        }
+        Response::json(status, writer.finish()).map_err(|_| ApplicationError::Internal)
+    }
+}

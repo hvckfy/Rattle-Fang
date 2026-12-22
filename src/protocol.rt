@@ -3,7 +3,8 @@ mod multipart;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
-use crate::{hex, ApplicationError, JsonError, JsonObject, JsonRecordError, JsonText, RequestError, BODY_LIMIT, MAX_BODY_LIMIT};
+use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonObject, JsonRecordError, JsonText, JsonTree,
+    RequestError, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::{BodyReader, MAX_STREAM_LIMIT};
 use std::net::{IpAddr, SocketAddr};
@@ -48,6 +49,8 @@ pub struct Request {
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(super) body: Vec<u8>,
 }
+
+fn unreadable() -> InputError { InputError::new(InputErrorKind::Document, Vec::new()) }
 
 impl Request {
     pub(super) fn permits_reuse(&self, version: Version) -> bool {
@@ -127,6 +130,13 @@ impl Request {
     /// Validate the body like `json`, then read its root object field by field.
     pub fn json_object(&self) -> Result<JsonObject<'_>, JsonRecordError> {
         Ok(JsonObject::new(self.json().map_err(|_| JsonRecordError::Document)?))
+    }
+
+    /// Read a JSON document with nested objects and arrays, with the checks of `json`
+    /// and the limits of `JsonTree`. Any failure is `InputErrorKind::Document`.
+    pub fn json_tree(&self) -> Result<JsonTree<'_>, InputError> {
+        if !self.has_media_type(b"application/json") { return Err(unreadable()); }
+        JsonTree::parse(self.body()).map_err(|_| unreadable())
     }
 
     fn has_media_type(&self, expected: &[u8]) -> bool {
