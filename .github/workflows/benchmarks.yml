@@ -145,6 +145,20 @@ jobs:
             )
             git diff --exit-code -- benchmarks/gin/go.mod benchmarks/gin/go.sum
           } > "$log" 2>&1
+      - name: Build the Axum executable
+        working-directory: benchmarks/axum
+        run: |
+          log="$RUNNER_TEMP/benchmark-output/rust-build.log"
+          trap 'cat "$log"' EXIT
+          {
+            toolchain=$(awk -F '"' '$1 == "channel = " {print $2}' rust-toolchain.toml)
+            rustup toolchain install "$toolchain" --profile minimal
+            [[ "$(rustc --version)" == "rustc $toolchain "* ]]
+            rustc -Vv
+            cargo build --release --locked
+            cargo tree --locked
+            install -m 755 target/release/axum-server "$RUNNER_TEMP/benchmark-bin/axum"
+          } > "$log" 2>&1
       - name: Build the proof-enabled O3 Fang executable
         if: inputs.matrix != 'accept' && inputs.matrix != 'latency'
         working-directory: benchmarks

@@ -513,12 +513,34 @@ class LatencyTests(unittest.TestCase):
             text = (Path(temp) / "summary.md").read_text()
         self.assertEqual((status, result["status"], result["reference"]), (1, "failed", revision))
         self.assertEqual(set(result["metadata"]["connection_tracking"]), {"before", "after"})
-        self.assertEqual(seen[:3], ["fang", revision, "gin"])
-        self.assertEqual(len(result["samples"]), 288)
-        self.assertEqual(len(result["comparisons"]), 48)
+        self.assertEqual(seen[:4], ["fang", revision, "gin", "axum"])
+        self.assertEqual(len(result["samples"]), 384)
+        self.assertEqual(len(result["comparisons"]), 64)
         self.assertIn("| plaintext | keep-alive | 16 | fang | 5/6 | 1,000 | 0.500 | 0.80 | 1.00 (1.00 to 1.00) "
                       "| 6 | 0 | 5 | 500.0 | 2.00 | 4.0 |", text)
-        self.assertIn("| json | new-tcp | 1024 | gin | +0.0 (+0.0 to +0.0) |", text)
+        for target in ("gin", "axum"):
+            self.assertIn(f"| json | new-tcp | 1024 | {target} | +0.0 (+0.0 to +0.0) |", text)
+
+    def test_routine_matrix_compares_fang_with_each_target(self):
+        seen = []
+
+        def fake_sample(framework, workload, clients, mode, repetition, *_):
+            seen.append(framework)
+            row = latency_row(framework, repetition, rps={"fang": 1000.0, "gin": 500.0, "axum": 2000.0}[framework],
+                              clients=clients)
+            return dict(row, workload=workload, mode=mode, executable_bytes=1, server_cpu_percent=observed(100))
+
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("run.metadata", return_value={"fang_commit": "test"}), \
+                patch("run.sample", side_effect=fake_sample), \
+                patch.object(sys, "argv", ["run.py", "--matrix", "routine", "--bin-dir", temp, "--output", temp]):
+            self.assertEqual(main(), 0)
+            result = json.loads((Path(temp) / "results.json").read_text())
+            text = (Path(temp) / "summary.md").read_text()
+        self.assertEqual(seen[:6], ["fang", "gin", "axum", "axum", "gin", "fang"])
+        self.assertEqual((len(result["samples"]), len(result["comparisons"])), (48, 16))
+        self.assertIn("| plaintext | keep-alive | 1 | Gin | 1000.00 | 500.00 | +100.00% | +0.00% |", text)
+        self.assertIn("| plaintext | keep-alive | 1 | Axum | 1000.00 | 2000.00 | -50.00% | +0.00% |", text)
 
     def test_revision_requires_the_latency_matrix(self):
         with patch.object(sys, "argv", ["run.py", "--matrix", "routine", "--revision", "c" * 40,
