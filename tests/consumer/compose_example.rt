@@ -219,6 +219,72 @@ fn compare(prefix: &[u8], layers: &[ContextLayer], with_layer: bool) -> io::Resu
     Ok(())
 }
 
+// Fail when the request carries the named field, so one application can fail at each stage.
+fn fail_on(req: &Request, name: &[u8]) -> Result<(), ApplicationError> {
+    if req.header_values(name).is_empty() { Ok(()) } else { Err(ApplicationError::Conflict) }
+}
+
+fn app_fail_pre(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    fail_on(req, b"X-Fail-App-Pre").map(|_| None)
+}
+fn app_fail_post(req: &Request, _: &mut RequestValues, _: &mut Response) -> Result<(), ApplicationError> {
+    fail_on(req, b"X-Fail-App-Post")
+}
+fn mount_fail_pre(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    fail_on(req, b"X-Fail-Mount-Pre").map(|_| None)
+}
+fn app_miss(_: &Request, r: &mut Response) -> Option<()> { replace_body(r, b"app miss\n") }
+
+fn send_with(router: &Router, method: &[u8], path: &[u8], field: &[u8]) -> Vec<u8> {
+    let mut input = method.to_vec();
+    input.push(b' ');
+    input.extend_from_slice(path);
+    input.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\n");
+    input.extend_from_slice(field);
+    input.extend_from_slice(b"\r\n");
+    exchange(router, &input).unwrap()
+}
+
+fn with_body(head: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut wire = head.to_vec();
+    wire.extend_from_slice(b"Content-Length: ");
+    wire.extend_from_slice(body.len().to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+// A module's error policy covers every callback failure on a matched route of that module, including
+// the application's router-wide pre and post layers and the mount layers. Misses and 405 stay with
+// the application's policies.
+fn policy_scope() -> io::Result<()> {
+    let mut app = App::new();
+    app.set_error_handlers(ErrorHandlers { not_found: Some(app_miss), method_not_allowed: Some(app_miss),
+        on_error: Some(app_policy) });
+    app.layer(ContextLayer { pre: Some(app_fail_pre), post: Some(app_fail_post) });
+    app.get(b"/plain", |req, values| echo(400, &[], req, values))?;
+    let mut module = items(false)?;
+    module.set_error_policy(module_policy);
+    app.mount(b"/own", &[ContextLayer { pre: Some(mount_fail_pre), post: None }], module)?;
+    let router = app.into_router()?;
+    let conflict: &[u8] = b"HTTP/1.1 409 Conflict\r\nConnection: close\r\n";
+    let fields: [&[u8]; 3] = [b"X-Fail-App-Pre: 1\r\n", b"X-Fail-App-Post: 1\r\n", b"X-Fail-Mount-Pre: 1\r\n"];
+    for field in fields {
+        assert_eq!(send_with(&router, b"GET", b"/own/7", field), with_body(conflict, b"module policy\n"));
+    }
+    for field in [fields[0], fields[1]] {
+        assert_eq!(send_with(&router, b"GET", b"/plain", field), with_body(conflict, b"app policy\n"));
+    }
+    // The mount layer belongs to the mounted routes only.
+    assert_eq!(send_with(&router, b"GET", b"/plain", fields[2]), ok(b"400 "));
+    assert_eq!(send_with(&router, b"GET", b"/other", fields[0]),
+        with_body(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n", b"app miss\n"));
+    let not_allowed = send_with(&router, b"PATCH", b"/own/7", fields[0]);
+    assert!(not_allowed.starts_with(b"HTTP/1.1 405 Method Not Allowed\r\n"));
+    assert!(not_allowed.ends_with(b"\r\n\r\napp miss\n"));
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     // The module works and is tested on its own, without an application.
     let alone = items(true)?.into_router()?;
@@ -291,6 +357,8 @@ fn main() -> io::Result<()> {
     let too_large = b"HTTP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n";
     assert_eq!(post(b"/own/upload/1", b"123456789"), too_large.to_vec());
     assert_eq!(post(b"/inherited/upload/1", b"123456789"), too_large.to_vec());
+
+    policy_scope()?;
 
     // Nested modules keep the order: outer module, mount, inner module.
     let mut outer = Routes::new();
