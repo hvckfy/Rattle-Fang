@@ -179,6 +179,197 @@ jobs:
         if: env.FANG_ONLY == 'true'
         run: |
           head=$(git rev-parse HEAD)
+          if [[ "$BENCHMARK_REVISIONS" == *
+          if (( ${#revisions[@]} > 5 )); then
+            echo "::error::Fang-only mode permits at most five reference revisions."
+            exit 1
+          fi
+          declare -A seen
+          for revision in "${revisions[@]}"; do
+            if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Use full lowercase commit hashes."
+              exit 1
+            fi
+            if [[ "$revision" == "$head" || ${seen[$revision]+set} ]]; then
+              echo "::error::Reference hashes must be distinct and differ from the selected head."
+              exit 1
+            fi
+            seen[$revision]=1
+          done
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && env.FANG_ONLY == 'true')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse the restored proofs
+        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && env.FANG_ONLY == 'true')
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: benchmarks/gin/go.mod
+          cache: false
+      - name: Test the harness
+        run: python3 -I -m unittest discover -s benchmarks -p 'test_run.py'
+      - name: Test and build the Go request generator
+        run: |
+          log="$RUNNER_TEMP/benchmark-output/go-build.log"
+          trap 'cat "$log"' EXIT
+          {
+            go version
+            test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
+            go test benchmarks/client/main.go benchmarks/client/main_test.go
+            go build -trimpath -o "$RUNNER_TEMP/benchmark-bin/client" benchmarks/client/main.go
+          } > "$log" 2>&1
+      - name: Build the Gin executable
+        if: env.FANG_ONLY != 'true'
+        run: |
+          log="$RUNNER_TEMP/benchmark-output/gin-build.log"
+          trap 'cat "$log"' EXIT
+          {
+            (
+              cd benchmarks/gin
+              go build -mod=readonly -trimpath -o "$RUNNER_TEMP/benchmark-bin/gin" .
+              go mod verify
+            )
+            git diff --exit-code -- benchmarks/gin/go.mod benchmarks/gin/go.sum
+          } > "$log" 2>&1
+      - name: Build the Axum executable
+        if: env.FANG_ONLY != 'true'
+        working-directory: benchmarks/axum
+        run: |
+          log="$RUNNER_TEMP/benchmark-output/rust-build.log"
+          trap 'cat "$log"' EXIT
+          {
+            toolchain=$(awk -F '"' '$1 == "channel = " {print $2}' rust-toolchain.toml)
+            rustup toolchain install "$toolchain" --profile minimal
+            [[ "$(rustc --version)" == "rustc $toolchain "* ]]
+            rustc -Vv
+            cargo build --release --locked
+            cargo tree --locked
+            install -m 755 target/release/axum-server "$RUNNER_TEMP/benchmark-bin/axum"
+          } > "$log" 2>&1
+      - name: Build the pinned proof-enabled O3 Keratine fixture
+        if: env.BENCHMARK_MATRIX == 'keratine' || env.BENCHMARK_MATRIX == 'routine' || env.BENCHMARK_MATRIX == 'extended'
+        working-directory: benchmarks/keratine
+        run: |
+          log="$RUNNER_TEMP/benchmark-output/keratine-build.log"
+          trap 'cat "$log"' EXIT
+          {
+            test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+            test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+            cat MODULE.bazel
+            sha256sum keratine-backlog.patch
+            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+              --sandbox_default_allow_network=false //:keratine_server
+            install -m 755 bazel-bin/keratine_server "$RUNNER_TEMP/benchmark-bin/keratine"
+          } > "$log" 2>&1
+      - name: Build the proof-enabled O3 Fang executable
+        if: inputs.matrix != 'latency' && needs.changes.outputs.regression != 'true' && (env.FANG_ONLY != 'true' || env.BENCHMARK_REVISIONS == '')
+        working-directory: benchmarks
+        run: |
+          log="$RUNNER_TEMP/benchmark-output/fang-build.log"
+          trap 'cat "$log"' EXIT
+          {
+            bazel --version
+            test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
+            test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+              --sandbox_default_allow_network=false //:fang_server
+            install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/benchmark-bin/fang"
+          } > "$log" 2>&1
+      - name: Build the same proof-enabled O3 target from every compared commit
+        if: inputs.matrix == 'latency' || needs.changes.outputs.regression == 'true' || (env.FANG_ONLY == 'true' && env.BENCHMARK_REVISIONS != '')
+        env:
+          REVISIONS: ${{ env.BENCHMARK_REVISIONS }}
+        run: |
+          log="$RUNNER_TEMP/benchmark-output/fang-build.log"
+          trap 'cat "$log"' EXIT
+          {
+            tree="$RUNNER_TEMP/revision"
+            bin="$RUNNER_TEMP/benchmark-bin"
+            head=$(git rev-parse HEAD)
+            read -ra revisions <<< "$REVISIONS"
+            git worktree add --detach "$tree" "$head"
+            for revision in "$head" "${revisions[@]}"; do
+              [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "not a full commit hash: $revision"; exit 1; }
+              git fetch --depth=1 origin "$revision"
+              git -C "$tree" checkout --detach "$revision"
+              test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
+              (
+                cd "$tree/benchmarks"
+                test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
+                test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+                bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+                  --sandbox_default_allow_network=false //:fang_server
+                install -m 755 bazel-bin/fang_server "$bin/$revision"
+              )
+            done
+            cp "$bin/$head" "$bin/fang"
+          } > "$log" 2>&1
+      - name: Run alternating loopback samples
+        env:
+          REVISIONS: ${{ inputs.revisions || (needs.changes.outputs.regression == 'true' && github.event.pull_request.base.sha) || '' }}
+        run: |
+          set -o pipefail
+          read -ra revisions <<< "$REVISIONS"
+          arguments=(--matrix "$BENCHMARK_MATRIX")
+          for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
+          command=(python3 -I benchmarks/run.py)
+          if [[ "$FANG_ONLY" == true || "$BENCHMARK_MATRIX" == extended || "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == keratine || "$BENCHMARK_MATRIX" == memory || "$BENCHMARK_MATRIX" == adaptive ]]; then
+            # The runner tracks loopback connections for two minutes after they close. This matrix opens
+            # enough to fill that table, and the kernel then drops new connections to every server.
+            sudo ip netns add latency
+            sudo ip -n latency link set lo up
+            command=(sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)"
+              nsenter --net=/run/netns/latency --setuid "$(id -u)" --setgid "$(id -g)"
+              env "PATH=$PATH" "HOME=$HOME" "${command[@]}")
+          fi
+          "${command[@]}" "${arguments[@]}" \
+            --bin-dir "$RUNNER_TEMP/benchmark-bin" --output "$RUNNER_TEMP/benchmark-output" \
+            2>&1 | tee "$RUNNER_TEMP/benchmark-output/harness.log"
+      - name: Publish the step summary
+        if: ${{ always() }}
+        run: |
+          if [[ -f "$RUNNER_TEMP/benchmark-output/summary.md" ]]; then
+            cat "$RUNNER_TEMP/benchmark-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No benchmark samples were collected; see the failed step and any available build logs.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain structured results and raw logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ inputs.matrix == 'listener' && 'fang-listener-observations' || inputs.matrix == 'diagnostic' && 'fang-batch-diagnostics' || 'fang-benchmarks' }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark-output/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  benchmark:
+    name: benchmark
+    needs: benchmark_execution
+    if: ${{ always() && needs.benchmark_execution.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Propagate benchmark workload result
+        env:
+          WORKLOAD_RESULT: ${{ needs.benchmark_execution.result }}
+        run: |
+          if [[ "$WORKLOAD_RESULT" != success ]]; then
+            echo "::error::Benchmark workload finished with $WORKLOAD_RESULT"
+            exit 1
+          fi
+\n'* ]]; then
+            echo "::error::Use space-separated reference hashes on one line."
+            exit 1
+          fi
           read -ra revisions <<< "$BENCHMARK_REVISIONS"
           if (( ${#revisions[@]} > 5 )); then
             echo "::error::Fang-only mode permits at most five reference revisions."
