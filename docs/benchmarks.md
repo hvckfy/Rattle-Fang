@@ -1,6 +1,6 @@
-# Fang vs. Gin benchmarks
+# Fang, Gin and Axum benchmarks
 
-The [Fang benchmarks workflow](../.github/workflows/benchmarks.yml) compares two HTTP server stacks on a single GitHub-hosted Linux runner. It measures the complete loopback exchange, not routing in isolation or performance on a production network.
+The [Fang benchmarks workflow](../.github/workflows/benchmarks.yml) compares three HTTP server stacks on a single GitHub-hosted Linux runner. It measures the complete loopback exchange, not routing in isolation or performance on a production network.
 
 ## Latest verified results
 
@@ -77,7 +77,7 @@ One run on a shared runner does not establish a performance effect. A performanc
 
 ## Latency matrix
 
-Select `matrix=latency` to judge a scheduling change. It runs both payloads and connection modes at 16, 64, 256 and 1,024 clients with 65,536 requests per sample, 16 times the routine volume. `revisions` lists other Fang commits by full hash, separated by spaces. One job builds the dispatched commit and every listed commit with the same proof-enabled target, then runs all of them and Gin on the same runner:
+Select `matrix=latency` to judge a scheduling change. It runs both payloads and connection modes at 16, 64, 256 and 1,024 clients with 65,536 requests per sample, 16 times the routine volume. `revisions` lists other Fang commits by full hash, separated by spaces. One job builds the dispatched commit and every listed commit with the same proof-enabled target, then runs all of them, Gin and Axum on the same runner:
 
 ```sh
 gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch> -f matrix=latency -f revisions="<reference-commit>"
@@ -159,20 +159,53 @@ Handlers in this matrix do almost no work. [Run 50970115646](https://github.com/
 | 64 | 111 µs | 6.19 → 2.68 | -57% | 42.08 |
 | 256 | 111 µs | 122.81 → 11.71 | -90% | 69.33 |
 
+### Axum
+
+Runs [51053833303](https://github.com/hvckfy/Rattle-Fang/actions/runs/51053833303) (Intel Xeon 6973P-C) and [51053838304](https://github.com/hvckfy/Rattle-Fang/actions/runs/51053838304) (AMD EPYC 9V74) compare Fang, Axum and Gin at [`1665f73`](https://github.com/hvckfy/Rattle-Fang/commit/1665f738e874e665c7e8761f53d7349b6db26ea8). All servers use a listen backlog of 4,096. All 576 samples passed with zero errors, and no request took 1 s. Values are medians of six samples, written as Fang / Axum / Gin. Changes are medians of six paired changes from Axum to Fang.
+
+| Mode | Clients | Payload | Req/s, Xeon 6973P-C | Change | P99 ms | Change | Req/s, EPYC 9V74 | Change | P99 ms | Change |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Keep-alive | 16 | Plaintext | 160,658 / 139,464 / 107,081 | +16% | 0.48 / 0.45 / 0.70 | +3% | 105,997 / 93,215 / 74,274 | +14% | 0.67 / 0.62 / 0.95 | +7% |
+| Keep-alive | 16 | Static JSON | 160,596 / 138,948 / 103,580 | +16% | 0.47 / 0.46 / 0.72 | +3% | 106,527 / 93,384 / 73,453 | +14% | 0.66 / 0.63 / 0.96 | +6% |
+| Keep-alive | 64 | Plaintext | 186,491 / 161,424 / 116,539 | +15% | 1.71 / 1.57 / 2.32 | +10% | 120,311 / 107,627 / 82,976 | +11% | 2.33 / 2.29 / 3.29 | +5% |
+| Keep-alive | 64 | Static JSON | 183,011 / 160,900 / 114,749 | +13% | 1.73 / 1.63 / 2.34 | +4% | 120,682 / 108,582 / 82,991 | +11% | 2.35 / 2.15 / 3.21 | +10% |
+| Keep-alive | 256 | Plaintext | 180,833 / 160,807 / 116,450 | +13% | 5.79 / 5.96 / 8.48 | -8% | 120,419 / 110,768 / 83,397 | +8% | 8.21 / 8.69 / 12.19 | -3% |
+| Keep-alive | 256 | Static JSON | 180,685 / 160,455 / 114,208 | +13% | 5.78 / 6.03 / 8.68 | -4% | 120,583 / 111,082 / 83,349 | +9% | 8.06 / 8.40 / 12.64 | -6% |
+| Keep-alive | 1,024 | Plaintext | 167,546 / 150,632 / 109,631 | +12% | 25.52 / 25.42 / 32.24 | +6% | 113,689 / 97,754 / 77,227 | +12% | 32.92 / 35.48 / 45.46 | -7% |
+| Keep-alive | 1,024 | Static JSON | 167,912 / 148,058 / 106,701 | +12% | 24.18 / 29.84 / 35.87 | -10% | 111,277 / 100,590 / 76,024 | +12% | 31.07 / 36.28 / 45.29 | -12% |
+| New TCP | 16 | Plaintext | 51,004 / 42,973 / 38,705 | +18% | 1.13 / 1.17 / 1.44 | -5% | 30,057 / 25,874 / 22,888 | +16% | 1.61 / 1.65 / 2.03 | -4% |
+| New TCP | 16 | Static JSON | 49,401 / 42,800 / 36,187 | +15% | 1.11 / 1.22 / 1.55 | -6% | 30,042 / 25,847 / 22,782 | +16% | 1.62 / 1.68 / 2.03 | -5% |
+| New TCP | 64 | Plaintext | 55,953 / 47,772 / 41,846 | +20% | 3.81 / 4.11 / 4.88 | -10% | 33,519 / 30,061 / 25,615 | +11% | 5.69 / 6.10 / 7.27 | -7% |
+| New TCP | 64 | Static JSON | 53,752 / 45,018 / 42,222 | +16% | 3.90 / 4.29 / 5.04 | -10% | 33,349 / 30,001 / 25,424 | +11% | 5.74 / 5.88 / 7.35 | -3% |
+| New TCP | 256 | Plaintext | 51,842 / 46,424 / 39,970 | +12% | 17.02 / 19.05 / 20.21 | -10% | 32,085 / 29,465 / 24,830 | +9% | 28.00 / 30.60 / 33.47 | -8% |
+| New TCP | 256 | Static JSON | 52,006 / 45,973 / 39,538 | +13% | 17.08 / 18.87 / 19.95 | -10% | 31,884 / 29,783 / 24,677 | +8% | 28.36 / 29.96 / 32.63 | -5% |
+| New TCP | 1,024 | Plaintext | 48,696 / 44,069 / 37,599 | +12% | 56.72 / 77.31 / 77.43 | -28% | 30,284 / 27,632 / 23,713 | +10% | 102.13 / 109.61 / 123.49 | -9% |
+| New TCP | 1,024 | Static JSON | 49,941 / 44,642 / 38,651 | +12% | 55.57 / 77.97 / 73.72 | -29% | 30,099 / 27,435 / 23,632 | +11% | 94.09 / 107.47 / 122.29 | -15% |
+
+- **Throughput:** Fang is 8% to 20% above Axum in every cell of both runs.
+- **P99:** Fang is 3% to 29% below Axum for new connections. For keep-alive connections it is 3% to 10% **above** Axum with 16 and 64 clients. With 256 and 1,024 clients the changes range from -12% to +6%.
+- **P50:** Fang is lower except with 1,024 new-TCP clients on the Xeon, where it is 5% to 6% higher.
+- **Resources:** Fang uses 10% to 36% less server CPU per request. Its peak memory is 3.4 MiB, against 4.1 to 26.2 MiB for Axum and 15.9 to 45.3 MiB for Gin.
+- **Gin:** Fang has 27% to 60% more throughput and 12% to 35% lower P99 in every cell.
+- **Backlog:** Tokio requests a backlog of 1,024 by default. With it, in [run 51047813706](https://github.com/hvckfy/Rattle-Fang/actions/runs/51047813706) and two more, the listen queue of Axum overflowed with 256 and 1,024 new-TCP clients and some requests took 1 s or more. Those results are not comparable. While a client waits for a retransmit, the others meet a shorter queue.
+
+These requests are small and the handlers return at once. The results do not show how the servers compare with large bodies, many headers or routes, or handlers that wait. A handler that waits holds a Fang worker, and there are 64 workers. Axum handlers can wait without a thread.
+
 ## Workload
 
-- Both [Fang](../benchmarks/fang_server.rt) and [Gin](../benchmarks/gin/main.go) register the two endpoints below with no middleware or access logging. Each request is bodyless HTTP/1.1 and expects `200`, without compression or TLS.
-- Both bind an OS-assigned port on `127.0.0.1`. Both use five-second idle/read/write timeout settings, but their timeout accounting, framing, kernel socket options, and admission are not identical. Fang uses the public `App` to compile the router, plus `Server::run_concurrent` with 64 workers, 1,088 connection slots (the workers plus a `queue_capacity` of 1024) and a 100-request keep-alive cap. This is **not** the serial README example. Gin uses `gin.New` in release mode with Go `net/http` connection scheduling, not a 64-worker emulation. A Fang connection holds a worker only from the first byte of a request to the end of its response.
-- The [request generator](../benchmarks/client/main.go) runs a fixed number of sequential clients with one socket each and no pipelining, retries, or redirects. New-TCP opens one connection per request and sends `Connection: close`. Keep-alive sends up to 16 sequential requests on each socket and sends `Connection: close` on the last one. Smaller final batches are allowed: at 1024 clients the measured batch is four requests. Both frameworks get the same request sequence and reconnect pattern for a given case.
+- [Fang](../benchmarks/fang_server.rt), [Gin](../benchmarks/gin/main.go) and [Axum](../benchmarks/axum/src/main.rs) register the two endpoints below with no middleware or access logging. Each request is bodyless HTTP/1.1 and expects `200`, without compression or TLS.
+- All bind an OS-assigned port on `127.0.0.1`. Fang and Gin use five-second idle/read/write timeout settings, but their timeout accounting, framing, kernel socket options, and admission are not identical. Fang uses the public `App` to compile the router, plus `Server::run_concurrent` with 64 workers, 1,088 connection slots (the workers plus a `queue_capacity` of 1024) and a 100-request keep-alive cap. This is **not** the serial README example. Gin uses `gin.New` in release mode with Go `net/http` connection scheduling, not a 64-worker emulation. A Fang connection holds a worker only from the first byte of a request to the end of its response.
+- Axum uses `axum::serve` with its default features and the default multi-threaded Tokio runtime, which starts one worker thread per CPU. `axum::serve` has no timeout or connection limit settings, so this server enforces none and does less work per request than the other two. It listens with a backlog of 4,096, like Fang and Gin, instead of the 1,024 that Tokio requests by default. Gin and Axum add a `Date` header to each response. Fang does not.
+- The [request generator](../benchmarks/client/main.go) runs a fixed number of sequential clients with one socket each and no pipelining, retries, or redirects. New-TCP opens one connection per request and sends `Connection: close`. Keep-alive sends up to 16 sequential requests on each socket and sends `Connection: close` on the last one. Smaller final batches are allowed: at 1024 clients the measured batch is four requests. All servers get the same request sequence and reconnect pattern for a given case.
 - Each sample starts a fresh process, waits for its bound port, checks one readiness request, then warms up with at least 1024 total requests and four per client. The measured phase uses 4096 requests split equally among the clients. The harness verifies the HTTP version, status, content type, length, body, expected connection policy, and request/connection counts. Closing the control pipe requests clean shutdown; a timeout or nonzero exit fails the sample.
-- Builds and client tests finish before sampling. The [runner script](../benchmarks/run.py) runs the servers sequentially with the same inherited CPU affinity and orders each case Fang, Gin, Gin, Fang. Server and load generator share the runner. CPU quota, hardware, neighboring workload, and process history can vary across workflow runs. The benchmark has no performance threshold.
+- Builds and client tests finish before sampling. The [runner script](../benchmarks/run.py) runs the servers sequentially with the same inherited CPU affinity and orders each case Fang, Gin, Axum, Axum, Gin, Fang. Server and load generator share the runner. CPU quota, hardware, neighboring workload, and process history can vary across workflow runs. The benchmark has no performance threshold.
 
 | Endpoint | Content-Type | Exact body (no trailing newline) |
 | --- | --- | --- |
 | `GET /plaintext` | `text/plain; charset=utf-8` | `Hello, World!` |
 | `GET /json` | `application/json` | `{"message":"Hello, World!"}` |
 
-JSON measures delivery of fixed bytes, not object serialization or binding. Fang validates the owned JSON response bytes on each request; Gin returns the matching pre-encoded bytes with `Context.Data`. The response bytes match, but the implementations do not incur identical validation or allocation work. This is not a comparison of `Context.JSON` against a Fang object encoder.
+JSON measures delivery of fixed bytes, not object serialization or binding. Fang validates the owned JSON response bytes on each request; Gin and Axum return the matching pre-encoded bytes. The response bytes match, but the implementations do not incur identical validation or allocation work. This is not a comparison of `Context.JSON` against a Fang object encoder. Axum also sends static bytes, without its `Json` type.
 
 ## Toolchain and provenance
 
@@ -186,14 +219,16 @@ These are configured inputs, not evidence that a benchmark ran.
 | Bazel and optimization | [`9.3.1`](../benchmarks/.bazelversion); the [benchmark target](../benchmarks/BUILD.bazel) sets `o3 = True` per the [pinned Rattle guide](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/GUIDE.md#setting-up-a-crate). Proofs stay enabled. |
 | Go | [`1.26.12`](https://go.dev/dl/), installed by the pinned action and verified from [`go.mod`](../benchmarks/gin/go.mod). Gin and the client use normal optimized `go build -trimpath`, without cgo. |
 | Gin | [`v1.12.0` at `73726dc606796a025971fe451f0aa6f1b9b847f6`](https://github.com/gin-gonic/gin/commit/73726dc606796a025971fe451f0aa6f1b9b847f6). Its [MIT-licensed source](https://github.com/gin-gonic/gin/blob/73726dc606796a025971fe451f0aa6f1b9b847f6/LICENSE) and transitive modules are benchmark-only. The [module checksums](../benchmarks/gin/go.sum) pin downloads, and the artifact records the modules linked into the executable. |
+| Rust | [`1.100.1`](../benchmarks/axum/rust-toolchain.toml), installed by `rustup` with the minimal profile. The Axum server uses the default Cargo release profile. |
+| Axum | [`0.8.9`](https://crates.io/crates/axum/0.8.9) with Tokio [`1.54.2`](https://crates.io/crates/tokio/1.54.2), both MIT-licensed. [`Cargo.lock`](../benchmarks/axum/Cargo.lock) pins every crate with its checksum, and all of them are benchmark-only. The artifact records the dependency tree. |
 
-Gin is the requested comparison target and adds no dependency to Fang itself. The load generator and runner use only their language standard libraries.
+Gin and Axum are comparison targets and add no dependency to Fang itself. The load generator and runner use only their language standard libraries.
 
 ## Metrics and artifacts
 
 `results.json` contains the exact revisions, runner metadata, execution order, per-sample metrics, and complete comparison rows. The artifact also includes build output, server stdout/stderr, and raw readiness, warm-up, and measurement records, including individual successful request latencies. The job summary presents each sample and per-framework medians for the successful matrix. A failed or incomplete matrix does not have a comparative step summary.
 
-- **Throughput and latency:** successful requests per measured wall-clock second; each request is timed through body validation, including a TCP dial when it creates a connection. Average and nearest-rank P50/P95/P99 are calculated over successful requests within each valid sample. The comparison reports throughput and P99 medians across the samples; delta is `(Fang / Gin - 1) × 100%`, so positive means higher throughput or higher latency, respectively.
+- **Throughput and latency:** successful requests per measured wall-clock second; each request is timed through body validation, including a TCP dial when it creates a connection. Average and nearest-rank P50/P95/P99 are calculated over successful requests within each valid sample. The comparison reports throughput and P99 medians across the samples for each target; delta is `(Fang / target - 1) × 100%`, so positive means higher throughput or higher latency, respectively.
 - **Requests:** success and error counts exclude readiness and warm-up. A client stops after its first error; the report distinguishes failed and unattempted requests.
 - **Server CPU and peak RSS:** CPU is the server process user+system tick delta during the load-generator process window (`100%` is one logical CPU). It excludes the client and may exceed `100%`; sub-tick deltas are unavailable. Peak RSS is Linux `VmHWM` from server startup through the end of measurement, including warm-up. It is not a measurement of client or total machine memory.
 - **Executable size:** file size in bytes as built, without extra stripping; it reflects compiler, runtime, dependencies, and file-format differences.

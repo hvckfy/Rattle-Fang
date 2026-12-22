@@ -12,7 +12,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Project plan](../PLAN.md) | MVP, framework feature-parity matrix, tasks, dependencies, and acceptance criteria. |
 | [Status](STATUS.md) | Factual current state of the repository and planned work. |
 | [Getting started](GETTING_STARTED.md) | Run the checkout-based health endpoint example in hosted CI. |
-| [Benchmarks](benchmarks.md) | Fang vs. Gin loopback methodology, hosted reproduction, and verified results status. |
+| [Benchmarks](benchmarks.md) | Loopback comparison with Gin and Axum: methodology, hosted reproduction, and verified results status. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
 | [Design direction](DESIGN.md) | Planned purpose, target qualities, feature areas, and non-goals. |
 | [URL-encoded form input](FORM_INPUT.md) | Proposed, planned FANG-025 contract for bounded form-body decoding. |

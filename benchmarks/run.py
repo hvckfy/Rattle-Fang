@@ -25,6 +25,8 @@ LATENCY_REQUESTS = 65536
 LATENCY_REPETITIONS = 6
 LATENCY_CLIENTS = (16, 64, 256, 1024)
 WORKLOADS = ("plaintext", "json")
+TARGETS = {"gin": "Gin", "axum": "Axum"}
+TARGET_MATRICES = ("routine", "extended", "latency")
 SERVER_TIMEOUT = 10
 CLIENT_TIMEOUT = 120
 SS_INTERVAL = 0.020
@@ -482,7 +484,7 @@ def summary(report):
         return latency_summary(report)
 
     lines = [
-        "## Fang vs. Gin loopback benchmark",
+        "## Fang, Gin and Axum loopback benchmark",
         "",
         f"Status: **{report['status']}** · `{report['matrix']}` · Fang `{report['metadata']['fang_commit']}`",
         "",
@@ -502,14 +504,15 @@ def summary(report):
         )
     if report["status"] == "passed":
         lines += [
-            "", "### Fang relative to Gin (per-framework medians)", "",
-            "| Payload | Mode | Clients | Fang req/s | Gin req/s | Req/s delta | P99 delta |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+            "", "### Fang relative to each target (per-framework medians)", "",
+            "| Payload | Mode | Clients | Target | Fang req/s | Target req/s | Req/s delta | P99 delta |",
+            "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |",
         ]
         for comparison in report["comparisons"]:
             lines.append(
                 f"| {comparison['workload']} | {comparison['mode']} | {comparison['clients']} | "
-                f"{show(comparison['fang_rps_median'])} | {show(comparison['gin_rps_median'])} | "
+                f"{TARGETS[comparison['target']]} | "
+                f"{show(comparison['fang_rps_median'])} | {show(comparison['target_rps_median'])} | "
                 f"{comparison['rps_delta_percent']:+.2f}% | {comparison['p99_delta_percent']:+.2f}% |"
             )
     else:
@@ -518,20 +521,20 @@ def summary(report):
     return "\n".join(lines) + "\n"
 
 
-def compare(workload, mode, clients, samples):
+def compare(workload, mode, clients, samples, target):
     def medians(framework):
         rows = [r["measurement"] for r in samples if r["framework"] == framework]
         return (statistics.median(r["requests_per_second"] for r in rows),
                 statistics.median(r["latency_ms"]["p99"] for r in rows))
 
     fang_rps, fang_p99 = medians("fang")
-    gin_rps, gin_p99 = medians("gin")
+    target_rps, target_p99 = medians(target)
     return {
-        "workload": workload, "mode": mode, "clients": clients,
-        "fang_rps_median": fang_rps, "gin_rps_median": gin_rps,
-        "fang_p99_ms_median": fang_p99, "gin_p99_ms_median": gin_p99,
-        "rps_delta_percent": 100 * (fang_rps / gin_rps - 1),
-        "p99_delta_percent": 100 * (fang_p99 / gin_p99 - 1),
+        "workload": workload, "mode": mode, "clients": clients, "target": target,
+        "fang_rps_median": fang_rps, "target_rps_median": target_rps,
+        "fang_p99_ms_median": fang_p99, "target_p99_ms_median": target_p99,
+        "rps_delta_percent": 100 * (fang_rps / target_rps - 1),
+        "p99_delta_percent": 100 * (fang_p99 / target_p99 - 1),
     }
 
 
@@ -548,6 +551,9 @@ def metadata(cpus, binaries, output):
         "gin_version": "v1.12.0",
         "gin_commit": "73726dc606796a025971fe451f0aa6f1b9b847f6",
         "go_build_info": "go-build-info.log",
+        "axum_version": "0.8.9",
+        "rustc_version": subprocess.check_output(["rustc", "--version"], cwd=Path(__file__).parent / "axum",
+                                                 text=True).strip(),
         "python_version": platform.python_version(),
         "runner": "ubuntu-24.04",
         "runner_image": os.getenv("ImageVersion"),
@@ -892,7 +898,7 @@ def latency_summary(report):
             *(format(value[name], form) for name in ("median", "minimum", "maximum")))
 
     def label(arm):
-        return arm if arm in ("fang", "gin") else f"`{arm[:9]}`"
+        return arm if arm in ("fang", *TARGETS) else f"`{arm[:9]}`"
 
     lines = [
         f"## Latency comparison: {report['status']}", "",
@@ -980,12 +986,13 @@ def main():
     if args.revision and args.matrix != "latency":
         parser.error("--revision requires the latency matrix")
     args.output.mkdir(parents=True, exist_ok=True)
-    names = (("stock", "probe") if args.matrix == "accept" else ("fang", *args.revision)) + ("gin", "client")
+    names = (("stock", "probe") if args.matrix == "accept" else ("fang", *args.revision)) + (
+        tuple(TARGETS) if args.matrix in TARGET_MATRICES else ("gin",)) + ("client",)
     binaries = {name: args.bin_dir.resolve() / name for name in names}
     cpus = sorted(os.sched_getaffinity(0))
     env = dict(os.environ, GOMAXPROCS=str(len(cpus)))
     report = {
-        "schema_version": 1, "matrix": args.matrix, "status": "incomplete",
+        "schema_version": 2, "matrix": args.matrix, "status": "incomplete",
         "metadata": metadata(cpus, binaries, args.output), "samples": [], "comparisons": [],
     }
     levels = ROUTINE_CLIENTS + EXTENDED_CLIENTS if args.matrix == "extended" else ROUTINE_CLIENTS
@@ -1036,8 +1043,8 @@ def main():
             for mode in ("keep-alive", "new-tcp"):
                 first = len(report["samples"])
                 for repetition in range(1, REPETITIONS + 1):
-                    order = ("fang", "gin") if repetition % 2 else ("gin", "fang")
-                    for framework in order:
+                    servers = ("fang", *TARGETS)
+                    for framework in servers if repetition % 2 else reversed(servers):
                         row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env)
                         report["samples"].append(row)
                         if row["status"] != "passed":
@@ -1046,7 +1053,8 @@ def main():
                             print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
                             return 1
                         publish()
-                report["comparisons"].append(compare(workload, mode, clients, report["samples"][first:]))
+                report["comparisons"] += [compare(workload, mode, clients, report["samples"][first:], target)
+                                          for target in TARGETS]
     report["status"] = "passed"
     publish()
     return 0
