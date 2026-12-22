@@ -1,7 +1,21 @@
 use crate::{hex, BODY_LIMIT};
 
-const DEPTH_LIMIT: usize = 32;
+pub(crate) const DEPTH_LIMIT: usize = 32;
 const FIELD_LIMIT: usize = 32;
+const VALUE_LIMIT: usize = 8192;
+/// Marks a node without a parent or a name.
+pub(crate) const NO_NODE: usize = usize::MAX;
+
+/// One value of an indexed document. Nodes are in document order, so the first child
+/// of a nonempty container follows it, and `next` skips all of its descendants.
+pub(crate) struct JsonNode {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) next: usize,
+    pub(crate) parent: usize,
+    /// Position of the quoted member name.
+    pub(crate) key: usize,
+}
 
 /// Lookup errors never include submitted keys or values.
 #[derive(Debug)]
@@ -34,7 +48,7 @@ pub enum JsonError {
 
 /// One validated JSON document borrowing the original UTF-8 bytes.
 pub struct JsonText<'a> {
-    bytes: &'a [u8],
+    pub(crate) bytes: &'a [u8],
 }
 
 impl<'a> JsonText<'a> {
@@ -42,7 +56,7 @@ impl<'a> JsonText<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, JsonError> {
         if bytes.len() > BODY_LIMIT { return Err(JsonError::TooLarge); }
         std::str::from_utf8(bytes).map_err(|_| JsonError::Invalid)?;
-        Cursor { bytes, pos: 0 }.document()?;
+        Cursor { bytes, pos: 0 }.document(None)?;
         Ok(Self { bytes })
     }
 
@@ -65,7 +79,7 @@ impl<'a> JsonText<'a> {
             let matched = c.member(Some(name.as_bytes())).map_err(|_| JsonFieldError::Invalid)?;
             c.space();
             let start = c.pos;
-            c.value(DEPTH_LIMIT - 1).map_err(|_| JsonFieldError::Invalid)?;
+            c.value(DEPTH_LIMIT - 1, None).map_err(|_| JsonFieldError::Invalid)?;
             if matched {
                 if found.is_some() { duplicate = true; }
                 else { found = Some((start, c.pos)); }
@@ -92,12 +106,7 @@ impl<'a> JsonText<'a> {
             Ok(None) => return Ok(None),
             Err(error) => return Err(JsonIntegerError::Lookup(error)),
         };
-        let first = Cursor { bytes, pos: 0 }.peek();
-        if first != b'-' && !first.is_ascii_digit() { return Err(JsonIntegerError::NotNumber); }
-        if bytes.iter().any(|b| matches!(*b, b'.' | b'e' | b'E')) { return Err(JsonIntegerError::NotInteger); }
-        let text = std::str::from_utf8(bytes).map_err(|_| JsonIntegerError::Lookup(JsonFieldError::Invalid))?;
-        // The JSON grammar leaves an optional minus and digits, so only the range can fail.
-        text.parse::<i64>().map(|n| Some(n)).map_err(|_| JsonIntegerError::OutOfRange)
+        parse_integer(bytes).map(|n| Some(n))
     }
 
     /// Decode a string root into owned UTF-8 bytes.
@@ -109,6 +118,16 @@ impl<'a> JsonText<'a> {
         c.string(Some(&mut out), None)?;
         Ok(out)
     }
+}
+
+/// Convert one validated value without surrounding whitespace.
+pub(crate) fn parse_integer(bytes: &[u8]) -> Result<i64, JsonIntegerError> {
+    let first = Cursor { bytes, pos: 0 }.peek();
+    if first != b'-' && !first.is_ascii_digit() { return Err(JsonIntegerError::NotNumber); }
+    if bytes.iter().any(|b| matches!(*b, b'.' | b'e' | b'E')) { return Err(JsonIntegerError::NotInteger); }
+    let text = std::str::from_utf8(bytes).map_err(|_| JsonIntegerError::Lookup(JsonFieldError::Invalid))?;
+    // The JSON grammar leaves an optional minus and digits, so only the range can fail.
+    text.parse::<i64>().map_err(|_| JsonIntegerError::OutOfRange)
 }
 
 /// Quote UTF-8 bytes as a JSON string; the limit includes both quotes and all escapes.
@@ -134,9 +153,9 @@ pub fn quote_json_string(bytes: &[u8]) -> Result<Vec<u8>, JsonError> {
     Ok(out)
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+pub(crate) struct Cursor<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> Cursor<'a> {
@@ -225,7 +244,7 @@ impl<'a> Cursor<'a> {
         Ok(&self.bytes[start..self.pos])
     }
 
-    fn string(&mut self, mut out: Option<&mut Vec<u8>>, mut name: Option<&[u8]>) -> Result<bool, JsonError> {
+    pub(crate) fn string(&mut self, mut out: Option<&mut Vec<u8>>, mut name: Option<&[u8]>) -> Result<bool, JsonError> {
         if !self.take(b'"') { return Err(JsonError::Invalid); }
         while !self.take(b'"') {
             let mut buf = [0; 4];
@@ -244,18 +263,25 @@ impl<'a> Cursor<'a> {
         if self.take(b':') { Ok(matched) } else { Err(JsonError::Invalid) }
     }
 
-    fn document(&mut self) -> Result<(), JsonError> {
-        self.value(DEPTH_LIMIT)?;
+    pub(crate) fn document(&mut self, nodes: Option<&mut Vec<JsonNode>>) -> Result<(), JsonError> {
+        self.value(DEPTH_LIMIT, nodes)?;
         self.space();
         if self.pos == self.bytes.len() { Ok(()) } else { Err(JsonError::Invalid) }
     }
 
-    fn value(&mut self, limit: usize) -> Result<(), JsonError> {
+    /// Consume one value. With `nodes`, also append it and its descendants to the index.
+    fn value(&mut self, limit: usize, mut nodes: Option<&mut Vec<JsonNode>>) -> Result<(), JsonError> {
         // Each pending container stores only its expected closing delimiter.
         let mut end = [0u8; DEPTH_LIMIT];
         let mut depth = 0;
+        let mut parent = NO_NODE;
+        let mut key = NO_NODE;
         loop {
             self.space();
+            if let Some(list) = &mut nodes {
+                if list.len() == VALUE_LIMIT { return Err(JsonError::TooLarge); }
+                list.push(JsonNode { start: self.pos, end: self.pos, next: 0, parent, key });
+            }
             match self.peek() {
                 b'[' | b'{' => {
                     if depth == limit { return Err(JsonError::TooDeep); }
@@ -265,7 +291,12 @@ impl<'a> Cursor<'a> {
                     if !self.take(close) {
                         end[depth] = close;
                         depth += 1;
-                        if close == b'}' { self.member(None)?; }
+                        if let Some(list) = &nodes { parent = list.len() - 1; }
+                        key = NO_NODE;
+                        if close == b'}' {
+                            key = self.pos;
+                            self.member(None)?;
+                        }
                         continue;
                     }
                 }
@@ -276,15 +307,33 @@ impl<'a> Cursor<'a> {
                 b'-' | b'0'..=b'9' => self.number()?,
                 _ => return Err(JsonError::Invalid),
             }
+            if let Some(list) = &mut nodes {
+                let last = list.len() - 1;
+                list[last].end = self.pos;
+                list[last].next = last + 1;
+            }
             // A complete value either ends its parent or requires another element.
             loop {
                 if depth == 0 { return Ok(()); }
                 self.space();
                 let close = end[depth - 1];
-                if self.take(close) { depth -= 1; continue; }
+                if self.take(close) {
+                    depth -= 1;
+                    if let Some(list) = &mut nodes {
+                        let next = list.len();
+                        list[parent].end = self.pos;
+                        list[parent].next = next;
+                        parent = list[parent].parent;
+                    }
+                    continue;
+                }
                 if !self.take(b',') { return Err(JsonError::Invalid); }
                 self.space();
-                if close == b'}' { self.member(None)?; }
+                key = NO_NODE;
+                if close == b'}' {
+                    key = self.pos;
+                    self.member(None)?;
+                }
                 break;
             }
         }

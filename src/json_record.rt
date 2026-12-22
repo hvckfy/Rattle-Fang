@@ -1,3 +1,6 @@
+use crate::json::DEPTH_LIMIT;
+#[cfg(test)]
+use crate::JsonTree;
 use crate::{quote_json_string, ApplicationError, JsonError, JsonFieldError, JsonIntegerError, JsonText, Response,
     Status, BODY_LIMIT};
 
@@ -136,16 +139,15 @@ fn decode_boolean(name: &'static str, value: &JsonText) -> Result<bool, JsonReco
     }
 }
 
-/// Writes one flat JSON object of at most 65,536 bytes, with fields in call order.
+/// Writes one JSON object of at most 65,536 bytes, with fields in call order.
 /// A failed call consumes the writer, so a partial document cannot be sent.
 /// Repeated names are not detected.
 pub struct JsonWriter {
-    // Always leaves room for the closing brace.
-    out: Vec<u8>,
+    members: Container,
 }
 
 impl JsonWriter {
-    pub fn new() -> Self { Self { out: vec![b'{'] } }
+    pub fn new() -> Self { Self { members: Container::new(b'{') } }
 
     /// Quote UTF-8 bytes.
     pub fn string(self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
@@ -157,30 +159,121 @@ impl JsonWriter {
         self.member(name, value.to_string().as_bytes())
     }
 
+    /// Write the shortest decimal that reads back as the same `f64`, without an exponent.
+    /// Reject infinities and NaN, which JSON cannot represent.
+    pub fn number(self, name: &str, value: f64) -> Result<Self, JsonError> {
+        let text = number_text(value)?;
+        self.member(name, text.as_bytes())
+    }
+
     pub fn boolean(self, name: &str, value: bool) -> Result<Self, JsonError> {
-        let text: &[u8] = if value { b"true" } else { b"false" };
-        self.member(name, text)
+        self.member(name, boolean_text(value))
     }
 
     pub fn null(self, name: &str) -> Result<Self, JsonError> { self.member(name, b"null") }
 
-    /// Return the complete document, ready for `Response::json`.
-    pub fn finish(mut self) -> Vec<u8> {
-        self.out.push(b'}');
-        self.out
+    pub fn object(mut self, name: &str, value: JsonWriter) -> Result<Self, JsonError> {
+        self.members.nest(&value.members)?;
+        self.member(name, &value.finish())
     }
 
+    pub fn array(mut self, name: &str, value: JsonArray) -> Result<Self, JsonError> {
+        self.members.nest(&value.elements)?;
+        self.member(name, &value.finish())
+    }
+
+    /// Return the complete document, ready for `Response::json`.
+    pub fn finish(self) -> Vec<u8> { self.members.close(b'}') }
+
     fn member(mut self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
-        let key = quote_json_string(name.as_bytes())?;
-        let is_first = self.out.len() == 1;
-        let separators = if is_first { 1 } else { 2 };
-        if key.len() + value.len() + separators > BODY_LIMIT - 1 - self.out.len() { return Err(JsonError::TooLarge); }
-        if !is_first { self.out.push(b','); }
-        self.out.extend_from_slice(&key);
-        self.out.push(b':');
-        self.out.extend_from_slice(value);
+        let mut key = quote_json_string(name.as_bytes())?;
+        key.push(b':');
+        self.members.append(&key, value)?;
         Ok(self)
     }
+}
+
+/// Writes one JSON array with the limits and failure behavior of `JsonWriter`.
+pub struct JsonArray {
+    elements: Container,
+}
+
+impl JsonArray {
+    pub fn new() -> Self { Self { elements: Container::new(b'[') } }
+
+    /// Quote UTF-8 bytes.
+    pub fn string(self, value: &[u8]) -> Result<Self, JsonError> {
+        let text = quote_json_string(value)?;
+        self.element(&text)
+    }
+
+    pub fn integer(self, value: i64) -> Result<Self, JsonError> { self.element(value.to_string().as_bytes()) }
+
+    /// See `JsonWriter::number`.
+    pub fn number(self, value: f64) -> Result<Self, JsonError> {
+        let text = number_text(value)?;
+        self.element(text.as_bytes())
+    }
+
+    pub fn boolean(self, value: bool) -> Result<Self, JsonError> { self.element(boolean_text(value)) }
+
+    pub fn null(self) -> Result<Self, JsonError> { self.element(b"null") }
+
+    pub fn object(mut self, value: JsonWriter) -> Result<Self, JsonError> {
+        self.elements.nest(&value.members)?;
+        self.element(&value.finish())
+    }
+
+    pub fn array(mut self, value: JsonArray) -> Result<Self, JsonError> {
+        self.elements.nest(&value.elements)?;
+        self.element(&value.finish())
+    }
+
+    /// Return the complete document, ready for `Response::json`.
+    pub fn finish(self) -> Vec<u8> { self.elements.close(b']') }
+
+    fn element(mut self, value: &[u8]) -> Result<Self, JsonError> {
+        self.elements.append(b"", value)?;
+        Ok(self)
+    }
+}
+
+struct Container {
+    // Always leaves room for the closing delimiter.
+    out: Vec<u8>,
+    // Container levels, this one included.
+    depth: usize,
+}
+
+impl Container {
+    fn new(open: u8) -> Self { Self { out: vec![open], depth: 1 } }
+
+    fn nest(&mut self, inner: &Container) -> Result<(), JsonError> {
+        if inner.depth == DEPTH_LIMIT { return Err(JsonError::TooDeep); }
+        self.depth = self.depth.max(inner.depth + 1);
+        Ok(())
+    }
+
+    fn append(&mut self, key: &[u8], value: &[u8]) -> Result<(), JsonError> {
+        let is_first = self.out.len() == 1;
+        let comma = if is_first { 0 } else { 1 };
+        if key.len() + value.len() + comma > BODY_LIMIT - 1 - self.out.len() { return Err(JsonError::TooLarge); }
+        if !is_first { self.out.push(b','); }
+        self.out.extend_from_slice(key);
+        self.out.extend_from_slice(value);
+        Ok(())
+    }
+
+    fn close(mut self, close: u8) -> Vec<u8> {
+        self.out.push(close);
+        self.out
+    }
+}
+
+fn boolean_text(value: bool) -> &'static [u8] { if value { b"true" } else { b"false" } }
+
+fn number_text(value: f64) -> Result<String, JsonError> {
+    if value.is_finite() { Ok(value.to_string()) } else { Err(JsonError::Invalid) }
 }
 
 #[cfg(test)]
@@ -263,4 +356,48 @@ fn writer_limit_covers_the_complete_document() {
     assert_eq!(JsonWriter::new().string("a", &value).unwrap().finish().len(), BODY_LIMIT);
     value.push(b'x');
     assert!(matches!(JsonWriter::new().string("a", &value), Err(JsonError::TooLarge)));
+}
+
+#[test]
+fn nested_values_make_one_valid_document() {
+    let row = JsonArray::new().integer(1).unwrap().null().unwrap().boolean(true).unwrap().string(b"\"").unwrap();
+    let text = JsonWriter::new().array("rows", JsonArray::new().array(row).unwrap()
+            .object(JsonWriter::new()).unwrap().array(JsonArray::new()).unwrap().number(-0.5).unwrap()).unwrap()
+        .object("o", JsonWriter::new().number("n", 12.0).unwrap()).unwrap().finish();
+    assert_eq!(text.as_slice(), b"{\"rows\":[[1,null,true,\"\\\"\"],{},[],-0.5],\"o\":{\"n\":12}}");
+    assert!(JsonText::parse(&text).is_ok());
+}
+
+#[test]
+fn numbers_are_written_without_loss() {
+    for value in [0.1, 1e21, 1e-7, f64::MAX, f64::MIN_POSITIVE, -0.0] {
+        let text = JsonArray::new().number(value).unwrap().finish();
+        let tree = JsonTree::parse(&text).unwrap();
+        assert_eq!(tree.root().items().unwrap()[0].number().unwrap().to_bits(), value.to_bits());
+    }
+    assert_eq!(JsonArray::new().number(1e21).unwrap().finish().as_slice(), b"[1000000000000000000000]");
+    for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert!(matches!(JsonArray::new().number(value), Err(JsonError::Invalid)));
+        assert!(matches!(JsonWriter::new().number("x", value), Err(JsonError::Invalid)));
+    }
+}
+
+#[test]
+fn nested_output_keeps_the_document_limits() {
+    let mut list = JsonArray::new();
+    for _ in 1..DEPTH_LIMIT { list = JsonArray::new().array(list).unwrap(); }
+    let text = list.finish();
+    assert_eq!(text.len(), 2 * DEPTH_LIMIT);
+    assert!(JsonText::parse(&text).is_ok());
+    let mut list = JsonArray::new();
+    for _ in 1..DEPTH_LIMIT { list = JsonArray::new().array(list).unwrap(); }
+    assert!(matches!(JsonWriter::new().array("x", list), Err(JsonError::TooDeep)));
+
+    // `["` and `"]` take 4 bytes, and the outer brackets take 2.
+    let value = vec![b'x'; BODY_LIMIT - 6];
+    let inner = JsonArray::new().string(&value).unwrap();
+    assert_eq!(JsonArray::new().array(inner).unwrap().finish().len(), BODY_LIMIT);
+    let value = vec![b'x'; BODY_LIMIT - 5];
+    let inner = JsonArray::new().string(&value).unwrap();
+    assert!(matches!(JsonArray::new().array(inner), Err(JsonError::TooLarge)));
 }
