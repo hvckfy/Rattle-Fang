@@ -252,8 +252,8 @@ impl HttpsServer {
         self.serve_connection(router, None)
     }
 
-    /// Cooperatively stop admitting or dispatching new requests when the
-    /// one-way stop flag is set. Idle accept checks about every 10 ms,
+    /// Cooperatively stop admitting or dispatching new requests once the
+    /// one-way stop flag is observed. A racing dispatch may already be authorized. Idle accept checks about every 10 ms,
     /// scheduling permitting. An already-running handshake or TLS I/O may
     /// run to its configured deadline; synchronous handlers must return.
     /// A response already dispatched is allowed its write budget. Stop never

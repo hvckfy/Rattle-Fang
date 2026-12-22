@@ -301,15 +301,24 @@ def exercise_persistent(f, first, second):
         expect_response(reader, b"healthy")
         assert read_response(reader)[0].startswith(b"HTTP/1.0 501")
         assert reader.read(1) == b""
+    for framing in (b"Content-Length: 0\r\n", b""):
+        with open_tls(f) as tls, tls.makefile("rb") as reader:
+            tls.sendall(GET + b"POST /read-stream HTTP/1.1\r\nHost:x\r\n" + framing + b"\r\n"
+                        b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n")
+            expect_response(reader, b"healthy")
+            status, headers, body = read_response(reader)
+            assert status.startswith(b"HTTP/1.0 501") and headers[b"connection"] == b"close"
+            assert body == b"Not Implemented\n"
+            assert reader.read(1) == b""
     wait_fds(f.process, baseline)
     # This synchronous transport has two workers and keeps both occupied while
     # waiting for follow-up TLS bytes. A third TLS handshake waits for one
     # idle deadline; it must not create another serving worker or wait forever.
     with open_tls(f) as a, a.makefile("rb") as ar:
-        a.sendall(GET)
-        expect_response(ar, b"healthy")
         with open_tls(f) as b, b.makefile("rb") as br:
+            a.sendall(GET)
             b.sendall(GET)
+            expect_response(ar, b"healthy")
             expect_response(br, b"healthy")
             started = time.monotonic()
             assert f.request(CLOSE_GET)[0] == HEALTH
@@ -345,7 +354,7 @@ def exercise_persistent(f, first, second):
             pass
         delay = time.monotonic() - started
         assert 0.4 <= delay < 4, f"unexpected partial request deadline {delay:.3f}s"
-    print("persistent TLS descriptor cleanup and 11 connections passed")
+    print("persistent TLS descriptor cleanup and 13 connections passed")
 
 
 def exercise_cancel(f):
@@ -366,7 +375,7 @@ def main(executable):
     with tempfile.TemporaryDirectory() as temporary:
         directory = pathlib.Path(temporary)
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
-        for mode, count in (("single", CONNECTIONS), ("persistent", 11), ("cancel", 2), ("accept-cancel", 1)):
+        for mode, count in (("single", CONNECTIONS), ("persistent", 13), ("cancel", 2), ("accept-cancel", 1)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],

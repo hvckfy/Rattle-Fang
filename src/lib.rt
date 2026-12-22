@@ -989,8 +989,7 @@ pub fn serve_one_with_router(listener: &TcpListener, router: &Router) -> io::Res
 /// is not cancellable by the I/O deadline.
 ///
 /// The initial seam deliberately supports neither persistent exchanges, route
-/// streaming bodies, response producers nor upgrades. Streaming routes with a
-/// body receive the fixed 501 without entering the handler; an unsupported
+/// streaming bodies, response producers nor upgrades. Streaming routes receive the fixed 501 without entering the handler; an unsupported
 /// response producer is dropped without running it. The caller must not
 /// enable an ignored shared request-body budget: use bounded admission times
 /// `request_body_limit` to cap buffered body storage.
@@ -1037,7 +1036,7 @@ pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
         let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)
             .ok_or(if may_continue() { io::ErrorKind::InvalidData } else { io::ErrorKind::Interrupted })?;
         let unsupported_body = match &decision {
-            Progress::Complete(_, request) if head.has_body() => router.body_limits(request).is_some(),
+            Progress::Complete(_, request) => router.body_limits(request).is_some(),
             _ => false,
         };
         let mut held = Reservation::new(None);
