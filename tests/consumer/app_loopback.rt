@@ -238,14 +238,14 @@ fn adaptive_app() -> io::Result<()> {
         });
         let served = app.run_adaptive_on(address, &stop, AdaptiveConfig {
             minimum_workers: 2, maximum_workers: 4, queue_capacity: 2,
-            quiet_for: Duration::from_secs(1), release_retired_memory: false, drain_timeout: Duration::from_secs(5),
+            quiet_for: Duration::from_secs(1), drain_timeout: Duration::from_secs(5),
         });
         let requests = clients.join().unwrap();
         served?;
         requests
     })?;
     let invalid = AdaptiveConfig { minimum_workers: 1, maximum_workers: 4, queue_capacity: 1,
-        quiet_for: Duration::from_secs(1), release_retired_memory: false, drain_timeout: Duration::ZERO };
+        quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO };
     assert_eq!(App::new().run_adaptive_on("127.0.0.1:0", &stop, invalid).unwrap_err().kind(),
         io::ErrorKind::InvalidInput);
     Ok(())

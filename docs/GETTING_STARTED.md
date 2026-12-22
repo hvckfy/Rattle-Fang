@@ -94,7 +94,7 @@ let priority = object.integer("priority")?;
 if priority < 0 || priority > 100 { return Err(JsonRecordError::Invalid("priority")); }
 ```
 
-`JsonRecordError::response()` turns a failure into a 400 or 422 with a body such as `{"error":"missing","field":"title"}`. Build a reply with `JsonWriter` and pass it to `Response::json`. The [record contract](DESIGN.md#typed-json-record-contract) lists field types, limits and errors. The hosted consumer target is `//:record_example_test`.
+`JsonRecordError::response()` turns a failure into a 400 or 422 with a body such as `{"error":"missing","field":"title"}`. Build a reply with `JsonWriter` and pass it to `Response::json`. For nested objects and lists of records, use `request.json_tree()` as in the [order example](../tests/consumer/order_example.rt); its errors name the element, for example `lines[2].price`. The [record contract](DESIGN.md#typed-json-record-contract) lists field types, limits and errors. The hosted consumer target is `//:record_example_test`.
 
 ## Opt in to `nosniff`
 

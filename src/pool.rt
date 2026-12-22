@@ -148,13 +148,16 @@ impl<'a> Pool<'a> {
         true
     }
 
-    pub(super) fn reserve_growth(&self, count: usize) -> usize {
+    pub(super) fn reserve_growth(&self, count: usize, observed_watchers: usize) -> usize {
         let Some(adaptive) = &self.adaptive else { return 0; };
         let mut watch = self.watch.lock().unwrap();
-        if watch.watchers != 0 || watch.resting != 0 || !self.open.load(Ordering::Acquire) {
+        if watch.resting != 0 || !self.open.load(Ordering::Acquire) {
             return 0;
         }
-        let count = count.min(adaptive.maximum.saturating_sub(watch.live));
+        // A watcher can take a ready connection between observation and reservation.
+        // Leave that much capacity unreserved; no ready event is consumed here.
+        let count = count.saturating_sub(watch.watchers.saturating_sub(observed_watchers))
+            .min(adaptive.maximum.saturating_sub(watch.live));
         watch.live += count;
         count
     }
@@ -164,8 +167,9 @@ impl<'a> Pool<'a> {
         watch.live -= count;
     }
 
-    /// Observe actual demand only when every worker is occupied; do not steal an
-    /// epoll report from its owner or scan parked sockets on the fixed path.
+    /// Observe actual demand when no workers are resting. Readiness watchers
+    /// remain available to claim reports; growth accounts for their capacity.
+    /// Do not consume a report or scan parked sockets on the fixed path.
     pub(super) fn adaptive_demand(&self) -> Option<Demand> {
         let adaptive = self.adaptive.as_ref()?;
         let (live, watchers, resting) = {
@@ -174,13 +178,13 @@ impl<'a> Pool<'a> {
             (watch.live, watch.watchers, watch.resting)
         };
         let mut ready = 0;
-        if watchers == 0 && resting == 0 && live < adaptive.maximum {
+        if resting == 0 && live < adaptive.maximum {
             for slot in &self.slots {
                 let slot = slot.lock().unwrap();
                 if let Some(connection) = &slot.parked {
                     if readiness::has_bytes(&connection.stream) { ready += 1; }
                 }
-                if ready >= adaptive.maximum - live { break; }
+                if ready >= (adaptive.maximum - live).saturating_add(watchers) { break; }
             }
         }
         Some(Demand { live, watchers, resting, ready })
@@ -921,6 +925,22 @@ fn workers_take_turns_only_while_more_are_busy_than_cpus() {
         // With a CPU for every worker nobody takes turns.
         assert!(!pool.is_crowded(0));
     }
+}
+
+#[test]
+fn adaptive_growth_rechecks_watcher_capacity() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut pool = Pool::new(4, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.enable_adaptive(2, 4, Some(2));
+    *pool.watch.lock().unwrap() = Watch { watchers: 2, resting: 0, called: 0, retiring: 0, live: 2 };
+    assert_eq!(pool.reserve_growth(1, 1), 0);
+    assert_eq!(pool.reserve_growth(1, 2), 1);
+    pool.cancel_worker_reservations(1);
+    assert_eq!(pool.reserve_growth(9, 2), 2);
+    pool.cancel_worker_reservations(2);
+    *pool.watch.lock().unwrap() = Watch { watchers: 1, resting: 1, called: 0, retiring: 0, live: 2 };
+    assert_eq!(pool.reserve_growth(2, 1), 0);
 }
 
 #[test]

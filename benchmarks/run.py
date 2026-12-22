@@ -30,7 +30,7 @@ WAITING_DELAYS = (1, 20, 100)
 WAITING_WORKERS = (64, 256, 1024)
 MEMORY_WORKERS = (64, 256, 512, 768, 1024)
 MEMORY_REPETITIONS = len(MEMORY_WORKERS)
-ADAPTIVE_ARMS = ("fixed-64", "fixed-1024", "adaptive", "adaptive-trim")
+ADAPTIVE_ARMS = ("fixed-64", "fixed-1024", "adaptive")
 ADAPTIVE_QUIET_SECONDS = 3.0
 SSE_STREAMS = 64
 SSE_HOLD_SECONDS = 3
@@ -426,7 +426,7 @@ def server_command(binary, diagnostic):
         if "workers" in diagnostic:
             command.append(f"--workers={diagnostic['workers']}")
         if diagnostic.get("adaptive"):
-            command.append("--adaptive-trim" if diagnostic.get("trim") else "--adaptive")
+            command.append("--adaptive")
         if "wait_ms" in diagnostic:
             command.append(f"--wait-ms={diagnostic['wait_ms']}")
     return command
@@ -908,14 +908,15 @@ def adaptive_cases():
     """Equal fresh-process arms; a second burst starts after an identical quiet interval."""
     for repetition in range(1, len(ADAPTIVE_ARMS) + 1):
         first = repetition - 1
-        for delay, clients in ((0, 16), (20, 1024)):
+        for delay, clients, requests in ((0, 16, LATENCY_REQUESTS), (1, 1024, 16384),
+                                         (20, 1024, LATENCY_REQUESTS), (100, 1024, 16384)):
             for arm in ADAPTIVE_ARMS[first:] + ADAPTIVE_ARMS[:first]:
-                options = dict(variant=arm, requests=LATENCY_REQUESTS, stagger_ms=0, trace=False,
+                options = dict(variant=arm, requests=requests, stagger_ms=0, trace=False,
                                wait_ms=delay, adaptive_profile=True)
                 if arm.startswith("fixed-"):
                     options["workers"] = int(arm.split("-")[-1])
                 else:
-                    options.update(adaptive=True, trim=arm == "adaptive-trim")
+                    options["adaptive"] = True
                 yield "fang", "json", clients, "keep-alive", repetition, options
 
 

@@ -492,16 +492,14 @@ class WaitingTests(unittest.TestCase):
 
     def test_adaptive_matrix_rotates_arms_and_preserves_burst_load(self):
         cases = list(adaptive_cases())
-        self.assertEqual(len(cases), 32)
-        order = ["fixed-64", "fixed-1024", "adaptive", "adaptive-trim"]
-        for start in range(0, len(cases), 4):
-            group = cases[start:start + 4]
+        self.assertEqual(len(cases), 36)
+        order = ["fixed-64", "fixed-1024", "adaptive"]
+        for start in range(0, len(cases), 3):
+            group = cases[start:start + 3]
             first = group[0][4] - 1
             self.assertEqual([row[-1]["variant"] for row in group], order[first:] + order[:first])
             self.assertEqual(len({(row[1:5], row[-1]["requests"], row[-1]["wait_ms"]) for row in group}), 1)
             self.assertTrue(all(row[-1]["adaptive_profile"] for row in group))
-        self.assertEqual(server_command("fang", {"adaptive": True, "trim": True, "wait_ms": 20}),
-                         ["fang", "--adaptive-trim", "--wait-ms=20"])
         self.assertEqual(server_command("fang", {"adaptive": True, "wait_ms": 20}),
                          ["fang", "--adaptive", "--wait-ms=20"])
 

@@ -111,9 +111,6 @@ pub struct AdaptiveConfig {
     pub queue_capacity: usize,
     /// Continuous interval without observed saturation before retiring resting workers.
     pub quiet_for: Duration,
-    /// Return the allocator's unused retained memory after a batch of workers retires.
-    /// This opt-in may add work to the admission thread at that point.
-    pub release_retired_memory: bool,
     /// Deadline for starting waiting requests after admission stops.
     pub drain_timeout: Duration,
 }
@@ -335,24 +332,22 @@ fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnM
             if stop.load(Ordering::Acquire) { return Ok(()); }
             // Joining a finished worker does not wait for a running handler.
             let mut index = 0;
-            let mut reaped = false;
             while index < workers.len() {
                 if workers[index].is_finished() {
                     workers.swap_remove(index).join().unwrap();
-                    reaped = true;
                 } else {
                     index += 1;
                 }
             }
-            if reaped && limits.release_retired_memory { std::alloc::release_kept(); }
             let Some(demand) = pool_ref.adaptive_demand() else { return Ok(()); };
+            let observed_watchers = demand.watchers;
             match policy.decide(now, demand) {
                 ScaleDecision::Hold => (),
                 ScaleDecision::Retire(count) => pool_ref.retire_workers(count),
                 ScaleDecision::Grow(count) => {
                     if matches!(retry, Some(until) if now < until) { return Ok(()); }
                     // Unjoined handles also count against the configured maximum.
-                    let count = pool_ref.reserve_growth(count.min(limits.maximum_workers.saturating_sub(workers.len())));
+                    let count = pool_ref.reserve_growth(count.min(limits.maximum_workers.saturating_sub(workers.len())), observed_watchers);
                     for index in 0..count {
                         match thread::Builder::new().spawn_scoped(scope, move || pool_ref.work(0)) {
                             Ok(worker) => workers.push(worker),
@@ -880,7 +875,7 @@ fn adaptive_growth_serves_more_waiting_handlers_than_minimum() {
         let router_ref = &router;
         let serving = scope.spawn(move || server.run_adaptive(router_ref, stop_ref,
             AdaptiveConfig { minimum_workers: 2, maximum_workers: 4, queue_capacity: 1,
-                quiet_for: Duration::from_secs(1), release_retired_memory: false, drain_timeout: Duration::ZERO }));
+                quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO }));
         let mut clients = Vec::new();
         for _ in 0..4 {
             let mut client = TcpStream::connect(address).unwrap();
@@ -912,7 +907,7 @@ fn invalid_adaptive_bounds_return_before_spawning() {
         let server = Server::bind("127.0.0.1:0", ServerConfig::default()).unwrap();
         let result = server.run_adaptive(&router, &stop, AdaptiveConfig {
             minimum_workers: minimum, maximum_workers: maximum, queue_capacity: 1,
-            quiet_for: Duration::from_secs(1), release_retired_memory: false, drain_timeout: Duration::ZERO,
+            quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO,
         });
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
