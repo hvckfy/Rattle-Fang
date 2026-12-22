@@ -1,6 +1,6 @@
 # Matched WebSocket diagnostics
 
-This independent diagnostic compares the fixed echo workload using proof-enabled Fang, Gin with Coder WebSocket, and Axum with its supported WebSocket feature. It is not the independent Autobahn conformance suite; the existing conformance workflow is unchanged. No production Fang code, dependency or configuration changes.
+This independent diagnostic compares the fixed echo workload using proof-enabled Fang, Gin with Coder WebSocket, and Axum with its supported WebSocket feature. It is not the independent Autobahn conformance suite; the existing conformance workflow is unchanged. The diagnostic does not change production Fang code, dependencies or configuration. [Independent Autobahn conformance](../../docs/STATUS.md#transport-integration-evaluation) remains separate.
 
 ## Pinned implementations
 
@@ -23,3 +23,20 @@ For each fresh process pair, measure parallel upgrades at 16 concurrent dials; a
 The loopback is isolated in a fresh network namespace. Process CPU is sampled from procfs tick differences relative to assigned CPU count; fractions are unavailable for windows shorter than ten procfs ticks or physically implausible tick windows. Raw tick deltas remain recorded. Current RSS, cumulative peak RSS and thread counts are taken before and after each phase. These are non-atomic snapshots, not total kernel socket memory or allocator attribution. The client's measured CPU-window utilization is included; >=90% of its CPU budget is marked near-budget rather than asserted to be a server bottleneck. A shared client/server may contend with the other process; both placements are evidence of different conditions, not arbitrary extrapolation or a universal winner. The quiet window is short and does not establish a long-running idle leak bound.
 
 Artifacts contain exact binary hashes, dependency lock provenance, runner details, per-arm raw profiles, failed results and a human-readable comparison. Do not interpret a partial or failed run as a performance comparison.
+
+## Verified matched result
+
+The [exact hosted run 51144486384](https://github.com/hvckfy/Rattle-Fang/actions/runs/51144486384) at `b169b664d99164169e118a891f80530bea594563` passed on Ubuntu 24.04, AMD EPYC 9V74, CPUs 0–3. Every arm observed Send-Q 4,096. All 54 samples passed: 10,862,208 validated measured operations, zero operation errors, 24,192/24,192 going-away shutdown frames and 18/18 excess upgrades refused with HTTP 503. All maximal-size messages echoed and all oversized messages were rejected. See the [complete structured results and comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/51144486384/artifacts/17582839844) and [resolved dependencies](https://github.com/hvckfy/Rattle-Fang/actions/runs/51144486384/artifacts/17583963907).
+
+At 1,024 sessions, median of three samples per arm; RSS is process memory, not system or kernel socket memory.
+
+| CPU budget | Framework | Idle RSS MiB | Text RSS MiB | Text ops/s | Text P99 ms | Binary ops/s | Ping ops/s | Mixed HTTP req/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | Fang | 4.020 | 5.195 | 189,073 | 11.620 | 195,527 | 202,448 | 30,203 |
+| Shared | Gin | 39.977 | 63.793 | 122,644 | 25.421 | 122,723 | 141,548 | 23,035 |
+| Shared | Axum | 10.523 | 10.820 | 187,987 | 13.781 | 191,178 | 200,177 | 26,161 |
+| Split 2+2 | Fang | 4.598 | 5.367 | 169,769 | 8.678 | 167,429 | 175,743 | 24,447 |
+| Split 2+2 | Gin | 39.461 | 59.629 | 94,162 | 18.823 | 95,243 | 111,614 | 25,619 |
+| Split 2+2 | Axum | 10.387 | 10.570 | 172,557 | 9.282 | 179,634 | 187,336 | 25,649 |
+
+Fang had the lowest observed idle and text RSS at 1,024 in both placements. Shared Fang led frame throughput at these session counts, while Axum had lower frame P99 at 64–256 sessions. On split 2+2 Axum led frame throughput and Fang/Axum generated-load clients approached their assigned CPU capacity. Split measurements are not server-only capacity. No universal throughput or reliability claim follows. Full P50/P95/P99, CPU, RSS, lifecycle evidence and raw latencies are retained in the artifact. These longer phases supersede the shorter exploratory run, not the independent Fang-only conformance results.

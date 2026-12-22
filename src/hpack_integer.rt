@@ -1,0 +1,16 @@
+#![dialect(Rattle)]
+
+// A bounded base-128 continuation step. Using u128 avoids overflow even
+// before checking the result against the configured integer ceiling.
+#[total]
+pub(crate) fn step(n: u32, digit: u8, factor: u32, limit: u32) -> Option<u32>
+    ensures {
+        result ≡ cond (leb digit 127)
+            (cond (leb (n + digit * factor) limit) (Some (n + digit * factor)) None) None
+    }
+{
+    if digit > 127 { return None; }
+    let next = n as u128 + (digit as u128) * (factor as u128);
+    if next > limit as u128 { return None; }
+    Some(next as u32)
+}
