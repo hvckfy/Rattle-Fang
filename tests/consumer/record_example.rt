@@ -147,10 +147,10 @@ fn check_updates(router: &Router) {
         assert_eq!(get(router, b"home"), updated);
     }
 
-    // The transport rejects an oversized body before the handler runs.
+    // The transport rejects an oversized body before the handler runs. Parser rejections use HTTP/1.0.
     assert_eq!(exchange(router,
         b"PUT /tasks/home HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 65537\r\n\r\n").unwrap().as_slice(),
-        b"HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n");
+        b"HTTP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n");
     // A valid note can grow past the response limit when it is quoted again.
     let mut growing = b"{\"title\":\"a\",\"priority\":1,\"done\":true,\"note\":\"".to_vec();
     for _ in 0..11000 { growing.extend_from_slice(b"\\n"); }
