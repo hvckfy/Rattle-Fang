@@ -45,7 +45,7 @@ def stat_fields(text):
     fields = text.rsplit(")", 1)[1].split()
     if len(fields) < 20:
         raise ValueError("short stat")
-    return {"user_ticks": int(fields[11]), "system_ticks": int(fields[12]),
+    return {"state": fields[0], "user_ticks": int(fields[11]), "system_ticks": int(fields[12]),
             "start_ticks": int(fields[19]), "threads": int(fields[17])}
 
 
@@ -201,6 +201,16 @@ def parse_stat(text):
     return counters
 
 
+def stat_report(text):
+    counters = parse_stat(text)
+    count = sum(item["status"] == "measured" for item in counters.values())
+    if not count:
+        return unavailable("no perf counters measured")
+    if count < len(counters):
+        return {"status": "partial", "reason": "some perf counters unavailable", "value": counters}
+    return measured(counters)
+
+
 def parse_symbols(text):
     symbols = []
     for line in text.splitlines():
@@ -228,9 +238,23 @@ def set_perf_limits():
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_PERF_BYTES, MAX_PERF_BYTES))
 
 
+def identity_matches(pid, expected_start_ticks, proc=Path("/proc")):
+    try:
+        current = stat_fields(bounded_text(proc / str(pid) / "stat", 65536))
+        return current["start_ticks"] == expected_start_ticks and current["state"] not in ("Z", "X", "x")
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+PERF_IDENTITY = "perf target ended, identity changed or procfs became unreadable"
+
+
 class Perf:
-    def __init__(self, mode, pid, duration, directory):
+    def __init__(self, mode, pid, duration, directory, expected_start_ticks, proc=Path("/proc")):
         self.mode = mode
+        self.pid = pid
+        self.expected_start_ticks = expected_start_ticks
+        self.proc = proc
         self.process = None
         self.reason = None
         self.directory = directory
@@ -248,13 +272,21 @@ class Perf:
                     "--no-inherit", "-o", str(self.data), "--", "sleep", str(duration)])
         try:
             with self.output.open("wb") as stream:
+                # The PID alone is not stable. Refuse to attach if identity no
+                # longer matches the original procfs snapshot.
+                if not self.same_target():
+                    self.reason = PERF_IDENTITY
+                    return
                 self.process = subprocess.Popen(command, stdout=stream, stderr=stream,
                                                 env={**os.environ, "LC_ALL": "C"},
                                                 preexec_fn=set_perf_limits)
-        except OSError:
-            self.reason = "perf could not be started"
+        except (OSError, subprocess.SubprocessError, ValueError):
+            self.reason = "perf could not be started or bounded"
 
-    def finish(self):
+    def same_target(self):
+        return identity_matches(self.pid, self.expected_start_ticks, self.proc)
+
+    def finish(self, identity_lost=False):
         if self.process is None:
             return unavailable(self.reason)
         try:
@@ -263,6 +295,12 @@ class Perf:
             self.process.kill()
             self.process.wait()
             return unavailable("perf timed out")
+        except (OSError, subprocess.SubprocessError):
+            return unavailable("perf completion unavailable")
+        # Recheck after collection and before reading any perf output. Even
+        # completed perf data is discarded if the target cannot be identified.
+        if identity_lost or not self.same_target():
+            return unavailable(PERF_IDENTITY)
         if code != 0:
             try:
                 message = bounded_text(self.output).lower()
@@ -275,7 +313,8 @@ class Perf:
             return unavailable("perf failed; no permissions changed")
         try:
             if self.mode == "stat":
-                return measured(parse_stat(bounded_text(self.output)))
+                result = stat_report(bounded_text(self.output))
+                return result if self.same_target() else unavailable(PERF_IDENTITY)
             report_path = self.directory / "perf-report"
             with report_path.open("wb") as stream:
                 result = subprocess.run(["perf", "report", "--stdio", "--no-children",
@@ -283,12 +322,16 @@ class Perf:
                                          "--percent-limit", "1", "-i", str(self.data)],
                                         stdout=stream, stderr=subprocess.DEVNULL, timeout=5,
                                         env={**os.environ, "LC_ALL": "C"}, preexec_fn=set_perf_limits)
+            if not self.same_target():
+                return unavailable(PERF_IDENTITY)
             if result.returncode:
                 return unavailable("perf report failed")
             symbols = parse_symbols(bounded_text(report_path))
+            if not self.same_target():
+                return unavailable(PERF_IDENTITY)
             return measured({"event": "cpu-clock", "frequency_hz": 49, "symbols": symbols}) if symbols else unavailable("no resolved flat samples")
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            return unavailable("perf output unreadable or collection bound reached")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return unavailable("perf output unreadable, execution failed or collection bound reached")
 
 
 def profile(pid, duration, interval, perf_mode, proc=Path("/proc")):
@@ -298,7 +341,7 @@ def profile(pid, duration, interval, perf_mode, proc=Path("/proc")):
     rows = [first]
     last_threads = first_threads
     with tempfile.TemporaryDirectory(prefix="fang-prof-") as temporary:
-        perf = Perf(perf_mode, pid, duration, Path(temporary))
+        perf = Perf(perf_mode, pid, duration, Path(temporary), first_stat["start_ticks"], proc)
         start = time.monotonic()
         ended = None
         for index in range(1, MAX_SAMPLES):
@@ -312,7 +355,7 @@ def profile(pid, duration, interval, perf_mode, proc=Path("/proc")):
             rows.append(row)
             if deadline >= start + duration or time.monotonic() >= start + duration:
                 break
-        result = perf.finish()
+        result = perf.finish(identity_lost=ended is not None)
     return {"schema_version": 1, "scope": "one Linux process, no descendants", "pid": pid,
             "process_start_ticks": first_stat["start_ticks"], "requested_seconds": duration,
             "requested_interval_seconds": interval, "samples": rows, "status": "partial" if ended else "complete",

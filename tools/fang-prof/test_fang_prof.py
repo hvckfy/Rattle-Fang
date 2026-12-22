@@ -1,4 +1,6 @@
 import unittest
+import subprocess
+from unittest.mock import patch, Mock
 from pathlib import Path
 import tempfile
 
@@ -13,7 +15,7 @@ class ProfileTests(unittest.TestCase):
         values[17] = "7"
         values[19] = "1234"
         self.assertEqual(prof.stat_fields("44 (name ) with spaces) " + " ".join(values)),
-                         {"user_ticks": 12, "system_ticks": 34, "threads": 7, "start_ticks": 1234})
+                         {"state": "R", "user_ticks": 12, "system_ticks": 34, "threads": 7, "start_ticks": 1234})
 
     def test_memory_fields_do_not_invent_pss(self):
         result = prof.numeric_fields("Rss: 8 kB\nPss: 3 kB\n", prof.ROLLUP, True)
@@ -54,6 +56,78 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(prof.parse_symbols("50.00%;[.] work\n10.00%;/private/path\n"),
                          [{"symbol": "[.] work", "sample_percent": 50.0},
                           {"symbol": "[unresolved]", "sample_percent": 10.0}])
+
+    def test_perf_stat_report_requires_measured_counters(self):
+        empty = prof.stat_report("<not supported>;;instructions;0;0\n")
+        self.assertEqual(empty["status"], "unavailable")
+        self.assertIsNone(empty["value"])
+        partial = prof.stat_report("12.34;ms;task-clock;1000;100.00\n")
+        self.assertEqual(partial["status"], "partial")
+        self.assertEqual(partial["value"]["task-clock"]["value"]["count"], 12.34)
+
+    def test_identity_validation_rejects_dead_or_unreadable_process(self):
+        values = ["Z"] + ["0"] * 21
+        values[19] = "1234"
+        with patch("fang_prof.bounded_text", return_value="42 (gone) " + " ".join(values)):
+            self.assertFalse(prof.identity_matches(42, 1234))
+        values[0] = "S"
+        with patch("fang_prof.bounded_text", return_value="42 (alive) " + " ".join(values)):
+            self.assertTrue(prof.identity_matches(42, 1234))
+            self.assertFalse(prof.identity_matches(42, 4321))
+        with patch("fang_prof.bounded_text", side_effect=OSError):
+            self.assertFalse(prof.identity_matches(42, 1234))
+
+    def test_perf_refuses_reused_pid_before_attach(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch("fang_prof.shutil.which", return_value="/usr/bin/perf"), \
+                patch("fang_prof.identity_matches", return_value=False), \
+                patch("fang_prof.subprocess.Popen") as popen:
+            perf = prof.Perf("stat", 42, 0.1, Path(temporary), 100)
+            result = perf.finish()
+            popen.assert_not_called()
+            self.assertEqual(result["reason"], prof.PERF_IDENTITY)
+            self.assertIsNone(result["value"])
+
+    def test_perf_discards_data_after_pid_reuse(self):
+        process = Mock(wait=Mock(return_value=0))
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch("fang_prof.shutil.which", return_value="/usr/bin/perf"), \
+                patch("fang_prof.identity_matches", side_effect=[True, False]), \
+                patch("fang_prof.subprocess.Popen", return_value=process), \
+                patch("fang_prof.stat_report") as parse:
+            perf = prof.Perf("stat", 42, 0.1, Path(temporary), 100)
+            perf.output.write_text("12.34;ms;task-clock;1000;100.00\n")
+            result = perf.finish()
+            parse.assert_not_called()
+            self.assertEqual(result["reason"], prof.PERF_IDENTITY)
+            self.assertIsNone(result["value"])
+
+    def test_perf_discards_even_if_intermediate_identity_was_lost(self):
+        process = Mock(wait=Mock(return_value=0))
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch("fang_prof.shutil.which", return_value="/usr/bin/perf"), \
+                patch("fang_prof.identity_matches", return_value=True), \
+                patch("fang_prof.subprocess.Popen", return_value=process):
+            perf = prof.Perf("flat", 42, 0.1, Path(temporary), 100)
+            result = perf.finish(identity_lost=True)
+            self.assertEqual(result["reason"], prof.PERF_IDENTITY)
+            self.assertIsNone(result["value"])
+
+    def test_perf_subprocess_limit_errors_fall_back(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch("fang_prof.shutil.which", return_value="/usr/bin/perf"), \
+                patch("fang_prof.identity_matches", return_value=True), \
+                patch("fang_prof.subprocess.Popen", side_effect=subprocess.SubprocessError("preexec")):
+            perf = prof.Perf("stat", 42, 0.1, Path(temporary), 100)
+            self.assertEqual(perf.finish()["status"], "unavailable")
+        process = Mock(wait=Mock(return_value=0))
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch("fang_prof.shutil.which", return_value="/usr/bin/perf"), \
+                patch("fang_prof.identity_matches", return_value=True), \
+                patch("fang_prof.subprocess.Popen", return_value=process), \
+                patch("fang_prof.subprocess.run", side_effect=subprocess.SubprocessError("preexec")):
+            perf = prof.Perf("flat", 42, 0.1, Path(temporary), 100)
+            self.assertEqual(perf.finish()["status"], "unavailable")
 
     def test_anchor_rejects_missing_or_ambiguous_source(self):
         self.assertEqual(prepare_core.replace_once("one anchor two", "anchor", "span"), "one span two")

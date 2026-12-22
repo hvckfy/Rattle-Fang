@@ -173,6 +173,34 @@ def elf_capabilities(binary):
             "source_line_or_inlining_fidelity": "not established; no source-level attribution"}
 
 
+def comparison_markdown(report):
+    lines = ["# Matched Fang profiling workloads", "",
+             f"Revision: {report['revision']}", "",
+             "Elapsed spans overlap and are not exclusive CPU. Offered bytes are logical sizes, "
+             "not allocation or resident memory.", "",
+             "| Workload | Arm | Median req/s | Median P99 (ms) |",
+             "| --- | --- | ---: | ---: |"]
+    for workload, arms in report["comparison"].items():
+        for arm, metrics in arms.items():
+            lines.append(f"| {workload} | {arm} | {metrics['rps']:.2f} | {metrics['p99_ns']/1e6:.3f} |")
+    for workload in WORKLOADS:
+        core = [row["core_stages"] for row in report["samples"]
+                if row["workload"] == workload and row["core_stages"]]
+        if not core:
+            continue
+        lines += ["", f"## {workload}: isolated core spans", "",
+                  "Totals over the matched repetitions; mean uses measured spans only.", "",
+                  "| Stage | Calls | Selected | Measured | Missing clock | Mean elapsed (µs) | Offered bytes |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for name in CORE_NAMES:
+            totals = {key: sum(row[name][key] for row in core)
+                      for key in ("calls", "selected", "measured", "missing_clock", "total_ns", "observed_bytes")}
+            mean = f"{totals['total_ns'] / totals['measured'] / 1000:.3f}" if totals["measured"] else "n/a"
+            lines.append(f"| {name} | {totals['calls']} | {totals['selected']} | {totals['measured']} | "
+                         f"{totals['missing_clock']} | {mean} | {totals['observed_bytes']} |")
+    return "\n".join(lines) + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -215,6 +243,7 @@ def main():
                         "p99_ns": statistics.median(r["p99_ns"] for r in group)}
         summary["comparison"][workload] = med
     (args.output / "comparison.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (args.output / "comparison.md").write_text(comparison_markdown(summary))
     print(json.dumps({"comparison": summary["comparison"], "elf": summary["elf"],
                       "perf_event_paranoid": paranoid}, indent=2))
 
