@@ -11,7 +11,7 @@ from run import (SERVER_TIMEOUT, adaptive_cases, accept_cases, accept_measuremen
                  diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
                  memory_cases, process_memory, server_command, sse_cases, trace_overhead, unavailable,
-                 verify_backlog, waiting_cases)
+                 verify_backlog, waiting_cases, waiting_async_cases)
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -493,15 +493,29 @@ class WaitingTests(unittest.TestCase):
     def test_adaptive_matrix_rotates_arms_and_preserves_burst_load(self):
         cases = list(adaptive_cases())
         self.assertEqual(len(cases), 36)
+        self.assertEqual(len({(row[1:5], row[-1]["variant"]) for row in cases}), len(cases))
         order = ["fixed-64", "fixed-1024", "adaptive"]
         for start in range(0, len(cases), 3):
             group = cases[start:start + 3]
             first = group[0][4] - 1
-            self.assertEqual([row[-1]["variant"] for row in group], order[first:] + order[:first])
+            self.assertEqual([row[-1]["arm"] for row in group], order[first:] + order[:first])
             self.assertEqual(len({(row[1:5], row[-1]["requests"], row[-1]["wait_ms"]) for row in group}), 1)
             self.assertTrue(all(row[-1]["adaptive_profile"] for row in group))
         self.assertEqual(server_command("fang", {"adaptive": True, "wait_ms": 20}),
                          ["fang", "--adaptive", "--wait-ms=20"])
+
+    def test_async_waiting_arms_and_equal_request_counts(self):
+        cases = list(waiting_async_cases())
+        self.assertEqual(len(cases), 225)
+        order = [("fang", 64), ("fang", 256), ("fang", 1024), ("gin", None), ("axum", None)]
+        for i in range(0, len(cases), 5):
+            group = cases[i:i + 5]
+            rep = group[0][4]
+            first = (rep - 1) % len(order)
+            self.assertEqual([(row[0], row[-1].get("workers")) for row in group], order[first:] + order[:first])
+            self.assertEqual(len({(row[1:5], row[-1]["wait_ms"], row[-1]["requests"]) for row in group}), 1)
+            self.assertEqual(group[0][-1]["requests"], 16384)
+            self.assertTrue(all(row[-1]["extended_tail"] for row in group))
 
     def test_waiting_server_options_do_not_change_stock_command(self):
         self.assertEqual(server_command("server", None), ["server"])
