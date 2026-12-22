@@ -10,17 +10,20 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2]
+        sample: [1, 2, 3]
     env:
       GOTOOLCHAIN: local
       CGO_ENABLED: '0'
       REVISIONS: >-
         d0b6e36d437884e47602ddb54ce0e61d46b27943
         cfa98d2f26c5204de315f9a335f2eea02c15848d
+        0b2119730fffaf9e197701563be6e48f52e34d1e
+        42b8d01db6abe93253274423970c68efa4bffc47
+        35be3aee86419252e2047c3b2894ab64a03fe1f3
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -78,4 +81,5 @@ jobs:
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" REPETITIONS=3 \
             python3 -I .github/side/tail_checks.py .github/side/stages.bt "$RUNNER_TEMP/client" \
-            "before=$RUNNER_TEMP/bin/${revisions[0]}" "after=$RUNNER_TEMP/bin/${revisions[1]}" "gin=$RUNNER_TEMP/bin/gin"
+            "before=$RUNNER_TEMP/bin/${revisions[0]}" "after=$RUNNER_TEMP/bin/${revisions[1]}" \
+            "wait1=$RUNNER_TEMP/bin/${revisions[2]}" "wait5=$RUNNER_TEMP/bin/${revisions[3]}" "wait20=$RUNNER_TEMP/bin/${revisions[4]}"
