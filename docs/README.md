@@ -1,6 +1,6 @@
 # Fang documentation
 
-Fang's current default branch implements bounded HTTP/1, routing, middleware, concurrent serving, streaming, WebSockets and optional experimental integrations. The API is unstable and the framework is not production-ready. These pages describe the current default branch; the published [v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) is a source-only MVP at its own tag, not a release of all subsequent features. No registry publication is confirmed.
+Fang's current default branch implements bounded HTTP/1, routing, middleware, concurrent serving, streaming, WebSockets and optional experimental integrations. The API is unstable and the framework is not production-ready. These pages describe the current default branch; the published [v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) is a source-only MVP at its own tag, not a release of all subsequent features. Version 0.1.0 is also listed in the unofficial community Rattle Registry; see [installation](GETTING_STARTED.md#installation).
 
 The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) presents these repository documents. It does not maintain a separate copy of their Markdown.
 
