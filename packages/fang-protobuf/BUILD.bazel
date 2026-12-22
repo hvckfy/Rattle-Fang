@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_protobuf",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(name = "wire_test", crate = ":fang_protobuf")
+
+rattle_binary(
+    name = "interop",
+    root = "tests/interop.rt",
+    srcs = ["tests/interop.rt"],
+    proofs = [],
+    deps = [":fang_protobuf", "@rattle//library/std"],
+)
