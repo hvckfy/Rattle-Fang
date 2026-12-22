@@ -339,21 +339,23 @@ impl Connection {
         let Some(pending) = self.pending.take() else { return Err(connection(ErrorCode::Protocol)); };
         match pending.disposition {
             HeaderAdmission::Opened | HeaderAdmission::Trailers => {
+                let Some(index) = self.index(pending.id) else { return Ok(HeaderAdmission::Discard); };
                 if !valid {
                     self.remove(pending.id);
                     return Err(stream(pending.id, ErrorCode::Protocol));
                 }
-                let Some(index) = self.index(pending.id) else { return Ok(HeaderAdmission::Discard); };
                 self.streams[index].headers = true;
                 self.streams[index].remote_end = pending.end_stream;
                 self.reap(pending.id);
                 Ok(pending.disposition)
             }
             HeaderAdmission::Invalid => {
+                if self.index(pending.id).is_none() { return Ok(HeaderAdmission::Discard); }
                 self.remove(pending.id);
                 Err(stream(pending.id, ErrorCode::Protocol))
             }
             HeaderAdmission::Closed => {
+                if self.index(pending.id).is_none() { return Ok(HeaderAdmission::Discard); }
                 self.remove(pending.id);
                 Err(stream(pending.id, ErrorCode::StreamClosed))
             },
@@ -909,4 +911,28 @@ fn settings_ack_requires_a_completed_local_write() {
     assert!(session.settings_written());
     apply_settings(&mut session, &[0,0,0,4,1,0,0,0,0]).unwrap();
     assert_eq!(apply_settings(&mut session, &[0,0,0,4,1,0,0,0,0]), Err(connection(ErrorCode::Protocol)));
+}
+
+#[test]
+fn pending_headers_after_local_abort_discard_without_second_reset() {
+    let mut session = established();
+    assert_eq!(session.begin_headers(1, false, true, 0).unwrap(), HeaderAdmission::Opened);
+    session.abort_stream(1);
+    assert_eq!(session.finish_headers(false).unwrap(), HeaderAdmission::Discard);
+
+    open(&mut session, 3, false);
+    assert_eq!(session.begin_headers(3, true, true, 0).unwrap(), HeaderAdmission::Trailers);
+    session.abort_stream(3);
+    assert_eq!(session.finish_headers(false).unwrap(), HeaderAdmission::Discard);
+
+    open(&mut session, 5, true);
+    assert_eq!(session.begin_headers(5, true, true, 0).unwrap(), HeaderAdmission::Closed);
+    session.abort_stream(5);
+    assert_eq!(session.finish_headers(false).unwrap(), HeaderAdmission::Discard);
+
+    open(&mut session, 7, false);
+    assert_eq!(session.begin_headers(7, false, true, 0).unwrap(), HeaderAdmission::Invalid);
+    session.abort_stream(7);
+    assert_eq!(session.finish_headers(false).unwrap(), HeaderAdmission::Discard);
+    assert_eq!(session.active(), 0);
 }
