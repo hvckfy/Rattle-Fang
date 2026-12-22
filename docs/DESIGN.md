@@ -475,7 +475,7 @@ The fixed concurrent server offers opt-in `Response::defer_after` and `Response:
 
 ## Optional package boundaries
 
-The default Fang target has no dependency on the independent [Redis/Valkey](../packages/fang-redis/README.md), [PostgreSQL](../packages/fang-postgres/README.md), or [NATS/JetStream](../packages/fang-nats/README.md) modules. Their public APIs are bounded synchronous clients, not general asynchronous HTTP handlers. Optional authenticated transports use the separately versioned [OpenSSL adapter](../packages/fang-tls-openssl/README.md) and explicit foreign assumptions. The [buffered HTTPS pilot](../packages/fang-https-openssl/README.md) is a separate serving module. It does not add TLS, persistent HTTPS, encrypted HTTP/2, WSS or streaming capabilities to native Fang. See [status](STATUS.md#verified-current-features-on-master) and each package for exact verified scope.
+The default Fang target has no dependency on the independent [Redis/Valkey](../packages/fang-redis/README.md), [PostgreSQL](../packages/fang-postgres/README.md), or [NATS/JetStream](../packages/fang-nats/README.md) modules. Their public APIs are bounded synchronous clients, not general asynchronous HTTP handlers. Optional authenticated transports use the separately versioned [OpenSSL adapter](../packages/fang-tls-openssl/README.md) and explicit foreign assumptions. The [buffered HTTPS module](../packages/fang-https-openssl/README.md) is a separate optional serving module with bounded HTTP/1 persistence and cooperative stop. It does not add TLS to native Fang; parked TLS I/O, encrypted HTTP/2, WSS and TLS streaming remain unsupported. See [status](STATUS.md#verified-current-features-on-master) and each package for exact verified scope.
 
 ## Constraints
 

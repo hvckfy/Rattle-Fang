@@ -19,6 +19,8 @@ rattle_binary(
     name = "https_fixture",
     root = "tests/fixture.rt",
     srcs = ["tests/fixture.rt"],
+    # The package proofs belong to the library crate, not this consumer.
+    proofs = [],
     deps = [":fang_https_openssl", "@fang//:fang", "@rattle//library/std"],
     cc_deps = [],
     axioms = ["fang_https_openssl::ffi::*"],
