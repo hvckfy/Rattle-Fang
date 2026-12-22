@@ -217,6 +217,14 @@ impl Connection {
     #[cfg(test)]
     pub(super) fn receive_available(&self) -> i64 { self.receive_window }
 
+    #[cfg(test)]
+    pub(super) fn stream_receive_available(&self, id: u32) -> Option<i64> {
+        self.index(id).map(|index| self.streams[index].receive_window)
+    }
+
+    #[cfg(test)]
+    pub(super) fn send_available(&self) -> i64 { self.send_window }
+
     pub(super) fn has_stream(&self, id: u32) -> bool { self.index(id).is_some() }
 
     pub(super) fn is_idle(&self, id: u32) -> bool { self.idle(id) }
@@ -465,6 +473,18 @@ impl Connection {
             }
         }
         Ok(())
+    }
+
+    /// An admitted, validated early response is already processed even if
+    /// no application callback runs. Include it in GOAWAY's high-water mark
+    /// before any response frame can be selected.
+    pub(super) fn mark_early_processed(&mut self, id: u32) -> bool {
+        if self.drain.is_some() { return false; }
+        let Some(index) = self.index(id) else { return false; };
+        let entry = &self.streams[index];
+        if !entry.headers || entry.dispatched || entry.local_end { return false; }
+        self.last_dispatched = self.last_dispatched.max(id);
+        true
     }
 
     /// A complete request is eligible for one application dispatch. Keep

@@ -58,10 +58,27 @@ struct Slot<'a> {
     phase: Phase<'a>,
 }
 
+/// Scheduler-owned slot and nonwrapping generation. The scheduler must
+/// allocate a fresh generation for each replacement of a connection slot;
+/// a retired generation is never reused. This identity travels across the
+/// worker handoff separately from stream IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Identity {
+    slot: usize,
+    generation: u64,
+}
+
+impl Identity {
+    pub(super) fn new(slot: usize, generation: u64) -> Self { Self { slot, generation } }
+    pub(super) fn slot(&self) -> usize { self.slot }
+    pub(super) fn generation(&self) -> u64 { self.generation }
+}
+
 /// The reservation moves with the request to the application's bounded
 /// mailbox, then with the result back to the owner. Its drop returns the
 /// global budget even if the connection/stream is already gone.
 pub(super) struct Work<'a> {
+    pub(super) identity: Identity,
     pub(super) id: u32,
     request: Request,
     reservation: Reservation<'a>,
@@ -73,6 +90,7 @@ enum WorkResult {
 }
 
 pub(super) struct Completion<'a> {
+    pub(super) identity: Identity,
     pub(super) id: u32,
     method: Vec<u8>,
     result: WorkResult,
@@ -83,19 +101,24 @@ impl<'a> Work<'a> {
     /// Called only on an application worker. The initial HTTP/2 subset
     /// supports buffered callbacks, not BodyReader-based streaming callbacks.
     pub(super) fn run(self, router: &Router) -> Completion<'a> {
-        let Work { id, mut request, reservation } = self;
+        let Work { identity, id, mut request, reservation } = self;
         let method = request.method().to_vec();
         let result = if router.body_limits(&request).is_some() {
             WorkResult::Status(b"501")
         } else {
             let mut reader = BodyReader::memory(&[]);
             match router.dispatch(&mut request, &mut reader, BODY_LIMIT) {
-                Ok(crate::routing::Outcome::Normal(draft)) | Ok(crate::routing::Outcome::Terminal(draft)) =>
-                    WorkResult::Draft(draft),
+                Ok(crate::routing::Outcome::Normal(draft)) | Ok(crate::routing::Outcome::Terminal(draft)) => {
+                    // Drop arbitrary producer/upgrade/deferred captures on this
+                    // worker; no unsupported callback enters a completion queue.
+                    if draft.producer.is_some() || draft.upgrade.is_some() || draft.deferred.is_some() {
+                        WorkResult::Status(b"501")
+                    } else { WorkResult::Draft(draft) }
+                },
                 Err(error) => WorkResult::Draft(protocol::error_draft(&error)),
             }
         };
-        Completion { id, method, result, reservation }
+        Completion { identity, id, method, result, reservation }
     }
 }
 
@@ -169,6 +192,7 @@ fn fixed(status: &[u8], peer_limit: Option<u32>) -> Result<EncodedResponse, Fata
 }
 
 pub(super) struct Session<'a> {
+    identity: Identity,
     budget: &'a BodyBudget,
     peer: Option<SocketAddr>,
     state: Connection,
@@ -190,8 +214,8 @@ pub(super) struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    pub(super) fn new(budget: &'a BodyBudget, peer: Option<SocketAddr>, now: u64) -> Result<Self, Fatal> {
-        let mut session = Self { budget, peer, state: Connection::new(now), field_block: FieldBlock::new(),
+    pub(super) fn new(identity: Identity, budget: &'a BodyBudget, peer: Option<SocketAddr>, now: u64) -> Result<Self, Fatal> {
+        let mut session = Self { identity, budget, peer, state: Connection::new(now), field_block: FieldBlock::new(),
             hpack: hpack::Decoder::new(hpack::MAX_TABLE_BYTES).map_err(|_| Fatal(INTERNAL))?,
             pending: None, slots: Vec::new(), controls: VecDeque::new(),
             control_budget: ControlBudget::new(), current: None, header_lock: None,
@@ -314,7 +338,7 @@ impl<'a> Session<'a> {
                 }
                 // A stream-scoped malformed frame can occur before any valid
                 // stream existed. Never send RST_STREAM on an idle ID.
-                if self.state.is_idle(id) { return Err(Fatal(PROTOCOL)); }
+                if self.state.is_idle(id) { return Err(Fatal(if header.kind() == Kind::Priority { error.code.wire() } else { PROTOCOL })); }
                 if self.state.has_stream(id) { self.reset_local(id, error.code.wire()) } else { Ok(()) }
             }
         }
@@ -328,7 +352,7 @@ impl<'a> Session<'a> {
         let Some(header) = frame::raw_header(input) else { return Err(Fatal(FRAME_SIZE)); };
         if header.wire_length() != input.len() || input.len() > FRAME_BYTES { return Err(Fatal(FRAME_SIZE)); }
         self.state.require_first(header.kind()).map_err(|error| Fatal(error.code.wire()))?;
-        if header.kind() != Kind::Data {
+        if header.kind() != Kind::Data || header.length() == 0 {
             self.state.control(now).map_err(|error| Fatal(error.code.wire()))?;
         }
         let decoded = match self.field_block.decode(input, FrameLimit::initial(), Peer::Client) {
@@ -401,7 +425,10 @@ impl<'a> Session<'a> {
                             _ => b"501",
                         };
                         match fixed(status, self.state.peer_header_list()) {
-                            Ok(output) => self.reply(id, output, Some(reservation), !pending.end),
+                            Ok(output) => {
+                                if !self.state.mark_early_processed(id) { return Err(Fatal(INTERNAL)); }
+                                self.reply(id, output, Some(reservation), !pending.end)
+                            },
                             Err(_) => self.reset_local(id, INTERNAL),
                         }
                     }
@@ -480,7 +507,7 @@ impl<'a> Session<'a> {
         let id = self.slots[index].id;
         if !self.state.dispatch(id) { return None; }
         let phase = std::mem::replace(&mut self.slots[index].phase, Phase::Running);
-        if let Phase::Ready { request, reservation } = phase { Some(Work { id, request, reservation }) } else { None }
+        if let Phase::Ready { request, reservation } = phase { Some(Work { identity: self.identity, id, request, reservation }) } else { None }
     }
 
     pub(super) fn has_work(&self) -> bool {
@@ -491,7 +518,7 @@ impl<'a> Session<'a> {
     /// its own reservation. Never deliver an obsolete callback result.
     pub(super) fn complete(&mut self, completion: Completion<'a>) -> Result<(), Fatal> {
         let Completion { id, method, result, reservation } = completion;
-        if self.fatal || !self.state.can_publish(id) { return Ok(()); }
+        if identity != self.identity || self.fatal || !self.state.can_publish(id) { return Ok(()); }
         let Some(index) = self.index(id) else { return Ok(()); };
         if !matches!(&self.slots[index].phase, Phase::Running) { return Ok(()); }
         let limit = self.state.peer_header_list();
@@ -510,7 +537,14 @@ impl<'a> Session<'a> {
     }
 
     fn reply(&mut self, id: u32, output: EncodedResponse, reservation: Option<Reservation<'a>>, reset_after: bool) -> Result<(), Fatal> {
-        let phase = Phase::Reply(Reply { fields: output.field_block, body: output.body, header_pos: 0,
+        // The literal encoder never uses a dynamic table. Send a size update
+        // to zero at the start of every field block, including after a peer
+        // lowers SETTINGS_HEADER_TABLE_SIZE or an earlier block was cancelled.
+        if output.field_block.len() >= hpack::MAX_BLOCK_BYTES { return Err(Fatal(INTERNAL)); }
+        let mut block = Vec::with_capacity(output.field_block.len() + 1);
+        block.push(0x20);
+        block.extend_from_slice(&output.field_block);
+        let phase = Phase::Reply(Reply { fields: block, body: output.body, header_pos: 0,
             header_done: false, body_pos: 0, reservation, reset_after, cancelled: false });
         if let Some(index) = self.index(id) { self.slots[index].phase = phase; }
         else {
@@ -747,7 +781,12 @@ fn kind(bytes: &[u8]) -> Kind { frame::raw_header(bytes).unwrap().kind() }
 
 #[cfg(test)]
 fn established(budget: &BodyBudget) -> Session<'_> {
-    let mut session = Session::new(budget, None, 0).unwrap();
+    established_as(Identity::new(0, 1), budget)
+}
+
+#[cfg(test)]
+fn established_as(identity: Identity, budget: &BodyBudget) -> Session<'_> {
+    let mut session = Session::new(identity, budget, None, 0).unwrap();
     for cut in 0..frame::PREFACE.len() { assert_eq!(session.preface(&frame::PREFACE[..cut]).unwrap(), None); }
     assert_eq!(session.preface(frame::PREFACE).unwrap(), Some(24));
     let settings = take_wire(&mut session).unwrap();
@@ -959,4 +998,194 @@ fn malformed_header_sequence_and_oversize_are_connection_bounded() {
     assert!(session.drained());
     let session2 = established(&budget);
     assert_eq!(session2.frame_length(&[0,64,1,0,0,0,0,0,1]), Err(Fatal(FRAME_SIZE)));
+}
+
+#[test]
+fn foreign_and_replaced_session_completions_never_publish() {
+    let budget = BodyBudget::new(3 * STREAM_BYTES);
+    let mut a = established_as(Identity::new(0, 1), &budget);
+    let mut b = established_as(Identity::new(1, 1), &budget);
+    let block = request_block(b"GET", &[]);
+    for session in [&mut a, &mut b] {
+        session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &block), 0).unwrap();
+    }
+    let foreign = a.take_work().unwrap().run(&router());
+    let own = b.take_work().unwrap().run(&router());
+    assert_eq!(budget.left(), STREAM_BYTES);
+    b.complete(foreign).unwrap();
+    assert_eq!(budget.left(), 2 * STREAM_BYTES);
+    assert!(b.output().unwrap().is_none());
+    b.complete(own).unwrap();
+    assert_eq!(kind(&take_wire(&mut b).unwrap()), Kind::Headers);
+    assert_eq!(kind(&take_wire(&mut b).unwrap()), Kind::Data);
+    assert_eq!(budget.left(), 3 * STREAM_BYTES);
+
+    let mut old = established_as(Identity::new(2, 1), &budget);
+    old.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &block), 0).unwrap();
+    let stale = old.take_work().unwrap().run(&router());
+    drop(old);
+    let mut replacement = established_as(Identity::new(2, 2), &budget);
+    replacement.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &block), 0).unwrap();
+    let own = replacement.take_work().unwrap().run(&router());
+    replacement.complete(stale).unwrap();
+    assert_eq!(budget.left(), 2 * STREAM_BYTES);
+    assert!(replacement.output().unwrap().is_none());
+    replacement.complete(own).unwrap();
+    take_wire(&mut replacement).unwrap();
+    take_wire(&mut replacement).unwrap();
+    assert_eq!(budget.left(), 3 * STREAM_BYTES);
+}
+
+#[test]
+fn zero_peer_hpack_table_is_updated_at_every_response_block_start() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Settings, 0, 0, &[0,1,0,0,0,0]), 0).unwrap();
+    assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::Settings);
+    let mut independent = hpack::Decoder::new(0).unwrap();
+    let block = request_block(b"GET", &[]);
+    for id in [1,3] {
+        session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, id, &block), 0).unwrap();
+        let work = session.take_work().unwrap();
+        session.complete(work.run(&router())).unwrap();
+        let wire = take_wire(&mut session).unwrap();
+        assert_eq!(wire[frame::HEADER_BYTES], 0x20);
+        let decoded = FieldBlock::new().decode(&wire, FrameLimit::initial(), Peer::Server).unwrap().unwrap();
+        let Payload::Headers { fragment, .. } = decoded.payload else { panic!("HEADERS"); };
+        let fields = independent.push(fragment, true).unwrap().unwrap();
+        assert_eq!(fields[0].name, b":status");
+        assert_eq!(fields[0].value, b"200");
+        take_wire(&mut session).unwrap();
+    }
+}
+
+#[test]
+fn early_response_is_included_in_goaway_before_or_after_first_write() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let extra = [hpack::Header { name: b"expect".to_vec(), value: b"100-continue".to_vec(), sensitive: false }];
+    let block = request_block(b"POST", &extra);
+    let mut a = established(&budget);
+    a.receive(&client(Kind::Headers, END_HEADERS, 5, &block), 0).unwrap();
+    a.begin_drain().unwrap();
+    assert_eq!(take_wire(&mut a).unwrap(), &[0,0,8,7,0,0,0,0,0,0,0,0,5,0,0,0,0]);
+    assert_eq!(parsed_status(&take_wire(&mut a).unwrap()), b"417");
+    take_wire(&mut a).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+
+    let mut b = established(&budget);
+    b.receive(&client(Kind::Headers, END_HEADERS, 5, &block), 0).unwrap();
+    let response = b.output().unwrap().unwrap().to_vec();
+    b.wrote(1).unwrap();
+    b.begin_drain().unwrap();
+    assert_eq!(b.output().unwrap().unwrap(), &response[1..]);
+    b.wrote(response.len() - 1).unwrap();
+    assert_eq!(take_wire(&mut b).unwrap(), &[0,0,8,7,0,0,0,0,0,0,0,0,5,0,0,0,0]);
+}
+
+#[test]
+fn zero_credit_data_abuse_is_rate_bounded() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS, 1, &request_block(b"POST", &[])), 0).unwrap();
+    let empty = client(Kind::Data, 0, 1, &[]);
+    let mut rejected = false;
+    for _ in 0..65 {
+        if let Err(error) = session.receive(&empty, 0) {
+            assert_eq!(error, Fatal(ENHANCE));
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected);
+    assert_eq!(session.state.receive_available(), 65535);
+}
+
+#[test]
+fn refused_stream_still_updates_hpack_context_for_later_admitted_stream() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let block = request_block(b"GET", &[]);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 1, &block), 0).unwrap();
+    let mut indexed = block.as_slice().to_vec();
+    indexed.extend_from_slice(&[0x40,1,b'x',1,b'y']);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 3, &indexed), 0).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,3,0,0,0,7]);
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    let mut reference = block.as_slice().to_vec();
+    reference.push(0xbe); // dynamic index 62, inserted by the refused block.
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 5, &reference), 0).unwrap();
+    let work = session.take_work().unwrap();
+    assert_eq!(work.request.header_values(b"x"), vec![b"y".as_slice()]);
+    assert_eq!(work.id, 5);
+}
+
+#[test]
+fn padded_data_stores_only_content_but_credits_full_wire_length() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let extra = [hpack::Header { name: b"content-length".to_vec(), value: b"3".to_vec(), sensitive: false }];
+    session.receive(&client(Kind::Headers, END_HEADERS, 1, &request_block(b"POST", &extra)), 0).unwrap();
+    session.receive(&client(Kind::Data, 8, 1, &[2,97,98,99,0,0]), 0).unwrap();
+    assert_eq!(session.state.receive_available(), 65529);
+    assert_eq!(session.state.stream_receive_available(1), Some(65529));
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,8,0,0,0,0,0,0,0,0,6]);
+    assert_eq!(session.state.receive_available(), 65535);
+    assert_eq!(session.state.stream_receive_available(1), Some(65529));
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,8,0,0,0,0,1,0,0,0,6]);
+    assert_eq!(session.state.stream_receive_available(1), Some(65535));
+    session.receive(&client(Kind::Data, END_STREAM, 1, &[]), 0).unwrap();
+    let work = session.take_work().unwrap();
+    assert_eq!(work.request.body(), b"abc");
+}
+
+#[test]
+fn pending_abort_consumes_continuation_without_second_reset() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let block = request_block(b"GET", &[]);
+    session.receive(&client(Kind::Headers, END_STREAM, 1, &block[..1]), 0).unwrap();
+    assert_eq!(budget.left(), 0);
+    session.begin_drain().unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+    session.receive(&client(Kind::Continuation, END_HEADERS, 1, &block[1..]), 0).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,8,7,0,0,0,0,0,0,0,0,0,0,0,0,0]);
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,1,0,0,0,7]);
+    assert!(session.output().unwrap().is_none());
+    assert!(session.drained());
+}
+
+#[test]
+fn started_data_reset_finishes_cursor_without_refund() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router())).unwrap();
+    take_wire(&mut session).unwrap();
+    let data = session.output().unwrap().unwrap().to_vec();
+    session.wrote(1).unwrap();
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    assert_eq!(session.output().unwrap().unwrap(), &data[1..]);
+    session.wrote(data.len() - 1).unwrap();
+    assert_eq!(session.state.send_available(), 65530);
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn unsupported_producer_is_discarded_on_worker_before_completion() {
+    fn producer(_: &Request) -> Result<Response, crate::RequestError> {
+        Ok(Response::stream(|_| panic!("must not invoke stream producer")))
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"GET", b"/", producer, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let completion = session.take_work().unwrap().run(&router);
+    assert!(matches!(&completion.result, WorkResult::Status(b"501")));
+    session.complete(completion).unwrap();
+    assert_eq!(parsed_status(&take_wire(&mut session).unwrap()), b"501");
+    assert_eq!(budget.left(), STREAM_BYTES);
 }
