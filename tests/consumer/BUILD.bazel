@@ -266,3 +266,10 @@ program_test(
     interpret = False,
     loopback = True,
 )
+
+rattle_binary(
+    name = "websocket_fixture",
+    root = "websocket_fixture.rt",
+    srcs = ["websocket_fixture.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
