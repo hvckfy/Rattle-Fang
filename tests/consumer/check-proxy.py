@@ -113,17 +113,19 @@ def read_events(port, path):
 
 def check_events():
     cases = (
-        ("direct", "/events", False),
-        ("unbuffered", "/events", False),
-        ("buffered", "/events", True),
-        ("buffered", "/events/unbuffered", False),
+        ("direct", "/events", True),
+        ("unbuffered", "/events", True),
+        # With buffering on, nginx may hold the first event or forward it at once. This depends on how
+        # the bytes from Fang are split between its reads.
+        ("buffered", "/events", False),
+        ("buffered", "/events/unbuffered", True),
     )
-    for route, path, is_delayed in cases:
+    for route, path, is_prompt in cases:
         times = read_events(ROUTES[route], path)
         print(json.dumps({"check": "events", "route": route, "path": path, **times}), flush=True)
         require(times["complete_s"] >= EVENT_DELAY * 0.9, "the events arrived too early")
-        require((times["first_event_s"] >= EVENT_DELAY * 0.9) == is_delayed,
-                f"unexpected first event time on the {route} route for {path}")
+        require(not is_prompt or times["first_event_s"] < EVENT_DELAY * 0.9,
+                f"the first event was late on the {route} route for {path}")
 
 
 def open_raw(port, path):
