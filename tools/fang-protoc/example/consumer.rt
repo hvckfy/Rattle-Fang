@@ -7,10 +7,11 @@ fn main() {
     let value = Msg_demo_dSample::decode(&source).unwrap();
     assert_eq!(value.f_type, -123);
     assert_eq!(value.f_value, Some(0));
-    assert_eq!(value.f_zigs, vec![-1, 150, -9]);
-    assert_eq!(value.f_fixeds, vec![1, 42]);
+    assert_eq!(value.f_zigs, vec![-1, 150, -9, 3]);
+    assert_eq!(value.f_fixeds, vec![1, 42, 99]);
     assert_eq!(value.f_choice, 99);
     assert_eq!(value.f_text, "hello");
+    assert_eq!(value.f_empty_text, Some(String::new()));
     assert_eq!(value.f_blob, b"\x00\xff".to_vec());
     assert_eq!(value.f_ratio, 0x4004_0000_0000_0000);
     assert_eq!(value.f_fraction, 0x3fc0_0000);
@@ -28,6 +29,12 @@ fn main() {
     let encoded = value.encode().unwrap();
     assert_eq!(Msg_demo_dSample::decode(&encoded).unwrap(), value);
     fs::write("outgoing.bin", encoded).unwrap();
+    let _collision_a = Msg_demo_dA__b::new();
+    let _collision_b = Msg_demo_dA_db::new();
+    let empty_child = Msg_demo_dSample::decode(b"\x1a\x00").unwrap();
+    assert!(empty_child.f_child.is_some());
+    assert_eq!(empty_child.encode().unwrap(), b"\x1a\x00".to_vec());
+    assert!(Msg_demo_dSample::decode(b"\x80").is_err());
     let empty = Msg_demo_dSample::new();
     assert_eq!(empty.encode().unwrap(), Vec::<u8>::new());
 }

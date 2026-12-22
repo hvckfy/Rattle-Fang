@@ -82,6 +82,27 @@ jobs:
           if timeout 10s "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/unsupported" -I "$RUNNER_TEMP/unsupported" "$RUNNER_TEMP/unsupported/many.proto" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
           grep -F 'message type count exceeds schema limit' "$RUNNER_TEMP/unsupported/error"
           test ! -f "$RUNNER_TEMP/unsupported/fang_proto.rt"
+          expect_error() {
+            local name="$1" reason="$2"
+            if timeout 10s "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/unsupported" -I "$RUNNER_TEMP/unsupported" "$RUNNER_TEMP/unsupported/$name.proto" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+            grep -F "$reason" "$RUNNER_TEMP/unsupported/error"
+            test ! -f "$RUNNER_TEMP/unsupported/fang_proto.rt"
+          }
+          echo 'syntax = "proto3"; message M { map<string, int32> items = 1; }' > "$RUNNER_TEMP/unsupported/map.proto"
+          expect_error map 'map fields are unsupported'
+          echo 'syntax = "proto3"; message M { M child = 1; }' > "$RUNNER_TEMP/unsupported/recursive.proto"
+          expect_error recursive 'recursive messages are unsupported'
+          echo 'syntax = "proto2"; message M { optional int32 a = 1; }' > "$RUNNER_TEMP/unsupported/proto2.proto"
+          expect_error proto2 'only proto3 syntax is supported'
+          if "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/unsupported" -I . sample.proto 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+          grep -F 'select all imported files' "$RUNNER_TEMP/unsupported/error"
+          test ! -f "$RUNNER_TEMP/unsupported/fang_proto.rt"
+          if printf '\x80' | "$plugin" > "$RUNNER_TEMP/unsupported/output" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+          grep -F 'malformed or over-limit' "$RUNNER_TEMP/unsupported/error"
+          test ! -s "$RUNNER_TEMP/unsupported/output"
+          if head -c 65532 /dev/zero | "$plugin" > "$RUNNER_TEMP/unsupported/output" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+          grep -F 'exceeds the bounded message limit' "$RUNNER_TEMP/unsupported/error"
+          test ! -s "$RUNNER_TEMP/unsupported/output"
       - name: Build generated source in independent proof-enabled consumer
         working-directory: tools/fang-protoc/example
         run: |

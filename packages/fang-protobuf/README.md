@@ -1,6 +1,6 @@
 # Fang Protobuf
 
-An independent experimental native Rattle package for explicit Protocol Buffers wire encoding and decoding. The normal Fang library has no dependency on this module, and this module has no foreign dependency, code generator, schema parser, or transport implementation.
+An independent experimental native Rattle package for explicit Protocol Buffers wire encoding and decoding. The normal Fang library has no dependency on this module, and this module has no foreign dependency, code generator, schema parser, or transport implementation. The separate [native protoc plugin](../../tools/fang-protoc/README.md) generates bounded schema codecs using this package, without adding a generation-time dependency to the runtime.
 
 Use the pinned module declarations ([MODULE.bazel](MODULE.bazel)) and Bazel 9.3.1. An application can decode a validated buffered HTTP request or gRPC message with a schema-specific codec. The package does not dispatch RPCs or set HTTP content types.
 

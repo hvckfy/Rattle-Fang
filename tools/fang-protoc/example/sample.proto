@@ -16,7 +16,10 @@ message Sample {
   repeated Child children = 12;
   message Inner { uint64 id = 1; }
   Inner inner = 13;
+  optional string empty_text = 14;
 }
+message A_b {}
+message A { message b {} }
 service Greeter {
   rpc Greet(Sample) returns (Sample);
 }
