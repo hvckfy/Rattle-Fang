@@ -97,6 +97,91 @@ pub(super) fn accept_key(key: &[u8]) -> Option<[u8; 28]> {
 }
 
 #[derive(Debug)]
+pub(super) enum HandshakeError {
+    Protocol,
+    Version,
+    Origin,
+}
+
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while !value.is_empty() && matches!(value[0], b' ' | b'\t') { value = &value[1..]; }
+    while !value.is_empty() && matches!(value[value.len() - 1], b' ' | b'\t') {
+        value = &value[..value.len() - 1];
+    }
+    value
+}
+
+fn token(value: &[u8]) -> bool {
+    !value.is_empty() && value.iter().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b))
+}
+
+/// Require an upgrade token in a valid Connection list without a simultaneous
+/// request to close. Both token and header field comparisons are case-insensitive.
+fn connection_upgrade(values: &[&[u8]]) -> bool {
+    let mut found = false;
+    for value in values {
+        for piece in value.split(|b| *b == b',') {
+            let item = trim_ows(piece);
+            if item.is_empty() { continue; }
+            if !token(item) || item.eq_ignore_ascii_case(b"close") { return false; }
+            if item.eq_ignore_ascii_case(b"upgrade") { found = true; }
+        }
+    }
+    found
+}
+
+/// Handshake metadata is extracted from the bounded HTTP parser. No extension
+/// or subprotocol is selected. An absent configured origin accepts only clients
+/// without an Origin field; an explicit value requires exactly one exact match.
+pub(super) fn handshake(method: &[u8], http11: bool, bodyless: bool, connection: &[&[u8]],
+    upgrades: &[&[u8]], keys: &[&[u8]], versions: &[&[u8]], origins: &[&[u8]],
+    expected_origin: Option<&[u8]>) -> Result<[u8; 28], HandshakeError> {
+    if !http11 || method != b"GET" || !bodyless || !connection_upgrade(connection) {
+        return Err(HandshakeError::Protocol);
+    }
+    if upgrades.len() != 1 || !trim_ows(upgrades[0]).eq_ignore_ascii_case(b"websocket") {
+        return Err(HandshakeError::Protocol);
+    }
+    if versions.len() != 1 { return Err(HandshakeError::Protocol); }
+    if trim_ows(versions[0]) != b"13" { return Err(HandshakeError::Version); }
+    if keys.len() != 1 { return Err(HandshakeError::Protocol); }
+    match expected_origin {
+        Some(origin) if origins.len() == 1 && !origin.is_empty() && trim_ows(origins[0]) == origin => (),
+        None if origins.is_empty() => (),
+        _ => return Err(HandshakeError::Origin),
+    }
+    accept_key(trim_ows(keys[0])).ok_or(HandshakeError::Protocol)
+}
+
+#[test]
+fn handshake_requires_single_key_version_and_explicit_origin() {
+    let connection: &[&[u8]] = &[b"keep-alive", b" UpGrAdE "];
+    let upgrades: &[&[u8]] = &[b"WebSocket"];
+    let keys: &[&[u8]] = &[b"dGhlIHNhbXBsZSBub25jZQ=="];
+    let versions: &[&[u8]] = &[b"13"];
+    let origins: &[&[u8]] = &[b"https://example.test"];
+    let expected: Option<&[u8]> = Some(b"https://example.test");
+    assert!(handshake(b"GET", true, true, connection, upgrades, keys, versions, origins, expected).is_ok());
+    assert!(handshake(b"GET", true, true, connection, upgrades, keys, versions, &[], None).is_ok());
+    assert!(matches!(handshake(b"GET", true, true, connection, upgrades, keys, versions, origins, None), Err(HandshakeError::Origin)));
+    assert!(matches!(handshake(b"GET", true, true, connection, upgrades, keys, versions, &[], expected), Err(HandshakeError::Origin)));
+    assert!(matches!(handshake(b"GET", true, true, connection, upgrades, keys, versions, &[origins[0], origins[0]], expected),
+        Err(HandshakeError::Origin)));
+    assert!(matches!(handshake(b"GET", true, true, connection, upgrades, &[keys[0], keys[0]], versions, origins, expected),
+        Err(HandshakeError::Protocol)));
+    assert!(matches!(handshake(b"GET", true, true, connection, upgrades, keys, &[b"12"], origins, expected),
+        Err(HandshakeError::Version)));
+    assert!(matches!(handshake(b"GET", true, true, &[b"upgrade, close"], upgrades, keys, versions, origins, expected),
+        Err(HandshakeError::Protocol)));
+    assert!(matches!(handshake(b"POST", true, true, connection, upgrades, keys, versions, origins, expected),
+        Err(HandshakeError::Protocol)));
+    assert!(matches!(handshake(b"GET", false, true, connection, upgrades, keys, versions, origins, expected),
+        Err(HandshakeError::Protocol)));
+    assert!(matches!(handshake(b"GET", true, false, connection, upgrades, keys, versions, origins, expected),
+        Err(HandshakeError::Protocol)));
+}
+
+#[derive(Debug)]
 pub(super) enum FrameError {
     Protocol,
     TooLarge,
@@ -197,6 +282,113 @@ pub(super) fn validate_close(payload: &[u8]) -> Result<(), FrameError> {
     }
     std::str::from_utf8(&payload[2..]).map_err(|_| FrameError::InvalidUtf8)?;
     Ok(())
+}
+
+/// Frame events after mask removal and message reassembly. Control frames do not
+/// consume or change a fragmented data message.
+pub(super) enum FrameEvent {
+    Pending,
+    Text(Vec<u8>),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(Vec<u8>),
+}
+
+pub(super) struct Messages {
+    pending: Option<(u8, Vec<u8>)>,
+}
+
+impl Messages {
+    pub(super) fn new() -> Self { Self { pending: None } }
+
+    /// The caller owns a complete bounded frame. This consumes its header and
+    /// unmasks once. A protocol error is terminal for the connection.
+    pub(super) fn push(&mut self, header: ClientHeader, mut payload: Vec<u8>) -> Result<FrameEvent, FrameError> {
+        header.unmask(&mut payload)?;
+        match header.opcode {
+            8 => {
+                validate_close(&payload)?;
+                self.pending = None;
+                Ok(FrameEvent::Close(payload))
+            }
+            9 => Ok(FrameEvent::Ping(payload)),
+            10 => Ok(FrameEvent::Pong(payload)),
+            0 => {
+                let Some((opcode, mut bytes)) = self.pending.take() else { return Err(FrameError::Protocol); };
+                if payload.len() > FRAME_LIMIT - bytes.len() { return Err(FrameError::TooLarge); }
+                bytes.extend_from_slice(&payload);
+                if header.fin { complete_message(opcode, bytes) }
+                else {
+                    self.pending = Some((opcode, bytes));
+                    Ok(FrameEvent::Pending)
+                }
+            }
+            1 | 2 => {
+                if self.pending.is_some() { return Err(FrameError::Protocol); }
+                if header.fin { complete_message(header.opcode, payload) }
+                else {
+                    self.pending = Some((header.opcode, payload));
+                    Ok(FrameEvent::Pending)
+                }
+            }
+            _ => Err(FrameError::Protocol),
+        }
+    }
+}
+
+fn complete_message(opcode: u8, bytes: Vec<u8>) -> Result<FrameEvent, FrameError> {
+    if opcode == 1 {
+        std::str::from_utf8(&bytes).map_err(|_| FrameError::InvalidUtf8)?;
+        Ok(FrameEvent::Text(bytes))
+    } else {
+        Ok(FrameEvent::Binary(bytes))
+    }
+}
+
+#[cfg(test)]
+fn test_frame(fin: bool, opcode: u8, payload: &[u8]) -> (ClientHeader, Vec<u8>) {
+    let (bytes, count) = server_header(fin, opcode, payload.len()).unwrap();
+    let mut wire = bytes[..count].to_vec();
+    wire[1] |= 0x80;
+    wire.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    let header = client_header(&wire).unwrap().unwrap();
+    let mut encoded = payload.to_vec();
+    header.unmask(&mut encoded).unwrap();
+    (header, encoded)
+}
+
+#[test]
+fn fragmented_utf8_and_control_frames() {
+    let mut messages = Messages::new();
+    let (h, p) = test_frame(false, 1, &[0xf0, 0x9f]);
+    assert!(matches!(messages.push(h, p), Ok(FrameEvent::Pending)));
+    let (h, p) = test_frame(true, 9, b"ping");
+    let Ok(FrameEvent::Ping(ping)) = messages.push(h, p) else { panic!("expected ping"); };
+    assert_eq!(ping.as_slice(), b"ping");
+    let (h, p) = test_frame(true, 0, &[0x98, 0x80]);
+    let Ok(FrameEvent::Text(text)) = messages.push(h, p) else { panic!("expected text"); };
+    assert_eq!(text.as_slice(), &[0xf0, 0x9f, 0x98, 0x80]);
+    let (h, p) = test_frame(true, 2, &[0xff]);
+    let Ok(FrameEvent::Binary(binary)) = messages.push(h, p) else { panic!("expected binary"); };
+    assert_eq!(binary.as_slice(), &[0xff]);
+}
+
+#[test]
+fn fragmented_message_errors_and_bound() {
+    let mut messages = Messages::new();
+    let (h, p) = test_frame(true, 0, b"unexpected");
+    assert!(matches!(messages.push(h, p), Err(FrameError::Protocol)));
+    let (h, p) = test_frame(true, 1, &[0xff]);
+    assert!(matches!(messages.push(h, p), Err(FrameError::InvalidUtf8)));
+    let (h, p) = test_frame(false, 2, &vec![0; FRAME_LIMIT]);
+    assert!(matches!(messages.push(h, p), Ok(FrameEvent::Pending)));
+    let (h, p) = test_frame(true, 0, b"x");
+    assert!(matches!(messages.push(h, p), Err(FrameError::TooLarge)));
+    let (h, p) = test_frame(false, 1, b"a");
+    assert!(matches!(messages.push(h, p), Ok(FrameEvent::Pending)));
+    let (h, p) = test_frame(true, 2, b"b");
+    assert!(matches!(messages.push(h, p), Err(FrameError::Protocol)));
 }
 
 #[test]
