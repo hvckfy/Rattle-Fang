@@ -122,6 +122,20 @@ struct Queue<'a> {
     failed: bool,
 }
 
+impl<'a> Queue<'a> {
+    /// Only tasks still in this queue can be reclaimed here. The queue lock
+    /// excludes a worker dequeue, and the task gate is monotonic. Release
+    /// exactly the dropped reservations; never touch executing/completed work.
+    fn prune_cancelled(&mut self) {
+        let count = self.waiting.len();
+        for _ in 0..count {
+            let Some(work) = self.waiting.pop_front() else { break; };
+            if work.cancelled() { self.outstanding -= 1; }
+            else { self.waiting.push_back(work); }
+        }
+    }
+}
+
 /// A position is reserved in the completion queue for every waiting or
 /// executing Work. Completing never waits for space or a socket. Only the
 /// owner submits work and removes completions, so a successful can_submit
@@ -141,12 +155,14 @@ impl<'a> Mailbox<'a> {
     }
 
     fn can_submit(&self) -> bool {
-        let queue = self.queue.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
+        queue.prune_cancelled();
         !queue.closed && !queue.failed && queue.waiting.len() < WAITING && queue.outstanding < self.limit
     }
 
     fn submit(&self, work: Work<'a>) -> bool {
         let mut queue = self.queue.lock().unwrap();
+        queue.prune_cancelled();
         if queue.closed || queue.failed || queue.waiting.len() >= WAITING || queue.outstanding >= self.limit {
             return false;
         }
@@ -162,6 +178,8 @@ impl<'a> Mailbox<'a> {
         if result.is_some() { queue.outstanding -= 1; }
         result
     }
+
+    fn prune_cancelled(&self) { self.queue.lock().unwrap().prune_cancelled(); }
 
     fn failed(&self) -> bool { self.queue.lock().unwrap().failed }
 
@@ -466,6 +484,7 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
     for _ in 0..config.connections { slots.push(Slot { generation: 0, peer: None }); }
     let mut drain: Option<u64> = None;
     let mut tick = 0;
+    let mut scan_start = 0;
     loop {
         let time = now(origin)?;
         if mailbox.failed() { return Err(io::ErrorKind::Other.into()); }
@@ -493,7 +512,11 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
                 if let Some(listener) = &listener { readiness.arm(listener.as_raw_fd(), LISTENER)?; }
                 listener_backoff = false;
             }
-            for index in 0..slots.len() {
+            // Rotate the periodic submission pass under mailbox saturation;
+            // low connection-slot indices never have permanent priority.
+            mailbox.prune_cancelled();
+            for offset in 0..slots.len() {
+                let index = (scan_start + offset) % slots.len();
                 let slot = &mut slots[index];
                 let generation = slot.generation;
                 let keep = if let Some(peer) = &mut slot.peer {
@@ -504,6 +527,10 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
                 } else { false };
                 if !keep { retire(slot); }
             }
+            scan_start = (scan_start + 1) % slots.len();
+            // Even when every callback is blocked and no stream is ready,
+            // deadline/reset/retirement must release never-dequeued work.
+            mailbox.prune_cancelled();
         }
         let Some(event) = readiness.wait_for(TICK as u32)? else { continue; };
         let time = now(origin)?;
@@ -533,6 +560,7 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
                 keep && peer.arm(readiness, token(index, generation), time)?
             } else { false };
             if !keep { retire(slot); }
+            mailbox.prune_cancelled();
         }
     }
 }
@@ -551,4 +579,44 @@ fn http2_listener_configuration_and_generation_tokens_are_bounded() {
     assert_eq!(last >> SLOT_BITS, MAX_GENERATION);
     assert_eq!(last & 63, 63);
     assert_ne!(token(0, 1), token(0, 2));
+}
+
+#[test]
+fn cancelled_waiting_work_reclaims_saturated_slots_but_not_dequeued_work() {
+    use crate::http2_session::{established_as, queue_test_work, cancel_test_work};
+    const CHARGE: usize = 2 * 65536;
+    let budget = BodyBudget::new(CHARGE * (WAITING + 1));
+    let wake = Wake::new().unwrap();
+    let mailbox = Mailbox::new(&wake, 1);
+    let mut running = established_as(Identity::new(0, 1), &budget);
+    assert!(mailbox.submit(queue_test_work(&mut running, 1)));
+    // Deterministically model the sole blocked worker after it owns a task.
+    // The mailbox may no longer reclaim this reservation, even on reset.
+    let dequeued = mailbox.queue.lock().unwrap().waiting.pop_front().unwrap();
+    let mut sessions = Vec::new();
+    for index in 0..WAITING {
+        let mut session = established_as(Identity::new(index + 1, 1), &budget);
+        assert!(mailbox.submit(queue_test_work(&mut session, 1)));
+        sessions.push(session);
+    }
+    assert_eq!(budget.left(), 0);
+    assert!(!mailbox.can_submit());
+    cancel_test_work(&mut running, 1);
+    for session in &mut sessions { cancel_test_work(session, 1); }
+    // No worker has dequeued the cancelled waiting requests.
+    mailbox.prune_cancelled();
+    assert_eq!(mailbox.queue.lock().unwrap().waiting.len(), 0);
+    assert_eq!(mailbox.queue.lock().unwrap().outstanding, 1);
+    assert_eq!(budget.left(), CHARGE * WAITING);
+    assert!(mailbox.can_submit());
+    let mut fresh = established_as(Identity::new(1, 2), &budget);
+    assert!(mailbox.submit(queue_test_work(&mut fresh, 1)));
+    assert_eq!(budget.left(), CHARGE * (WAITING - 1));
+    assert_eq!(mailbox.queue.lock().unwrap().outstanding, 2);
+    mailbox.close();
+    assert_eq!(budget.left(), CHARGE * WAITING);
+    assert_eq!(mailbox.queue.lock().unwrap().outstanding, 1);
+    // Dequeued work remains owned until its worker drops it.
+    drop(dequeued);
+    assert_eq!(budget.left(), CHARGE * (WAITING + 1));
 }

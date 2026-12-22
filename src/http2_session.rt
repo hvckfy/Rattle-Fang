@@ -116,6 +116,10 @@ impl<'a> Work<'a> {
     #[cfg(test)]
     fn run(self, router: &Router) -> Completion<'a> { self.run_at(router, 0) }
 
+    /// The mailbox may drop a cancelled task only while it still owns the
+    /// waiting Work. A worker-dequeued task remains charged until completion.
+    pub(super) fn cancelled(&self) -> bool { *self.gate.lock().unwrap() == TaskGate::Cancelled }
+
     pub(super) fn run_at(self, router: &Router, now: u64) -> Completion<'a> {
         let Work { identity, id, mut request, reservation, gate, deadline } = self;
         let admitted = {
@@ -873,7 +877,7 @@ fn established(budget: &BodyBudget) -> Session<'_> {
 }
 
 #[cfg(test)]
-fn established_as(identity: Identity, budget: &BodyBudget) -> Session<'_> {
+pub(super) fn established_as(identity: Identity, budget: &BodyBudget) -> Session<'_> {
     let mut session = Session::new(identity, budget, None, 0).unwrap();
     for cut in 0..frame::PREFACE.len() { assert_eq!(session.preface(&frame::PREFACE[..cut]).unwrap(), None); }
     assert_eq!(session.preface(frame::PREFACE).unwrap(), Some(24));
@@ -898,6 +902,17 @@ fn request_block(method: &[u8], extra: &[hpack::Header]) -> Vec<u8> {
         fields.push(hpack::Header { name: field.name.as_slice().to_vec(), value: field.value.as_slice().to_vec(), sensitive: field.sensitive });
     }
     hpack::encode(&fields).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn queue_test_work<'a>(session: &mut Session<'a>, id: u32) -> Work<'a> {
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, id, &request_block(b"GET", &[])), 0).unwrap();
+    session.take_work_at(0).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn cancel_test_work(session: &mut Session<'_>, id: u32) {
+    session.receive(&client(Kind::Reset, 0, id, &[0,0,0,8]), 1).unwrap();
 }
 
 #[cfg(test)]
