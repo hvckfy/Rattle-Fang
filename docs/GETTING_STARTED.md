@@ -106,7 +106,7 @@ To control what browsers send in `Referer`, call `App::enable_referrer_policy(Re
 
 A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP/1.1 to Fang. The [nginx configuration](../tests/consumer/proxy-nginx.conf) shows the settings that matter:
 
-- **Connections:** Each idle upstream connection occupies one Fang worker. Keep the total `keepalive` count of all nginx worker processes below `ConcurrentConfig::workers`. Close idle connections before Fang's five-second idle timeout, so that nginx does not reuse a connection that Fang is closing.
+- **Connections:** Each idle upstream connection holds one connection slot and one file descriptor of a concurrent server, and it occupies a serial server. Keep the total `keepalive` count of all nginx worker processes well below `workers + queue_capacity`. Close idle connections before Fang's five-second idle timeout, so that nginx does not reuse a connection that Fang is closing.
 - **Server-sent events:** With buffering on, nginx holds small events until more data arrives or the stream ends. Set `proxy_buffering off`, or add `X-Accel-Buffering: no` to the response with `add_header`.
 - **Slow clients:** With buffering off, a slow client slows the Fang stream, and the stream must still finish within Fang's write timeout.
 

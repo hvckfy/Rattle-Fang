@@ -15,6 +15,9 @@ const DEFAULT_LISTEN_BACKLOG: u32 = 4096;
 const POLL_MILLIS: u64 = 10;
 const POLLIN: u8 = 1;
 const EBADF: i32 = 9;
+const ENOMEM: i32 = 12;
+const ENFILE: i32 = 23;
+const EMFILE: i32 = 24;
 const INTERRUPTED: isize = -4;
 const ENONET: i32 = 64;
 const EPROTO: i32 = 71;
@@ -23,6 +26,7 @@ const EOPNOTSUPP: i32 = 95;
 const ENETDOWN: i32 = 100;
 const ENETUNREACH: i32 = 101;
 const ECONNABORTED: i32 = 103;
+const ENOBUFS: i32 = 105;
 const EHOSTDOWN: i32 = 112;
 const EHOSTUNREACH: i32 = 113;
 
@@ -121,7 +125,8 @@ impl Server {
     /// A concurrent stop may admit one exchange. Active I/O and synchronous
     /// callbacks are not interrupted; there is no hard stop deadline or queue drain.
     /// On return the listener is dropped. Known Linux pending-connection errors
-    /// retry; other accept and idle-wait failures propagate.
+    /// retry. A lack of descriptors or memory retries about every 10 ms. Other
+    /// accept and idle-wait failures propagate.
     pub fn run(self, routes: &[Route], middleware: &[Middleware], stop: &AtomicBool) -> io::Result<()> {
         self.serve(Service::Exact(routes, middleware), stop)
     }
@@ -140,7 +145,8 @@ impl Server {
     /// On stop the listener closes before accepted connections drain, and connections
     /// between requests close. At the cutoff requests that have not started are
     /// dropped; in-flight callbacks must still return.
-    /// Spawn, accept and wait failures close waiting connections and join started workers.
+    /// Accept errors are handled as in `run`. Spawn, fatal accept and wait failures
+    /// close waiting connections and join started workers.
     pub fn run_concurrent(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
         // The accept closure owns the descriptor until admit finishes waiting.
@@ -163,6 +169,7 @@ impl Server {
                     wait_after_block(&mut hinted, || poll_listener(self.listener.as_raw_fd()), thread::try_sleep)?;
                 }
                 Err(error) if retry_accept(&error) => (),
+                Err(error) if is_shortage(&error) => await_resources()?,
                 Err(error) => return Err(error),
             }
         }
@@ -271,6 +278,7 @@ fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Re
                 if let Err(error) = wait_after_block(&mut hinted, || poll(), thread::try_sleep) { break Err(error); }
             }
             Err(error) if retry_accept(&error) => (),
+            Err(error) if is_shortage(&error) => if let Err(error) = await_resources() { break Err(error); },
             Err(error) => break Err(error),
         }
         // Constant arrivals must not postpone the deadlines of waiting connections.
@@ -293,6 +301,16 @@ fn retry_accept(error: &io::Error) -> bool {
         Some(ENONET | EPROTO | ENOPROTOOPT | EOPNOTSUPP | ENETDOWN
             | ENETUNREACH | ECONNABORTED | EHOSTDOWN | EHOSTUNREACH))
 }
+
+/// The process or the system lacks descriptors or memory for one more socket.
+/// The connection stays in the listen queue.
+fn is_shortage(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(EMFILE | ENFILE | ENOBUFS | ENOMEM))
+}
+
+/// Pause before the next accept. A poll would return at once, because the
+/// connection that could not be accepted keeps the listener readable.
+fn await_resources() -> io::Result<()> { thread::try_sleep(Duration::from_millis(POLL_MILLIS)) }
 
 #[test]
 fn listen_backlog_bounds_and_errors() {
@@ -558,7 +576,7 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
                 return Ok(connection);
             }
             // One worker is in /held and one complete request is queued.
-            if fatal { return Err(io::Error::from_raw_os_error(24)); }
+            if fatal { return Err(io::Error::from_raw_os_error(EBADF)); }
             stop_ref.store(true, Ordering::Release);
             Err(io::ErrorKind::WouldBlock.into())
         }, || poll_listener(fd), &ServerConfig::default(), &router, &stop,
@@ -574,7 +592,7 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
             }
         }
         if fatal {
-            assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(EBADF));
             assert_unanswered(&mut queued);
         } else {
             result.unwrap();
@@ -602,11 +620,11 @@ fn fatal_accept_joins_waiting_workers() {
                 calls += 1;
                 // The failure may come before or after the workers start waiting.
                 if calls == 2 { thread::sleep(Duration::from_millis(pause)); }
-                Err(io::Error::from_raw_os_error(if calls == 1 { EPROTO } else { 24 }))
+                Err(io::Error::from_raw_os_error(if calls == 1 { EPROTO } else { EBADF }))
             }, || panic!("unexpected poll"), &ServerConfig::default(), &router, &AtomicBool::new(false),
                 ConcurrentConfig { workers: 3, queue_capacity: 1, drain_timeout: Duration::ZERO }, 1);
             assert_eq!(calls, 2);
-            assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(EBADF));
             joined.store(true, Ordering::Release);
         });
     }
@@ -646,6 +664,56 @@ fn configuration_rejects_out_of_range_limits() {
 fn retry_only_pending_connection_accept_errors() {
     assert!(retry_accept(&io::Error::from_raw_os_error(EPROTO)));
     assert!(retry_accept(&io::Error::from_raw_os_error(ECONNABORTED)));
-    assert!(!retry_accept(&io::Error::from_raw_os_error(24))); // EMFILE
     assert!(!retry_accept(&io::Error::from(io::ErrorKind::AddrInUse)));
+    for errno in [EMFILE, ENFILE, ENOBUFS, ENOMEM] {
+        let error = io::Error::from_raw_os_error(errno);
+        assert!(is_shortage(&error) && !retry_accept(&error));
+    }
+    for errno in [EBADF, EPROTO, ECONNABORTED] {
+        assert!(!is_shortage(&io::Error::from_raw_os_error(errno)));
+    }
+}
+
+#[test]
+fn shortage_pauses_admission_until_it_ends() {
+    use crate::RouterBuilder;
+    use std::io::Read;
+    let router = RouterBuilder::new(&[]).build().unwrap();
+    for errno in [EMFILE, ENFILE, ENOBUFS, ENOMEM] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (mut client, stream) = requested(&listener);
+        let mut waiting = Some(stream);
+        let stop = AtomicBool::new(false);
+        let mut calls = 0;
+        let start = Instant::now();
+        concurrent(|| {
+            calls += 1;
+            if calls <= 3 { return Err(io::Error::from_raw_os_error(errno)); }
+            if let Some(stream) = waiting.take() { return Ok((stream, address)); }
+            stop.store(true, Ordering::Release);
+            Err(io::ErrorKind::WouldBlock.into())
+        }, || panic!("unexpected poll"), &ServerConfig::default(), &router, &stop,
+            ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::from_secs(5) }, 1).unwrap();
+        assert_eq!(calls, 5);
+        assert!(start.elapsed() >= Duration::from_millis(3 * POLL_MILLIS));
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.0 404 Not Found\r\n"));
+    }
+}
+
+#[test]
+fn stop_ends_a_shortage() {
+    use crate::RouterBuilder;
+    let router = RouterBuilder::new(&[]).build().unwrap();
+    let stop = AtomicBool::new(false);
+    let mut calls = 0;
+    concurrent(|| {
+        calls += 1;
+        stop.store(true, Ordering::Release);
+        Err(io::Error::from_raw_os_error(EMFILE))
+    }, || panic!("unexpected poll"), &ServerConfig::default(), &router, &stop,
+        ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO }, 1).unwrap();
+    assert_eq!(calls, 1);
 }
