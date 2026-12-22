@@ -996,7 +996,7 @@ def memory_summary(report):
         f"## Worker memory comparison: {report['status']}", "",
         f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']}", "",
         "Memory snapshots occur outside measured request time; the ready snapshot follows one health request.",
-        "Stack-containing VMAs are a sampled attribution, not exact stack or allocator usage. See per-sample coverage.", "",
+        "Stack-containing VMAs are a sampled attribution, not exact stack or allocator usage. Running/unreadable threads can be phase-dependent. Report each phase as a snapshot, not an attributed delta without a verified common cohort.", "",
         "| Wait ms | Clients | Workers | Passed | Req/s | P99 ms | Ready RSS MiB | Peak RSS MiB | Threads |",
         "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
@@ -1017,7 +1017,7 @@ def memory_summary(report):
     lines += ["", "### Post-workload attribution", "",
               "Medians where all passed samples have the metric; mappings are deduplicated and can include TLS.",
               "The quiet snapshot follows a one-second pause after the post-workload snapshot. It is not a trim intervention.",
-              "", "| Wait ms | Clients | Workers | After RSS MiB | Quiet RSS MiB | Matched thread pointers % (after) | Stack-containing VMA RSS MiB (after) | Stack-containing VMA virtual MiB (after) |",
+              "", "| Wait ms | Clients | Workers | After RSS MiB | Quiet RSS MiB | Minimum matched thread pointers % (after) | Stack-containing VMA RSS MiB (after) | Stack-containing VMA virtual MiB (after) |",
               "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for (delay, clients, workers), rows in cells.items():
         valid = [row for row in rows if row["status"] == "passed"]
@@ -1031,7 +1031,7 @@ def memory_summary(report):
         lines.append("| " + " | ".join(map(str, (delay, clients, workers,
             median([mib(memory_value(row, "after", "status", "VmRSS")) for row in valid]),
             median([mib(memory_value(row, "quiet", "status", "VmRSS")) for row in valid]),
-            median([coverage_ratio(row) for row in valid]) + "%" if valid and all(coverage_ratio(row) is not None for row in valid) else "n/a",
+            f"{min(coverage_ratio(row) for row in valid):.2f}%" if valid and all(coverage_ratio(row) is not None for row in valid) else "n/a",
             median([mib(memory_value(row, "after", "stack_mappings", "rss_bytes")) for row in valid]),
             median([mib(memory_value(row, "after", "stack_mappings", "size_bytes")) for row in valid])))) + " |")
     lines += ["", "See `memory-results.json` and the per-sample map snapshots. VmStk alone is not a measurement of every worker stack."]
