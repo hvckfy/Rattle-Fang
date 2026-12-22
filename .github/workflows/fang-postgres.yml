@@ -5,19 +5,21 @@ on:
     paths:
       - 'packages/fang-postgres/**'
       - '.github/workflows/fang-postgres.yml'
-      - 'src/lib.rt'
-      - 'src/app.rt'
+      - 'src/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
       - 'MODULE.bazel*'
-      - '.bazelversion'
+      - '.bazel*'
   push:
     branches: [master]
     paths:
       - 'packages/fang-postgres/**'
       - '.github/workflows/fang-postgres.yml'
-      - 'src/lib.rt'
-      - 'src/app.rt'
+      - 'src/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
       - 'MODULE.bazel*'
-      - '.bazelversion'
+      - '.bazel*'
   workflow_dispatch:
 
 permissions:
