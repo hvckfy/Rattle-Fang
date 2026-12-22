@@ -1,0 +1,62 @@
+# Optional Fang profiler
+
+This directory contains a standalone Linux process observer and a separate Rattle application-stage library. Neither is required by Fang or linked into ordinary Fang builds. The toolkit does not change listener, worker, parser or allocator behavior.
+
+## Observe an existing process
+
+Run on Linux as a user allowed to read the target's procfs records. The command does not start, signal, stop or modify the target. The output directory must not exist.
+
+```sh
+python3 tools/fang-prof/fang_prof.py --pid 1234 --seconds 3 --interval 0.25 --output profile
+```
+
+- `profile.json`: versioned data, timed snapshots, process identity, CPU ticks converted to seconds and percent of one logical CPU, thread counts, context switches, RSS and peak RSS, anonymous/file/shared RSS and proportional memory (PSS), when available.
+- `summary.md`: readable summary of the final memory snapshot, CPU and thread context-switch deltas, and optional perf support.
+
+CPU is accounted for the process only, not descendants, kernel socket memory, or the load generator. A zero tick delta is limited by the clock tick resolution. Each snapshot is a short sequence of reads, not an atomic kernel snapshot. Threads that start or retire between observations can make context-switch deltas incomplete; this is reported explicitly when observed. Unavailable fields have a null value and a reason. PID reuse is checked using process start ticks before and after each snapshot and immediately before perf attach and after collection. Perf values are discarded if the original identity is lost or unreadable; this observer cannot guarantee liveness outside a read.
+
+Mapping summaries contain only counts and virtual byte totals by anonymous, special, shared-memory or file/device category. They omit raw mapping addresses and paths; they are not per-mapping RSS, PSS or allocator accounting. `smaps_rollup` and Linux status values give process-wide resident information, and may be denied or absent. No request path, query, header, cookie, credential, body, command line or environment is collected.
+
+Duration is limited to 30 seconds; intervals must be at least 0.1 seconds. Process-file reads, thread enumeration, sample count and optional perf collection are bounded. Short-lived processes can end before the final sample; the report then records a partial measurement. Observation consumes CPU and may alter the workload.
+
+## Optional perf and compiler fidelity
+
+Add `--perf stat` to try task-clock, context switches, cycles and instructions, or `--perf flat` to try 49 Hz flat CPU-clock symbols. These modes are independent. If the installed perf, kernel, process identity or permissions prevent collection, the procfs observer still produces available measurements and perf is reported as unavailable. When some but not all requested counters are measured, the perf counter report is partial. No privilege elevation, kernel setting changes or proof changes are made. Raw perf data and logs are temporary; only bounded numeric counters or flat sanitized symbols are exported. The reported share is sampled CPU time, not an end-to-end stage duration.
+
+The [hosted fixture workflow](../../.github/workflows/profiler.yml) inspects ELF function symbols and the presence of debug and unwind sections on the exact proof-enabled O3 binary, records actual perf permission outcomes, and retains the results. Section presence does not establish correct source lines, inline frames or usable call stacks. Call stacks are deliberately not collected; source-level/inlining fidelity remains unverified. A missing or unresolved symbol is not evidence that a function used no CPU.
+
+## Explicit application-stage timing
+
+The separate Bazel module `fang_prof` exposes a `Meter` for one fixed application-defined stage. Allocate a fixed number of meters at setup, not one per request, URL, label or client. Begin and finish a span explicitly around the operation; finish also accepts a caller-supplied logical buffer byte count. Clock reads occur for every sixteenth call; counts and durations are aggregated under a lock with saturating integer counters. There is no sample log, per-request allocation, background thread or automatic global registration. Logical bytes count sampled successful spans, not heap usage.
+
+Use [fixture.rt](fixture.rt) as the exact consumer example. The fixture selects distinct baseline and instrumented callbacks during route registration, so the baseline takes no meter, sampling branch, lock or timing call on its request path. It times a fixed waiting handler, a CPU-intensive handler and a handler that constructs a bounded response buffer. Export aggregate totals after the server ends. Do not send raw user data or dynamically generated labels to a profile collector.
+
+Handler duration includes synchronous waiting in that operation, and buffer size is supplied by the code. Process CPU and elapsed handler time are distinct quantities. The standalone observer cannot infer internal stages from aggregate process counters.
+
+## Isolated core instrumentation
+
+For investigation of core request stages, [prepare_core.py](prepare_core.py) materializes a fresh copy from the exact Git checkout and injects fixed spans at checked source anchors. The source checkout is not modified and the ordinary Fang target does not contain these calls or counters. The generated copy requests dependency codegen interfaces for static counter initialization (`const_eval = True`) and must build with the same compiler and proofs; a missing or ambiguous anchor fails preparation rather than silently skipping a stage. Hosted CI executes root protocol and loopback tests on this copy before building the instrumented fixture.
+
+The spans measure elapsed duration for every sixteenth call to each fixed operation:
+
+| Stage | Measured scope |
+| --- | --- |
+| Head buffer | Parsing a buffered head fragment and cursor handling, excluding socket fill. Bytes are offered to the fragment, not necessarily consumed. |
+| Body read | Buffered request-body/framing work, including any body socket reads. |
+| Route lookup | Finding the best complete method/path match. |
+| Dispatch | Compiled routing and response policy, including middleware and handler spans. |
+| Pre/post middleware and contextual pre | Entered pre chains, individual posts and contextual pre callbacks. |
+| Handler | Application callback, including any synchronous waiting it performs. |
+| Serialize | Buffered response serialization; bytes are offered body bytes, not measured allocations. |
+| Socket fill/receive/body read/write | Input refill, nonblocking socket receive, direct fixed-body socket read and buffered response write, respectively. Direct-read bytes are offered capacity, not measured received bytes. |
+| Readiness and worker wait | Epoll report calls and worker wait/rest logic, not kernel scheduler attribution. |
+| Admission and slot claim | Server connection admission and slot lookup, not TCP handshake or listen-queue dwell. |
+| Body reservation | Request body-budget reservation calls and offered logical bytes, not allocator accounting. |
+
+These aggregates overlap, use different sampling tickets and include wall-clock waiting. Do not sum them into exclusive CPU time or extrapolate them to a per-request trace. They do not cover every stream/WebSocket operation, kernel waits, exact allocation sites, per-thread stack RSS or inlined compiler frames. The generated instrumentation deliberately shares no production code path when disabled.
+
+## Hosted verification
+
+The [profiler workflow](../../.github/workflows/profiler.yml) installs the pinned compiler on GitHub-hosted Ubuntu Linux. It tests parser bounds, uses the independent Bazel module to build the fixture with proofs enabled and O3, and executes the same validated request sequence for both baseline and instrumented callback arms, in rotated order. Three repetitions for each workload rotate baseline, application-meter and isolated-core-meter arms and report median throughput and P99 with no performance pass/fail threshold. CI checks the sampling ratio and guards against moving the head-fragment timing inside the byte loop on this fixed short-header fixture. The buffer workload validates a bounded 16 KiB POST body and a 64 KiB response, and all workloads validate the middleware response header. Separate external-observation arms capture procfs and optional perf. The fixed observation interval can contain idle time, so external profiles are not normalized per request or treated as pure handler timings.
+
+Inspect the `fang-prof-<attempt>` artifact for `comparison.json`, the compact human-readable `comparison.md` stage/workload tables, and the individual external `profile.json` and `summary.md` files. CPU, wait and buffer work are deliberately different workloads. Do not generalize a shared-runner comparison to production or claim that all internal stages have been attributed. The initial workflow must pass before these examples are described as hosted-verified.

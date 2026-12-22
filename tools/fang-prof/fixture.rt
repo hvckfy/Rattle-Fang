@@ -1,0 +1,109 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues, Response, Server, ServerConfig, Status};
+use fang_prof::Meter;
+use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn wait(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    thread::sleep(Duration::from_millis(20));
+    Response::text("wait")
+}
+
+fn cpu(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    // The returned value depends on the request target and every iteration.
+    let mut value = req.target().len() as u64;
+    for _ in 0..100_000 {
+        value = value.rotate_left(7).wrapping_mul(3).wrapping_add(1);
+    }
+    Response::new(Status::Ok, value.to_le_bytes().to_vec()).ok_or(ApplicationError::Internal)
+}
+
+fn buffer(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    if req.body().len() != 16384 { return Err(ApplicationError::BadRequest); }
+    Response::new(Status::Ok, vec![b'x'; 65536]).ok_or(ApplicationError::Internal)
+}
+
+fn before(_: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> { Ok(None) }
+
+fn after(_: &Request, _: &mut RequestValues, response: &mut Response) -> Result<(), ApplicationError> {
+    response.add_header(b"X-Profile-Fixture", b"yes").map_err(|_| ApplicationError::Internal)
+}
+
+fn report(name: &str, meter: &Meter) {
+    let v = meter.totals();
+    println!("STAGE {} {} {} {} {} {} {} {}", name, v.calls, v.selected,
+        v.measured, v.missing_clock, v.total_ns, v.max_ns, v.observed_bytes);
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let instrument = match args.next_bytes() {
+        None => false,
+        Some(arg) if arg == b"--instrument" => true,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }
+
+    let mut app = App::new();
+    app.layer(ContextLayer { pre: Some(before), post: Some(after) });
+    let meters = if instrument {
+        let wait_meter = Arc::new(Meter::new());
+        let cpu_meter = Arc::new(Meter::new());
+        let buffer_meter = Arc::new(Meter::new());
+        let meter = wait_meter.clone();
+        app.get(b"/wait", move |req, values| {
+            let start = meter.begin();
+            let result = wait(req, values);
+            meter.finish(start, 0);
+            result
+        })?;
+        let meter = cpu_meter.clone();
+        app.get(b"/cpu", move |req, values| {
+            let start = meter.begin();
+            let result = cpu(req, values);
+            meter.finish(start, 0);
+            result
+        })?;
+        let meter = buffer_meter.clone();
+        app.post(b"/buffer", move |req, values| {
+            let start = meter.begin();
+            let result = buffer(req, values);
+            meter.finish(start, if result.is_ok() { 65536 } else { 0 });
+            result
+        })?;
+        Some((wait_meter, cpu_meter, buffer_meter))
+    } else {
+        app.get(b"/wait", wait)?;
+        app.get(b"/cpu", cpu)?;
+        app.post(b"/buffer", buffer)?;
+        None
+    };
+    let router = app.into_router()?;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let limits = ConcurrentConfig { workers: 4, queue_capacity: 64, drain_timeout: Duration::ZERO };
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let mut input = [0u8; 1];
+            let result = io::stdin().read(&mut input);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, limits);
+        control.join().unwrap()?;
+        served
+    })?;
+    if let Some((wait_meter, cpu_meter, buffer_meter)) = meters {
+        report("wait_handler", &wait_meter);
+        report("cpu_handler", &cpu_meter);
+        report("response_buffer_handler", &buffer_meter);
+    }
+    Ok(())
+}

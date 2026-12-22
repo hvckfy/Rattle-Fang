@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+use crate::{Command, Config, Connection, Connector, Error, LocalConnector, LocalTransport, Reply, SessionOptions, Transport};
+use std::mem;
+use std::sync::Mutex;
+
+pub const MAX_POOL_CONNECTIONS: usize = 16;
+
+struct State<T: Transport> {
+    idle: Vec<Connection<T>>,
+    live: usize,
+    closed: bool,
+}
+
+/// A lazy, bounded pool. Acquisition never waits for a slot: the caller handles
+/// PoolExhausted as backpressure. A reserved slot includes an in-progress dial.
+/// The mutex is not held across socket I/O.
+pub struct ConnectionPool<T: Transport, C: Connector<T>> {
+    connector: C,
+    options: SessionOptions,
+    capacity: usize,
+    state: Mutex<State<T>>,
+}
+
+pub type Pool = ConnectionPool<LocalTransport, LocalConnector>;
+
+impl ConnectionPool<LocalTransport, LocalConnector> {
+    pub fn new(config: Config, capacity: usize) -> Result<Self, Error> {
+        Self::with_connector(config.connector, config.options, capacity)
+    }
+}
+
+impl<T: Transport, C: Connector<T>> ConnectionPool<T, C> {
+    pub fn with_connector(connector: C, options: SessionOptions, capacity: usize) -> Result<Self, Error> {
+        if capacity == 0 || capacity > MAX_POOL_CONNECTIONS {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self {
+            connector, options, capacity,
+            state: Mutex::new(State { idle: Vec::new(), live: 0, closed: false }),
+        })
+    }
+
+    pub fn acquire(&self) -> Result<ConnectionLease<'_, T, C>, Error> {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return Err(Error::Closed);
+            }
+            if let Some(client) = state.idle.pop() {
+                return Ok(ConnectionLease { pool: self, client: Some(client) });
+            }
+            if state.live >= self.capacity {
+                return Err(Error::PoolExhausted);
+            }
+            state.live += 1;
+        }
+        let client = match Connection::<T>::connect_via(&self.connector, &self.options) {
+            Ok(client) => client,
+            Err(error) => {
+                self.state.lock().unwrap().live -= 1;
+                return Err(error);
+            }
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                state.live -= 1;
+                return Err(Error::Closed);
+            }
+        }
+        Ok(ConnectionLease { pool: self, client: Some(client) })
+    }
+
+    /// Reject new leases and close every idle socket. Outstanding leases can
+    /// finish their operations; their connections are dropped on return.
+    pub fn close(&self) {
+        let idle = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            let idle = mem::take(&mut state.idle);
+            state.live -= idle.len();
+            idle
+        };
+        drop(idle);
+    }
+}
+
+/// A connection slot returned automatically when the lease goes out of scope.
+pub struct ConnectionLease<'a, T: Transport, C: Connector<T>> {
+    pool: &'a ConnectionPool<T, C>,
+    client: Option<Connection<T>>,
+}
+
+pub type Lease<'a> = ConnectionLease<'a, LocalTransport, LocalConnector>;
+
+impl<T: Transport, C: Connector<T>> ConnectionLease<'_, T, C> {
+    pub fn execute(&mut self, command: Command<'_>) -> Result<Reply, Error> {
+        match &mut self.client {
+            Some(client) => client.execute(command),
+            None => Err(Error::Closed),
+        }
+    }
+
+    pub fn pipeline(&mut self, commands: &[Command<'_>]) -> Result<Vec<Reply>, Error> {
+        match &mut self.client {
+            Some(client) => client.pipeline(commands),
+            None => Err(Error::Closed),
+        }
+    }
+
+    /// Mark the connection unusable, for example when the application cancels
+    /// a sequence of operations. The slot is released on drop.
+    pub fn discard(&mut self) {
+        if let Some(client) = &mut self.client {
+            client.close();
+        }
+    }
+}
+
+impl<T: Transport, C: Connector<T>> Drop for ConnectionLease<'_, T, C> {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            {
+                let mut state = self.pool.state.lock().unwrap();
+                if !state.closed && client.is_open() {
+                    state.idle.push(client);
+                    return;
+                }
+                state.live -= 1;
+            }
+            drop(client);
+        }
+    }
+}
