@@ -11,6 +11,7 @@ mod cors;
 mod html;
 mod http2_frame;
 mod http2_state;
+mod http2_session;
 mod input_error;
 mod hpack;
 mod hpack_integer;

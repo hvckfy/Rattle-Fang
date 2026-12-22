@@ -301,6 +301,11 @@ pub(super) struct EncodedResponse {
 }
 
 impl EncodedResponse {
+    /// A fixed, bodyless internal rejection already encoded by the session.
+    pub(super) fn fixed_internal(field_block: Vec<u8>) -> Self {
+        Self { field_block, body: Vec::new(), trailers_allowed: false }
+    }
+
     pub(super) fn allows_trailers(&self) -> bool { self.trailers_allowed }
 }
 
