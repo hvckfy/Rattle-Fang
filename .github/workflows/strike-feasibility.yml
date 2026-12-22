@@ -1,0 +1,68 @@
+name: Strike proof-enabled feasibility
+
+on:
+  pull_request:
+    paths:
+      - 'benchmarks/strike/**'
+      - '.github/workflows/strike-feasibility.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Native proof-enabled Strike fixture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact Fang checkout
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: leofilllium/strike
+          ref: 1134bf2051928e75654ba325135c4c8cea69fc50
+          path: benchmarks/strike/upstream
+          persist-credentials: false
+      - name: Verify pinned unmodified Strike source
+        working-directory: benchmarks/strike/upstream
+        run: |
+          test "$(git rev-parse HEAD)" = 1134bf2051928e75654ba325135c4c8cea69fc50
+          test -z "$(git status --porcelain)"
+          git rev-parse HEAD^{tree}
+          git archive --format=tar HEAD | sha256sum
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Attempt proof-enabled native O3 Strike build
+        working-directory: benchmarks/strike
+        run: |
+          test "$(uname -m)" = x86_64
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:strike_server
+      - name: Verify actual listener, framing and reuse
+        working-directory: benchmarks/strike
+        run: python3 -I smoke.py bazel-bin/strike_server

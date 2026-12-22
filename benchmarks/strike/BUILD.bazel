@@ -1,0 +1,40 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+# The separate pinned checkout is unmodified. Keep the upstream crate graph
+# while using the same native proof-enabled toolchain as Fang.
+rattle_library(
+    name = "strike_crypto",
+    root = "upstream/crypto/src/lib.rt",
+    srcs = glob(["upstream/crypto/src/**"]),
+    deps = ["@rattle//library/std"],
+)
+
+rattle_library(
+    name = "strike_json",
+    root = "upstream/json/src/lib.rt",
+    srcs = glob(["upstream/json/src/**"]),
+    deps = ["@rattle//library/std"],
+)
+
+rattle_library(
+    name = "strike_pg",
+    root = "upstream/postgres/src/lib.rt",
+    srcs = glob(["upstream/postgres/src/**"]),
+    deps = [":strike_crypto", ":strike_json", "@rattle//library/std"],
+)
+
+rattle_library(
+    name = "strike",
+    root = "upstream/strike/src/lib.rt",
+    srcs = glob(["upstream/strike/src/**"]),
+    deps = [":strike_crypto", ":strike_json", ":strike_pg", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "strike_server",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    deps = [":strike", "@rattle//library/std"],
+    o3 = True,
+    fallback = False,
+)
