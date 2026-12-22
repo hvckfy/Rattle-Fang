@@ -1,0 +1,25 @@
+#![dialect(Rust)]
+
+use fang_nats::{Client, Credentials, Error, Options};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn options(token: &[u8]) -> Options {
+    Options::new(Duration::from_secs(3)).unwrap().with_credentials(Credentials::token(token).unwrap())
+}
+
+fn main() {
+    let token = std::env::var_bytes(b"FANG_NATS_TEST_TOKEN").expect("missing fixture token");
+    let address: SocketAddr = "127.0.0.1:14222".parse().unwrap();
+    match Client::connect(address, &options(b"wrong-fixture-token")) {
+        Err(error) => assert_eq!(error, Error::Authentication),
+        Ok(_) => panic!("Fixture accepted wrong token"),
+    }
+    let mut client = Client::connect(address, &options(token)).unwrap();
+    let subscription = client.subscribe(b"token.sample", None).unwrap();
+    client.publish(b"token.sample", None, b"token-ok").unwrap();
+    client.flush().unwrap();
+    assert_eq!(client.receive(subscription).unwrap().payload.as_slice(), b"token-ok");
+    client.unsubscribe(subscription).unwrap();
+    println!("authenticated token NATS integration passed");
+}

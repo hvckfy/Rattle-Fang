@@ -22,7 +22,7 @@ let message = client.receive(subscription)?;
 client.unsubscribe(subscription)?;
 ```
 
-Supply credential bytes through the application's secret management. See the [real backend integration](tests/backend.rt) for executable examples of independent publisher/subscriber connections, queue group, request/reply, and explicit reconnect. Use a fresh unique reply subject for each request; raw NATS subjects do not authenticate the publisher. Subscription tokens belong only to the client that returned them.
+Supply credential bytes through the application's secret management. See the [real backend integration](tests/backend.rt) for executable examples of independent publisher/subscriber connections, queue group, request/reply, and explicit reconnect. Use a fresh unique reply subject for each request; raw NATS subjects do not authenticate the publisher. Subscription tokens are bound to a non-reused connection identity within the process. A token from another client or a previously closed session is rejected even when the numeric wire SID matches.
 
 ## Semantics
 
@@ -37,7 +37,7 @@ Each operation uses an absolute monotonic deadline from 1 ns to 60 s; connect in
 - INFO metadata parser: at most 16 object/array levels, 1024 values; duplicate recognized keys and escaped top-level keys are rejected.
 - At most 32 subscriptions, 64 queued messages, and 4 MiB of queued subject/reply/header/payload bytes. Object overhead and one incoming transient frame are additional. A full queue closes the connection and returns explicit backpressure rather than allowing unbounded growth or silently dropping data.
 
-The hosted checks use the proof-enabled compiler's Rust dialect for memory safety, not a functional correctness proof of the NATS protocol. The hosted fixture starts a digest-pinned NATS 2.14.11 server with JetStream enabled and exercises Core NATS; no real user credentials or external services are used. At this development stage, wider server compatibility and JetStream behavior are not claimed.
+The hosted checks use the proof-enabled compiler's Rust dialect for memory safety, not a functional correctness proof of the NATS protocol. The hosted fixture starts a digest-pinned NATS 2.14.11 server with JetStream enabled and exercises Core NATS with independent username/password and token authentication fixtures; no real user credentials or external services are used. At this development stage, wider server compatibility and JetStream behavior are not claimed.
 
 The official [NATS client protocol](https://docs.nats.io/reference/protocols/client) and [JetStream API](https://docs.nats.io/reference/jetstream/api/) are the protocol references. The maintained [official Rust client](https://github.com/nats-io/nats.rs) targets Rust and has not been verified as a Rattle-compatible, proof-enabled module. No maintained Rattle-compatible NATS package was identified in the community registry. This package implements the wire protocol independently; it imports no existing client code.
 
