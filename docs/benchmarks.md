@@ -219,6 +219,8 @@ These are medians, not fixed-throughput comparisons. Ready RSS for 1,024 workers
 
 In the [matched regression run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51078542982/attempts/3) (AMD EPYC 7763, `a0c1b3e` against `7dde604`, same 64 workers, backlog and workload), all 384 samples passed with 25,165,824 measured requests and zero errors. Across 16 cells, geometric mean of paired median changes was −0.21% throughput, −0.10% P99, +0.14% server CPU/request, +0.35% peak RSS; the per-cell paired medians ranged from −0.89% to +0.29% throughput and −4.05% to +3.71% P99. The shared runner does not isolate client scheduling, and these results precede later master changes. Use the same-head hosted comparison for current release decisions. See #192 and #241 for CPU-affinity isolation, #238 for asynchronous waiting comparison.
 
+A [second matched regression](https://github.com/hvckfy/Rattle-Fang/actions/runs/51088449209) on AMD EPYC 9V74 at `7cbea91` versus `421a8d2` passed all 384 samples and 25,165,824 measured requests with zero errors. Geometric mean paired median changes were +0.09% throughput, +0.56% P99, −0.52% CPU/request, +0.33% peak RSS. The per-cell paired medians ranged −2.04% to +1.93% throughput and −4.08% to +8.68% P99. The largest P99 increase was plaintext keep-alive at 256 clients, with individual paired changes from −19.72% to +14.78%; the earlier EPYC 7763 run showed +1.6% median in that cell. This single-cell result is variable, not evidence that the maximum itself adds a systematic fixed-path cost. The head leaves the default worker count and worker loop unchanged; the evidence is specific to the measured runners and configurations.
+
 
 ### Held event stream matrix
 
