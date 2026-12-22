@@ -232,3 +232,12 @@ program_test(
     interpret = False,
     loopback = True,
 )
+
+program_test(
+    name = "trusted_proxy_example",
+    root = "trusted_proxy_example.rt",
+    srcs = ["trusted_proxy_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)

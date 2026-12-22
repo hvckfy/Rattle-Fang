@@ -19,6 +19,7 @@ mod server;
 mod stream;
 #[cfg(test)]
 mod stream_tests;
+mod trusted_proxies;
 
 pub use crate::app::App;
 pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
@@ -33,6 +34,7 @@ pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
 pub use crate::server::{ConcurrentConfig, Server, ServerConfig};
 pub use crate::stream::StreamWriter;
+pub use crate::trusted_proxies::TrustedProxies;
 
 use crate::protocol::{Head, Progress};
 use std::io::{self, Read, Write};
@@ -196,7 +198,7 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
         || may_dispatch())?;
     remaining(start, config.read_timeout, config.idle_timeout)?;
     if !may_dispatch() { return None; }
-    if let Progress::Complete(_, request) = &mut decision { request.peer = peer; }
+    if let Progress::Complete(_, request) = &mut decision { request.set_peer(peer); }
     match response_wire(decision, service, config.response_body_limit, || below_cap && may_continue())? {
         Wire::Buffered(wire, next) => {
             let write_start = Instant::try_now().ok()?;

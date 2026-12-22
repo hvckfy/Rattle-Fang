@@ -1,5 +1,5 @@
 use crate::{ApplicationError, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ReferrerPolicy, Request, RequestError,
-    RequestValues, Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig};
+    RequestValues, Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig, TrustedProxies};
 use std::io;
 use std::net::ToSocketAddrs;
 use std::sync::atomic::AtomicBool;
@@ -83,6 +83,9 @@ impl App {
 
     /// Replace the compiled router's CORS policy; see `RouterBuilder::enable_cors`.
     pub fn enable_cors(&mut self, policy: Cors) { self.builder.enable_cors(policy); }
+
+    /// Replace the proxies whose X-Forwarded-For is believed; see `RouterBuilder::trust_proxies`.
+    pub fn trust_proxies(&mut self, policy: TrustedProxies) { self.builder.trust_proxies(policy); }
 
     /// Compile without binding; use the result with a separately configured Server.
     pub fn into_router(self) -> io::Result<Router> { self.builder.build().map_err(invalid_route) }
