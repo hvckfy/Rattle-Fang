@@ -88,4 +88,14 @@ jobs:
           timeout 1s bash -c '</dev/tcp/127.0.0.1/14222'
           docker exec fang-nats-fixture nats-server --version | tee backend-version.log
           grep -Fx 'nats-server: v2.14.11' backend-version.log
+          python3 - <<'PY'
+          import json, socket
+          with socket.create_connection(("127.0.0.1", 14222), timeout=3) as sock:
+              sock.settimeout(3)
+              line = sock.makefile("rb").readline(16385)
+              assert line.startswith(b"INFO ") and line.endswith(b"\r\n")
+              info = json.loads(line[5:])
+              assert info["max_payload"] == 65536 and info.get("auth_required")
+              print("Independent fixture INFO verified, trailing spaces:", len(line[:-2])-len(line[:-2].rstrip()))
+          PY
           timeout 60s bazel-bin/backend_integration

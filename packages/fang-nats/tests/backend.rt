@@ -12,7 +12,10 @@ fn main() {
     let password = std::env::var_bytes(b"FANG_NATS_TEST_PASSWORD").expect("missing fixture password");
     let address: SocketAddr = "127.0.0.1:14222".parse().unwrap();
     let opts = options(password, Duration::from_secs(3));
-    assert!(matches!(Client::connect(address, &options(b"wrong-fixture-password", Duration::from_secs(3))), Err(Error::Authentication)));
+    match Client::connect(address, &options(b"wrong-fixture-password", Duration::from_secs(3))) {
+        Err(error) => assert_eq!(error, Error::Authentication),
+        Ok(_) => panic!("Fixture accepted wrong credentials"),
+    }
     assert!(Client::connect(address, &Options::new(Duration::from_secs(3)).unwrap()).is_err());
     let mut publisher = Client::connect(address, &opts).unwrap();
     let mut subscriber = Client::connect(address, &opts).unwrap();
