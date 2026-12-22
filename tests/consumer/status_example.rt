@@ -1,0 +1,107 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, Redirect, Request, RequestValues, Response, Router, Status};
+use std::io;
+
+// `head` ends before the length; GET adds the length and body, and HEAD omits both.
+fn check(router: &Router, method: &[u8], path: &[u8], head: &[u8], body: &[u8]) {
+    let mut input = method.to_vec();
+    input.push(b' ');
+    input.extend_from_slice(path);
+    input.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\n\r\n");
+    let mut expected = b"HTTP/1.1 ".to_vec();
+    expected.extend_from_slice(head);
+    if method != b"HEAD" {
+        expected.extend_from_slice(b"Content-Length: ");
+        expected.extend_from_slice(body.len().to_string().as_bytes());
+        expected.extend_from_slice(b"\r\n");
+    }
+    expected.extend_from_slice(b"\r\n");
+    if method != b"HEAD" { expected.extend_from_slice(body); }
+    assert_eq!(exchange(router, &input).unwrap(), expected);
+}
+
+fn redirect(status: Redirect, location: &[u8]) -> Result<Response, ApplicationError> {
+    Response::redirect_with(status, location).ok_or(ApplicationError::Internal)
+}
+
+fn gone(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::html(Status::Gone, b"<p>Removed</p>".to_vec())
+}
+
+// 418 is not accepted, so the handler falls back to 404.
+fn teapot(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::binary(Status::from_code(418).unwrap_or(Status::NotFound), b"image/png", vec![1])
+}
+
+fn locked(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let status = Status::from_code(423).ok_or(ApplicationError::Internal)?;
+    Response::binary(status, b"application/octet-stream", vec![0, 255])
+}
+
+fn upstream(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::new(Status::BadGateway, b"upstream failed\n".to_vec()).ok_or(ApplicationError::Internal)
+}
+
+fn cached(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let fresh = req.header_values(b"If-None-Match").iter().any(|value| *value == b"\"v1\"");
+    let status = if fresh { Status::NotModified } else { Status::Ok };
+    let body = if fresh { Vec::new() } else { b"v1\n".to_vec() };
+    let mut response = Response::new(status, body).ok_or(ApplicationError::Internal)?;
+    response.add_header(b"ETag", b"\"v1\"").map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
+fn moved(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    redirect(Redirect::MovedPermanently, b"/new")
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    let readable: [(&[u8], fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError>); 6] = [
+        (b"/gone", gone), (b"/teapot", teapot), (b"/locked", locked), (b"/upstream", upstream), (b"/cached", cached),
+        (b"/old", moved),
+    ];
+    for (path, handler) in readable {
+        app.get(path, handler)?;
+        app.head(path, handler)?;
+    }
+    app.post(b"/form", |_, _| Response::new(Status::ResetContent, Vec::new()).ok_or(ApplicationError::Internal))?;
+    app.post(b"/orders", |_, _| redirect(Redirect::SeeOther, b"/orders/7"))?;
+    app.post(b"/upload", |_, _| redirect(Redirect::TemporaryRedirect, b"/upload/v2?part=1"))?;
+    app.post(b"/api", |_, _| redirect(Redirect::PermanentRedirect, b"/api/v2/"))?;
+    let router = app.into_router()?;
+
+    let methods: [&[u8]; 2] = [b"GET", b"HEAD"];
+    for method in methods {
+        check(&router, method, b"/gone",
+            b"410 Gone\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\n",
+            b"<p>Removed</p>");
+        check(&router, method, b"/teapot",
+            b"404 Not Found\r\nConnection: close\r\nContent-Type: image/png\r\n", b"\x01");
+        check(&router, method, b"/locked",
+            b"423 Locked\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n",
+            b"\x00\xff");
+        check(&router, method, b"/upstream", b"502 Bad Gateway\r\nConnection: close\r\n",
+            b"upstream failed\n");
+        check(&router, method, b"/cached", b"200 OK\r\nConnection: close\r\nETag: \"v1\"\r\n", b"v1\n");
+        check(&router, method, b"/old",
+            b"301 Moved Permanently\r\nConnection: close\r\nLocation: /new\r\n", b"");
+    }
+    let not_modified = b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"v1\"\r\n\r\n";
+    assert_eq!(exchange(&router, b"GET /cached HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"v1\"\r\n\r\n").unwrap(),
+        not_modified.to_vec());
+    assert_eq!(exchange(&router, b"HEAD /cached HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"v1\"\r\n\r\n").unwrap(),
+        not_modified.to_vec());
+    check(&router, b"POST", b"/form", b"205 Reset Content\r\nConnection: close\r\n", b"");
+    check(&router, b"POST", b"/orders",
+        b"303 See Other\r\nConnection: close\r\nLocation: /orders/7\r\n", b"");
+    check(&router, b"POST", b"/upload",
+        b"307 Temporary Redirect\r\nConnection: close\r\nLocation: /upload/v2?part=1\r\n", b"");
+    check(&router, b"POST", b"/api",
+        b"308 Permanent Redirect\r\nConnection: close\r\nLocation: /api/v2/\r\n", b"");
+    assert!(Response::redirect_with(Redirect::SeeOther, b"https://example.com/").is_none());
+    assert!(Response::new(Status::NotModified, b"x".to_vec()).is_none());
+    assert!(Status::from_code(405).is_none());
+    Ok(())
+}
