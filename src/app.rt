@@ -1,4 +1,4 @@
-use crate::{ApplicationError, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ReferrerPolicy, Request, RequestError,
+use crate::{ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ReferrerPolicy, Request, RequestError,
     RequestValues, Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig, TrustedProxies};
 use std::io;
 use std::net::ToSocketAddrs;
@@ -27,6 +27,20 @@ impl App {
     pub fn route_in<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8], handler: F) -> io::Result<()>
     where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
         self.builder.add_group_pattern_with_context(group, method, pattern, handler, &[]).map_err(invalid_route)
+    }
+
+    /// Register a handler that reads the request body in parts. It starts after the head, and
+    /// `Request::body()` is empty. `limits` replace the body limit and read timeout of the server.
+    pub fn route_with_reader<F>(&mut self, method: &[u8], pattern: &[u8], limits: BodyLimits, handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.builder.add_pattern_with_reader(method, pattern, limits, handler).map_err(invalid_route)
+    }
+
+    /// Register such a handler beneath an existing group, including its inherited middleware.
+    pub fn route_with_reader_in<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8], limits: BodyLimits,
+        handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.builder.add_group_pattern_with_reader(group, method, pattern, limits, handler).map_err(invalid_route)
     }
 
     pub fn get<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>

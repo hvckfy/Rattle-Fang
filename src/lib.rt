@@ -2,6 +2,7 @@
 
 mod app;
 mod body_budget;
+mod body_reader;
 mod buffered_body;
 mod chunk_size;
 mod content_length;
@@ -24,6 +25,7 @@ mod trusted_proxies;
 mod websocket;
 
 pub use crate::app::App;
+pub use crate::body_reader::{BodyError, BodyLimits, BodyReader};
 pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
 pub use crate::cors::Cors;
 pub use crate::html::escape_html_text;
@@ -49,6 +51,8 @@ use std::time::{Duration, Instant};
 const BODY_LIMIT: usize = 65536;
 /// Largest body cap that a server accepts.
 const MAX_BODY_LIMIT: usize = 67108864;
+/// Largest body that a handler can read in parts, and the bound of a declared length.
+const MAX_STREAM_LIMIT: usize = 1099511627776;
 const CLOSE_DRAIN_BYTES: usize = 65536;
 const CLOSE_DRAIN_MILLIS: u64 = 100;
 
@@ -94,15 +98,9 @@ impl Input {
 }
 
 // Bytes in next..end belong to this connection, not necessarily this message.
-#[cfg(test)]
-fn read_request<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, routed: bool,
-    config: &ServerConfig, held: &mut Reservation, may_read: F) -> Option<Progress> {
-    read_request_mode(stream, input, start, routed, config, held, may_read, false)
-}
-
-fn read_request_mode<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, routed: bool,
-    config: &ServerConfig, held: &mut Reservation, may_read: F, allow_upgrade: bool) -> Option<Progress> {
-    let mut head = Head::new(routed, config.request_body_limit);
+fn read_head<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, routed: bool,
+    config: &ServerConfig, may_read: F, allow_upgrade: bool) -> Option<(Head, Progress)> {
+    let mut head = Head::new(routed);
     if allow_upgrade { head.enable_upgrade(); }
     loop {
         input.ready(stream, start, config, &may_read)?;
@@ -111,34 +109,48 @@ fn read_request_mode<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
             input.next += 1;
             match head.push(byte) {
                 Progress::More => (),
-                Progress::Complete(version, mut request) => {
-                    if head.chunked() {
-                        return read_chunks(stream, input, start, config, held, &may_read, version, request);
-                    }
-                    let length = head.length();
-                    // Refuse now rather than after the client has sent a part.
-                    if !held.hold(length) { return Some(Progress::Busy(request.method() == b"HEAD")); }
-                    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next,
-                        input.end, &mut request.body)?;
-                    while offset < length {
-                        if !may_read() { return None; }
-                        if offset == request.body.len() { request.body.resize(length.min(2 * offset), 0); }
-                        stream.set_read_timeout(Some(remaining(start, config.read_timeout, config.idle_timeout)?)).ok()?;
-                        let count = stream.read(&mut request.body[offset..]).ok()?;
-                        if count == 0 { return None; }
-                        offset += count;
-                    }
-                    return Some(Progress::Complete(version, request));
-                }
-                decision => return Some(decision),
+                decision => return Some((head, decision)),
             }
         }
     }
 }
 
+/// Complete a request with its whole body. Other decisions stay as they are.
+fn read_body<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, config: &ServerConfig,
+    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {
+    let (version, mut request) = match decision {
+        Progress::Complete(version, request) => (version, request),
+        decision => return Some(decision),
+    };
+    if head.chunked() { return read_chunks(stream, input, start, config, held, &may_read, version, request); }
+    if !head.reserve(&mut request, config.request_body_limit) {
+        return Some(Progress::TooLarge(request.method() == b"HEAD"));
+    }
+    let length = head.length();
+    // Refuse now rather than after the client has sent a part.
+    if !held.hold(length) { return Some(Progress::Busy(request.method() == b"HEAD")); }
+    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;
+    while offset < length {
+        if !may_read() { return None; }
+        if offset == request.body.len() { request.body.resize(length.min(2 * offset), 0); }
+        stream.set_read_timeout(Some(remaining(start, config.read_timeout, config.idle_timeout)?)).ok()?;
+        let count = stream.read(&mut request.body[offset..]).ok()?;
+        if count == 0 { return None; }
+        offset += count;
+    }
+    Some(Progress::Complete(version, request))
+}
+
+/// Read one request with its whole body.
+#[cfg(test)]
+fn read_request(stream: &mut TcpStream, input: &mut Input, start: Instant, config: &ServerConfig) -> Option<Progress> {
+    let (head, decision) = read_head(stream, input, start, true, config, || true, false)?;
+    read_body(stream, input, start, config, &mut Reservation::new(None), || true, &head, decision)
+}
+
 fn read_chunks<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, config: &ServerConfig,
     held: &mut Reservation, may_read: &F, version: protocol::Version, mut request: Request) -> Option<Progress> {
-    let mut chunks = protocol::Chunks::new();
+    let mut chunks = protocol::Chunks::new(config.request_body_limit);
     loop {
         input.ready(stream, start, config, may_read)?;
         while input.next < input.end {
@@ -226,14 +238,32 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         }
         start = Instant::try_now().ok()?;
     }
-    let mut held = Reservation::new(budget);
     let websocket = allow_upgrade && matches!(service, Service::Compiled(router) if router.websocket_enabled());
-    let mut decision = read_request_mode(stream, input, start, !matches!(service, Service::Fixed), config, &mut held,
+    let (head, mut decision) = read_head(stream, input, start, !matches!(service, Service::Fixed), config,
         || may_dispatch(), websocket)?;
+    let limits = match (&decision, service) {
+        (Progress::Complete(_, request), Service::Compiled(router)) if head.has_body() => router.body_limits(request),
+        _ => None,
+    };
+    let mut held = Reservation::new(budget);
+    if limits.is_none() {
+        decision = read_body(stream, input, start, config, &mut held, || may_dispatch(), &head, decision)?;
+    }
     remaining(start, config.read_timeout, config.idle_timeout)?;
     if !may_dispatch() { return None; }
     if let Progress::Complete(_, request) = &mut decision { request.set_peer(peer); }
-    let wire = response_wire(decision, service, config.response_body_limit, || below_cap && may_continue())?;
+    let mut body = match limits {
+        Some(limits) if head.length() > limits.bytes => {
+            let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
+            decision = Progress::TooLarge(is_head);
+            BodyReader::memory(&[])
+        }
+        // The handler has started, so a stop no longer ends this request. Its own limits do.
+        Some(limits) => BodyReader::wire(stream, input, &head, limits, config.idle_timeout)?,
+        None => BodyReader::memory(&[]),
+    };
+    let wire = response_wire(decision, service, config.response_body_limit, &mut body, || below_cap && may_continue())?;
+    drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
     match wire {
@@ -261,17 +291,27 @@ enum Wire {
 }
 
 fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
-    may_reuse: F) -> Option<Wire> {
+    body: &mut BodyReader, may_reuse: F) -> Option<Wire> {
     use crate::routing::Outcome;
     let mut next = Next::StagedClose;
     let wire = match decision {
         Progress::Complete(version, mut request) => {
-            if request.is_last() { next = Next::Close; }
             let result = match service {
                 Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, response_body_limit).map(Outcome::Normal)),
-                Service::Compiled(router) => Some(router.dispatch(&mut request, response_body_limit)),
+                Service::Compiled(router) => Some(router.dispatch(&mut request, body, response_body_limit)),
                 Service::Fixed => None,
             };
+            // The handler may have started its answer before the body turned out to be bad.
+            if let Some(error) = body.failure() {
+                let is_head = request.method() == b"HEAD";
+                let wire = match error {
+                    BodyError::Malformed => protocol::bad_request(is_head),
+                    BodyError::TooLarge => protocol::too_large(is_head),
+                    BodyError::Interrupted => None,
+                }?;
+                return Some(Wire::Buffered(wire, next));
+            }
+            if request.is_last() && body.has_ended() { next = Next::Close; }
             match result {
                 None => protocol::response(Some(version)),
                 Some(Ok(outcome)) => {
@@ -309,7 +349,7 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
                             return Some(Wire::Stream(head, is_head, producer));
                         }
                     } else {
-                        let reuse = normal && may_reuse() && request.permits_reuse(version);
+                        let reuse = normal && body.has_ended() && may_reuse() && request.permits_reuse(version);
                         if reuse { next = Next::Request; }
                         protocol::handler_response(version, &response, request.method(), reuse)
                     }
@@ -596,18 +636,15 @@ fn check_pipeline_splits(first: &[u8], first_body: &[u8], second: &[u8], second_
         client.write_all(&pipeline[split..]).unwrap();
         drop(client);
         let start = Instant::try_now().unwrap();
-        let Some(Progress::Complete(_, one)) = read_request(&mut stream, &mut input, start, true, &config,
-            &mut Reservation::new(None), || true)
+        let Some(Progress::Complete(_, one)) = read_request(&mut stream, &mut input, start, &config)
             else { panic!("missing first request") };
         assert_eq!(one.target(), b"/one");
         assert_eq!(one.body(), first_body);
-        let Some(Progress::Complete(_, two)) = read_request(&mut stream, &mut input, start, true, &config,
-            &mut Reservation::new(None), || true)
+        let Some(Progress::Complete(_, two)) = read_request(&mut stream, &mut input, start, &config)
             else { panic!("missing second request") };
         assert_eq!(two.target(), b"/two");
         assert_eq!(two.body(), second_body);
-        assert!(read_request(&mut stream, &mut input, start, true, &config,
-            &mut Reservation::new(None), || true).is_none());
+        assert!(read_request(&mut stream, &mut input, start, &config).is_none());
     }
 }
 
@@ -915,30 +952,43 @@ pub fn serve_one_with_router(listener: &TcpListener, router: &Router) -> io::Res
 }
 
 pub mod testing {
-    use crate::{chunk_rejection, protocol::Chunks, response_wire, Head, Progress, Router, Service, Wire, BODY_LIMIT};
+    use crate::{chunk_rejection, protocol::Chunks, response_wire, BodyReader, Head, Progress, Router, Service, Wire, BODY_LIMIT};
+    use std::mem;
 
     /// Run one close-framed exchange against a compiled router without opening a socket.
     /// Incomplete input, serialization failure, or a required streaming body yields None;
     /// parser rejections yield wire bytes. Stream producers are never invoked.
     /// Request and response bodies are limited to 65,536 bytes. Bytes after the first message
-    /// are ignored. The request has no peer address. Handler panics abort the process.
+    /// are ignored. A handler that reads in parts gets a body that is already complete.
+    /// The request has no peer address. Handler panics abort the process.
     pub fn exchange(router: &Router, bytes: &[u8]) -> Option<Vec<u8>> {
-        let decision = first_request(bytes)?;
-        match response_wire(decision, &Service::Compiled(router), BODY_LIMIT, || false)? {
+        let mut decision = first_request(bytes)?;
+        let mut complete = Vec::new();
+        if let Progress::Complete(_, request) = &mut decision {
+            if let Some(limits) = router.body_limits(request) {
+                complete = mem::take(&mut request.body);
+                if complete.len() > limits.bytes { decision = Progress::TooLarge(request.method() == b"HEAD"); }
+            }
+        }
+        let mut body = BodyReader::memory(&complete);
+        match response_wire(decision, &Service::Compiled(router), BODY_LIMIT, &mut body, || false)? {
             Wire::Buffered(wire, _) | Wire::Stream(wire, true, _) => Some(wire),
             Wire::Stream(_, false, _) | Wire::Upgrade(_, _) => None,
         }
     }
 
     fn first_request(bytes: &[u8]) -> Option<Progress> {
-        let mut head = Head::new(true, BODY_LIMIT);
+        let mut head = Head::new(true);
         for (index, &byte) in bytes.iter().enumerate() {
             match head.push(byte) {
                 Progress::More => (),
                 Progress::Complete(version, mut request) => {
+                    if !head.reserve(&mut request, BODY_LIMIT) {
+                        return Some(Progress::TooLarge(request.method() == b"HEAD"));
+                    }
                     let rest = &bytes[index + 1..];
                     if head.chunked() {
-                        let mut chunks = Chunks::new();
+                        let mut chunks = Chunks::new(BODY_LIMIT);
                         for &byte in rest {
                             match chunks.push(byte, &mut request.body, BODY_LIMIT) {
                                 Ok(false) => (),

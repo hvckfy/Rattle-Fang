@@ -1,6 +1,6 @@
 use crate::cors::{self, Cors};
 use crate::protocol::{self, Request, Response, Status};
-use crate::{ApplicationError, ReferrerPolicy, RequestValues, TrustedProxies};
+use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// An application failure label. Fang never serializes this label.
@@ -59,10 +59,12 @@ fn append_layers(steps: &mut Vec<Step>, layers: &[ContextLayer]) {
 
 type LegacyHandler = fn(&Request) -> Result<Response, RequestError>;
 type OwnedHandler = Box<dyn Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static>;
+type ReadingHandler = Box<dyn Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static>;
 
 enum Handler {
     Legacy(LegacyHandler),
     Context(OwnedHandler, Vec<ContextMiddleware>),
+    Reading(ReadingHandler, BodyLimits),
 }
 
 /// An exact method-and-path route with a synchronous handler.
@@ -125,13 +127,13 @@ fn invoke_uncapped(chain: &[Middleware], handler: &Handler, request: &Request) -
     for &callback in chain {
         if let Some(response) = callback(request).map_err(|_| ApplicationError::Internal)? { return Ok(response); }
     }
-    call_handler(handler, request, &mut RequestValues::new()).map_err(|e| match e {
+    call_handler(handler, request, &mut RequestValues::new(), &mut BodyReader::memory(&[])).map_err(|e| match e {
         ErrorClass::Legacy => ApplicationError::Internal,
         ErrorClass::Typed(error) => error,
     })
 }
 
-fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues) -> Result<Response, ErrorClass> {
+fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues, body: &mut BodyReader) -> Result<Response, ErrorClass> {
     match handler {
         Handler::Legacy(f) => f(request).map_err(|_| ErrorClass::Legacy),
         Handler::Context(f, pre) => {
@@ -140,6 +142,7 @@ fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues
             }
             f(request, values).map_err(ErrorClass::Typed)
         },
+        Handler::Reading(f, _) => f(request, values, body).map_err(ErrorClass::Typed),
     }
 }
 
@@ -267,7 +270,7 @@ fn enter(chain: &[Step], request: &Request, values: &mut RequestValues,
 }
 
 impl Entry {
-    fn run(&self, global: &[Step], request: &Request) -> Result<Response, ErrorClass> {
+    fn run(&self, global: &[Step], request: &Request, body: &mut BodyReader) -> Result<Response, ErrorClass> {
         let mut values = RequestValues::new();
         let mut posts = Vec::new();
         let early = match enter(global, request, &mut values, &mut posts)? {
@@ -276,7 +279,7 @@ impl Entry {
         };
         let mut draft = match early {
             Some(response) => response,
-            None => call_handler(&self.handler, request, &mut values)?,
+            None => call_handler(&self.handler, request, &mut values, body)?,
         };
         while let Some(post) = posts.pop() {
             post(request, &mut values, &mut draft).map_err(ErrorClass::Typed)?;
@@ -405,6 +408,27 @@ impl RouterBuilder {
         self.add(b"GET", &[], pattern, Handler::Context(Box::new(handler), pre.to_vec()), &[], &[], &[], true)
     }
 
+    /// Register a handler that reads the request body in parts. It starts after the head, and
+    /// `Request::body()` is empty. `limits` replace the body limit and read timeout of the server.
+    pub fn add_pattern_with_reader<F>(&mut self, method: &[u8], pattern: &[u8], limits: BodyLimits, handler: F)
+        -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.add_reader(method, &[], pattern, limits, Box::new(handler), &[])
+    }
+
+    /// Register a handler that reads the request body in parts below a group.
+    pub fn add_group_pattern_with_reader<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8],
+        limits: BodyLimits, handler: F) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.add_reader(method, &group.prefix, pattern, limits, Box::new(handler), &group.middleware)
+    }
+
+    fn add_reader(&mut self, method: &[u8], prefix: &[u8], pattern: &[u8], limits: BodyLimits, handler: ReadingHandler,
+        group: &[Step]) -> Result<(), RequestError> {
+        if !limits.are_valid() { return Err("invalid body limits"); }
+        self.add(method, prefix, pattern, Handler::Reading(handler, limits), group, &[], &[], false)
+    }
+
     fn add(&mut self, method: &[u8], prefix: &[u8], pattern: &[u8], handler: Handler,
         group: &[Step], local: &[Middleware], layers: &[ContextLayer], websocket: bool) -> Result<(), RequestError> {
         let path = compose_path(prefix, pattern)?;
@@ -434,9 +458,10 @@ impl RouterBuilder {
             if size > ALLOW_LIMIT { return Err("router method list too long"); }
         }
         append_layers(&mut self.middleware, &self.global_layers);
+        let has_readers = self.entries.iter().any(|entry| matches!(entry.handler, Handler::Reading(_, _)));
         let next_request_id = if self.request_id { Some(AtomicUsize::new(1)) } else { None };
         let websocket = self.entries.iter().any(|entry| entry.websocket);
-        Ok(Router { entries: self.entries, websocket, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
+        Ok(Router { entries: self.entries, has_readers, websocket, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
             referrer_policy: self.referrer_policy, cors: self.cors, proxies: self.proxies, next_request_id })
     }
 }
@@ -445,6 +470,7 @@ impl RouterBuilder {
 pub struct Router {
     entries: Vec<Entry>,
     websocket: bool,
+    has_readers: bool,
     global: Vec<Step>,
     policies: ErrorHandlers,
     nosniff: bool,
@@ -497,7 +523,26 @@ impl Router {
         Ok(())
     }
 
-    pub(super) fn dispatch(&self, request: &mut Request, response_limit: usize) -> Result<Outcome, ApplicationError> {
+    fn winner(&self, request: &Request) -> Option<&Entry> {
+        let mut winner: Option<&Entry> = None;
+        for entry in &self.entries {
+            if entry.method.as_slice() == request.method() && entry.matches(request.path(), None) {
+                if winner.map_or(true, |w| outranks(&entry.segments, &w.segments)) { winner = Some(entry); }
+            }
+        }
+        winner
+    }
+
+    /// Limits of the body if the matched handler reads it in parts.
+    pub(super) fn body_limits(&self, request: &Request) -> Option<BodyLimits> {
+        if !self.has_readers { return None; }
+        match &self.winner(request)?.handler {
+            Handler::Reading(_, limits) => Some(*limits),
+            _ => None,
+        }
+    }
+
+    pub(super) fn dispatch(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize) -> Result<Outcome, ApplicationError> {
         if let (Some(policy), Some(peer)) = (&self.proxies, request.peer_addr()) {
             request.client = policy.client_ip(peer.ip(), &request.header_values(b"X-Forwarded-For"));
         }
@@ -508,18 +553,12 @@ impl Router {
                 return Ok(Outcome::Normal(response));
             }
         }
-        let mut winner: Option<&Entry> = None;
-        for entry in &self.entries {
-            if entry.method.as_slice() == request.method() && entry.matches(request.path(), None) {
-                if winner.map_or(true, |w| outranks(&entry.segments, &w.segments)) { winner = Some(entry); }
-            }
-        }
-        if let Some(entry) = winner {
+        if let Some(entry) = self.winner(request) {
             if entry.websocket != request.upgrade { return Err(ApplicationError::BadRequest); }
             let mut captures = Vec::new();
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
-            return match entry.run(&self.global, request) {
+            return match entry.run(&self.global, request, body) {
                 Ok(draft) => {
                     let mut response = draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal)?;
                     self.add_cors(request, &mut response)?;
