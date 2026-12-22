@@ -1,0 +1,38 @@
+name: HPACK independent reference
+
+on:
+  pull_request:
+    paths:
+      - 'src/hpack*.rt'
+      - 'tests/hpack_reference*'
+      - '.github/workflows/hpack-reference.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'src/hpack*.rt'
+      - 'tests/hpack_reference*'
+      - '.github/workflows/hpack-reference.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  reference:
+    name: Compare pinned independent HPACK implementation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the independently encoded fixture
+        run: |
+          python3 -m venv "$RUNNER_TEMP/hpack-reference"
+          "$RUNNER_TEMP/hpack-reference/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --no-deps --require-hashes -r tests/hpack_reference_requirements.txt
+          "$RUNNER_TEMP/hpack-reference/bin/python" tests/hpack_reference.py

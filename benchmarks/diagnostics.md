@@ -1,6 +1,6 @@
 # Manual batch diagnostics
 
-Select `matrix=diagnostic` when dispatching the [benchmark workflow](../.github/workflows/benchmarks.yml) on an authorized ref. This uses the same pinned client and servers as the [comparison benchmark](../docs/benchmarks.md), including the proof-enabled `//:fang_server` build in `benchmarks`. Automatic runs use `routine`. The diagnostic job produces `fang-batch-diagnostics-<attempt>` with `diagnostic-results.json` and one directory per server process. Do not mix these samples with comparison tables.
+Select `matrix=diagnostic` when dispatching the [benchmark workflow](../.github/workflows/benchmarks.yml) on an authorized ref. This diagnostic uses the comparison benchmark's pinned client and the Fang/Gin arms, including the proof-enabled `//:fang_server` build in `benchmarks`. It is not the current four-framework routine matrix. The historical records below apply only to their linked exact revisions. Automatic runs use `routine`. The diagnostic job produces `fang-batch-diagnostics-<attempt>` with `diagnostic-results.json` and one directory per server process. Do not mix these samples with comparison tables.
 
 ## Matrix
 

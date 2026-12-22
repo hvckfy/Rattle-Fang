@@ -1,32 +1,41 @@
 # Fang
 
-[Documentation website](https://hvckfy.github.io/Rattle-Fang/)
+[Documentation website](https://hvckfy.github.io/Rattle-Fang/) · [Source release v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) · [Roadmap](PLAN.md)
 
-Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle). Its verified implementation provides a bounded one-request HTTP/1 exchange, a configurable serial server, exact and compiled method/path routing, ordered pre-handler middleware, request/response metadata, bounded JSON text/string helpers, and fixed error responses. Fang is not production-ready, and its API is not stable. Rattle itself is a research preview and warns against production use.
+Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle), an experimental language with machine-checked contracts and proofs. Fang implements bounded HTTP/1 serving and application development helpers, with explicit resource limits and a proof-enabled hosted Linux build. Fang is not production-ready and its API is unstable; Rattle itself warns against production use. Proof coverage and external assumptions are described in [status](docs/STATUS.md) and the [design reference](docs/DESIGN.md).
 
-[Fang, Gin and Axum benchmarks](docs/benchmarks.md) — methodology, verified routine and extended hosted results, artifacts, and limitations.
+The descriptions below cover the current default branch. The published `v0.1.0` is a reproducible **source-only** MVP at its own tagged commit, not a release of every newer feature on `master`. Download the archive and SHA-256 manifest from the release page. No registry publication is confirmed.
 
-## Current capabilities
+## Current capabilities on master
 
-- Register handlers on an owned `App` and start the compiled router on loopback.
-- Parse a bounded HTTP/1.0 or HTTP/1.1 request head and reject ambiguous framing.
-- Route one request to an exact or compiled method-and-path handler.
-- Compose synchronous middleware that continues, returns a response, or fails.
-- Return bounded response bodies and fixed, redacted protocol/application errors.
-- Expose bounded request bodies, request metadata, response metadata, and JSON text/string helpers.
-- Choose fixed or [adaptive bounded workers](docs/DESIGN.md#adaptive-worker-pool); adaptive mode can reduce idle memory at the cost of ramp-up latency after retirement.
-- Opt into bounded concurrent [WebSocket sessions](docs/DESIGN.md#websocket-upgrades), which park while idle and do not occupy a worker.
-- Verify downstream routing, nested-group, and health examples on hosted Linux CI.
+- HTTP/1.0 and HTTP/1.1 bounded framing; fixed-length and bounded chunked requests, configurable body limits and shared allocation budget, opt-in persistence and in-order pipelining.
+- Owned `App`, exact and compiled method/path routing, raw path captures, nested groups, synchronous scoped middleware, request-local typed values, configurable application errors and response policies.
+- Headers, query parameters, cookies, URL-encoded and multipart input, typed text/integer/Boolean input, bounded JSON text, nested JSON objects and arrays, JSON writers, response metadata, in-memory attachments and HTML text escaping.
+- Configurable serial or bounded concurrent serving, cooperative stop, fixed or [adaptive workers](docs/DESIGN.md#adaptive-worker-pool), parked idle connections, route-specific body reading, chunked response streams and server-sent events.
+- Opt-in [owned HTTP continuations](docs/ASYNC_HANDLERS.md) park a response on a one-shot timer or owned readable TCP stream without retaining a worker in the fixed concurrent server. Serial/adaptive serving and buffered HTTPS do not support deferred drafts; this is not a general Future executor or asynchronous DB driver.
+- Explicit concurrent [WebSocket sessions](docs/DESIGN.md#websocket-upgrades) with bounded frames/messages, origin policy, admission and backpressure; idle sessions are parked. Selected independent Autobahn conformance checks passed.
+- Opt-in CORS, request IDs, `nosniff`, Referrer-Policy and trusted proxy client-address handling. These are not authentication, sessions or a complete security policy.
+- Separate [optional buffered HTTPS module](packages/fang-https-openssl/README.md): one HTTP/1 exchange by default, opt-in 2–100 sequential exchanges per TLS connection, credential reload and cooperative stop. Idle TLS sessions occupy caller workers. No TLS dependency is added to ordinary Fang; WSS, TLS streaming, parked TLS I/O and HTTP/2/3 serving remain unsupported.
 
-Routed exchanges accept fixed-length bodies and bounded [HTTP/1.1 chunked bodies](docs/DESIGN.md#chunked-request-bodies), with a default decoded limit of 65,536 bytes. `serve_one_with_routes` and `Server::bind` still close after one request per connection. The opt-in [persistent connection policy](docs/DESIGN.md#persistent-connections) supports in-order pipelining up to a request cap. The chunked decoder passed the hosted root, consumer, and extracted-archive checks in [PR #29](https://github.com/hvckfy/Rattle-Fang/pull/29/checks).
+## Optional packages and developer tools
 
-FANG-014 adds an opt-in [compiled router](docs/DESIGN.md#compiled-pattern-routing-implemented-hosted-verification-passed) with raw path captures, nested group middleware and method-specific dispatch. The [group example](tests/consumer/group_example.rt) verifies these behaviors; existing exact-route callers do not need to migrate.
+The independent experimental modules below are available from the default-branch checkout, not bundled dependencies of the core or separately published registry releases. Their package documentation specifies compatible toolchains, limits, and verified scope.
 
-FANG-016 adds a configurable serial [standalone server](docs/DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed) with cooperative stop, per-server body limits, and idle/read/write timeouts. Hosted lifecycle checks verify multiple connections, timeout behavior, limits, and stop semantics. Stop does not interrupt an active synchronous handler or promise a hard deadline.
+| Module | Scope |
+| --- | --- |
+| [Redis / Valkey](packages/fang-redis/README.md) and [TLS](packages/fang-redis/tls/README.md) | Bounded RESP2 commands, authentication, pipeline, connection pool; optional authenticated TLS. |
+| [PostgreSQL](packages/fang-postgres/README.md) and [secure transport](packages/fang-postgres-secure/README.md) | Typed binary parameters/results, bounded queries and pooling; optional TLS and SCRAM-SHA-256. |
+| [NATS / JetStream](packages/fang-nats/README.md) and [TLS-first](packages/fang-nats/tls/README.md) | Synchronous publish/subscribe, request/reply, bounded subscriptions, durable pull ACK/NAK and redelivery; optional authenticated TLS-first, not exactly-once. |
+| [OpenSSL adapter](packages/fang-tls-openssl/README.md) and [HTTPS serving](packages/fang-https-openssl/README.md) | Optional foreign transport and cryptographic contracts; external OpenSSL code and trust configuration remain assumptions, not proved cryptography. |
+| [Profiler](tools/fang-prof/README.md) | Independent Linux process measurements and explicit application-stage counters. |
+
+## Performance
+
+[Fang, Gin, Axum and Keratine comparisons](docs/benchmarks.md) cover matched HTTP loopback workloads and specialized diagnostics, including [blocking and owned-continuation waiting comparisons](docs/ASYNC_HANDLERS.md#hosted-evaluation-results), [CPU affinity](docs/benchmarks.md#two-cpus-each-for-server-and-client) and memory. [WebSocket diagnostics](benchmarks/websocket/README.md) are separate. Results are linked to exact revisions/runs; shared runners, client contention and different scheduling/resource policies limit general conclusions. These are not claims of universal performance superiority.
 
 ## Quick start
 
-A separate Rattle project can use a Fang checkout through Bazel's `local_path_override`; the tested arrangement is in [`tests/consumer/MODULE.bazel`](tests/consumer/MODULE.bazel). It requires the pinned Rattle toolchain and Bazel version documented in [status](docs/STATUS.md#rattle-baseline). There is no registry package.
+A separate Rattle project can use a Fang checkout through Bazel's `local_path_override`; the tested arrangement is in [the consumer module](tests/consumer/MODULE.bazel). It requires the pinned Rattle toolchain and Bazel version documented in [status](docs/STATUS.md#rattle-baseline). There is no confirmed registry package. To use the released MVP rather than current development, use the tagged source archive.
 
 The [App example](tests/consumer/app_example.rt) registers `GET /healthz` and serves it on `127.0.0.1:8080`:
 
@@ -43,12 +52,12 @@ fn main() -> io::Result<()> {
 }
 ```
 
-`run()` blocks and serves connections serially. `run_on(address)` selects a different address; `into_router()` compiles without opening a socket. The [getting-started guide](docs/GETTING_STARTED.md) covers the hosted App smoke test and the lower-level one-shot health example. See [status](docs/STATUS.md) for verification scope.
+`run()` blocks and serves connections serially. `run_on(address)` selects a different address; `into_router()` compiles without opening a socket. The [getting-started guide](docs/GETTING_STARTED.md) covers the verified App example, bounded concurrent configuration, application testing and input helpers.
 
 ## Development and license
 
 Want to contribute? [Check open issues](https://github.com/hvckfy/Rattle-Fang/issues) and [claim a task](CONTRIBUTING.md#claim-a-task) before starting. If your change has no issue yet, open one first.
 
-See the [project plan](PLAN.md) for the Gin-referenced feature matrix and sequenced roadmap, the [documentation index](docs/README.md) for current guides, and [CONTRIBUTING](CONTRIBUTING.md) for the hosted verification workflow.
+See the [project plan](PLAN.md) for milestones and sequenced roadmap, the [documentation index](docs/README.md) for current guides, and [CONTRIBUTING](CONTRIBUTING.md) for hosted verification and documentation requirements.
 
-Fang is licensed under [Apache License 2.0](LICENSE). The planned `v0.1.0` source release is not published; its hosted reproduction checks and required tag-protection prerequisite are tracked under FANG-010.
+Fang is licensed under [Apache License 2.0](LICENSE).
