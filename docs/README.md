@@ -22,3 +22,5 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 ## Adding documentation
 
 Add pages only to document implemented behavior, defined plans, or project rules. Keep Planned work separate from current behavior. Use Tutorials, Guides, Concepts, and Reference when implemented features justify those categories. Link substantive new pages from this index and do not add placeholders.
+
+Label check.
