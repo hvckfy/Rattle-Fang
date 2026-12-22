@@ -16,6 +16,13 @@ rattle_binary(
 )
 
 rattle_binary(
+    name = "body_budget_fixture",
+    root = "body_budget_fixture.rt",
+    srcs = ["body_budget_fixture.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+
+rattle_binary(
     name = "proxy_fixture",
     root = "proxy_fixture.rt",
     srcs = ["proxy_fixture.rt"],
@@ -231,4 +238,63 @@ program_test(
     const_eval = True,
     interpret = False,
     loopback = True,
+)
+
+program_test(
+    name = "trusted_proxy_example",
+    root = "trusted_proxy_example.rt",
+    srcs = ["trusted_proxy_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "large_body_example",
+    root = "large_body_example.rt",
+    srcs = ["large_body_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "body_reader_example",
+    root = "body_reader_example.rt",
+    srcs = ["body_reader_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+rattle_binary(
+    name = "websocket_fixture",
+    root = "websocket_fixture.rt",
+    srcs = ["websocket_fixture.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+
+program_test(
+    name = "app_config_example",
+    root = "app_config_example.rt",
+    srcs = ["app_config_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "order_example",
+    root = "order_example.rt",
+    srcs = ["order_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
+    name = "input_example",
+    root = "input_example.rt",
+    srcs = ["input_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
 )

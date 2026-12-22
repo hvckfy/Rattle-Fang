@@ -1,31 +1,75 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, ConcurrentConfig, Response, Server, ServerConfig, Status};
+use fang::{AdaptiveConfig, App, ApplicationError, ConcurrentConfig, Response, Server, ServerConfig, Status};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 fn main() -> io::Result<()> {
-    let mut app = App::new();
-    app.get(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
-    app.get(b"/json", |_, _| {
-        Response::json(Status::Ok, b"{\"message\":\"Hello, World!\"}".to_vec())
-            .map_err(|_| ApplicationError::Internal)
-    })?;
-    let router = app.into_router()?;
     let mut config = ServerConfig::default();
+    let mut workers = 64;
+    let mut wait_ms = 0u64;
     let mut args = std::env::args();
     let _ = args.next_bytes();
-    if let Some(option) = args.next_bytes() {
-        if option != b"--backlog=128" || args.next_bytes().is_some() {
+    let mut backlog_set = false;
+    let mut workers_set = false;
+    let mut wait_set = false;
+    let mut sse = false;
+    let mut adaptive = false;
+    while let Some(option) = args.next_bytes() {
+        if option == b"--backlog=128" && !backlog_set {
+            config.listen_backlog = 128;
+            backlog_set = true;
+        } else if (option == b"--workers=64" || option == b"--workers=256" || option == b"--workers=512" || option == b"--workers=768" || option == b"--workers=1024") && !workers_set {
+            workers = if option == b"--workers=64" { 64 }
+                else if option == b"--workers=256" { 256 }
+                else if option == b"--workers=512" { 512 }
+                else if option == b"--workers=768" { 768 }
+                else { 1024 };
+            workers_set = true;
+        } else if (option == b"--wait-ms=0" || option == b"--wait-ms=1" || option == b"--wait-ms=20" || option == b"--wait-ms=100") && !wait_set {
+            wait_ms = if option == b"--wait-ms=0" { 0 } else if option == b"--wait-ms=1" { 1 } else if option == b"--wait-ms=20" { 20 } else { 100 };
+            wait_set = true;
+        } else if option == b"--adaptive" && !adaptive {
+            adaptive = true;
+        } else if option == b"--sse" && !sse {
+            sse = true;
+        } else {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        config.listen_backlog = 128;
     }
+
+    if adaptive && workers_set { return Err(io::ErrorKind::InvalidInput.into()); }
+    let mut app = App::new();
+    if wait_ms == 0 {
+        app.get(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
+        app.get(b"/json", |_, _| {
+            Response::json(Status::Ok, b"{\"message\":\"Hello, World!\"}".to_vec())
+                .map_err(|_| ApplicationError::Internal)
+        })?;
+    } else {
+        app.get(b"/plaintext", move |_, _| {
+            thread::sleep(Duration::from_millis(wait_ms));
+            Response::text("Hello, World!")
+        })?;
+        app.get(b"/json", move |_, _| {
+            thread::sleep(Duration::from_millis(wait_ms));
+            Response::json(Status::Ok, b"{\"message\":\"Hello, World!\"}".to_vec())
+                .map_err(|_| ApplicationError::Internal)
+        })?;
+    }
+    if sse {
+        app.get(b"/events", |_, _| Ok(Response::sse(|stream| {
+            stream.send_data("ready")?;
+            thread::sleep(Duration::from_secs(3));
+            stream.send_data("done")
+        })))?;
+    }
+    let router = app.into_router()?;
     let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
     let port = server.local_addr()?.port();
-    let limits = ConcurrentConfig { workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO };
+    let limits = ConcurrentConfig { workers, queue_capacity: 1024, drain_timeout: Duration::ZERO };
     let stop = AtomicBool::new(false);
     thread::scope(|scope| -> io::Result<()> {
         let control = scope.spawn(|| {
@@ -36,7 +80,13 @@ fn main() -> io::Result<()> {
             result
         });
         println!("READY {}", port);
-        let served = server.run_concurrent(&router, &stop, limits);
+        let served = if adaptive {
+            server.run_adaptive(&router, &stop, AdaptiveConfig {
+                minimum_workers: 64, maximum_workers: 1024, queue_capacity: 1024,
+                quiet_for: Duration::from_secs(1),
+                drain_timeout: Duration::ZERO,
+            })
+        } else { server.run_concurrent(&router, &stop, limits) };
         control.join().unwrap()?;
         served
     })

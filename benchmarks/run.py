@@ -2,8 +2,9 @@
 """Run the pinned loopback benchmark executables on a GitHub-hosted Linux runner."""
 
 import argparse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -24,7 +25,28 @@ EXTENDED_CLIENTS = (64, 256, 1024)
 LATENCY_REQUESTS = 65536
 LATENCY_REPETITIONS = 6
 LATENCY_CLIENTS = (16, 64, 256, 1024)
+WAITING_REPETITIONS = 4
+WAITING_ASYNC_REQUESTS = 16384
+WAITING_ASYNC_REPETITIONS = 5
+WAITING_DELAYS = (1, 20, 100)
+WAITING_WORKERS = (64, 256, 1024)
+MEMORY_WORKERS = (64, 256, 512, 768, 1024)
+MEMORY_REPETITIONS = len(MEMORY_WORKERS)
+ADAPTIVE_ARMS = ("fixed-64", "fixed-1024", "adaptive")
+ADAPTIVE_QUIET_SECONDS = 3.0
+MEMORY_QUIET_SECONDS = 1.0
+STACK_THREAD_LIMIT = 2048
+SSE_STREAMS = 64
+SSE_HOLD_SECONDS = 3
+SSE_PROBES = 16
 WORKLOADS = ("plaintext", "json")
+KERATINE_COMMIT = "5d84eab947e4fee822792d3d63e0abb3be192a91"
+KERATINE_REQUESTS = 16384
+KERATINE_REPETITIONS = 4
+KERATINE_CLIENTS = (1, 16, 64)
+TARGETS = {"gin": "Gin", "axum": "Axum"}
+ROUTINE_TARGETS = {**TARGETS, "keratine": "Keratine"}
+TARGET_MATRICES = ("routine", "extended", "latency", "waiting-async")
 SERVER_TIMEOUT = 10
 CLIENT_TIMEOUT = 120
 SS_INTERVAL = 0.020
@@ -88,6 +110,124 @@ def peak_rss(pid):
     except (OSError, ValueError):
         pass
     return unavailable("server VmHWM was not readable or not reported")
+
+
+def stack_mapping_residency(pid, smaps, proc=Path("/proc")):
+    """Bounded, passive attribution to VMAs containing sampled thread stack pointers.
+
+    A VMA can include TLS or other data. This is not exact stack usage or an
+    allocator attribution. Missing/active threads and unmapped pointers remain
+    visible, and raw syscall arguments, pointers and TIDs are not exported.
+    """
+    mappings = []
+    current = None
+    for line in smaps.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) >= 5 and "-" in fields[0] and len(fields[1]) == 4:
+            try:
+                start, end = (int(value, 16) for value in fields[0].split("-", 1))
+            except ValueError:
+                continue
+            name = fields[5] if len(fields) == 6 else ""
+            current = dict(start=start, end=end, size_bytes=end - start,
+                           candidate=(fields[1] == "rw-p" and
+                                      (not name or name == "[stack]" or name.startswith("[anon:"))))
+            mappings.append(current)
+        elif current is not None and len(fields) == 3 and fields[2] == "kB":
+            metric = {"Rss:": "rss_bytes", "Pss:": "pss_bytes",
+                      "Private_Dirty:": "private_dirty_bytes"}.get(fields[0])
+            if metric:
+                try:
+                    current[metric] = int(fields[1]) * 1024
+                except ValueError:
+                    pass
+    if not mappings:
+        return unavailable("no readable smaps VMA headers")
+    mappings.sort(key=lambda item: item["start"])
+    starts = [item["start"] for item in mappings]
+    try:
+        tasks = sorted((proc / str(pid) / "task").iterdir())
+    except OSError as error:
+        return unavailable(f"thread enumeration unavailable: {error.strerror}")
+    coverage = dict(threads=len(tasks), sampled=0, matched=0, running=0,
+                    inaccessible=0, malformed=0, outside_candidate=0, capped=0)
+    matched = set()
+    for task in tasks[:STACK_THREAD_LIMIT]:
+        coverage["sampled"] += 1
+        try:
+            # The final two fields of a stopped-in-syscall record are SP and IP.
+            # Running threads can change state between observations; do not stop them.
+            fields = (task / "syscall").read_text().split()
+        except OSError:
+            coverage["inaccessible"] += 1
+            continue
+        if fields == ["running"]:
+            coverage["running"] += 1
+            continue
+        try:
+            if len(fields) not in (3, 9):
+                raise ValueError("unexpected syscall record")
+            number = int(fields[0])
+            if (len(fields) == 3) != (number == -1):
+                raise ValueError("unexpected syscall fields")
+            pointer = int(fields[-2], 16)
+        except (ValueError, IndexError):
+            coverage["malformed"] += 1
+            continue
+        index = bisect_right(starts, pointer) - 1
+        if index < 0 or pointer >= mappings[index]["end"] or not mappings[index]["candidate"]:
+            coverage["outside_candidate"] += 1
+            continue
+        coverage["matched"] += 1
+        matched.add(index)
+    coverage["capped"] = max(0, len(tasks) - STACK_THREAD_LIMIT)
+    result = dict(coverage=coverage, unique_mappings=len(matched))
+    if not matched:
+        return dict(unavailable("no thread stack pointer matched a private writable anonymous VMA"),
+                    **result)
+    for metric in ("size_bytes", "rss_bytes", "pss_bytes", "private_dirty_bytes"):
+        values = [mappings[index].get(metric) for index in matched]
+        result[metric] = sum(values) if None not in values else None
+    return observed(result)
+
+
+def process_memory(pid, logs, phase, keep_maps=False, proc=Path("/proc"), attribute_stacks=False):
+    """Snapshot residency outside measured request time; maps may be unavailable."""
+    root = proc / str(pid)
+    report = {}
+    fields = {
+        "status": {"VmSize", "VmRSS", "VmHWM", "RssAnon", "RssFile", "RssShmem", "VmStk", "Threads"},
+        "smaps_rollup": {"Rss", "Pss", "Anonymous", "Private_Clean", "Private_Dirty", "Shared_Clean", "Shared_Dirty"},
+    }
+    for source, keys in fields.items():
+        try:
+            values = {}
+            for line in (root / source).read_text().splitlines():
+                key, _, tail = line.partition(":")
+                if key not in keys:
+                    continue
+                pieces = tail.split()
+                if len(pieces) == 1 and key == "Threads":
+                    values[key] = int(pieces[0])
+                elif len(pieces) == 2 and pieces[1] == "kB":
+                    values[key] = int(pieces[0]) * 1024
+            report[source] = observed(values) if values else unavailable("memory fields were absent")
+        except (OSError, ValueError) as error:
+            report[source] = unavailable(f"memory snapshot unavailable: {error}")
+    if keep_maps or attribute_stacks:
+        try:
+            maps = (root / "smaps").read_text()
+            if keep_maps:
+                (logs / f"{phase}.smaps").write_text(maps)
+                report["maps"] = observed(f"{phase}.smaps")
+            if attribute_stacks:
+                report["stack_mappings"] = stack_mapping_residency(pid, maps, proc)
+        except OSError as error:
+            if keep_maps:
+                report["maps"] = unavailable(f"memory map snapshot unavailable: {error}")
+            if attribute_stacks:
+                report["stack_mappings"] = unavailable("memory map snapshot unavailable")
+    return report
 
 
 def await_port(server, stdout):
@@ -340,6 +480,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         "latency_ms": {
             "average": statistics.mean(times) / 1e6,
             **{f"p{p}": times[math.ceil(len(times) * p / 100) - 1] / 1e6 for p in (50, 95, 99)},
+            **({"p99.9": times[math.ceil(len(times) * 0.999) - 1] / 1e6}
+               if diagnostic and diagnostic.get("extended_tail") else {}),
         } if correct else None,
     }
     if diagnostic:
@@ -373,6 +515,20 @@ def shutdown_classification(timed_out, exit_code):
     return "clean" if exit_code == 0 else "server-exited-nonzero"
 
 
+def server_command(binary, diagnostic):
+    command = [binary]
+    if diagnostic:
+        if diagnostic.get("requested_backlog") == 128:
+            command.append("--backlog=128")
+        if "workers" in diagnostic:
+            command.append(f"--workers={diagnostic['workers']}")
+        if diagnostic.get("adaptive"):
+            command.append("--adaptive")
+        if "wait_ms" in diagnostic:
+            command.append(f"--wait-ms={diagnostic['wait_ms']}")
+    return command
+
+
 def sample(framework, workload, clients, mode, repetition, binaries, output, env, diagnostic=None, calibration=None):
     prefix = f"{diagnostic['variant']}-" if diagnostic else ""
     logs = output / f"{prefix}{workload}-{mode}-{clients}-{repetition}-{framework}"
@@ -399,9 +555,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
 
     try:
         with stdout.open("w") as out, (logs / "server.stderr.log").open("w") as err:
-            command = [binaries[framework]]
-            if diagnostic and diagnostic.get("requested_backlog") == 128:
-                command.append("--backlog=128")
+            command = server_command(binaries[framework], diagnostic)
             server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
             if backlog:
                 report["shutdown"] = "started/unknown"
@@ -416,6 +570,11 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     )
                     if report[phase]["status"] != "passed":
                         raise RuntimeError(f"{phase} workload failed")
+                    if diagnostic and diagnostic.get("adaptive_profile"):
+                        report.setdefault("memory", {})[phase] = process_memory(server.pid, logs, phase)
+                    elif phase == "readiness" and diagnostic and diagnostic.get("memory_profile"):
+                        report["memory"] = {"ready": process_memory(
+                            server.pid, logs, "ready", repetition == 1, attribute_stacks=True)}
 
                 if diagnostic and "sampling" in diagnostic:
                     report["listener"] = listener_context(server.pid, port, calibration)
@@ -427,8 +586,31 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     server.pid, diagnostic, report.get("listener"), windows,
                 )
                 report["server_peak_rss_bytes"] = peak_rss(server.pid)
+                if diagnostic and diagnostic.get("memory_profile"):
+                    report["memory"]["after"] = process_memory(
+                        server.pid, logs, "after", repetition == 1, attribute_stacks=True)
+                    quiet_start = time.monotonic()
+                    time.sleep(MEMORY_QUIET_SECONDS)
+                    report["memory"]["quiet_elapsed_seconds"] = time.monotonic() - quiet_start
+                    report["memory"]["quiet"] = process_memory(
+                        server.pid, logs, "quiet", repetition == 1, attribute_stacks=True)
                 if report["measurement"]["status"] != "passed":
                     raise RuntimeError("measured workload failed")
+                if diagnostic and diagnostic.get("adaptive_profile"):
+                    report["memory"]["after"] = process_memory(server.pid, logs, "after")
+                    report["first_peak_rss_bytes"] = report["server_peak_rss_bytes"]
+                    quiet_start = time.monotonic()
+                    time.sleep(ADAPTIVE_QUIET_SECONDS)
+                    report["quiet_elapsed_seconds"] = time.monotonic() - quiet_start
+                    report["memory"]["quiet"] = process_memory(server.pid, logs, "quiet")
+                    report["reburst"], report["reburst_cpu_percent"] = request_phase(
+                        binaries["client"], port, workload, clients, diagnostic["requests"] // clients,
+                        batch, logs, "reburst", env, server.pid, diagnostic,
+                    )
+                    report["memory"]["after_reburst"] = process_memory(server.pid, logs, "after_reburst")
+                    report["server_peak_rss_bytes"] = peak_rss(server.pid)
+                    if report["reburst"]["status"] != "passed":
+                        raise RuntimeError("reburst workload failed")
             finally:
                 # EOF requests cooperative shutdown; never leave a stuck server running.
                 stopping = time.monotonic()
@@ -480,9 +662,19 @@ def summary(report):
                 "outcomes, recorder coverage and instrumentation overhead. No optimization is tested.\n")
     if report["matrix"] == "latency":
         return latency_summary(report)
+    if report["matrix"] in ("waiting", "waiting-async"):
+        return waiting_summary(report)
+    if report["matrix"] == "sse":
+        return sse_summary(report)
+    if report["matrix"] == "keratine":
+        return keratine_summary(report)
+    if report["matrix"] == "memory":
+        return memory_summary(report)
+    if report["matrix"] == "adaptive":
+        return adaptive_summary(report)
 
     lines = [
-        "## Fang vs. Gin loopback benchmark",
+        "## Fang, Gin, Axum and Keratine loopback benchmark",
         "",
         f"Status: **{report['status']}** · `{report['matrix']}` · Fang `{report['metadata']['fang_commit']}`",
         "",
@@ -502,14 +694,15 @@ def summary(report):
         )
     if report["status"] == "passed":
         lines += [
-            "", "### Fang relative to Gin (per-framework medians)", "",
-            "| Payload | Mode | Clients | Fang req/s | Gin req/s | Req/s delta | P99 delta |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+            "", "### Fang relative to each target (per-framework medians)", "",
+            "| Payload | Mode | Clients | Target | Fang req/s | Target req/s | Req/s delta | P99 delta |",
+            "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |",
         ]
         for comparison in report["comparisons"]:
             lines.append(
                 f"| {comparison['workload']} | {comparison['mode']} | {comparison['clients']} | "
-                f"{show(comparison['fang_rps_median'])} | {show(comparison['gin_rps_median'])} | "
+                f"{ROUTINE_TARGETS[comparison['target']]} | "
+                f"{show(comparison['fang_rps_median'])} | {show(comparison['target_rps_median'])} | "
                 f"{comparison['rps_delta_percent']:+.2f}% | {comparison['p99_delta_percent']:+.2f}% |"
             )
     else:
@@ -518,20 +711,20 @@ def summary(report):
     return "\n".join(lines) + "\n"
 
 
-def compare(workload, mode, clients, samples):
+def compare(workload, mode, clients, samples, target):
     def medians(framework):
         rows = [r["measurement"] for r in samples if r["framework"] == framework]
         return (statistics.median(r["requests_per_second"] for r in rows),
                 statistics.median(r["latency_ms"]["p99"] for r in rows))
 
     fang_rps, fang_p99 = medians("fang")
-    gin_rps, gin_p99 = medians("gin")
+    target_rps, target_p99 = medians(target)
     return {
-        "workload": workload, "mode": mode, "clients": clients,
-        "fang_rps_median": fang_rps, "gin_rps_median": gin_rps,
-        "fang_p99_ms_median": fang_p99, "gin_p99_ms_median": gin_p99,
-        "rps_delta_percent": 100 * (fang_rps / gin_rps - 1),
-        "p99_delta_percent": 100 * (fang_p99 / gin_p99 - 1),
+        "workload": workload, "mode": mode, "clients": clients, "target": target,
+        "fang_rps_median": fang_rps, "target_rps_median": target_rps,
+        "fang_p99_ms_median": fang_p99, "target_p99_ms_median": target_p99,
+        "rps_delta_percent": 100 * (fang_rps / target_rps - 1),
+        "p99_delta_percent": 100 * (fang_p99 / target_p99 - 1),
     }
 
 
@@ -548,6 +741,9 @@ def metadata(cpus, binaries, output):
         "gin_version": "v1.12.0",
         "gin_commit": "73726dc606796a025971fe451f0aa6f1b9b847f6",
         "go_build_info": "go-build-info.log",
+        "axum_version": "0.8.9",
+        "rustc_version": subprocess.check_output(["rustc", "--version"], cwd=Path(__file__).parent / "axum",
+                                                 text=True).strip(),
         "python_version": platform.python_version(),
         "runner": "ubuntu-24.04",
         "runner_image": os.getenv("ImageVersion"),
@@ -805,6 +1001,48 @@ def verify_backlog(listener, requested):
         raise ValueError("somaxconn prevents a comparison of distinct queue limits")
 
 
+def keratine_cases():
+    """Matched actual backlog and fixed worker count, rotate both arms on one runner."""
+    arms = ("fang", "keratine")
+    for repetition in range(1, KERATINE_REPETITIONS + 1):
+        ordered = arms if repetition % 2 else tuple(reversed(arms))
+        for workload in WORKLOADS:
+            for mode in ("keep-alive", "new-tcp"):
+                for clients in KERATINE_CLIENTS:
+                    for framework in ordered:
+                        yield framework, workload, clients, mode, repetition, dict(
+                            variant="keratine-backlog-128", requested_backlog=128, workers=64,
+                            requests=min(KERATINE_REQUESTS, clients * REQUESTS), stagger_ms=0, trace=False, sampling=False,
+                            extended_tail=True)
+
+
+def keratine_summary(report):
+    grouped = {}
+    for row in report["samples"]:
+        grouped.setdefault((row["workload"], row["mode"], row["clients"], row["framework"]), []).append(row)
+    lines = [
+        f"## Fang and Keratine: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · Keratine `{KERATINE_COMMIT}` · {report['metadata']['cpu_model']}", "",
+        "Both arms use 64 workers, a verified listener Send-Q of 128, equal request counts and the same client. Kernel queue sampling is disabled during measurement.",
+        "Medians of the passed repetitions; failed and unattempted requests remain in the artifact.", "",
+        "| Payload | Mode | Clients | Server | Passed | Req/s | P50 ms | P95 ms | P99 ms | P99.9 ms | Server CPU µs/req | Peak RSS MiB |",
+        "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for (workload, mode, clients, framework), rows in grouped.items():
+        valid_rows = [row for row in rows if row["status"] == "passed"]
+        valid = [latency_metrics(row) for row in valid_rows]
+        def median(values, digits=2):
+            return f"{statistics.median(values):,.{digits}f}" if values and None not in values else "n/a"
+        def metric(name, digits=2):
+            return median([row[name] for row in valid], digits)
+        lines.append("| " + " | ".join(map(str, (workload, mode, clients, framework, f"{len(valid)}/{len(rows)}",
+            metric("requests_per_second", 0), metric("p50_ms"), metric("p95_ms"), metric("p99_ms"),
+            median([row["measurement"]["latency_ms"]["p99.9"] for row in valid_rows]),
+            metric("server_cpu_us_per_request"), metric("server_peak_rss_mib")))) + " |")
+    lines += ["", "See `keratine-results.json` for complete samples, listener identity and failure evidence."]
+    return "\n".join(lines) + "\n"
+
+
 def backlog_cases():
     for requests, stagger in ((REQUESTS, 0), (REQUESTS, 50), (16384, 0), (16384, 50)):
         for rep in range(1, REPETITIONS + 1):
@@ -812,6 +1050,300 @@ def backlog_cases():
                 yield "fang", "json", 1024, "new-tcp", rep, dict(
                     variant=f"backlog-{backlog}-{requests}-{stagger}ms", requested_backlog=backlog,
                     requests=requests, stagger_ms=stagger, trace=True, sampling=True)
+
+
+def adaptive_cases():
+    """Equal fresh-process arms; a second burst starts after an identical quiet interval."""
+    for repetition in range(1, len(ADAPTIVE_ARMS) + 1):
+        first = repetition - 1
+        for delay, clients, requests in ((0, 16, LATENCY_REQUESTS), (1, 1024, 16384),
+                                         (20, 1024, LATENCY_REQUESTS), (100, 1024, 16384)):
+            for arm in ADAPTIVE_ARMS[first:] + ADAPTIVE_ARMS[:first]:
+                options = dict(variant=f"wait-{delay}ms-{arm}", arm=arm, requests=requests, stagger_ms=0, trace=False,
+                               wait_ms=delay, adaptive_profile=True)
+                if arm.startswith("fixed-"):
+                    options["workers"] = int(arm.split("-")[-1])
+                else:
+                    options["adaptive"] = True
+                yield "fang", "json", clients, "keep-alive", repetition, options
+
+
+def adaptive_summary(report):
+    grouped = {}
+    for row in report["samples"]:
+        options = row["diagnostic"]
+        grouped.setdefault((options["wait_ms"], row["clients"], options["arm"]), []).append(row)
+    lines = [
+        f"## Adaptive worker comparison: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']}", "",
+        "Two equal measured request bursts separated by a three-second quiet interval. Initial measurement follows warm-up; reburst does not.",
+        "Thread snapshots include control and admission threads; they are not peak worker counts.",
+        "", "| Wait ms | Clients | Arm | Passed | First req/s | First P99 ms | Second req/s | Second P99 ms | First CPU µs/req | Second CPU µs/req | Ready RSS MiB | Quiet RSS MiB | Peak RSS MiB | Threads ready/warm/after/quiet/reburst |",
+        "| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for (delay, clients, arm), rows in grouped.items():
+        valid = [row for row in rows if row["status"] == "passed"]
+        def median(values, digits=2):
+            return f"{statistics.median(values):,.{digits}f}" if values and None not in values else "n/a"
+        def phase_metric(row, phase, metric):
+            return row[phase][metric]
+        def cpu(row, phase):
+            window = row[phase]["server_cpu_window"]
+            ticks = window["delta_ticks"]
+            return None if ticks is None else ticks * 1e6 / window["ticks_per_second"] / row[phase]["successes"]
+        def memory(row, phase, field):
+            return (row.get("memory", {}).get(phase, {}).get("status", {}).get("value") or {}).get(field)
+        def mib(value):
+            return value / 2**20 if value is not None else None
+        lines.append("| " + " | ".join(map(str, (delay, clients, arm, f"{len(valid)}/{len(rows)}",
+            median([phase_metric(row, "measurement", "requests_per_second") for row in valid], 0),
+            median([row["measurement"]["latency_ms"]["p99"] for row in valid]),
+            median([phase_metric(row, "reburst", "requests_per_second") for row in valid], 0),
+            median([row["reburst"]["latency_ms"]["p99"] for row in valid]),
+            median([cpu(row, "measurement") for row in valid]),
+            median([cpu(row, "reburst") for row in valid]),
+            median([mib(memory(row, "readiness", "VmRSS")) for row in valid]),
+            median([mib(memory(row, "quiet", "VmRSS")) for row in valid]),
+            median([mib(row["server_peak_rss_bytes"]["value"]) for row in valid]),
+            "/".join(median([memory(row, phase, "Threads") for row in valid], 0)
+                     for phase in ("readiness", "warmup", "after", "quiet", "after_reburst"))))) + " |")
+    lines += ["", "See `adaptive-results.json` for raw samples, RSS snapshots, and failure reasons."]
+    return "\n".join(lines) + "\n"
+
+
+def memory_cases():
+    cells = ((0, 16), (0, 1024), (20, 1024))
+    for repetition in range(1, MEMORY_REPETITIONS + 1):
+        first = (repetition - 1) % len(MEMORY_WORKERS)
+        for delay, clients in cells:
+            for workers in MEMORY_WORKERS[first:] + MEMORY_WORKERS[:first]:
+                yield "fang", "json", clients, "keep-alive", repetition, dict(
+                    variant=f"mem-{delay}ms-{workers}workers", requests=LATENCY_REQUESTS,
+                    stagger_ms=0, trace=False, wait_ms=delay, workers=workers, memory_profile=True)
+
+
+def memory_summary(report):
+    cells = {}
+    for row in report["samples"]:
+        diagnostic = row["diagnostic"]
+        cells.setdefault((diagnostic["wait_ms"], row["clients"], diagnostic["workers"]), []).append(row)
+    lines = [
+        f"## Worker memory comparison: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']}", "",
+        "Memory snapshots occur outside measured request time; the ready snapshot follows one health request.",
+        "Stack-containing VMAs are a sampled attribution, not exact stack or allocator usage. Running/unreadable threads can be phase-dependent. Report each phase as a snapshot, not an attributed delta without a verified common cohort.", "",
+        "| Wait ms | Clients | Workers | Passed | Req/s | P99 ms | Ready RSS MiB | Peak RSS MiB | Threads |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for (delay, clients, workers), rows in cells.items():
+        valid = [row for row in rows if row["status"] == "passed"]
+        def median(values, digits=2):
+            return f"{statistics.median(values):,.{digits}f}" if values and None not in values else "n/a"
+        def ready(row, key):
+            return (row.get("memory", {}).get("ready", {}).get("status", {}).get("value") or {}).get(key)
+        def mib(value):
+            return value / 2**20 if value is not None else None
+        lines.append("| " + " | ".join(map(str, (delay, clients, workers, f"{len(valid)}/{len(rows)}",
+                     median([row["measurement"]["requests_per_second"] for row in valid], 0),
+                     median([row["measurement"]["latency_ms"]["p99"] for row in valid]),
+                     median([mib(ready(row, "VmRSS")) for row in valid]),
+                     median([mib(row["server_peak_rss_bytes"]["value"]) for row in valid]),
+                     median([ready(row, "Threads") for row in valid], 0)))) + " |")
+    lines += ["", "### Post-workload attribution", "",
+              "Medians where all passed samples have the metric; mappings are deduplicated and can include TLS.",
+              "The quiet snapshot follows a one-second pause after the post-workload snapshot. It is not a trim intervention.",
+              "", "| Wait ms | Clients | Workers | After RSS MiB | Quiet RSS MiB | Minimum matched thread pointers % (after) | Stack-containing VMA RSS MiB (after) | Stack-containing VMA virtual MiB (after) |",
+              "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for (delay, clients, workers), rows in cells.items():
+        valid = [row for row in rows if row["status"] == "passed"]
+        def memory_value(row, phase, group, metric):
+            return ((row.get("memory", {}).get(phase, {}).get(group, {}).get("value") or {}).get(metric))
+        def coverage_ratio(row):
+            mapping = row.get("memory", {}).get("after", {}).get("stack_mappings", {})
+            coverage = (mapping.get("value") or mapping).get("coverage", {})
+            sampled = coverage.get("sampled", 0)
+            return 100 * coverage.get("matched", 0) / sampled if sampled else None
+        lines.append("| " + " | ".join(map(str, (delay, clients, workers,
+            median([mib(memory_value(row, "after", "status", "VmRSS")) for row in valid]),
+            median([mib(memory_value(row, "quiet", "status", "VmRSS")) for row in valid]),
+            f"{min(coverage_ratio(row) for row in valid):.2f}%" if valid and all(coverage_ratio(row) is not None for row in valid) else "n/a",
+            median([mib(memory_value(row, "after", "stack_mappings", "rss_bytes")) for row in valid]),
+            median([mib(memory_value(row, "after", "stack_mappings", "size_bytes")) for row in valid])))) + " |")
+    lines += ["", "See `memory-results.json` and the per-sample map snapshots. VmStk alone is not a measurement of every worker stack."]
+    return "\n".join(lines) + "\n"
+
+
+def sse_cases():
+    arms = tuple(("fang", workers) for workers in WAITING_WORKERS) + (("gin", None),)
+    for repetition in range(1, WAITING_REPETITIONS + 1):
+        first = (repetition - 1) % len(arms)
+        for framework, workers in arms[first:] + arms[:first]:
+            yield framework, workers, repetition
+
+
+def sse_sample(framework, workers, repetition, binaries, output, env):
+    name = f"sse-{framework}-{workers if workers is not None else 'runtime'}-{repetition}"
+    logs = output / name
+    logs.mkdir()
+    report = dict(framework=framework, workers=workers, repetition=repetition, logs=name,
+                  streams=SSE_STREAMS, hold_seconds=SSE_HOLD_SECONDS, ready_streams=0, finished_streams=0,
+                  probe_clients=SSE_PROBES, status="failed", reason=None, probe=None,
+                  setup_ms=None, server_exit_code=None, server_peak_rss_bytes=unavailable("not measured"))
+    command = [binaries[framework], "--sse"]
+    if workers is not None:
+        command.append(f"--workers={workers}")
+    connections = []
+    responses = []
+    try:
+        with (logs / "server.stdout.log").open("w") as out, (logs / "server.stderr.log").open("w") as err:
+            server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
+            try:
+                port = await_port(server, logs / "server.stdout.log")
+                readiness, _ = request_phase(binaries["client"], port, "json", 1, 1, 1,
+                                             logs, "readiness", env)
+                if readiness["status"] != "passed":
+                    raise RuntimeError("readiness workload failed")
+                started = time.monotonic()
+                for _ in range(SSE_STREAMS):
+                    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+                    connections.append(connection)
+                    connection.request("GET", "/events", headers={"Connection": "close"})
+                    response = connection.getresponse()
+                    responses.append(response)
+                    if (response.status != 200 or response.getheader("Content-Type") != "text/event-stream"
+                            or response.read(len(b"data: ready\n\n")) != b"data: ready\n\n"):
+                        raise RuntimeError("event stream did not produce the initial event")
+                    report["ready_streams"] += 1
+                report["setup_ms"] = (time.monotonic() - started) * 1000
+                # All 64 initial events must arrive well before the first hold
+                # can end. A slow setup is not comparable and is retained as a failure.
+                if report["setup_ms"] >= (SSE_HOLD_SECONDS - 1) * 1000:
+                    raise RuntimeError("event stream setup consumed the hold interval")
+                report["probe"], _ = request_phase(binaries["client"], port, "json", SSE_PROBES, 1, 1,
+                                                    logs, "probe", env)
+                report["server_peak_rss_bytes"] = peak_rss(server.pid)
+                for response in responses:
+                    if response.read() != b"data: done\n\n":
+                        raise RuntimeError("event stream did not finish with the expected event")
+                    report["finished_streams"] += 1
+                if report["probe"]["status"] != "passed":
+                    raise RuntimeError("HTTP probe workload failed")
+            finally:
+                for response in responses:
+                    response.close()
+                for connection in connections:
+                    connection.close()
+                server.stdin.close()
+                try:
+                    report["server_exit_code"] = server.wait(timeout=SERVER_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    report["server_exit_code"] = server.wait()
+        if report["server_exit_code"] != 0:
+            raise RuntimeError("server did not stop cleanly")
+        report["status"] = "passed"
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, http.client.HTTPException) as error:
+        report["reason"] = str(error)
+    return report
+
+
+def sse_summary(report):
+    cells = {}
+    for row in report["samples"]:
+        cells.setdefault((row["framework"], row["workers"]), []).append(row)
+    lines = [
+        f"## Held event stream comparison: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']}", "",
+        f"{SSE_STREAMS} open streams, {SSE_HOLD_SECONDS}s hold, {SSE_PROBES} concurrent normal HTTP probes.",
+        "The table reports the median of each sample's probe P99; failed samples are retained.", "",
+        "| Server | Workers | Passed | Setup ms | Probe P99 ms | Peak MiB |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for (framework, workers), rows in cells.items():
+        valid = [row for row in rows if row["status"] == "passed"]
+        def median(values):
+            return f"{statistics.median(values):.2f}" if values and None not in values else "n/a"
+        rss = [row["server_peak_rss_bytes"]["value"] for row in valid]
+        lines.append("| " + " | ".join(map(str, (framework, workers if workers is not None else "runtime",
+                     f"{len(valid)}/{len(rows)}", median([row["setup_ms"] for row in valid]),
+                     median([row["probe"]["latency_ms"]["p99"] for row in valid]),
+                     median([value / 2**20 if value is not None else None for value in rss])))) + " |")
+    lines += ["", "See `sse-results.json` and raw client logs for the complete samples."]
+    return "\n".join(lines) + "\n"
+
+
+def waiting_cases():
+    """Compare explicit worker counts and Gin using identical delays and request sequences."""
+    arms = tuple(("fang", workers) for workers in WAITING_WORKERS) + (("gin", None),)
+    cells = [(0, workload, mode, clients, LATENCY_REQUESTS)
+             for workload in WORKLOADS for mode in ("keep-alive", "new-tcp") for clients in LATENCY_CLIENTS]
+    cells += [(delay, "json", "keep-alive", clients, REQUESTS)
+              for delay in WAITING_DELAYS for clients in EXTENDED_CLIENTS]
+    for repetition in range(1, WAITING_REPETITIONS + 1):
+        first = (repetition - 1) % len(arms)
+        for delay, workload, mode, clients, requests in cells:
+            for framework, workers in arms[first:] + arms[:first]:
+                variant = f"wait-{delay}ms" + (f"-{workers}workers" if workers is not None else "")
+                options = dict(variant=variant, requests=requests, stagger_ms=0, trace=False, wait_ms=delay)
+                if workers is not None:
+                    options["workers"] = workers
+                yield framework, workload, clients, mode, repetition, options
+
+
+def waiting_async_cases():
+    """Compare equal delays with asynchronous Axum and rotating worker/runtime arms."""
+    arms = tuple(("fang", workers) for workers in WAITING_WORKERS) + (("gin", None), ("axum", None))
+    for repetition in range(1, WAITING_ASYNC_REPETITIONS + 1):
+        first = (repetition - 1) % len(arms)
+        for delay in WAITING_DELAYS:
+            for clients in EXTENDED_CLIENTS:
+                for framework, workers in arms[first:] + arms[:first]:
+                    variant = f"async-wait-{delay}ms" + (f"-{workers}workers" if workers is not None else "")
+                    options = dict(variant=variant, requests=WAITING_ASYNC_REQUESTS, stagger_ms=0,
+                                   trace=False, wait_ms=delay, extended_tail=True)
+                    if workers is not None:
+                        options["workers"] = workers
+                    yield framework, "json", clients, "keep-alive", repetition, options
+
+
+def waiting_summary(report):
+    cells = {}
+    for row in report["samples"]:
+        diagnostic = row["diagnostic"]
+        key = (diagnostic["wait_ms"], row["workload"], row["mode"], row["clients"],
+               row["framework"], diagnostic.get("workers"))
+        cells.setdefault(key, []).append(row)
+    lines = [
+        f"## Waiting handler comparison: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']}", "",
+        "Medians of passed samples only. Failed process starts or requests remain in the artifact.", "",
+        "| Wait ms | Payload | Mode | Clients | Server | Workers | Passed | Req/s | P99 ms | Server CPU µs/req | Switches/req | Peak MiB |",
+        "| ---: | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    async_wait = report["matrix"] == "waiting-async"
+    if async_wait:
+        lines[0] = f"## Blocking and asynchronous waiting comparison: {report['status']}"
+        lines[4] += " Axum uses Tokio timers, Gin uses Go timers, Fang uses blocking workers; requested delay is not guaranteed elapsed time."
+        lines[-2] = lines[-2].replace("P99 ms |", "P99 ms | P99.9 ms |")
+        lines[-1] += " ---: |"
+    for key, rows in cells.items():
+        valid_rows = [row for row in rows if row["status"] == "passed"]
+        valid = [latency_metrics(row) for row in valid_rows]
+        if async_wait:
+            for metrics, row in zip(valid, valid_rows, strict=True):
+                metrics["p99.9_ms"] = row["measurement"]["latency_ms"]["p99.9"]
+        def median(metric, precision):
+            values = [sample[metric] for sample in valid]
+            return f"{statistics.median(values):,.{precision}f}" if values and None not in values else "n/a"
+        delay, workload, mode, clients, framework, workers = key
+        lines.append("| " + " | ".join(map(str, (delay, workload, mode, clients, framework,
+                     workers if workers is not None else "runtime", f"{len(valid)}/{len(rows)}",
+                     median("requests_per_second", 0), median("p99_ms", 2),
+                     *([median("p99.9_ms", 2)] if async_wait else []),
+                     median("server_cpu_us_per_request", 1), median("server_switches_per_request", 2),
+                     median("server_peak_rss_mib", 1)))) + " |")
+    lines += ["", f"See `{report['matrix']}-results.json` for raw samples, limits, and failure reasons."]
+    return "\n".join(lines) + "\n"
 
 
 def latency_cases(arms):
@@ -892,7 +1424,7 @@ def latency_summary(report):
             *(format(value[name], form) for name in ("median", "minimum", "maximum")))
 
     def label(arm):
-        return arm if arm in ("fang", "gin") else f"`{arm[:9]}`"
+        return arm if arm in ("fang", *TARGETS) else f"`{arm[:9]}`"
 
     lines = [
         f"## Latency comparison: {report['status']}", "",
@@ -950,7 +1482,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
             failed = True
             publish()
             print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
-            if matrix not in ("backlog", "latency"):
+            if matrix not in ("backlog", "latency", "waiting", "waiting-async", "memory", "keratine", "adaptive"):
                 return 1
             continue
         publish()
@@ -971,7 +1503,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog", "accept",
-                                             "latency"), required=True)
+                                             "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive"), required=True)
     parser.add_argument("--revision", action="append", default=[], metavar="COMMIT",
                         help="another Fang executable in the bin directory; the first is the latency reference")
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -980,21 +1512,56 @@ def main():
     if args.revision and args.matrix != "latency":
         parser.error("--revision requires the latency matrix")
     args.output.mkdir(parents=True, exist_ok=True)
-    names = (("stock", "probe") if args.matrix == "accept" else ("fang", *args.revision)) + ("gin", "client")
+    names = (("stock", "probe") if args.matrix == "accept" else ("fang", *args.revision)) + (
+        tuple(ROUTINE_TARGETS) if args.matrix in ("routine", "extended") else
+        tuple(TARGETS) if args.matrix in TARGET_MATRICES else ("gin",)) + ("client",)
+    if args.matrix == "keratine":
+        names = ("fang", "keratine", "gin", "client")
     binaries = {name: args.bin_dir.resolve() / name for name in names}
     cpus = sorted(os.sched_getaffinity(0))
     env = dict(os.environ, GOMAXPROCS=str(len(cpus)))
     report = {
-        "schema_version": 1, "matrix": args.matrix, "status": "incomplete",
+        "schema_version": 2, "matrix": args.matrix, "status": "incomplete",
         "metadata": metadata(cpus, binaries, args.output), "samples": [], "comparisons": [],
     }
     levels = ROUTINE_CLIENTS + EXTENDED_CLIENTS if args.matrix == "extended" else ROUTINE_CLIENTS
 
     def publish():
         filename = (f"{args.matrix}-results.json"
-                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency") else "results.json")
+                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive") else "results.json")
         (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
+
+    if args.matrix == "keratine":
+        report["metadata"]["binaries"] = binary_identity(binaries)
+        report["metadata"]["keratine_commit"] = KERATINE_COMMIT
+        report["send_q_calibration"] = calibrate_send_q()
+        def run_keratine_sample(framework, workload, clients, mode, repetition, diagnostic):
+            return sample(framework, workload, clients, mode, repetition, binaries, args.output, env,
+                          diagnostic, report["send_q_calibration"])
+        return run_matrix_cases(args.matrix, keratine_cases(), report, publish, run_keratine_sample)
+
+    if args.matrix == "sse":
+        report["metadata"]["binaries"] = binary_identity(binaries)
+        for framework, workers, repetition in sse_cases():
+            report["samples"].append(sse_sample(framework, workers, repetition, binaries, args.output, env))
+            publish()
+        report["status"] = "passed" if all(row["status"] == "passed" for row in report["samples"]) else "failed"
+        publish()
+        return 0 if report["status"] == "passed" else 1
+
+    if args.matrix in ("waiting", "waiting-async", "memory", "adaptive"):
+        report["metadata"]["binaries"] = binary_identity(binaries)
+        report["metadata"]["worker_candidates"] = (ADAPTIVE_ARMS if args.matrix == "adaptive" else
+                                                    MEMORY_WORKERS if args.matrix == "memory" else WAITING_WORKERS)
+        report["metadata"]["pids_max"] = (Path("/sys/fs/cgroup/pids.max").read_text().strip()
+                                          if Path("/sys/fs/cgroup/pids.max").is_file() else None)
+
+        def run_waiting_sample(framework, workload, clients, mode, repetition, diagnostic):
+            return sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
+
+        cases = {"memory": memory_cases, "waiting": waiting_cases, "waiting-async": waiting_async_cases, "adaptive": adaptive_cases}[args.matrix]()
+        return run_matrix_cases(args.matrix, cases, report, publish, run_waiting_sample)
 
     if args.matrix == "latency":
         report["reference"] = args.revision[0] if args.revision else "gin"
@@ -1031,14 +1598,21 @@ def main():
 
         return run_matrix_cases(args.matrix, cases, report, publish, run_sample)
 
+    report["metadata"]["keratine_commit"] = KERATINE_COMMIT
+    report["metadata"]["keratine_backlog_patch"] = hashlib.sha256(
+        (Path(__file__).parent / "keratine" / "keratine-backlog.patch").read_bytes()).hexdigest()
+    report["send_q_calibration"] = calibrate_send_q()
+    diagnostic = dict(variant="matched-backlog-4096", requested_backlog=4096, requests=REQUESTS,
+                      stagger_ms=0, trace=False, sampling=False, extended_tail=True)
     for workload in WORKLOADS:
         for clients in levels:
             for mode in ("keep-alive", "new-tcp"):
                 first = len(report["samples"])
                 for repetition in range(1, REPETITIONS + 1):
-                    order = ("fang", "gin") if repetition % 2 else ("gin", "fang")
-                    for framework in order:
-                        row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env)
+                    servers = ("fang", *ROUTINE_TARGETS)
+                    for framework in servers if repetition % 2 else reversed(servers):
+                        row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env,
+                                     diagnostic, report["send_q_calibration"])
                         report["samples"].append(row)
                         if row["status"] != "passed":
                             report["status"] = "failed"
@@ -1046,7 +1620,8 @@ def main():
                             print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
                             return 1
                         publish()
-                report["comparisons"].append(compare(workload, mode, clients, report["samples"][first:]))
+                report["comparisons"] += [compare(workload, mode, clients, report["samples"][first:], target)
+                                          for target in ROUTINE_TARGETS]
     report["status"] = "passed"
     publish()
     return 0

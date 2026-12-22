@@ -1,5 +1,6 @@
 use crate::pool::Pool;
-use crate::{exchange_bounded, Middleware, Route, Router, Service, BODY_LIMIT};
+use crate::worker_policy::{ScaleDecision, ScalePolicy};
+use crate::{exchange_bounded, Middleware, Route, Router, Service, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::Input;
 use std::io;
@@ -11,6 +12,8 @@ use std::time::{Duration, Instant};
 
 const MAX_TIMEOUT_SECONDS: u64 = 86400;
 const MAX_REQUESTS: usize = 100;
+const MAX_WORKERS: usize = 1024;
+const GROW_RETRY_MILLIS: u64 = 1000;
 const DEFAULT_LISTEN_BACKLOG: u32 = 4096;
 const POLL_MILLIS: u64 = 10;
 const POLLIN: u8 = 1;
@@ -30,14 +33,20 @@ const ENOBUFS: i32 = 105;
 const EHOSTDOWN: i32 = 112;
 const EHOSTUNREACH: i32 = 113;
 
-/// Listener and per-connection limits. Both byte caps must be in 1..=65536. Timeouts
-/// must be positive and no longer than 24 hours.
+/// Listener and per-connection limits. Both byte caps must be in 1..=67108864 (64 MiB).
+/// Timeouts must be positive and no longer than 24 hours.
 /// Defaults: 65,536 bytes for each cap and five seconds for each timeout.
 pub struct ServerConfig {
     /// Requested Linux listen queue limit, 1..=i32::MAX (default 4096).
     /// Linux caps it at `net.core.somaxconn`.
     pub listen_backlog: u32,
+    /// Maximum decoded request body. Each worker can hold one body in memory. The complete body
+    /// must arrive within `read_timeout`, so raise both together.
     pub request_body_limit: usize,
+    /// Request body bytes that all connections of a concurrent server may hold together. None, the
+    /// default, sets no such limit. Must be at least `request_body_limit`. A request whose body does
+    /// not fit gets a fixed 503 and its connection closes. Serial serving holds one body at a time.
+    pub request_body_budget: Option<usize>,
     /// Maximum buffered body, raw stream unit, or encoded SSE event (not total stream size).
     pub response_body_limit: usize,
     /// Maximum inactivity during a receive, and maximum wait for the first bytes of a request.
@@ -51,8 +60,8 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         let timeout = Duration::from_secs(5);
-        Self { listen_backlog: DEFAULT_LISTEN_BACKLOG, request_body_limit: BODY_LIMIT, response_body_limit: BODY_LIMIT,
-            idle_timeout: timeout, read_timeout: timeout, write_timeout: timeout }
+        Self { listen_backlog: DEFAULT_LISTEN_BACKLOG, request_body_limit: BODY_LIMIT,
+            request_body_budget: None, response_body_limit: BODY_LIMIT, idle_timeout: timeout, read_timeout: timeout, write_timeout: timeout }
     }
 }
 
@@ -62,7 +71,11 @@ impl ServerConfig {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         for limit in [self.request_body_limit, self.response_body_limit] {
-            if limit == 0 || limit > BODY_LIMIT { return Err(io::ErrorKind::InvalidInput.into()); }
+            if limit == 0 || limit > MAX_BODY_LIMIT { return Err(io::ErrorKind::InvalidInput.into()); }
+        }
+        // Otherwise a body within its own limit could never be accepted.
+        if matches!(self.request_body_budget, Some(budget) if budget < self.request_body_limit) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
         for timeout in [self.idle_timeout, self.read_timeout, self.write_timeout] {
             if timeout.is_zero() || timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
@@ -76,13 +89,29 @@ impl ServerConfig {
 /// Limits for opt-in concurrent serving. Zero drain time closes every connection
 /// whose next request has not started.
 pub struct ConcurrentConfig {
-    /// Fixed worker count, 1..=64.
+    /// Fixed worker count, 1..=1024. The operating system may refuse thread creation.
     pub workers: usize,
     /// Connection slots beyond the worker count, 1..=1024. A connection that waits
     /// for its first or next request holds a slot, not a worker.
     pub queue_capacity: usize,
     /// Time after observed stop during which requests that wait for a worker, and the
     /// first request of an accepted connection, may start (at most 24 hours).
+    pub drain_timeout: Duration,
+}
+
+/// Opt-in adaptive concurrent serving limits. The existing fixed-worker path
+/// is unchanged. The configured maximum bounds both worker reservations and
+/// the number of connection slots allocated at startup.
+pub struct AdaptiveConfig {
+    /// Keep at least two workers for the shared readiness watch.
+    pub minimum_workers: usize,
+    /// Maximum worker count, at most 1,024.
+    pub maximum_workers: usize,
+    /// Extra connection slots beyond the maximum worker count, 1..=1024.
+    pub queue_capacity: usize,
+    /// Continuous interval without observed saturation before retiring resting workers.
+    pub quiet_for: Duration,
+    /// Deadline for starting waiting requests after admission stops.
     pub drain_timeout: Duration,
 }
 
@@ -154,16 +183,27 @@ impl Server {
         concurrent(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests)
     }
 
+    /// Serve with an explicit bounded worker range. The acceptor adds workers
+    /// only when requests wait and every worker is occupied. Resting workers
+    /// may retire after the configured quiet interval. A growth failure leaves
+    /// the started workers serving; an initial worker-start failure returns an
+    /// error. Synchronous callbacks still hold their worker until they return.
+    pub fn run_adaptive(self, router: &Router, stop: &AtomicBool, limits: AdaptiveConfig) -> io::Result<()> {
+        let Server { listener, config, max_requests } = self;
+        let fd = listener.as_raw_fd();
+        concurrent_adaptive(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests)
+    }
+
     fn serve(self, service: Service, stop: &AtomicBool) -> io::Result<()> {
         let mut hinted = false;
         while !stop.load(Ordering::Acquire) {
             match self.listener.accept() {
-                Ok((stream, _)) => {
+                Ok((stream, peer)) => {
                     hinted = false;
                     let start = Instant::try_now()?;
                     if stop.load(Ordering::Acquire) { break; }
-                    let _ = exchange_bounded(stream, start, &service, &self.config, self.max_requests,
-                        || !stop.load(Ordering::Acquire));
+                    let _ = exchange_bounded(stream, Some(peer), start, &service, &self.config,
+                        self.max_requests, || !stop.load(Ordering::Acquire));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     wait_after_block(&mut hinted, || poll_listener(self.listener.as_raw_fd()), thread::try_sleep)?;
@@ -231,11 +271,12 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
 fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
     accept: F, poll: P, config: &ServerConfig,
     router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
-    if limits.workers == 0 || limits.workers > 64 || limits.queue_capacity == 0
+    if limits.workers == 0 || limits.workers > MAX_WORKERS || limits.queue_capacity == 0
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let pool = Pool::new(limits.workers + limits.queue_capacity, Service::Compiled(router), config, stop, max_requests)?;
+    let mut pool = Pool::new(limits.workers + limits.queue_capacity, Service::Compiled(router), config, stop, max_requests)?;
+    if router.websocket_enabled() { pool.enable_websockets(limits.queue_capacity); }
     // Workers beyond the number of CPUs take turns. Without a count nobody does.
     let spare = match thread::available_parallelism() {
         Ok(cpus) => limits.workers.saturating_sub(cpus.get()),
@@ -255,9 +296,92 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
     })
 }
 
+fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
+    accept: F, poll: P, config: &ServerConfig, router: &Router, stop: &AtomicBool,
+    limits: AdaptiveConfig, max_requests: usize) -> io::Result<()> {
+    if limits.minimum_workers < 2 || limits.maximum_workers > MAX_WORKERS
+        || limits.queue_capacity == 0 || limits.queue_capacity > 1024
+        || limits.quiet_for > Duration::from_secs(MAX_TIMEOUT_SECONDS)
+        || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut policy = ScalePolicy::new(limits.minimum_workers, limits.maximum_workers, limits.quiet_for)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut pool = Pool::new(limits.maximum_workers + limits.queue_capacity,
+        Service::Compiled(router), config, stop, max_requests)?;
+    if router.websocket_enabled() { pool.enable_websockets(limits.queue_capacity); }
+    pool.enable_adaptive(limits.minimum_workers, limits.maximum_workers,
+        thread::available_parallelism().ok().map(|cpus| cpus.get()));
+    let pool_ref = &pool;
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for _ in 0..limits.minimum_workers {
+            if !pool_ref.reserve_worker() {
+                pool_ref.close();
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            match thread::Builder::new().spawn_scoped(scope, move || pool_ref.work(0)) {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    pool_ref.cancel_worker_reservations(1);
+                    pool_ref.close();
+                    return Err(error);
+                }
+            }
+        }
+        let mut retry = None;
+        let deadline = admit_with_tick(accept, poll, pool_ref, stop, limits.drain_timeout, |now| {
+            if stop.load(Ordering::Acquire) { return Ok(()); }
+            // Joining a finished worker does not wait for a running handler.
+            let mut index = 0;
+            while index < workers.len() {
+                if workers[index].is_finished() {
+                    workers.swap_remove(index).join().unwrap();
+                } else {
+                    index += 1;
+                }
+            }
+            let Some(demand) = pool_ref.adaptive_demand() else { return Ok(()); };
+            let observed_watchers = demand.watchers;
+            match policy.decide(now, demand) {
+                ScaleDecision::Hold => (),
+                ScaleDecision::Retire(count) => pool_ref.retire_workers(count),
+                ScaleDecision::Grow(count) => {
+                    if matches!(retry, Some(until) if now < until) { return Ok(()); }
+                    // Unjoined handles also count against the configured maximum.
+                    let count = pool_ref.reserve_growth(count.min(limits.maximum_workers.saturating_sub(workers.len())), observed_watchers);
+                    for index in 0..count {
+                        match thread::Builder::new().spawn_scoped(scope, move || pool_ref.work(0)) {
+                            Ok(worker) => workers.push(worker),
+                            Err(_) => {
+                                // Keep serving with the workers already started. Do not retry
+                                // a refused batch on every admission tick.
+                                pool_ref.cancel_worker_reservations(count - index);
+                                retry = now.checked_add(Duration::from_millis(GROW_RETRY_MILLIS));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        });
+        let result = deadline.and_then(|end| pool_ref.await_drain(end));
+        pool_ref.close();
+        for worker in workers { worker.join().unwrap(); }
+        result
+    })
+}
+
 fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
-    mut accept: F, mut poll: P, pool: &Pool,
-    stop: &AtomicBool, drain_timeout: Duration) -> io::Result<Instant> {
+    accept: F, poll: P, pool: &Pool, stop: &AtomicBool, drain_timeout: Duration) -> io::Result<Instant> {
+    admit_with_tick(accept, poll, pool, stop, drain_timeout, |_| Ok(()))
+}
+
+fn admit_with_tick<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>,
+    T: FnMut(Instant) -> io::Result<()>>(
+    mut accept: F, mut poll: P, pool: &Pool, stop: &AtomicBool, drain_timeout: Duration,
+    mut tick: T) -> io::Result<Instant> {
     let mut hinted = false;
     let mut swept = None;
     let outcome = loop {
@@ -268,10 +392,10 @@ fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Re
             Err(error) => break Err(error),
         };
         match accepted {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
                 hinted = false;
                 if stop.load(Ordering::Acquire) { break Ok(()); }
-                pool.admit(stream, now);
+                pool.admit(stream, Some(peer), now);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if stop.load(Ordering::Acquire) { break Ok(()); }
@@ -289,6 +413,7 @@ fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Re
         if is_due {
             swept = Some(now);
             if let Err(error) = pool.sweep(now) { break Err(error); }
+            if let Err(error) = tick(now) { break Err(error); }
         }
     };
     pool.end_admission(accept, outcome, drain_timeout)
@@ -390,7 +515,7 @@ fn idle_admission_rechecks_accept_and_stop() {
         let mut second = Some(second);
         let mut accepts = 0;
         let mut polls = 0;
-        pool.admit(first, Instant::now());
+        pool.admit(first, None, Instant::now());
         let result = admit(|| {
             accepts += 1;
             assert!(accepts <= 4);
@@ -407,7 +532,7 @@ fn idle_admission_rechecks_accept_and_stop() {
                 }
                 2 => poll_hint(1), // Spurious: accept, back off, accept.
                 3 => {
-                    if let Some(stream) = second.take() { pool.admit(stream, Instant::now()); }
+                    if let Some(stream) = second.take() { pool.admit(stream, None, Instant::now()); }
                     if fatal { return poll_hint(-12); }
                     stop.store(true, Ordering::Release);
                     poll_hint(INTERRUPTED)
@@ -431,7 +556,7 @@ fn accept_reports_invalid_descriptor_after_poll_hint() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-    pool.admit(stream, Instant::now());
+    pool.admit(stream, None, Instant::now());
     let mut accepts = 0;
     let result = admit(|| {
         accepts += 1;
@@ -634,13 +759,21 @@ fn fatal_accept_joins_waiting_workers() {
 fn configuration_rejects_out_of_range_limits() {
     let mut config = ServerConfig::default();
     assert!(config.validate().is_ok());
-    for bad in [0, BODY_LIMIT + 1] {
+    for limit in [1, BODY_LIMIT + 1, MAX_BODY_LIMIT] {
+        assert!(ServerConfig { request_body_limit: limit, response_body_limit: limit, ..ServerConfig::default() }
+            .validate().is_ok());
+    }
+    for bad in [0, MAX_BODY_LIMIT + 1] {
         config.request_body_limit = bad;
         assert!(config.validate().is_err());
         config.request_body_limit = 1;
         config.response_body_limit = bad;
         assert!(config.validate().is_err());
         config.response_body_limit = 1;
+    }
+    for (budget, expected) in [(BODY_LIMIT - 1, false), (BODY_LIMIT, true), (usize::MAX, true)] {
+        let config = ServerConfig { request_body_budget: Some(budget), ..ServerConfig::default() };
+        assert_eq!(config.validate().is_ok(), expected);
     }
     assert!(ServerConfig {
         idle_timeout: Duration::from_secs(MAX_TIMEOUT_SECONDS),
@@ -717,3 +850,286 @@ fn stop_ends_a_shortage() {
         ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO }, 1).unwrap();
     assert_eq!(calls, 1);
 }
+
+#[test]
+fn adaptive_growth_serves_more_waiting_handlers_than_minimum() {
+    use crate::{Request, RequestValues, Response, RouterBuilder};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default()).unwrap();
+    let address = server.local_addr().unwrap();
+    let stop = AtomicBool::new(false);
+    let release = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicUsize::new(0));
+    let mut builder = RouterBuilder::new(&[]);
+    let count = entered.clone();
+    let gate = release.clone();
+    builder.add_pattern_with_context(b"GET", b"/held", move |_: &Request, _: &mut RequestValues| {
+        count.fetch_add(1, Ordering::Release);
+        wait_for_test_flag(&gate);
+        Response::text("ok")
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    thread::scope(|scope| {
+        let stop_ref = &stop;
+        let router_ref = &router;
+        let serving = scope.spawn(move || server.run_adaptive(router_ref, stop_ref,
+            AdaptiveConfig { minimum_workers: 2, maximum_workers: 4, queue_capacity: 1,
+                quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO }));
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.write_all(b"GET /held HTTP/1.0\r\n\r\n").unwrap();
+            clients.push(client);
+        }
+        let start = Instant::now();
+        while entered.load(Ordering::Acquire) < 4 {
+            assert!(start.elapsed() < Duration::from_secs(5), "adaptive pool did not grow");
+            thread::sleep(Duration::from_millis(1));
+        }
+        release.store(true, Ordering::Release);
+        for mut client in clients {
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).unwrap();
+            assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n") && wire.ends_with(b"ok"));
+        }
+        stop.store(true, Ordering::Release);
+        serving.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn invalid_adaptive_bounds_return_before_spawning() {
+    let stop = AtomicBool::new(false);
+    let router = crate::RouterBuilder::new(&[]).build().unwrap();
+    for (minimum, maximum) in [(0, 64), (1, 64), (64, 32), (2, 1025)] {
+        let server = Server::bind("127.0.0.1:0", ServerConfig::default()).unwrap();
+        let result = server.run_adaptive(&router, &stop, AdaptiveConfig {
+            minimum_workers: minimum, maximum_workers: maximum, queue_capacity: 1,
+            quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO,
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn expanded_workers_keep_http_available_and_bound_stream_overload() {
+    use crate::{Request, RequestValues, Response, RouterBuilder};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    struct SignalOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SignalOnDrop<'_> {
+        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+    }
+
+    fn request(address: SocketAddr, wire: &[u8]) -> TcpStream {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(wire).unwrap();
+        client
+    }
+
+    fn event_stream(address: SocketAddr) -> TcpStream {
+        let mut client = request(address, b"GET /events HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n");
+        let expected = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nd\r\ndata: ready\n\n\r\n";
+        let mut head = vec![0; expected.len()];
+        client.read_exact(&mut head).unwrap();
+        assert_eq!(head.as_slice(), expected);
+        client
+    }
+
+    for drain in [Duration::ZERO, Duration::from_secs(5)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let fd = listener.as_raw_fd();
+        let stop = AtomicBool::new(false);
+        let release = Arc::new(AtomicBool::new(false));
+        let stopped = AtomicBool::new(false);
+        let accepted = AtomicUsize::new(0);
+        let mut builder = RouterBuilder::new(&[]);
+        let gate = release.clone();
+        builder.add_pattern_with_context(b"GET", b"/events", move |_: &Request, _: &mut RequestValues| {
+            let gate = gate.clone();
+            Ok(Response::sse(move |stream| {
+                stream.send_data("ready")?;
+                wait_for_test_flag(&gate);
+                stream.send_data("done")
+            }))
+        }, &[]).unwrap();
+        builder.add_pattern_with_context(b"GET", b"/health", |_: &Request, _: &mut RequestValues| {
+            Response::text("ok")
+        }, &[]).unwrap();
+        let router = builder.build().unwrap();
+        let config = ServerConfig { write_timeout: Duration::from_secs(20), ..ServerConfig::default() };
+        thread::scope(|scope| {
+            let accepted_ref = &accepted;
+            let signal = SignalOnDrop(&stopped);
+            let stop_ref = &stop;
+            let router_ref = &router;
+            let config_ref = &config;
+            let server = scope.spawn(move || {
+                concurrent(move || {
+                    let _signal = &signal;
+                    let result = listener.accept();
+                    if result.is_ok() { accepted_ref.fetch_add(1, Ordering::Release); }
+                    result
+                }, || poll_listener(fd), config_ref, router_ref, stop_ref,
+                    ConcurrentConfig { workers: 65, queue_capacity: 1, drain_timeout: drain }, 1)
+            });
+            let mut active = Vec::new();
+            for _ in 0..64 { active.push(event_stream(address)); }
+
+            // The sixty-fifth worker can serve ordinary HTTP while 64 SSE
+            // producers are still waiting for the release flag.
+            let mut probe = request(address, b"GET /health HTTP/1.0\r\n\r\n");
+            let mut wire = Vec::new();
+            probe.read_to_end(&mut wire).unwrap();
+            assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n") && wire.ends_with(b"ok"));
+            active.push(event_stream(address));
+
+            // All 65 workers and eventually the one extra slot are occupied.
+            let mut queued = request(address, b"GET /health HTTP/1.0\r\n\r\n");
+            let start = Instant::now();
+            while accepted.load(Ordering::Acquire) < 67 {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut refused = request(address, b"GET /health HTTP/1.0\r\n\r\n");
+            assert_unanswered(&mut refused);
+
+            stop.store(true, Ordering::Release);
+            wait_for_test_flag(&stopped);
+            release.store(true, Ordering::Release);
+            for mut client in active {
+                let mut tail = Vec::new();
+                client.read_to_end(&mut tail).unwrap();
+                assert_eq!(tail.as_slice(), b"c\r\ndata: done\n\n\r\n0\r\n\r\n");
+            }
+            if drain.is_zero() {
+                assert_unanswered(&mut queued);
+            } else {
+                let mut wire = Vec::new();
+                queued.read_to_end(&mut wire).unwrap();
+                assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n") && wire.ends_with(b"ok"));
+            }
+            server.join().unwrap().unwrap();
+        });
+        assert!(TcpListener::bind(address).is_ok());
+    }
+}
+
+#[test]
+fn websocket_upgrade_parks_sessions_and_preserves_http_capacity() {
+    use crate::{App, Response, WebSocketEvent, WebSocketMessage};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    fn connect(address: SocketAddr, request: &[u8]) -> TcpStream {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(request).unwrap();
+        client
+    }
+
+    fn reply(client: &mut TcpStream, prefix: &[u8]) {
+        let mut wire = vec![0; prefix.len()];
+        client.read_exact(&mut wire).unwrap();
+        assert_eq!(wire.as_slice(), prefix);
+    }
+
+    const REQUEST: &[u8] = b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://example.test\r\n\r\n";
+    const ACCEPT: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    for adaptive in [false, true] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let regular = count.clone();
+        let mut app = App::new();
+        app.get(b"/health", move |_, _| {
+            regular.fetch_add(1, Ordering::Release);
+            Response::text("ok")
+        }).unwrap();
+        app.websocket(b"/ws", |_, _| Response::websocket(Some(b"https://example.test"), |event, writer| {
+            match event {
+                WebSocketEvent::Message(WebSocketMessage::Text(text)) => writer.send_text(text.as_str()),
+                WebSocketEvent::Message(WebSocketMessage::Binary(bytes)) => writer.send_binary(&bytes),
+                _ => Ok(()),
+            }
+        })).unwrap();
+        let router = app.into_router().unwrap();
+        let server = Server::bind("127.0.0.1:0", ServerConfig::default()).unwrap();
+        let address = server.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let stop_ref = &stop;
+            let router_ref = &router;
+            let served = scope.spawn(move || {
+                if adaptive {
+                    server.run_adaptive(router_ref, stop_ref, AdaptiveConfig {
+                        minimum_workers: 2, maximum_workers: 4, queue_capacity: 4,
+                        quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO,
+                    })
+                } else {
+                    server.run_concurrent(router_ref, stop_ref,
+                        ConcurrentConfig { workers: 2, queue_capacity: 4, drain_timeout: Duration::ZERO })
+                }
+            });
+            let mut rejected = connect(address, b"GET /health HTTP/1.1\r\nHost:x\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+            reply(&mut rejected, b"HTTP/1.1 400 Bad Request\r\n");
+            assert_eq!(count.load(Ordering::Acquire), 0);
+            let mut rejected_origin = connect(address, b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://other.test\r\n\r\n");
+            reply(&mut rejected_origin, b"HTTP/1.1 403 Forbidden\r\n");
+            let mut rejected_version = connect(address, b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\nOrigin: https://example.test\r\n\r\n");
+            reply(&mut rejected_version, b"HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nSec-WebSocket-Version: 13\r\n");
+            drop(rejected);
+            drop(rejected_origin);
+            drop(rejected_version);
+
+            let mut clients = Vec::new();
+            // Pipeline the RFC example's first masked frame behind the HTTP head.
+            let mut request = REQUEST.to_vec();
+            request.extend_from_slice(&[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]);
+            let mut first = connect(address, &request);
+            reply(&mut first, ACCEPT);
+            reply(&mut first, b"\x81\x05Hello");
+            clients.push(first);
+            for _ in 1..4 {
+                let mut client = connect(address, REQUEST);
+                reply(&mut client, ACCEPT);
+                clients.push(client);
+            }
+
+            // Four idle WebSockets have not retained either of the two workers.
+            let mut health = connect(address, b"GET /health HTTP/1.0\r\n\r\n");
+            reply(&mut health, b"HTTP/1.0 200 OK\r\n");
+            assert_eq!(count.load(Ordering::Acquire), 1);
+            let mut refused = connect(address, REQUEST);
+            reply(&mut refused, b"HTTP/1.1 503 Service Unavailable\r\n");
+            drop(refused);
+            drop(health);
+
+            for mut client in clients {
+                client.write_all(&[0x89, 0x80, 1, 2, 3, 4, 0x88, 0x82, 0, 0, 0, 0, 3, 232]).unwrap();
+                reply(&mut client, &[0x8a, 0, 0x88, 2, 3, 232]);
+                let mut tail = [0; 1];
+                assert_eq!(client.read(&mut tail).unwrap(), 0);
+            }
+
+            let mut final_client = connect(address, REQUEST);
+            reply(&mut final_client, ACCEPT);
+            stop.store(true, Ordering::Release);
+            served.join().unwrap().unwrap();
+            let mut tail = Vec::new();
+            final_client.read_to_end(&mut tail).unwrap();
+            assert!(tail.is_empty() || tail.as_slice() == [0x88, 2, 3, 233]);
+        });
+    }
+}
+

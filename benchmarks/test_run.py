@@ -6,11 +6,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
-from run import (SERVER_TIMEOUT, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
+from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
                  accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
-                 trace_overhead, unavailable, verify_backlog)
+                 memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
+                 verify_backlog, waiting_cases, waiting_async_cases)
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -431,6 +432,142 @@ def latency_row(arm, repetition, rps=1000.0, p99=1.0, status="passed", clients=1
             client_cpu=dict(seconds=0.25)))
 
 
+class WaitingTests(unittest.TestCase):
+    def test_memory_matrix_rotates_worker_counts(self):
+        cases = list(memory_cases())
+        self.assertEqual(len(cases), 75)
+        positions = {}
+        for start in range(0, 75, 5):
+            block = cases[start:start + 5]
+            self.assertEqual({case[5]["workers"] for case in block}, {64, 256, 512, 768, 1024})
+            self.assertEqual(len({(case[2], case[4], case[5]["wait_ms"]) for case in block}), 1)
+            for position, case in enumerate(block):
+                self.assertTrue(case[5]["memory_profile"])
+                positions.setdefault((case[2], case[5]["wait_ms"], case[5]["workers"]), []).append(position)
+        self.assertEqual(len(positions), 15)
+        self.assertTrue(all(sorted(seen) == list(range(5)) for seen in positions.values()))
+
+    def test_memory_snapshot_reports_bytes_and_thread_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "42").mkdir()
+            (root / "42/status").write_text("VmRSS:\t128 kB\nVmSize:\t1024 kB\nThreads:\t66\n")
+            (root / "42/smaps_rollup").write_text("Rss: 128 kB\nPrivate_Dirty: 64 kB\n")
+            (root / "42/smaps").write_text("example mapping\n")
+            result = process_memory(42, root, "ready", keep_maps=True, proc=root)
+            self.assertEqual(result["status"]["value"], dict(VmRSS=131072, VmSize=1048576, Threads=66))
+            self.assertEqual(result["smaps_rollup"]["value"]["Private_Dirty"], 65536)
+            self.assertEqual((root / "ready.smaps").read_text(), "example mapping\n")
+            self.assertEqual(process_memory(43, root, "missing", proc=root)["status"]["status"], "unavailable")
+
+    def test_stack_mapping_attribution_deduplicates_and_reports_coverage(self):
+        maps = (
+            "1000-3000 rw-p 00000000 00:00 0\nRss: 8 kB\nPss: 6 kB\nPrivate_Dirty: 4 kB\n"
+            "4000-8000 rw-p 00000000 00:00 0 [stack]\nRss: 4 kB\nPss: 4 kB\nPrivate_Dirty: 4 kB\n"
+            "9000-a000 rw-p 00000000 08:02 2 /file\nRss: 4 kB\n"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tasks = root / "42/task"
+            for tid, line in enumerate(("0 0x0 0x0 0x0 0x0 0x0 0x0 0x2000 0x10",
+                                        "-1 0x2100 0x10", "-1 0x7000 0x10",
+                                        "running", "-1 0x9500 0x10", "bad record", None)):
+                task = tasks / str(tid)
+                task.mkdir(parents=True)
+                if line is not None:
+                    (task / "syscall").write_text(line)
+            result = stack_mapping_residency(42, maps, root)
+            self.assertEqual(result["status"], "measured")
+            value = result["value"]
+            self.assertEqual(value["coverage"], dict(threads=7, sampled=7, matched=3, running=1,
+                                                     inaccessible=1, malformed=1, outside_candidate=1, capped=0))
+            self.assertEqual(value["unique_mappings"], 2)
+            self.assertEqual(value["size_bytes"], 24576)
+            self.assertEqual(value["rss_bytes"], 12288)
+            self.assertEqual(value["pss_bytes"], 10240)
+            self.assertEqual(value["private_dirty_bytes"], 8192)
+            empty = stack_mapping_residency(42, "1000-3000 r--p 00000000 00:00 0", root)
+            self.assertEqual(empty["status"], "unavailable")
+            self.assertEqual(empty["coverage"]["matched"], 0)
+
+    def test_sse_matrix_rotates_all_four_arms(self):
+        cases = list(sse_cases())
+        self.assertEqual(len(cases), 16)
+        for start in range(0, 16, 4):
+            block = cases[start:start + 4]
+            self.assertEqual({case[:2] for case in block}, {('fang', 64), ('fang', 256), ('fang', 1024), ('gin', None)})
+            self.assertEqual(len({case[2] for case in block}), 1)
+        for arm in {case[:2] for case in cases}:
+            self.assertEqual(sorted(i % 4 for i, case in enumerate(cases) if case[:2] == arm), [0, 1, 2, 3])
+
+    def test_waiting_matrix_covers_worker_counts_delays_and_rotates(self):
+        cases = list(waiting_cases())
+        self.assertEqual(len(cases), 400)
+        positions = {}
+        for start in range(0, len(cases), 4):
+            block = cases[start:start + 4]
+            self.assertEqual(len({(case[1:5], case[5]["wait_ms"], case[5]["requests"])
+                                  for case in block}), 1)
+            arms = {(case[0], case[5].get("workers")) for case in block}
+            self.assertEqual(arms, {("fang", 64), ("fang", 256), ("fang", 1024), ("gin", None)})
+            for position, (framework, workload, clients, mode, _, options) in enumerate(block):
+                self.assertEqual(options["requests"] % clients, 0)
+                self.assertFalse(options["trace"])
+                key = (framework, options.get("workers"), workload, mode, clients, options["wait_ms"])
+                positions.setdefault(key, []).append(position)
+        self.assertEqual(len(positions), 100)
+        self.assertTrue(all(sorted(seen) == [0, 1, 2, 3] for seen in positions.values()))
+        self.assertEqual({(case[5]["wait_ms"], case[2]) for case in cases if case[5]["wait_ms"]},
+                         {(delay, clients) for delay in (1, 20, 100) for clients in (64, 256, 1024)})
+
+    def test_adaptive_matrix_rotates_arms_and_preserves_burst_load(self):
+        cases = list(adaptive_cases())
+        self.assertEqual(len(cases), 36)
+        self.assertEqual(len({(row[1:5], row[-1]["variant"]) for row in cases}), len(cases))
+        order = ["fixed-64", "fixed-1024", "adaptive"]
+        for start in range(0, len(cases), 3):
+            group = cases[start:start + 3]
+            first = group[0][4] - 1
+            self.assertEqual([row[-1]["arm"] for row in group], order[first:] + order[:first])
+            self.assertEqual(len({(row[1:5], row[-1]["requests"], row[-1]["wait_ms"]) for row in group}), 1)
+            self.assertTrue(all(row[-1]["adaptive_profile"] for row in group))
+        self.assertEqual(server_command("fang", {"adaptive": True, "wait_ms": 20}),
+                         ["fang", "--adaptive", "--wait-ms=20"])
+
+    def test_async_waiting_arms_and_equal_request_counts(self):
+        cases = list(waiting_async_cases())
+        self.assertEqual(len(cases), 225)
+        order = [("fang", 64), ("fang", 256), ("fang", 1024), ("gin", None), ("axum", None)]
+        for i in range(0, len(cases), 5):
+            group = cases[i:i + 5]
+            rep = group[0][4]
+            first = (rep - 1) % len(order)
+            self.assertEqual([(row[0], row[-1].get("workers")) for row in group], order[first:] + order[:first])
+            self.assertEqual(len({(row[1:5], row[-1]["wait_ms"], row[-1]["requests"]) for row in group}), 1)
+            self.assertEqual(group[0][-1]["requests"], 16384)
+            self.assertTrue(all(row[-1]["extended_tail"] for row in group))
+
+    def test_keratine_matrix_matches_backlog_workers_and_rotates(self):
+        cases = list(keratine_cases())
+        self.assertEqual(len(cases), 96)
+        for start in range(0, len(cases), 2):
+            a, b = cases[start:start + 2]
+            self.assertEqual(a[1:], b[1:])
+            self.assertEqual((a[0], b[0]), ("fang", "keratine") if a[4] % 2 else ("keratine", "fang"))
+            self.assertEqual(a[-1]["workers"], 64)
+            self.assertEqual(a[-1]["requested_backlog"], 128)
+            self.assertFalse(a[-1]["sampling"])
+            self.assertEqual(a[-1]["requests"], min(16384, a[2] * 4096))
+            self.assertLessEqual(a[-1]["requests"] // a[2], 4096)
+
+    def test_waiting_server_options_do_not_change_stock_command(self):
+        self.assertEqual(server_command("server", None), ["server"])
+        self.assertEqual(server_command("server", {"requested_backlog": 128}), ["server", "--backlog=128"])
+        self.assertEqual(server_command("fang", {"wait_ms": 20, "workers": 256}),
+                         ["fang", "--workers=256", "--wait-ms=20"])
+        self.assertEqual(server_command("gin", {"wait_ms": 20}), ["gin", "--wait-ms=20"])
+
+
 class LatencyTests(unittest.TestCase):
     def test_each_arm_holds_each_position_equally_often(self):
         arms = ("fang", "a" * 40, "gin")
@@ -513,12 +650,38 @@ class LatencyTests(unittest.TestCase):
             text = (Path(temp) / "summary.md").read_text()
         self.assertEqual((status, result["status"], result["reference"]), (1, "failed", revision))
         self.assertEqual(set(result["metadata"]["connection_tracking"]), {"before", "after"})
-        self.assertEqual(seen[:3], ["fang", revision, "gin"])
-        self.assertEqual(len(result["samples"]), 288)
-        self.assertEqual(len(result["comparisons"]), 48)
+        self.assertEqual(seen[:4], ["fang", revision, "gin", "axum"])
+        self.assertEqual(len(result["samples"]), 384)
+        self.assertEqual(len(result["comparisons"]), 64)
         self.assertIn("| plaintext | keep-alive | 16 | fang | 5/6 | 1,000 | 0.500 | 0.80 | 1.00 (1.00 to 1.00) "
                       "| 6 | 0 | 5 | 500.0 | 2.00 | 4.0 |", text)
-        self.assertIn("| json | new-tcp | 1024 | gin | +0.0 (+0.0 to +0.0) |", text)
+        for target in ("gin", "axum"):
+            self.assertIn(f"| json | new-tcp | 1024 | {target} | +0.0 (+0.0 to +0.0) |", text)
+
+    def test_routine_matrix_compares_fang_with_each_target(self):
+        seen = []
+
+        def fake_sample(framework, workload, clients, mode, repetition, *args):
+            seen.append(framework)
+            self.assertEqual(args[-2]["requested_backlog"], 4096)
+            self.assertFalse(args[-2]["sampling"])
+            row = latency_row(framework, repetition, rps={"fang": 1000.0, "gin": 500.0, "axum": 2000.0, "keratine": 800.0}[framework],
+                              clients=clients)
+            return dict(row, workload=workload, mode=mode, executable_bytes=1, server_cpu_percent=observed(100))
+
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("run.metadata", return_value={"fang_commit": "test"}), \
+                patch("run.calibrate_send_q", return_value={}), \
+                patch("run.sample", side_effect=fake_sample), \
+                patch.object(sys, "argv", ["run.py", "--matrix", "routine", "--bin-dir", temp, "--output", temp]):
+            self.assertEqual(main(), 0)
+            result = json.loads((Path(temp) / "results.json").read_text())
+            text = (Path(temp) / "summary.md").read_text()
+        self.assertEqual(seen[:8], ["fang", "gin", "axum", "keratine", "keratine", "axum", "gin", "fang"])
+        self.assertEqual((len(result["samples"]), len(result["comparisons"])), (64, 24))
+        self.assertIn("| plaintext | keep-alive | 1 | Gin | 1000.00 | 500.00 | +100.00% | +0.00% |", text)
+        self.assertIn("| plaintext | keep-alive | 1 | Axum | 1000.00 | 2000.00 | -50.00% | +0.00% |", text)
+        self.assertIn("| plaintext | keep-alive | 1 | Keratine | 1000.00 | 800.00 | +25.00% | +0.00% |", text)
 
     def test_revision_requires_the_latency_matrix(self):
         with patch.object(sys, "argv", ["run.py", "--matrix", "routine", "--revision", "c" * 40,
