@@ -11,6 +11,10 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3]
     env:
       GOTOOLCHAIN: local
       CGO_ENABLED: '0'
@@ -72,6 +76,6 @@ jobs:
           read -ra revisions <<< "$REVISIONS"
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" \
+            env "PATH=$PATH" "HOME=$HOME" REPETITIONS=5 \
             python3 -I .github/side/tail_checks.py .github/side/stages.bt "$RUNNER_TEMP/client" \
             "before=$RUNNER_TEMP/bin/${revisions[0]}" "after=$RUNNER_TEMP/bin/${revisions[1]}" "gin=$RUNNER_TEMP/bin/gin"

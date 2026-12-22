@@ -46,8 +46,8 @@ def split(maps):
             "overtaken": maps.get("@overtaken")}
 
 
-def load(client, port, clients, total, gogc):
-    done = subprocess.run([client, "-port", str(port), "-clients", str(clients), "-requests", str(total // clients)],
+def load(client, port, clients, total, gogc, cpus):
+    done = subprocess.run(["taskset", "-c", cpus, client, "-port", str(port), "-clients", str(clients), "-requests", str(total // clients)],
                           stdout=subprocess.PIPE, env=dict(os.environ, GOGC=gogc), timeout=120)
     report = json.loads(done.stdout)
     latency = sorted(report["latency_ns"])
@@ -59,9 +59,10 @@ def load(client, port, clients, total, gogc):
             "p50_ms": at(0.5), "p95_ms": at(0.95), "p99_ms": at(0.99), "max_ms": round(latency[-1] / 1e6, 1)}
 
 
-def measure(script, client, server_path, clients, gogc, traced):
+def measure(script, client, server_path, clients, gogc, placement, traced):
+    server_cpus, client_cpus = placement
     with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as events:
-        server = subprocess.Popen([server_path], stdin=subprocess.PIPE, stdout=out)
+        server = subprocess.Popen(["taskset", "-c", server_cpus, server_path], stdin=subprocess.PIPE, stdout=out)
         try:
             while True:
                 out.seek(0)
@@ -72,16 +73,16 @@ def measure(script, client, server_path, clients, gogc, traced):
                     raise RuntimeError(f"server ended with {server.returncode}")
                 time.sleep(0.02)
             port = int(line.split()[1])
-            load(client, port, clients, clients * 4, gogc)
+            load(client, port, clients, clients * 4, gogc, client_cpus)
             if not traced:
-                return load(client, port, clients, 65536, gogc)
-            tracer = subprocess.Popen(["sudo", "env", "BPFTRACE_MAP_KEYS_MAX=65536", "BPFTRACE_MAX_MAP_KEYS=65536",
+                return load(client, port, clients, 65536, gogc, client_cpus)
+            tracer = subprocess.Popen(["sudo", "env", "BPFTRACE_MAX_MAP_KEYS=65536",
                                        "bpftrace", "-q", "-f", "json",
                                        script, str(port)], stdout=events, stderr=subprocess.PIPE, text=True)
-            time.sleep(6)
+            time.sleep(4)
             if tracer.poll() is not None:
                 raise RuntimeError(tracer.stderr.read())
-            row = load(client, port, clients, 65536, gogc)
+            row = load(client, port, clients, 65536, gogc, client_cpus)
             subprocess.run(["sudo", "pkill", "-INT", "-x", "bpftrace"], check=True)
             _, problems = tracer.communicate(timeout=60)
             events.seek(0)
@@ -103,10 +104,10 @@ if __name__ == "__main__":
     servers = [item.split("=", 1) for item in sys.argv[3:]]
     for repetition in range(int(os.environ.get("REPETITIONS", "4"))):
         first = repetition % len(servers)
-        for clients in (256, 1024):
-            for gogc in ("100", "off"):
+        for placement, gogc in (("0-3", "0-3"), "100"), (("0-3", "0-3"), "off"), (("0", "1-3"), "100"):
+            for clients in (64, 256, 1024) if placement[0] == "0" else (256, 1024):
                 for traced in (True, False):
                     for name, path in servers[first:] + servers[:first]:
-                        row = measure(script, client, path, clients, gogc, traced)
-                        print(json.dumps(dict(server=name, clients=clients, gogc=gogc, repetition=repetition, **row)),
-                              flush=True)
+                        row = measure(script, client, path, clients, gogc, placement, traced)
+                        print(json.dumps(dict(server=name, clients=clients, gogc=gogc, server_cpus=placement[0],
+                                              repetition=repetition, **row)), flush=True)

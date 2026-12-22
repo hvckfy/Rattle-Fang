@@ -30,18 +30,13 @@ kprobe:tcp_sendmsg
   delete(@est[arg0]); delete(@req[arg0]); delete(@acc[arg0]); delete(@place[arg0]);
 }
 
-kprobe:tcp_recvmsg
+// Called once data was copied to a reader. A return probe on tcp_recvmsg would lose
+// events, because a server with blocking reads holds all of its instances.
+kprobe:tcp_rcv_space_adjust
 {
   $sk = (struct sock *)arg0;
-  if (bswap($sk->__sk_common.skc_dport) == $1) { @reader[tid] = $sk->__sk_common.skc_num; }
-}
-
-kretprobe:tcp_recvmsg
-/@reader[tid]/
-{
-  $port = @reader[tid];
-  delete(@reader[tid]);
-  if ((int32)retval > 0 && @snt[$port]) {
+  $port = $sk->__sk_common.skc_num;
+  if (bswap($sk->__sk_common.skc_dport) == $1 && @snt[$port]) {
     $total = (nsecs - @begin[$port]) / 250000;
     @requests[$total] = count();
     @dial_ns[$total] = sum(@dial[$port]);
@@ -55,5 +50,5 @@ kretprobe:tcp_recvmsg
 
 END {
   clear(@est); clear(@req); clear(@acc); clear(@place); clear(@snt); clear(@begin);
-  clear(@dial); clear(@queue); clear(@serve); clear(@reader); clear(@arrived); clear(@answered);
+  clear(@dial); clear(@queue); clear(@serve); clear(@arrived); clear(@answered);
 }
