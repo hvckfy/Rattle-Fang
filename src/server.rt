@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 const MAX_TIMEOUT_SECONDS: u64 = 86400;
 const MAX_REQUESTS: usize = 100;
-const DEFAULT_LISTEN_BACKLOG: u32 = 128;
+const DEFAULT_LISTEN_BACKLOG: u32 = 4096;
 const POLL_MILLIS: u64 = 10;
 const POLLIN: u8 = 1;
 const EBADF: i32 = 9;
@@ -30,7 +30,8 @@ const EHOSTUNREACH: i32 = 113;
 /// must be positive and no longer than 24 hours.
 /// Defaults: 65,536 bytes for each cap and five seconds for each timeout.
 pub struct ServerConfig {
-    /// Requested Linux listen queue limit, 1..=i32::MAX (default 128).
+    /// Requested Linux listen queue limit, 1..=i32::MAX (default 4096).
+    /// Linux caps it at `net.core.somaxconn`.
     pub listen_backlog: u32,
     pub request_body_limit: usize,
     /// Maximum buffered body, raw stream unit, or encoded SSE event (not total stream size).
@@ -296,7 +297,7 @@ fn retry_accept(error: &io::Error) -> bool {
 #[test]
 fn listen_backlog_bounds_and_errors() {
     let mut config = ServerConfig::default();
-    assert_eq!(config.listen_backlog, 128);
+    assert_eq!(config.listen_backlog, 4096);
     for backlog in [1, 128, 4096, i32::MAX as u32] {
         config.listen_backlog = backlog;
         assert!(config.validate().is_ok());

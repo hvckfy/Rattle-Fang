@@ -91,7 +91,7 @@ The servers and the clients share a network namespace of their own. In the runne
 
 ### Baseline
 
-[Run 50932990660](https://github.com/hvckfy/Rattle-Fang/actions/runs/50932990660) passed all 288 samples with zero errors on `ubuntu-24.04` image `20261129.29.1` with an Intel Xeon 6975P-C. It measured Fang commit [`c41e79bbd6dd674c1f5f5c2318f8025a41c1af80`](https://github.com/hvckfy/Rattle-Fang/commit/c41e79bbd6dd674c1f5f5c2318f8025a41c1af80) with the default listen backlog of 128. Values are medians of six samples, written as Fang / Gin. The last column is a total over the six samples.
+[Run 50932990660](https://github.com/hvckfy/Rattle-Fang/actions/runs/50932990660) passed all 288 samples with zero errors on `ubuntu-24.04` image `20261129.29.1` with an Intel Xeon 6975P-C. It measured Fang commit [`c41e79bbd6dd674c1f5f5c2318f8025a41c1af80`](https://github.com/hvckfy/Rattle-Fang/commit/c41e79bbd6dd674c1f5f5c2318f8025a41c1af80) with a listen backlog of 128, the default at that commit. Values are medians of six samples, written as Fang / Gin. The last column is a total over the six samples.
 
 | Payload | Mode | Clients | Req/s | P50 ms | P95 ms | P99 ms | Server CPU µs/request | Requests ≥1 s |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -121,7 +121,7 @@ Two causes explain the highest P99 values:
 
 ### Shared readiness
 
-Runs [50964082101](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964082101) and [50964088804](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964088804) compare the [shared readiness scheduler](DESIGN.md#bounded-concurrent-server) at [`760ea0f`](https://github.com/hvckfy/Rattle-Fang/commit/760ea0fda6946c27d5105e948f9ba6d587ea3963) with [`aa135b5`](https://github.com/hvckfy/Rattle-Fang/commit/aa135b5c4d1a8fc29c7fa94b5d5c1fe89257ed62), which gives each connection a worker. The first run uses the default listen backlog of 128 on an AMD EPYC 7763. The second sets 4,096 on both sides and ran on an Intel Xeon 6973P-C, so compare changes, not values, between the two halves of the table. All 768 samples, including those of Gin, passed with zero errors. P99 values are medians of six samples, changes are medians of six paired changes, and requests of 1 s or more are totals.
+Runs [50964082101](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964082101) and [50964088804](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964088804) compare the [shared readiness scheduler](DESIGN.md#bounded-concurrent-server) at [`760ea0f`](https://github.com/hvckfy/Rattle-Fang/commit/760ea0fda6946c27d5105e948f9ba6d587ea3963) with [`aa135b5`](https://github.com/hvckfy/Rattle-Fang/commit/aa135b5c4d1a8fc29c7fa94b5d5c1fe89257ed62), which gives each connection a worker. The first run uses a listen backlog of 128 on an AMD EPYC 7763. The second sets 4,096 on both sides and ran on an Intel Xeon 6973P-C, so compare changes, not values, between the two halves of the table. All 768 samples, including those of Gin, passed with zero errors. P99 values are medians of six samples, changes are medians of six paired changes, and requests of 1 s or more are totals.
 
 | Mode | Clients | Payload | P99 ms, backlog 128 | Change | Req/s change | Requests ≥1 s | P99 ms, backlog 4,096 | Change | Req/s change |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -145,7 +145,7 @@ Runs [50964082101](https://github.com/hvckfy/Rattle-Fang/actions/runs/5096408210
 - **Keep-alive:** P99 falls by 48% to 81% in every cell. P50 rises, because requests wait evenly instead of behind a few favored connections.
 - **New TCP with 16 and 64 clients:** P99 falls by 26% to 47%.
 - **New TCP with 256 and 1,024 clients:** at the same backlog of 4,096, P99 rises by 59% to 79%, although P50 falls and throughput rises. Garbage collection in the load generator causes part of it: [without it](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964076211), the rise is 30% with 256 clients and 5% with 1,024. The cause of the rest is not established.
-- **Default backlog of 128:** the listen queue still overflows. With 1,024 new-TCP clients about twice as many requests take 1 s or more as before. No sample with a backlog of 4,096 has such a request.
+- **Backlog of 128:** the listen queue still overflows. With 1,024 new-TCP clients about twice as many requests take 1 s or more as before. No sample with a backlog of 4,096 has such a request.
 - **Variation between runners:** two runs of the previous revision `0733c60` on other processors ([50954466627](https://github.com/hvckfy/Rattle-Fang/actions/runs/50954466627), [50954473325](https://github.com/hvckfy/Rattle-Fang/actions/runs/50954473325)) also lost 13% to 31% of the throughput with 1,024 keep-alive clients and a backlog of 128.
 
 Handlers in this matrix do almost no work. [Run 50970115646](https://github.com/hvckfy/Rattle-Fang/actions/runs/50970115646) measures handlers that compute, with keep-alive connections, a backlog of 4,096, three CPUs for the server and the fourth for the clients. Values are medians of five samples. The last column is the same scheduler at `85d97cf`, whose workers do not take turns.

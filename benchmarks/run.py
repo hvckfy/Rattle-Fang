@@ -400,8 +400,8 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
     try:
         with stdout.open("w") as out, (logs / "server.stderr.log").open("w") as err:
             command = [binaries[framework]]
-            if diagnostic and diagnostic.get("requested_backlog") == 4096:
-                command.append("--backlog=4096")
+            if diagnostic and diagnostic.get("requested_backlog") == 128:
+                command.append("--backlog=128")
             server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
             if backlog:
                 report["shutdown"] = "started/unknown"
@@ -1012,7 +1012,7 @@ def main():
         if args.matrix != "diagnostic":
             report["metadata"].update(binaries=binary_identity(binaries), fang_proofs=True,
                                       gin_build_flags=["-mod=readonly", "-trimpath"], client_build_flags=["-trimpath"])
-            report["metadata"]["fang_initial_backlog" if args.matrix == "backlog" else "fang_requested_backlog"] = {
+            report["metadata"]["fang_initial_backlog"] = {
                 "requested": 128, "evidence_kind": "pinned upstream stdlib source",
                 "repository": "https://github.com/anthropics/rattle",
                 "commit": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
