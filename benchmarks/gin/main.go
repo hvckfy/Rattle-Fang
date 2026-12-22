@@ -17,6 +17,7 @@ import (
 
 func run() error {
 	waitMS := flag.Int("wait-ms", 0, "fixed handler delay in milliseconds")
+	mixed := flag.Bool("mixed", false, "delay only JSON requests")
 	sse := flag.Bool("sse", false, "register the held event stream fixture")
 	flag.Parse()
 	if flag.NArg() != 0 || (*waitMS != 0 && *waitMS != 1 && *waitMS != 20 && *waitMS != 100) {
@@ -38,7 +39,9 @@ func run() error {
 	} else {
 		delay := time.Duration(*waitMS) * time.Millisecond
 		router.GET("/plaintext", func(c *gin.Context) {
-			time.Sleep(delay)
+			if !*mixed {
+				time.Sleep(delay)
+			}
 			c.String(http.StatusOK, "Hello, World!")
 		})
 		router.GET("/json", func(c *gin.Context) {

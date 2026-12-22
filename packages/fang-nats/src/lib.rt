@@ -6,3 +6,6 @@ pub use crate::protocol::{Error, Message, Frame, decode, publish_frame, MAX_PAYL
 mod info;
 mod client;
 pub use crate::client::{Client, Connection, Credentials, LocalTransport, Options, SecureConnector, Subscription, Transport, MAX_SUBSCRIPTIONS, MAX_QUEUED_MESSAGES, MAX_QUEUED_BYTES};
+
+mod jetstream;
+pub use crate::jetstream::{Delivery, DeliveryMetadata, DurablePull};

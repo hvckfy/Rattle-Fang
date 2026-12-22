@@ -24,6 +24,8 @@ FANG-014 adds an opt-in [compiled router](docs/DESIGN.md#compiled-pattern-routin
 
 FANG-016 adds a configurable serial [standalone server](docs/DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed) with cooperative stop, per-server body limits, and idle/read/write timeouts. Hosted lifecycle checks verify multiple connections, timeout behavior, limits, and stop semantics. Stop does not interrupt an active synchronous handler or promise a hard deadline.
 
+An independent optional [Protocol Buffers codec](packages/fang-protobuf/README.md) provides bounded native scalar, nested and repeated wire encoding/decoding, verified against an official implementation. It adds no dependency to ordinary Fang and does not implement HTTP/2 or gRPC serving.
+
 ## Quick start
 
 A separate Rattle project can use a Fang checkout through Bazel's `local_path_override`; the tested arrangement is in [`tests/consumer/MODULE.bazel`](tests/consumer/MODULE.bazel). It requires the pinned Rattle toolchain and Bazel version documented in [status](docs/STATUS.md#rattle-baseline). There is no registry package.

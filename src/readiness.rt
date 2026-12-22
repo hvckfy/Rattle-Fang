@@ -9,6 +9,7 @@ const CLOSE_ON_EXEC: u32 = 0x80000;
 const NONBLOCKING: u32 = 0x800;
 const CONTROL_ADD: u32 = 1;
 const CONTROL_MODIFY: u32 = 3;
+const CONTROL_DELETE: u32 = 2;
 const READABLE: u32 = 1;
 const WRITABLE: u32 = 4;
 const ONE_SHOT: u32 = 0x4000_0000;
@@ -67,6 +68,19 @@ impl Readiness {
         checked(answer).map(|_| ())
     }
 
+    /// Observe only unconditional kernel HUP/ERR while an application wait is
+    /// pending. Do not wake on pipelined bytes or read-half closure.
+    pub(super) fn arm_cancel(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        let event = encode(ONE_SHOT, token);
+        let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
+        checked(answer).map(|_| ())
+    }
+
+    /// Unregister a caller-owned wait source before giving up its descriptor.
+    pub(super) fn remove(&self, fd: RawFd) -> io::Result<()> {
+        checked(linux::epoll_ctl_del(self.events.as_raw_fd() as u32, CONTROL_DELETE, fd as u32)).map(|_| ())
+    }
+
     /// Wait for the oldest report. None means that a signal interrupted the wait.
     pub(super) fn wait(&self) -> io::Result<Option<u64>> { self.next(NO_TIMEOUT) }
 
@@ -99,13 +113,13 @@ fn decode(event: [u8; 12]) -> u64 {
     u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
-fn owned(answer: isize) -> io::Result<OwnedFd> {
+pub(super) fn owned(answer: isize) -> io::Result<OwnedFd> {
     let fd = checked(answer)?;
     // SAFETY: the call just returned this new descriptor and nothing else owns it.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
-fn checked(answer: isize) -> io::Result<usize> {
+pub(super) fn checked(answer: isize) -> io::Result<usize> {
     if answer >= 0 { return Ok(answer as usize); }
     if answer >= -4095 { return Err(io::Error::from_raw_os_error(-(answer as i32))); }
     Err(io::ErrorKind::InvalidData.into())

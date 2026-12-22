@@ -29,17 +29,21 @@ func lookup(name string) (workload, bool) {
 		return workload{"/plaintext", "text/plain; charset=utf-8", "Hello, World!"}, true
 	case "json":
 		return workload{"/json", "application/json", `{"message":"Hello, World!"}`}, true
+	case "mixed":
+		return workload{}, true // Each worker alternates the two validated workloads.
 	default:
 		return workload{}, false
 	}
 }
 
 type result struct {
-	ElapsedNS   int64         `json:"elapsed_ns"`
-	Connections int           `json:"connections"`
-	LatencyNS   []int64       `json:"latency_ns"`
-	Errors      []string      `json:"errors"`
-	Workers     []workerTrace `json:"workers,omitempty"`
+	ElapsedNS     int64         `json:"elapsed_ns"`
+	Connections   int           `json:"connections"`
+	LatencyNS     []int64       `json:"latency_ns"`
+	Errors        []string      `json:"errors"`
+	FastLatencyNS []int64       `json:"fast_latency_ns,omitempty"`
+	WaitLatencyNS []int64       `json:"wait_latency_ns,omitempty"`
+	Workers       []workerTrace `json:"workers,omitempty"`
 }
 
 // All offsets use the same monotonic clock origin: batch barrier release.
@@ -111,9 +115,17 @@ func exchange(conn net.Conn, reader *bufio.Reader, address string, want workload
 }
 
 // Each worker has at most one connection, with no redirects, retries or pipelining.
-func worker(address string, want workload, requests, batch int, begin time.Time, trace *workerTrace) result {
+func worker(address string, want workload, requests, batch int, begin time.Time, trace *workerTrace, ordinal int) result {
 	var out result
 	data := make([]byte, len(want.body))
+	mixed := want.path == ""
+	fast, _ := lookup("plaintext")
+	wait, _ := lookup("json")
+	var fastData, waitData []byte
+	if mixed {
+		fastData = make([]byte, len(fast.body))
+		waitData = make([]byte, len(wait.body))
+	}
 	for remaining := requests; remaining > 0; {
 		onConn := min(remaining, batch)
 		start := time.Now()
@@ -152,7 +164,15 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 				request.ExchangeNS = time.Since(begin).Nanoseconds()
 				tracedConn.firstByteNS = &request.FirstByteNS
 			}
-			err = exchange(conn, reader, address, want, data, i == onConn)
+			current, currentData := want, data
+			if mixed {
+				if (ordinal+requests-remaining+i-1)%2 == 0 {
+					current, currentData = fast, fastData
+				} else {
+					current, currentData = wait, waitData
+				}
+			}
+			err = exchange(conn, reader, address, current, currentData, i == onConn)
 			if tracedConn != nil {
 				tracedConn.firstByteNS = nil
 			}
@@ -162,6 +182,13 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 			}
 			latency := time.Since(start).Nanoseconds()
 			out.LatencyNS = append(out.LatencyNS, latency)
+			if mixed {
+				if current.path == fast.path {
+					out.FastLatencyNS = append(out.FastLatencyNS, latency)
+				} else {
+					out.WaitLatencyNS = append(out.WaitLatencyNS, latency)
+				}
+			}
 			if trace != nil {
 				request.ValidatedNS = request.StartNS + latency
 				trace.Requests = append(trace.Requests, request)
@@ -218,7 +245,7 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 			if detail != nil {
 				detail.StartedNS = time.Since(begin).Nanoseconds()
 			}
-			results[i] = worker(address, want, perClient, batch, begin, detail)
+			results[i] = worker(address, want, perClient, batch, begin, detail, i)
 			if detail != nil {
 				detail.CompletedNS = time.Since(begin).Nanoseconds()
 			}
@@ -233,6 +260,8 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	for _, worker := range results {
 		out.Connections += worker.Connections
 		out.LatencyNS = append(out.LatencyNS, worker.LatencyNS...)
+		out.FastLatencyNS = append(out.FastLatencyNS, worker.FastLatencyNS...)
+		out.WaitLatencyNS = append(out.WaitLatencyNS, worker.WaitLatencyNS...)
 		out.Errors = append(out.Errors, worker.Errors...)
 	}
 	return out
@@ -243,7 +272,7 @@ func main() {
 	clients := flag.Int("clients", 1, "simultaneous sequential clients")
 	perClient := flag.Int("requests", 1, "requests per client")
 	batch := flag.Int("batch", 1, "maximum requests per connection")
-	name := flag.String("workload", "plaintext", "plaintext or static JSON workload")
+	name := flag.String("workload", "plaintext", "plaintext, static JSON, or alternating mixed workload")
 	trace := flag.Bool("trace", false, "record diagnostic worker timelines")
 	stagger := flag.Duration("stagger", 0, "spread worker starts across this interval")
 	flag.Parse()
