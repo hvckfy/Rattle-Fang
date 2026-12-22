@@ -624,6 +624,10 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
+    fn in_progress(&self) -> bool {
+        self.header_count != 0 || self.header.is_some() || self.messages.pending.is_some()
+    }
+
     pub(super) fn new() -> Self {
         Self { header_bytes: [0; 14], header_count: 0, header: None, payload: Vec::new(), messages: Messages::new() }
     }
@@ -655,6 +659,211 @@ impl Decoder {
         self.header_count = 0;
         let event = self.messages.push(header, payload)?;
         Ok((used, Some(event)))
+    }
+}
+
+/// Session callbacks run only on a readiness turn, not while a peer is idle.
+pub enum WebSocketEvent {
+    Open,
+    Message(WebSocketMessage),
+    Close { code: Option<u16>, reason: String },
+}
+
+/// Sends into the current session's bounded output queue. The worker does not
+/// block on the peer and this writer cannot outlive the callback.
+pub struct WebSocketWriter<'a> {
+    pending: &'a mut PendingWrites,
+    closing: &'a mut bool,
+}
+
+impl WebSocketWriter<'_> {
+    fn send(&mut self, opcode: u8, data: &[u8]) -> Result<(), WebSocketError> {
+        if *self.closing { return Err(WebSocketError::Closed); }
+        self.pending.enqueue(opcode, data)
+    }
+
+    pub fn send_text(&mut self, text: &str) -> Result<(), WebSocketError> { self.send(1, text.as_bytes()) }
+    pub fn send_binary(&mut self, data: &[u8]) -> Result<(), WebSocketError> { self.send(2, data) }
+    pub fn ping(&mut self, data: &[u8]) -> Result<(), WebSocketError> { self.send(9, data) }
+
+    /// Queue a close, then refuse further application data. The session waits
+    /// for the peer's close within its existing idle/read limits.
+    pub fn close(&mut self, code: u16, reason: &str) -> Result<(), WebSocketError> {
+        if *self.closing { return Err(WebSocketError::Closed); }
+        if reason.as_bytes().len() > 123 { return Err(WebSocketError::TooLarge); }
+        let mut bytes = vec![(code >> 8) as u8, (code & 0xff) as u8];
+        bytes.extend_from_slice(reason.as_bytes());
+        validate_close(&bytes).map_err(session_error)?;
+        self.pending.enqueue(8, &bytes)?;
+        *self.closing = true;
+        Ok(())
+    }
+}
+
+pub(super) type EventHandler = Box<dyn Fn(WebSocketEvent, &mut WebSocketWriter) -> Result<(), WebSocketError>
+    + Send + Sync + 'static>;
+
+/// The connection owns this state while parked. Neither a worker nor the
+/// worker's HTTP buffer is retained. The slot owner drives at most one bounded
+/// input buffer per turn and re-arms only the interest it needs.
+pub(super) struct Session {
+    handler: EventHandler,
+    decoder: Decoder,
+    pending: PendingWrites,
+    buffered: Vec<u8>,
+    last_read: Instant,
+    read_started: Option<Instant>,
+    write_started: Option<Instant>,
+    closing: bool,
+    received_close: bool,
+}
+
+pub(super) enum SessionOutcome { Park, Closed }
+
+impl Session {
+    pub(super) fn new(handler: EventHandler, buffered: Vec<u8>, now: Instant) -> Self {
+        Self { handler, decoder: Decoder::new(), pending: PendingWrites::new(), buffered,
+            last_read: now, read_started: None, write_started: None, closing: false, received_close: false }
+    }
+
+    pub(super) fn wants_write(&self) -> bool { !self.pending.pending().is_empty() }
+
+    pub(super) fn expired(&self, now: Instant, config: &ServerConfig) -> bool {
+        now.duration_since(self.last_read) >= config.idle_timeout
+            || self.read_started.map_or(false, |start| now.duration_since(start) >= config.read_timeout)
+            || self.write_started.map_or(false, |start| now.duration_since(start) >= config.write_timeout)
+    }
+
+    fn note_output(&mut self) -> Result<(), WebSocketError> {
+        if self.wants_write() && self.write_started.is_none() {
+            self.write_started = Some(Instant::try_now().map_err(|_| WebSocketError::Transport)?);
+        }
+        Ok(())
+    }
+
+    fn event(&mut self, event: WebSocketEvent) -> Result<(), WebSocketError> {
+        (self.handler)(event, &mut WebSocketWriter { pending: &mut self.pending, closing: &mut self.closing })?;
+        self.note_output()
+    }
+
+    pub(super) fn open(&mut self) -> Result<(), WebSocketError> { self.event(WebSocketEvent::Open) }
+
+    /// Try one bounded send. A partial write retains its byte offset and original
+    /// deadline; a full queue release permits the next input turn.
+    fn flush(&mut self, stream: &TcpStream, config: &ServerConfig) -> Result<bool, WebSocketError> {
+        if !self.wants_write() {
+            self.write_started = None;
+            return Ok(true);
+        }
+        let now = Instant::try_now().map_err(|_| WebSocketError::Transport)?;
+        if self.write_started.map_or(false, |start| now.duration_since(start) >= config.write_timeout) {
+            return Err(WebSocketError::Transport);
+        }
+        match crate::readiness::send(stream, self.pending.pending()) {
+            Ok(0) => Err(WebSocketError::Transport),
+            Ok(count) => {
+                self.pending.advance(count)?;
+                if !self.wants_write() { self.write_started = None; }
+                Ok(!self.wants_write())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+            Err(_) => Err(WebSocketError::Transport),
+        }
+    }
+
+    fn frame_event(&mut self, event: FrameEvent) -> Result<(), WebSocketError> {
+        match event {
+            FrameEvent::Pending | FrameEvent::Pong(_) => Ok(()),
+            FrameEvent::Ping(bytes) => {
+                if !self.received_close { self.pending.enqueue(10, &bytes)?; }
+                self.note_output()
+            }
+            FrameEvent::Close(bytes) => {
+                if !self.closing { self.pending.enqueue(8, &bytes)?; }
+                self.closing = true;
+                self.received_close = true;
+                self.note_output()?;
+                let (code, reason) = if bytes.is_empty() {
+                    (None, String::new())
+                } else {
+                    let code = (u16::from(bytes[0]) << 8) | u16::from(bytes[1]);
+                    let reason = std::str::from_utf8(&bytes[2..]).map_err(|_| WebSocketError::InvalidUtf8)?;
+                    (Some(code), reason.to_string())
+                };
+                // The peer is already closing; a callback cannot prevent the echo.
+                let _ = self.event(WebSocketEvent::Close { code, reason });
+                Ok(())
+            }
+            FrameEvent::Text(bytes) => {
+                if self.closing { return Ok(()); }
+                let text = std::str::from_utf8(&bytes).map_err(|_| WebSocketError::InvalidUtf8)?;
+                self.event(WebSocketEvent::Message(WebSocketMessage::Text(text.to_string())))
+            }
+            FrameEvent::Binary(bytes) => {
+                if self.closing { return Ok(()); }
+                self.event(WebSocketEvent::Message(WebSocketMessage::Binary(bytes)))
+            }
+        }
+    }
+
+    fn consume(&mut self, stream: &TcpStream, input: &[u8], config: &ServerConfig) -> Result<SessionOutcome, WebSocketError> {
+        let now = Instant::try_now().map_err(|_| WebSocketError::Transport)?;
+        if self.expired(now, config) { return Err(WebSocketError::Transport); }
+        self.last_read = now;
+        let mut offset = 0;
+        while offset < input.len() {
+            let (used, event) = self.decoder.feed(&input[offset..]).map_err(session_error)?;
+            if used == 0 { return Err(WebSocketError::Protocol); }
+            offset += used;
+            if self.decoder.in_progress() {
+                if self.read_started.is_none() { self.read_started = Some(now); }
+            } else {
+                self.read_started = None;
+            }
+            if let Some(event) = event { self.frame_event(event)?; }
+            if !self.flush(stream, config)? {
+                // A worker scratch buffer can be reused after park. Preserve
+                // only the unread tail (at most one input buffer).
+                self.buffered = input[offset..].to_vec();
+                return Ok(SessionOutcome::Park);
+            }
+            if self.received_close { return Ok(SessionOutcome::Closed); }
+        }
+        Ok(SessionOutcome::Park)
+    }
+
+    pub(super) fn drive(&mut self, stream: &TcpStream, scratch: &mut [u8], config: &ServerConfig)
+        -> Result<SessionOutcome, WebSocketError> {
+        let now = Instant::try_now().map_err(|_| WebSocketError::Transport)?;
+        if self.expired(now, config) { return Err(WebSocketError::Transport); }
+        if !self.flush(stream, config)? { return Ok(SessionOutcome::Park); }
+        if self.received_close { return Ok(SessionOutcome::Closed); }
+        if !self.buffered.is_empty() {
+            let input = std::mem::take(&mut self.buffered);
+            return self.consume(stream, &input, config);
+        }
+        match crate::readiness::receive(stream, scratch) {
+            Ok(0) => Ok(SessionOutcome::Closed),
+            Ok(count) => self.consume(stream, &scratch[..count], config),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(SessionOutcome::Park),
+            Err(_) => Err(WebSocketError::Transport),
+        }
+    }
+
+    /// Send a close on a terminal protocol or stop error when no partially
+    /// written frame would be interrupted. Never block a closing worker.
+    pub(super) fn abort(&mut self, stream: &TcpStream, error: &WebSocketError) {
+        if self.closing || self.wants_write() { return; }
+        let code: u16 = match error {
+            WebSocketError::Protocol => 1002,
+            WebSocketError::InvalidUtf8 => 1007,
+            WebSocketError::TooLarge => 1009,
+            WebSocketError::Backpressure => 1011,
+            WebSocketError::Stopped => 1001,
+            _ => return,
+        };
+        let _ = crate::readiness::send(stream, &[0x88, 2, (code >> 8) as u8, (code & 0xff) as u8]);
+        self.closing = true;
     }
 }
 
@@ -817,4 +1026,63 @@ fn close_payloads() {
     assert!(matches!(validate_close(&[3]), Err(FrameError::Protocol)));
     assert!(matches!(validate_close(&[3, 237]), Err(FrameError::Protocol))); // 1005 is never sent.
     assert!(matches!(validate_close(&[3, 232, 0xff]), Err(FrameError::InvalidUtf8)));
+}
+
+#[test]
+fn readiness_session_processes_buffered_and_partial_frames() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let config = ServerConfig::default();
+    let handler: EventHandler = Box::new(|event, writer| match event {
+        WebSocketEvent::Open => writer.send_text("ready"),
+        WebSocketEvent::Message(WebSocketMessage::Text(text)) => writer.send_text(text.as_str()),
+        WebSocketEvent::Message(WebSocketMessage::Binary(bytes)) => writer.send_binary(&bytes),
+        WebSocketEvent::Close { .. } => Ok(()),
+    });
+    let wire = vec![0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    let mut session = Session::new(handler, wire, Instant::now());
+    session.open().unwrap();
+    let mut scratch = [0; 1024];
+    assert!(matches!(session.drive(&stream, &mut scratch, &config).unwrap(), SessionOutcome::Park));
+    let mut received = [0; 14];
+    client.read_exact(&mut received).unwrap();
+    assert_eq!(received.as_slice(), b"\x81\x05ready\x81\x05Hello");
+    assert!(!session.wants_write());
+    assert!(session.buffered.is_empty());
+
+    fn ready(stream: &TcpStream) {
+        let start = Instant::now();
+        while !crate::readiness::is_readable(stream) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    client.write_all(&[0x82, 0x82, 1]).unwrap();
+    ready(&stream);
+    assert!(matches!(session.drive(&stream, &mut scratch, &config).unwrap(), SessionOutcome::Park));
+    assert!(session.decoder.in_progress());
+    client.write_all(&[2, 3, 4, 0xfe, 0x02]).unwrap();
+    while session.decoder.in_progress() {
+        ready(&stream);
+        assert!(matches!(session.drive(&stream, &mut scratch, &config).unwrap(), SessionOutcome::Park));
+    }
+    let mut binary = [0; 4];
+    client.read_exact(&mut binary).unwrap();
+    assert_eq!(binary, [0x82, 2, 0xff, 0]);
+    assert!(!session.decoder.in_progress());
+
+    client.write_all(&[0x88, 0x82, 0, 0, 0, 0, 3, 232]).unwrap();
+    loop {
+        ready(&stream);
+        if matches!(session.drive(&stream, &mut scratch, &config).unwrap(), SessionOutcome::Closed) { break; }
+    }
+    let mut close = [0; 4];
+    client.read_exact(&mut close).unwrap();
+    assert_eq!(close, [0x88, 2, 3, 232]);
 }
