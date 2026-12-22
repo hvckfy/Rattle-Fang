@@ -69,7 +69,8 @@ pub fn encode_public_message(message: &str) -> Result<String, Status> {
     let mut result = String::new();
     for byte in message.as_bytes() {
         let b = *byte;
-        if b >= 32 && b <= 126 && b != b'%' { result.push(b as char); }
+        // Escape spaces too: HTTP/2 forbids leading/trailing whitespace in field values.
+        if b >= 33 && b <= 126 && b != b'%' { result.push(b as char); }
         else {
             result.push('%');
             result.push(hex[(b >> 4) as usize] as char);
@@ -92,7 +93,19 @@ pub fn decode_unary<'a>(input: &'a [u8], encoding: Option<&str>) -> Result<&'a [
     if length > MAX_MESSAGE_BYTES as u32 { return Err(Status::ResourceExhausted); }
     let count = length as usize;
     if body.len() < count { return Err(Status::Internal); }
-    if body.len() != count { return Err(Status::Unimplemented); }
+    if body.len() != count {
+        // Distinguish a complete second message (cardinality violation) from
+        // corrupt/truncated trailing framing. No second payload is decoded.
+        let (_, tail) = body.split_at(count);
+        if tail.len() < PREFIX_BYTES { return Err(Status::Internal); }
+        let (extra, rest) = tail.split_at(PREFIX_BYTES);
+        let [flag, a, b, c, d] = extra else { return Err(Status::Internal); };
+        if *flag > 1 { return Err(Status::Internal); }
+        let length = u32::from_be_bytes([*a, *b, *c, *d]);
+        if length > MAX_MESSAGE_BYTES as u32 { return Err(Status::ResourceExhausted); }
+        if rest.len() < length as usize { return Err(Status::Internal); }
+        return Err(Status::Unimplemented);
+    }
     if *flag == 1 {
         return match encoding {
             None | Some("identity") | Some("") => Err(Status::Internal),
@@ -245,7 +258,10 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
 /// lowercase HTTP/2 names. The reserved wire fields are not exposed as custom.
 pub fn custom_metadata_name(name: &str) -> bool {
     if name.is_empty() || name.len() > MAX_HEADER_BYTES || name.starts_with("grpc-") ||
-        name == "content-type" || name == "te" || name == "user-agent" {
+        name == "content-type" || name == "te" || name == "user-agent" ||
+        name == "connection" || name == "proxy-connection" || name == "keep-alive" ||
+        name == "transfer-encoding" || name == "upgrade" || name == "content-length" ||
+        name == "host" {
         return false;
     }
     for b in name.as_bytes() {
@@ -343,7 +359,10 @@ mod tests {
         assert_eq!(decode_unary(b"", None), Err(Status::Unimplemented));
         assert_eq!(decode_unary(b"\x00\x00", None), Err(Status::Internal));
         assert_eq!(decode_unary(b"\x00\x00\x00\x00\x02a", None), Err(Status::Internal));
-        assert_eq!(decode_unary(b"\x00\x00\x00\x00\x01ab", None), Err(Status::Unimplemented));
+        assert_eq!(decode_unary(b"\x00\x00\x00\x00\x01ab", None), Err(Status::Internal));
+        assert_eq!(decode_unary(b"\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00", None), Err(Status::Internal));
+        assert_eq!(decode_unary(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01", None), Err(Status::Internal));
+        assert_eq!(decode_unary(b"\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff", None), Err(Status::ResourceExhausted));
         assert_eq!(decode_unary(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", None), Err(Status::Unimplemented));
         assert_eq!(decode_unary(b"\x02\x00\x00\x00\x00", None), Err(Status::Internal));
         assert_eq!(decode_unary(b"\x01\x00\x00\x00\x00", None), Err(Status::Internal));
@@ -388,7 +407,9 @@ mod tests {
         assert_eq!(status.status(), "0");
         assert_eq!(status.message(), None);
         let status = StatusTrailers::with_public_message(Status::InvalidArgument, "hello %\n雪").unwrap();
-        assert_eq!(status.message(), Some("hello %25%0A%E9%9B%AA"));
+        assert_eq!(status.message(), Some("hello%20%25%0A%E9%9B%AA"));
+        assert_eq!(encode_public_message(" hello ").unwrap(), "%20hello%20");
+        assert_eq!(encode_public_message(" ").unwrap(), "%20");
         assert_eq!(StatusTrailers::with_public_message(Status::Internal, "secret").unwrap().message(), None);
         assert_eq!(StatusTrailers::with_public_message(Status::Unknown, "secret").unwrap().message(), None);
         let mut maximum = String::new();
@@ -461,6 +482,10 @@ mod tests {
         assert_eq!(meta.add("grpc-status", b"0"), Err(Status::InvalidArgument));
         assert_eq!(meta.add(":path", b"/demo.M/F"), Err(Status::InvalidArgument));
         assert_eq!(meta.add("UPPER", b"x"), Err(Status::InvalidArgument));
+        for name in ["connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade", "content-length", "host"] {
+            assert_eq!(meta.add(name, b"x"), Err(Status::InvalidArgument));
+        }
+        assert!(custom_metadata_name("authorization"));
         let mut small = Metadata::new(50);
         assert_eq!(small.add("x-bin", b",,"), Err(Status::ResourceExhausted));
         assert_eq!(small.wire_bytes(), 0);
