@@ -21,9 +21,9 @@ jobs:
       REVISIONS: >-
         d0b6e36d437884e47602ddb54ce0e61d46b27943
         cfa98d2f26c5204de315f9a335f2eea02c15848d
-        0b2119730fffaf9e197701563be6e48f52e34d1e
-        42b8d01db6abe93253274423970c68efa4bffc47
-        35be3aee86419252e2047c3b2894ab64a03fe1f3
+        b9b82c87e177778e3a929d13a4248b68190f83b2
+        8408f28d7946498c4fb83398bdbe6e232ac2cea2
+        9a7bf783a779f488cd1ec2cd606bc2dca6fdd7a7
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -41,11 +41,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           go build -trimpath -o "$RUNNER_TEMP/client" benchmarks/client/main.go
           (cd benchmarks/gin && go build -mod=readonly -trimpath -o "$RUNNER_TEMP/bin/gin" .)
-          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
-            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" REPETITIONS=1 \
-            python3 -I .github/side/tail_checks.py .github/side/stages.bt "$RUNNER_TEMP/client" \
-            "gin=$RUNNER_TEMP/bin/gin"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -74,12 +69,13 @@ jobs:
               install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/$revision"
             )
           done
-      - name: Trace new connections in a separate network namespace
+      - name: Compare at equal request rates in a separate network namespace
         run: |
           read -ra revisions <<< "$REVISIONS"
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" REPETITIONS=3 \
-            python3 -I .github/side/tail_checks.py .github/side/stages.bt "$RUNNER_TEMP/client" \
+            env "PATH=$PATH" "HOME=$HOME" \
+            python3 -I .github/side/rate_checks.py "$RUNNER_TEMP/client" \
             "before=$RUNNER_TEMP/bin/${revisions[0]}" "after=$RUNNER_TEMP/bin/${revisions[1]}" \
-            "wait1=$RUNNER_TEMP/bin/${revisions[2]}" "wait5=$RUNNER_TEMP/bin/${revisions[3]}" "wait20=$RUNNER_TEMP/bin/${revisions[4]}"
+            "extra10=$RUNNER_TEMP/bin/${revisions[2]}" "extra20=$RUNNER_TEMP/bin/${revisions[3]}" \
+            "extra40=$RUNNER_TEMP/bin/${revisions[4]}" "gin=$RUNNER_TEMP/bin/gin"
