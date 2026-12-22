@@ -8,7 +8,10 @@ use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonOb
 #[cfg(test)]
 use crate::{BodyReader, MAX_STREAM_LIMIT};
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub(super) const LINE_LIMIT: usize = 2048;
 const HEAD_LIMIT: usize = 8192;
@@ -41,8 +44,36 @@ pub enum QueryIntegerError {
     OutOfRange,
 }
 
+/// Why a handler may stop before it finishes. Fang never interrupts a handler; it
+/// only answers `Request::interruption`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interruption {
+    /// A fixed or adaptive concurrent server has observed its stop flag and admits no more connections.
+    Stopping,
+    /// The server's `handler_timeout` has passed since dispatch.
+    Deadline,
+    /// The connection was reset or failed, so no response can reach the client.
+    ClientGone,
+}
+
+/// What a request can tell its handler about the connection and the server.
+#[derive(Default)]
+pub(super) struct Signal {
+    socket: Option<RawFd>,
+    /// True while the concurrent server admits connections.
+    open: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+}
+
+impl Signal {
+    pub(super) fn new(socket: Option<RawFd>, open: Option<Arc<AtomicBool>>, deadline: Option<Instant>) -> Self {
+        Self { socket, open, deadline }
+    }
+}
+
 /// Read-only request data borrowed by middleware and route handlers.
 pub struct Request {
+    signal: Signal,
     peer: Option<SocketAddr>,
     pub(super) client: Option<IpAddr>,
     method: Vec<u8>,
@@ -86,7 +117,7 @@ impl Request {
 
     fn from_line(method: &[u8], target: &[u8]) -> Self {
         let path_end = target.iter().position(|b| *b == b'?').unwrap_or(target.len());
-        Self { peer: None, client: None, method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(),
+        Self { signal: Signal::default(), peer: None, client: None, method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(),
             headers: Vec::new(), body: Vec::new(), upgrade: false, http2: None }
     }
 
@@ -96,7 +127,7 @@ impl Request {
     pub(super) fn from_http2_parts(method: Vec<u8>, target: Vec<u8>, headers: Vec<(Vec<u8>, Vec<u8>)>,
         body: Vec<u8>, peer: Option<SocketAddr>) -> Self {
         let path_end = target.iter().position(|byte| *byte == b'?').unwrap_or(target.len());
-        let mut request = Self { peer: None, client: None, method, target, path_end,
+        let mut request = Self { signal: Signal::default(), peer: None, client: None, method, target, path_end,
             captures: Vec::new(), headers, body, upgrade: false, http2: None };
         request.set_peer(peer);
         request
@@ -106,6 +137,38 @@ impl Request {
     pub(super) fn set_peer(&mut self, peer: Option<SocketAddr>) {
         self.peer = peer;
         self.client = peer.map(|address| address.ip().to_canonical());
+    }
+
+    pub(super) fn set_signal(&mut self, signal: Signal) { self.signal = signal; }
+
+    /// Return when the handler should have finished, if the server sets a `handler_timeout`.
+    /// The deadline is measured from dispatch. Fang does not enforce it.
+    pub fn deadline(&self) -> Option<Instant> { self.signal.deadline }
+
+    /// Check, without blocking or reading, whether the request has ended for the server or
+    /// the client, in the order `Stopping`, `Deadline`, `ClientGone`. A handler that cares
+    /// calls this between units of work and returns early; Fang never interrupts it and sends
+    /// whatever it returns.
+    ///
+    /// `ClientGone` means that the connection was reset or failed. A client that closes only
+    /// its sending side still waits for the response, and Fang cannot tell a full close from
+    /// that until it writes, so neither counts. The check looks at socket state only; bytes of
+    /// a body or of a pipelined request stay where they are. A serial server never reports
+    /// `Stopping`, and requests from `testing::exchange` are never interrupted. The connection
+    /// check is one nonblocking `poll` system call.
+    pub fn interruption(&self) -> Option<Interruption> {
+        if matches!(&self.signal.open, Some(open) if !open.load(Ordering::Acquire)) {
+            return Some(Interruption::Stopping);
+        }
+        if let Some(deadline) = self.signal.deadline {
+            if matches!(Instant::try_now(), Ok(now) if now >= deadline) { return Some(Interruption::Deadline); }
+        }
+        // With no events requested, poll reports only a hang-up or an error: a reset, or a
+        // failure after both directions closed. A received FIN alone reports nothing.
+        match self.signal.socket {
+            Some(socket) if crate::server::poll_one(socket, 0, 0) > 0 => Some(Interruption::ClientGone),
+            _ => None,
+        }
     }
 
     /// Return the address of the client, as far as the router's `TrustedProxies` can establish it.

@@ -49,8 +49,8 @@ pub use crate::input_error::{InputError, InputErrorKind, InputErrors};
 pub use crate::json::{quote_json_string, JsonError, JsonFieldError, JsonIntegerError, JsonText};
 pub use crate::json_record::{JsonArray, JsonObject, JsonRecordError, JsonWriter};
 pub use crate::json_tree::{JsonTree, JsonValue};
-pub use crate::protocol::{MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Redirect, Request, Response, Status,
-    StatusCode};
+pub use crate::protocol::{Interruption, MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Redirect,
+    Request, Response, Status, StatusCode};
 pub use crate::referrer_policy::ReferrerPolicy;
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
@@ -64,6 +64,9 @@ use crate::body_budget::{BodyBudget, Reservation};
 use crate::protocol::{Head, Progress};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Default body cap of a server, and the fixed cap of the JSON and HTML helpers.
@@ -259,19 +262,25 @@ enum Next {
     Deferred(Box<suspend::Reply>),
 }
 
+/// The instant from which `Request::interruption` reports `Deadline`, measured from dispatch.
+fn handler_deadline(config: &ServerConfig) -> io::Result<Option<Instant>> {
+    let Some(timeout) = config.handler_timeout else { return Ok(None) };
+    Instant::try_now()?.checked_add(timeout).map(Some).ok_or(io::ErrorKind::InvalidInput.into())
+}
+
 /// `may_continue` allows another request after this one. `may_dispatch` allows this
 /// one to go on while its bytes arrive.
 fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
     exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
-        may_continue, may_dispatch, false, false)
+        may_continue, may_dispatch, false, false, None)
 }
 
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
-    allow_upgrade: bool, allow_deferred: bool) -> Option<Next> {
+    allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -295,7 +304,10 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     }
     remaining(start, config.read_timeout, config.idle_timeout)?;
     if !may_dispatch() { return None; }
-    if let Progress::Complete(_, request) = &mut decision { request.set_peer(peer); }
+    if let Progress::Complete(_, request) = &mut decision {
+        request.set_peer(peer);
+        request.set_signal(protocol::Signal::new(Some(stream.as_raw_fd()), open.cloned(), handler_deadline(config).ok()?));
+    }
     let mut body = match limits {
         Some(limits) if head.length() > limits.bytes => {
             let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
@@ -1088,7 +1100,12 @@ pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
             remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
             if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
             let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
-            if let Progress::Complete(_, request) = &mut decision { request.set_peer(Some(peer)); }
+            if let Progress::Complete(_, request) = &mut decision {
+                request.set_peer(Some(peer));
+                // The transport need not be a plain socket and the stop check is the caller's, so
+                // only the deadline is reported.
+                request.set_signal(protocol::Signal::new(None, None, handler_deadline(config)?));
+            }
             let mut body = BodyReader::memory(&[]);
             match response_wire(decision, &Service::Compiled(router), config.response_body_limit, &mut body,
                 || index + 1 < max_requests && may_continue()).ok_or(io::ErrorKind::InvalidData)? {
