@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+
+use fang_nats::{Client, Credentials, Error, Options, MAX_QUEUED_MESSAGES, MAX_SUBSCRIPTIONS};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn options(password: &[u8], timeout: Duration) -> Options {
+    Options::new(timeout).unwrap().with_credentials(Credentials::user_password(b"fang_fixture", password).unwrap())
+}
+
+fn main() {
+    let password = std::env::var_bytes(b"FANG_NATS_TEST_PASSWORD").expect("missing fixture password");
+    let address: SocketAddr = "127.0.0.1:14222".parse().unwrap();
+    let opts = options(password, Duration::from_secs(3));
+    assert!(matches!(Client::connect(address, &options(b"wrong-fixture-password", Duration::from_secs(3))), Err(Error::Authentication)));
+    assert!(Client::connect(address, &Options::new(Duration::from_secs(3)).unwrap()).is_err());
+    let mut publisher = Client::connect(address, &opts).unwrap();
+    let mut subscriber = Client::connect(address, &opts).unwrap();
+    let subscription = subscriber.subscribe(b"example.*", None).unwrap();
+    let other = subscriber.subscribe(b"other", None).unwrap();
+    publisher.publish(b"example.one", Some(b"reply.subject"), b"\x00\r\n\xff").unwrap();
+    publisher.publish(b"other", None, b"other").unwrap();
+    publisher.flush().unwrap();
+    let second = subscriber.receive(other).unwrap();
+    assert_eq!(second.payload.as_slice(), b"other");
+    let first = subscriber.receive(subscription).unwrap();
+    assert_eq!(first.subject.as_slice(), b"example.one");
+    assert_eq!(first.reply.unwrap().as_slice(), b"reply.subject");
+    assert_eq!(first.payload.as_slice(), b"\x00\r\n\xff");
+    subscriber.unsubscribe(subscription).unwrap();
+    assert!(matches!(subscriber.receive(subscription), Err(Error::InvalidInput)));
+    subscriber.unsubscribe(other).unwrap();
+
+    let mut responder = Client::connect(address, &opts).unwrap();
+    let token = responder.subscribe(b"rpc.test", Some(b"workers")).unwrap();
+    let worker = std::thread::spawn(move || {
+        let msg = responder.receive(token).unwrap();
+        assert_eq!(msg.payload.as_slice(), b"request");
+        responder.publish(msg.reply.unwrap().as_slice(), None, b"response").unwrap();
+        responder.flush().unwrap();
+        responder.unsubscribe(token).unwrap();
+    });
+    let response = publisher.request(b"rpc.test", b"_INBOX.fang.test.1", b"request").unwrap();
+    assert_eq!(response.payload.as_slice(), b"response");
+    worker.join().unwrap();
+    assert!(matches!(publisher.request(b"no.responder", b"_INBOX.fang.test.2", b"request"), Err(Error::NoResponders)));
+    assert!(publisher.is_open());
+
+    let max = publisher.max_payload().unwrap();
+    assert_eq!(max, 65536);
+    assert!(matches!(publisher.publish(b"example.one", None, &vec![0; max+1]), Err(Error::Limit)));
+    assert!(publisher.is_open());
+
+    let mut crowded = Client::connect(address, &opts).unwrap();
+    let _token = crowded.subscribe(b"slow", None).unwrap();
+    for _ in 0..MAX_QUEUED_MESSAGES+1 {
+        publisher.publish(b"slow", None, b"x").unwrap();
+    }
+    publisher.flush().unwrap();
+    assert!(matches!(crowded.flush(), Err(Error::Backpressure)));
+    assert!(!crowded.is_open());
+
+    let mut limited = Client::connect(address, &opts).unwrap();
+    let mut tokens = Vec::new();
+    for i in 0..MAX_SUBSCRIPTIONS {
+        let subject = i.to_string();
+        tokens.push(limited.subscribe(subject.as_bytes(), None).unwrap());
+    }
+    assert!(matches!(limited.subscribe(b"over-limit", None), Err(Error::Limit)));
+    assert!(limited.is_open());
+    for token in tokens { limited.unsubscribe(token).unwrap(); }
+
+    let short = options(password, Duration::from_millis(300));
+    let mut idle = Client::connect(address, &short).unwrap();
+    let idle_token = idle.subscribe(b"unused", None).unwrap();
+    assert!(matches!(idle.receive(idle_token), Err(Error::Timeout)));
+    assert!(!idle.is_open());
+    let mut replacement = Client::connect(address, &opts).unwrap();
+    replacement.flush().unwrap();
+    replacement.close();
+    assert!(matches!(replacement.flush(), Err(Error::Closed)));
+    println!("authenticated Core NATS integration passed");
+}

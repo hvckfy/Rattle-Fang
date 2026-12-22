@@ -1,0 +1,116 @@
+#![dialect(Rust)]
+
+use fang_nats::{Client, Credentials, Error, Options, MAX_QUEUED_BYTES};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::Duration;
+
+fn read_line(socket: &mut TcpStream) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for _ in 0..1024 {
+        let mut byte = [0];
+        socket.read_exact(&mut byte).unwrap();
+        bytes.push(byte[0]);
+        if byte[0] == b'\n' { return bytes; }
+    }
+    panic!("fixture line too long");
+}
+
+fn handshake(socket: &mut TcpStream) {
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+    for b in b"INFO {\"max_payload\":1048576,\"headers\":true}\r\n" {
+        socket.write_all(&[*b]).unwrap();
+    }
+    let connect = read_line(socket);
+    assert!(connect.len() > 8 && &connect[..8] == b"CONNECT ");
+    assert_eq!(read_line(socket).as_slice(), b"PING\r\n");
+    socket.write_all(b"PING\r\nPONG\r\n").unwrap();
+    assert_eq!(read_line(socket).as_slice(), b"PONG\r\n");
+}
+
+fn fault(response: &'static [u8], expected: Error) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        handshake(&mut socket);
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        if !response.is_empty() { socket.write_all(response).unwrap(); }
+    });
+    let mut client = Client::connect(address, &Options::new(Duration::from_secs(3)).unwrap()).unwrap();
+    assert_eq!(client.flush(), Err(expected));
+    assert!(!client.is_open());
+    worker.join().unwrap();
+}
+
+fn slow_reply_exhausts_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        handshake(&mut socket);
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        for b in b"PONG\r\n" {
+            if socket.write_all(&[*b]).is_err() { break; }
+            std::thread::sleep(Duration::from_millis(170));
+        }
+    });
+    let mut client = Client::connect(address, &Options::new(Duration::from_millis(500)).unwrap()).unwrap();
+    assert!(matches!(client.flush(), Err(Error::Timeout)));
+    assert!(!client.is_open());
+    worker.join().unwrap();
+}
+
+fn no_cleartext_tls_downgrade() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.write_all(b"INFO {\"max_payload\":1024,\"tls_required\":true}\r\n").unwrap();
+        let mut byte = [0];
+        assert_eq!(socket.read(&mut byte).unwrap(), 0);
+    });
+    let options = Options::new(Duration::from_secs(3)).unwrap().with_credentials(Credentials::token(b"secret-fixture").unwrap());
+    assert!(matches!(Client::connect(address, &options), Err(Error::UnsupportedEndpoint)));
+    worker.join().unwrap();
+    let remote: SocketAddr = "192.0.2.1:4222".parse().unwrap();
+    assert!(matches!(Client::connect(remote, &options), Err(Error::UnsupportedEndpoint)));
+}
+
+fn aggregate_bound() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        handshake(&mut socket);
+        assert_eq!(read_line(&mut socket).as_slice(), b"SUB big 1\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(b"PONG\r\n").unwrap();
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        let body = vec![b'x'; MAX_QUEUED_BYTES/4];
+        for _ in 0..4 {
+            socket.write_all(b"MSG big 1 1048576\r\n").unwrap();
+            socket.write_all(&body).unwrap();
+            socket.write_all(b"\r\n").unwrap();
+        }
+    });
+    let mut client = Client::connect(address, &Options::new(Duration::from_secs(5)).unwrap()).unwrap();
+    let _token = client.subscribe(b"big", None).unwrap();
+    assert!(matches!(client.flush(), Err(Error::Backpressure)));
+    assert!(!client.is_open());
+    worker.join().unwrap();
+}
+
+fn main() {
+    fault(b"?invalid\r\n", Error::Protocol);
+    fault(b"MSG a 1 1048577\r\n", Error::Limit);
+    fault(b"MSG a 1 3\r\nxy", Error::Disconnected);
+    fault(b"-ERR 'fixture'\r\n", Error::Server);
+    fault(b"", Error::Disconnected);
+    slow_reply_exhausts_deadline();
+    no_cleartext_tls_downgrade();
+    aggregate_bound();
+    println!("NATS fault integration passed");
+}

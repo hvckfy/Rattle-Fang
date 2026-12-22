@@ -1,0 +1,489 @@
+#![dialect(Rust)]
+
+use crate::{Error, Frame, Message, MAX_LINE_BYTES, MAX_PAYLOAD_BYTES};
+use crate::protocol::{Control, body, control, publish_frame, subject_valid};
+use crate::info::{parse_info, quote};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+pub const MAX_SUBSCRIPTIONS: usize = 32;
+pub const MAX_QUEUED_MESSAGES: usize = 64;
+pub const MAX_QUEUED_BYTES: usize = 4 * MAX_PAYLOAD_BYTES;
+const MAX_CREDENTIAL_BYTES: usize = 128;
+const BUFFER_BYTES: usize = 8192;
+
+pub enum Credentials {
+    UserPassword(Vec<u8>, Vec<u8>),
+    Token(Vec<u8>),
+}
+
+fn credential_valid(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_CREDENTIAL_BYTES { return false; }
+    for b in bytes {
+        if *b < 32 || *b > 126 { return false; }
+    }
+    true
+}
+
+impl Credentials {
+    pub fn user_password(user: &[u8], password: &[u8]) -> Result<Self, Error> {
+        if !credential_valid(user) || !credential_valid(password) { return Err(Error::InvalidInput); }
+        Ok(Self::UserPassword(user.to_vec(), password.to_vec()))
+    }
+
+    pub fn token(token: &[u8]) -> Result<Self, Error> {
+        if !credential_valid(token) { return Err(Error::InvalidInput); }
+        Ok(Self::Token(token.to_vec()))
+    }
+
+    fn append(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        match self {
+            Self::UserPassword(user, password) => {
+                if !credential_valid(user) || !credential_valid(password) { return Err(Error::InvalidInput); }
+                out.extend_from_slice(b",\"user\":");
+                quote(out, user);
+                out.extend_from_slice(b",\"pass\":");
+                quote(out, password);
+            }
+            Self::Token(token) => {
+                if !credential_valid(token) { return Err(Error::InvalidInput); }
+                out.extend_from_slice(b",\"auth_token\":");
+                quote(out, token);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Options {
+    timeout: Duration,
+    credentials: Option<Credentials>,
+}
+
+impl Options {
+    pub fn new(timeout: Duration) -> Result<Self, Error> {
+        if timeout == Duration::ZERO || timeout > Duration::from_secs(60) { return Err(Error::InvalidInput); }
+        Ok(Self { timeout, credentials: None })
+    }
+
+    pub fn with_credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+}
+
+/// A transport exclusively owned by one client. Each call must honor the
+/// remaining deadline and report partial writes without replaying them.
+pub trait Transport: Send {
+    fn read_with_timeout(&mut self, out: &mut [u8], timeout: Duration) -> Result<usize, Error>;
+    fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize, Error>;
+}
+
+/// A separately reviewed connector returning an already peer-authenticated
+/// TLS stream, before any NATS protocol bytes are exchanged (TLS-first).
+pub trait SecureConnector<T: Transport> {
+    fn open(&self, timeout: Duration) -> Result<T, Error>;
+}
+
+pub struct LocalTransport(TcpStream);
+
+impl Transport for LocalTransport {
+    fn read_with_timeout(&mut self, out: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+        self.0.set_read_timeout(Some(timeout)).map_err(io_error)?;
+        self.0.read(out).map_err(io_error)
+    }
+
+    fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize, Error> {
+        self.0.set_write_timeout(Some(timeout)).map_err(io_error)?;
+        self.0.write(bytes).map_err(io_error)
+    }
+}
+
+fn io_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted | io::ErrorKind::NotConnected => Error::Disconnected,
+        _ => Error::Transport,
+    }
+}
+
+fn deadline(timeout: Duration) -> Result<Instant, Error> {
+    Instant::try_now().map_err(io_error)?.checked_add(timeout).ok_or(Error::InvalidInput)
+}
+
+fn remaining(until: Instant) -> Result<Duration, Error> {
+    let now = Instant::try_now().map_err(io_error)?;
+    let left = until.saturating_duration_since(now);
+    if left == Duration::ZERO { return Err(Error::Timeout); }
+    Ok(left)
+}
+
+struct Wire<T: Transport> {
+    stream: T,
+    buffer: [u8; BUFFER_BYTES],
+    start: usize,
+    end: usize,
+}
+
+impl<T: Transport> Wire<T> {
+    fn new(stream: T) -> Self { Self { stream, buffer: [0; BUFFER_BYTES], start: 0, end: 0 } }
+
+    fn send(&mut self, data: &[u8], until: Instant) -> Result<(), Error> {
+        let mut sent = 0;
+        while sent < data.len() {
+            let count = self.stream.write_with_timeout(&data[sent..], remaining(until)?)?;
+            if count == 0 { return Err(Error::Disconnected); }
+            if count > data.len()-sent { return Err(Error::Protocol); }
+            sent += count;
+        }
+        remaining(until)?;
+        Ok(())
+    }
+
+    fn take(&mut self, out: &mut [u8], until: Instant) -> Result<(), Error> {
+        let mut used = 0;
+        while used < out.len() {
+            if self.start == self.end {
+                self.end = self.stream.read_with_timeout(&mut self.buffer, remaining(until)?)?;
+                self.start = 0;
+                if self.end == 0 { return Err(Error::Disconnected); }
+                if self.end > self.buffer.len() { return Err(Error::Protocol); }
+            }
+            let n = (out.len()-used).min(self.end-self.start);
+            out[used..used+n].copy_from_slice(&self.buffer[self.start..self.start+n]);
+            self.start += n;
+            used += n;
+        }
+        Ok(())
+    }
+
+    fn frame(&mut self, until: Instant) -> Result<Frame, Error> {
+        let mut line = Vec::new();
+        loop {
+            let mut byte = [0];
+            self.take(&mut byte, until)?;
+            if byte[0] == b'\r' {
+                self.take(&mut byte, until)?;
+                if byte[0] != b'\n' { return Err(Error::Protocol); }
+                break;
+            }
+            if byte[0] == b'\n' { return Err(Error::Protocol); }
+            if line.len() == MAX_LINE_BYTES { return Err(Error::Limit); }
+            line.push(byte[0]);
+        }
+        let frame = match control(&line)? {
+            Control::Ready(frame) => frame,
+            Control::Body(envelope) => {
+                let mut data = vec![0; envelope.total+2];
+                self.take(&mut data, until)?;
+                body(envelope, data)?
+            }
+        };
+        remaining(until)?;
+        Ok(frame)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Subscription(u64);
+
+struct Session<T: Transport> {
+    wire: Wire<T>,
+    secure: bool,
+    max_payload: usize,
+    headers: bool,
+    next_sid: u64,
+    subscriptions: Vec<Subscription>,
+    queue: Vec<Message>,
+    queued_bytes: usize,
+}
+
+impl<T: Transport> Session<T> {
+    fn handshake(stream: T, secure: bool, options: &Options, until: Instant) -> Result<Self, Error> {
+        let mut wire = Wire::new(stream);
+        let info = match wire.frame(until)? {
+            Frame::Info(bytes) => parse_info(&bytes)?,
+            Frame::ServerError => return Err(Error::Authentication),
+            _ => return Err(Error::Protocol),
+        };
+        if !secure && info.tls_required == Some(true) { return Err(Error::UnsupportedEndpoint); }
+        if info.tls_verify == Some(true) { return Err(Error::UnsupportedEndpoint); }
+        if info.auth_required == Some(true) && options.credentials.is_none() { return Err(Error::Authentication); }
+        let max_payload = info.max_payload.ok_or(Error::Protocol)?;
+        let headers = info.headers == Some(true);
+        let mut connect = b"CONNECT {\"verbose\":false,\"pedantic\":true,\"lang\":\"rattle\",\"version\":\"0.1.0\",\"protocol\":1,\"tls_required\":".to_vec();
+        if secure { connect.extend_from_slice(b"true"); } else { connect.extend_from_slice(b"false"); }
+        if headers { connect.extend_from_slice(b",\"headers\":true,\"no_responders\":true"); }
+        if let Some(credentials) = &options.credentials { credentials.append(&mut connect)?; }
+        connect.extend_from_slice(b"}\r\nPING\r\n");
+        wire.send(&connect, until)?;
+        let mut session = Self { wire, secure, max_payload, headers, next_sid: 1, subscriptions: Vec::new(), queue: Vec::new(), queued_bytes: 0 };
+        loop {
+            match session.wire.frame(until)? {
+                Frame::Pong => return Ok(session),
+                Frame::ServerError => return Err(Error::Authentication),
+                other => session.dispatch(other, until)?,
+            }
+        }
+    }
+
+    fn owns(&self, subscription: Subscription) -> bool {
+        for token in &self.subscriptions {
+            if *token == subscription { return true; }
+        }
+        false
+    }
+
+    fn dispatch(&mut self, frame: Frame, until: Instant) -> Result<(), Error> {
+        match frame {
+            Frame::Ping => self.wire.send(b"PONG\r\n", until)?,
+            Frame::Ok => (),
+            Frame::Pong => return Err(Error::Protocol),
+            Frame::ServerError => return Err(Error::Server),
+            Frame::Info(bytes) => {
+                let info = parse_info(&bytes)?;
+                if (!self.secure && info.tls_required == Some(true)) || info.tls_verify == Some(true) {
+                    return Err(Error::UnsupportedEndpoint);
+                }
+                if let Some(max) = info.max_payload { self.max_payload = max; }
+                if let Some(headers) = info.headers {
+                    if self.headers && !headers { return Err(Error::Protocol); }
+                }
+            }
+            Frame::Message(message) => {
+                if !self.owns(Subscription(message.sid)) { return Err(Error::Protocol); }
+                let storage = message_size(&message);
+                if self.queue.len() == MAX_QUEUED_MESSAGES || storage > MAX_QUEUED_BYTES-self.queued_bytes {
+                    return Err(Error::Backpressure);
+                }
+                self.queued_bytes += storage;
+                self.queue.push(message);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, until: Instant) -> Result<(), Error> {
+        self.wire.send(b"PING\r\n", until)?;
+        loop {
+            let frame = self.wire.frame(until)?;
+            if matches!(frame, Frame::Pong) { return Ok(()); }
+            self.dispatch(frame, until)?;
+        }
+    }
+
+    fn subscribe(&mut self, subject: &[u8], queue: Option<&[u8]>, until: Instant) -> Result<Subscription, Error> {
+        if self.subscriptions.len() == MAX_SUBSCRIPTIONS { return Err(Error::Limit); }
+        let sid = self.next_sid;
+        self.next_sid = sid.checked_add(1).ok_or(Error::Limit)?;
+        let mut command = b"SUB ".to_vec();
+        command.extend_from_slice(subject);
+        if let Some(queue) = queue {
+            command.push(b' ');
+            command.extend_from_slice(queue);
+        }
+        command.push(b' ');
+        command.extend_from_slice(sid.to_string().as_bytes());
+        command.extend_from_slice(b"\r\n");
+        self.wire.send(&command, until)?;
+        let token = Subscription(sid);
+        self.subscriptions.push(token);
+        self.flush(until)?;
+        Ok(token)
+    }
+
+    fn remove_subscription(&mut self, token: Subscription) {
+        let mut i = 0;
+        while i < self.subscriptions.len() {
+            if self.subscriptions[i] == token { self.subscriptions.remove(i); break; }
+            i += 1;
+        }
+        i = 0;
+        while i < self.queue.len() {
+            if self.queue[i].sid == token.0 {
+                let message = self.queue.remove(i);
+                self.queued_bytes -= message_size(&message);
+            } else { i += 1; }
+        }
+    }
+
+    fn unsubscribe(&mut self, token: Subscription, until: Instant) -> Result<(), Error> {
+        let mut command = b"UNSUB ".to_vec();
+        command.extend_from_slice(token.0.to_string().as_bytes());
+        command.extend_from_slice(b"\r\n");
+        self.wire.send(&command, until)?;
+        self.flush(until)?;
+        self.remove_subscription(token);
+        Ok(())
+    }
+
+    fn receive(&mut self, token: Subscription, until: Instant) -> Result<Message, Error> {
+        loop {
+            let mut i = 0;
+            while i < self.queue.len() {
+                if self.queue[i].sid == token.0 {
+                    remaining(until)?;
+                    let message = self.queue.remove(i);
+                    self.queued_bytes -= message_size(&message);
+                    return Ok(message);
+                }
+                i += 1;
+            }
+            let frame = self.wire.frame(until)?;
+            self.dispatch(frame, until)?;
+        }
+    }
+
+    fn request(&mut self, subject: &[u8], inbox: &[u8], payload: &[u8], until: Instant) -> Result<Message, Error> {
+        let command = publish_frame(subject, Some(inbox), payload)?;
+        let token = self.subscribe(inbox, None, until)?;
+        let mut unsub = b"UNSUB ".to_vec();
+        unsub.extend_from_slice(token.0.to_string().as_bytes());
+        unsub.extend_from_slice(b" 1\r\n");
+        self.wire.send(&unsub, until)?;
+        self.wire.send(&command, until)?;
+        let message = self.receive(token, until)?;
+        self.remove_subscription(token);
+        if message.status == Some(503) && message.payload.is_empty() {
+            return Err(Error::NoResponders);
+        }
+        Ok(message)
+    }
+}
+
+fn message_size(message: &Message) -> usize {
+    let reply = match &message.reply { Some(value) => value.len(), None => 0 };
+    message.subject.len()+reply+message.headers.len()+message.payload.len()
+}
+
+/// Synchronous, exclusively borrowed connection. No background threads,
+/// automatic reconnect, automatic replay or callback execution.
+pub struct Connection<T: Transport> {
+    session: Option<Session<T>>,
+    timeout: Duration,
+}
+
+pub type Client = Connection<LocalTransport>;
+
+impl Connection<LocalTransport> {
+    /// Plain TCP is deliberately limited to a resolved loopback endpoint.
+    pub fn connect(address: SocketAddr, options: &Options) -> Result<Self, Error> {
+        if !address.ip().is_loopback() { return Err(Error::UnsupportedEndpoint); }
+        if address.port() == 0 { return Err(Error::InvalidInput); }
+        let until = deadline(options.timeout)?;
+        let stream = TcpStream::connect_timeout(&address, remaining(until)?).map_err(io_error)?;
+        stream.set_nodelay(true).map_err(io_error)?;
+        let session = Session::handshake(LocalTransport(stream), false, options, until)?;
+        Ok(Self { session: Some(session), timeout: options.timeout })
+    }
+}
+
+impl<T: Transport> Connection<T> {
+    /// The connector must authenticate the endpoint before returning the stream.
+    /// No credentials are sent until that succeeds. There is no plaintext fallback.
+    pub fn connect_secure<C: SecureConnector<T>>(connector: &C, options: &Options) -> Result<Self, Error> {
+        let until = deadline(options.timeout)?;
+        let stream = connector.open(remaining(until)?)?;
+        let session = Session::handshake(stream, true, options, until)?;
+        Ok(Self { session: Some(session), timeout: options.timeout })
+    }
+
+    pub fn is_open(&self) -> bool { self.session.is_some() }
+
+    pub fn close(&mut self) { self.session = None; }
+
+    fn finish<R>(&mut self, result: Result<R, Error>) -> Result<R, Error> {
+        if result.is_err() && !matches!(&result, Err(Error::InvalidInput | Error::NoResponders)) {
+            self.close();
+        }
+        result
+    }
+
+    pub fn max_payload(&self) -> Result<usize, Error> {
+        match &self.session { Some(session) => Ok(session.max_payload), None => Err(Error::Closed) }
+    }
+
+    /// PUB writes to the stream; flush is required to observe server processing.
+    /// This does not guarantee delivery to any subscriber.
+    pub fn publish(&mut self, subject: &[u8], reply: Option<&[u8]>, payload: &[u8]) -> Result<(), Error> {
+        if payload.len() > self.max_payload()? { return Err(Error::Limit); }
+        let command = publish_frame(subject, reply, payload)?;
+        let until = deadline(self.timeout)?;
+        let result = match &mut self.session {
+            Some(session) => session.wire.send(&command, until),
+            None => return Err(Error::Closed),
+        };
+        self.finish(result)
+    }
+
+    /// Round trip PING/PONG. Pending messages are buffered within fixed limits.
+    pub fn flush(&mut self) -> Result<(), Error> {
+        let until = deadline(self.timeout)?;
+        let result = match &mut self.session { Some(session) => session.flush(until), None => return Err(Error::Closed) };
+        self.finish(result)
+    }
+
+    /// Subscribe and wait for server processing before returning the token.
+    pub fn subscribe(&mut self, subject: &[u8], queue: Option<&[u8]>) -> Result<Subscription, Error> {
+        if !subject_valid(subject, true) { return Err(Error::InvalidInput); }
+        if let Some(queue) = queue {
+            if !subject_valid(queue, false) { return Err(Error::InvalidInput); }
+        }
+        let until = deadline(self.timeout)?;
+        let result = match &mut self.session {
+            Some(session) => {
+                if session.subscriptions.len() == MAX_SUBSCRIPTIONS { return Err(Error::Limit); }
+                session.subscribe(subject, queue, until)
+            }
+            None => return Err(Error::Closed),
+        };
+        self.finish(result)
+    }
+
+    pub fn unsubscribe(&mut self, token: Subscription) -> Result<(), Error> {
+        let until = deadline(self.timeout)?;
+        let result = match &mut self.session {
+            Some(session) => {
+                if !session.owns(token) { return Err(Error::InvalidInput); }
+                session.unsubscribe(token, until)
+            }
+            None => return Err(Error::Closed),
+        };
+        self.finish(result)
+    }
+
+    /// A timeout or overflow closes the connection and discards buffered data.
+    /// Explicitly reconnect and subscribe again; messages may have been lost.
+    pub fn receive(&mut self, token: Subscription) -> Result<Message, Error> {
+        let until = deadline(self.timeout)?;
+        let result = match &mut self.session {
+            Some(session) => {
+                if !session.owns(token) { return Err(Error::InvalidInput); }
+                session.receive(token, until)
+            }
+            None => return Err(Error::Closed),
+        };
+        self.finish(result)
+    }
+
+    /// Use a fresh unique reply subject supplied by the application. The same
+    /// absolute deadline covers subscription, flush, publish and reply. A timed
+    /// out request is never replayed and the old connection is closed.
+    pub fn request(&mut self, subject: &[u8], inbox: &[u8], payload: &[u8]) -> Result<Message, Error> {
+        if !subject_valid(subject, false) || !subject_valid(inbox, false) || subject == inbox {
+            return Err(Error::InvalidInput);
+        }
+        if payload.len() > self.max_payload()? { return Err(Error::Limit); }
+        let until = deadline(self.timeout)?;
+        let result = match &mut self.session {
+            Some(session) => {
+                if session.subscriptions.len() == MAX_SUBSCRIPTIONS { return Err(Error::Limit); }
+                session.request(subject, inbox, payload, until)
+            }
+            None => return Err(Error::Closed),
+        };
+        self.finish(result)
+    }
+}

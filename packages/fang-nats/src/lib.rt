@@ -2,3 +2,7 @@
 
 mod protocol;
 pub use crate::protocol::{Error, Message, Frame, decode, publish_frame, MAX_PAYLOAD_BYTES, MAX_HEADER_BYTES, MAX_LINE_BYTES, MAX_SUBJECT_BYTES};
+
+mod info;
+mod client;
+pub use crate::client::{Client, Connection, Credentials, LocalTransport, Options, SecureConnector, Subscription, Transport, MAX_SUBSCRIPTIONS, MAX_QUEUED_MESSAGES, MAX_QUEUED_BYTES};
