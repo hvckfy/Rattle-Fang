@@ -25,7 +25,7 @@ const TURN_MICROS: u64 = 100;
 /// Workers that wait for reports at the same time. Every report wakes a waiting
 /// worker, although a busy one could often take it a moment later. With one
 /// watcher, every report on a quiet server would also need a handover.
-const WATCHERS: usize = 1;
+const WATCHERS: usize = 2;
 
 struct Connection {
     stream: TcpStream,
@@ -265,11 +265,9 @@ impl<'a> Pool<'a> {
     /// Wait for a report. When enough other workers do that already, take one that
     /// is ready instead of resting: a woken worker may still be waiting for a CPU.
     fn next_report(&self) -> io::Result<Option<u64>> {
-        if !self.join_watch(false) {
-            let ready = self.readiness.look()?;
-            if ready.is_some() { return Ok(ready); }
-            if !self.join_watch(true) { return Ok(Some(BELL)); }
-        }
+        let ready = self.readiness.look()?;
+        if ready.is_some() { return Ok(ready); }
+        if !self.join_watch(true) { return Ok(Some(BELL)); }
         let report = self.readiness.wait();
         self.leave_watch();
         report
