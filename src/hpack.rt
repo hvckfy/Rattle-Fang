@@ -85,8 +85,8 @@ fn huffman(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     let mut tail = 0usize;
     let mut ones = true;
     for byte in input {
-        for shift in (0..8).rev() {
-            let bit = ((*byte >> shift) & 1) as usize;
+        for offset in 0..8 {
+            let bit = ((*byte >> (7-offset)) & 1) as usize;
             tail += 1;
             ones = ones && bit == 1;
             let next = HUFFMAN[node][bit];
@@ -135,7 +135,7 @@ impl Decoder {
     fn evict_to(&mut self, max: usize) {
         while self.bytes > max {
             // Every inserted entry costs at least FIELD_OVERHEAD.
-            let entry = self.entries.remove(self.entries.len()-1);
+            let entry = self.entries.remove(0);
             self.bytes -= entry.name.len()+entry.value.len()+FIELD_OVERHEAD;
         }
     }
@@ -146,7 +146,7 @@ impl Decoder {
             return;
         }
         self.evict_to(self.max-cost);
-        self.entries.insert(0, field.clone());
+        self.entries.push(field.clone());
         self.bytes += cost;
     }
 
@@ -158,19 +158,21 @@ impl Decoder {
         }
         let offset = index as usize-STATIC.len()-1;
         if offset >= self.entries.len() { return Err(Error::Index); }
-        Ok(self.entries[offset].clone())
+        Ok(self.entries[self.entries.len()-1-offset].clone())
     }
 
     fn decode_block(&mut self, block: &[u8]) -> Result<Vec<Header>, Error> {
         let mut cursor = Cursor { input: block, pos: 0 };
         let mut fields = Vec::new();
         let mut total = 0usize;
+        let mut updates = 0usize;
         while cursor.pos < block.len() {
             let first = cursor.next()?;
             if first & 0xe0 == 0x20 {
-                if !fields.is_empty() { return Err(Error::TableUpdate); }
+                if !fields.is_empty() || updates == 2 { return Err(Error::TableUpdate); }
                 let size = cursor.integer(first, 31)? as usize;
-                if size > self.allowed { return Err(Error::TableUpdate); }
+                if size > self.allowed || (updates == 1 && size < self.max) { return Err(Error::TableUpdate); }
+                updates += 1;
                 self.max = size;
                 self.evict_to(size);
                 continue;
@@ -253,11 +255,21 @@ fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+fn ascii_eq(name: &[u8], lower: &[u8]) -> bool {
+    if name.len() != lower.len() { return false; }
+    for i in 0..name.len() {
+        let b = name[i];
+        let b = if b >= b'A' && b <= b'Z' { b+32 } else { b };
+        if b != lower[i] { return false; }
+    }
+    true
+}
+
 fn sensitive_name(name: &[u8]) -> bool {
-    name.eq_ignore_ascii_case(b"authorization")
-        || name.eq_ignore_ascii_case(b"proxy-authorization")
-        || name.eq_ignore_ascii_case(b"cookie")
-        || name.eq_ignore_ascii_case(b"set-cookie")
+    ascii_eq(name, b"authorization")
+        || ascii_eq(name, b"proxy-authorization")
+        || ascii_eq(name, b"cookie")
+        || ascii_eq(name, b"set-cookie")
 }
 
 /// Stateless encoder; all fields use literal representations. Sensitive
@@ -288,4 +300,221 @@ pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {
         if output.len() > MAX_BLOCK_BYTES { return Err(Error::Limit); }
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(text: &str) -> Vec<u8> {
+        fn digit(b: u8) -> u8 {
+            match b {
+                b'0'..=b'9' => b-b'0',
+                b'a'..=b'f' => b-b'a'+10,
+                _ => panic!("invalid test vector"),
+            }
+        }
+        let bytes = text.as_bytes();
+        assert_eq!(bytes.len()%2, 0);
+        let mut result = Vec::new();
+        for i in 0..bytes.len()/2 {
+            result.push(digit(bytes[2*i])*16+digit(bytes[2*i+1]));
+        }
+        result
+    }
+
+    fn header(name: &[u8], value: &[u8]) -> Header {
+        Header { name: name.to_vec(), value: value.to_vec(), sensitive: false }
+    }
+
+    fn check_sequence(max: usize, blocks: &[(&str, Vec<Header>)]) {
+        for target in 0..blocks.len() {
+            let bytes = hex(blocks[target].0);
+            for split in 0..=bytes.len() {
+                let mut decoder = Decoder::new(max).unwrap();
+                for i in 0..target {
+                    assert_eq!(decoder.push(&hex(blocks[i].0), true).unwrap().unwrap(), blocks[i].1);
+                }
+                assert!(decoder.push(&bytes[..split], false).unwrap().is_none());
+                assert_eq!(decoder.push(&bytes[split..], true).unwrap().unwrap(), blocks[target].1);
+            }
+        }
+        let mut decoder = Decoder::new(max).unwrap();
+        for (encoded, expected) in blocks {
+            let bytes = hex(encoded);
+            for b in &bytes {
+                assert!(decoder.push(&[*b], false).unwrap().is_none());
+            }
+            assert_eq!(decoder.push(b"", true).unwrap().unwrap(), *expected);
+        }
+    }
+
+    #[test]
+    fn appendix_c_integers_and_literals() {
+        for (value, mask, encoded) in [(10usize, 31u8, "0a"), (1337, 31, "1f9a0a"), (42, 255, "2a")] {
+            let bytes = hex(encoded);
+            let mut cursor = Cursor { input: &bytes, pos: 1 };
+            assert_eq!(cursor.integer(bytes[0], mask).unwrap(), value as u32);
+            assert_eq!(cursor.pos, bytes.len());
+            let mut output = Vec::new();
+            write_integer(&mut output, value, mask, 0);
+            assert_eq!(output, bytes);
+        }
+        check_sequence(4096, &[("400a637573746f6d2d6b65790d637573746f6d2d686561646572",
+            vec![header(b"custom-key", b"custom-header")])]);
+        check_sequence(4096, &[("040c2f73616d706c652f70617468", vec![header(b":path", b"/sample/path")])]);
+        let mut password = header(b"password", b"secret");
+        password.sensitive = true;
+        check_sequence(4096, &[("100870617373776f726406736563726574", vec![password])]);
+        check_sequence(4096, &[("82", vec![header(b":method", b"GET")])]);
+    }
+
+    fn request_1() -> Vec<Header> {
+        vec![header(b":method", b"GET"), header(b":scheme", b"http"),
+            header(b":path", b"/"), header(b":authority", b"www.example.com")]
+    }
+
+    fn request_2() -> Vec<Header> {
+        let mut fields = request_1();
+        fields.push(header(b"cache-control", b"no-cache"));
+        fields
+    }
+
+    fn request_3() -> Vec<Header> {
+        vec![header(b":method", b"GET"), header(b":scheme", b"https"),
+            header(b":path", b"/index.html"), header(b":authority", b"www.example.com"),
+            header(b"custom-key", b"custom-value")]
+    }
+
+    #[test]
+    fn appendix_c_requests() {
+        check_sequence(4096, &[
+            ("828684410f7777772e6578616d706c652e636f6d", request_1()),
+            ("828684be58086e6f2d6361636865", request_2()),
+            ("828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565", request_3()),
+        ]);
+        check_sequence(4096, &[
+            ("828684418cf1e3c2e5f23a6ba0ab90f4ff", request_1()),
+            ("828684be5886a8eb10649cbf", request_2()),
+            ("828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf", request_3()),
+        ]);
+    }
+
+    fn response(status: &[u8], date: &[u8]) -> Vec<Header> {
+        vec![header(b":status", status), header(b"cache-control", b"private"),
+            header(b"date", date), header(b"location", b"https://www.example.com")]
+    }
+
+    fn response_1() -> Vec<Header> { response(b"302", b"Mon, 21 Oct 2013 20:13:21 GMT") }
+    fn response_2() -> Vec<Header> { response(b"307", b"Mon, 21 Oct 2013 20:13:21 GMT") }
+    fn response_3() -> Vec<Header> {
+        let mut fields = response(b"200", b"Mon, 21 Oct 2013 20:13:22 GMT");
+        fields.push(header(b"content-encoding", b"gzip"));
+        fields.push(header(b"set-cookie", b"foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"));
+        fields
+    }
+
+    #[test]
+    fn appendix_c_responses() {
+        check_sequence(256, &[
+            ("4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d", response_1()),
+            ("4803333037c1c0bf", response_2()),
+            ("88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31", response_3()),
+        ]);
+        check_sequence(256, &[
+            ("488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3", response_1()),
+            ("4883640effc1c0bf", response_2()),
+            ("88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007", response_3()),
+        ]);
+    }
+
+    // The pinned independent encoder in the hosted fixture checks this
+    // literal against hpack 4.1.0, including all 256 octet Huffman codes.
+    const INDEPENDENT_HEX: &str = "4089f2b0e8a16391254a3fffc803ffc7fffd8fffffe2fffffe3fffffe4fffffe5fffffe6fffffe7fffffe8ffffeafffffff3fffffa7fffffabffffffdfffffebfffffecfffffedfffffeefffffefffffff0ffffff1ffffff2fffffffbfffffcffffffd3fffffd7fffffdbfffffdffffffe3fffffe7fffffebfffffed4fe3f9ffaffcabf1febfafefe7fdfd2cbb00089969b71d79fb9f7fff20ffbff3ff50ddbd7f061c58f265cd9f469d5af66dddbf871e5f9cff7ff7fffc3ff9ffe45fff4719242cb34e6e9d68a6a3d7dac426defe3cfaf7fffbfe7ffbffdffffffcfffe6ffff4bfff9ffffa3fffd3ffff53fffd5ffffb3fffeb7fffdaffffb7ffff73fffeeffffdeffffebffffbfffffd9ffffdbfffebffffe0ffffeeffffc3ffff8bffff1ffffe4fffee7fffb1ffff97fffd9ffffcdffff9fffffbffffdafffeeffff4ffffb7fffee7fffe8ffffd3fffdeffffd5fffeeffffbdffffe1fffdfffff7fffff5ffffecffff07fff87fffe0ffff17fffedffff87ffff77fffeffffeaffff8bfffe3ffff93ffff87fffcbffff37ffff1fffff83ffffe1fffebfffe3ffff3fffff2ffffa3ffffd9fffff17ffffc7fffff27ffffdefffffbffffff2fffff8fffffb7fff97fff8fffffe6fffffc1fffff87ffffe7fffffc5ffffe5fffe4ffff2fffffd1fffff4ffffffefffffe3fffffc9fffff97fffb3ffffcffffb7fffcdffff4ffff9ffffd1ffffcffffeaffffafffffddffffeffffff4fffff5fffffabffffa7ffffd7fffff9bffffecfffffb7fffff3fffffe8fffffd3fffffabfffff5fffffff7ffffecfffffdbfffffbbfffff7ffffff0fffffbbf";
+
+    #[test]
+    fn independent_encoder_all_octets_and_dynamic_reference() {
+        let mut value = Vec::new();
+        for i in 0..256 { value.push(i as u8); }
+        check_sequence(4096, &[
+            (INDEPENDENT_HEX, vec![header(b"x-all-octets", &value)]),
+            ("be", vec![header(b"x-all-octets", &value)]),
+        ]);
+    }
+
+    fn rejected(bytes: &[u8], error: Error) {
+        let mut decoder = Decoder::new(4096).unwrap();
+        assert_eq!(decoder.push(bytes, true), Err(error));
+        assert_eq!(decoder.push(&[0x82], true), Err(Error::Poisoned));
+    }
+
+    #[test]
+    fn malformed_integers_indexes_huffman_and_updates() {
+        rejected(&[0x80], Error::Index);
+        rejected(&[0xbe], Error::Index);
+        rejected(&[0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], Error::Integer);
+        rejected(&[0xff, 0x80, 0x80, 0x80, 0x80, 0x80], Error::Integer);
+        rejected(&[0xff], Error::Truncated);
+        rejected(&[0x00, 0x01], Error::Truncated);
+        rejected(&[0x00, 0x81, 0xff, 0x00], Error::Huffman);
+        rejected(&[0x00, 0x81, 0x1e, 0x00], Error::Huffman);
+        rejected(&[0x00, 0x84, 0xff, 0xff, 0xff, 0xfc, 0x00], Error::Huffman);
+        rejected(&[0x82, 0x20], Error::TableUpdate);
+        rejected(&[0x3f, 0xe2, 0x1f], Error::TableUpdate);
+        rejected(&[0x20, 0x20, 0x20], Error::TableUpdate);
+        rejected(&[0x21, 0x20], Error::TableUpdate);
+
+        let mut decoder = Decoder::new(4096).unwrap();
+        decoder.push(&hex("4001610162"), true).unwrap();
+        assert_eq!(decoder.bytes, 34);
+        // Evict old table state, then grow without restoring it.
+        decoder.push(&[0x20, 0x3f, 0x61], true).unwrap();
+        assert_eq!(decoder.bytes, 0);
+        assert!(decoder.entries.is_empty());
+        assert_eq!(decoder.push(&[0xbe], true), Err(Error::Index));
+        // A single entry above table capacity evicts existing entries and
+        // does not insert the new entry.
+        let mut decoder = Decoder::new(40).unwrap();
+        decoder.push(&hex("4001610162"), true).unwrap();
+        decoder.push(&hex("400161083132333435363738"), true).unwrap();
+        assert!(decoder.entries.is_empty());
+    }
+
+    #[test]
+    fn bounded_expansion_and_fragment_limits() {
+        rejected(&vec![0x82; MAX_FIELDS+1], Error::Limit);
+        let mut field = vec![0x40, 0x01, b'x'];
+        write_string(&mut field, &vec![b'a'; 4000]);
+        field.extend_from_slice(&[0xbe, 0xbe, 0xbe, 0xbe]);
+        rejected(&field, Error::Limit);
+        let mut field = vec![0x00, 0x01, b'x'];
+        write_string(&mut field, &vec![0; MAX_FIELD_BYTES]);
+        rejected(&field, Error::Limit);
+        assert_eq!(huffman(&[0x1f], 0), Err(Error::Limit));
+        let mut decoder = Decoder::new(4096).unwrap();
+        assert!(decoder.push(&vec![0; MAX_BLOCK_BYTES], false).unwrap().is_none());
+        assert_eq!(decoder.push(b"x", false), Err(Error::Limit));
+        assert!(matches!(decoder.push(b"", true), Err(Error::Poisoned)));
+    }
+
+    #[test]
+    fn outbound_never_indexes_sensitive_fields() {
+        let mut custom = header(b"x-secret", b"opaque");
+        custom.sensitive = true;
+        let fields = vec![header(b":status", b"200"), header(b"authorization", b"Bearer test"),
+            header(b"proxy-authorization", b"Basic test"), header(b"cookie", b"a=1"),
+            header(b"set-cookie", b"b=2"), custom];
+        let output = encode(&fields).unwrap();
+        let mut decoder = Decoder::new(4096).unwrap();
+        let actual = decoder.push(&output, true).unwrap().unwrap();
+        assert_eq!(actual.len(), fields.len());
+        for i in 0..actual.len() {
+            assert_eq!(actual[i].name, fields[i].name);
+            assert_eq!(actual[i].value, fields[i].value);
+            assert_eq!(actual[i].sensitive, i != 0);
+        }
+        assert!(decoder.entries.is_empty());
+        assert_eq!(decoder.bytes, 0);
+        assert!(encode(&vec![header(b"x", b"y"); MAX_FIELDS+1]).is_err());
+    }
 }
