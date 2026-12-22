@@ -712,3 +712,4 @@ fn retry_only_pending_connection_accept_errors() {
     assert!(!retry_accept(&io::Error::from_raw_os_error(24))); // EMFILE
     assert!(!retry_accept(&io::Error::from(io::ErrorKind::AddrInUse)));
 }
+
