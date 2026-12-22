@@ -2,7 +2,7 @@
 """Run the pinned loopback benchmark executables on a GitHub-hosted Linux runner."""
 
 import argparse
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 import hashlib
 import http.client
 import json
@@ -426,7 +426,7 @@ def observe_client(command, out, err, env, port, identity, enabled, telemetry):
 
 
 def request_phase(client, port, workload, clients, per_client, batch, logs, phase, env, pid=None, diagnostic=None,
-                  listener=None, windows=None):
+                  listener=None):
     stdout = logs / f"{phase}.json"
     command = [client, "-port", str(port), "-workload", workload, "-clients", str(clients),
                "-requests", str(per_client), "-batch", str(batch)]
@@ -438,19 +438,15 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         switches_before, client_cpu_before = context_switches(pid), children_cpu_seconds()
     with stdout.open("w") as out, (logs / f"{phase}.stderr.log").open("w") as err:
         before = cpu_snapshot(pid) if pid is not None else None
-        if windows is not None:
-            start_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         try:
             if listener is None:
                 completed = subprocess.run(command, stdout=out, stderr=err, env=env, timeout=CLIENT_TIMEOUT)
             else:
-                listener["sampling"] = {"clock": "CLOCK_MONOTONIC"} if "pair" in diagnostic else {}
+                listener["sampling"] = {}
                 listener["tcp_before"] = tcp_before
                 completed = observe_client(command, out, err, env, port, listener["identity"],
                                            diagnostic["sampling"], listener["sampling"])
         finally:
-            if windows is not None:
-                windows[phase] = [start_ns, time.clock_gettime_ns(time.CLOCK_MONOTONIC)]
             after = cpu_snapshot(pid) if pid is not None else None
             if listener is not None:
                 listener["tcp_after"] = tcp_snapshot()
@@ -500,12 +496,6 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
                         "seconds": client_cpu_after - client_cpu_before},
             tcp={"scope": "runner network namespace, not per listener", "before": tcp_before, "after": tcp_after},
         )
-        if "pair" in diagnostic:
-            result["tcp"]["delta"] = {}
-            for name, entry in tcp_before.items():
-                a, b = entry["value"], tcp_after[name]["value"]
-                result["tcp"]["delta"][name] = (observed(b - a) if a is not None and b is not None and b >= a
-                                                else unavailable("counter missing or decreased"))
     return result, cpu_percent(before, after)
 
 
@@ -524,6 +514,8 @@ def server_command(binary, diagnostic):
             command.append(f"--workers={diagnostic['workers']}")
         if diagnostic.get("adaptive"):
             command.append("--adaptive")
+        if diagnostic.get("deferred"):
+            command.append("--deferred")
         if "wait_ms" in diagnostic:
             command.append(f"--wait-ms={diagnostic['wait_ms']}")
     return command
@@ -550,8 +542,6 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
     stdout = logs / "server.stdout.log"
     if diagnostic:
         report["diagnostic"] = diagnostic
-    accept_arm = diagnostic is not None and "pair" in diagnostic
-    windows = {} if accept_arm else None
 
     try:
         with stdout.open("w") as out, (logs / "server.stderr.log").open("w") as err:
@@ -559,14 +549,12 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
             server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
             if backlog:
                 report["shutdown"] = "started/unknown"
-            if accept_arm:
-                report.update(pid=server.pid, phase_windows_monotonic_ns=windows)
             try:
                 port = await_port(server, stdout)
                 for phase, count in (("readiness", 1), ("warmup", max(4, 1024 // clients))):
                     report[phase], _ = request_phase(
                         binaries["client"], port, workload, 1 if phase == "readiness" else clients,
-                        count, 1 if phase == "readiness" else batch, logs, phase, env, windows=windows,
+                        count, 1 if phase == "readiness" else batch, logs, phase, env,
                     )
                     if report[phase]["status"] != "passed":
                         raise RuntimeError(f"{phase} workload failed")
@@ -583,7 +571,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                 report["measurement"], report["server_cpu_percent"] = request_phase(
                     binaries["client"], port, workload, clients,
                     (diagnostic["requests"] if diagnostic else REQUESTS) // clients, batch, logs, "measurement", env,
-                    server.pid, diagnostic, report.get("listener"), windows,
+                    server.pid, diagnostic, report.get("listener"),
                 )
                 report["server_peak_rss_bytes"] = peak_rss(server.pid)
                 if diagnostic and diagnostic.get("memory_profile"):
@@ -617,7 +605,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                 timed_out = False
                 server.stdin.close()
                 try:
-                    report["server_exit_code"] = server.wait(timeout=60 if accept_arm else SERVER_TIMEOUT)
+                    report["server_exit_code"] = server.wait(timeout=SERVER_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     timed_out = True
                     server.kill()
@@ -630,10 +618,6 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
         report["status"] = "passed"
     except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
         report["reason"] = str(error)
-    if accept_arm:
-        queue_samples = report.get("listener", {}).get("sampling", {}).get("samples", [])
-        report["server_trace"] = (accept_trace(stdout, windows.get("measurement"), queue_samples) if framework == "probe"
-                                  else unavailable("stock executable has no recorder"))
     return report
 
 
@@ -656,10 +640,6 @@ def summary(report):
         return (f"## Stock listener observation: workload {report['status']}\n\n"
                 f"{len(rows)} process records; {identified} listeners identified; {sampled} with queue readings. "
                  "Inspect coverage and missing reasons in `listener-results.json` before interpreting queues.\n")
-    if report["matrix"] == "accept":
-        return (f"## Current-poll accept diagnostic: {report['status']}\n\n"
-                f"{len(report['samples'])} fresh processes. See `accept-results.json` for paired workload "
-                "outcomes, recorder coverage and instrumentation overhead. No optimization is tested.\n")
     if report["matrix"] == "latency":
         return latency_summary(report)
     if report["matrix"] in ("waiting", "waiting-async"):
@@ -804,189 +784,6 @@ def listener_cases():
                         variant=f"{arm}-{requests}-{stagger}ms", requests=requests,
                         trace=trace, sampling=sampling, stagger_ms=stagger,
                     )
-
-
-def accept_cases():
-    cells = (("json", 1024, "new-tcp", 4096, 0), ("json", 1024, "new-tcp", 16384, 0),
-             ("json", 1024, "new-tcp", 4096, 50), ("json", 64, "new-tcp", 4096, 0),
-             ("plaintext", 256, "new-tcp", 4096, 0), ("json", 256, "keep-alive", 4096, 0))
-    for cell, (workload, clients, mode, requests, stagger) in enumerate(cells):
-        for rep in range(1, REPETITIONS + 1):
-            pair = f"{workload}-{clients}-{mode}-{requests}-{stagger}ms-{rep}"
-            arms = ("stock", "probe") if (cell + rep) % 2 else ("probe", "stock")
-            for order, arm in enumerate(arms, 1):
-                yield arm, workload, clients, mode, rep, dict(
-                    pair=pair, order=order, variant=f"accept-{requests}-{stagger}ms", requests=requests,
-                    trace=True, sampling=True, stagger_ms=stagger)
-
-
-ACCEPT_KINDS = {"accept_lock_start", "accept_locked", "accepted", "enqueued", "notified", "full",
-                "accept_released", "would_block", "poll_start", "poll_hint", "poll_timeout",
-                "backoff_start", "backoff_return", "retry", "normal_stop", "accepted_stop",
-                "accept_fatal", "wait_fatal", "accepted_time_failure"}
-FATAL_KINDS = {"accept_fatal", "wait_fatal", "accepted_time_failure"}
-SOCKET_KINDS = {"accepted", "accepted_time_failure", "accepted_stop", "enqueued", "notified", "full",
-                "accept_released", "dequeue", "exchange_start", "exchange_return"}
-WORKER_KINDS = {"worker_lock_start", "worker_locked", "cond_wait_start", "cond_wait_return",
-                "dequeue", "exchange_start", "exchange_return"}
-TRACE_CAPS = (262144,) + (4096,) * 64
-TRACE_INTERVALS = {
-    ("accept_lock_start", "accept_locked"): "accept_lock_wait",
-    ("accepted", "enqueued"): "accept_to_enqueue",
-    ("enqueued", "notified"): "enqueue_to_notify",
-    ("notified", "accept_released"): "notify_to_after_release",
-    ("poll_start", "poll_hint"): "poll_to_hint",
-    ("poll_start", "poll_timeout"): "poll_to_timeout",
-    ("backoff_start", "backoff_return"): "backoff",
-    ("backoff_start", "wait_fatal"): "backoff_to_failure",
-    ("poll_start", "wait_fatal"): "poll_to_failure",
-    ("worker_lock_start", "worker_locked"): "worker_lock_wait",
-    ("cond_wait_start", "cond_wait_return"): "cond_wait_including_reacquire",
-    ("dequeue", "exchange_start"): "dequeue_to_exchange",
-    ("exchange_start", "exchange_return"): "exchange",
-}
-
-
-def interval_stats(values):
-    if not values:
-        return unavailable("no observed endpoints in measurement")
-    values.sort()
-    return observed(dict(count=len(values), p50=values[(len(values) - 1) // 2],
-                         p99=values[math.ceil(0.99 * len(values)) - 1], maximum=values[-1]))
-
-
-def accept_measurement_covered(trace):
-    value = trace.get("value") if trace else None
-    coverage = value.get("measurement_coverage") if value is not None else None
-    return coverage is not None and coverage["status"] == "measured"
-
-
-def accept_samples_passed(samples):
-    return all(
-        row["status"] == "passed"
-        and (row["framework"] != "probe" or accept_measurement_covered(row["server_trace"]))
-        for row in samples
-    )
-
-
-def accept_trace(path, window, queue_samples=()):
-    """Consume process-local lanes; only a nonzero accept ID can join two socket records."""
-    lane = 0
-    counts = {}
-    intervals = {name: [] for name in (*TRACE_INTERVALS.values(), "consecutive_accept_gap",
-                                        "accept_gap_with_positive_queue_observation", "enqueue_to_dequeue")}
-    enqueued = {}
-    latest_id = prev_id = 0
-    expected_id = 1
-    terminal = unavailable("no retained admission outcome")
-    positive = [(s["start_ns"], s["end_ns"]) for s in queue_samples if s["recv_q"] > 0]
-    endings = []
-    seen = missing = 0
-    prev_kind = prev_ns = last_accept = last_ns = None
-    ready = False
-    try:
-        with path.open("rb") as stream:
-            for record in iter(lambda: stream.readline(257), b""):
-                if len(record) > 256 or not record.endswith(b"\n"):
-                    raise ValueError("oversized or truncated trace line")
-                fields = record.decode("ascii").split()
-                if (not ready and not endings and not seen and len(fields) == 2 and fields[0] == "READY"
-                        and fields[1].isdecimal() and 1 <= int(fields[1]) <= 65535):
-                    ready = True
-                    continue
-                footer = fields[:1] == ["FANG_END"]
-                width, version = (7, "1") if footer else (9, "2")
-                if lane >= len(TRACE_CAPS) or len(fields) != width or fields[1:3] != [version, str(lane)]:
-                    raise ValueError("unexpected trace version, lane or field count")
-                cap = TRACE_CAPS[lane]
-                if footer:
-                    reported_cap, retained, overflow, absent = map(int, fields[3:])
-                    if ((reported_cap, retained, absent) != (cap, seen, missing) or overflow < 0
-                            or (overflow and seen != cap)):
-                        raise ValueError("inconsistent lane footer")
-                    endings.append(dict(lane=lane, retained=seen, overflow=overflow, missing_clock=missing))
-                    lane += 1
-                    seen = missing = 0
-                    prev_kind = prev_ns = last_accept = last_ns = None
-                    continue
-                ns, kind, fd, depth = int(fields[3]), fields[4], int(fields[5]), int(fields[6])
-                seq, errno = map(int, fields[7:])
-                if (fields[0] != "FANG_EVENT" or kind not in (ACCEPT_KINDS if lane == 0 else WORKER_KINDS)
-                        or seen >= cap or ns < -1 or fd < -1 or not 0 <= depth <= 1024
-                        or not 0 <= seq < 2**64 or (seq and kind not in SOCKET_KINDS)
-                        or (fd >= 0) != (kind in SOCKET_KINDS)
-                        or errno < -1 or (errno != -1 and kind not in FATAL_KINDS)
-                        or (ns >= 0 and last_ns is not None and ns < last_ns)):
-                    raise ValueError("invalid or excess lane event")
-                if lane == 0 and kind in SOCKET_KINDS:
-                    if kind in {"accepted", "accepted_time_failure"}:
-                        if seq != expected_id:
-                            raise ValueError("out-of-sequence accept ID")
-                        latest_id = seq
-                        expected_id = seq + 1 if 0 < seq < 2**64 - 1 else 0
-                    elif seq != latest_id:
-                        raise ValueError("inconsistent accept ID")
-                if kind in FATAL_KINDS or kind in {"normal_stop", "accepted_stop"}:
-                    terminal = observed(dict(kind=kind, monotonic_ns=ns if ns >= 0 else None,
-                                             accept_id=seq or None, errno=None if errno == -1 else errno))
-                seen += 1
-                missing += ns == -1
-                if ns >= 0:
-                    last_ns = ns
-                if ns < 0 or window is None or not window[0] <= ns <= window[1]:
-                    prev_kind = prev_ns = last_accept = None
-                    continue
-                counts[kind] = counts.get(kind, 0) + 1
-                if kind == "enqueued" and seq:
-                    enqueued[seq] = ns
-                elif kind == "dequeue" and seq:
-                    start = enqueued.pop(seq, None)
-                    if start is not None:
-                        if start > ns:
-                            raise ValueError("dequeue precedes matching enqueue")
-                        intervals["enqueue_to_dequeue"].append(ns - start)
-                interval = TRACE_INTERVALS.get((prev_kind, kind))
-                if interval and (prev_kind not in SOCKET_KINDS or (seq and prev_id == seq)):
-                    intervals[interval].append(ns - prev_ns)
-                if kind in ("retry", "would_block", "accepted_time_failure"):
-                    last_accept = None
-                elif kind == "accepted":
-                    if last_accept is not None:
-                        intervals["consecutive_accept_gap"].append(ns - last_accept)
-                        idx = bisect_left(positive, (last_accept,))
-                        if idx < len(positive) and positive[idx][1] <= ns:
-                            intervals["accept_gap_with_positive_queue_observation"].append(ns - last_accept)
-                    last_accept = ns
-                prev_kind, prev_ns, prev_id = kind, ns, seq
-        if lane != len(TRACE_CAPS):
-            raise ValueError(f"missing footer(s): {lane}/{len(TRACE_CAPS)}")
-    except (ValueError, OSError) as error:
-        return unavailable(str(error))
-    if not counts:
-        coverage = unavailable("no timestamped events in measurement window")
-    elif "accepted" not in counts:
-        coverage = unavailable("no timestamped accepted event in measurement window")
-    else:
-        coverage = observed(dict(timestamped_events=sum(counts.values()), accepted_events=counts["accepted"]))
-    return observed(dict(lanes=endings, admission_outcome=terminal, overflow=sum(e["overflow"] for e in endings),
-                         missing_clock=sum(e["missing_clock"] for e in endings), measurement_coverage=coverage,
-                         measurement_events=counts,
-                         measurement_intervals_ns={k: interval_stats(v) for k, v in intervals.items()}))
-
-
-def accept_overhead(samples):
-    pairs = {}
-    for row in samples:
-        pairs.setdefault(row["diagnostic"]["pair"], {})[row["framework"]] = row
-    result = {}
-    for pair, arms in pairs.items():
-        if set(arms) != {"stock", "probe"} or any(row["status"] != "passed" for row in arms.values()):
-            result[pair] = unavailable("incomplete or failed workload pair")
-        else:
-            stock, probe = (arms[k]["measurement"]["elapsed_seconds"] for k in ("stock", "probe"))
-            result[pair] = observed(dict(stock_seconds=stock, probe_seconds=probe,
-                                         elapsed_delta_percent=100 * (probe / stock - 1)))
-    return result
 
 
 def verify_backlog(listener, requested):
@@ -1291,18 +1088,22 @@ def waiting_cases():
 
 
 def waiting_async_cases():
-    """Compare equal delays with asynchronous Axum and rotating worker/runtime arms."""
-    arms = tuple(("fang", workers) for workers in WAITING_WORKERS) + (("gin", None), ("axum", None))
+    """Compare equal delays with asynchronous runtimes and owned Fang continuations."""
+    arms = tuple(("fang", workers, False) for workers in WAITING_WORKERS) + (
+        ("gin", None, False), ("axum", None, False), ("fang", 64, True))
     for repetition in range(1, WAITING_ASYNC_REPETITIONS + 1):
         first = (repetition - 1) % len(arms)
         for delay in WAITING_DELAYS:
             for clients in EXTENDED_CLIENTS:
-                for framework, workers in arms[first:] + arms[:first]:
+                for framework, workers, deferred in arms[first:] + arms[:first]:
                     variant = f"async-wait-{delay}ms" + (f"-{workers}workers" if workers is not None else "")
                     options = dict(variant=variant, requests=WAITING_ASYNC_REQUESTS, stagger_ms=0,
                                    trace=False, wait_ms=delay, extended_tail=True)
                     if workers is not None:
                         options["workers"] = workers
+                    if deferred:
+                        options["deferred"] = True
+                        options["variant"] += "-deferred"
                     yield framework, "json", clients, "keep-alive", repetition, options
 
 
@@ -1311,7 +1112,7 @@ def waiting_summary(report):
     for row in report["samples"]:
         diagnostic = row["diagnostic"]
         key = (diagnostic["wait_ms"], row["workload"], row["mode"], row["clients"],
-               row["framework"], diagnostic.get("workers"))
+               row["framework"] + (" deferred" if diagnostic.get("deferred") else ""), diagnostic.get("workers"))
         cells.setdefault(key, []).append(row)
     lines = [
         f"## Waiting handler comparison: {report['status']}", "",
@@ -1323,7 +1124,7 @@ def waiting_summary(report):
     async_wait = report["matrix"] == "waiting-async"
     if async_wait:
         lines[0] = f"## Blocking and asynchronous waiting comparison: {report['status']}"
-        lines[4] += " Axum uses Tokio timers, Gin uses Go timers, Fang uses blocking workers; requested delay is not guaranteed elapsed time."
+        lines[4] += " Axum uses Tokio timers, Gin uses Go timers, Fang uses blocking workers or owned timer continuations; requested delay is not guaranteed elapsed time."
         lines[-2] = lines[-2].replace("P99 ms |", "P99 ms | P99.9 ms |")
         lines[-1] += " ---: |"
     for key, rows in cells.items():
@@ -1473,10 +1274,6 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
     for framework, workload, clients, mode, repetition, diagnostic in cases:
         row = run_sample(framework, workload, clients, mode, repetition, diagnostic)
         report["samples"].append(row)
-        if matrix == "accept":
-            report["instrumentation_overhead"] = accept_overhead(report["samples"])
-            publish()
-            continue
         if row["status"] != "passed":
             report["status"] = "failed"
             failed = True
@@ -1490,10 +1287,6 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
         report["trace_overhead_pairs"] = trace_overhead(report["samples"])
     if matrix == "latency":
         report["comparisons"] = latency_comparisons(report["samples"], report["reference"])
-    if matrix == "accept":
-        failed = not accept_samples_passed(report["samples"])
-        if failed:
-            report["status"] = "failed"
     if not failed:
         report["status"] = "passed"
     publish()
@@ -1502,7 +1295,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog", "accept",
+    parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog",
                                              "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive"), required=True)
     parser.add_argument("--revision", action="append", default=[], metavar="COMMIT",
                         help="another Fang executable in the bin directory; the first is the latency reference")
@@ -1512,7 +1305,7 @@ def main():
     if args.revision and args.matrix != "latency":
         parser.error("--revision requires the latency matrix")
     args.output.mkdir(parents=True, exist_ok=True)
-    names = (("stock", "probe") if args.matrix == "accept" else ("fang", *args.revision)) + (
+    names = ("fang", *args.revision) + (
         tuple(ROUTINE_TARGETS) if args.matrix in ("routine", "extended") else
         tuple(TARGETS) if args.matrix in TARGET_MATRICES else ("gin",)) + ("client",)
     if args.matrix == "keratine":
@@ -1528,7 +1321,7 @@ def main():
 
     def publish():
         filename = (f"{args.matrix}-results.json"
-                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive") else "results.json")
+                    if args.matrix in ("listener", "diagnostic", "backlog", "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive") else "results.json")
         (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
 
@@ -1575,7 +1368,7 @@ def main():
 
         return run_matrix_cases(args.matrix, latency_cases(names[:-1]), report, publish, run_latency_sample)
 
-    if args.matrix in ("diagnostic", "listener", "backlog", "accept"):
+    if args.matrix in ("diagnostic", "listener", "backlog"):
         if args.matrix != "diagnostic":
             report["metadata"].update(binaries=binary_identity(binaries), fang_proofs=True,
                                       gin_build_flags=["-mod=readonly", "-trimpath"], client_build_flags=["-trimpath"])
@@ -1587,10 +1380,8 @@ def main():
                 "observed_syscall_argument": False,
             }
             report["send_q_calibration"] = calibrate_send_q()
-        if args.matrix == "accept":
-            report["metadata"]["source_provenance"] = "accept-provenance.log"
         cases = {"listener": listener_cases, "backlog": backlog_cases,
-                 "diagnostic": diagnostic_cases, "accept": accept_cases}[args.matrix]()
+                 "diagnostic": diagnostic_cases}[args.matrix]()
 
         def run_sample(framework, workload, clients, mode, repetition, diagnostic):
             return sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic,

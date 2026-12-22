@@ -17,6 +17,7 @@ fn main() -> io::Result<()> {
     let mut wait_set = false;
     let mut sse = false;
     let mut adaptive = false;
+    let mut deferred = false;
     while let Some(option) = args.next_bytes() {
         if option == b"--backlog=128" && !backlog_set {
             config.listen_backlog = 128;
@@ -31,6 +32,8 @@ fn main() -> io::Result<()> {
         } else if (option == b"--wait-ms=0" || option == b"--wait-ms=1" || option == b"--wait-ms=20" || option == b"--wait-ms=100") && !wait_set {
             wait_ms = if option == b"--wait-ms=0" { 0 } else if option == b"--wait-ms=1" { 1 } else if option == b"--wait-ms=20" { 20 } else { 100 };
             wait_set = true;
+        } else if option == b"--deferred" && !deferred {
+            deferred = true;
         } else if option == b"--adaptive" && !adaptive {
             adaptive = true;
         } else if option == b"--sse" && !sse {
@@ -40,13 +43,24 @@ fn main() -> io::Result<()> {
         }
     }
 
-    if adaptive && workers_set { return Err(io::ErrorKind::InvalidInput.into()); }
+    if adaptive && (workers_set || deferred) { return Err(io::ErrorKind::InvalidInput.into()); }
     let mut app = App::new();
     if wait_ms == 0 {
         app.get(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
         app.get(b"/json", |_, _| {
             Response::json(Status::Ok, b"{\"message\":\"Hello, World!\"}".to_vec())
                 .map_err(|_| ApplicationError::Internal)
+        })?;
+    } else if deferred {
+        app.get(b"/plaintext", move |_, _| {
+            let mut response = Response::defer_after(Duration::from_millis(wait_ms), || Ok(b"Hello, World!".to_vec()))?;
+            response.content_type(b"text/plain; charset=utf-8").map_err(|_| ApplicationError::Internal)?;
+            Ok(response)
+        })?;
+        app.get(b"/json", move |_, _| {
+            let mut response = Response::defer_after(Duration::from_millis(wait_ms), || Ok(b"{\"message\":\"Hello, World!\"}".to_vec()))?;
+            response.content_type(b"application/json").map_err(|_| ApplicationError::Internal)?;
+            Ok(response)
         })?;
     } else {
         app.get(b"/plaintext", move |_, _| {

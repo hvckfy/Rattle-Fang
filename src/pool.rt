@@ -944,6 +944,39 @@ fn a_stop_ends_only_the_followups_that_have_not_arrived() {
 }
 
 #[test]
+fn a_drain_waits_for_a_connection_that_returns_to_its_slot() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let routes: [crate::Route; 0] = [];
+    let middleware: [crate::Middleware; 0] = [];
+    let pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &stop, 3).unwrap();
+    let (mut client, _) = answered(&pool, &listener);
+    client.write_all(KEPT_REQUEST).unwrap();
+    let token = pool.readiness.wait().unwrap().unwrap();
+    let lease = pool.claim(token).unwrap();
+    stop.store(true, Ordering::Release);
+    let end = pool.end_admission((), Ok(()), Duration::from_secs(60)).unwrap();
+    // The slot is empty now, but a worker still owns its connection.
+    pool.sweep(Instant::now()).unwrap();
+    assert!(!pool.is_empty());
+    pool.park(lease);
+    pool.sweep(Instant::now()).unwrap();
+    assert!(!pool.is_empty());
+    thread::scope(|scope| {
+        let drain = scope.spawn(|| pool.await_drain(end));
+        assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+        drain.join().unwrap().unwrap();
+    });
+    assert!(pool.is_empty());
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    assert_eq!(wire, b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n".to_vec());
+}
+
+#[test]
 fn an_incomplete_followup_ends_with_the_drain() {
     use std::io::{Read, Write};
     use std::net::TcpListener;

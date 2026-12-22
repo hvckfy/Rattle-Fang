@@ -1157,6 +1157,9 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
     let mut producer = TcpStream::connect(upstream.local_addr().unwrap()).unwrap();
     let (source, _) = upstream.accept().unwrap();
     let source = Arc::new(Mutex::new(Some(source)));
+    let mut late_producer = TcpStream::connect(upstream.local_addr().unwrap()).unwrap();
+    let (late_source, _) = upstream.accept().unwrap();
+    let late_source = Arc::new(Mutex::new(Some(late_source)));
     let started = Arc::new(AtomicBool::new(false));
     let cancelled = Arc::new(AtomicBool::new(false));
     let completed = Arc::new(AtomicUsize::new(0));
@@ -1172,6 +1175,15 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
             stream.read_exact(&mut value).map_err(|_| crate::ApplicationError::Internal)?;
             done.fetch_add(1, Ordering::Release);
             Ok(value.to_vec())
+        })
+    }).unwrap();
+    let finish = completed.clone();
+    app.get(b"/timeout", move |_, _| {
+        let stream = late_source.lock().unwrap().take().ok_or(crate::ApplicationError::Internal)?;
+        let done = finish.clone();
+        Response::defer_readable(stream, Duration::from_millis(100), move |_| {
+            done.fetch_add(1, Ordering::Release);
+            Ok(b"unexpected".to_vec())
         })
     }).unwrap();
     let cancel_start = cancelled.clone();
@@ -1210,6 +1222,13 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
         let mut wire = Vec::new();
         timer.read_to_end(&mut wire).unwrap();
         assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n") && wire.ends_with(b"\r\n\r\ntimer"));
+
+        let mut expired = connect(address, b"GET /timeout HTTP/1.0\r\n\r\n");
+        assert_unanswered(&mut expired);
+        let _ = late_producer.write_all(b"late");
+        let mut health = connect(address, b"GET /health HTTP/1.0\r\n\r\n");
+        reply(&mut health, b"HTTP/1.0 200 OK\r\n");
+        assert_eq!(completed.load(Ordering::Acquire), 1);
 
         let mut pending = connect(address, b"GET /cancel HTTP/1.0\r\n\r\n");
         wait_for_test_flag(&cancelled);
