@@ -371,7 +371,7 @@ impl Status {
     /// Fang reserves the statuses that describe its own framing and connection
     /// handling: 405, 407, 408, 411, 413, 414, 417, 426, 431, 501 and 505.
     /// Unregistered codes, 418, informational, success and redirection codes are
-    /// also rejected. Named variants remain available for their own codes; this
+    /// also rejected, as is 511, which RFC 6585 reserves for intercepting proxies. Named variants remain available for their own codes; this
     /// constructor always returns `Status::Other`.
     pub fn from_code(code: u16) -> Option<Self> {
         let line: &'static [u8] = match code {
@@ -401,7 +401,6 @@ impl Status {
             506 => b"506 Variant Also Negotiates",
             507 => b"507 Insufficient Storage",
             508 => b"508 Loop Detected",
-            511 => b"511 Network Authentication Required",
             _ => return None,
         };
         Some(Status::Other(StatusCode { line }))
@@ -1769,7 +1768,7 @@ fn statuses_without_content_frame_get_and_head_exactly() {
 
 #[test]
 fn checked_codes_accept_only_registered_unreserved_errors() {
-    let accepted: [(u16, &[u8]); 27] = [
+    let accepted: [(u16, &[u8]); 26] = [
         (400, b"400 Bad Request"), (401, b"401 Unauthorized"), (402, b"402 Payment Required"), (403, b"403 Forbidden"),
         (404, b"404 Not Found"), (406, b"406 Not Acceptable"), (409, b"409 Conflict"), (410, b"410 Gone"),
         (412, b"412 Precondition Failed"), (415, b"415 Unsupported Media Type"), (416, b"416 Range Not Satisfiable"),
@@ -1778,7 +1777,7 @@ fn checked_codes_accept_only_registered_unreserved_errors() {
         (429, b"429 Too Many Requests"), (451, b"451 Unavailable For Legal Reasons"),
         (500, b"500 Internal Server Error"), (502, b"502 Bad Gateway"), (503, b"503 Service Unavailable"),
         (504, b"504 Gateway Timeout"), (506, b"506 Variant Also Negotiates"), (507, b"507 Insufficient Storage"),
-        (508, b"508 Loop Detected"), (511, b"511 Network Authentication Required"),
+        (508, b"508 Loop Detected"),
     ];
     for (code, line) in accepted {
         let r = Response::new(Status::from_code(code).unwrap(), b"x".to_vec()).unwrap();
@@ -1792,16 +1791,16 @@ fn checked_codes_accept_only_registered_unreserved_errors() {
         assert_eq!(handler_response(Version::V10, &r, b"HEAD", false).unwrap(), head);
     }
     let rejected: &[u16] = &[0, 1, 100, 101, 103, 199, 200, 204, 205, 206, 300, 301, 302, 304, 308, 399, 405, 407, 408,
-        411, 413, 414, 417, 418, 419, 420, 426, 427, 430, 431, 450, 499, 501, 505, 509, 510, 512, 599, 600, 999, 65535];
+        411, 413, 414, 417, 418, 419, 420, 426, 427, 430, 431, 450, 499, 501, 505, 509, 510, 511, 512, 599, 600, 999, 65535];
     for &code in rejected { assert!(Status::from_code(code).is_none()); }
     let mut accepted_count = 0;
     for code in 0..=u16::MAX {
         if Status::from_code(code).is_some() {
-            assert!(code >= 400 && code <= 511);
+            assert!(code >= 400 && code <= 508);
             accepted_count += 1;
         }
     }
-    assert_eq!(accepted_count, 27);
+    assert_eq!(accepted_count, 26);
 }
 
 #[test]

@@ -52,6 +52,10 @@ fn cached(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationE
     Ok(response)
 }
 
+fn reset(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::new(Status::ResetContent, Vec::new()).ok_or(ApplicationError::Internal)
+}
+
 fn moved(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
     redirect(Redirect::MovedPermanently, b"/new")
 }
@@ -66,7 +70,8 @@ fn main() -> io::Result<()> {
         app.get(path, handler)?;
         app.head(path, handler)?;
     }
-    app.post(b"/form", |_, _| Response::new(Status::ResetContent, Vec::new()).ok_or(ApplicationError::Internal))?;
+    app.post(b"/form", reset)?;
+    app.head(b"/form", reset)?;
     app.post(b"/orders", |_, _| redirect(Redirect::SeeOther, b"/orders/7"))?;
     app.post(b"/upload", |_, _| redirect(Redirect::TemporaryRedirect, b"/upload/v2?part=1"))?;
     app.post(b"/api", |_, _| redirect(Redirect::PermanentRedirect, b"/api/v2/"))?;
@@ -93,7 +98,9 @@ fn main() -> io::Result<()> {
         not_modified.to_vec());
     assert_eq!(exchange(&router, b"HEAD /cached HTTP/1.1\r\nHost:x\r\nIf-None-Match: \"v1\"\r\n\r\n").unwrap(),
         not_modified.to_vec());
+    // A 205 declares its empty content, except to HEAD.
     check(&router, b"POST", b"/form", b"205 Reset Content\r\nConnection: close\r\n", b"");
+    check(&router, b"HEAD", b"/form", b"205 Reset Content\r\nConnection: close\r\n", b"");
     check(&router, b"POST", b"/orders",
         b"303 See Other\r\nConnection: close\r\nLocation: /orders/7\r\n", b"");
     check(&router, b"POST", b"/upload",
@@ -103,5 +110,6 @@ fn main() -> io::Result<()> {
     assert!(Response::redirect_with(Redirect::SeeOther, b"https://example.com/").is_none());
     assert!(Response::new(Status::NotModified, b"x".to_vec()).is_none());
     assert!(Status::from_code(405).is_none());
+    assert!(Status::from_code(511).is_none());
     Ok(())
 }
