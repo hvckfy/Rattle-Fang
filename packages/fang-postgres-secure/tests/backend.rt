@@ -14,9 +14,9 @@ fn config(port: u16, identity: &str, ca: &str, password: &[u8]) -> Result<Config
 fn main() -> Result<(), Error> {
     let mut args = std::env::args();
     args.next_bytes();
-    let password_path = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?).map_err(|_| Error::InvalidInput)?;
-    let ca = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?).map_err(|_| Error::InvalidInput)?;
-    let wrong_ca = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?).map_err(|_| Error::InvalidInput)?;
+    let password_path = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec()).map_err(|_| Error::InvalidInput)?;
+    let ca = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec()).map_err(|_| Error::InvalidInput)?;
+    let wrong_ca = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec()).map_err(|_| Error::InvalidInput)?;
     if args.next_bytes().is_some() { return Err(Error::InvalidInput); }
     let password = fs::read(password_path.as_str()).map_err(|_| Error::Io)?;
     let timeout = Duration::from_secs(5);

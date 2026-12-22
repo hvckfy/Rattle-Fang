@@ -41,7 +41,7 @@ impl Config {
         password: &[u8]) -> Result<Self, Error> {
         scram::validate_credentials(user, password)?;
         if address.port() == 0 || identity.is_empty() || identity.len() > 253 || identity.as_bytes().contains(&0)
-            || ca_file.is_empty() || ca_file.len() > 4096 || ca_file.as_bytes().contains(&0)
+            || ca_file.is_empty() || ca_file.len() > 4095 || ca_file.as_bytes().contains(&0)
             || database.is_empty() || database.len() > 63 || database.as_bytes().contains(&0) {
             return Err(Error::InvalidInput);
         }
