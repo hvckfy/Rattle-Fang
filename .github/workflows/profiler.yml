@@ -1,0 +1,76 @@
+name: Fang profiling toolkit
+
+on:
+  pull_request:
+    paths:
+      - 'tools/fang-prof/**'
+      - '.github/workflows/profiler.yml'
+      - 'src/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazel*'
+  push:
+    branches: [master]
+    paths:
+      - 'tools/fang-prof/**'
+      - '.github/workflows/profiler.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  profiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse restored proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check profiler parsers and bounds
+        run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py'
+      - name: Build the proof-enabled profiling fixture
+        working-directory: tools/fang-prof
+        run: |
+          test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:profile_fixture
+      - name: Profile matched known workloads
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise.py --binary bazel-bin/profile_fixture \
+            --output "$RUNNER_TEMP/fang-prof-output"
+      - name: Retain structured profiles
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-prof-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fang-prof-output
+          if-no-files-found: warn
+          retention-days: 30

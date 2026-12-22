@@ -1,0 +1,66 @@
+import unittest
+from pathlib import Path
+import tempfile
+
+import fang_prof as prof
+
+
+class ProfileTests(unittest.TestCase):
+    def test_stat_comm_parentheses(self):
+        values = ["R"] + ["0"] * 21
+        values[11:13] = ["12", "34"]
+        values[17] = "7"
+        values[19] = "1234"
+        self.assertEqual(prof.stat_fields("44 (name ) with spaces) " + " ".join(values)),
+                         {"user_ticks": 12, "system_ticks": 34, "threads": 7, "start_ticks": 1234})
+
+    def test_memory_fields_do_not_invent_pss(self):
+        result = prof.numeric_fields("Rss: 8 kB\nPss: 3 kB\n", prof.ROLLUP, True)
+        self.assertEqual(result["Rss"]["value"], 8192)
+        self.assertEqual(result["Pss"]["value"], 3072)
+        self.assertEqual(result["Pss_Anon"]["status"], "unavailable")
+
+    def test_mapping_summary_discards_names_addresses(self):
+        result = prof.mapping_summary("1000-2000 rw-p 0 00:00 0 [heap]\n"
+                                      "3000-5000 r--p 0 08:02 42 /private/file\n"
+                                      "6000-7000 rw-s 0 00:00 12 /dev/shm/name\n")
+        self.assertEqual(result["anonymous"], {"count": 1, "virtual_bytes": 4096})
+        self.assertEqual(result["file_or_device"]["virtual_bytes"], 8192)
+        self.assertEqual(result["shared_memory"]["count"], 1)
+        self.assertNotIn("/private", str(result))
+        self.assertNotIn("3000", str(result))
+
+    def test_churn_and_counter_decrease(self):
+        left = ({("1", 10): (5, 6), ("2", 15): (7, 8)}, 0)
+        right = ({("1", 10): (6, 9), ("2", 16): (99, 99)}, 0)
+        result = prof.switch_delta(left, right)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["value"]["involuntary"], 3)
+        self.assertEqual(result["value"]["new_observed_threads"], 1)
+        self.assertEqual(prof.switch_delta(left, ({("1", 10): (4, 9)}, 0))["status"], "unavailable")
+
+    def test_cpu_uses_ticks_and_wall_seconds(self):
+        left = {"user_ticks": 7, "system_ticks": 8, "monotonic_ns": 10}
+        right = {"user_ticks": 107, "system_ticks": 58, "monotonic_ns": 1_000_000_010}
+        value = prof.cpu_delta(left, right, 100)["value"]
+        self.assertEqual(value["user_seconds"], 1)
+        self.assertEqual(value["cpu_percent_of_one_core"], 150)
+
+    def test_perf_counters_and_symbols(self):
+        data = prof.parse_stat("12.34;ms;task-clock;1000;100.00\n<not supported>;;instructions;0;0\n")
+        self.assertEqual(data["task-clock"]["value"]["count"], 12.34)
+        self.assertEqual(data["instructions"]["status"], "unavailable")
+        self.assertEqual(prof.parse_symbols("50.00%;[.] work\n10.00%;/private/path\n"),
+                         [{"symbol": "[.] work", "sample_percent": 50.0},
+                          {"symbol": "[unresolved]", "sample_percent": 10.0}])
+
+    def test_collection_bound(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "proc"
+            path.write_bytes(b"012345")
+            with self.assertRaises(ValueError):
+                prof.bounded_text(path, 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
