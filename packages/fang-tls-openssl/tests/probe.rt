@@ -3,6 +3,7 @@
 use fang_tls_openssl::{cleanse, constant_time_eq, hmac_sha256, pbkdf2_sha256, random_fill, sha256, TlsStream};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::thread;
 use std::time::Duration;
 
 fn crypto() -> io::Result<()> {
@@ -118,7 +119,37 @@ fn main() -> io::Result<()> {
     if mode == b"clean-eof" {
         let mut buf = [0; 8];
         assert_eq!(stream.read_with_timeout(&mut buf, long)?, 0);
+        assert!(matches!(stream.write_with_timeout(b"no", long), Err(error) if error.kind() == io::ErrorKind::NotConnected));
         return Ok(());
+    }
+    if mode == b"write-after-reset" {
+        assert_eq!(stream.write_with_timeout(b"ping", long)?, 4);
+        // The peer first receives an application record, then resets the socket.
+        // Allow propagation of the reset before attempting another TLS write.
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(100));
+            if stream.write_with_timeout(b"more", short).is_err() {
+                assert!(stream.write_with_timeout(b"no", long).is_err());
+                return Ok(());
+            }
+        }
+        panic!("writing to the reset peer unexpectedly remained successful");
+    }
+    if mode == b"write-timeout" {
+        // A non-reading peer with a small TCP receive window forces WANT_WRITE
+        // after the kernel send buffer fills.
+        let chunk = [0x55; 16384];
+        for _ in 0..4096 {
+            match stream.write_with_timeout(&chunk, short) {
+                Ok(n) => assert!(n > 0),
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                    assert!(stream.write_with_timeout(b"no", long).is_err());
+                    return Ok(());
+                }
+            }
+        }
+        panic!("the stalled peer never caused a write timeout");
     }
     if mode == b"disconnect" {
         let mut buf = [0; 8];

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import threading
@@ -24,7 +25,8 @@ def certificate(root, name, san):
             "-keyout", str(ca_key), "-out", str(ca))
     command("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
             "-subj", "/CN=localhost", "-keyout", str(key), "-out", str(csr))
-    ext.write_text(f"subjectAltName={san}\nbasicConstraints=critical,CA:FALSE\n"
+    san_line = f"subjectAltName={san}\n" if san else ""
+    ext.write_text(san_line + "basicConstraints=critical,CA:FALSE\n"
                    "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")
     command("openssl", "x509", "-req", "-sha256", "-days", "1",
             "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key),
@@ -38,8 +40,10 @@ def context(key, cert, version):
     ctx.load_cert_chain(cert, key)
     return ctx
 
-def listener():
+def listener(small_window=False):
     s = socket.socket()
+    if small_window:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     s.bind(("127.0.0.1", 0))
     s.listen(16)
     s.settimeout(4)
@@ -90,19 +94,25 @@ def peer(listener, ctx, action, count, errors):
                             pass  # client closes without a reciprocal alert
                     elif action == "read-timeout":
                         time.sleep(1)
+                    elif action == "write-timeout":
+                        time.sleep(4)
+                    elif action == "write-after-reset":
+                        assert exact(tls, 4) == b"ping"
+                        with socket.socket(fileno=tls.detach()) as reset:
+                            reset.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         except Exception as exc:
             errors.append(exc)
             return
 
-def run(ctx, action, mode, identity, ca):
+def run(ctx, action, mode, identity, ca, env=None):
     errors = []
-    with listener() as sock:
+    with listener(small_window=action == "write-timeout") as sock:
         address = f"127.0.0.1:{sock.getsockname()[1]}"
         worker = threading.Thread(target=peer, args=(sock, ctx, action, 13 if mode == "cleanup" else 1, errors))
         worker.start()
         if mode == "cleanup":
             with subprocess.Popen([str(binary), mode, address, identity, str(ca)],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as proc:
                 assert proc.stdout.readline() == b"READY\n"
                 fd_path = Path(f"/proc/{proc.pid}/fd")
                 before = len(list(fd_path.iterdir()))
@@ -114,7 +124,7 @@ def run(ctx, action, mode, identity, ca):
                 proc.stdin.flush()
                 assert proc.wait(timeout=10) == 0
         else:
-            subprocess.run([str(binary), mode, address, identity, str(ca)], check=True, timeout=10)
+            subprocess.run([str(binary), mode, address, identity, str(ca)], check=True, timeout=10, env=env)
         worker.join(timeout=8)
         assert not worker.is_alive(), "peer did not stop"
         if errors:
@@ -137,6 +147,9 @@ if __name__ == "__main__":
         run(ctx, "reject", "reject", "wrong.example", ca)
         run(ctx, "reject", "reject", "127.0.0.2", ca)
         run(ctx, "reject", "reject", "localhost", other)
+        cn_key, cn_cert, cn_ca = certificate(root, "cn-only", None)
+        run(context(cn_key, cn_cert, ssl.TLSVersion.TLSv1_3),
+            "reject", "reject", "localhost", cn_ca)
         run(ctx, "reject", "reject", "", ca)
         run(ctx, "reject", "reject", "-invalid.example", ca)
         run(ctx, "reject", "cleanup", "wrong.example", ca)
@@ -145,3 +158,16 @@ if __name__ == "__main__":
         run(ctx, "disconnect", "disconnect", "localhost", ca)
         run(ctx, "clean-eof", "clean-eof", "localhost", ca)
         run(ctx, "read-timeout", "read-timeout", "localhost", ca)
+        run(ctx, "write-timeout", "write-timeout", "localhost", ca)
+        run(ctx, "write-after-reset", "write-after-reset", "localhost", ca)
+        # OpenSSL 3.0.13 supports these legacy options in automatic system_default
+        # configuration. IgnoreUnexpectedEOF is exercised through the C policy
+        # unit test because this pinned version does not expose it in SSL_CONF.
+        conf = root / "legacy.cnf"
+        conf.write_text("openssl_conf = openssl_init\n"
+                        "[openssl_init]\nssl_conf = ssl_cfg\n"
+                        "[ssl_cfg]\nsystem_default = tls_defaults\n"
+                        "[tls_defaults]\nOptions = UnsafeLegacyRenegotiation,UnsafeLegacyServerConnect\n")
+        configured = dict(os.environ, OPENSSL_CONF=str(conf))
+        run(ctx, "success", "success", "localhost", ca, env=configured)
+        run(ctx, "disconnect", "disconnect", "localhost", ca, env=configured)
