@@ -1,4 +1,4 @@
-use crate::{ApplicationError, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ReferrerPolicy, Request, RequestError,
+use crate::{AdaptiveConfig, ApplicationError, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ReferrerPolicy, Request, RequestError,
     RequestValues, Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig, TrustedProxies};
 use std::io;
 use std::net::ToSocketAddrs;
@@ -105,5 +105,12 @@ impl App {
         let router = self.into_router()?;
         let server = Server::bind_with_keep_alive(address, ServerConfig::default(), REQUESTS_PER_CONNECTION)?;
         server.run_concurrent(&router, stop, limits)
+    }
+
+    /// Serve with an explicit bounded adaptive worker range.
+    pub fn run_adaptive_on<A: ToSocketAddrs>(self, address: A, stop: &AtomicBool, limits: AdaptiveConfig) -> io::Result<()> {
+        let router = self.into_router()?;
+        let server = Server::bind_with_keep_alive(address, ServerConfig::default(), REQUESTS_PER_CONNECTION)?;
+        server.run_adaptive(&router, stop, limits)
     }
 }

@@ -201,7 +201,15 @@ Set the one-way stop flag to end admission. The idle acceptor polls about every 
 
 The cutoff is **not** a deadline for returning from `run_concurrent`. An exchange already taken by a worker keeps its I/O deadlines, and synchronous callbacks must return before shutdown completes. A panic aborts the process. Fang installs no signal handler and does not change the process signal mask. Applications using Rattle's `Signals::new` must register before the first thread spawn attempt, including any call that starts Fang workers.
 
-### Persistent connections
+#### Adaptive worker pool
+
+`Server::run_adaptive(router, stop, limits)` and `App::run_adaptive_on(address, stop, limits)` opt into adaptive workers. `AdaptiveConfig` requires at least two workers, an explicit maximum up to 1,024, an extra connection-slot count from 1 through 1,024, a positive quiet interval and a drain timeout. The slot budget is maximum workers plus extra slots. Fixed and serial servers retain their previous configuration.
+
+The acceptor observes ready parked sockets without consuming their readiness reports when no worker is idle. It starts at the configured minimum and can reserve a batch no larger than the observed ready demand, the current worker count or the remaining maximum. A refused initial spawn fails startup; a refused growth batch releases its unstarted reservations and delays retries for one second while started workers continue serving. Finished handles are joined before new reservations.
+
+If no saturation is observed for the configured quiet interval, the acceptor may retire uncalled resting workers without reducing the pool below its minimum. It checks the current watch counters before notifying them. It never interrupts a running handler or retires a readiness watcher. This is bounded thread scaling, not asynchronous application I/O; callbacks still hold workers, and idle connections still hold allocated slots. Stop closes admission and prevents further growth; active callbacks must return before shutdown completes.
+
+## Persistent connections
 
 `Server::bind_with_keep_alive(address, config, max_requests)` opts into reuse for either run mode. The cap must be 2–100 inclusive; invalid settings fail before bind. A serial server remains occupied while its connection waits for another request. On a concurrent server the waiting connection occupies [a slot, not a worker](#bounded-concurrent-server). All `serve_one*` functions and `Server::bind` retain close-after-one behavior.
 
