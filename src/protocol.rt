@@ -3,7 +3,8 @@ mod multipart;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
-use crate::{hex, ApplicationError, JsonError, JsonObject, JsonRecordError, JsonText, RequestError, BODY_LIMIT, MAX_BODY_LIMIT};
+use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonObject, JsonRecordError, JsonText, JsonTree,
+    RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::{BodyReader, MAX_STREAM_LIMIT};
 use std::net::{IpAddr, SocketAddr};
@@ -49,6 +50,8 @@ pub struct Request {
     pub(super) body: Vec<u8>,
     pub(super) upgrade: bool,
 }
+
+fn unreadable() -> InputError { InputError::new(InputErrorKind::Document, Vec::new()) }
 
 impl Request {
     pub(super) fn permits_reuse(&self, version: Version) -> bool {
@@ -114,6 +117,19 @@ impl Request {
         None
     }
 
+    /// Percent-decode one captured value once. `+` stays a plus, and a decoded slash is data.
+    /// An unknown name is `Missing`. A decoded C0 control or DEL is `WrongType`.
+    /// The route is already chosen, so decoding never affects it.
+    pub fn param_value(&self, name: &str) -> Result<TextValue, InputError> {
+        let Some(raw) = self.param(name.as_bytes()) else {
+            return Err(InputError::new(InputErrorKind::Missing, name.as_bytes().to_vec()));
+        };
+        match decode(raw, b'+') {
+            Some(value) => Ok(TextValue::new(name, &value)),
+            None => Err(InputError::new(InputErrorKind::WrongType, name.as_bytes().to_vec())),
+        }
+    }
+
     /// Return the original validated origin-form target, including any query.
     pub fn target(&self) -> &[u8] { &self.target }
 
@@ -129,6 +145,13 @@ impl Request {
     /// Validate the body like `json`, then read its root object field by field.
     pub fn json_object(&self) -> Result<JsonObject<'_>, JsonRecordError> {
         Ok(JsonObject::new(self.json().map_err(|_| JsonRecordError::Document)?))
+    }
+
+    /// Read a JSON document with nested objects and arrays, with the checks of `json`
+    /// and the limits of `JsonTree`. Any failure is `InputErrorKind::Document`.
+    pub fn json_tree(&self) -> Result<JsonTree<'_>, InputError> {
+        if !self.has_media_type(b"application/json") { return Err(unreadable()); }
+        JsonTree::parse(self.body()).map_err(|_| unreadable())
     }
 
     fn has_media_type(&self, expected: &[u8]) -> bool {
@@ -193,6 +216,16 @@ impl Request {
         decode_pairs(self.raw_query().unwrap_or(b"")).ok_or(INVALID_QUERY)
     }
 
+    /// Decode the query once with the rules of `query_pairs`. A failure is `InputErrorKind::Document`.
+    pub fn query_values(&self) -> Result<TextValues, InputError> {
+        self.query_pairs().map(|pairs| TextValues::new(pairs)).map_err(|_| unreadable())
+    }
+
+    /// Decode a form body once with the rules of `form_pairs`. A failure is `InputErrorKind::Document`.
+    pub fn form_values(&self) -> Result<TextValues, InputError> {
+        self.form_pairs().map(|pairs| TextValues::new(pairs)).map_err(|_| unreadable())
+    }
+
     /// Decode the whole query, then convert the only value of one decoded name to `u64`.
     ///
     /// An absent name is `None`. Names compare byte for byte after decoding. A value is
@@ -212,7 +245,7 @@ impl Request {
     }
 }
 
-fn parse_u64(digits: &[u8]) -> Result<u64, QueryIntegerError> {
+pub(crate) fn parse_u64(digits: &[u8]) -> Result<u64, QueryIntegerError> {
     if digits.is_empty() { return Err(QueryIntegerError::Empty); }
     if !digits.iter().all(|b| b.is_ascii_digit()) { return Err(QueryIntegerError::NotInteger); }
     let mut n: u64 = 0;
@@ -230,7 +263,7 @@ fn decode_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         let end = segment.iter().position(|b| *b == b'=').unwrap_or(segment.len());
         if end == 0 || pairs.len() == PAIR_LIMIT { return None; }
         let start = if end == segment.len() { end } else { end + 1 };
-        pairs.push((decode(&segment[..end])?, decode(&segment[start..])?));
+        pairs.push((decode(&segment[..end], b' ')?, decode(&segment[start..], b' ')?));
     }
     Some(pairs)
 }
@@ -240,7 +273,7 @@ fn escaped(raw: &[u8]) -> Option<u8> {
     Some(hex(raw[1])? * 16 + hex(raw[2])?)
 }
 
-fn decode(raw: &[u8]) -> Option<Vec<u8>> {
+fn decode(raw: &[u8], plus: u8) -> Option<Vec<u8>> {
     let mut decoded = Vec::new();
     let mut i = 0;
     while i < raw.len() {
@@ -250,7 +283,7 @@ fn decode(raw: &[u8]) -> Option<Vec<u8>> {
                 i += 2;
                 b
             }
-            b'+' => b' ',
+            b'+' => plus,
             b => b,
         };
         if byte < 32 || byte == 127 { return None; }
