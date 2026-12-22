@@ -60,6 +60,7 @@ fn metadata(reply: &[u8], stream: &[u8], consumer: &[u8]) -> Result<DeliveryMeta
 /// The caller configures retention, ack wait and maximum unacknowledged
 /// deliveries on the server. No consumer is created or deleted implicitly.
 pub struct DurablePull {
+    session: u64,
     stream: Vec<u8>,
     consumer: Vec<u8>,
 }
@@ -69,16 +70,18 @@ impl DurablePull {
     /// The caller supplies a fresh unique reply subject for each request.
     pub fn bind<T: Transport>(client: &mut Connection<T>, stream: &[u8], consumer: &[u8], inbox: &[u8]) -> Result<Self, Error> {
         if !name_valid(stream) || !name_valid(consumer) { return Err(Error::InvalidInput); }
+        let session = client.session_id()?;
         let query = subject(b"$JS.API.CONSUMER.INFO.", stream, consumer);
         let message = client.request(&query, inbox, b"")?;
         if message.status.is_some() { return Err(Error::Server); }
         validate_consumer(&message.payload, stream, consumer)?;
-        Ok(Self { stream: stream.to_vec(), consumer: consumer.to_vec() })
+        Ok(Self { session, stream: stream.to_vec(), consumer: consumer.to_vec() })
     }
 
     /// Request exactly one currently available message without persistent
     /// waiting pulls on the server. An empty 404 status returns None.
     pub fn fetch<T: Transport>(&self, client: &mut Connection<T>, inbox: &[u8]) -> Result<Option<Delivery>, Error> {
+        if client.session_id()? != self.session { return Err(Error::InvalidInput); }
         let query = subject(b"$JS.API.CONSUMER.MSG.NEXT.", &self.stream, &self.consumer);
         let message = client.request(&query, inbox, b"{\"batch\":1,\"no_wait\":true}")?;
         if message.reply.is_none() {
@@ -90,7 +93,7 @@ impl DurablePull {
             None => return Err(Error::Protocol),
         };
         let details = metadata(&ack_subject, &self.stream, &self.consumer)?;
-        Ok(Some(Delivery { subject: message.subject, headers: message.headers,
+        Ok(Some(Delivery { session: self.session, subject: message.subject, headers: message.headers,
             payload: message.payload, metadata: details, ack_subject }))
     }
 }
@@ -104,12 +107,14 @@ pub struct Delivery {
     pub payload: Vec<u8>,
     pub metadata: DeliveryMetadata,
     ack_subject: Vec<u8>,
+    session: u64,
 }
 
 impl Delivery {
     /// Request a server confirmation for an explicit acknowledgement (double
     /// ack). An uncertain result does not imply the server failed to record it.
     pub fn ack<T: Transport>(self, client: &mut Connection<T>, inbox: &[u8]) -> Result<(), Error> {
+        if client.session_id()? != self.session { return Err(Error::InvalidInput); }
         let confirmation = client.request(&self.ack_subject, inbox, b"+ACK")?;
         if confirmation.status.is_some() || !confirmation.payload.is_empty() { return Err(Error::Protocol); }
         Ok(())
@@ -118,6 +123,7 @@ impl Delivery {
     /// Send a negative acknowledgement and wait for server PONG. A PONG
     /// establishes protocol processing, not a confirmed durable state change.
     pub fn nak<T: Transport>(self, client: &mut Connection<T>) -> Result<(), Error> {
+        if client.session_id()? != self.session { return Err(Error::InvalidInput); }
         client.publish_and_flush(&self.ack_subject, None, b"-NAK")
     }
 }

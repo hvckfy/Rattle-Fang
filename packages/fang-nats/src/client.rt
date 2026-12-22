@@ -413,6 +413,10 @@ impl<T: Transport> Connection<T> {
         Ok(Self { session: Some(session), timeout: options.timeout })
     }
 
+    pub(crate) fn session_id(&self) -> Result<u64, Error> {
+        match &self.session { Some(session) => Ok(session.identity), None => Err(Error::Closed) }
+    }
+
     pub fn is_open(&self) -> bool { self.session.is_some() }
 
     pub fn close(&mut self) { self.session = None; }

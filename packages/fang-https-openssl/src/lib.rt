@@ -1,0 +1,277 @@
+#![dialect(Rust)]
+
+//! Optional close-framed buffered HTTPS listener. The native Fang parser and
+//! router remain independent of OpenSSL. This is a bounded synchronous pilot.
+
+mod ffi;
+
+use fang::{serve_buffered_http1, BufferedHttpTransport, Router, ServerConfig};
+use std::io;
+use std::mem;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const MAX_ACTIVE: usize = 64;
+pub const MAX_CERTIFICATE_BYTES: usize = 1_048_576;
+pub const MAX_KEY_BYTES: usize = 65_536;
+const MAX_CHUNK: usize = 1_048_576;
+const MAX_TIMEOUT_SECONDS: u64 = 86_400;
+const MAX_HANDSHAKE_SECONDS: u64 = 60;
+const SHUTDOWN_MILLIS: u64 = 100;
+
+fn milliseconds(timeout: Duration) -> io::Result<u64> {
+    if timeout.is_zero() || timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let ms = timeout.as_millis() as u64;
+    Ok(ms + if timeout.subsec_nanos() % 1_000_000 != 0 { 1 } else { 0 })
+}
+
+fn failure(code: i32) -> io::Error {
+    match code {
+        -1 => io::ErrorKind::InvalidInput.into(),
+        -2 => io::ErrorKind::TimedOut.into(),
+        -3 => io::ErrorKind::PermissionDenied.into(),
+        -4 => io::ErrorKind::InvalidData.into(),
+        _ => io::ErrorKind::Other.into(),
+    }
+}
+
+struct Context { handle: u64 }
+
+impl Context {
+    fn new(chain: &[u8], key: &[u8]) -> io::Result<Self> {
+        if chain.is_empty() || key.is_empty() || chain.len() > MAX_CERTIFICATE_BYTES || key.len() > MAX_KEY_BYTES {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut code = -5;
+        let handle = ffi::fang_https_context(chain, key, &mut code);
+        if handle == 0 { return Err(failure(code)); }
+        Ok(Self { handle })
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) { ffi::fang_https_context_close(self.handle); }
+}
+
+struct Session {
+    handle: u64,
+    stream: Option<TcpStream>,
+    eof: bool,
+}
+
+impl Session {
+    fn new(context: &Context, stream: TcpStream) -> io::Result<Self> {
+        stream.set_nonblocking(true)?;
+        let mut code = -5;
+        let handle = ffi::fang_https_session(context.handle, stream.as_raw_fd(), &mut code);
+        if handle == 0 { return Err(failure(code)); }
+        Ok(Self { handle, stream: Some(stream), eof: false })
+    }
+
+    fn handshake(&mut self, timeout: Duration) -> io::Result<()> {
+        let answer = ffi::fang_https_handshake(self.handle, milliseconds(timeout)?);
+        if answer != 0 {
+            self.close();
+            return Err(failure(answer));
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        if self.handle != 0 {
+            ffi::fang_https_session_close(self.handle);
+            self.handle = 0;
+        }
+        let _ = self.stream.take();
+    }
+
+    fn shutdown(mut self, timeout: Duration) -> io::Result<()> {
+        let answer = ffi::fang_https_shutdown(self.handle, milliseconds(timeout)?);
+        self.close();
+        if answer == 0 { Ok(()) } else { Err(failure(answer)) }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) { self.close(); }
+}
+
+impl BufferedHttpTransport for Session {
+    fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        let ms = milliseconds(timeout)?;
+        if data.is_empty() || self.eof { return Ok(0); }
+        if self.handle == 0 { return Err(io::ErrorKind::NotConnected.into()); }
+        let count = data.len().min(MAX_CHUNK);
+        let answer = ffi::fang_https_read(self.handle, &mut data[..count], ms);
+        if answer < 0 {
+            self.close();
+            return Err(failure(answer));
+        }
+        let got = answer as usize;
+        if got > count {
+            self.close();
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if got == 0 { self.eof = true; }
+        Ok(got)
+    }
+
+    fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize> {
+        let ms = milliseconds(timeout)?;
+        if data.is_empty() { return Ok(0); }
+        if self.handle == 0 || self.eof { return Err(io::ErrorKind::NotConnected.into()); }
+        let count = data.len().min(MAX_CHUNK);
+        let answer = ffi::fang_https_write(self.handle, &data[..count], ms);
+        if answer <= 0 {
+            self.close();
+            return Err(failure(answer));
+        }
+        let sent = answer as usize;
+        if sent > count {
+            self.close();
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(sent)
+    }
+}
+
+/// A connection-local outcome, not a guarantee of peer delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome { Served, HandshakeRejected, ExchangeFailed }
+
+/// Bounded caller-driven synchronous TLS listener. Each active `serve_one`
+/// call reserves a slot before accept. It keeps that slot through handshake,
+/// one buffered request/response, and bounded TLS shutdown. The caller chooses
+/// its fixed worker count and lifecycle; no implicit workers or wait queue.
+pub struct HttpsServer {
+    listener: TcpListener,
+    context: Mutex<Context>,
+    reloading: Mutex<()>,
+    active: Mutex<usize>,
+    capacity: usize,
+    handshake_timeout: Duration,
+    config: ServerConfig,
+}
+
+struct Permit<'a> { active: &'a Mutex<usize> }
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() { *active -= 1; }
+    }
+}
+
+fn reserve_slot(active: &Mutex<usize>, capacity: usize) -> io::Result<Permit<'_>> {
+    let mut held = active.lock().map_err(|_| io::ErrorKind::Other)?;
+    if *held >= capacity { return Err(io::ErrorKind::WouldBlock.into()); }
+    *held += 1;
+    Ok(Permit { active })
+}
+
+fn set_backlog(listener: &TcpListener, backlog: u32) -> io::Result<()> {
+    let fd = listener.as_raw_fd();
+    if fd < 0 { return Err(io::ErrorKind::InvalidInput.into()); }
+    let answer = linux::listen(fd as u32, backlog);
+    match answer {
+        0 => Ok(()),
+        _ if answer >= -4095 && answer < 0 => Err(io::Error::from_raw_os_error((answer as i32).wrapping_neg())),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+impl HttpsServer {
+    /// Validate bounded leaf-first PEM certificate chain and unencrypted PKCS#8
+    /// private key before opening a listener. The caller retains its inputs and
+    /// is responsible for local file permissions and erasing its key bytes.
+    /// No default plaintext path is enabled on this listener.
+    pub fn bind(address: SocketAddr, config: ServerConfig, capacity: usize, handshake_timeout: Duration,
+        chain: &[u8], key: &[u8]) -> io::Result<Self> {
+        config.validate()?;
+        if config.request_body_budget.is_some() || capacity == 0 || capacity > MAX_ACTIVE
+            || handshake_timeout.is_zero() || handshake_timeout > Duration::from_secs(MAX_HANDSHAKE_SECONDS) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let context = Context::new(chain, key)?;
+        let listener = TcpListener::bind(address)?;
+        set_backlog(&listener, config.listen_backlog)?;
+        Ok(Self { listener, context: Mutex::new(context), reloading: Mutex::new(()),
+            active: Mutex::new(0), capacity, handshake_timeout, config })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> { self.listener.local_addr() }
+
+    /// Build and validate an immutable replacement context without holding the
+    /// publication lock. An invalid reload leaves the existing context intact;
+    /// each already admitted TLS session pins its old generation. Only one
+    /// reload candidate can exist per listener.
+    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {
+        let _reloading = self.reloading.lock().map_err(|_| io::ErrorKind::Other)?;
+        let next = Context::new(chain, key)?;
+        let previous = {
+            let mut context = self.context.lock().map_err(|_| io::ErrorKind::Other)?;
+            mem::replace(&mut *context, next)
+        };
+        drop(previous);
+        Ok(())
+    }
+
+    fn reserve(&self) -> io::Result<Permit<'_>> {
+        reserve_slot(&self.active, self.capacity)
+    }
+
+    /// Accept and serve one connection. Refuse an excess concurrent call before
+    /// accept with WouldBlock. An active handshake or request occupies its
+    /// caller's thread, and a synchronous handler cannot be cancelled by I/O
+    /// deadlines. This API has no implicit persistent/upgrade/streaming path.
+    pub fn serve_one(&self, router: &Router) -> io::Result<Outcome> {
+        let _permit = self.reserve()?;
+        let (socket, peer) = self.listener.accept()?;
+        let start = Instant::try_now()?;
+        let session = {
+            let context = self.context.lock().map_err(|_| io::ErrorKind::Other)?;
+            Session::new(&context, socket)
+        };
+        let Ok(mut session) = session else { return Ok(Outcome::HandshakeRejected); };
+        let elapsed = Instant::try_now()?.checked_duration_since(start).ok_or(io::ErrorKind::Other)?;
+        let left = self.handshake_timeout.checked_sub(elapsed).unwrap_or(Duration::ZERO);
+        if left.is_zero() || session.handshake(left).is_err() { return Ok(Outcome::HandshakeRejected); }
+        let elapsed = Instant::try_now()?.checked_duration_since(start).ok_or(io::ErrorKind::Other)?;
+        if elapsed >= self.handshake_timeout { return Ok(Outcome::HandshakeRejected); }
+        if serve_buffered_http1(&mut session, router, peer, &self.config).is_err() {
+            return Ok(Outcome::ExchangeFailed);
+        }
+        let shutdown = self.config.write_timeout.min(Duration::from_millis(SHUTDOWN_MILLIS));
+        Ok(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed })
+    }
+}
+
+#[test]
+fn reservations_bound_active_calls_and_release() {
+    let active = Mutex::new(0);
+    let first = reserve_slot(&active, 2).unwrap();
+    let second = reserve_slot(&active, 2).unwrap();
+    assert!(matches!(reserve_slot(&active, 2), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    drop(first);
+    let replacement = reserve_slot(&active, 2).unwrap();
+    drop(second);
+    drop(replacement);
+    assert_eq!(*active.lock().unwrap(), 0);
+}
+
+#[test]
+fn invalid_foreign_handles_fail_closed() {
+    let mut output = [0; 1];
+    let mut error = 0;
+    assert_eq!(ffi::fang_https_session(0, -1, &mut error), 0);
+    assert_eq!(ffi::fang_https_handshake(0, 100), -1);
+    assert_eq!(ffi::fang_https_read(0, &mut output, 100), -1);
+    assert_eq!(ffi::fang_https_write(0, b"x", 100), -1);
+    assert_eq!(ffi::fang_https_shutdown(0, 100), -1);
+    ffi::fang_https_session_close(0);
+    ffi::fang_https_context_close(0);
+}

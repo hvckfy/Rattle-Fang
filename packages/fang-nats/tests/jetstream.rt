@@ -44,6 +44,9 @@ fn main() {
 
     assert!(matches!(DurablePull::bind(&mut client, stream, b"missing", &next_inbox(&mut serial)), Err(Error::Server)));
     let durable = DurablePull::bind(&mut client, stream, name, &next_inbox(&mut serial)).unwrap();
+    let mut other = Client::connect(address, &opts).unwrap();
+    assert!(matches!(durable.fetch(&mut other, &next_inbox(&mut serial)), Err(Error::InvalidInput)));
+    assert!(other.is_open());
     assert!(durable.fetch(&mut client, &next_inbox(&mut serial)).unwrap().is_none());
     let published = client.request(b"events.fixture", &next_inbox(&mut serial), b"\x00\xff").unwrap();
     assert!(published.status.is_none() && !published.payload.is_empty());
@@ -52,21 +55,47 @@ fn main() {
     let sequence = delivery.metadata.stream_sequence;
     assert_eq!(delivery.payload.as_slice(), b"\x00\xff");
     assert_eq!(delivery.metadata.deliveries, 1);
-    delivery.nak(&mut client).unwrap();
+    // A foreign client may not publish this ACK subject, even if it is in the
+    // same account. The rejected handle is dropped and remains unacknowledged.
+    assert!(matches!(delivery.nak(&mut other), Err(Error::InvalidInput)));
+    assert!(other.is_open());
+    std::thread::sleep(Duration::from_millis(1200));
 
     let delivery = next(&durable, &mut client, &mut serial);
     assert_eq!(delivery.metadata.stream_sequence, sequence);
     assert!(delivery.metadata.deliveries >= 2);
-    // Closed connection means the ack was not sent. The same durable consumer
-    // can fetch the unacknowledged message after its configured ack wait.
+    assert!(matches!(delivery.ack(&mut other, &next_inbox(&mut serial)), Err(Error::InvalidInput)));
+    assert!(other.is_open());
+    std::thread::sleep(Duration::from_millis(1200));
+
+    let delivery = next(&durable, &mut client, &mut serial);
+    assert_eq!(delivery.metadata.stream_sequence, sequence);
+    assert!(delivery.metadata.deliveries >= 3);
+    delivery.nak(&mut client).unwrap();
+
+    let delivery = next(&durable, &mut client, &mut serial);
+    assert_eq!(delivery.metadata.stream_sequence, sequence);
+    assert!(delivery.metadata.deliveries >= 4);
+    // A closed connection cannot acknowledge; a fresh connection needs a
+    // fresh binding before it may fetch from the durable consumer.
     client.close();
     assert!(matches!(delivery.ack(&mut client, &next_inbox(&mut serial)), Err(Error::Closed)));
     let mut client = Client::connect(address, &opts).unwrap();
+    assert!(matches!(durable.fetch(&mut client, &next_inbox(&mut serial)), Err(Error::InvalidInput)));
     let durable = DurablePull::bind(&mut client, stream, name, &next_inbox(&mut serial)).unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     let delivery = next(&durable, &mut client, &mut serial);
     assert_eq!(delivery.metadata.stream_sequence, sequence);
-    assert!(delivery.metadata.deliveries >= 3);
+    assert!(delivery.metadata.deliveries >= 5);
+    client.close();
+    let mut client = Client::connect(address, &opts).unwrap();
+    assert!(matches!(delivery.nak(&mut client), Err(Error::InvalidInput)));
+    assert!(client.is_open());
+    let durable = DurablePull::bind(&mut client, stream, name, &next_inbox(&mut serial)).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    let delivery = next(&durable, &mut client, &mut serial);
+    assert_eq!(delivery.metadata.stream_sequence, sequence);
+    assert!(delivery.metadata.deliveries >= 6);
     delivery.ack(&mut client, &next_inbox(&mut serial)).unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     assert!(durable.fetch(&mut client, &next_inbox(&mut serial)).unwrap().is_none());

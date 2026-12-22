@@ -66,7 +66,8 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    fn validate(&self) -> io::Result<()> {
+    /// Validate listener and exchange limits without opening a socket.
+    pub fn validate(&self) -> io::Result<()> {
         if self.listen_backlog == 0 || self.listen_backlog > i32::MAX as u32 {
             return Err(io::ErrorKind::InvalidInput.into());
         }

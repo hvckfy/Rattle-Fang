@@ -82,6 +82,28 @@ fn budget_left(elapsed: Duration, total: Duration, per_call: Duration) -> Option
     if left == Duration::ZERO { None } else { Some(left.min(per_call)) }
 }
 
+/// Timed partial I/O for the optional buffered HTTP/1 transport seam. A
+/// transport must return at most the supplied slice length, use the given
+/// positive timeout, never retain a borrowed slice, and treat zero reads as
+/// EOF. The caller owns transport setup, trust, shutdown and cancellation.
+/// No TLS provider is part of the native Fang dependency graph.
+pub trait BufferedHttpTransport {
+    fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize>;
+    fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize>;
+}
+
+impl BufferedHttpTransport for TcpStream {
+    fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.set_read_timeout(Some(timeout))?;
+        self.read(data)
+    }
+
+    fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize> {
+        self.set_write_timeout(Some(timeout))?;
+        self.write(data)
+    }
+}
+
 struct Input {
     bytes: [u8; 1024],
     next: usize,
@@ -89,23 +111,25 @@ struct Input {
 }
 
 impl Input {
-    fn ready<F: Fn() -> bool>(&mut self, stream: &mut TcpStream, start: Instant, config: &ServerConfig,
+    fn ready<T: BufferedHttpTransport, F: Fn() -> bool>(&mut self, stream: &mut T, start: Instant, config: &ServerConfig,
         may_read: &F) -> Option<()> {
         if self.next < self.end { return Some(()); }
         if !may_read() { return None; }
         self.fill(stream, remaining(start, config.read_timeout, config.idle_timeout)?)
     }
 
-    fn fill(&mut self, stream: &mut TcpStream, timeout: Duration) -> Option<()> {
-        stream.set_read_timeout(Some(timeout)).ok()?;
+    fn fill<T: BufferedHttpTransport>(&mut self, stream: &mut T, timeout: Duration) -> Option<()> {
         self.next = 0;
-        self.end = stream.read(&mut self.bytes).ok()?;
-        if self.end == 0 { None } else { Some(()) }
+        self.end = 0;
+        let count = stream.read_with_timeout(&mut self.bytes, timeout).ok()?;
+        if count == 0 || count > self.bytes.len() { return None; }
+        self.end = count;
+        Some(())
     }
 }
 
 // Bytes in next..end belong to this connection, not necessarily this message.
-fn read_head<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, routed: bool,
+fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: Instant, routed: bool,
     config: &ServerConfig, may_read: F, allow_upgrade: bool) -> Option<(Head, Progress)> {
     let mut head = Head::new(routed);
     if allow_upgrade { head.enable_upgrade(); }
@@ -123,7 +147,7 @@ fn read_head<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: 
 }
 
 /// Complete a request with its whole body. Other decisions stay as they are.
-fn read_body<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, config: &ServerConfig,
+fn read_body<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: Instant, config: &ServerConfig,
     held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {
     let (version, mut request) = match decision {
         Progress::Complete(version, request) => (version, request),
@@ -140,9 +164,9 @@ fn read_body<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: 
     while offset < length {
         if !may_read() { return None; }
         if offset == request.body.len() { request.body.resize(length.min(2 * offset), 0); }
-        stream.set_read_timeout(Some(remaining(start, config.read_timeout, config.idle_timeout)?)).ok()?;
-        let count = stream.read(&mut request.body[offset..]).ok()?;
-        if count == 0 { return None; }
+        let count = stream.read_with_timeout(&mut request.body[offset..],
+            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;
+        if count == 0 || count > request.body.len() - offset { return None; }
         offset += count;
     }
     Some(Progress::Complete(version, request))
@@ -155,7 +179,7 @@ fn read_request(stream: &mut TcpStream, input: &mut Input, start: Instant, confi
     read_body(stream, input, start, config, &mut Reservation::new(None), || true, &head, decision)
 }
 
-fn read_chunks<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, config: &ServerConfig,
+fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: Instant, config: &ServerConfig,
     held: &mut Reservation, may_read: &F, version: protocol::Version, mut request: Request) -> Option<Progress> {
     let mut chunks = protocol::Chunks::new(config.request_body_limit);
     loop {
@@ -957,6 +981,68 @@ pub fn serve_one_with_middleware(listener: &TcpListener, routes: &[Route], middl
 pub fn serve_one_with_router(listener: &TcpListener, router: &Router) -> io::Result<()> {
     accept_one(listener, Service::Compiled(router))
 }
+
+/// Serve one close-framed, buffered HTTP/1 exchange on a caller-owned
+/// transport. The caller must enforce transport identity and admission, and
+/// close the transport after this call (including on failure). The read
+/// deadline starts here, after any external handshake. A synchronous handler
+/// is not cancellable by the I/O deadline.
+///
+/// The initial seam deliberately supports neither persistent exchanges, route
+/// streaming bodies, response producers nor upgrades. Streaming routes with a
+/// body receive the fixed 501 without entering the handler; an unsupported
+/// response producer is dropped without running it. The caller must not
+/// enable an ignored shared request-body budget: use bounded admission times
+/// `request_body_limit` to cap buffered body storage.
+pub fn serve_buffered_http1<T: BufferedHttpTransport>(transport: &mut T, router: &Router,
+    peer: SocketAddr, config: &ServerConfig) -> io::Result<()> {
+    config.validate()?;
+    if config.request_body_budget.is_some() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let start = Instant::try_now()?;
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let (head, decision) = read_head(transport, &mut input, start, true, config, || true, false)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let unsupported_body = match &decision {
+        Progress::Complete(_, request) if head.has_body() => router.body_limits(request).is_some(),
+        _ => false,
+    };
+    let mut held = Reservation::new(None);
+    let response = if unsupported_body {
+        let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
+        remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
+        protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?
+    } else {
+        let mut decision = read_body(transport, &mut input, start, config, &mut held, || true, &head, decision)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
+        let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
+        if let Progress::Complete(_, request) = &mut decision { request.set_peer(Some(peer)); }
+        let mut body = BodyReader::memory(&[]);
+        match response_wire(decision, &Service::Compiled(router), config.response_body_limit, &mut body, || false)
+            .ok_or(io::ErrorKind::InvalidData)? {
+            Wire::Buffered(response, _) => response,
+            Wire::Stream(_, _, _) | Wire::Upgrade(_, _) => protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?,
+        }
+    };
+    drop(held);
+    let write_start = Instant::try_now()?;
+    let mut offset = 0;
+    while offset < response.len() {
+        let left = remaining(write_start, config.write_timeout, config.write_timeout).ok_or(io::ErrorKind::TimedOut)?;
+        let count = transport.write_with_timeout(&response[offset..], left)?;
+        if count == 0 || count > response.len() - offset {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        offset += count;
+    }
+    remaining(write_start, config.write_timeout, config.write_timeout).ok_or(io::ErrorKind::TimedOut)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod buffered_transport_tests;
 
 pub mod testing {
     use crate::{chunk_rejection, protocol::Chunks, response_wire, BodyReader, Head, Progress, Router, Service, Wire, BODY_LIMIT};
