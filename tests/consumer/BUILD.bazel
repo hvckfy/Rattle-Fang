@@ -15,6 +15,13 @@ rattle_binary(
     deps = ["@fang//:fang", "@rattle//library/std"],
 )
 
+rattle_binary(
+    name = "proxy_fixture",
+    root = "proxy_fixture.rt",
+    srcs = ["proxy_fixture.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
+
 program_test(
     name = "in_process",
     root = "in_process.rt",
