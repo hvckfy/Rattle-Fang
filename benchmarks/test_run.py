@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
-                 diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
+                 diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
                  memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
                  verify_backlog, waiting_cases, waiting_async_cases)
@@ -387,6 +387,92 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(server_command("fang", {"wait_ms": 20, "workers": 64, "deferred": True}),
                          ["fang", "--workers=64", "--deferred", "--wait-ms=20"])
         self.assertEqual(server_command("axum", {"wait_ms": 20, "mixed": True}), ["axum", "--wait-ms=20", "--mixed"])
+
+
+class FangOnlyTests(unittest.TestCase):
+    def test_revision_validation_and_rotated_matrix_sizes(self):
+        head, first, second = "a" * 40, "b" * 40, "c" * 40
+        self.assertEqual(fang_only_arms([], head), ("fang",))
+        arms = fang_only_arms([first, second], head)
+        self.assertEqual(arms, ("fang", first, second))
+        for bad in ([head], [first, first], ["gin"], ["../other"], ["A" * 40], ["a" * 39],
+                    [str(n) * 40 for n in range(6)]):
+            with self.assertRaises(ValueError):
+                fang_only_arms(bad, head)
+        for matrix, levels, requests, repetitions in (
+            ("fang-routine", (1, 16), 4096, 3),
+            ("fang-extended", (1, 16, 64, 256, 1024), 4096, 3),
+            ("fang-latency", (16, 64, 256, 1024), 65536, 6),
+        ):
+            cases = list(fang_only_cases(matrix, arms))
+            self.assertEqual(len(cases), 4 * len(levels) * repetitions * len(arms))
+            self.assertEqual({row[2] for row in cases}, set(levels))
+            self.assertEqual({row[4] for row in cases}, set(range(1, repetitions + 1)))
+            for start in range(0, len(cases), len(arms)):
+                group = cases[start:start + len(arms)]
+                first_position = (group[0][4] - 1) % len(arms)
+                self.assertEqual(tuple(row[0] for row in group), arms[first_position:] + arms[:first_position])
+                self.assertEqual(len({row[1:5] for row in group}), 1)
+                self.assertTrue(all(row[-1]["requests"] == requests and row[-1]["variant"] == matrix
+                                    and row[-1]["requests"] % row[2] == 0 for row in group))
+        self.assertEqual(len(list(fang_only_cases("fang-routine", ("fang",)))), 16)
+
+    def test_main_single_and_paired_only_select_fang_and_client(self):
+        head, ref = "a" * 40, "b" * 40
+        for revisions in ([], [ref]):
+            with self.subTest(revisions=revisions):
+                seen = []
+
+                def fake_sample(framework, workload, clients, mode, repetition, binaries, *_):
+                    self.assertEqual(set(binaries), {"fang", "client", *revisions})
+                    seen.append(framework)
+                    return dict(latency_row(framework, repetition, rps=1100 if framework == "fang" else 1000,
+                                            clients=clients), workload=workload, mode=mode)
+
+                with tempfile.TemporaryDirectory() as temp, \
+                        patch("run.subprocess.check_output", return_value=head + "\n"), \
+                        patch("run.metadata", return_value={"fang_commit": head, "cpu_model": "test"}), \
+                        patch("run.binary_identity", return_value={}), \
+                        patch("run.sample", side_effect=fake_sample), \
+                        patch.object(sys, "argv", ["run.py", "--matrix", "fang-routine",
+                                                   *[arg for revision in revisions for arg in ("--revision", revision)],
+                                                   "--bin-dir", temp, "--output", temp]):
+                    self.assertEqual(main(), 0)
+                    result = json.loads((Path(temp) / "fang-routine-results.json").read_text())
+                    text = (Path(temp) / "summary.md").read_text()
+                self.assertEqual(result["status"], "passed")
+                self.assertEqual(set(seen), {"fang", *revisions})
+                self.assertEqual(len(seen), 16 * (1 + len(revisions)))
+                self.assertEqual(result["reference"], ref if revisions else None)
+                self.assertEqual(result["metadata"]["revision_by_arm"], {"fang": head, **{r: r for r in revisions}})
+                self.assertIn("Fang-only routine benchmark", text)
+                self.assertIn("samples of 4,096 requests", text)
+                self.assertNotIn("| gin |", text)
+                self.assertNotIn("| axum |", text)
+                self.assertNotIn("| keratine |", text)
+                if revisions:
+                    self.assertIn("Percent change relative to", text)
+                    compared = [row for row in result["comparisons"] if row["framework"] == "fang"]
+                    self.assertTrue(all(abs(row["change_percent"]["requests_per_second"]["median"] - 10) < 1e-8
+                                        for row in compared))
+                else:
+                    self.assertNotIn("Percent change relative to", text)
+                    self.assertTrue(all(row["change_percent"] is None for row in result["comparisons"]))
+
+    def test_fang_only_metadata_never_queries_foreign_binaries_or_rustc(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("run.subprocess.run") as run, \
+                patch("run.subprocess.check_output", return_value="test\n") as output, \
+                patch.dict("run.os.environ", {"RATTLE_COMMIT": "test"}):
+            binaries = {"fang": Path(temp) / "fang", "client": Path(temp) / "client"}
+            result = metadata([0, 1], binaries, Path(temp))
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["go", "version", "-m", binaries["client"]])
+        self.assertEqual([call.args[0] for call in output.call_args_list],
+                         [["git", "rev-parse", "HEAD"], ["bazel", "--version"], ["go", "version"]])
+        self.assertNotIn("rustc_version", result)
+        self.assertNotIn("axum_version", result)
+        self.assertNotIn("gin_version", result)
 
 
 class LatencyTests(unittest.TestCase):

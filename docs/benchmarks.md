@@ -327,6 +327,58 @@ Select `matrix=sse` or label a pull request `benchmark-sse` to measure ordinary 
 
 Select `matrix=memory` or the `benchmark-memory` pull request label for a focused fixed-worker sweep (64, 256, 512, 768 and 1,024). It repeats static JSON keep-alive at 16 and 1,024 clients without a wait and at 1,024 clients with a 20 ms wait, using 65,536 requests and five rotated repetitions. The harness samples Linux process memory after one readiness request and after measurement, outside the timed interval: thread count, resident and virtual bytes, anonymous/file-backed residency, and proportional set size and private pages when the kernel exposes them. It retains map snapshots for the first repetition. A larger virtual stack reserve does not imply those pages are resident; the main stack's `VmStk` alone does not measure worker stacks.
 
+## Fang-only manual benchmarks
+
+Choose these matrices when testing Fang itself without building or running Gin,
+Axum, Keratine, or any other framework. The hosted job still builds the pinned
+proof-enabled O3 Fang fixture and the same Go request generator. It skips
+foreign server builds and toolchain metadata, and measures every selected
+Fang executable on one standard Ubuntu 24.04 runner in an isolated loopback
+namespace. The ordinary comparison matrices and `benchmark-regression`
+label keep their existing framework participants.
+
+| Matrix | Clients | Requests per sample | Repetitions per cell |
+| --- | --- | ---: | ---: |
+| `fang-routine` | 1, 16 | 4,096 | 2, or number of arms if larger |
+| `fang-extended` | 1, 16, 64, 256, 1,024 | 4,096 | 2, or number of arms if larger |
+| `fang-latency` | 16, 64, 256, 1,024 | 65,536 | 6 |
+
+All three visit plaintext/JSON and keep-alive/new-TCP cells. In GitHub Actions,
+select **Fang benchmarks → Run workflow**, choose the branch or tag whose Fang
+revision should be tested and select a Fang-only matrix. Leave `revisions`
+empty to measure just that selected head; no comparison percentage is
+calculated. To compare it with other revisions, supply one to five distinct
+full lowercase 40-character commit hashes separated by spaces. The first is
+the reference; the remaining revisions and selected head are paired against
+it within each repetition, rotating arm order. Do not list the selected head
+again. Only revisions compatible with the pinned benchmark target and
+toolchain can build. The report retains exact hashes, binary sizes and SHA-256
+digests.
+
+Equivalent remote hosted commands after the workflow is available:
+
+```sh
+gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch-or-tag> -f matrix=fang-routine
+gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch-or-tag> -f matrix=fang-latency -f revisions="<full-reference-commit> <optional-other-full-commit>"
+```
+
+For pull requests, opt-in label `benchmark-fang-only` selects the fast single
+head routine, and `benchmark-fang-regression` selects the same routine paired
+with the PR event's exact base commit. Existing specific comparison labels
+take precedence over these new labels; if both new labels are present, the
+paired Fang-only request wins. Unlabeled PRs and ordinary comparisons do not
+switch modes. The fast paired routine is a smoke comparison; use
+`fang-latency` for repeated tail/resource measurements at larger loads.
+
+Read the linked workflow's step summary and the artifact file
+`fang-routine-results.json`, `fang-extended-results.json` or
+`fang-latency-results.json`. These retain per-repetition measurements,
+validation errors/unattempted requests, CPU and peak RSS, with raw client and
+server logs. The summaries compare medians of paired per-repetition changes,
+not a ratio of independent medians. A single-revision run establishes no
+speedup; shared runner and load-generator limits still apply. A failed
+sample fails the job and remains in the artifact.
+
 ## Workload
 
 - [Fang](../benchmarks/fang_server.rt), [Gin](../benchmarks/gin/main.go) and [Axum](../benchmarks/axum/src/main.rs) register the two endpoints below with no middleware or access logging. Each request is bodyless HTTP/1.1 and expects `200`, without compression or TLS.
