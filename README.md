@@ -29,6 +29,7 @@ The independent experimental modules below are available from the default-branch
 | [OpenSSL adapter](packages/fang-tls-openssl/README.md) and [HTTPS serving](packages/fang-https-openssl/README.md) | Optional foreign transport and cryptographic contracts; external OpenSSL code and trust configuration remain assumptions, not proved cryptography. |
 | [Protocol Buffers](packages/fang-protobuf/README.md) | Bounded native scalar, nested and repeated wire codec; independently verified, no HTTP/2 or gRPC serving. |
 | [Fang protoc](tools/fang-protoc/README.md) | Optional native developer tool generating bounded proto3 codecs and RPC metadata; no generator or gRPC transport in runtime. |
+| [gRPC wire helpers](packages/fang-grpc/README.md) | Bounded unary framing, status, timeout and metadata helpers only; no gRPC service transport. |
 | [Profiler](tools/fang-prof/README.md) | Independent Linux process measurements and explicit application-stage counters. |
 
 ## Performance

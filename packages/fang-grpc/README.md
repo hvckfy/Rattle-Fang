@@ -1,6 +1,6 @@
 # Fang gRPC wire helpers
 
-An independent experimental native Rattle package for the bounded unary gRPC protocol, not a server. It follows the official [gRPC HTTP/2 protocol](https://grpc.github.io/grpc/core/md_doc__p_r_o_t_o_c_o_l-_h_t_t_p2.html), [status codes](https://grpc.github.io/grpc/core/md_doc_statuscodes.html), [compression guidance](https://grpc.io/docs/guides/compression/) [HTTP/2 field validity](https://www.rfc-editor.org/rfc/rfc9113#section-8.2.1) and [RFC 4648 Base64](https://www.rfc-editor.org/rfc/rfc4648#section-4). The ordinary Fang runtime has no dependency on this module, and the module has no foreign dependency, socket I/O, timer, HTTP/2 server, or compression implementation. The separate [native Protobuf codec](../fang-protobuf/README.md) and [protoc generator](../../tools/fang-protoc/README.md) can provide request and response codecs.
+An independent experimental native Rattle package for the bounded unary gRPC protocol, not a server. It follows the official [gRPC HTTP/2 protocol](https://grpc.github.io/grpc/core/md_doc__p_r_o_t_o_c_o_l-_h_t_t_p2.html), [status codes](https://grpc.github.io/grpc/core/md_doc_statuscodes.html), [compression guidance](https://grpc.io/docs/guides/compression/), [HTTP/2 field validity](https://www.rfc-editor.org/rfc/rfc9113#section-8.2.1) and [RFC 4648 Base64](https://www.rfc-editor.org/rfc/rfc4648#section-4). The ordinary Fang runtime has no dependency on this module, and the module has no foreign dependency, socket I/O, timer, HTTP/2 server, or compression implementation. The separate [native Protobuf codec](../fang-protobuf/README.md) and [protoc generator](../../tools/fang-protoc/README.md) can provide request and response codecs.
 
 ## Wire framing and status
 
@@ -28,3 +28,5 @@ bazel build //:consumer
 ```
 
 The path-filtered [hosted workflow](../../.github/workflows/fang-grpc.yml) verifies native code and the independent consumer with proofs enabled. This is a pure protocol foundation for #203. No claim is made of serving a unary RPC, live deadlines/cancellation/shutdown, independent gRPC client interoperability, TLS, browser support or streaming. Those require subsequent transport integration.
+
+[Hosted run 51199104756](https://github.com/hvckfy/Rattle-Fang/actions/runs/51199104756/job/158137300255) at `02f7a71ef12249a6e2de39204e1069ce8b825757` passed the proof-enabled native wire suite and independent consumer execution. The tests cover maximum/invalid/trailing message framing, status and HTTP/2-safe percent encoding, integer timeout units and cap, IDL path/content type, canonical padded/unpadded Base64 and atomic metadata limits. This is evidence for the exact protocol-only revision, not an actual gRPC transport test.
