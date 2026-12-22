@@ -1,0 +1,55 @@
+#![dialect(Rust)]
+
+use fang_postgres::{Error, Field, Parameter, TransactionStatus};
+use fang_postgres_secure::{Config, connect, pool};
+use std::fs;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn config(port: u16, identity: &str, ca: &str, password: &[u8]) -> Result<Config, Error> {
+    let address: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+    Config::new(address, identity, ca, "fang", "fang", password)
+}
+
+fn main() -> Result<(), Error> {
+    let mut args = std::env::args();
+    args.next_bytes();
+    let password_path = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?).map_err(|_| Error::InvalidInput)?;
+    let ca = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?).map_err(|_| Error::InvalidInput)?;
+    let wrong_ca = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?).map_err(|_| Error::InvalidInput)?;
+    if args.next_bytes().is_some() { return Err(Error::InvalidInput); }
+    let password = fs::read(password_path.as_str()).map_err(|_| Error::Io)?;
+    let timeout = Duration::from_secs(5);
+    assert!(matches!(connect(&config(15434, "wrong.invalid", &ca, &password)?, timeout, timeout),
+        Err(Error::TransportSecurity)));
+    assert!(matches!(connect(&config(15434, "localhost", &wrong_ca, &password)?, timeout, timeout),
+        Err(Error::TransportSecurity)));
+    assert!(matches!(connect(&config(15435, "localhost", &ca, &password)?, timeout, timeout),
+        Err(Error::TransportSecurity)));
+    assert!(matches!(connect(&config(15434, "localhost", &ca, b"wrong-password")?, timeout, timeout),
+        Err(Error::Database(code)) if code == *b"28P01"));
+    assert!(matches!(connect(&config(15436, "localhost", &ca, &password)?, timeout, timeout),
+        Err(Error::AuthenticationFailed)));
+    let mut conn = connect(&config(15434, "localhost", &ca, &password)?, timeout, timeout)?;
+    assert_eq!(conn.query("SELECT current_setting('server_version_num')::int4", &[])?.rows,
+        vec![vec![Field::I32(170006)]]);
+    assert_eq!(conn.query("SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()", &[])?.rows,
+        vec![vec![Field::Bool(true)]]);
+    assert_eq!(conn.query("SELECT $1::int4, $2::text", &[Parameter::I32(-7), Parameter::Text("verified")])?.rows,
+        vec![vec![Field::I32(-7), Field::Text(b"verified".to_vec())]]);
+    conn.begin()?;
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::InTransaction));
+    conn.rollback()?;
+    conn.close()?;
+
+    let pool = pool(config(15434, "localhost", &ca, &password)?, 1, timeout)?;
+    let mut lease = pool.checkout(timeout)?;
+    let pid = lease.query("SELECT pg_backend_pid()", &[])?.rows;
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    lease.release()?;
+    let mut lease = pool.checkout(timeout)?;
+    assert_eq!(lease.query("SELECT pg_backend_pid()", &[])?.rows, pid);
+    lease.release()?;
+    println!("Verified PostgreSQL TLS/SCRAM connection and pool passed");
+    Ok(())
+}
