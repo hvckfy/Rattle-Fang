@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
-from run import (SERVER_TIMEOUT, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
+from run import (SERVER_TIMEOUT, keratine_cases, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
                  accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
@@ -532,6 +532,18 @@ class WaitingTests(unittest.TestCase):
             self.assertEqual(len({(row[1:5], row[-1]["wait_ms"], row[-1]["requests"]) for row in group}), 1)
             self.assertEqual(group[0][-1]["requests"], 16384)
             self.assertTrue(all(row[-1]["extended_tail"] for row in group))
+
+    def test_keratine_matrix_matches_backlog_workers_and_rotates(self):
+        cases = list(keratine_cases())
+        self.assertEqual(len(cases), 96)
+        for start in range(0, len(cases), 2):
+            a, b = cases[start:start + 2]
+            self.assertEqual(a[1:], b[1:])
+            self.assertEqual((a[0], b[0]), ("fang", "keratine") if a[4] % 2 else ("keratine", "fang"))
+            self.assertEqual(a[-1]["workers"], 64)
+            self.assertEqual(a[-1]["requested_backlog"], 128)
+            self.assertFalse(a[-1]["sampling"])
+            self.assertEqual(a[-1]["requests"], 16384)
 
     def test_waiting_server_options_do_not_change_stock_command(self):
         self.assertEqual(server_command("server", None), ["server"])

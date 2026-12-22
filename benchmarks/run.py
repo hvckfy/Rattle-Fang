@@ -38,6 +38,10 @@ SSE_STREAMS = 64
 SSE_HOLD_SECONDS = 3
 SSE_PROBES = 16
 WORKLOADS = ("plaintext", "json")
+KERATINE_COMMIT = "5d84eab947e4fee822792d3d63e0abb3be192a91"
+KERATINE_REQUESTS = 16384
+KERATINE_REPETITIONS = 4
+KERATINE_CLIENTS = (1, 16, 64)
 TARGETS = {"gin": "Gin", "axum": "Axum"}
 TARGET_MATRICES = ("routine", "extended", "latency", "waiting-async")
 SERVER_TIMEOUT = 10
@@ -640,6 +644,8 @@ def summary(report):
         return waiting_summary(report)
     if report["matrix"] == "sse":
         return sse_summary(report)
+    if report["matrix"] == "keratine":
+        return keratine_summary(report)
     if report["matrix"] == "memory":
         return memory_summary(report)
 
@@ -969,6 +975,48 @@ def verify_backlog(listener, requested):
         raise ValueError(f"listener Send-Q differs from min({requested}, {cap}) = {expected}")
     if cap <= 128:
         raise ValueError("somaxconn prevents a comparison of distinct queue limits")
+
+
+def keratine_cases():
+    """Matched actual backlog and fixed worker count, rotate both arms on one runner."""
+    arms = ("fang", "keratine")
+    for repetition in range(1, KERATINE_REPETITIONS + 1):
+        ordered = arms if repetition % 2 else tuple(reversed(arms))
+        for workload in WORKLOADS:
+            for mode in ("keep-alive", "new-tcp"):
+                for clients in KERATINE_CLIENTS:
+                    for framework in ordered:
+                        yield framework, workload, clients, mode, repetition, dict(
+                            variant="keratine-backlog-128", requested_backlog=128, workers=64,
+                            requests=KERATINE_REQUESTS, stagger_ms=0, trace=False, sampling=False,
+                            extended_tail=True)
+
+
+def keratine_summary(report):
+    grouped = {}
+    for row in report["samples"]:
+        grouped.setdefault((row["workload"], row["mode"], row["clients"], row["framework"]), []).append(row)
+    lines = [
+        f"## Fang and Keratine: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · Keratine `{KERATINE_COMMIT}` · {report['metadata']['cpu_model']}", "",
+        "Both arms use 64 workers, a verified listener Send-Q of 128, equal request counts and the same client. Kernel queue sampling is disabled during measurement.",
+        "Medians of the passed repetitions; failed and unattempted requests remain in the artifact.", "",
+        "| Payload | Mode | Clients | Server | Passed | Req/s | P50 ms | P95 ms | P99 ms | P99.9 ms | Server CPU µs/req | Peak RSS MiB |",
+        "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for (workload, mode, clients, framework), rows in grouped.items():
+        valid_rows = [row for row in rows if row["status"] == "passed"]
+        valid = [latency_metrics(row) for row in valid_rows]
+        def median(values, digits=2):
+            return f"{statistics.median(values):,.{digits}f}" if values and None not in values else "n/a"
+        def metric(name, digits=2):
+            return median([row[name] for row in valid], digits)
+        lines.append("| " + " | ".join(map(str, (workload, mode, clients, framework, f"{len(valid)}/{len(rows)}",
+            metric("requests_per_second", 0), metric("p50_ms"), metric("p95_ms"), metric("p99_ms"),
+            median([row["measurement"]["latency_ms"]["p99.9"] for row in valid_rows]),
+            metric("server_cpu_us_per_request"), metric("server_peak_rss_mib")))) + " |")
+    lines += ["", "See `keratine-results.json` for complete samples, listener identity and failure evidence."]
+    return "\n".join(lines) + "\n"
 
 
 def backlog_cases():
@@ -1351,7 +1399,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
             failed = True
             publish()
             print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
-            if matrix not in ("backlog", "latency", "waiting", "waiting-async", "memory"):
+            if matrix not in ("backlog", "latency", "waiting", "waiting-async", "memory", "keratine"):
                 return 1
             continue
         publish()
@@ -1372,7 +1420,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog", "accept",
-                                             "latency", "waiting", "waiting-async", "sse", "memory"), required=True)
+                                             "latency", "waiting", "waiting-async", "sse", "memory", "keratine"), required=True)
     parser.add_argument("--revision", action="append", default=[], metavar="COMMIT",
                         help="another Fang executable in the bin directory; the first is the latency reference")
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -1383,6 +1431,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     names = (("stock", "probe") if args.matrix == "accept" else ("fang", *args.revision)) + (
         tuple(TARGETS) if args.matrix in TARGET_MATRICES else ("gin",)) + ("client",)
+    if args.matrix == "keratine":
+        names = ("fang", "keratine", "gin", "client")
     binaries = {name: args.bin_dir.resolve() / name for name in names}
     cpus = sorted(os.sched_getaffinity(0))
     env = dict(os.environ, GOMAXPROCS=str(len(cpus)))
@@ -1394,9 +1444,18 @@ def main():
 
     def publish():
         filename = (f"{args.matrix}-results.json"
-                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting", "waiting-async", "sse", "memory") else "results.json")
+                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting", "waiting-async", "sse", "memory", "keratine") else "results.json")
         (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
+
+    if args.matrix == "keratine":
+        report["metadata"]["binaries"] = binary_identity(binaries)
+        report["metadata"]["keratine_commit"] = KERATINE_COMMIT
+        report["send_q_calibration"] = calibrate_send_q()
+        def run_keratine_sample(framework, workload, clients, mode, repetition, diagnostic):
+            return sample(framework, workload, clients, mode, repetition, binaries, args.output, env,
+                          diagnostic, report["send_q_calibration"])
+        return run_matrix_cases(args.matrix, keratine_cases(), report, publish, run_keratine_sample)
 
     if args.matrix == "sse":
         report["metadata"]["binaries"] = binary_identity(binaries)

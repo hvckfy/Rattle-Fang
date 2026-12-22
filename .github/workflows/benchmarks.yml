@@ -27,6 +27,7 @@ on:
           - latency
           - waiting
           - waiting-async
+          - keratine
           - sse
           - memory
         default: routine
@@ -59,6 +60,7 @@ jobs:
       benchmark: ${{ steps.classify.outputs.evidence_policy == 'v1' && steps.classify.outputs.benchmark || 'true' }}
       waiting: ${{ steps.classify.outputs.waiting }}
       waiting_async: ${{ steps.classify.outputs.waiting_async }}
+      keratine: ${{ steps.classify.outputs.keratine }}
       sse: ${{ steps.classify.outputs.sse }}
       regression: ${{ steps.classify.outputs.regression }}
       memory: ${{ steps.classify.outputs.memory }}
@@ -97,6 +99,11 @@ jobs:
             echo 'benchmark=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if grep -Fxq benchmark-keratine <<< "$labels"; then
+            echo 'keratine=true' >> "$GITHUB_OUTPUT"
+            echo 'benchmark=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if grep -Fxq benchmark-waiting-async <<< "$labels"; then
             echo 'waiting_async=true' >> "$GITHUB_OUTPUT"
             echo 'benchmark=true' >> "$GITHUB_OUTPUT"
@@ -124,7 +131,7 @@ jobs:
     if: ${{ always() && !cancelled() && needs.changes.outputs.benchmark != 'false' }}
     name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || inputs.matrix == 'accept' && 'Current-poll accept diagnostic' || 'Benchmark workload' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.matrix == 'accept' || inputs.matrix == 'latency' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'memory' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
+    timeout-minutes: ${{ (inputs.matrix == 'accept' || inputs.matrix == 'latency' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'keratine' || inputs.matrix == 'memory' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.keratine == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
     env:
       GOTOOLCHAIN: local
       GOOS: linux
@@ -192,6 +199,20 @@ jobs:
             cargo build --release --locked
             cargo tree --locked
             install -m 755 target/release/axum-server "$RUNNER_TEMP/benchmark-bin/axum"
+          } > "$log" 2>&1
+      - name: Build the pinned proof-enabled O3 Keratine fixture
+        if: inputs.matrix == 'keratine' || needs.changes.outputs.keratine == 'true'
+        working-directory: benchmarks/keratine
+        run: |
+          log="$RUNNER_TEMP/benchmark-output/keratine-build.log"
+          trap 'cat "$log"' EXIT
+          {
+            test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+            test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+            cat MODULE.bazel
+            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+              --sandbox_default_allow_network=false //:keratine_server
+            install -m 755 bazel-bin/keratine_server "$RUNNER_TEMP/benchmark-bin/keratine"
           } > "$log" 2>&1
       - name: Build the proof-enabled O3 Fang executable
         if: inputs.matrix != 'accept' && inputs.matrix != 'latency' && needs.changes.outputs.regression != 'true'
@@ -300,7 +321,7 @@ jobs:
           done
       - name: Run alternating loopback samples
         env:
-          BENCHMARK_MATRIX: ${{ inputs.matrix || (needs.changes.outputs.regression == 'true' && 'latency') || (needs.changes.outputs.sse == 'true' && 'sse') || (needs.changes.outputs.memory == 'true' && 'memory') || (needs.changes.outputs.waiting_async == 'true' && 'waiting-async') || (needs.changes.outputs.waiting == 'true' && 'waiting') || 'routine' }}
+          BENCHMARK_MATRIX: ${{ inputs.matrix || (needs.changes.outputs.regression == 'true' && 'latency') || (needs.changes.outputs.sse == 'true' && 'sse') || (needs.changes.outputs.memory == 'true' && 'memory') || (needs.changes.outputs.keratine == 'true' && 'keratine') || (needs.changes.outputs.waiting_async == 'true' && 'waiting-async') || (needs.changes.outputs.waiting == 'true' && 'waiting') || 'routine' }}
           REVISIONS: ${{ inputs.revisions || (needs.changes.outputs.regression == 'true' && github.event.pull_request.base.sha) || '' }}
         run: |
           set -o pipefail
@@ -308,7 +329,7 @@ jobs:
           arguments=(--matrix "$BENCHMARK_MATRIX")
           for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
           command=(python3 -I benchmarks/run.py)
-          if [[ "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == memory ]]; then
+          if [[ "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == keratine || "$BENCHMARK_MATRIX" == memory ]]; then
             # The runner tracks loopback connections for two minutes after they close. This matrix opens
             # enough to fill that table, and the kernel then drops new connections to every server.
             sudo ip netns add latency
