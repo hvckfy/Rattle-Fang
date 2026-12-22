@@ -77,7 +77,7 @@ One run on a shared runner does not establish a performance effect. A performanc
 
 ## Latency matrix
 
-Select `matrix=latency` to judge a scheduling change. It runs both payloads and connection modes at 16, 64, 256 and 1,024 clients with 65,536 requests per sample, 16 times the routine volume. `revisions` lists other Fang commits by full hash, separated by spaces. One job builds the dispatched commit and every listed commit with the same proof-enabled target, then runs all of them, Gin and Axum on the same runner:
+Select `matrix=latency` to judge a scheduling change. On a pull request, the `benchmark-regression` label instead compares its head with the event's exact base commit on the same runner. It runs both payloads and connection modes at 16, 64, 256 and 1,024 clients with 65,536 requests per sample, 16 times the routine volume. `revisions` lists other Fang commits by full hash, separated by spaces. One job builds the dispatched commit and every listed commit with the same proof-enabled target, then runs all of them, Gin and Axum on the same runner:
 
 ```sh
 gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch> -f matrix=latency -f revisions="<reference-commit>"
@@ -190,6 +190,45 @@ Runs [51053833303](https://github.com/hvckfy/Rattle-Fang/actions/runs/5105383330
 - **Backlog:** Tokio requests a backlog of 1,024 by default. With it, in [run 51047813706](https://github.com/hvckfy/Rattle-Fang/actions/runs/51047813706) and two more, the listen queue of Axum overflowed with 256 and 1,024 new-TCP clients and some requests took 1 s or more. Those results are not comparable. While a client waits for a retransmit, the others meet a shorter queue.
 
 These requests are small and the handlers return at once. The results do not show how the servers compare with large bodies, many headers or routes, or handlers that wait. A handler that waits holds a Fang worker, and there are 64 workers. Axum handlers can wait without a thread.
+
+### Waiting handler matrix
+
+Select `matrix=waiting` to compare synchronous waiting handlers at different worker counts. A pull request with the `benchmark-waiting` label selects this matrix instead of the routine workload. The diagnostic uses the same fixed responses and validates the same bytes as the latency matrix.
+
+- Fang starts 64, 256 or 1,024 explicitly configured workers with the same 1,024 extra connection slots. Gin uses its normal runtime. No Axum sample is included in this diagnostic.
+- The zero-delay cells use both payloads and connection modes at 16, 64, 256 and 1,024 clients with 65,536 requests. The waiting cells use static JSON and keep-alive at 64, 256 and 1,024 clients with 4,096 requests, sleeping 1, 20 or 100 ms inside each handler.
+- Four repetitions rotate the four arms. The report retains every sample, including errors and thread-start failures, and summarizes successful samples only. It reports throughput, P99, CPU time, context switches and peak RSS. The runner's PID limit is recorded where available.
+
+A sleep is a controlled surrogate for a blocking operation, not a database or asynchronous-handler benchmark. This matrix does not measure long-lived SSE or establish any worker-count recommendation. Compare the ordinary 64-worker results separately against the base latency matrix before judging a change.
+
+### Explicit worker capacity evidence
+
+The [waiting runs](https://github.com/hvckfy/Rattle-Fang/actions/runs/51070446356) at `9006195` passed 800 of 800 samples over two attempts on Xeon 6975P-C runners. In attempt 1 at 1,024 clients with a 20 ms requested delay, Fang with 64 workers delivered 3,092 req/s (P99 324 ms), Fang with 1,024 delivered 30,481 req/s (56.5 ms, peak RSS 48.9 MiB), and Gin delivered 29,359 req/s (57.6 ms, 56.8 MiB). Attempt 2 put Fang with 1,024 at 29,521 req/s, P99 59.6 ms, and peak RSS 48.9 MiB, versus Gin at 30,563 req/s, 54.9 ms, 52.5 MiB. Increasing workers does not remove the native-thread cost or establish a universal win.
+
+The [worker memory run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51078542982/attempts/1) at `a0c1b3e` passed 75 of 75 samples on Xeon 8573C. With 1,024 clients and a 20 ms requested delay (65,536 measured requests per sample):
+
+| Workers | Req/s | P99 ms | Peak RSS MiB |
+| ---: | ---: | ---: | ---: |
+| 64 | 3,178 | 323.96 | 3.43 |
+| 256 | 12,617 | 82.30 | 11.74 |
+| 512 | 24,888 | 46.57 | 22.80 |
+| 768 | 36,683 | 40.58 | 33.87 |
+| 1,024 | 46,014 | 42.21 | 44.93 |
+
+These are medians, not fixed-throughput comparisons. Ready RSS for 1,024 workers was 8.96 MiB, versus 8,484.6 MiB virtual address space. Anonymous/private-dirty mappings increased after work; the available mapping data does not identify individual stacks or allocator ownership. The [SSE run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51078542982/attempts/2) passed all 16 samples on AMD EPYC 9V74, preserving all initial/final events. With 64 occupied producers, ordinary probe P99 was 2,985.61 / 0.85 / 0.81 ms for 64 / 256 / 1,024 workers, versus Gin 0.86 ms. Peak RSS was 3.45 / 5.16 / 11.43 MiB versus Gin 11.50 MiB.
+
+In the [matched regression run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51078542982/attempts/3) (AMD EPYC 7763, `a0c1b3e` against `7dde604`, same 64 workers, backlog and workload), all 384 samples passed with 25,165,824 measured requests and zero errors. Across 16 cells, geometric mean of paired median changes was −0.21% throughput, −0.10% P99, +0.14% server CPU/request, +0.35% peak RSS; the per-cell paired medians ranged from −0.89% to +0.29% throughput and −4.05% to +3.71% P99. The shared runner does not isolate client scheduling, and these results precede later master changes. Use the same-head hosted comparison for current release decisions. See #192 and #241 for CPU-affinity isolation, #238 for asynchronous waiting comparison.
+
+A [second matched regression](https://github.com/hvckfy/Rattle-Fang/actions/runs/51088449209) on AMD EPYC 9V74 at `7cbea91` versus `421a8d2` passed all 384 samples and 25,165,824 measured requests with zero errors. Geometric mean paired median changes were +0.09% throughput, +0.56% P99, −0.52% CPU/request, +0.33% peak RSS. The per-cell paired medians ranged −2.04% to +1.93% throughput and −4.08% to +8.68% P99. The largest P99 increase was plaintext keep-alive at 256 clients, with individual paired changes from −19.72% to +14.78%; the earlier EPYC 7763 run showed +1.6% median in that cell. This single-cell result is variable, not evidence that the maximum itself adds a systematic fixed-path cost. The head leaves the default worker count and worker loop unchanged; the evidence is specific to the measured runners and configurations.
+
+
+### Held event stream matrix
+
+Select `matrix=sse` or label a pull request `benchmark-sse` to measure ordinary HTTP requests while 64 event streams have each sent an initial event and hold their producer for three seconds. The harness requires the setup to finish within two seconds, then sends 16 concurrent static JSON requests and checks both SSE events on every stream. Fang uses 64, 256 or 1,024 explicitly configured workers; Gin uses its normal runtime. Four repetitions rotate the arms. The artifact records setup time, probe latency, peak RSS, stream counts and failures. This tests blocking stream producers, not an asynchronous stream implementation.
+
+### Worker memory matrix
+
+Select `matrix=memory` or the `benchmark-memory` pull request label for a focused fixed-worker sweep (64, 256, 512, 768 and 1,024). It repeats static JSON keep-alive at 16 and 1,024 clients without a wait and at 1,024 clients with a 20 ms wait, using 65,536 requests and five rotated repetitions. The harness samples Linux process memory after one readiness request and after measurement, outside the timed interval: thread count, resident and virtual bytes, anonymous/file-backed residency, and proportional set size and private pages when the kernel exposes them. It retains map snapshots for the first repetition. A larger virtual stack reserve does not imply those pages are resident; the main stack's `VmStk` alone does not measure worker stacks.
 
 ## Workload
 

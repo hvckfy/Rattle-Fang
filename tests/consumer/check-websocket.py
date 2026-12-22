@@ -257,13 +257,23 @@ def conformance(binary, output):
             "outdir": "/reports", "cases": [f"{n}.*" for n in range(1, 8)],
             "exclude-cases": [], "exclude-agent-cases": {}}
     (config / "fuzzingclient.json").write_text(json.dumps(spec, indent=2) + "\n")
+    name = f"fang-autobahn-{os.getpid()}-{time.monotonic_ns()}"
     try:
         with (output / "autobahn.log").open("w") as log:
-            subprocess.run(["docker", "run", "--rm", "--network", "host", "--cap-drop=ALL",
-                            "--security-opt=no-new-privileges", "-e", "PYPY_GC_NURSERY=4MB",
-                            "-v", f"{config.resolve()}:/config:ro", "-v", f"{reports.resolve()}:/reports",
-                            IMAGE, "wstest", "--mode", "fuzzingclient", "--spec", "/config/fuzzingclient.json"],
-                           stdout=log, stderr=subprocess.STDOUT, timeout=1800, check=True)
+            try:
+                # Match the owner of the host-created output directory. The image
+                # declares its own unprivileged user, which cannot write that mount.
+                subprocess.run(["docker", "run", "--rm", "--name", name,
+                                "--user", f"{os.getuid()}:{os.getgid()}",
+                                "--network", "host", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                                "-e", "HOME=/tmp", "-e", "PYTHONUNBUFFERED=1", "-e", "PYPY_GC_NURSERY=4MB",
+                                "-v", f"{config.resolve()}:/config:ro", "-v", f"{reports.resolve()}:/reports",
+                                IMAGE, "wstest", "--mode", "fuzzingclient", "--spec", "/config/fuzzingclient.json"],
+                               stdout=log, stderr=subprocess.STDOUT, timeout=1800, check=True)
+            finally:
+                # A timed-out Docker client must not leave the suite container running.
+                subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=15, check=False)
         log = (output / "autobahn.log").read_text(errors="replace")
         match = re.search(r"will run (\d+) test cases against 1 servers", log)
         cases = json.loads((reports / "index.json").read_text())[AGENT]
