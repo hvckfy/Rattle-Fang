@@ -1,0 +1,79 @@
+use crate::{serve_buffered_http1, App, BodyLimits, BodyReader, BufferedHttpTransport, Request, RequestValues, Response,
+    ServerConfig, Status};
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+struct Fragmented<'a> {
+    input: &'a [u8],
+    offset: usize,
+    output: Vec<u8>,
+}
+
+impl BufferedHttpTransport for Fragmented<'_> {
+    fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        assert!(!timeout.is_zero());
+        let count = data.len().min(7).min(self.input.len() - self.offset);
+        data[..count].copy_from_slice(&self.input[self.offset..self.offset + count]);
+        self.offset += count;
+        Ok(count)
+    }
+
+    fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize> {
+        assert!(!timeout.is_zero());
+        let count = data.len().min(3);
+        self.output.extend_from_slice(&data[..count]);
+        Ok(count)
+    }
+}
+
+fn run(router: &crate::Router, input: &[u8], config: &ServerConfig) -> io::Result<Vec<u8>> {
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    serve_buffered_http1(&mut transport, router, peer, config)?;
+    Ok(transport.output)
+}
+
+#[test]
+fn buffered_transport_preserves_router_body_and_head_semantics() {
+    let mut app = App::new();
+    app.post(b"/echo", |request: &Request, _: &mut RequestValues| {
+        assert_eq!(request.peer_addr(), Some("127.0.0.1:12345".parse::<SocketAddr>().unwrap()));
+        Ok(Response::new(Status::Ok, request.body().to_vec()).unwrap())
+    }).unwrap();
+    app.head(b"/head", |_: &Request, _: &mut RequestValues| Response::text("hello")).unwrap();
+    let router = app.into_router().unwrap();
+    let config = ServerConfig::default();
+    for request in [
+        &b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc"[..],
+        &b"POST /echo HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"[..],
+    ] {
+        let wire = run(&router, request, &config).unwrap();
+        assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc");
+    }
+    let head = run(&router, b"HEAD /head HTTP/1.1\r\nHost:x\r\n\r\n", &config).unwrap();
+    assert!(head.starts_with(b"HTTP/1.1 200 OK\r\n") && head.ends_with(b"\r\n\r\n"));
+    assert_eq!(head.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n");
+    let small = ServerConfig { request_body_limit: 2, ..ServerConfig::default() };
+    assert!(run(&router, b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc", &small).unwrap()
+        .starts_with(b"HTTP/1.0 413"));
+}
+
+#[test]
+fn buffered_transport_does_not_invoke_streaming_callbacks() {
+    let mut app = App::new();
+    app.route_with_reader(b"POST", b"/read", BodyLimits { bytes: 32, time: Duration::from_secs(1) },
+        |_: &Request, _: &mut RequestValues, _: &mut BodyReader| panic!("streaming request handler called")).unwrap();
+    app.get(b"/stream", |_: &Request, _: &mut RequestValues| {
+        Ok(Response::stream(|_| panic!("stream producer called")))
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    for request in [
+        &b"POST /read HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\n\r\na"[..],
+        &b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n"[..],
+    ] {
+        assert!(run(&router, request, &ServerConfig::default()).unwrap().starts_with(b"HTTP/1.0 501"));
+    }
+    let config = ServerConfig { request_body_budget: Some(65536), ..ServerConfig::default() };
+    assert!(run(&router, b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n", &config).is_err());
+}

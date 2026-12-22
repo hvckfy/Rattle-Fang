@@ -1,6 +1,6 @@
 # Optional HTTPS transport evaluation (FANG-026)
 
-[Issue #221](https://github.com/hvckfy/Rattle-Fang/issues/221) reopens TLS serving. Plain HTTP and the optional outbound [OpenSSL adapter](../packages/fang-tls-openssl/README.md) already have separate paths. HTTPS serving is a separate, Planned integration; the outbound client does not make Fang an HTTPS server.
+[Issue #221](https://github.com/hvckfy/Rattle-Fang/issues/221) reopens TLS serving. Plain HTTP and the optional outbound [OpenSSL adapter](../packages/fang-tls-openssl/README.md) already have separate paths. The [optional buffered HTTPS pilot](../packages/fang-https-openssl/README.md) is a separate integration pending hosted verification; the outbound client does not make Fang an HTTPS server.
 
 ## Implementation candidates
 
