@@ -332,9 +332,7 @@ Select `matrix=memory` or the `benchmark-memory` pull request label for a focuse
 Choose these matrices when testing Fang itself without building or running Gin,
 Axum, Keratine, or any other framework. The hosted job still builds the pinned
 proof-enabled O3 Fang fixture and the same Go request generator. It skips
-foreign server builds and toolchain metadata, restores the existing pinned
-standard-library proof cache when available (without disabling checks), and
-measures every selected
+foreign server builds and toolchain metadata, and measures every selected
 Fang executable on one standard Ubuntu 24.04 runner in an isolated loopback
 namespace. The ordinary comparison matrices and `benchmark-regression`
 label keep their existing framework participants.
