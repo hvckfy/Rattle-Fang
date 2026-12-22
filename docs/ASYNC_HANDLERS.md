@@ -35,8 +35,7 @@ queue-sized parking allowance with WebSocket upgrades; excess admission returns
 
 Waits must be nonzero and at most 60 seconds. A timer has additional bounded
 scheduling grace of at most the configured read timeout and 60 seconds. Socket
-waits expire at their supplied deadline. Stop, timeout and kernel HUP/error
-cancel pending continuations by dropping their owned state. An orderly peer
+waits expire at their supplied deadline. Stop, timeout and HUP/error on the client connection cancel pending continuations by dropping their owned state. HUP/error on the owned readable TCP source resumes its continuation; the callback handles EOF or error without blocking. An orderly peer
 half-close is not treated as cancellation; a peer FIN alone can be ambiguous,
 so a disconnected peer may retain a slot until readiness or deadline.
 A continuation already running is not preempted. Generation-tagged one-shot
