@@ -1,0 +1,124 @@
+#![dialect(Rust)]
+
+use crate::{Client, Command, Config, Error, Reply};
+use std::mem;
+use std::sync::Mutex;
+
+pub const MAX_POOL_CONNECTIONS: usize = 16;
+
+struct State {
+    idle: Vec<Client>,
+    live: usize,
+    closed: bool,
+}
+
+/// A lazy, bounded pool. Acquisition never waits for a slot: the caller handles
+/// PoolExhausted as backpressure. A reserved slot includes an in-progress dial.
+/// The mutex is not held across socket I/O.
+pub struct Pool {
+    config: Config,
+    capacity: usize,
+    state: Mutex<State>,
+}
+
+impl Pool {
+    pub fn new(config: Config, capacity: usize) -> Result<Self, Error> {
+        if capacity == 0 || capacity > MAX_POOL_CONNECTIONS {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self {
+            config, capacity,
+            state: Mutex::new(State { idle: Vec::new(), live: 0, closed: false }),
+        })
+    }
+
+    pub fn acquire(&self) -> Result<Lease<'_>, Error> {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return Err(Error::Closed);
+            }
+            if let Some(client) = state.idle.pop() {
+                return Ok(Lease { pool: self, client: Some(client) });
+            }
+            if state.live >= self.capacity {
+                return Err(Error::PoolExhausted);
+            }
+            state.live += 1;
+        }
+        let client = match Client::connect(&self.config) {
+            Ok(client) => client,
+            Err(error) => {
+                self.state.lock().unwrap().live -= 1;
+                return Err(error);
+            }
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                state.live -= 1;
+                return Err(Error::Closed);
+            }
+        }
+        Ok(Lease { pool: self, client: Some(client) })
+    }
+
+    /// Reject new leases and close every idle socket. Outstanding leases can
+    /// finish their operations; their connections are dropped on return.
+    pub fn close(&self) {
+        let idle = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            let idle = mem::take(&mut state.idle);
+            state.live -= idle.len();
+            idle
+        };
+        drop(idle);
+    }
+}
+
+/// A connection slot returned automatically when the lease goes out of scope.
+pub struct Lease<'a> {
+    pool: &'a Pool,
+    client: Option<Client>,
+}
+
+impl Lease<'_> {
+    pub fn execute(&mut self, command: Command<'_>) -> Result<Reply, Error> {
+        match &mut self.client {
+            Some(client) => client.execute(command),
+            None => Err(Error::Closed),
+        }
+    }
+
+    pub fn pipeline(&mut self, commands: &[Command<'_>]) -> Result<Vec<Reply>, Error> {
+        match &mut self.client {
+            Some(client) => client.pipeline(commands),
+            None => Err(Error::Closed),
+        }
+    }
+
+    /// Mark the connection unusable, for example when the application cancels
+    /// a sequence of operations. The slot is released on drop.
+    pub fn discard(&mut self) {
+        if let Some(client) = &mut self.client {
+            client.close();
+        }
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            {
+                let mut state = self.pool.state.lock().unwrap();
+                if !state.closed && client.is_open() {
+                    state.idle.push(client);
+                    return;
+                }
+                state.live -= 1;
+            }
+            drop(client);
+        }
+    }
+}

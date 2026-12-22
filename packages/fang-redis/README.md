@@ -1,11 +1,39 @@
 # Fang Redis-compatible client
 
-This independent experimental Rattle module implements bounded RESP2 framing for Redis and Valkey. It has no Fang core dependency and does not change framework defaults. Its own version is 0.1.0 and it uses the official Rattle prebuilt compiler at `3237c1496bb7566637d2bacf51c67d8c984d4e56` with Bazel 9.3.1. It is not a published registry package.
+An experimental, independently versioned optional client module for Redis or Valkey. The client can be used without Fang; the root framework has no dependency on it. It is not a published registry package.
 
-The codec accepts RESP2 simple strings, error lines, signed integers, binary bulk strings, arrays, null bulk strings and null arrays. Limits: 1 MiB per frame (including framing), 1,000,000 bytes per bulk value, 1,024 bytes per line, 1,024 total values per frame and 16 nested array levels. It rejects trailing bytes and unsupported reply kinds. Error text is discarded rather than logged, and command arguments are encoded as length-prefixed bulk strings. No TLS or network client is claimed at this stage.
+- Version: 0.1.0.
+- Rattle: official prebuilt compiler at `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1.
+- The package uses only the pinned standard library. It does not import a Fang API and targets the same toolchain as Fang 0.1.0. There are no foreign calls or external driver dependencies.
 
-Protocol references: [Redis RESP specification](https://redis.io/docs/latest/develop/reference/protocol-spec/) and [Valkey RESP specification](https://valkey.io/topics/protocol/). No driver implementation is reused.
+A consumer adds `bazel_dep(name = "fang_redis", version = "0.1.0")` and a local path override to this package's checkout. It must also pin Rattle at the commit above, select the official prebuilt compiler and build with proofs enabled. Use `@fang_redis//:fang_redis` as a dependency in its Rattle build rule. No registry installation or production readiness is claimed.
 
-## Verification
+## Blocking application API
 
-The hosted package workflow builds and tests the codec using the pinned proof-enabled Rattle configuration. Rust dialect checks memory safety; they do not prove the full wire protocol or absence of allocation failure. The project is experimental and unaudited.
+Create a `Config` from a numeric loopback socket address and an operation timeout in (0, 60 seconds]. Use `Config::with_credentials(Credentials::new(user, password)?)` for ACL authentication or `Credentials::password` for the default user. Credentials are byte strings of at most 1,024 bytes each. No credentials or raw server-error message are formatted by the driver.
+
+The `Client::connect(&config)` call establishes a TCP connection, optionally authenticates and requires explicit `HELLO 2` protocol confirmation. The client supports RESP2 only; RESP3 is not silently selected or accepted. A single client exclusively owns its socket. `execute(Command::Get(key))` returns the typed `Reply` value, e.g. a null or non-null bulk string. Commands support ping, get/set/set with expiry, delete, exists, increment, hash get/set/delete/get-all, expiry, TTL and persist. Command arguments are binary-safe and length-prefixed. The raw `encode_command` codec is separate from network execution; the client restricts its commands to one-reply RESP2 operations. Pub/sub, transaction mode, cluster redirects, database selection, scripts and arbitrary administrative commands are not supported.
+
+Use `Pool::new(config, capacity)` with a capacity of 1–16 and `pool.acquire()` for shared application state. Its returned lease can execute or pipeline commands; dropping a lease returns healthy sockets or releases the slot. An exhausted pool returns `Error::PoolExhausted` rather than waiting behind another handler. The pool does not hold a lock across network I/O. Failed/explicitly discarded sockets are not returned. New acquisition may establish a replacement socket; no command is ever silently retried. Call `pool.close()` to reject new acquisitions and close idle sockets. Existing leases can complete and close when returned.
+
+A Fang handler can own an application-held pool and acquire a lease before a synchronous cache operation. Map pool exhaustion/unavailable transport to an application service-unavailable policy without exposing data or error details. A Redis miss is a null bulk reply, not transport failure. This API occupies a worker while it waits: it is not async, and an arbitrary Fang handler is not automatically cancellable. Integration test code lives in [tests/backend.rt](tests/backend.rt), using a hosted test service and a single-slot pool.
+
+## Bounds and failures
+
+- A single reply uses at most 1 MiB of wire bytes (including framing), with 1,000,000 bytes per bulk value, 1,024 bytes per line, 1,024 total values and 16 nested array levels. The parser rejects malformed, truncated, unsupported or oversized frames. The public `decode` function also rejects trailing bytes.
+- A pipeline contains at most 32 commands, at most 1 MiB of outgoing encoded bytes and at most 4 MiB of total reply frame bytes, with the single-reply bounds applying independently. Returns replies in request order, including redacted `Reply::ServerError` slots. A regular `execute` maps server error to `Error::Server`.
+- One connect/auth/hello deadline and one deadline per execute/pipeline cover all socket reads and writes. The driver uses a bounded 8 KiB read-ahead buffer and adjusts socket timeouts to remain within the operation's monotonic clock budget; scheduler/kernel timing can overrun a deadline. An application cannot preempt arbitrary driver blocking before that deadline. Incoming allocations are bounded by byte/item limits, not a hard process RSS ceiling.
+- On protocol error, timeout, malformed/oversized reply or transport failure the socket becomes unusable and closes. No partial pipeline result is returned. A write may have reached the server even when the response is unavailable; never automatically retry non-idempotent operations.
+- A complete server error does not poison the connection; invalid local input is rejected before sending. Pool reuse does not prove a remote socket is still alive: a later command may fail, and the next lease can reconnect. No command execution is repeated automatically.
+
+## Network and trust
+
+Plain TCP is restricted to numeric loopback addresses. Native TLS is not implemented: the pinned standard library supplies TCP and timeouts but not an authenticated TLS transport. A separately managed local proxy can forward to a remote TLS endpoint only if it verifies the remote server identity, trust chain and certificate validity, refuses insecure fallback, and confines the local cleartext listener to a trusted host/process boundary. The proxy is not bundled, configured or verified by this driver. Do not send credentials to an untrusted listener; a loopback address is not proof of peer identity. Do not expose Redis/Valkey directly to the Internet. This package does not implement mutual TLS, failover, credential zeroization or automatic retries.
+
+Protocol sources: [Redis RESP specification](https://redis.io/docs/latest/develop/reference/protocol-spec/), [Valkey RESP specification](https://valkey.io/topics/protocol/), [Redis HELLO](https://redis.io/docs/latest/commands/hello/), and [Valkey HELLO](https://valkey.io/commands/hello/). No existing driver implementation is reused.
+
+## Hosted verification
+
+The independent workflow builds with the exact compiler pin and default proof-enabled configuration. It runs codec tests, loopback malformed/fragmented/timeout fault tests, and separate Redis 7.2.17 and Valkey 8.0.14 integration jobs using architecture-specific image digests. The backend tests include password rejection, binary round-trips, hash and expiration behavior, pipeline ordering, pool exhaustion, disconnect and new acquisition. The root framework's own workflows do not rely on either backend.
+
+The Rust dialect's proof checking addresses language memory safety rather than establishing a functional theorem for the protocol or absence of allocation/panic/clock failures. The tests exercise wire boundaries but do not constitute an independent security audit. Direct authenticated TLS and broader protocol versions remain outside this implementation.

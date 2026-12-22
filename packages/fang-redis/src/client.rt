@@ -1,0 +1,339 @@
+#![dialect(Rust)]
+
+use crate::resp::{append_command, read_reply_bounded, Error, Reply, Source, MAX_FRAME_BYTES, MAX_PIPELINE};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+pub const MAX_PIPELINE_REPLY_BYTES: usize = 4 * MAX_FRAME_BYTES;
+pub const MAX_CREDENTIAL_BYTES: usize = 1024;
+const BUFFER_BYTES: usize = 8192;
+const MAX_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Credentials are never formatted or included in driver errors.
+pub struct Credentials {
+    user: Vec<u8>,
+    password: Vec<u8>,
+}
+
+impl Credentials {
+    pub fn new(user: &[u8], password: &[u8]) -> Result<Self, Error> {
+        if user.is_empty() || password.is_empty()
+            || user.len() > MAX_CREDENTIAL_BYTES || password.len() > MAX_CREDENTIAL_BYTES {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self { user: user.to_vec(), password: password.to_vec() })
+    }
+
+    pub fn password(password: &[u8]) -> Result<Self, Error> {
+        Self::new(b"default", password)
+    }
+}
+
+/// A numeric loopback endpoint and a bounded connect/operation timeout.
+/// Use a separately configured authenticated TLS proxy on loopback for remote services.
+pub struct Config {
+    address: SocketAddr,
+    timeout: Duration,
+    credentials: Option<Credentials>,
+}
+
+impl Config {
+    pub fn new(address: SocketAddr, timeout: Duration) -> Result<Self, Error> {
+        if !address.ip().is_loopback() {
+            return Err(Error::UnsupportedEndpoint);
+        }
+        if address.port() == 0 || timeout == Duration::ZERO || timeout > MAX_TIMEOUT {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self { address, timeout, credentials: None })
+    }
+
+    pub fn with_credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+}
+
+/// These commands each have exactly one RESP2 reply. Pub/sub, transaction mode,
+/// protocol changes and administrative commands are not exposed by the client.
+pub enum Command<'a> {
+    Ping,
+    Get(&'a [u8]),
+    Set(&'a [u8], &'a [u8]),
+    SetEx(&'a [u8], &'a [u8], u32),
+    Del(&'a [u8]),
+    Exists(&'a [u8]),
+    Incr(&'a [u8]),
+    HGet(&'a [u8], &'a [u8]),
+    HSet(&'a [u8], &'a [u8], &'a [u8]),
+    HDel(&'a [u8], &'a [u8]),
+    HGetAll(&'a [u8]),
+    Expire(&'a [u8], u32),
+    PExpire(&'a [u8], u32),
+    Ttl(&'a [u8]),
+    PTtl(&'a [u8]),
+    Persist(&'a [u8]),
+}
+
+impl Command<'_> {
+    fn append(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        match self {
+            Command::Ping => append_command(out, &[b"PING"]),
+            Command::Get(key) => append_command(out, &[b"GET", key]),
+            Command::Set(key, value) => append_command(out, &[b"SET", key, value]),
+            Command::SetEx(key, value, seconds) => {
+                if *seconds == 0 {
+                    return Err(Error::InvalidInput);
+                }
+                let duration = seconds.to_string();
+                append_command(out, &[b"SET", key, value, b"EX", duration.as_bytes()])
+            }
+            Command::Del(key) => append_command(out, &[b"DEL", key]),
+            Command::Exists(key) => append_command(out, &[b"EXISTS", key]),
+            Command::Incr(key) => append_command(out, &[b"INCR", key]),
+            Command::HGet(key, field) => append_command(out, &[b"HGET", key, field]),
+            Command::HSet(key, field, value) => append_command(out, &[b"HSET", key, field, value]),
+            Command::HDel(key, field) => append_command(out, &[b"HDEL", key, field]),
+            Command::HGetAll(key) => append_command(out, &[b"HGETALL", key]),
+            Command::Expire(key, seconds) => {
+                let duration = seconds.to_string();
+                append_command(out, &[b"EXPIRE", key, duration.as_bytes()])
+            }
+            Command::PExpire(key, millis) => {
+                let duration = millis.to_string();
+                append_command(out, &[b"PEXPIRE", key, duration.as_bytes()])
+            }
+            Command::Ttl(key) => append_command(out, &[b"TTL", key]),
+            Command::PTtl(key) => append_command(out, &[b"PTTL", key]),
+            Command::Persist(key) => append_command(out, &[b"PERSIST", key]),
+        }
+    }
+}
+
+fn io_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
+        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof | io::ErrorKind::NotConnected => Error::Disconnected,
+        _ => Error::Transport,
+    }
+}
+
+fn deadline(timeout: Duration) -> Result<Instant, Error> {
+    Instant::try_now().map_err(io_error)?.checked_add(timeout).ok_or(Error::InvalidInput)
+}
+
+fn remaining(until: Instant) -> Result<Duration, Error> {
+    let now = Instant::try_now().map_err(io_error)?;
+    let left = until.saturating_duration_since(now);
+    if left == Duration::ZERO {
+        return Err(Error::Timeout);
+    }
+    Ok(left)
+}
+
+struct Wire {
+    stream: TcpStream,
+    buffer: [u8; BUFFER_BYTES],
+    start: usize,
+    end: usize,
+    until: Instant,
+}
+
+impl Wire {
+    fn send(&mut self, data: &[u8]) -> Result<(), Error> {
+        let mut sent = 0;
+        while sent < data.len() {
+            self.stream.set_write_timeout(Some(remaining(self.until)?)).map_err(io_error)?;
+            let n = self.stream.write(&data[sent..]).map_err(io_error)?;
+            if n == 0 || n > data.len() - sent {
+                return Err(Error::Disconnected);
+            }
+            sent += n;
+        }
+        remaining(self.until)?;
+        Ok(())
+    }
+
+    fn reply(&mut self, limit: usize) -> Result<(Reply, usize), Error> {
+        let response = read_reply_bounded(self, limit)?;
+        remaining(self.until)?;
+        Ok(response)
+    }
+
+    fn boundary(&self) -> Result<(), Error> {
+        if self.start != self.end {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+}
+
+impl Source for Wire {
+    fn take(&mut self, out: &mut [u8]) -> Result<(), Error> {
+        let mut written = 0;
+        while written < out.len() {
+            if self.start == self.end {
+                self.stream.set_read_timeout(Some(remaining(self.until)?)).map_err(io_error)?;
+                self.end = self.stream.read(&mut self.buffer).map_err(io_error)?;
+                self.start = 0;
+                if self.end == 0 {
+                    return Err(Error::Disconnected);
+                }
+                if self.end > self.buffer.len() {
+                    return Err(Error::Protocol);
+                }
+            }
+            let count = (out.len() - written).min(self.end - self.start);
+            out[written..written + count].copy_from_slice(&self.buffer[self.start..self.start + count]);
+            written += count;
+            self.start += count;
+        }
+        Ok(())
+    }
+}
+
+fn check_hello(reply: Reply) -> Result<(), Error> {
+    let items = match reply {
+        Reply::Array(Some(items)) => items,
+        _ => return Err(Error::Protocol),
+    };
+    if items.len() % 2 != 0 {
+        return Err(Error::Protocol);
+    }
+    let mut found = false;
+    let mut index = 0;
+    while index < items.len() {
+        if let Reply::Bulk(Some(key)) = &items[index] {
+            if key.as_slice() == b"proto" {
+                if found || !matches!(&items[index + 1], Reply::Integer(2)) {
+                    return Err(Error::Protocol);
+                }
+                found = true;
+            }
+        }
+        index += 2;
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(Error::Protocol)
+    }
+}
+
+/// A synchronous client with exclusive access to one RESP2 connection.
+pub struct Client {
+    wire: Option<Wire>,
+    timeout: Duration,
+}
+
+impl Client {
+    /// Connect, authenticate if requested, and require explicit HELLO 2 confirmation.
+    /// No credentials or commands are automatically retried.
+    pub fn connect(config: &Config) -> Result<Self, Error> {
+        let until = deadline(config.timeout)?;
+        let stream = TcpStream::connect_timeout(&config.address, remaining(until)?).map_err(io_error)?;
+        stream.set_nodelay(true).map_err(io_error)?;
+        let mut wire = Wire { stream, buffer: [0; BUFFER_BYTES], start: 0, end: 0, until };
+        if let Some(credentials) = &config.credentials {
+            let mut auth = Vec::new();
+            append_command(&mut auth, &[b"AUTH", &credentials.user, &credentials.password])?;
+            wire.send(&auth)?;
+            let (reply, _) = wire.reply(MAX_FRAME_BYTES)?;
+            match reply {
+                Reply::Simple(value) if value.as_slice() == b"OK" => (),
+                _ => return Err(Error::Authentication),
+            }
+            wire.boundary()?;
+        }
+        wire.send(b"*2\r\n$5\r\nHELLO\r\n$1\r\n2\r\n")?;
+        let (reply, _) = wire.reply(MAX_FRAME_BYTES)?;
+        check_hello(reply)?;
+        wire.boundary()?;
+        Ok(Self { wire: Some(wire), timeout: config.timeout })
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.wire.is_some()
+    }
+
+    pub fn close(&mut self) {
+        self.wire = None;
+    }
+
+    /// Server errors are returned as redacted Error::Server. The transport remains
+    /// usable after a complete server-error reply. Transport/framing errors close it.
+    pub fn execute(&mut self, command: Command<'_>) -> Result<Reply, Error> {
+        let mut out = Vec::new();
+        command.append(&mut out)?;
+        let mut replies = self.exchange(&out, 1)?;
+        match replies.pop() {
+            Some(Reply::ServerError) => Err(Error::Server),
+            Some(reply) => Ok(reply),
+            None => Err(Error::Protocol),
+        }
+    }
+
+    /// At most 32 commands, one MiB of outgoing frames, and four MiB of incoming
+    /// frame bytes. Results preserve order, including redacted ServerError slots.
+    /// On an I/O/protocol failure no partial result is returned: commands may
+    /// already have taken effect. The connection is closed, never retried.
+    pub fn pipeline(&mut self, commands: &[Command<'_>]) -> Result<Vec<Reply>, Error> {
+        if commands.is_empty() || commands.len() > MAX_PIPELINE {
+            return Err(Error::InvalidInput);
+        }
+        let mut out = Vec::new();
+        for command in commands {
+            command.append(&mut out)?;
+        }
+        self.exchange(&out, commands.len())
+    }
+
+    fn exchange(&mut self, out: &[u8], count: usize) -> Result<Vec<Reply>, Error> {
+        let result = match &mut self.wire {
+            Some(wire) => exchange_wire(wire, self.timeout, out, count),
+            None => return Err(Error::Closed),
+        };
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+}
+
+fn exchange_wire(wire: &mut Wire, timeout: Duration, out: &[u8], count: usize) -> Result<Vec<Reply>, Error> {
+    wire.until = deadline(timeout)?;
+    wire.send(out)?;
+    let mut replies = Vec::new();
+    let mut budget = MAX_PIPELINE_REPLY_BYTES;
+    for _ in 0..count {
+        let (reply, used) = wire.reply(MAX_FRAME_BYTES.min(budget))?;
+        budget -= used;
+        replies.push(reply);
+    }
+    wire.boundary()?;
+    Ok(replies)
+}
+
+#[test]
+fn hello_requires_resp2() {
+    assert!(check_hello(crate::decode(b"*4\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:2\r\n").unwrap()).is_ok());
+    assert!(check_hello(crate::decode(b"*2\r\n$5\r\nproto\r\n:3\r\n").unwrap()).is_err());
+    assert!(check_hello(crate::decode(b"*4\r\n$5\r\nproto\r\n:2\r\n$5\r\nproto\r\n:2\r\n").unwrap()).is_err());
+}
+
+#[test]
+fn command_encoding_and_endpoint_policy() {
+    let mut data = Vec::new();
+    Command::SetEx(b"key", b"\x00\xff", 2).append(&mut data).unwrap();
+    assert_eq!(data.as_slice(), b"*5\r\n$3\r\nSET\r\n$3\r\nkey\r\n$2\r\n\x00\xff\r\n$2\r\nEX\r\n$1\r\n2\r\n");
+    assert!(Command::SetEx(b"x", b"y", 0).append(&mut Vec::new()).is_err());
+    let remote: SocketAddr = "192.0.2.1:6379".parse().unwrap();
+    let local: SocketAddr = "127.0.0.1:6379".parse().unwrap();
+    assert!(matches!(Config::new(remote, Duration::from_secs(1)), Err(Error::UnsupportedEndpoint)));
+    assert!(Config::new(local, Duration::ZERO).is_err());
+    assert!(Config::new(local, Duration::from_secs(61)).is_err());
+    assert!(Config::new(local, Duration::from_secs(1)).is_ok());
+    assert!(Credentials::password(b"").is_err());
+}

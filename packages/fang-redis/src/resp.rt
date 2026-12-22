@@ -148,7 +148,14 @@ impl<S: Source> Decoder<'_, S> {
 }
 
 pub(crate) fn read_reply<S: Source>(source: &mut S) -> Result<Reply, Error> {
-    Decoder { source, bytes: MAX_FRAME_BYTES, items: MAX_ARRAY_ITEMS }.value(0)
+    Ok(read_reply_bounded(source, MAX_FRAME_BYTES)?.0)
+}
+
+pub(crate) fn read_reply_bounded<S: Source>(source: &mut S, limit: usize) -> Result<(Reply, usize), Error> {
+    let limit = limit.min(MAX_FRAME_BYTES);
+    let mut decoder = Decoder { source, bytes: limit, items: MAX_ARRAY_ITEMS };
+    let value = decoder.value(0)?;
+    Ok((value, limit - decoder.bytes))
 }
 
 /// Decode exactly one bounded frame. A trailing byte is a protocol error.

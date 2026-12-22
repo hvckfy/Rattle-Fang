@@ -30,7 +30,26 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  protocol:
+  verify:
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - job: Protocol and transport faults
+            backend: ''
+          - job: Redis 7.2.17 integration
+            backend: redis
+            image: redis:7.2.17@sha256:70495fcf41867aac86f3291f285b63e2e064df6765d4311cde25c8c676067412
+            server: redis-server
+            cli: redis-cli
+            version: 7.2.17
+          - job: Valkey 8.0.14 integration
+            backend: valkey
+            image: valkey/valkey:8.0.14-alpine3.25@sha256:9f26ddc0f01ea273e81b61eaa028777ba2f937db1404338f27530f329ace5036
+            server: valkey-server
+            cli: valkey-cli
+            version: 8.0.14
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -54,9 +73,47 @@ jobs:
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Build and verify independent package
+        if: matrix.backend == ''
         working-directory: packages/fang-redis
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_redis
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:resp_test
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fault_integration
+          timeout 30s bazel-bin/fault_integration
+      - name: Build service integration executable
+        if: matrix.backend != ''
+        working-directory: packages/fang-redis
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:backend_integration
+      - name: Verify against isolated pinned backend
+        if: matrix.backend != ''
+        working-directory: packages/fang-redis
+        env:
+          IMAGE: ${{ matrix.image }}
+          SERVER: ${{ matrix.server }}
+          CLI: ${{ matrix.cli }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          docker pull "$IMAGE"
+          test "$(docker image inspect --format='{{.Architecture}}' "$IMAGE")" = amd64
+          docker image inspect --format='{{.RepoDigests}}' "$IMAGE"
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          export FANG_REDIS_TEST_PASSWORD="$password"
+          trap 'docker rm -f fang-redis-fixture >/dev/null 2>&1 || true' EXIT
+          docker run --detach --rm --name fang-redis-fixture --memory=128m --pids-limit=64 \
+            --publish 127.0.0.1:16379:6379 "$IMAGE" "$SERVER" --save "" --appendonly no --requirepass "$password"
+          for attempt in $(seq 1 30); do
+            if timeout 3s docker exec -e REDISCLI_AUTH="$password" fang-redis-fixture "$CLI" ping 2>/dev/null | grep -Fxq PONG; then
+              break
+            fi
+            sleep 1
+          done
+          timeout 3s docker exec -e REDISCLI_AUTH="$password" fang-redis-fixture "$CLI" ping | grep -Fx PONG
+          docker exec fang-redis-fixture "$SERVER" --version | tee backend-version.log
+          grep -F "v=$VERSION " backend-version.log
+          timeout 45s bazel-bin/backend_integration

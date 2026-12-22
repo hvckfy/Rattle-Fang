@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "fang_redis",
@@ -7,3 +7,17 @@ rattle_library(
 )
 
 rattle_test(name = "resp_test", crate = ":fang_redis")
+
+rattle_binary(
+    name = "backend_integration",
+    root = "tests/backend.rt",
+    srcs = ["tests/backend.rt"],
+    deps = [":fang_redis", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "fault_integration",
+    root = "tests/faults.rt",
+    srcs = ["tests/faults.rt"],
+    deps = [":fang_redis", "@rattle//library/std"],
+)
