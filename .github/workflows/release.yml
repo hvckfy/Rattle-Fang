@@ -147,8 +147,9 @@ jobs:
           test -x bazel-bin/consumer
           bazel test "${options[@]}" --test_output=errors //:routing_loopback_test //:group_example_test //:health_example_test //:form_example_test //:cookie_example_test //:standalone_server_test //:context_loopback_test //:context_panic_test
           bazel test "${options[@]}" --test_output=errors //:app_loopback_test //:nosniff_example_test //:cors_example_test //:referrer_policy_example_test //:trusted_proxy_example_test //:large_body_example_test //:in_process_test //:query_integer_example_test //:attachment_example_test //:upload_example_test //:sse_example_test //:label_preview_test //:record_example_test //:request_id_example_test //:rest_example_test
-          bazel build "${options[@]}" //:app_example //:app_concurrent_example
+          bazel build "${options[@]}" //:app_example //:app_concurrent_example //:body_budget_fixture
           timeout 20s python3 -I check-app-example.py
+          timeout 60s python3 -I check-body-budget.py
 
   publish:
     needs: [package, reproduce]

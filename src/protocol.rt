@@ -872,6 +872,8 @@ pub(super) enum Progress {
     Reject(bool),
     TooLarge(bool),
     Unsupported(bool),
+    /// The body does not fit into the budget that all connections share.
+    Busy(bool),
 }
 
 pub(super) struct Head {
