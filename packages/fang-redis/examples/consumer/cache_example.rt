@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, Request, RequestValues, Response, Status};
+use fang_redis::{Command, Config, Credentials, Pool, Reply};
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn main() -> io::Result<()> {
+    let address: SocketAddr = "127.0.0.1:16379".parse().unwrap();
+    let password = std::env::var_bytes(b"FANG_REDIS_TEST_PASSWORD").expect("missing fixture password");
+    let config = Config::new(address, Duration::from_secs(3)).unwrap()
+        .with_credentials(Credentials::password(password).unwrap());
+    let pool = Pool::new(config, 2).unwrap();
+    {
+        let mut lease = pool.acquire().unwrap();
+        assert!(matches!(lease.execute(Command::Set(b"fang-cache-example", b"cached")),
+            Ok(Reply::Simple(bytes)) if bytes.as_slice() == b"OK"));
+    }
+
+    let mut app = App::new();
+    app.get(b"/cache", move |_: &Request, _: &mut RequestValues| {
+        let mut lease = pool.acquire().map_err(|_| ApplicationError::ServiceUnavailable)?;
+        match lease.execute(Command::Get(b"fang-cache-example")) {
+            Ok(Reply::Bulk(Some(body))) => Response::new(Status::Ok, body).ok_or(ApplicationError::Internal),
+            Ok(Reply::Bulk(None)) => Err(ApplicationError::NotFound),
+            _ => Err(ApplicationError::ServiceUnavailable),
+        }
+    })?;
+    let router = app.into_router()?;
+    let response = exchange(&router, b"GET /cache HTTP/1.1\r\nHost:x\r\n\r\n").unwrap();
+    assert_eq!(response.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\ncached");
+    println!("Fang cache consumer passed");
+    Ok(())
+}

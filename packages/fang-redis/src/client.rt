@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 pub const MAX_PIPELINE_REPLY_BYTES: usize = 4 * MAX_FRAME_BYTES;
 pub const MAX_CREDENTIAL_BYTES: usize = 1024;
 const BUFFER_BYTES: usize = 8192;
-const MAX_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_TIMEOUT_SECONDS: u64 = 60;
 
 /// Credentials are never formatted or included in driver errors.
 pub struct Credentials {
@@ -30,12 +30,74 @@ impl Credentials {
     }
 }
 
-/// A numeric loopback endpoint and a bounded connect/operation timeout.
-/// Use a separately configured authenticated TLS proxy on loopback for remote services.
-pub struct Config {
-    address: SocketAddr,
+/// Session settings shared by local and explicitly supplied transports.
+pub struct SessionOptions {
     timeout: Duration,
     credentials: Option<Credentials>,
+}
+
+impl SessionOptions {
+    pub fn new(timeout: Duration) -> Result<Self, Error> {
+        if timeout == Duration::ZERO || timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self { timeout, credentials: None })
+    }
+
+    pub fn with_credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+}
+
+/// A caller-supplied transport must enforce each nonzero remaining timeout and
+/// return 0 only for EOF/closed transport. It must not replay writes. The driver
+/// owns it exclusively and drops it on errors; the caller is responsible for
+/// establishing and authenticating the remote connection before exposing it.
+pub trait Transport: Send {
+    fn read_with_timeout(&mut self, out: &mut [u8], timeout: Duration) -> Result<usize, Error>;
+    fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize, Error>;
+}
+
+/// A connector returns a newly established transport within the given time.
+/// Implementations decide the transport trust boundary and may not replay
+/// application commands. No data has been sent yet by Fang Redis.
+pub trait Connector<T: Transport>: Send + Sync {
+    fn open(&self, timeout: Duration) -> Result<T, Error>;
+}
+
+/// The default transport is intentionally constructible only through a local
+/// connector. A separately reviewed TLS adapter can implement the public traits.
+pub struct LocalTransport(TcpStream);
+
+pub struct LocalConnector {
+    address: SocketAddr,
+}
+
+impl Transport for LocalTransport {
+    fn read_with_timeout(&mut self, out: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+        self.0.set_read_timeout(Some(timeout)).map_err(io_error)?;
+        self.0.read(out).map_err(io_error)
+    }
+
+    fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize, Error> {
+        self.0.set_write_timeout(Some(timeout)).map_err(io_error)?;
+        self.0.write(bytes).map_err(io_error)
+    }
+}
+
+impl Connector<LocalTransport> for LocalConnector {
+    fn open(&self, timeout: Duration) -> Result<LocalTransport, Error> {
+        let stream = TcpStream::connect_timeout(&self.address, timeout).map_err(io_error)?;
+        stream.set_nodelay(true).map_err(io_error)?;
+        Ok(LocalTransport(stream))
+    }
+}
+
+/// A numeric loopback endpoint and a bounded connect/operation timeout.
+pub struct Config {
+    pub(crate) connector: LocalConnector,
+    pub(crate) options: SessionOptions,
 }
 
 impl Config {
@@ -43,14 +105,14 @@ impl Config {
         if !address.ip().is_loopback() {
             return Err(Error::UnsupportedEndpoint);
         }
-        if address.port() == 0 || timeout == Duration::ZERO || timeout > MAX_TIMEOUT {
+        if address.port() == 0 {
             return Err(Error::InvalidInput);
         }
-        Ok(Self { address, timeout, credentials: None })
+        Ok(Self { connector: LocalConnector { address }, options: SessionOptions::new(timeout)? })
     }
 
     pub fn with_credentials(mut self, credentials: Credentials) -> Self {
-        self.credentials = Some(credentials);
+        self.options.credentials = Some(credentials);
         self
     }
 }
@@ -133,20 +195,20 @@ fn remaining(until: Instant) -> Result<Duration, Error> {
     Ok(left)
 }
 
-struct Wire {
-    stream: TcpStream,
+struct Wire<T: Transport> {
+    stream: T,
     buffer: [u8; BUFFER_BYTES],
     start: usize,
     end: usize,
     until: Instant,
 }
 
-impl Wire {
+impl<T: Transport> Wire<T> {
     fn send(&mut self, data: &[u8]) -> Result<(), Error> {
         let mut sent = 0;
         while sent < data.len() {
-            self.stream.set_write_timeout(Some(remaining(self.until)?)).map_err(io_error)?;
-            let n = self.stream.write(&data[sent..]).map_err(io_error)?;
+            let timeout = remaining(self.until)?;
+            let n = self.stream.write_with_timeout(&data[sent..], timeout)?;
             if n == 0 || n > data.len() - sent {
                 return Err(Error::Disconnected);
             }
@@ -170,13 +232,13 @@ impl Wire {
     }
 }
 
-impl Source for Wire {
+impl<T: Transport> Source for Wire<T> {
     fn take(&mut self, out: &mut [u8]) -> Result<(), Error> {
         let mut written = 0;
         while written < out.len() {
             if self.start == self.end {
-                self.stream.set_read_timeout(Some(remaining(self.until)?)).map_err(io_error)?;
-                self.end = self.stream.read(&mut self.buffer).map_err(io_error)?;
+                let timeout = remaining(self.until)?;
+                self.end = self.stream.read_with_timeout(&mut self.buffer, timeout)?;
                 self.start = 0;
                 if self.end == 0 {
                     return Err(Error::Disconnected);
@@ -223,20 +285,29 @@ fn check_hello(reply: Reply) -> Result<(), Error> {
 }
 
 /// A synchronous client with exclusive access to one RESP2 connection.
-pub struct Client {
-    wire: Option<Wire>,
+pub struct Connection<T: Transport> {
+    wire: Option<Wire<T>>,
     timeout: Duration,
 }
 
-impl Client {
-    /// Connect, authenticate if requested, and require explicit HELLO 2 confirmation.
-    /// No credentials or commands are automatically retried.
+/// Default local-only connection.
+pub type Client = Connection<LocalTransport>;
+
+impl Connection<LocalTransport> {
     pub fn connect(config: &Config) -> Result<Self, Error> {
-        let until = deadline(config.timeout)?;
-        let stream = TcpStream::connect_timeout(&config.address, remaining(until)?).map_err(io_error)?;
-        stream.set_nodelay(true).map_err(io_error)?;
+        Self::connect_via(&config.connector, &config.options)
+    }
+}
+
+impl<T: Transport> Connection<T> {
+    /// Establish the supplied transport, authenticate if requested and require
+    /// explicit HELLO 2. A single deadline includes connection establishment.
+    /// No credentials or commands are automatically retried.
+    pub fn connect_via<C: Connector<T>>(connector: &C, options: &SessionOptions) -> Result<Self, Error> {
+        let until = deadline(options.timeout)?;
+        let stream = connector.open(remaining(until)?)?;
         let mut wire = Wire { stream, buffer: [0; BUFFER_BYTES], start: 0, end: 0, until };
-        if let Some(credentials) = &config.credentials {
+        if let Some(credentials) = &options.credentials {
             let mut auth = Vec::new();
             append_command(&mut auth, &[b"AUTH", &credentials.user, &credentials.password])?;
             wire.send(&auth)?;
@@ -251,7 +322,7 @@ impl Client {
         let (reply, _) = wire.reply(MAX_FRAME_BYTES)?;
         check_hello(reply)?;
         wire.boundary()?;
-        Ok(Self { wire: Some(wire), timeout: config.timeout })
+        Ok(Self { wire: Some(wire), timeout: options.timeout })
     }
 
     pub fn is_open(&self) -> bool {
@@ -302,7 +373,7 @@ impl Client {
     }
 }
 
-fn exchange_wire(wire: &mut Wire, timeout: Duration, out: &[u8], count: usize) -> Result<Vec<Reply>, Error> {
+fn exchange_wire<T: Transport>(wire: &mut Wire<T>, timeout: Duration, out: &[u8], count: usize) -> Result<Vec<Reply>, Error> {
     wire.until = deadline(timeout)?;
     wire.send(out)?;
     let mut replies = Vec::new();

@@ -114,12 +114,13 @@ fn main() {
     {
         let mut lease = pool.acquire().unwrap();
         kill_normal_clients(address, password);
-        assert!(lease.execute(Command::Ping).is_err());
+        assert!(lease.execute(Command::Incr(b"counter")).is_err());
         assert!(matches!(lease.execute(Command::Ping), Err(Error::Closed)));
     }
     {
         let mut lease = pool.acquire().unwrap();
         simple(lease.execute(Command::Ping).unwrap(), b"PONG");
+        bulk(lease.execute(Command::Get(b"counter")).unwrap(), b"5");
         lease.discard();
         assert!(matches!(lease.execute(Command::Ping), Err(Error::Closed)));
     }
@@ -130,5 +131,23 @@ fn main() {
         simple(lease.execute(Command::Ping).unwrap(), b"PONG");
     }
     assert!(matches!(pool.acquire(), Err(Error::Closed)));
+    let parallel = Pool::new(config(address, password), 2).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            let mut lease = parallel.acquire().unwrap();
+            for _ in 0..8 {
+                simple(lease.execute(Command::Ping).unwrap(), b"PONG");
+            }
+        });
+        let second = scope.spawn(|| {
+            let mut lease = parallel.acquire().unwrap();
+            for _ in 0..8 {
+                simple(lease.execute(Command::Ping).unwrap(), b"PONG");
+            }
+        });
+        first.join().unwrap();
+        second.join().unwrap();
+    });
+    parallel.close();
     println!("backend integration passed");
 }
