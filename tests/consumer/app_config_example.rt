@@ -1,0 +1,139 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, BoundApp, ConcurrentConfig, ErrorHandlers, Request, RequestValues, Response,
+    ServerConfig};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const BODY_LIMIT: usize = 100000;
+const REQUESTS: usize = 3;
+
+fn length(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::text(&request.body().len().to_string())
+}
+
+/// Every server option is set on the application, and port zero selects a free port.
+fn bind() -> io::Result<BoundApp> {
+    let mut app = App::new();
+    app.post(b"/length", length)?;
+    app.configure(ServerConfig { request_body_limit: BODY_LIMIT, idle_timeout: Duration::from_millis(300),
+        ..ServerConfig::default() });
+    app.set_requests_per_connection(REQUESTS);
+    app.set_error_handlers(ErrorHandlers {
+        not_found: Some(|_, draft| draft.set_body(b"No such page\n".to_vec()).ok()),
+        ..ErrorHandlers::default()
+    });
+    app.bind("127.0.0.1:0")
+}
+
+fn connect(address: &SocketAddr) -> io::Result<TcpStream> {
+    let timeout = Duration::from_secs(5);
+    let client = TcpStream::connect_timeout(address, timeout)?;
+    client.set_read_timeout(Some(timeout))?;
+    client.set_write_timeout(Some(timeout))?;
+    Ok(client)
+}
+
+fn expect(client: &mut TcpStream, expected: &[u8]) -> io::Result<()> {
+    let mut wire = vec![0; expected.len()];
+    client.read_exact(&mut wire)?;
+    assert_eq!(wire.as_slice(), expected);
+    Ok(())
+}
+
+fn clients(address: &SocketAddr) -> io::Result<()> {
+    // The default limit would refuse this body.
+    let mut client = connect(address)?;
+    client.write_all(b"POST /length HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n")?;
+    client.write_all(&vec![b'x'; BODY_LIMIT])?;
+    expect(&mut client, b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 6\r\n\r\n100000")?;
+    client.write_all(b"GET /none HTTP/1.1\r\nHost: x\r\n\r\n")?;
+    expect(&mut client, b"HTTP/1.1 404 Not Found\r\nContent-Length: 13\r\n\r\nNo such page\n")?;
+    // The third request is the last one.
+    client.write_all(b"POST /length HTTP/1.1\r\nHost: x\r\n\r\n")?;
+    expect(&mut client, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\n\r\n0")?;
+    assert_eq!(client.read(&mut [0; 1])?, 0);
+
+    // A silent client is dropped after the configured time, not after five seconds.
+    let start = Instant::now();
+    let mut silent = connect(address)?;
+    assert_eq!(silent.read(&mut [0; 1])?, 0);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    Ok(())
+}
+
+fn serve(concurrent: bool) -> io::Result<()> {
+    let app = bind()?;
+    let address = app.local_addr()?;
+    assert!(address.port() != 0);
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let client = scope.spawn(|| {
+            let result = clients(&address);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = if concurrent {
+            app.run_concurrent(&stop, ConcurrentConfig { workers: 2, queue_capacity: 2, drain_timeout: Duration::ZERO })
+        } else {
+            app.run(&stop)
+        };
+        client.join().unwrap()?;
+        served
+    })
+}
+
+fn single_client(address: &SocketAddr) -> io::Result<()> {
+    let mut client = connect(address)?;
+    client.write_all(b"POST /length HTTP/1.1\r\nHost: x\r\n\r\n")?;
+    expect(&mut client, b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 1\r\n\r\n0")?;
+    assert_eq!(client.read(&mut [0; 1])?, 0);
+    Ok(())
+}
+
+fn one_request_per_connection() -> io::Result<()> {
+    let mut app = App::new();
+    app.post(b"/length", length)?;
+    app.set_requests_per_connection(1);
+    let app = app.bind("127.0.0.1:0")?;
+    let address = app.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let client = scope.spawn(|| {
+            let result = single_client(&address);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = app.run(&stop);
+        client.join().unwrap()?;
+        served
+    })
+}
+
+/// Bad options return an error before the address is used.
+fn check_errors() -> io::Result<()> {
+    let occupied = TcpListener::bind("127.0.0.1:0")?;
+    let address = occupied.local_addr()?;
+    for requests in [0, 101] {
+        let mut app = App::new();
+        app.set_requests_per_connection(requests);
+        assert_eq!(app.run_on(address).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+    let mut app = App::new();
+    app.configure(ServerConfig { read_timeout: Duration::ZERO, ..ServerConfig::default() });
+    let stop = AtomicBool::new(true);
+    let limits = ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO };
+    assert_eq!(app.run_concurrent_on(address, &stop, limits).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert!(matches!(App::new().bind(address), Err(error) if error.kind() == io::ErrorKind::AddrInUse));
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    serve(false)?;
+    serve(true)?;
+    one_request_per_connection()?;
+    check_errors()
+}
