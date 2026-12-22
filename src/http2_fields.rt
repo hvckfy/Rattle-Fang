@@ -266,29 +266,37 @@ pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) 
 /// Trailers remain a separate field list. Do not copy them into Request
 /// headers or allow them to change routing, authentication, framing, content
 /// semantics or conditional processing after initial metadata was validated.
+pub(super) fn valid_trailer(name: &[u8], value: &[u8]) -> bool {
+    name_valid(name) && value_valid(value) && !connection_field(name)
+        && !name.starts_with(b"if-") && !name.starts_with(b"sec-websocket-")
+        && !matches!(name, b"host" | b"content-length" | b"content-type" | b"content-encoding" | b"content-range"
+            | b"authorization" | b"proxy-authorization" | b"proxy-authenticate" | b"www-authenticate"
+            | b"cookie" | b"set-cookie" | b"te" | b"trailer" | b"range" | b"expect"
+            | b"cache-control" | b"max-forwards")
+}
+
+pub(super) fn valid_response_trailer(name: &[u8], value: &[u8]) -> bool {
+    valid_trailer(name, value) && !matches!(name, b"age" | b"allow" | b"date" | b"etag" | b"expires"
+        | b"last-modified" | b"location" | b"retry-after" | b"vary" | b"accept-ranges"
+        | b"content-disposition" | b"content-language" | b"content-location")
+}
+
 pub(super) fn trailers(fields: Vec<Header>) -> Result<Vec<Header>, Error> {
     list_limit(&fields, hpack::MAX_LIST_BYTES)?;
     for field in &fields {
-        let name = field.name.as_slice();
-        if !name_valid(name) || !value_valid(&field.value) || connection_field(name)
-            || name.starts_with(b"if-")
-            || matches!(name, b"host" | b"content-length" | b"content-type" | b"content-encoding" | b"content-range"
-                | b"authorization" | b"proxy-authorization" | b"proxy-authenticate" | b"www-authenticate"
-                | b"cookie" | b"set-cookie" | b"te" | b"trailer" | b"range" | b"expect"
-                | b"cache-control" | b"max-forwards") {
-            return Err(Error::Malformed);
-        }
+        if !valid_trailer(&field.name, &field.value) { return Err(Error::Malformed); }
     }
     Ok(fields)
 }
 
-/// Encode response trailers as a separate HPACK block; the future transport
+/// Encode response trailers as a separate HPACK block; the transport
 /// emits this block in terminal HEADERS after body DATA, subject to peer
 /// limits. It must pass the mapped response's permission; HEAD, 204, 205
 /// and 304 responses never carry trailer fields in this buffered subset.
 pub(super) fn encode_trailers(fields: Vec<Header>, peer_limit: Option<u32>, permitted: bool) -> Result<Vec<u8>, Error> {
     if !permitted { return Err(Error::Unsupported); }
     let fields = trailers(fields)?;
+    if fields.iter().any(|field| !valid_response_trailer(&field.name, &field.value)) { return Err(Error::Malformed); }
     let ceiling = peer_limit.map(|value| value as usize).unwrap_or(hpack::MAX_LIST_BYTES);
     list_limit(&fields, ceiling)?;
     hpack::encode(&fields).map_err(|_| Error::Limit)
@@ -297,13 +305,14 @@ pub(super) fn encode_trailers(fields: Vec<Header>, peer_limit: Option<u32>, perm
 pub(super) struct EncodedResponse {
     pub(super) field_block: Vec<u8>,
     pub(super) body: Vec<u8>,
+    pub(super) trailers: Option<Vec<u8>>,
     trailers_allowed: bool,
 }
 
 impl EncodedResponse {
     /// A fixed, bodyless internal rejection already encoded by the session.
     pub(super) fn fixed_internal(field_block: Vec<u8>) -> Self {
-        Self { field_block, body: Vec::new(), trailers_allowed: false }
+        Self { field_block, body: Vec::new(), trailers: None, trailers_allowed: false }
     }
 
     pub(super) fn allows_trailers(&self) -> bool { self.trailers_allowed }
@@ -356,14 +365,15 @@ fn response_fields(reason: &[u8], headers: Vec<(Vec<u8>, Vec<u8>)>, body_len: us
 /// never writes HTTP/1 status lines, and frames the returned block as HTTP/2.
 pub(super) fn response(draft: Response, method: &[u8], body_limit: usize, peer_limit: Option<u32>) -> Result<EncodedResponse, Error> {
     if body_limit == 0 || body_limit > BODY_LIMIT { return Err(Error::Limit); }
-    let Some((reason, headers, body)) = draft.into_http2_parts() else { return Err(Error::Unsupported); };
+    let Some((reason, headers, body, trailers)) = draft.into_http2_parts() else { return Err(Error::Unsupported); };
     if body.len() > body_limit { return Err(Error::Limit); }
     let is_head = method == b"HEAD";
     let fields = response_fields(reason, headers, body.len(), peer_limit)?;
     let field_block = hpack::encode(&fields).map_err(|_| Error::Limit)?;
     let trailers_allowed = !is_head && !matches!(&reason[..3], b"204" | b"205" | b"304");
+    let trailers = if trailers.is_empty() { None } else { Some(encode_trailers(trailers, peer_limit, trailers_allowed)?) };
     let body = if trailers_allowed { body } else { Vec::new() };
-    Ok(EncodedResponse { field_block, body, trailers_allowed })
+    Ok(EncodedResponse { field_block, body, trailers, trailers_allowed })
 }
 
 #[cfg(test)]

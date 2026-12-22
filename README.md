@@ -16,7 +16,7 @@ The descriptions below cover the current default branch. The published `v0.1.0` 
 - Explicit concurrent [WebSocket sessions](docs/DESIGN.md#websocket-upgrades) with bounded frames/messages, origin policy, admission and backpressure; idle sessions are parked. Selected independent Autobahn conformance checks passed.
 - Opt-in CORS, request IDs, `nosniff`, Referrer-Policy and trusted proxy client-address handling. These are not authentication, sessions or a complete security policy.
 - Separate [optional buffered HTTPS module](packages/fang-https-openssl/README.md): one HTTP/1 exchange by default, opt-in 2–100 sequential exchanges per TLS connection, credential reload and cooperative stop. Idle TLS sessions occupy caller workers. No TLS dependency is added to ordinary Fang; WSS, TLS streaming, parked TLS I/O, encrypted HTTP/2 and HTTP/3 serving remain unsupported.
-- Separate experimental cleartext HTTP/2 prior-knowledge listener with bounded buffered requests and responses, pending exact hosted transport verification. It does not negotiate HTTP/1 Upgrade or TLS, support response trailers or gRPC, or change ordinary HTTP/1 serving. See the [transport evaluation](docs/HTTP2_EVALUATION.md).
+- Separate experimental cleartext HTTP/2 prior-knowledge listener with bounded buffered requests and responses, pending exact hosted transport verification. Its experimental buffered response trailers and cooperative callback context are pending exact hosted verification. It does not negotiate HTTP/1 Upgrade or TLS, implement gRPC, or change ordinary HTTP/1 behavior. See the [transport evaluation](docs/HTTP2_EVALUATION.md).
 
 ## Optional packages and developer tools
 

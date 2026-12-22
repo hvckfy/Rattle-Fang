@@ -48,7 +48,9 @@ def literal(name_index, value, name=b""):
 
 
 def request(path, method=b"GET", length=None, expect=False):
-    block = bytes((0x82 if method == b"GET" else 0x83, 0x86))
+    block = bytes((0x82 if method == b"GET" else 0x83 if method == b"POST" else 0x02, 0x86))
+    if method not in (b"GET", b"POST"):
+        block = literal(2, method) + b"\x86"
     block += literal(4, path) + literal(1, b"localhost")
     if length is not None:
         block += literal(CONTENT_LENGTH_NAME, str(length).encode())
@@ -328,6 +330,71 @@ def drain(port, process):
         assert body == b"x" * 32768
 
 
+def trailer_fields(block):
+    assert block and block[0] == 0x20
+    pos, fields = 1, []
+    while pos < len(block):
+        # The server uses a never-indexed literal with a new name here.
+        assert block[pos] & 0xf0 == 0x10
+        index, pos = read_int(block, pos, 4)
+        assert index == 0
+        name, pos = read_string(block, pos)
+        value, pos = read_string(block, pos)
+        fields.append((name, value))
+    return fields
+
+
+def trailers(port):
+    with connect(port, initial_window=0, table_zero=True) as sock:
+        send(sock, HEADERS, END | END_HEADERS, 1, request(b"/trailer"))
+        k, f, sid, data = receive(sock)
+        assert (k, f, sid) == (HEADERS, END_HEADERS, 1)
+        assert response_status(data, True) == b"200"
+        # Stream one cannot send DATA; the zero-DATA error still completes.
+        send(sock, HEADERS, END | END_HEADERS, 3, request(b"/empty-trailer"))
+        k, f, sid, data = receive(sock)
+        assert (k, f, sid) == (HEADERS, END_HEADERS, 3)
+        assert response_status(data, True) == b"200"
+        k, f, sid, data = receive(sock)
+        assert (k, f, sid) == (HEADERS, END | END_HEADERS, 3)
+        assert trailer_fields(data) == [(b"grpc-status", b"7")]
+        send(sock, WINDOW, 0, 1, struct.pack("!I", 6))
+        assert receive(sock) == (DATA, 0, 1, b"answer")
+        k, f, sid, data = receive(sock)
+        assert (k, f, sid) == (HEADERS, END | END_HEADERS, 1)
+        assert trailer_fields(data) == [(b"x-result", b"ok")]
+        send(sock, HEADERS, END | END_HEADERS, 5, request(b"/head-trailer", b"HEAD"))
+        k, f, sid, data = receive(sock)
+        assert (k, f, sid) == (HEADERS, END | END_HEADERS, 5)
+        assert response_status(data, True) == b"200"
+
+
+def observe(port, expected):
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        with connect(port) as sock:
+            send(sock, HEADERS, END | END_HEADERS, 1, request(b"/observe"))
+            actual = collect(sock, [1])[1]["body"]
+            if actual == expected:
+                return
+        time.sleep(0.01)
+    raise AssertionError(("cooperative callback observation timeout", expected, actual))
+
+
+def cooperative_cancellation(port):
+    with connect(port) as sock:
+        send(sock, HEADERS, END | END_HEADERS, 1, request(b"/cancel"))
+        observe(port, b"1:0")
+        send(sock, RST, 0, 1, b"\x00\x00\x00\x08")
+        observe(port, b"1:1")
+        send(sock, HEADERS, END | END_HEADERS, 3, request(b"/health"))
+        assert collect(sock, [3])[3]["body"] == b"ok"
+    with connect(port) as sock:
+        send(sock, HEADERS, END | END_HEADERS, 1, request(b"/cancel"))
+        observe(port, b"2:1")
+    observe(port, b"2:2")
+
+
 def curl_probe(port):
     version = subprocess.run(["curl", "--version"], check=True, text=True, capture_output=True).stdout
     print(version, flush=True)
@@ -338,7 +405,9 @@ def curl_probe(port):
                              "--max-time", "5", "--write-out", "|%{http_version}",
                              f"http://127.0.0.1:{port}/health"], check=True, capture_output=True)
     assert result.stdout in (b"ok|2", b"ok|2.0")
-    return "verified HTTP/2"
+    trailer_result = subprocess.run(["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error", "--include", "--max-time", "5", f"http://127.0.0.1:{port}/trailer"], check=True, capture_output=True)
+    assert b"HTTP/2 200" in trailer_result.stdout and b"answer" in trailer_result.stdout and b"x-result: ok" in trailer_result.stdout
+    return "verified HTTP/2 and response trailers"
 
 
 def main(binary):
@@ -351,7 +420,7 @@ def main(binary):
         assert ready.startswith("READY "), ready
         port = int(ready.split()[1])
         for case in (health, padded_echo, slow_stream, invalid_length_isolated, expect,
-                     malformed_sequence, continuation_flood, reset_flood, timeout_isolation):
+                     malformed_sequence, continuation_flood, reset_flood, timeout_isolation, trailers, cooperative_cancellation):
             case(port)
             results[case.__name__] = "passed"
             print(case.__name__ + ": passed", flush=True)
