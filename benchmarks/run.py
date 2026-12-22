@@ -32,6 +32,8 @@ WAITING_DELAYS = (1, 20, 100)
 WAITING_WORKERS = (64, 256, 1024)
 MEMORY_WORKERS = (64, 256, 512, 768, 1024)
 MEMORY_REPETITIONS = len(MEMORY_WORKERS)
+ADAPTIVE_ARMS = ("fixed-64", "fixed-1024", "adaptive")
+ADAPTIVE_QUIET_SECONDS = 3.0
 MEMORY_QUIET_SECONDS = 1.0
 STACK_THREAD_LIMIT = 2048
 SSE_STREAMS = 64
@@ -515,6 +517,8 @@ def server_command(binary, diagnostic):
             command.append("--backlog=128")
         if "workers" in diagnostic:
             command.append(f"--workers={diagnostic['workers']}")
+        if diagnostic.get("adaptive"):
+            command.append("--adaptive")
         if "wait_ms" in diagnostic:
             command.append(f"--wait-ms={diagnostic['wait_ms']}")
     return command
@@ -561,7 +565,9 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     )
                     if report[phase]["status"] != "passed":
                         raise RuntimeError(f"{phase} workload failed")
-                    if phase == "readiness" and diagnostic and diagnostic.get("memory_profile"):
+                    if diagnostic and diagnostic.get("adaptive_profile"):
+                        report.setdefault("memory", {})[phase] = process_memory(server.pid, logs, phase)
+                    elif phase == "readiness" and diagnostic and diagnostic.get("memory_profile"):
                         report["memory"] = {"ready": process_memory(
                             server.pid, logs, "ready", repetition == 1, attribute_stacks=True)}
 
@@ -585,6 +591,21 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                         server.pid, logs, "quiet", repetition == 1, attribute_stacks=True)
                 if report["measurement"]["status"] != "passed":
                     raise RuntimeError("measured workload failed")
+                if diagnostic and diagnostic.get("adaptive_profile"):
+                    report["memory"]["after"] = process_memory(server.pid, logs, "after")
+                    report["first_peak_rss_bytes"] = report["server_peak_rss_bytes"]
+                    quiet_start = time.monotonic()
+                    time.sleep(ADAPTIVE_QUIET_SECONDS)
+                    report["quiet_elapsed_seconds"] = time.monotonic() - quiet_start
+                    report["memory"]["quiet"] = process_memory(server.pid, logs, "quiet")
+                    report["reburst"], report["reburst_cpu_percent"] = request_phase(
+                        binaries["client"], port, workload, clients, diagnostic["requests"] // clients,
+                        batch, logs, "reburst", env, server.pid, diagnostic,
+                    )
+                    report["memory"]["after_reburst"] = process_memory(server.pid, logs, "after_reburst")
+                    report["server_peak_rss_bytes"] = peak_rss(server.pid)
+                    if report["reburst"]["status"] != "passed":
+                        raise RuntimeError("reburst workload failed")
             finally:
                 # EOF requests cooperative shutdown; never leave a stuck server running.
                 stopping = time.monotonic()
@@ -642,6 +663,8 @@ def summary(report):
         return sse_summary(report)
     if report["matrix"] == "memory":
         return memory_summary(report)
+    if report["matrix"] == "adaptive":
+        return adaptive_summary(report)
 
     lines = [
         "## Fang, Gin and Axum loopback benchmark",
@@ -978,6 +1001,65 @@ def backlog_cases():
                 yield "fang", "json", 1024, "new-tcp", rep, dict(
                     variant=f"backlog-{backlog}-{requests}-{stagger}ms", requested_backlog=backlog,
                     requests=requests, stagger_ms=stagger, trace=True, sampling=True)
+
+
+def adaptive_cases():
+    """Equal fresh-process arms; a second burst starts after an identical quiet interval."""
+    for repetition in range(1, len(ADAPTIVE_ARMS) + 1):
+        first = repetition - 1
+        for delay, clients, requests in ((0, 16, LATENCY_REQUESTS), (1, 1024, 16384),
+                                         (20, 1024, LATENCY_REQUESTS), (100, 1024, 16384)):
+            for arm in ADAPTIVE_ARMS[first:] + ADAPTIVE_ARMS[:first]:
+                options = dict(variant=f"wait-{delay}ms-{arm}", arm=arm, requests=requests, stagger_ms=0, trace=False,
+                               wait_ms=delay, adaptive_profile=True)
+                if arm.startswith("fixed-"):
+                    options["workers"] = int(arm.split("-")[-1])
+                else:
+                    options["adaptive"] = True
+                yield "fang", "json", clients, "keep-alive", repetition, options
+
+
+def adaptive_summary(report):
+    grouped = {}
+    for row in report["samples"]:
+        options = row["diagnostic"]
+        grouped.setdefault((options["wait_ms"], row["clients"], options["arm"]), []).append(row)
+    lines = [
+        f"## Adaptive worker comparison: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']}", "",
+        "Two equal measured request bursts separated by a three-second quiet interval. Initial measurement follows warm-up; reburst does not.",
+        "Thread snapshots include control and admission threads; they are not peak worker counts.",
+        "", "| Wait ms | Clients | Arm | Passed | First req/s | First P99 ms | Second req/s | Second P99 ms | First CPU µs/req | Second CPU µs/req | Ready RSS MiB | Quiet RSS MiB | Peak RSS MiB | Threads ready/warm/after/quiet/reburst |",
+        "| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for (delay, clients, arm), rows in grouped.items():
+        valid = [row for row in rows if row["status"] == "passed"]
+        def median(values, digits=2):
+            return f"{statistics.median(values):,.{digits}f}" if values and None not in values else "n/a"
+        def phase_metric(row, phase, metric):
+            return row[phase][metric]
+        def cpu(row, phase):
+            window = row[phase]["server_cpu_window"]
+            ticks = window["delta_ticks"]
+            return None if ticks is None else ticks * 1e6 / window["ticks_per_second"] / row[phase]["successes"]
+        def memory(row, phase, field):
+            return (row.get("memory", {}).get(phase, {}).get("status", {}).get("value") or {}).get(field)
+        def mib(value):
+            return value / 2**20 if value is not None else None
+        lines.append("| " + " | ".join(map(str, (delay, clients, arm, f"{len(valid)}/{len(rows)}",
+            median([phase_metric(row, "measurement", "requests_per_second") for row in valid], 0),
+            median([row["measurement"]["latency_ms"]["p99"] for row in valid]),
+            median([phase_metric(row, "reburst", "requests_per_second") for row in valid], 0),
+            median([row["reburst"]["latency_ms"]["p99"] for row in valid]),
+            median([cpu(row, "measurement") for row in valid]),
+            median([cpu(row, "reburst") for row in valid]),
+            median([mib(memory(row, "readiness", "VmRSS")) for row in valid]),
+            median([mib(memory(row, "quiet", "VmRSS")) for row in valid]),
+            median([mib(row["server_peak_rss_bytes"]["value"]) for row in valid]),
+            "/".join(median([memory(row, phase, "Threads") for row in valid], 0)
+                     for phase in ("readiness", "warmup", "after", "quiet", "after_reburst"))))) + " |")
+    lines += ["", "See `adaptive-results.json` for raw samples, RSS snapshots, and failure reasons."]
+    return "\n".join(lines) + "\n"
 
 
 def memory_cases():
@@ -1351,7 +1433,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
             failed = True
             publish()
             print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
-            if matrix not in ("backlog", "latency", "waiting", "waiting-async", "memory"):
+            if matrix not in ("backlog", "latency", "waiting", "waiting-async", "memory", "adaptive"):
                 return 1
             continue
         publish()
@@ -1372,7 +1454,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog", "accept",
-                                             "latency", "waiting", "waiting-async", "sse", "memory"), required=True)
+                                             "latency", "waiting", "waiting-async", "sse", "memory", "adaptive"), required=True)
     parser.add_argument("--revision", action="append", default=[], metavar="COMMIT",
                         help="another Fang executable in the bin directory; the first is the latency reference")
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -1394,7 +1476,7 @@ def main():
 
     def publish():
         filename = (f"{args.matrix}-results.json"
-                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting", "waiting-async", "sse", "memory") else "results.json")
+                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting", "waiting-async", "sse", "memory", "adaptive") else "results.json")
         (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
 
@@ -1407,16 +1489,17 @@ def main():
         publish()
         return 0 if report["status"] == "passed" else 1
 
-    if args.matrix in ("waiting", "waiting-async", "memory"):
+    if args.matrix in ("waiting", "waiting-async", "memory", "adaptive"):
         report["metadata"]["binaries"] = binary_identity(binaries)
-        report["metadata"]["worker_candidates"] = MEMORY_WORKERS if args.matrix == "memory" else WAITING_WORKERS
+        report["metadata"]["worker_candidates"] = (ADAPTIVE_ARMS if args.matrix == "adaptive" else
+                                                    MEMORY_WORKERS if args.matrix == "memory" else WAITING_WORKERS)
         report["metadata"]["pids_max"] = (Path("/sys/fs/cgroup/pids.max").read_text().strip()
                                           if Path("/sys/fs/cgroup/pids.max").is_file() else None)
 
         def run_waiting_sample(framework, workload, clients, mode, repetition, diagnostic):
             return sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
 
-        cases = {"memory": memory_cases, "waiting": waiting_cases, "waiting-async": waiting_async_cases}[args.matrix]()
+        cases = {"memory": memory_cases, "waiting": waiting_cases, "waiting-async": waiting_async_cases, "adaptive": adaptive_cases}[args.matrix]()
         return run_matrix_cases(args.matrix, cases, report, publish, run_waiting_sample)
 
     if args.matrix == "latency":

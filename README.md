@@ -14,6 +14,7 @@ Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropic
 - Compose synchronous middleware that continues, returns a response, or fails.
 - Return bounded response bodies and fixed, redacted protocol/application errors.
 - Expose bounded request bodies, request metadata, response metadata, and JSON text/string helpers.
+- Choose fixed or [adaptive bounded workers](docs/DESIGN.md#adaptive-worker-pool); adaptive mode can reduce idle memory at the cost of ramp-up latency after retirement.
 - Opt into bounded concurrent [WebSocket sessions](docs/DESIGN.md#websocket-upgrades), which park while idle and do not occupy a worker.
 - Verify downstream routing, nested-group, and health examples on hosted Linux CI.
 

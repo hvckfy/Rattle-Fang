@@ -29,6 +29,7 @@ on:
           - waiting-async
           - sse
           - memory
+          - adaptive
         default: routine
       revisions:
         description: Full Fang commit hashes for the latency matrix; the first is the reference
@@ -62,6 +63,7 @@ jobs:
       sse: ${{ steps.classify.outputs.sse }}
       regression: ${{ steps.classify.outputs.regression }}
       memory: ${{ steps.classify.outputs.memory }}
+      adaptive: ${{ steps.classify.outputs.adaptive }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -89,6 +91,11 @@ jobs:
           fi
           if grep -Fxq benchmark-sse <<< "$labels"; then
             echo 'sse=true' >> "$GITHUB_OUTPUT"
+            echo 'benchmark=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -Fxq benchmark-adaptive <<< "$labels"; then
+            echo 'adaptive=true' >> "$GITHUB_OUTPUT"
             echo 'benchmark=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -124,7 +131,7 @@ jobs:
     if: ${{ always() && !cancelled() && needs.changes.outputs.benchmark != 'false' }}
     name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || inputs.matrix == 'accept' && 'Current-poll accept diagnostic' || 'Benchmark workload' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.matrix == 'accept' || inputs.matrix == 'latency' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'memory' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
+    timeout-minutes: ${{ (inputs.matrix == 'accept' || inputs.matrix == 'latency' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'memory' || inputs.matrix == 'adaptive' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.adaptive == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
     env:
       GOTOOLCHAIN: local
       GOOS: linux
@@ -300,7 +307,7 @@ jobs:
           done
       - name: Run alternating loopback samples
         env:
-          BENCHMARK_MATRIX: ${{ inputs.matrix || (needs.changes.outputs.regression == 'true' && 'latency') || (needs.changes.outputs.sse == 'true' && 'sse') || (needs.changes.outputs.memory == 'true' && 'memory') || (needs.changes.outputs.waiting_async == 'true' && 'waiting-async') || (needs.changes.outputs.waiting == 'true' && 'waiting') || 'routine' }}
+          BENCHMARK_MATRIX: ${{ inputs.matrix || (needs.changes.outputs.regression == 'true' && 'latency') || (needs.changes.outputs.sse == 'true' && 'sse') || (needs.changes.outputs.adaptive == 'true' && 'adaptive') || (needs.changes.outputs.memory == 'true' && 'memory') || (needs.changes.outputs.waiting_async == 'true' && 'waiting-async') || (needs.changes.outputs.waiting == 'true' && 'waiting') || 'routine' }}
           REVISIONS: ${{ inputs.revisions || (needs.changes.outputs.regression == 'true' && github.event.pull_request.base.sha) || '' }}
         run: |
           set -o pipefail
@@ -308,7 +315,7 @@ jobs:
           arguments=(--matrix "$BENCHMARK_MATRIX")
           for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
           command=(python3 -I benchmarks/run.py)
-          if [[ "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == memory ]]; then
+          if [[ "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == memory || "$BENCHMARK_MATRIX" == adaptive ]]; then
             # The runner tracks loopback connections for two minutes after they close. This matrix opens
             # enough to fill that table, and the kernel then drops new connections to every server.
             sudo ip netns add latency
