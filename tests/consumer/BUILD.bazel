@@ -275,3 +275,19 @@ program_test(
     interpret = False,
     loopback = True,
 )
+
+program_test(
+    name = "order_example",
+    root = "order_example.rt",
+    srcs = ["order_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
+
+program_test(
+    name = "input_example",
+    root = "input_example.rt",
+    srcs = ["input_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+)
