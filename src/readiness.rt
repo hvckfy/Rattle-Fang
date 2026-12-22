@@ -13,20 +13,16 @@ const CONTROL_DELETE: u32 = 2;
 const READABLE: u32 = 1;
 const WRITABLE: u32 = 4;
 const ONE_SHOT: u32 = 0x4000_0000;
-const EDGE: u32 = 0x8000_0000;
-/// The peer closed its sending half.
-const PEER_CLOSED: u32 = 0x2000;
 const NO_TIMEOUT: u32 = 0xffff_ffff;
 const DONT_WAIT: u32 = 0x40;
 const DONT_WAIT_OR_SIGNAL: u32 = 0x4040;
 const PEEK_WITHOUT_WAITING: u32 = 0x42;
 const INTERRUPTED: isize = -4;
+/// Reports that one worker takes at once.
+pub(super) const BATCH: usize = 8;
 
 /// Reported to every current and later waiter after `ring`.
 pub(super) const BELL: u64 = 0xffff_ffff_ffff_fffe;
-
-/// Added to the token of a persistent registration when the peer has ended the stream.
-pub(super) const ENDED_TOKEN: u64 = 0x4000_0000;
 
 /// Descriptors that report readability to one waiter at a time.
 ///
@@ -51,18 +47,6 @@ impl Readiness {
     /// Register a descriptor for one report.
     pub(super) fn add(&self, fd: RawFd, token: u64) -> io::Result<()> {
         self.register(fd, READABLE | ONE_SHOT, token)
-    }
-
-    /// Register a socket that reports every arrival, also while a worker owns it.
-    pub(super) fn add_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {
-        self.register(fd, READABLE | PEER_CLOSED | EDGE, token)
-    }
-
-    /// Make a registration lasting. Pending bytes or a pending close report at once.
-    pub(super) fn arm_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {
-        let event = encode(READABLE | PEER_CLOSED | EDGE, token);
-        let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
-        checked(answer).map(|_| ())
     }
 
     fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
@@ -113,6 +97,25 @@ impl Readiness {
         Ok(Some(decode(event)))
     }
 
+    /// Wait for the oldest reports and return how many there are.
+    pub(super) fn wait_many(&self, tokens: &mut [u64; BATCH]) -> io::Result<usize> { self.next_many(NO_TIMEOUT, tokens) }
+
+    /// Take the oldest reports that are there now.
+    pub(super) fn look_many(&self, tokens: &mut [u64; BATCH]) -> io::Result<usize> { self.next_many(0, tokens) }
+
+    fn next_many(&self, timeout_ms: u32, tokens: &mut [u64; BATCH]) -> io::Result<usize> {
+        let mut events = [0; 96];
+        let answer = linux::epoll_wait(self.events.as_raw_fd() as u32, &mut events, 8, timeout_ms);
+        if answer == INTERRUPTED { return Ok(0); }
+        let count = checked(answer)?.min(BATCH);
+        for index in 0..count {
+            let mut event = [0; 12];
+            event.copy_from_slice(&events[index * 12..index * 12 + 12]);
+            tokens[index] = decode(event);
+        }
+        Ok(count)
+    }
+
     /// Wake every waiter for good.
     pub(super) fn ring(&self) -> io::Result<()> {
         checked(linux::write(self.bell.as_raw_fd() as u32, &1u64.to_le_bytes())).map(|_| ())
@@ -127,10 +130,8 @@ fn encode(interest: u32, token: u64) -> [u8; 12] {
 }
 
 fn decode(event: [u8; 12]) -> u64 {
-    let [i, j, k, l, a, b, c, d, e, f, g, h] = event;
-    let token = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
-    let interest = u32::from_le_bytes([i, j, k, l]);
-    if interest & PEER_CLOSED != 0 { token | ENDED_TOKEN } else { token }
+    let [_, _, _, _, a, b, c, d, e, f, g, h] = event;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
 pub(super) fn owned(answer: isize) -> io::Result<OwnedFd> {

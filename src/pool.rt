@@ -4,7 +4,7 @@
 //! or a close arrive, the shared readiness set reports it to one worker.
 
 use crate::body_budget::BodyBudget;
-use crate::readiness::{self, Readiness, BELL, ENDED_TOKEN};
+use crate::readiness::{self, Readiness, BELL};
 use crate::server::ServerConfig;
 use crate::worker_policy::Demand;
 use crate::{close_budget, discard_unread, exchange_message_mode, remaining, write_response, Input, Next, Service, CLOSE_DRAIN_BYTES};
@@ -38,12 +38,6 @@ struct Connection {
     /// Completed responses.
     served: usize,
     registered: bool,
-    /// The registration reports every arrival and needs no arming.
-    lasting: bool,
-    /// The last receive took everything, so later bytes make a new report.
-    drained: bool,
-    /// The peer closed. Only arming again shows what is left.
-    ended: bool,
     session: Option<Box<Session>>,
     deferred: Option<Box<Suspended>>,
 }
@@ -58,8 +52,6 @@ struct Suspended {
 struct Slot {
     /// Tells a report about this connection from a late one about an earlier connection.
     turn: u32,
-    /// A report came while a worker owned the connection.
-    missed: bool,
     parked: Option<Connection>,
 }
 
@@ -135,7 +127,7 @@ impl<'a> Pool<'a> {
         let mut slots = Vec::with_capacity(capacity);
         let mut free = Vec::with_capacity(capacity);
         for index in 0..capacity {
-            slots.push(Mutex::new(Slot { turn: 0, missed: false, parked: None }));
+            slots.push(Mutex::new(Slot { turn: 0, parked: None }));
             free.push(index);
         }
         Ok(Self {
@@ -257,7 +249,7 @@ impl<'a> Pool<'a> {
     pub(super) fn work(&self, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut start = Instant::try_now().ok();
-        while self.step(&mut input) {
+        while self.step_many(&mut input) {
             let is_over = match (start, Instant::try_now()) {
                 (Some(start), Ok(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
                 _ => true,
@@ -277,6 +269,42 @@ impl<'a> Pool<'a> {
             None => spare,
         };
         watch.watchers + watch.resting < spare
+    }
+
+    /// Take several reports and act on them in order. False means that this worker is done.
+    fn step_many(&self, input: &mut Input) -> bool {
+        let mut tokens = [0; readiness::BATCH];
+        let count = match self.next_reports(&mut tokens) {
+            Ok(Some(count)) => count,
+            Ok(None) => return false,
+            Err(error) => {
+                *self.failure.lock().unwrap() = Some(error);
+                return false;
+            }
+        };
+        let mut goes_on = true;
+        for index in 0..count {
+            if tokens[index] == BELL { goes_on = false; } else { self.act(tokens[index], input); }
+        }
+        goes_on
+    }
+
+    fn next_reports(&self, tokens: &mut [u64; readiness::BATCH]) -> io::Result<Option<usize>> {
+        if !self.join_watch(false) {
+            let count = self.readiness.look_many(tokens)?;
+            if count != 0 { return Ok(Some(count)); }
+            if !self.join_watch(true) { return Ok(None); }
+        }
+        let count = self.readiness.wait_many(tokens);
+        self.leave_watch();
+        count.map(Some)
+    }
+
+    fn act(&self, token: u64, input: &mut Input) {
+        let Some(lease) = self.claim(token) else { return };
+        if lease.connection.deferred.is_none() { self.serve(lease, input); }
+        else if token & DEFERRED_TOKEN != 0 { self.resume_deferred(lease, input); }
+        else { self.release(lease); }
     }
 
     /// Take one report and act on it. False means that this worker is done.
@@ -360,7 +388,7 @@ impl<'a> Pool<'a> {
         self.park(Lease {
             index,
             turn,
-            connection: Connection { stream, peer, since: now, served: 0, registered: false, lasting: false, drained: false, ended: false, session: None, deferred: None },
+            connection: Connection { stream, peer, since: now, served: 0, registered: false, session: None, deferred: None },
         });
     }
 
@@ -373,16 +401,12 @@ impl<'a> Pool<'a> {
     }
 
     fn claim(&self, token: u64) -> Option<Lease> {
-        let index = (token & 0x3fff_ffff) as usize;
+        let index = (token & 0x7fff_ffff) as usize;
         let mut slot = self.slots.get(index)?.lock().unwrap();
         let turn = slot.turn;
         if turn != (token >> 32) as u32 { return None; }
         if token & DEFERRED_TOKEN != 0 && slot.parked.as_ref()?.deferred.is_none() { return None; }
-        let Some(mut connection) = slot.parked.take() else {
-            slot.missed = true;
-            return None;
-        };
-        if token & ENDED_TOKEN != 0 { connection.ended = true; }
+        let connection = slot.parked.take()?;
         Some(Lease { index, turn, connection })
     }
 
@@ -395,21 +419,13 @@ impl<'a> Pool<'a> {
         // Holding the slot keeps the descriptor open until its report is armed,
         // and keeps a worker that gets the report from finding an empty slot.
         if !self.closed.load(Ordering::Acquire) {
-            let missed = mem::replace(&mut slot.missed, false);
-            if connection.lasting && connection.drained && !missed {
-                slot.parked = Some(connection);
-                return;
-            }
-            let is_http = connection.session.is_none();
             let wants_write = connection.session.as_ref().map_or(false, |session| session.wants_write());
             let armed = if connection.registered {
                 if wants_write { self.readiness.arm_socket(fd, token, false, true) }
-                else if is_http { self.readiness.arm_lasting(fd, token) }
                 else { self.readiness.arm(fd, token) }
-            } else { self.readiness.add_lasting(fd, token) };
+            } else { self.readiness.add(fd, token) };
             if armed.is_ok() {
                 connection.registered = true;
-                connection.lasting = is_http;
                 slot.parked = Some(connection);
                 return;
             }
@@ -424,14 +440,8 @@ impl<'a> Pool<'a> {
         input.next = 0;
         input.end = match readiness::receive(&lease.connection.stream, &mut input.bytes) {
             Ok(0) => return self.release(lease),
-            Ok(count) => {
-                lease.connection.drained = count < input.bytes.len() && !lease.connection.ended;
-                count
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                lease.connection.drained = !lease.connection.ended;
-                return self.park(lease);
-            }
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return self.park(lease),
             Err(_) => return self.release(lease),
         };
         if lease.connection.served != 0 {
@@ -503,7 +513,6 @@ impl<'a> Pool<'a> {
         let buffered = input.bytes[input.next..input.end].to_vec();
         input.next = 0;
         input.end = 0;
-        lease.connection.lasting = false;
         lease.connection.deferred = Some(Box::new(Suspended { active, buffered, registered: false }));
         // A stale event from the previous registration cannot match this wait.
         let mut slot = self.slots[lease.index].lock().unwrap();
@@ -581,7 +590,6 @@ impl<'a> Pool<'a> {
         let buffered = input.bytes[input.next..input.end].to_vec();
         input.next = 0;
         input.end = 0;
-        lease.connection.lasting = false;
         lease.connection.session = Some(Box::new(Session::new(handler, buffered, start)));
         if write_response(&mut lease.connection.stream, &head, true,
             || remaining(start, self.config.write_timeout, self.config.write_timeout)) != Some(true) {
@@ -644,9 +652,7 @@ impl<'a> Pool<'a> {
 
     /// Ignore every later report about the connection that leaves this slot.
     fn retire(&self, index: usize, turn: u32) {
-        let mut slot = self.slots[index].lock().unwrap();
-        slot.turn = turn.wrapping_add(1);
-        slot.missed = false;
+        self.slots[index].lock().unwrap().turn = turn.wrapping_add(1);
     }
 
     /// End a connection without waiting for its peer.
