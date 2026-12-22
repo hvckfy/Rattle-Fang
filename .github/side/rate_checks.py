@@ -2,9 +2,9 @@
 import json, os, statistics, subprocess, sys, tempfile, time
 
 
-def load(client, port, clients, gogc, rate=0, total=65536):
+def load(client, port, clients, gogc, rate=0, total=65536, batch=1):
     done = subprocess.run([client, "-port", str(port), "-clients", str(clients), "-requests", str(total // clients),
-                           "-rate", str(rate)], stdout=subprocess.PIPE, env=dict(os.environ, GOGC=gogc), timeout=120)
+                           "-rate", str(rate), "-batch", str(batch)], stdout=subprocess.PIPE, env=dict(os.environ, GOGC=gogc), timeout=120)
     report = json.loads(done.stdout)
     latency = sorted(report["latency_ns"])
 
@@ -15,9 +15,9 @@ def load(client, port, clients, gogc, rate=0, total=65536):
             "p50_ms": at(0.5), "p95_ms": at(0.95), "p99_ms": at(0.99)}
 
 
-def measure(client, path, clients, gogc, rate=0):
+def measure(client, command, clients, gogc, rate=0, batch=1):
     with tempfile.TemporaryFile("w+") as out:
-        server = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=out)
+        server = subprocess.Popen(command.split(), stdin=subprocess.PIPE, stdout=out)
         try:
             while True:
                 out.seek(0)
@@ -29,7 +29,7 @@ def measure(client, path, clients, gogc, rate=0):
                 time.sleep(0.02)
             port = int(line.split()[1])
             load(client, port, clients, gogc, total=clients * 4)
-            return load(client, port, clients, gogc, rate)
+            return load(client, port, clients, gogc, rate, batch=batch)
         finally:
             server.stdin.close()
             server.wait(timeout=60)
@@ -43,13 +43,14 @@ print(json.dumps({"capacity_before": capacity}), flush=True)
 for repetition in range(6):
     first = repetition % len(servers)
     order = servers[first:] + servers[:first]
-    for clients in (256, 1024):
-        for gogc in ("100", "off"):
-            for name, path in order:
-                print(json.dumps(dict(server=name, mode="closed", clients=clients, gogc=gogc,
-                                      **measure(client, path, clients, gogc))), flush=True)
-        for share in (50, 70, 85, 95):
-            for name, path in order:
-                if name in ("before", "after", "gin"):
-                    print(json.dumps(dict(server=name, mode=f"{share}%", clients=clients, gogc="100",
-                                          **measure(client, path, clients, "100", int(capacity * share / 100)))), flush=True)
+    for clients in (16, 64, 256, 1024):
+        for batch in (1, 64):
+            for name, command in order:
+                print(json.dumps(dict(server=name, mode="closed" if batch == 1 else "keep-alive", clients=clients, gogc="100",
+                                      **measure(client, command, clients, "100", batch=batch))), flush=True)
+        if clients < 256:
+            continue
+        for share in (70, 95):
+            for name, command in order:
+                print(json.dumps(dict(server=name, mode=f"{share}%", clients=clients, gogc="100",
+                                      **measure(client, command, clients, "100", int(capacity * share / 100)))), flush=True)

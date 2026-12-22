@@ -21,9 +21,6 @@ jobs:
       REVISIONS: >-
         d0b6e36d437884e47602ddb54ce0e61d46b27943
         cfa98d2f26c5204de315f9a335f2eea02c15848d
-        b9b82c87e177778e3a929d13a4248b68190f83b2
-        8408f28d7946498c4fb83398bdbe6e232ac2cea2
-        9a7bf783a779f488cd1ec2cd606bc2dca6fdd7a7
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -77,5 +74,5 @@ jobs:
             env "PATH=$PATH" "HOME=$HOME" \
             python3 -I .github/side/rate_checks.py "$RUNNER_TEMP/client" \
             "before=$RUNNER_TEMP/bin/${revisions[0]}" "after=$RUNNER_TEMP/bin/${revisions[1]}" \
-            "extra10=$RUNNER_TEMP/bin/${revisions[2]}" "extra20=$RUNNER_TEMP/bin/${revisions[3]}" \
-            "extra40=$RUNNER_TEMP/bin/${revisions[4]}" "gin=$RUNNER_TEMP/bin/gin"
+            "batch=chrt -b 0 $RUNNER_TEMP/bin/${revisions[1]}" "nice5=nice -n 5 $RUNNER_TEMP/bin/${revisions[1]}" \
+            "nice19=nice -n 19 $RUNNER_TEMP/bin/${revisions[1]}" "gin=$RUNNER_TEMP/bin/gin"
