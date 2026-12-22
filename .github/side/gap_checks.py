@@ -1,4 +1,4 @@
-"""Compare Fang, Axum and Gin without a rate limit and at equal request rates below client saturation."""
+"""Compare scheduler variants of Fang with Axum without a rate limit and at an equal request rate."""
 import json, os, statistics, subprocess, sys, tempfile, time
 
 TICK = os.sysconf("SC_CLK_TCK")
@@ -90,7 +90,7 @@ def measure(client, command, layout, clients, batch, rate=0):
 client = sys.argv[1]
 servers = [item.split("=", 1) for item in sys.argv[2:]]
 places = layouts()
-cells = [(256, 1), (1024, 1), (64, 64), (256, 64), (1024, 64)]
+cells = [(256, 1), (64, 64), (256, 64), (1024, 64)]
 # The split is the tighter place for the client, so its slowest server sets the rates for every cell.
 capacity = {cell: min(statistics.median(measure(client, command, places["split"], *cell)["rps"] for _ in range(3))
                       for _, command in servers) for cell in cells}
@@ -100,7 +100,7 @@ for repetition in range(6):
     order = servers[first:] + servers[:first]
     for place in ("shared", "split") if repetition % 2 == 0 else ("split", "shared"):
         for clients, batch in cells:
-            for share in (0, 50, 80):
+            for share in (0, 80) if place == "split" else (80,):
                 for name, command in order:
                     row = measure(client, command, places[place], clients, batch, int(capacity[clients, batch] * share / 100))
                     print(json.dumps(dict(server=name, place=place, mode="new" if batch == 1 else "keep-alive",

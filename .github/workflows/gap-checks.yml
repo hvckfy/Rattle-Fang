@@ -43,6 +43,9 @@ jobs:
       matrix:
         include:
           - {name: fang, revision: 30f60d02f694e6e44aaada4e96f7b66f959d0ddd}
+          - {name: two, revision: bef78187bbd29060a43e777a9bf05f0738516518}
+          - {name: one-watcher, revision: 83a2854831bb7d98df312e41f6663de13369dbe7}
+          - {name: look-first, revision: fb51e9351c2a6a7a5538888989f04252229f54f0}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -99,4 +102,5 @@ jobs:
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" \
             python3 -I .github/side/gap_checks.py "$RUNNER_TEMP/bin/client" "fang=$RUNNER_TEMP/bin/fang" \
-            "axum=$RUNNER_TEMP/bin/axum" "gin=$RUNNER_TEMP/bin/gin"
+            "two=$RUNNER_TEMP/bin/two" \
+            "one-watcher=$RUNNER_TEMP/bin/one-watcher" "look-first=$RUNNER_TEMP/bin/look-first" "axum=$RUNNER_TEMP/bin/axum"
