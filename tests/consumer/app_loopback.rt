@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues, Response, RouteGroup, Router, Server, ServerConfig,
+use fang::{AdaptiveConfig, App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues, Response, RouteGroup, Router, Server, ServerConfig,
     Status};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -225,6 +225,32 @@ fn concurrent_clients(address: &SocketAddr) -> io::Result<()> {
     request_peer(&mut first)
 }
 
+
+fn adaptive_app() -> io::Result<()> {
+    let app = health_app()?;
+    let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let clients = scope.spawn(|| {
+            let result = concurrent_clients(&address);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = app.run_adaptive_on(address, &stop, AdaptiveConfig {
+            minimum_workers: 2, maximum_workers: 4, queue_capacity: 2,
+            quiet_for: Duration::from_secs(1), drain_timeout: Duration::from_secs(5),
+        });
+        let requests = clients.join().unwrap();
+        served?;
+        requests
+    })?;
+    let invalid = AdaptiveConfig { minimum_workers: 1, maximum_workers: 4, queue_capacity: 1,
+        quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO };
+    assert_eq!(App::new().run_adaptive_on("127.0.0.1:0", &stop, invalid).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput);
+    Ok(())
+}
+
 fn concurrent_app() -> io::Result<()> {
     let app = health_app()?;
     let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
@@ -333,6 +359,7 @@ fn status_cases() -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     concurrent_app()?;
+    adaptive_app()?;
     serial_health()?;
     one_shot_peer()?;
     status_cases()?;
