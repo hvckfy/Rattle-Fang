@@ -21,6 +21,7 @@ mod referrer_policy;
 mod routing;
 mod server;
 mod stream;
+mod suspend;
 #[cfg(test)]
 mod stream_tests;
 mod text_input;
@@ -205,7 +206,7 @@ fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, peer: Option<SocketA
             Some(Next::Request) => wrote = true,
             Some(Next::Close) => return result,
             Some(Next::StagedClose) => { wrote = true; break; }
-            Some(Next::Upgrade(_, _)) => return None,
+            Some(Next::Upgrade(_, _)) | Some(Next::Deferred(_)) => return None,
             None => { result = None; break; }
         }
     }
@@ -220,6 +221,7 @@ enum Next {
     Close,
     StagedClose,
     Upgrade(Vec<u8>, websocket::EventHandler),
+    Deferred(Box<suspend::Reply>),
 }
 
 /// `may_continue` allows another request after this one. `may_dispatch` allows this
@@ -228,13 +230,13 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
     exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
-        may_continue, may_dispatch, false)
+        may_continue, may_dispatch, false, false)
 }
 
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
-    allow_upgrade: bool) -> Option<Next> {
+    allow_upgrade: bool, allow_deferred: bool) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -288,6 +290,14 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
             Some(Next::StagedClose)
         }
         Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
+        Wire::Deferred(reply) if allow_deferred => Some(Next::Deferred(reply)),
+        Wire::Deferred(reply) => {
+            let wire = protocol::application_error(reply.version, ApplicationError::ServiceUnavailable, reply.is_head)?;
+            let write_start = Instant::try_now().ok()?;
+            write_response(stream, &wire, false,
+                || remaining(write_start, config.write_timeout, config.write_timeout))?;
+            Some(Next::StagedClose)
+        }
     }
 }
 
@@ -295,6 +305,7 @@ enum Wire {
     Buffered(Vec<u8>, Next),
     Stream(Vec<u8>, bool, protocol::Producer),
     Upgrade(Vec<u8>, websocket::EventHandler),
+    Deferred(Box<suspend::Reply>),
 }
 
 fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
@@ -347,6 +358,17 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
                             }
                         };
                         return Some(Wire::Upgrade(head, upgrade.handler));
+                    } else if let Some(plan) = response.deferred.take() {
+                        let is_head = request.method() == b"HEAD";
+                        if !normal || !body.has_ended() {
+                            return Some(Wire::Buffered(protocol::application_error(version,
+                                ApplicationError::Internal, is_head)?, Next::StagedClose));
+                        }
+                        let reuse = may_reuse() && request.permits_reuse(version);
+                        let may_close = matches!(next, Next::Close);
+                        return Some(Wire::Deferred(Box::new(suspend::Reply {
+                            version, is_head, response, plan, reuse, may_close,
+                        })));
                     } else if let Some(producer) = response.producer.take() {
                         let is_head = request.method() == b"HEAD";
                         if !is_head && matches!(version, protocol::Version::V10) {
@@ -980,7 +1002,7 @@ pub mod testing {
         let mut body = BodyReader::memory(&complete);
         match response_wire(decision, &Service::Compiled(router), BODY_LIMIT, &mut body, || false)? {
             Wire::Buffered(wire, _) | Wire::Stream(wire, true, _) => Some(wire),
-            Wire::Stream(_, false, _) | Wire::Upgrade(_, _) => None,
+            Wire::Stream(_, false, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) => None,
         }
     }
 

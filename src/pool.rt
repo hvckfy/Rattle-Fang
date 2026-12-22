@@ -26,6 +26,8 @@ const TURN_MICROS: u64 = 100;
 /// worker, although a busy one could often take it a moment later. With one
 /// watcher, every report on a quiet server would also need a handover.
 const WATCHERS: usize = 2;
+/// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
+const DEFERRED_TOKEN: u64 = 0x8000_0000;
 
 struct Connection {
     stream: TcpStream,
@@ -37,6 +39,12 @@ struct Connection {
     served: usize,
     registered: bool,
     session: Option<Box<Session>>,
+    deferred: Option<Box<Suspended>>,
+}
+
+struct Suspended {
+    active: crate::suspend::Active,
+    buffered: Vec<u8>,
 }
 
 /// Keeps a connection while it waits and no thread owns it.
@@ -65,6 +73,7 @@ struct Linger {
 /// are never more of them than free slots.
 struct Room {
     upgrades: usize,
+    deferred: usize,
     free: Vec<usize>,
     lingering: VecDeque<Linger>,
 }
@@ -108,6 +117,7 @@ pub(super) struct Pool<'a> {
     max_requests: usize,
     adaptive: Option<AdaptiveWorkers>,
     upgrade_limit: usize,
+    defer_limit: usize,
 }
 
 impl<'a> Pool<'a> {
@@ -127,7 +137,7 @@ impl<'a> Pool<'a> {
             open: AtomicBool::new(true),
             closed: AtomicBool::new(false),
             slots,
-            room: Mutex::new(Room { upgrades: 0, free, lingering: VecDeque::new() }),
+            room: Mutex::new(Room { upgrades: 0, deferred: 0, free, lingering: VecDeque::new() }),
             failure: Mutex::new(None),
             service,
             config,
@@ -136,6 +146,7 @@ impl<'a> Pool<'a> {
             max_requests,
             adaptive: None,
             upgrade_limit: 0,
+            defer_limit: 0,
         })
     }
 
@@ -212,9 +223,23 @@ impl<'a> Pool<'a> {
     /// leaving the worker-count slots available for ordinary HTTP admission.
     pub(super) fn enable_websockets(&mut self, limit: usize) { self.upgrade_limit = limit; }
 
+    /// Suspended continuations share the extra slot budget with upgraded connections.
+    pub(super) fn enable_deferred(&mut self, limit: usize) { self.defer_limit = limit; }
+
+    fn reserve_deferred(&self) -> bool {
+        let mut room = self.room.lock().unwrap();
+        if room.deferred + room.upgrades >= self.defer_limit || !self.may_continue() { return false; }
+        room.deferred += 1;
+        true
+    }
+
+    fn unreserve_deferred(&self) {
+        self.room.lock().unwrap().deferred -= 1;
+    }
+
     fn reserve_upgrade(&self) -> bool {
         let mut room = self.room.lock().unwrap();
-        if room.upgrades >= self.upgrade_limit || !self.may_continue() { return false; }
+        if room.upgrades + room.deferred >= self.upgrade_limit || !self.may_continue() { return false; }
         room.upgrades += 1;
         true
     }
@@ -251,7 +276,12 @@ impl<'a> Pool<'a> {
             Ok(Some(BELL)) => return false,
             Ok(Some(token)) => {
                 let claimed = self.claim(token);
-                if let Some(lease) = claimed { self.serve(lease, input); }
+                if let Some(lease) = claimed {
+                    if lease.connection.deferred.is_some() {
+                        if token & DEFERRED_TOKEN != 0 { self.resume_deferred(lease, input); }
+                        else { self.release(lease); }
+                    } else { self.serve(lease, input); }
+                }
             }
             Ok(None) => (),
             Err(error) => {
@@ -321,7 +351,7 @@ impl<'a> Pool<'a> {
         self.park(Lease {
             index,
             turn,
-            connection: Connection { stream, peer, since: now, served: 0, registered: false, session: None },
+            connection: Connection { stream, peer, since: now, served: 0, registered: false, session: None, deferred: None },
         });
     }
 
@@ -334,10 +364,11 @@ impl<'a> Pool<'a> {
     }
 
     fn claim(&self, token: u64) -> Option<Lease> {
-        let index = (token & 0xffff_ffff) as usize;
+        let index = (token & 0x7fff_ffff) as usize;
         let mut slot = self.slots.get(index)?.lock().unwrap();
         let turn = slot.turn;
         if turn != (token >> 32) as u32 { return None; }
+        if token & DEFERRED_TOKEN != 0 && slot.parked.as_ref()?.deferred.is_none() { return None; }
         let connection = slot.parked.take()?;
         Some(Lease { index, turn, connection })
     }
@@ -385,28 +416,115 @@ impl<'a> Pool<'a> {
 
     /// Answer every request that is already buffered. A stop ends the requests behind
     /// the first one, and the end of the drain also ends a follow-up that is incomplete.
-    fn exchange(&self, mut lease: Lease, input: &mut Input) {
-        let mut followup = false;
+    fn exchange(&self, lease: Lease, input: &mut Input) {
+        self.exchange_from(lease, input, false);
+    }
+
+    fn exchange_from(&self, mut lease: Lease, input: &mut Input, mut followup: bool) {
         loop {
             let served = lease.connection.served;
             let start = lease.connection.since;
             let peer = lease.connection.peer;
             let next = exchange_message_mode(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
                 self.budget.as_ref(), followup, served + 1 < self.max_requests, &|| self.may_continue(),
-                &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0);
+                &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0, self.defer_limit != 0);
             let Some(next) = next else { return self.finish(lease) };
-            lease.connection.served = served + 1;
             match next {
-                Next::Request => followup = true,
-                Next::Close => return self.release(lease),
-                Next::StagedClose => return self.finish(lease),
-                Next::Upgrade(head, handler) => return self.upgrade(lease, input, head, handler),
+                Next::Request => { lease.connection.served = served + 1; followup = true; }
+                Next::Close => { lease.connection.served = served + 1; return self.release(lease); }
+                Next::StagedClose => { lease.connection.served = served + 1; return self.finish(lease); }
+                Next::Upgrade(head, handler) => {
+                    lease.connection.served = served + 1;
+                    return self.upgrade(lease, input, head, handler);
+                }
+                Next::Deferred(reply) => return self.suspend(lease, input, reply),
             }
             if input.next == input.end {
                 let Ok(now) = Instant::try_now() else { return self.finish(lease) };
                 lease.connection.since = now;
                 return self.park(lease);
             }
+        }
+    }
+
+    fn reject_deferred(&self, mut lease: Lease, version: crate::protocol::Version, is_head: bool) {
+        if let (Ok(start), Some(wire)) = (Instant::try_now(), crate::protocol::application_error(version,
+            crate::ApplicationError::ServiceUnavailable, is_head)) {
+            if write_response(&mut lease.connection.stream, &wire, false,
+                || remaining(start, self.config.write_timeout, self.config.write_timeout)).is_some() {
+                lease.connection.served += 1;
+            }
+        }
+        self.finish(lease);
+    }
+
+    /// Keep the connection, unread bounded receive-buffer suffix, and owned
+    /// continuation in one slot. Both descriptors receive one-shot tokens.
+    fn suspend(&self, mut lease: Lease, input: &mut Input, reply: Box<crate::suspend::Reply>) {
+        let version = reply.version;
+        let is_head = reply.is_head;
+        let Ok(start) = Instant::try_now() else { return self.finish(lease); };
+        if !self.reserve_deferred() { return self.reject_deferred(lease, version, is_head); }
+        let active = match (*reply).start(start, self.config.read_timeout) {
+            Ok(active) => active,
+            Err(_) => {
+                self.unreserve_deferred();
+                return self.reject_deferred(lease, version, is_head);
+            }
+        };
+        let source = active.fd();
+        let buffered = input.bytes[input.next..input.end].to_vec();
+        input.next = 0;
+        input.end = 0;
+        lease.connection.deferred = Some(Box::new(Suspended { active, buffered }));
+        // A stale event from the previous registration cannot match this wait.
+        let mut slot = self.slots[lease.index].lock().unwrap();
+        lease.turn = lease.turn.wrapping_add(1);
+        slot.turn = lease.turn;
+        let token = (u64::from(lease.turn) << 32) | lease.index as u64;
+        if !self.closed.load(Ordering::Acquire)
+            && self.readiness.add(source, token | DEFERRED_TOKEN).is_ok()
+            && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {
+            slot.parked = Some(lease.connection);
+            return;
+        }
+        drop(slot);
+        self.release(lease);
+    }
+
+    fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {
+        let Some(pending) = lease.connection.deferred.take() else { return self.release(lease); };
+        self.unreserve_deferred();
+        // Ignore the other descriptor's report after taking this continuation.
+        {
+            let mut slot = self.slots[lease.index].lock().unwrap();
+            lease.turn = lease.turn.wrapping_add(1);
+            slot.turn = lease.turn;
+        }
+        if !self.may_continue() { return self.release(lease); }
+        let Ok(now) = Instant::try_now() else { return self.release(lease); };
+        let Suspended { active, buffered } = *pending;
+        let Some((wire, reuse, may_close)) = active.finish(now, self.config.response_body_limit, || self.may_continue())
+            else { return self.release(lease); };
+        let Ok(start) = Instant::try_now() else { return self.release(lease); };
+        let Some(reuse) = write_response(&mut lease.connection.stream, &wire, reuse,
+            || remaining(start, self.config.write_timeout, self.config.write_timeout))
+            else { return self.finish(lease); };
+        lease.connection.served += 1;
+        if !reuse {
+            let may_close = may_close && buffered.is_empty() && !readiness::is_readable(&lease.connection.stream);
+            if may_close { self.release(lease); } else { self.finish(lease); }
+            return;
+        }
+        input.next = 0;
+        input.end = buffered.len();
+        input.bytes[..input.end].copy_from_slice(&buffered);
+        if input.end == 0 {
+            let Ok(now) = Instant::try_now() else { return self.finish(lease); };
+            lease.connection.since = now;
+            self.park(lease);
+        } else {
+            self.exchange_from(lease, input, true);
         }
     }
 
@@ -475,10 +593,12 @@ impl<'a> Pool<'a> {
     fn release(&self, lease: Lease) {
         let Lease { index, turn, connection } = lease;
         let upgraded = connection.session.is_some();
+        let deferred = connection.deferred.is_some();
         drop(connection);
         self.retire(index, turn);
         let mut room = self.room.lock().unwrap();
         if upgraded { room.upgrades -= 1; }
+        if deferred { room.deferred -= 1; }
         room.free.push(index);
     }
 
@@ -489,6 +609,7 @@ impl<'a> Pool<'a> {
 
     /// End a connection without waiting for its peer.
     fn finish(&self, mut lease: Lease) {
+        if lease.connection.deferred.is_some() { return self.release(lease); }
         if let Some(session) = &mut lease.connection.session {
             if !self.may_continue() { session.abort(&lease.connection.stream, &WebSocketError::Stopped); }
             return self.release(lease);
@@ -560,6 +681,7 @@ impl<'a> Pool<'a> {
                 (slot.turn, slot.parked.take())
             };
             let Some(mut connection) = parked else { continue };
+            if connection.deferred.is_some() { self.release(Lease { index, turn, connection }); continue; }
             if let Some(session) = &mut connection.session {
                 session.abort(&connection.stream, &WebSocketError::Stopped);
                 self.release(Lease { index, turn, connection });
@@ -603,6 +725,7 @@ impl<'a> Pool<'a> {
     }
 
     fn is_over(&self, connection: &Connection, now: Instant) -> bool {
+        if let Some(pending) = &connection.deferred { return !self.may_continue() || pending.active.expired(now); }
         if let Some(session) = &connection.session { return !self.may_continue() || session.expired(now, self.config); }
         let is_followup = connection.served != 0;
         let idle = self.config.idle_timeout;
