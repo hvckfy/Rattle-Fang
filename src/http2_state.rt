@@ -20,13 +20,14 @@ pub(super) enum Scope {
 pub(super) enum ErrorCode {
     Protocol,
     FlowControl,
+    FrameSize,
     StreamClosed,
     EnhanceYourCalm,
 }
 
 impl ErrorCode {
     pub(super) fn wire(self) -> u32 {
-        match self { Self::Protocol => 1, Self::FlowControl => 3, Self::StreamClosed => 5, Self::EnhanceYourCalm => 11 }
+        match self { Self::Protocol => 1, Self::FlowControl => 3, Self::FrameSize => 6, Self::StreamClosed => 5, Self::EnhanceYourCalm => 11 }
     }
 }
 
@@ -46,7 +47,14 @@ pub(super) enum HeaderAdmission {
     Trailers,
     Refused,
     Closed,
+    Discard,
     Invalid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DataAdmission {
+    Accepted,
+    Discarded,
 }
 
 #[derive(Clone, Copy)]
@@ -142,7 +150,9 @@ impl ControlBudget {
 pub(super) struct Connection {
     streams: Vec<Stream>,
     highest: u32,
-    opened: usize,
+    /// Strictly increasing IDs ever presented for new streams, bounded by
+    /// LIFETIME_STREAM_LIMIT; distinguish a skipped ID from a raced closed ID.
+    seen: Vec<u32>,
     last_dispatched: u32,
     drain: Option<u32>,
     pending: Option<PendingHeaders>,
@@ -164,7 +174,7 @@ pub(super) struct Connection {
 impl Connection {
     pub(super) fn new(now: u64) -> Self {
         Self {
-            streams: Vec::new(), highest: 0, opened: 0, last_dispatched: 0,
+            streams: Vec::new(), highest: 0, seen: Vec::new(), last_dispatched: 0,
             drain: None, pending: None, send_window: INITIAL_WINDOW,
             receive_window: INITIAL_WINDOW, owed: 0, peer_initial: INITIAL_WINDOW,
             peer_frame: MAX_FRAME, peer_header_list: None, peer_table: 4096,
@@ -176,6 +186,18 @@ impl Connection {
 
     fn index(&self, id: u32) -> Option<usize> {
         self.streams.iter().position(|entry| entry.id == id)
+    }
+
+    fn was_seen(&self, id: u32) -> bool {
+        let mut left = 0;
+        let mut right = self.seen.len();
+        while left < right {
+            let middle = left + (right - left) / 2;
+            let value = self.seen[middle];
+            if value == id { return true; }
+            if value < id { left = middle + 1; } else { right = middle; }
+        }
+        false
     }
 
     fn idle(&self, id: u32) -> bool {
@@ -210,9 +232,10 @@ impl Connection {
         } else { Ok(()) }
     }
 
-    /// Call once when the local initial SETTINGS frame has been selected for
-    /// sending. ACKs are not applications of peer settings.
-    pub(super) fn sent_settings(&mut self) -> bool {
+    /// Call only after the complete local SETTINGS frame has been written.
+    /// Selection or a partial write does not create an acknowledgeable frame.
+    /// ACKs are not applications of peer settings.
+    pub(super) fn settings_written(&mut self) -> bool {
         if self.local_settings_pending { return false; }
         self.local_settings_pending = true;
         true
@@ -261,6 +284,13 @@ impl Connection {
         }
         for entry in &mut self.streams { entry.send_window += delta; }
         self.peer_initial = next;
+        // A SETTINGS reduction can invalidate an unstarted frame reserved
+        // earlier. Refund it before the owner can write the first byte.
+        if let Some(selected) = self.selected {
+            if !selected.started && !self.can_start_selected(selected.id) {
+                self.abandon_unwritten();
+            }
+        }
         Ok(())
     }
 
@@ -278,13 +308,17 @@ impl Connection {
             else if !entry.headers || !end_stream { HeaderAdmission::Invalid }
             else { HeaderAdmission::Trailers }
         } else if id <= self.highest {
-            HeaderAdmission::Closed
+            // A previously seen closed ID can be an in-flight block after
+            // local reset; keep HPACK state and do not send repeated RSTs.
+            // A skipped lower ID cannot establish a new stream (RFC 5.1.1).
+            if !self.was_seen(id) { return Err(connection(ErrorCode::Protocol)); }
+            HeaderAdmission::Discard
         } else {
-            if !self.stream_events.take(now) || self.opened >= LIFETIME_STREAM_LIMIT {
+            if !self.stream_events.take(now) || self.seen.len() >= LIFETIME_STREAM_LIMIT {
                 return Err(connection(ErrorCode::EnhanceYourCalm));
             }
             self.highest = id;
-            self.opened += 1;
+            self.seen.push(id);
             if self.drain.is_some() || !admit || self.streams.len() >= STREAM_LIMIT {
                 HeaderAdmission::Refused
             } else {
@@ -309,7 +343,7 @@ impl Connection {
                     self.remove(pending.id);
                     return Err(stream(pending.id, ErrorCode::Protocol));
                 }
-                let Some(index) = self.index(pending.id) else { return Ok(HeaderAdmission::Closed); };
+                let Some(index) = self.index(pending.id) else { return Ok(HeaderAdmission::Discard); };
                 self.streams[index].headers = true;
                 self.streams[index].remote_end = pending.end_stream;
                 self.reap(pending.id);
@@ -323,6 +357,7 @@ impl Connection {
                 self.remove(pending.id);
                 Err(stream(pending.id, ErrorCode::StreamClosed))
             },
+            HeaderAdmission::Discard => Ok(HeaderAdmission::Discard),
             HeaderAdmission::Refused => Ok(HeaderAdmission::Refused),
         }
     }
@@ -331,14 +366,16 @@ impl Connection {
     /// at connection level first, even if the stream will fail. No bytes are
     /// stored here. The owner returns connection credit only after disposing
     /// of wire storage, and stream credit only if that stream remains open.
-    pub(super) fn receive_data(&mut self, id: u32, bytes: usize, end_stream: bool) -> Result<(), Error> {
-        if bytes > MAX_FRAME { return Err(connection(ErrorCode::FlowControl)); }
+    /// This path accepts only the upstream validated frame length; malformed
+    /// oversized frames use raw-header discard accounting or terminate.
+    pub(super) fn receive_data(&mut self, id: u32, bytes: usize, end_stream: bool) -> Result<DataAdmission, Error> {
+        if bytes > MAX_FRAME { return Err(connection(ErrorCode::FrameSize)); }
         let bytes = bytes as i64;
         if bytes > self.receive_window { return Err(connection(ErrorCode::FlowControl)); }
         self.receive_window -= bytes;
         self.owed += bytes;
         if self.idle(id) { return Err(connection(ErrorCode::Protocol)); }
-        let Some(index) = self.index(id) else { return Err(stream(id, ErrorCode::StreamClosed)); };
+        let Some(index) = self.index(id) else { return Ok(DataAdmission::Discarded); };
         let entry = &mut self.streams[index];
         if entry.remote_end || !entry.headers { return Err(stream(id, ErrorCode::StreamClosed)); }
         if bytes > entry.receive_window { return Err(stream(id, ErrorCode::FlowControl)); }
@@ -346,7 +383,7 @@ impl Connection {
         entry.owed += bytes;
         if end_stream { entry.remote_end = true; }
         self.reap(id);
-        Ok(())
+        Ok(DataAdmission::Accepted)
     }
 
     /// For an erroneous DATA frame whose header is available but whose payload
@@ -381,8 +418,14 @@ impl Connection {
     }
 
     /// Receive a WINDOW_UPDATE that already passed byte-level validation.
-    /// Closed stream updates are ignored; idle stream updates are fatal.
+    /// Closed stream updates are ignored; idle stream updates are fatal,
+    /// even for an invalid increment. If the codec detects zero first, the
+    /// driver must resolve scope with this method using the raw frame ID.
     pub(super) fn update_send_credit(&mut self, id: u32, increment: u32) -> Result<(), Error> {
+        if id != 0 {
+            if self.idle(id) { return Err(connection(ErrorCode::Protocol)); }
+            if self.index(id).is_none() { return Ok(()); }
+        }
         if increment == 0 || i64::from(increment) > MAX_WINDOW {
             return Err(if id == 0 { connection(ErrorCode::Protocol) } else { stream(id, ErrorCode::Protocol) });
         }
@@ -392,7 +435,6 @@ impl Connection {
             if self.send_window + reserved + increment > MAX_WINDOW { return Err(connection(ErrorCode::FlowControl)); }
             self.send_window += increment;
         } else {
-            if self.idle(id) { return Err(connection(ErrorCode::Protocol)); }
             if let Some(index) = self.index(id) {
                 let reserved = match self.selected {
                     Some(selected) if selected.id == id && !selected.started => selected.bytes,
@@ -446,10 +488,23 @@ impl Connection {
         true
     }
 
-    /// Mark the first successful wire write (including a frame header byte).
-    /// Afterwards this reservation is no longer restorable, even if the peer
-    /// resets the stream, and its credit debit is part of the wire accounting.
-    pub(super) fn selected_started(&mut self) -> bool {
+    /// The I/O owner must check this immediately BEFORE the first write of
+    /// a prepared DATA frame, with no intervening state mutation. SETTINGS,
+    /// reset or local completion may have automatically refunded/invalidated
+    /// an unstarted reservation. Discard its prepared bytes and reselect.
+    pub(super) fn can_start_selected(&self, id: u32) -> bool {
+        let Some(selected) = self.selected else { return false; };
+        if selected.id != id || selected.started { return false; }
+        let Some(index) = self.index(id) else { return false; };
+        let entry = &self.streams[index];
+        !entry.local_end && (selected.bytes == 0 || (entry.send_window >= 0 && self.send_window >= 0))
+    }
+
+    /// Mark the first successful wire write (including a frame header byte)
+    /// after can_start_selected. Afterwards reservation is not restorable,
+    /// even if the peer resets the stream. Partial output must finish or close.
+    pub(super) fn selected_started(&mut self, id: u32) -> bool {
+        if !self.can_start_selected(id) { return false; }
         let Some(selected) = &mut self.selected else { return false; };
         selected.started = true;
         true
@@ -478,6 +533,12 @@ impl Connection {
     /// Called only after a fully sent terminal HEADERS block or DATA frame.
     /// The initial response/trailer validation is a higher-level contract.
     pub(super) fn finish_local(&mut self, id: u32) -> bool {
+        if let Some(selected) = self.selected {
+            if selected.id == id {
+                if selected.started { return false; }
+                self.abandon_unwritten();
+            }
+        }
         let Some(index) = self.index(id) else { return false; };
         if self.streams[index].local_end { return false; }
         self.streams[index].local_end = true;
@@ -486,6 +547,10 @@ impl Connection {
     }
 
     fn remove_index(&mut self, index: usize) {
+        let id = self.streams[index].id;
+        if let Some(selected) = self.selected {
+            if selected.id == id && !selected.started { self.abandon_unwritten(); }
+        }
         let last = self.streams.len() - 1;
         self.streams[index] = self.streams[last];
         self.streams.truncate(last);
@@ -536,7 +601,7 @@ fn apply_settings(session: &mut Connection, wire: &[u8]) -> Result<(), Error> {
 #[cfg(test)]
 fn established() -> Connection {
     let mut session = Connection::new(0);
-    assert!(session.sent_settings());
+    assert!(session.settings_written());
     apply_settings(&mut session, &[0,0,0,4,0,0,0,0,0]).unwrap();
     apply_settings(&mut session, &[0,0,0,4,1,0,0,0,0]).unwrap();
     session
@@ -554,8 +619,8 @@ fn first_settings_and_duplicate_settings_are_applied_in_wire_order() {
     let mut session = Connection::new(0);
     assert_eq!(session.require_first(Kind::Headers), Err(connection(ErrorCode::Protocol)));
     assert!(session.require_first(Kind::Settings).is_ok());
-    assert!(session.sent_settings());
-    assert!(!session.sent_settings());
+    assert!(session.settings_written());
+    assert!(!session.settings_written());
     assert_eq!(apply_settings(&mut session, &[0,0,0,4,1,0,0,0,0]), Err(connection(ErrorCode::Protocol)));
     let wire = [0,0,30,4,0,0,0,0,0,
         0,1,0,0,0,0,
@@ -575,7 +640,8 @@ fn first_settings_and_duplicate_settings_are_applied_in_wire_order() {
     open(&mut session, 1, true);
     assert!(!session.select_data(1, 6, false));
     assert!(session.select_data(1, 5, false));
-    assert!(session.selected_started());
+    assert!(session.can_start_selected(1));
+    assert!(session.selected_started(1));
     assert!(session.finish_selected());
 }
 
@@ -593,8 +659,8 @@ fn streams_and_global_admission_are_bounded_and_monotonic() {
     assert_eq!(session.finish_headers(true).unwrap(), HeaderAdmission::Refused);
     open(&mut session, 37, true);
     assert_eq!(session.active(), STREAM_LIMIT);
-    assert_eq!(session.begin_headers(1, true, true, 0).unwrap(), HeaderAdmission::Closed);
-    assert_eq!(session.finish_headers(true), Err(stream(1, ErrorCode::StreamClosed)));
+    assert_eq!(session.begin_headers(1, true, true, 0).unwrap(), HeaderAdmission::Discard);
+    assert_eq!(session.finish_headers(true).unwrap(), HeaderAdmission::Discard);
     assert_eq!(session.begin_headers(2, true, true, 0), Err(connection(ErrorCode::Protocol)));
     assert_eq!(session.reset(39, 0), Err(connection(ErrorCode::Protocol)));
 }
@@ -647,7 +713,7 @@ fn connection_and_stream_receive_credit_are_independent() {
     session.receive_data(3, 10, true).unwrap();
     assert!(!session.credit_stream(3, 10));
     assert!(session.credit_connection(10));
-    assert_eq!(session.receive_data(1, 12, false), Err(stream(1, ErrorCode::StreamClosed)));
+    assert_eq!(session.receive_data(1, 12, false), Ok(DataAdmission::Discarded));
     assert!(session.credit_connection(12));
     assert!(session.discard_data(16385).is_ok());
     assert!(session.credit_connection(16385));
@@ -663,7 +729,8 @@ fn send_window_negative_zero_terminal_and_fair_stream_progress() {
     open(&mut session, 3, true);
     assert!(session.select_data(1, 8192, false));
     assert!(!session.select_data(3, 1, false));
-    assert!(session.selected_started());
+    assert!(session.can_start_selected(1));
+    assert!(session.selected_started(1));
     assert!(session.finish_selected());
     assert!(!session.finish_selected());
     apply_settings(&mut session, &[0,0,6,4,0,0,0,0,0,0,4,0,0,0,0]).unwrap();
@@ -672,11 +739,13 @@ fn send_window_negative_zero_terminal_and_fair_stream_progress() {
     assert!(!session.select_data(1, 1, false));
     session.update_send_credit(3, 2).unwrap();
     assert!(session.select_data(3, 2, false));
-    assert!(session.selected_started());
+    assert!(session.can_start_selected(3));
+    assert!(session.selected_started(3));
     assert!(session.finish_selected());
     assert!(!session.select_data(1, 0, false));
     assert!(session.select_data(1, 0, true));
-    assert!(session.selected_started());
+    assert!(session.can_start_selected(1));
+    assert!(session.selected_started(1));
     assert!(session.finish_selected());
     assert_eq!(session.active(), 1);
 }
@@ -690,14 +759,15 @@ fn unstarted_and_partial_selected_frames_have_distinct_reset_accounting() {
     assert!(!session.finish_selected());
     session.reset(1, 0).unwrap();
     assert!(!session.can_publish(1));
-    assert_eq!(session.send_window, INITIAL_WINDOW - 10);
-    assert!(session.abandon_unwritten());
     assert_eq!(session.send_window, INITIAL_WINDOW);
+    assert!(!session.can_start_selected(1));
+    assert!(!session.selected_started(1));
     assert!(!session.abandon_unwritten());
     open(&mut session, 3, true);
     assert!(session.dispatch(3));
     assert!(session.select_data(3, 10, true));
-    assert!(session.selected_started());
+    assert!(session.can_start_selected(3));
+    assert!(session.selected_started(3));
     session.reset(3, 0).unwrap();
     assert!(!session.abandon_unwritten());
     assert!(session.finish_selected());
@@ -718,11 +788,13 @@ fn window_overflow_error_scope_and_closed_updates() {
     assert_eq!(session.update_send_credit(0, 0), Err(connection(ErrorCode::Protocol)));
     assert_eq!(session.update_send_credit(1, 0), Err(stream(1, ErrorCode::Protocol)));
     assert_eq!(session.update_send_credit(3, 1), Err(connection(ErrorCode::Protocol)));
+    assert_eq!(session.update_send_credit(3, 0), Err(connection(ErrorCode::Protocol)));
     assert_eq!(session.initial_window(65536), Err(connection(ErrorCode::FlowControl)));
     assert_eq!(session.peer_initial, INITIAL_WINDOW);
     assert!(session.select_data(1, 10, false));
     assert_eq!(session.update_send_credit(0, 1), Err(connection(ErrorCode::FlowControl)));
-    assert!(session.selected_started());
+    assert!(session.can_start_selected(1));
+    assert!(session.selected_started(1));
     session.update_send_credit(0, 10).unwrap();
     session.update_send_credit(1, 10).unwrap();
     assert!(session.finish_selected());
@@ -743,7 +815,7 @@ fn goaway_freezes_last_processed_and_refuses_new_work() {
     session.finish_headers(true).unwrap();
     assert!(!session.dispatch(5));
     assert!(session.can_publish(1));
-    assert_eq!(session.receive_data(5, 5, true), Err(stream(5, ErrorCode::StreamClosed)));
+    assert_eq!(session.receive_data(5, 5, true), Ok(DataAdmission::Discarded));
     assert!(session.credit_connection(5));
     assert!(session.finish_local(1));
     assert_eq!(session.begin_drain(), 1);
@@ -787,4 +859,54 @@ fn reserved_control_positions_cannot_be_consumed_by_normal_work() {
     for _ in 0..2 { assert!(budget.release(true)); }
     assert!(!budget.release(false));
     assert!(!budget.release(true));
+}
+
+#[test]
+fn settings_reduction_refunds_unstarted_data_before_any_write() {
+    let mut session = established();
+    open(&mut session, 1, true);
+    assert!(session.select_data(1, 16384, false));
+    assert!(session.can_start_selected(1));
+    apply_settings(&mut session, &[0,0,6,4,0,0,0,0,0,0,4,0,0,0,0]).unwrap();
+    assert_eq!(session.send_window, INITIAL_WINDOW);
+    assert_eq!(session.streams[session.index(1).unwrap()].send_window, 0);
+    assert!(!session.can_start_selected(1));
+    assert!(!session.selected_started(1));
+    assert!(!session.select_data(1, 1, false));
+    session.update_send_credit(1, 1).unwrap();
+    assert!(session.select_data(1, 1, false));
+    assert!(session.can_start_selected(1));
+    assert!(session.finish_local(1));
+    assert!(!session.can_start_selected(1));
+    assert!(!session.selected_started(1));
+    assert_eq!(session.send_window, INITIAL_WINDOW);
+}
+
+#[test]
+fn skipped_ids_cannot_open_but_raced_closed_frames_can_be_discarded() {
+    let mut session = established();
+    open(&mut session, 5, true);
+    assert_eq!(session.begin_headers(3, true, true, 0), Err(connection(ErrorCode::Protocol)));
+    assert_eq!(session.begin_headers(5, true, true, 0).unwrap(), HeaderAdmission::Closed);
+    assert_eq!(session.finish_headers(true), Err(stream(5, ErrorCode::StreamClosed)));
+    assert_eq!(session.begin_headers(5, true, true, 0).unwrap(), HeaderAdmission::Discard);
+    assert_eq!(session.finish_headers(true).unwrap(), HeaderAdmission::Discard);
+    assert_eq!(session.receive_data(5, 2, false), Ok(DataAdmission::Discarded));
+    assert!(session.credit_connection(2));
+    assert!(session.update_send_credit(5, 0).is_ok());
+    // DATA on an active half-closed-remote stream is a stream error rather
+    // than a silent discard; connection accounting still consumes its length.
+    open(&mut session, 7, true);
+    assert_eq!(session.receive_data(7, 2, false), Err(stream(7, ErrorCode::StreamClosed)));
+    assert!(session.credit_connection(2));
+}
+
+#[test]
+fn settings_ack_requires_a_completed_local_write() {
+    let mut session = Connection::new(0);
+    apply_settings(&mut session, &[0,0,0,4,0,0,0,0,0]).unwrap();
+    assert_eq!(apply_settings(&mut session, &[0,0,0,4,1,0,0,0,0]), Err(connection(ErrorCode::Protocol)));
+    assert!(session.settings_written());
+    apply_settings(&mut session, &[0,0,0,4,1,0,0,0,0]).unwrap();
+    assert_eq!(apply_settings(&mut session, &[0,0,0,4,1,0,0,0,0]), Err(connection(ErrorCode::Protocol)));
 }
