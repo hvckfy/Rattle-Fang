@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
-from run import (SERVER_TIMEOUT, adaptive_cases, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
+from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
                  accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
@@ -547,6 +547,19 @@ class WaitingTests(unittest.TestCase):
             self.assertEqual(group[0][-1]["requests"], 16384)
             self.assertTrue(all(row[-1]["extended_tail"] for row in group))
 
+    def test_keratine_matrix_matches_backlog_workers_and_rotates(self):
+        cases = list(keratine_cases())
+        self.assertEqual(len(cases), 96)
+        for start in range(0, len(cases), 2):
+            a, b = cases[start:start + 2]
+            self.assertEqual(a[1:], b[1:])
+            self.assertEqual((a[0], b[0]), ("fang", "keratine") if a[4] % 2 else ("keratine", "fang"))
+            self.assertEqual(a[-1]["workers"], 64)
+            self.assertEqual(a[-1]["requested_backlog"], 128)
+            self.assertFalse(a[-1]["sampling"])
+            self.assertEqual(a[-1]["requests"], min(16384, a[2] * 4096))
+            self.assertLessEqual(a[-1]["requests"] // a[2], 4096)
+
     def test_waiting_server_options_do_not_change_stock_command(self):
         self.assertEqual(server_command("server", None), ["server"])
         self.assertEqual(server_command("server", {"requested_backlog": 128}), ["server", "--backlog=128"])
@@ -648,23 +661,27 @@ class LatencyTests(unittest.TestCase):
     def test_routine_matrix_compares_fang_with_each_target(self):
         seen = []
 
-        def fake_sample(framework, workload, clients, mode, repetition, *_):
+        def fake_sample(framework, workload, clients, mode, repetition, *args):
             seen.append(framework)
-            row = latency_row(framework, repetition, rps={"fang": 1000.0, "gin": 500.0, "axum": 2000.0}[framework],
+            self.assertEqual(args[-2]["requested_backlog"], 4096)
+            self.assertFalse(args[-2]["sampling"])
+            row = latency_row(framework, repetition, rps={"fang": 1000.0, "gin": 500.0, "axum": 2000.0, "keratine": 800.0}[framework],
                               clients=clients)
             return dict(row, workload=workload, mode=mode, executable_bytes=1, server_cpu_percent=observed(100))
 
         with tempfile.TemporaryDirectory() as temp, \
                 patch("run.metadata", return_value={"fang_commit": "test"}), \
+                patch("run.calibrate_send_q", return_value={}), \
                 patch("run.sample", side_effect=fake_sample), \
                 patch.object(sys, "argv", ["run.py", "--matrix", "routine", "--bin-dir", temp, "--output", temp]):
             self.assertEqual(main(), 0)
             result = json.loads((Path(temp) / "results.json").read_text())
             text = (Path(temp) / "summary.md").read_text()
-        self.assertEqual(seen[:6], ["fang", "gin", "axum", "axum", "gin", "fang"])
-        self.assertEqual((len(result["samples"]), len(result["comparisons"])), (48, 16))
+        self.assertEqual(seen[:8], ["fang", "gin", "axum", "keratine", "keratine", "axum", "gin", "fang"])
+        self.assertEqual((len(result["samples"]), len(result["comparisons"])), (64, 24))
         self.assertIn("| plaintext | keep-alive | 1 | Gin | 1000.00 | 500.00 | +100.00% | +0.00% |", text)
         self.assertIn("| plaintext | keep-alive | 1 | Axum | 1000.00 | 2000.00 | -50.00% | +0.00% |", text)
+        self.assertIn("| plaintext | keep-alive | 1 | Keratine | 1000.00 | 800.00 | +25.00% | +0.00% |", text)
 
     def test_revision_requires_the_latency_matrix(self):
         with patch.object(sys, "argv", ["run.py", "--matrix", "routine", "--revision", "c" * 40,
