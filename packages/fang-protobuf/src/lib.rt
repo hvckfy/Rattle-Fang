@@ -129,16 +129,16 @@ impl<'a> Field<'a> {
         match &self.value { Value::Varint(_) => 0, Value::Fixed64(_) => 1,
             Value::Bytes(_) => 2, Value::Group => 3, Value::Fixed32(_) => 5 }
     }
-    pub fn uint32(&self) -> Result<u32, Error> { self.varint().map(|v| v as u32) }
+    pub fn uint32(&self) -> Result<u32, Error> { self.varint().map(|v| low_u32(v)) }
     pub fn uint64(&self) -> Result<u64, Error> { self.varint().map(|v| v) }
-    pub fn int32(&self) -> Result<i32, Error> { self.varint().map(|v| v as i32) }
-    pub fn int64(&self) -> Result<i64, Error> { self.varint().map(|v| v as i64) }
-    pub fn sint32(&self) -> Result<i32, Error> { self.varint().map(|v| decode_sint32(v as u32)) }
+    pub fn int32(&self) -> Result<i32, Error> { self.varint().map(|v| low_i32(v)) }
+    pub fn int64(&self) -> Result<i64, Error> { self.varint().map(|v| signed64(v)) }
+    pub fn sint32(&self) -> Result<i32, Error> { self.varint().map(|v| decode_sint32(low_u32(v))) }
     pub fn sint64(&self) -> Result<i64, Error> { self.varint().map(|v| decode_sint64(v)) }
     pub fn boolean(&self) -> Result<bool, Error> { self.varint().map(|v| v != 0) }
-    pub fn enum_number(&self) -> Result<i32, Error> { self.varint().map(|v| v as i32) }
-    pub fn sfixed32(&self) -> Result<i32, Error> { self.fixed32().map(|v| v as i32) }
-    pub fn sfixed64(&self) -> Result<i64, Error> { self.fixed64().map(|v| v as i64) }
+    pub fn enum_number(&self) -> Result<i32, Error> { self.varint().map(|v| low_i32(v)) }
+    pub fn sfixed32(&self) -> Result<i32, Error> { self.fixed32().map(|v| i32::from_le_bytes(v.to_le_bytes())) }
+    pub fn sfixed64(&self) -> Result<i64, Error> { self.fixed64().map(|v| signed64(v)) }
     pub fn float_bits(&self) -> Result<u32, Error> { self.fixed32().map(|v| v) }
     pub fn double_bits(&self) -> Result<u64, Error> { self.fixed64().map(|v| v) }
 }
@@ -178,19 +178,30 @@ impl<'a> PackedReader<'a> {
     pub fn next_fixed64(&mut self) -> Result<Option<u64>, Error> {
         if self.cursor.rest.is_empty() { Ok(None) } else { Ok(Some(self.cursor.fixed64()?)) }
     }
-    pub fn next_uint32(&mut self) -> Result<Option<u32>, Error> { Ok(self.next_varint()?.map(|v| v as u32)) }
+    pub fn next_uint32(&mut self) -> Result<Option<u32>, Error> { Ok(self.next_varint()?.map(|v| low_u32(v))) }
     pub fn next_uint64(&mut self) -> Result<Option<u64>, Error> { Ok(self.next_varint()?.map(|v| v)) }
-    pub fn next_int32(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_varint()?.map(|v| v as i32)) }
-    pub fn next_int64(&mut self) -> Result<Option<i64>, Error> { Ok(self.next_varint()?.map(|v| v as i64)) }
-    pub fn next_sint32(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_varint()?.map(|v| decode_sint32(v as u32))) }
+    pub fn next_int32(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_varint()?.map(|v| low_i32(v))) }
+    pub fn next_int64(&mut self) -> Result<Option<i64>, Error> { Ok(self.next_varint()?.map(|v| signed64(v))) }
+    pub fn next_sint32(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_varint()?.map(|v| decode_sint32(low_u32(v)))) }
     pub fn next_sint64(&mut self) -> Result<Option<i64>, Error> { Ok(self.next_varint()?.map(|v| decode_sint64(v))) }
     pub fn next_boolean(&mut self) -> Result<Option<bool>, Error> { Ok(self.next_varint()?.map(|v| v != 0)) }
-    pub fn next_enum_number(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_varint()?.map(|v| v as i32)) }
-    pub fn next_sfixed32(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_fixed32()?.map(|v| v as i32)) }
-    pub fn next_sfixed64(&mut self) -> Result<Option<i64>, Error> { Ok(self.next_fixed64()?.map(|v| v as i64)) }
+    pub fn next_enum_number(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_varint()?.map(|v| low_i32(v))) }
+    pub fn next_sfixed32(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_fixed32()?.map(|v| i32::from_le_bytes(v.to_le_bytes()))) }
+    pub fn next_sfixed64(&mut self) -> Result<Option<i64>, Error> { Ok(self.next_fixed64()?.map(|v| signed64(v))) }
     pub fn next_float_bits(&mut self) -> Result<Option<u32>, Error> { Ok(self.next_fixed32()?.map(|v| v)) }
     pub fn next_double_bits(&mut self) -> Result<Option<u64>, Error> { Ok(self.next_fixed64()?.map(|v| v)) }
 }
+
+// Protocol Buffers uses two's-complement and low-word conversion, whereas
+// Rattle's ordinary numeric casts require the mathematical value to fit.
+fn low_u32(value: u64) -> u32 {
+    let [a,b,c,d,_,_,_,_] = value.to_le_bytes();
+    u32::from_le_bytes([a,b,c,d])
+}
+fn low_i32(value: u64) -> i32 { i32::from_le_bytes(low_u32(value).to_le_bytes()) }
+fn signed64(value: u64) -> i64 { i64::from_le_bytes(value.to_le_bytes()) }
+fn unsigned32(value: i32) -> u32 { u32::from_le_bytes(value.to_le_bytes()) }
+fn unsigned64(value: i64) -> u64 { u64::from_le_bytes(value.to_le_bytes()) }
 
 fn decode_sint32(value: u32) -> i32 {
     let high = (value >> 1) as i32;
@@ -206,7 +217,7 @@ fn decode_sint64(value: u64) -> i64 {
 fn varint_bytes(mut value: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     while value >= 128 {
-        bytes.push((value as u8 & 127) | 128);
+        bytes.push(((value & 127) as u8) | 128);
         value >>= 7;
     }
     bytes.push(value as u8);
@@ -281,14 +292,14 @@ impl Writer {
     }
     pub fn uint32(&mut self, number: u32, value: u32) -> Result<(), Error> { self.varint(number, u64::from(value)) }
     pub fn uint64(&mut self, number: u32, value: u64) -> Result<(), Error> { self.varint(number, value) }
-    pub fn int32(&mut self, number: u32, value: i32) -> Result<(), Error> { self.varint(number, (value as i64) as u64) }
-    pub fn int64(&mut self, number: u32, value: i64) -> Result<(), Error> { self.varint(number, value as u64) }
+    pub fn int32(&mut self, number: u32, value: i32) -> Result<(), Error> { self.varint(number, unsigned64(value as i64)) }
+    pub fn int64(&mut self, number: u32, value: i64) -> Result<(), Error> { self.varint(number, unsigned64(value)) }
     pub fn sint32(&mut self, number: u32, value: i32) -> Result<(), Error> { self.varint(number, encode_sint32(value)) }
     pub fn sint64(&mut self, number: u32, value: i64) -> Result<(), Error> { self.varint(number, encode_sint64(value)) }
     pub fn boolean(&mut self, number: u32, value: bool) -> Result<(), Error> { self.varint(number, if value { 1 } else { 0 }) }
-    pub fn enum_number(&mut self, number: u32, value: i32) -> Result<(), Error> { self.varint(number, (value as i64) as u64) }
-    pub fn sfixed32(&mut self, number: u32, value: i32) -> Result<(), Error> { self.fixed32(number, value as u32) }
-    pub fn sfixed64(&mut self, number: u32, value: i64) -> Result<(), Error> { self.fixed64(number, value as u64) }
+    pub fn enum_number(&mut self, number: u32, value: i32) -> Result<(), Error> { self.varint(number, unsigned64(value as i64)) }
+    pub fn sfixed32(&mut self, number: u32, value: i32) -> Result<(), Error> { self.fixed32(number, unsigned32(value)) }
+    pub fn sfixed64(&mut self, number: u32, value: i64) -> Result<(), Error> { self.fixed64(number, unsigned64(value)) }
     pub fn float_bits(&mut self, number: u32, value: u32) -> Result<(), Error> { self.fixed32(number, value) }
     pub fn double_bits(&mut self, number: u32, value: u64) -> Result<(), Error> { self.fixed64(number, value) }
 }
@@ -309,23 +320,25 @@ impl PackedWriter {
     }
     pub fn uint32(&mut self, value: u32) -> Result<(), Error> { self.varint(u64::from(value)) }
     pub fn uint64(&mut self, value: u64) -> Result<(), Error> { self.varint(value) }
-    pub fn int32(&mut self, value: i32) -> Result<(), Error> { self.varint((value as i64) as u64) }
-    pub fn int64(&mut self, value: i64) -> Result<(), Error> { self.varint(value as u64) }
+    pub fn int32(&mut self, value: i32) -> Result<(), Error> { self.varint(unsigned64(value as i64)) }
+    pub fn int64(&mut self, value: i64) -> Result<(), Error> { self.varint(unsigned64(value)) }
     pub fn sint32(&mut self, value: i32) -> Result<(), Error> { self.varint(encode_sint32(value)) }
     pub fn sint64(&mut self, value: i64) -> Result<(), Error> { self.varint(encode_sint64(value)) }
     pub fn boolean(&mut self, value: bool) -> Result<(), Error> { self.varint(if value { 1 } else { 0 }) }
-    pub fn enum_number(&mut self, value: i32) -> Result<(), Error> { self.varint((value as i64) as u64) }
-    pub fn sfixed32(&mut self, value: i32) -> Result<(), Error> { self.fixed32(value as u32) }
-    pub fn sfixed64(&mut self, value: i64) -> Result<(), Error> { self.fixed64(value as u64) }
+    pub fn enum_number(&mut self, value: i32) -> Result<(), Error> { self.varint(unsigned64(value as i64)) }
+    pub fn sfixed32(&mut self, value: i32) -> Result<(), Error> { self.fixed32(unsigned32(value)) }
+    pub fn sfixed64(&mut self, value: i64) -> Result<(), Error> { self.fixed64(unsigned64(value)) }
     pub fn float_bits(&mut self, value: u32) -> Result<(), Error> { self.fixed32(value) }
     pub fn double_bits(&mut self, value: u64) -> Result<(), Error> { self.fixed64(value) }
 }
 
 fn encode_sint32(value: i32) -> u64 {
-    u64::from(((value as u32) << 1) ^ ((value >> 31) as u32))
+    let sign = if value < 0 { u32::MAX } else { 0 };
+    u64::from((unsigned32(value) << 1) ^ sign)
 }
 fn encode_sint64(value: i64) -> u64 {
-    ((value as u64) << 1) ^ ((value >> 63) as u64)
+    let sign = if value < 0 { u64::MAX } else { 0 };
+    (unsigned64(value) << 1) ^ sign
 }
 
 #[cfg(test)]
