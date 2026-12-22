@@ -68,11 +68,11 @@ jobs:
         with:
           go-version-file: benchmarks/websocket/gin/go.mod
           cache: false
-      - name: Resolve and record exact Go dependency checksums
+      - name: Build with committed Go dependency checksums
         working-directory: benchmarks/websocket/gin
         run: |
           mkdir -p "$RUNNER_TEMP/websocket-dependencies" "$RUNNER_TEMP/websocket-bin"
-          go build -mod=mod -trimpath -o "$RUNNER_TEMP/websocket-bin/gin" .
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/websocket-bin/gin" .
           go mod verify
           go list -m -json all > "$RUNNER_TEMP/websocket-dependencies/go-modules.json"
           cp go.mod go.sum "$RUNNER_TEMP/websocket-dependencies/"
@@ -81,11 +81,10 @@ jobs:
         run: |
           go test ./...
           go build -trimpath -o "$RUNNER_TEMP/websocket-bin/client" .
-      - name: Resolve and record Axum dependencies and build release fixture
+      - name: Build Axum release fixture with committed lock
         working-directory: benchmarks/websocket/axum
         run: |
           rustup toolchain install 1.100.1 --profile minimal
-          cargo generate-lockfile
           cargo build --release --locked
           cargo tree --locked > "$RUNNER_TEMP/websocket-dependencies/cargo-tree.txt"
           cp Cargo.lock "$RUNNER_TEMP/websocket-dependencies/"
@@ -102,7 +101,12 @@ jobs:
         working-directory: benchmarks/websocket
         run: |
           ulimit -n 16384
-          timeout 75m python3 -I run.py \
+          sudo ip netns add websocket-compare
+          trap 'sudo ip netns del websocket-compare' EXIT
+          sudo ip -n websocket-compare link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - 16384 \
+            nsenter --net=/run/netns/websocket-compare --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" timeout 75m python3 -I run.py \
             --fang fang/bazel-bin/websocket_server \
             --gin "$RUNNER_TEMP/websocket-bin/gin" \
             --axum "$RUNNER_TEMP/websocket-bin/axum" \

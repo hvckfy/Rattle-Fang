@@ -23,7 +23,6 @@ on:
           - diagnostic
           - listener
           - backlog
-          - accept
           - latency
           - waiting
           - waiting-async
@@ -136,9 +135,9 @@ jobs:
   benchmark_execution:
     needs: changes
     if: ${{ always() && !cancelled() && needs.changes.outputs.benchmark != 'false' }}
-    name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || inputs.matrix == 'accept' && 'Current-poll accept diagnostic' || 'Benchmark workload' }}
+    name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || 'Benchmark workload' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.matrix == 'accept' || inputs.matrix == 'latency' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'keratine' || inputs.matrix == 'memory' || inputs.matrix == 'adaptive' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.adaptive == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.keratine == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
+    timeout-minutes: ${{ (inputs.matrix == 'latency' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'keratine' || inputs.matrix == 'memory' || inputs.matrix == 'adaptive' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.adaptive == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.keratine == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
     env:
       GOTOOLCHAIN: local
       GOOS: linux
@@ -224,7 +223,7 @@ jobs:
             install -m 755 bazel-bin/keratine_server "$RUNNER_TEMP/benchmark-bin/keratine"
           } > "$log" 2>&1
       - name: Build the proof-enabled O3 Fang executable
-        if: inputs.matrix != 'accept' && inputs.matrix != 'latency' && needs.changes.outputs.regression != 'true'
+        if: inputs.matrix != 'latency' && needs.changes.outputs.regression != 'true'
         working-directory: benchmarks
         run: |
           log="$RUNNER_TEMP/benchmark-output/fang-build.log"
@@ -265,69 +264,6 @@ jobs:
             done
             cp "$bin/$head" "$bin/fang"
           } > "$log" 2>&1
-      - name: Build isolated current-poll stock and probe fixtures
-        if: github.event_name == 'workflow_dispatch' && inputs.matrix == 'accept'
-        env:
-          WORKFLOW_REVISION: ${{ github.workflow_sha }}
-        run: |
-          out="$RUNNER_TEMP/benchmark-output"
-          revision=$(git rev-parse HEAD)
-          patch="$GITHUB_WORKSPACE/benchmarks/accept-trace.patch"
-          {
-            test -n "$WORKFLOW_REVISION"
-            echo "revision=$revision workflow_sha=$WORKFLOW_REVISION"
-            sha256sum .github/workflows/benchmarks.yml "$patch" benchmarks/BUILD.bazel \
-              benchmarks/run.py benchmarks/test_run.py benchmarks/diagnostics.md
-          } > "$out/accept-provenance.log"
-          for arm in stock probe; do
-            tree="$RUNNER_TEMP/accept-$arm"
-            git worktree add --detach "$tree" "$revision"
-            (
-              cd "$tree"
-              test -z "$(git status --porcelain)"
-              if [[ "$arm" == probe ]]; then
-                git apply --check "$patch"
-                git apply "$patch"
-                test "$(git diff --name-only)" = $'proofs/Lib.antt\nsrc/server.rt'
-                python3 - <<'PY'
-          from pathlib import Path
-
-          proofs = Path("proofs/Lib.antt").read_text()
-          definitions = (
-              "\n".join((
-                  "pub server-monotonic_ns-clock_gettime-requires-clause-buffer_2 {𝓁} :",
-                  "    needs.server-monotonic_ns-clock_gettime-requires-clause-buffer_2-goal {𝓁}",
-                  "unfolding native.List.replicate",
-                  "server-monotonic_ns-clock_gettime-requires-clause-buffer_2 before = refl",
-              )),
-              "\n".join((
-                  "pub server-monotonic_ns-clock_gettime-requires-clause-may_pass {𝓁} :",
-                  "    needs.server-monotonic_ns-clock_gettime-requires-clause-may_pass-goal {𝓁}",
-                  "server-monotonic_ns-clock_gettime-requires-clause-may_pass known_1 = refl",
-              )),
-          )
-          if not all(definition in proofs for definition in definitions):
-              raise SystemExit("applied clock proofs are incomplete")
-          PY
-                echo "preflight=both_clock_proofs_present" >> "$out/accept-provenance.log"
-              fi
-              echo "$arm $(git rev-parse HEAD) $(sha256sum src/server.rt proofs/Lib.antt)" >> "$out/accept-provenance.log"
-            ) >> "$out/accept-tree-setup.log" 2>&1
-          done
-          for arm in stock probe; do
-            tree="$RUNNER_TEMP/accept-$arm"
-            (
-              cd "$tree"
-              cd benchmarks
-              test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
-              test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-              bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-                --sandbox_default_allow_network=false //:fang_server
-              install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/benchmark-bin/$arm"
-              echo "$arm target=//:fang_server o3=True proofs=default build=passed" >> "$out/accept-provenance.log"
-              sha256sum "$RUNNER_TEMP/benchmark-bin/$arm" >> "$out/accept-provenance.log"
-            ) > "$out/accept-$arm-build.log" 2>&1
-          done
       - name: Run alternating loopback samples
         env:
           REVISIONS: ${{ inputs.revisions || (needs.changes.outputs.regression == 'true' && github.event.pull_request.base.sha) || '' }}
@@ -349,20 +285,6 @@ jobs:
           "${command[@]}" "${arguments[@]}" \
             --bin-dir "$RUNNER_TEMP/benchmark-bin" --output "$RUNNER_TEMP/benchmark-output" \
             2>&1 | tee "$RUNNER_TEMP/benchmark-output/harness.log"
-      - name: Exercise the private probe with the proof-enabled server checks
-        if: github.event_name == 'workflow_dispatch' && inputs.matrix == 'accept'
-        run: |
-          cd "$RUNNER_TEMP/accept-probe"
-          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --test_output=errors //:protocol_test //tests:exchange_loopback_test \
-            > "$RUNNER_TEMP/benchmark-output/accept-protocol-checks.log" 2>&1
-          # Keep the instrumented accept probe out of consumer tests: trace
-          # records use stdout, and these tests intentionally enforce empty
-          # stdout for applications that do not print.
-          cd "$GITHUB_WORKSPACE/tests/consumer"
-          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --test_output=errors //:standalone_server_test //:app_loopback_test \
-            > "$RUNNER_TEMP/benchmark-output/accept-consumer-checks.log" 2>&1
       - name: Publish the step summary
         if: ${{ always() }}
         run: |
@@ -375,7 +297,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ inputs.matrix == 'accept' && 'fang-accept-observations' || inputs.matrix == 'listener' && 'fang-listener-observations' || inputs.matrix == 'diagnostic' && 'fang-batch-diagnostics' || 'fang-benchmarks' }}-${{ github.run_attempt }}
+          name: ${{ inputs.matrix == 'listener' && 'fang-listener-observations' || inputs.matrix == 'diagnostic' && 'fang-batch-diagnostics' || 'fang-benchmarks' }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/benchmark-output/
           retention-days: 30
           if-no-files-found: ignore

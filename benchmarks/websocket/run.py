@@ -165,7 +165,7 @@ def summarize(rows, metadata):
         "The one-second idle phase uses current process RSS; peak RSS includes all earlier phases.",
         "Client CPU near-budget is a diagnostic flag (>=90%), not proof of saturation. No throughput threshold.",
         "",
-        "| Budget | Sessions | Server | Phase | Valid samples | Median ops/s | P50 ms | P95 ms | P99 ms | Server CPU % | Client CPU % | Client near-budget runs | Server RSS MiB | Server peak RSS MiB | Threads |",
+        "| Budget | Sessions | Server | Phase | Valid samples | Median ops/s | P50 ms | P95 ms | P99 ms | Server CPU % | Client CPU % | Client near-budget/measured runs | Server RSS MiB | Server peak RSS MiB | Threads |",
         "| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for budget, clients, framework in itertools.product(metadata["placement"], CLIENTS, FRAMEWORKS):
@@ -176,11 +176,14 @@ def summarize(rows, metadata):
                 lines.append(f"| {budget} | {clients} | {framework} | {name} | 0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |")
                 continue
             value = lambda key: median([p[key] for p in phases])
+            def cpu_pct(key):
+                values = [p[key] for p in phases if p[key] is not None]
+                return f'{median(values)*100:.1f}' if values else 'n/a'
             rss = median([p["ServerAfter"]["RSS"] for p in phases]) / 2**20
             peak = median([p["ServerAfter"]["PeakRSS"] for p in phases]) / 2**20
             threads = median([p["ServerAfter"]["Threads"] for p in phases])
             timings = "n/a | n/a | n/a | n/a" if name == "idle" else f"{value('RPS'):.1f} | {value('P50NS')/1e6:.3f} | {value('P95NS')/1e6:.3f} | {value('P99NS')/1e6:.3f}"
-            lines.append(f"| {budget} | {clients} | {framework} | {name} | {len(phases)} | {timings} | {value('ServerCPUFraction')*100:.1f} | {value('ClientCPUFraction')*100:.1f} | {sum(p['ClientNearBudget'] for p in phases)} | {rss:.3f} | {peak:.3f} | {threads:g} |")
+            lines.append(f"| {budget} | {clients} | {framework} | {name} | {len(phases)} | {timings} | {cpu_pct('ServerCPUFraction')} | {cpu_pct('ClientCPUFraction')} | {sum(p['ClientNearBudget'] is True for p in phases)}/{sum(p['ClientNearBudget'] is not None for p in phases)} | {rss:.3f} | {peak:.3f} | {threads:g} |")
     lines += ["", "## Lifecycle", "",
               "| Budget | Sessions | Server | Valid samples | Going-away close frames | Abrupt closes | Invalid/timeout | Median stop wall ms |",
               "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |"]

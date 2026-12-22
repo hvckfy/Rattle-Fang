@@ -29,9 +29,8 @@ import (
 const (
 	maxMessage = 65536
 	messageBytes = 64
-	echoCount = 8
-	pingCount = 8
-	httpCount = 256
+	phaseMessages = 65536
+	httpCount = 4096
 	ioTimeout = 5 * time.Second
 )
 
@@ -239,9 +238,10 @@ type phase struct {
 	ClientAfter proc
 	ServerCPUSeconds float64
 	ClientCPUSeconds float64
-	ServerCPUFraction float64
-	ClientCPUFraction float64
-	ClientNearBudget bool
+	CPUStatus string
+	ServerCPUFraction *float64
+	ClientCPUFraction *float64
+	ClientNearBudget *bool
 }
 
 type report struct {
@@ -281,9 +281,19 @@ func timed(pid, ticks, serverCPUs, clientCPUs, expected int, name string, work f
 	if p.ServerAfter.Ticks < p.ServerBefore.Ticks || p.ClientAfter.Ticks < p.ClientBefore.Ticks { return p, errors.New("CPU ticks decreased") }
 	p.ServerCPUSeconds = float64(p.ServerAfter.Ticks-p.ServerBefore.Ticks)/float64(ticks)
 	p.ClientCPUSeconds = float64(p.ClientAfter.Ticks-p.ClientBefore.Ticks)/float64(ticks)
-	p.ServerCPUFraction = p.ServerCPUSeconds / p.WallSeconds / float64(serverCPUs)
-	p.ClientCPUFraction = p.ClientCPUSeconds / p.WallSeconds / float64(clientCPUs)
-	p.ClientNearBudget = p.ClientCPUFraction >= 0.9
+	p.CPUStatus = "insufficient_window"
+	if p.WallSeconds >= 10/float64(ticks) {
+		sf := p.ServerCPUSeconds / p.WallSeconds / float64(serverCPUs)
+		cf := p.ClientCPUSeconds / p.WallSeconds / float64(clientCPUs)
+		p.CPUStatus = "implausible_tick_window"
+		if sf <= 1.1 && cf <= 1.1 {
+			p.CPUStatus = "measured"
+			near := cf >= 0.9
+			p.ServerCPUFraction = &sf
+			p.ClientCPUFraction = &cf
+			p.ClientNearBudget = &near
+		}
+	}
 	p.RPS = float64(p.Success)/p.WallSeconds
 	if p.Success != 0 {
 		times := append([]int64(nil), p.LatencyNS...)
@@ -365,9 +375,9 @@ func run(port, pid, clients, ticks, serverCPUs, clientCPUs int, ready string) (r
 		})
 	}); err!=nil { return rep,err }
 	for _, kind := range []struct{name string;opcode,expected byte;count,size int}{
-		{"text",1,1,echoCount,messageBytes},
-		{"binary",2,2,echoCount,messageBytes},
-		{"ping",9,10,pingCount,16},
+		{"text",1,1,phaseMessages/clients,messageBytes},
+		{"binary",2,2,phaseMessages/clients,messageBytes},
+		{"ping",9,10,phaseMessages/clients,16},
 	} {
 		if err := measure(kind.name,clients*kind.count,func() outcome {
 			return parallel(clients,clients,func(i int)([]int64,error) {
