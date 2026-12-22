@@ -205,6 +205,10 @@ A sleep is a controlled surrogate for a blocking operation, not a database or as
 
 Select `matrix=sse` or label a pull request `benchmark-sse` to measure ordinary HTTP requests while 64 event streams have each sent an initial event and hold their producer for three seconds. The harness requires the setup to finish within two seconds, then sends 16 concurrent static JSON requests and checks both SSE events on every stream. Fang uses 64, 256 or 1,024 explicitly configured workers; Gin uses its normal runtime. Four repetitions rotate the arms. The artifact records setup time, probe latency, peak RSS, stream counts and failures. This tests blocking stream producers, not an asynchronous stream implementation.
 
+### Worker memory matrix
+
+Select `matrix=memory` or the `benchmark-memory` pull request label for a focused fixed-worker sweep (64, 256, 512, 768 and 1,024). It repeats static JSON keep-alive at 16 and 1,024 clients without a wait and at 1,024 clients with a 20 ms wait, using 65,536 requests and five rotated repetitions. The harness samples Linux process memory after one readiness request and after measurement, outside the timed interval: thread count, resident and virtual bytes, anonymous/file-backed residency, and proportional set size and private pages when the kernel exposes them. It retains map snapshots for the first repetition. A larger virtual stack reserve does not imply those pages are resident; the main stack's `VmStk` alone does not measure worker stacks.
+
 ## Workload
 
 - [Fang](../benchmarks/fang_server.rt), [Gin](../benchmarks/gin/main.go) and [Axum](../benchmarks/axum/src/main.rs) register the two endpoints below with no middleware or access logging. Each request is bodyless HTTP/1.1 and expects `200`, without compression or TLS.

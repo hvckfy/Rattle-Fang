@@ -10,7 +10,8 @@ from run import (SERVER_TIMEOUT, accept_cases, accept_measurement_covered, accep
                  accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
-                 server_command, sse_cases, trace_overhead, unavailable, verify_backlog, waiting_cases)
+                 memory_cases, process_memory, server_command, sse_cases, trace_overhead, unavailable,
+                 verify_backlog, waiting_cases)
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -432,6 +433,33 @@ def latency_row(arm, repetition, rps=1000.0, p99=1.0, status="passed", clients=1
 
 
 class WaitingTests(unittest.TestCase):
+    def test_memory_matrix_rotates_worker_counts(self):
+        cases = list(memory_cases())
+        self.assertEqual(len(cases), 75)
+        positions = {}
+        for start in range(0, 75, 5):
+            block = cases[start:start + 5]
+            self.assertEqual({case[5]["workers"] for case in block}, {64, 256, 512, 768, 1024})
+            self.assertEqual(len({(case[2], case[4], case[5]["wait_ms"]) for case in block}), 1)
+            for position, case in enumerate(block):
+                self.assertTrue(case[5]["memory_profile"])
+                positions.setdefault((case[2], case[5]["wait_ms"], case[5]["workers"]), []).append(position)
+        self.assertEqual(len(positions), 15)
+        self.assertTrue(all(sorted(seen) == list(range(5)) for seen in positions.values()))
+
+    def test_memory_snapshot_reports_bytes_and_thread_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "42").mkdir()
+            (root / "42/status").write_text("VmRSS:\t128 kB\nVmSize:\t1024 kB\nThreads:\t66\n")
+            (root / "42/smaps_rollup").write_text("Rss: 128 kB\nPrivate_Dirty: 64 kB\n")
+            (root / "42/smaps").write_text("example mapping\n")
+            result = process_memory(42, root, "ready", keep_maps=True, proc=root)
+            self.assertEqual(result["status"]["value"], dict(VmRSS=131072, VmSize=1048576, Threads=66))
+            self.assertEqual(result["smaps_rollup"]["value"]["Private_Dirty"], 65536)
+            self.assertEqual((root / "ready.smaps").read_text(), "example mapping\n")
+            self.assertEqual(process_memory(43, root, "missing", proc=root)["status"]["status"], "unavailable")
+
     def test_sse_matrix_rotates_all_four_arms(self):
         cases = list(sse_cases())
         self.assertEqual(len(cases), 16)

@@ -28,6 +28,8 @@ LATENCY_CLIENTS = (16, 64, 256, 1024)
 WAITING_REPETITIONS = 4
 WAITING_DELAYS = (1, 20, 100)
 WAITING_WORKERS = (64, 256, 1024)
+MEMORY_WORKERS = (64, 256, 512, 768, 1024)
+MEMORY_REPETITIONS = len(MEMORY_WORKERS)
 SSE_STREAMS = 64
 SSE_HOLD_SECONDS = 3
 SSE_PROBES = 16
@@ -97,6 +99,38 @@ def peak_rss(pid):
     except (OSError, ValueError):
         pass
     return unavailable("server VmHWM was not readable or not reported")
+
+
+def process_memory(pid, logs, phase, keep_maps=False, proc=Path("/proc")):
+    """Snapshot residency outside measured request time; maps may be unavailable."""
+    root = proc / str(pid)
+    report = {}
+    fields = {
+        "status": {"VmSize", "VmRSS", "VmHWM", "RssAnon", "RssFile", "RssShmem", "VmStk", "Threads"},
+        "smaps_rollup": {"Rss", "Pss", "Anonymous", "Private_Clean", "Private_Dirty", "Shared_Clean", "Shared_Dirty"},
+    }
+    for source, keys in fields.items():
+        try:
+            values = {}
+            for line in (root / source).read_text().splitlines():
+                key, _, tail = line.partition(":")
+                if key not in keys:
+                    continue
+                pieces = tail.split()
+                if len(pieces) == 1 and key == "Threads":
+                    values[key] = int(pieces[0])
+                elif len(pieces) == 2 and pieces[1] == "kB":
+                    values[key] = int(pieces[0]) * 1024
+            report[source] = observed(values) if values else unavailable("memory fields were absent")
+        except (OSError, ValueError) as error:
+            report[source] = unavailable(f"memory snapshot unavailable: {error}")
+    if keep_maps:
+        try:
+            (logs / f"{phase}.smaps").write_text((root / "smaps").read_text())
+            report["maps"] = observed(f"{phase}.smaps")
+        except OSError as error:
+            report["maps"] = unavailable(f"memory map snapshot unavailable: {error}")
+    return report
 
 
 def await_port(server, stdout):
@@ -435,6 +469,8 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     )
                     if report[phase]["status"] != "passed":
                         raise RuntimeError(f"{phase} workload failed")
+                    if phase == "readiness" and diagnostic and diagnostic.get("memory_profile"):
+                        report["memory"] = {"ready": process_memory(server.pid, logs, "ready", repetition == 1)}
 
                 if diagnostic and "sampling" in diagnostic:
                     report["listener"] = listener_context(server.pid, port, calibration)
@@ -446,6 +482,8 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     server.pid, diagnostic, report.get("listener"), windows,
                 )
                 report["server_peak_rss_bytes"] = peak_rss(server.pid)
+                if diagnostic and diagnostic.get("memory_profile"):
+                    report["memory"]["after"] = process_memory(server.pid, logs, "after", repetition == 1)
                 if report["measurement"]["status"] != "passed":
                     raise RuntimeError("measured workload failed")
             finally:
@@ -503,6 +541,8 @@ def summary(report):
         return waiting_summary(report)
     if report["matrix"] == "sse":
         return sse_summary(report)
+    if report["matrix"] == "memory":
+        return memory_summary(report)
 
     lines = [
         "## Fang, Gin and Axum loopback benchmark",
@@ -841,6 +881,47 @@ def backlog_cases():
                     requests=requests, stagger_ms=stagger, trace=True, sampling=True)
 
 
+def memory_cases():
+    cells = ((0, 16), (0, 1024), (20, 1024))
+    for repetition in range(1, MEMORY_REPETITIONS + 1):
+        first = (repetition - 1) % len(MEMORY_WORKERS)
+        for delay, clients in cells:
+            for workers in MEMORY_WORKERS[first:] + MEMORY_WORKERS[:first]:
+                yield "fang", "json", clients, "keep-alive", repetition, dict(
+                    variant=f"mem-{delay}ms-{workers}workers", requests=LATENCY_REQUESTS,
+                    stagger_ms=0, trace=False, wait_ms=delay, workers=workers, memory_profile=True)
+
+
+def memory_summary(report):
+    cells = {}
+    for row in report["samples"]:
+        diagnostic = row["diagnostic"]
+        cells.setdefault((diagnostic["wait_ms"], row["clients"], diagnostic["workers"]), []).append(row)
+    lines = [
+        f"## Worker memory comparison: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']}", "",
+        "Memory snapshots occur outside measured request time; the ready snapshot follows one health request.", "",
+        "| Wait ms | Clients | Workers | Passed | Req/s | P99 ms | Ready RSS MiB | Peak RSS MiB | Threads |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for (delay, clients, workers), rows in cells.items():
+        valid = [row for row in rows if row["status"] == "passed"]
+        def median(values, digits=2):
+            return f"{statistics.median(values):,.{digits}f}" if values and None not in values else "n/a"
+        def ready(row, key):
+            return (row.get("memory", {}).get("ready", {}).get("status", {}).get("value") or {}).get(key)
+        def mib(value):
+            return value / 2**20 if value is not None else None
+        lines.append("| " + " | ".join(map(str, (delay, clients, workers, f"{len(valid)}/{len(rows)}",
+                     median([row["measurement"]["requests_per_second"] for row in valid], 0),
+                     median([row["measurement"]["latency_ms"]["p99"] for row in valid]),
+                     median([mib(ready(row, "VmRSS")) for row in valid]),
+                     median([mib(row["server_peak_rss_bytes"]["value"]) for row in valid]),
+                     median([ready(row, "Threads") for row in valid], 0)))) + " |")
+    lines += ["", "See `memory-results.json` and the per-sample map snapshots. VmStk alone is not a measurement of every worker stack."]
+    return "\n".join(lines) + "\n"
+
+
 def sse_cases():
     arms = tuple(("fang", workers) for workers in WAITING_WORKERS) + (("gin", None),)
     for repetition in range(1, WAITING_REPETITIONS + 1):
@@ -1123,7 +1204,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
             failed = True
             publish()
             print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
-            if matrix not in ("backlog", "latency", "waiting"):
+            if matrix not in ("backlog", "latency", "waiting", "memory"):
                 return 1
             continue
         publish()
@@ -1144,7 +1225,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog", "accept",
-                                             "latency", "waiting", "sse"), required=True)
+                                             "latency", "waiting", "sse", "memory"), required=True)
     parser.add_argument("--revision", action="append", default=[], metavar="COMMIT",
                         help="another Fang executable in the bin directory; the first is the latency reference")
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -1166,7 +1247,7 @@ def main():
 
     def publish():
         filename = (f"{args.matrix}-results.json"
-                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting", "sse") else "results.json")
+                    if args.matrix in ("listener", "diagnostic", "backlog", "accept", "latency", "waiting", "sse", "memory") else "results.json")
         (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
 
@@ -1179,16 +1260,17 @@ def main():
         publish()
         return 0 if report["status"] == "passed" else 1
 
-    if args.matrix == "waiting":
+    if args.matrix in ("waiting", "memory"):
         report["metadata"]["binaries"] = binary_identity(binaries)
-        report["metadata"]["worker_candidates"] = WAITING_WORKERS
+        report["metadata"]["worker_candidates"] = MEMORY_WORKERS if args.matrix == "memory" else WAITING_WORKERS
         report["metadata"]["pids_max"] = (Path("/sys/fs/cgroup/pids.max").read_text().strip()
                                           if Path("/sys/fs/cgroup/pids.max").is_file() else None)
 
         def run_waiting_sample(framework, workload, clients, mode, repetition, diagnostic):
             return sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
 
-        return run_matrix_cases(args.matrix, waiting_cases(), report, publish, run_waiting_sample)
+        cases = memory_cases() if args.matrix == "memory" else waiting_cases()
+        return run_matrix_cases(args.matrix, cases, report, publish, run_waiting_sample)
 
     if args.matrix == "latency":
         report["reference"] = args.revision[0] if args.revision else "gin"

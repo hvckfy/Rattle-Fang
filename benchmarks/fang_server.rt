@@ -20,8 +20,12 @@ fn main() -> io::Result<()> {
         if option == b"--backlog=128" && !backlog_set {
             config.listen_backlog = 128;
             backlog_set = true;
-        } else if (option == b"--workers=64" || option == b"--workers=256" || option == b"--workers=1024") && !workers_set {
-            workers = if option == b"--workers=64" { 64 } else if option == b"--workers=256" { 256 } else { 1024 };
+        } else if (option == b"--workers=64" || option == b"--workers=256" || option == b"--workers=512" || option == b"--workers=768" || option == b"--workers=1024") && !workers_set {
+            workers = if option == b"--workers=64" { 64 }
+                else if option == b"--workers=256" { 256 }
+                else if option == b"--workers=512" { 512 }
+                else if option == b"--workers=768" { 768 }
+                else { 1024 };
             workers_set = true;
         } else if (option == b"--wait-ms=0" || option == b"--wait-ms=1" || option == b"--wait-ms=20" || option == b"--wait-ms=100") && !wait_set {
             wait_ms = if option == b"--wait-ms=0" { 0 } else if option == b"--wait-ms=1" { 1 } else if option == b"--wait-ms=20" { 20 } else { 100 };
