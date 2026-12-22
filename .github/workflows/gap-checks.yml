@@ -1,8 +1,8 @@
-name: Tail trace
+name: Gap checks
 
 on:
   push:
-    branches: [chore/192-tail-trace]
+    branches: [chore/276-gap]
 
 permissions:
   contents: read
@@ -42,12 +42,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - {name: before, revision: d0b6e36d437884e47602ddb54ce0e61d46b27943}
-          - {name: after, revision: 8c43652fae8424caf904f44e8af99f263a8659cf}
-          - {name: yield, revision: 3b910a4399fac3a75c064a35da97a82e5557ccb3}
-          - {name: yieldwait, revision: 5db31e6510e083ea6b2f3c25758987c3bf951865}
-          - {name: w2, revision: ef54c89bd019a45d33dc86e184ee4e656f3206c5}
-          - {name: w4, revision: 1a303b503abb0298709d9dc5f9bfa1cb9dd8f535}
+          - {name: fang, revision: 30f60d02f694e6e44aaada4e96f7b66f959d0ddd}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -80,12 +75,11 @@ jobs:
   measure:
     needs: [others, fang]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        suite: [variants, split]
-        sample: [1, 2, 3]
+        sample: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -101,12 +95,8 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo; uname -r
           sudo ip netns add side
           sudo ip -n side link set lo up
-          if [ "${{ matrix.suite }}" = variants ]; then
-            servers=("before=$RUNNER_TEMP/bin/before" "after=$RUNNER_TEMP/bin/after" "yield=$RUNNER_TEMP/bin/yield" "yieldwait=$RUNNER_TEMP/bin/yieldwait" "w2=$RUNNER_TEMP/bin/w2" "w4=$RUNNER_TEMP/bin/w4")
-          else
-            servers=("before=$RUNNER_TEMP/bin/before" "after=$RUNNER_TEMP/bin/after" "nice19=nice -n 19 $RUNNER_TEMP/bin/after" "yieldwait=$RUNNER_TEMP/bin/yieldwait" "gin=$RUNNER_TEMP/bin/gin" "axum=$RUNNER_TEMP/bin/axum")
-          fi
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" \
-            python3 -I .github/side/affinity_checks.py "$RUNNER_TEMP/bin/client" "${{ matrix.suite }}" "${servers[@]}"
+            python3 -I .github/side/gap_checks.py "$RUNNER_TEMP/bin/client" "fang=$RUNNER_TEMP/bin/fang" \
+            "axum=$RUNNER_TEMP/bin/axum" "gin=$RUNNER_TEMP/bin/gin"

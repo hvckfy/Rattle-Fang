@@ -172,6 +172,10 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 				trace.Requests = append(trace.Requests, request)
 			}
 			start = time.Now()
+			if every > 0 && i < onConn {
+				start = begin.Add(first + every*time.Duration(requests-remaining+i))
+				time.Sleep(time.Until(start))
+			}
 		}
 		var last *requestTrace
 		if trace != nil && err == nil {
