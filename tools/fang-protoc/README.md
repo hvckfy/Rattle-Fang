@@ -9,10 +9,10 @@ The selected generation-time compiler is official [protoc 37.1](https://github.c
 On the supported hosted Linux toolchain, build the native binary from this directory:
 
 ```sh
-bazel build //:protoc-gen-rattle
+bazel build //:protoc_gen_rattle
 cd example
 mkdir -p generated
-protoc --plugin=protoc-gen-rattle=../bazel-bin/protoc-gen-rattle \
+protoc --plugin=protoc-gen-rattle=../bazel-bin/protoc_gen_rattle \
   --rattle_out=generated -I . common.proto sample.proto
 bazel build //:consumer
 ```
@@ -23,6 +23,6 @@ All transitive imports must be explicitly selected in the same invocation; a sin
 
 Supports proto3 scalar, enum numbers (including unknown values), nested and acyclic message references, explicit optional presence, repeated and packed scalars (including decoding unpacked/packed mixed input), repeated messages, explicit selected imports and service metadata. Floating-point fields use exact IEEE-754 bit patterns rather than an implicit floating comparison. Singular messages merge occurrences using inherited reader depth; known wrong wire types are rejected, and unknown fields are skipped rather than retained. Oneofs other than synthetic proto3 optional, maps, recursive message references, unselected imports, proto2/editions, extensions and explicit defaults are rejected. No serialization canonicality or full Protobuf conformance is claimed.
 
-The existing bounded codec limits descriptor request and response to 65,531 bytes, nesting to 16, and generated output accordingly. This is intentionally a small tool for bounded schemas. Oversized requests fail rather than allocate unbounded memory. Existing runtime message size/depth ceilings are unchanged. Output is deterministic for the same compiler request, with no timestamps or environment-dependent source paths. The plugin and generated consumer must compile with proofs enabled; that does not constitute a formal proof of every Protobuf semantic.
+The generator accepts at most 16 selected files/imports, 64 messages and 64 enums per schema, 64 fields per message, 128 enum values per enum, 64 methods and 128-byte identifiers (qualified names shorter than 512 bytes). These limits bound validation work before emitting source. The existing bounded codec limits descriptor request and response to 65,531 bytes, nesting to 16, and generated output accordingly. This is intentionally a small tool for bounded schemas. Oversized requests fail rather than allocate unbounded memory. Existing runtime message size/depth ceilings are unchanged. Output is deterministic for the same compiler request, with no timestamps or environment-dependent source paths. The plugin and generated consumer must compile with proofs enabled; that does not constitute a formal proof of every Protobuf semantic.
 
 The hosted workflow generates twice and compares the output, builds a separate consumer module, and exchanges messages with the existing pinned official Python oracle. Python is CI test-only, not a generator or consumer build requirement.

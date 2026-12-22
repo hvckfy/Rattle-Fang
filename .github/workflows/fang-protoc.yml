@@ -61,13 +61,13 @@ jobs:
         working-directory: tools/fang-protoc
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:protoc-gen-rattle
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:protoc_gen_rattle
       - name: Generate twice and reject unsupported schemas
         working-directory: tools/fang-protoc/example
         run: |
           set -euo pipefail
           protoc="$RUNNER_TEMP/protoc/bin/protoc"
-          plugin="$PWD/../bazel-bin/protoc-gen-rattle"
+          plugin="$PWD/../bazel-bin/protoc_gen_rattle"
           mkdir -p generated "$RUNNER_TEMP/proto-repeat"
           "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out=generated -I . common.proto sample.proto
           "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/proto-repeat" -I . common.proto sample.proto
@@ -77,6 +77,10 @@ jobs:
           printf 'syntax = "proto3"; message M { oneof pick { int32 a = 1; } }\n' > "$RUNNER_TEMP/unsupported/oneof.proto"
           if "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/unsupported" -I "$RUNNER_TEMP/unsupported" "$RUNNER_TEMP/unsupported/oneof.proto" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
           grep -F 'oneof is unsupported' "$RUNNER_TEMP/unsupported/error"
+          test ! -f "$RUNNER_TEMP/unsupported/fang_proto.rt"
+          { echo 'syntax = "proto3";'; for i in $(seq 1 65); do echo "message M$i {}"; done; } > "$RUNNER_TEMP/unsupported/many.proto"
+          if timeout 10s "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/unsupported" -I "$RUNNER_TEMP/unsupported" "$RUNNER_TEMP/unsupported/many.proto" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+          grep -F 'message type count exceeds schema limit' "$RUNNER_TEMP/unsupported/error"
           test ! -f "$RUNNER_TEMP/unsupported/fang_proto.rt"
       - name: Build generated source in independent proof-enabled consumer
         working-directory: tools/fang-protoc/example

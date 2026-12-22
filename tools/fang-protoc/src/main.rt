@@ -13,11 +13,17 @@ impl From<WireError> for Problem {
     fn from(error: WireError) -> Self { Self::Wire(error) }
 }
 type Answer<T> = Result<T, Problem>;
+const MAX_FILES: usize = 16;
+const MAX_TYPES: usize = 64;
+const MAX_FIELDS: usize = 64;
+const MAX_ENUM_VALUES: usize = 128;
+const MAX_METHODS: usize = 64;
+const MAX_NAME: usize = 128;
 
 fn fail<T>(message: &'static str) -> Answer<T> { Err(Problem::Schema(message)) }
 
 fn identifier(name: &str) -> bool {
-    if name.is_empty() { return false; }
+    if name.is_empty() || name.len() > MAX_NAME { return false; }
     let mut first = true;
     for byte in name.as_bytes() {
         let b = *byte;
@@ -30,6 +36,7 @@ fn identifier(name: &str) -> bool {
 
 fn qualified(package: &str, name: &str) -> Answer<String> {
     if !identifier(name) { return fail("invalid descriptor identifier"); }
+    if package.len() + name.len() >= 512 { return fail("qualified name exceeds schema limit"); }
     if package.is_empty() { Ok(name.to_string()) } else { Ok(format!("{}.{}", package, name)) }
 }
 
@@ -112,6 +119,7 @@ fn enum_type(mut r: Reader<'_>, parent: &str, schema: &mut Schema) -> Answer<()>
                 if q.number() == 2 { number = q.int32()?; }
             }
             if !identifier(&n) { return fail("invalid enum value name"); }
+            if values.len() >= MAX_ENUM_VALUES { return fail("enum value count exceeds schema limit"); }
             values.push(EnumValue { name: n, number });
         }
     }
@@ -123,6 +131,7 @@ fn enum_type(mut r: Reader<'_>, parent: &str, schema: &mut Schema) -> Answer<()>
             if i != j && v.name == other.name { return fail("duplicate enum value name"); }
         }
     }
+    if schema.enums.len() >= MAX_TYPES { return fail("enum type count exceeds schema limit"); }
     schema.enums.push(EnumType { name: full, values });
     Ok(())
 }
@@ -135,9 +144,9 @@ fn message(mut r: Reader<'_>, parent: &str, schema: &mut Schema) -> Answer<()> {
     while let Some(p) = r.next()? {
         match p.number() {
             1 => name = p.string()?.to_string(),
-            2 => fields.push(member(p.message()?)?),
-            3 => children.push(p.message()?),
-            4 => enums.push(p.message()?),
+            2 => { if fields.len() >= MAX_FIELDS { return fail("field count exceeds schema limit"); } fields.push(member(p.message()?)?); },
+            3 => { if children.len() >= MAX_TYPES { return fail("message type count exceeds schema limit"); } children.push(p.message()?); },
+            4 => { if enums.len() >= MAX_TYPES { return fail("enum type count exceeds schema limit"); } enums.push(p.message()?); },
             5 | 6 => return fail("extensions are unsupported"),
             7 => {
                 let mut options = p.message()?;
@@ -158,6 +167,7 @@ fn message(mut r: Reader<'_>, parent: &str, schema: &mut Schema) -> Answer<()> {
     }
     for child in children { message(child, &full, schema)?; }
     for item in enums { enum_type(item, &full, schema)?; }
+    if schema.messages.len() >= MAX_TYPES { return fail("message type count exceeds schema limit"); }
     schema.messages.push(Message { name: full, fields });
     Ok(())
 }
@@ -167,7 +177,7 @@ fn service(mut r: Reader<'_>, package: &str, schema: &mut Schema) -> Answer<()> 
     let mut methods = Vec::new();
     while let Some(p) = r.next()? {
         if p.number() == 1 { name = p.string()?.to_string(); }
-        if p.number() == 2 { methods.push(p.message()?); }
+        if p.number() == 2 { if methods.len() >= MAX_METHODS { return fail("method count exceeds schema limit"); } methods.push(p.message()?); }
     }
     let full = qualified(package, &name)?;
     for mut item in methods {
@@ -187,6 +197,7 @@ fn service(mut r: Reader<'_>, package: &str, schema: &mut Schema) -> Answer<()> 
             }
         }
         if !identifier(&method) { return fail("invalid service method name"); }
+        if schema.methods.len() >= MAX_METHODS { return fail("method count exceeds schema limit"); }
         schema.methods.push(Method { path: format!("/{}/{}", full, method), input, output, client_stream, server_stream });
     }
     Ok(())
@@ -204,10 +215,10 @@ fn file(mut r: Reader<'_>, selected: &[String], schema: &mut Schema) -> Answer<S
         match p.number() {
             1 => name = p.string()?.to_string(),
             2 => package = p.string()?.to_string(),
-            3 => imports.push(p.string()?.to_string()),
-            4 => messages.push(p.message()?),
-            5 => enums.push(p.message()?),
-            6 => services.push(p.message()?),
+            3 => { if imports.len() >= MAX_FILES { return fail("import count exceeds schema limit"); } imports.push(p.string()?.to_string()); },
+            4 => { if messages.len() >= MAX_TYPES { return fail("message type count exceeds schema limit"); } messages.push(p.message()?); },
+            5 => { if enums.len() >= MAX_TYPES { return fail("enum type count exceeds schema limit"); } enums.push(p.message()?); },
+            6 => { if services.len() >= MAX_METHODS { return fail("service count exceeds schema limit"); } services.push(p.message()?); },
             7 => return fail("extensions are unsupported"),
             12 => syntax = p.string()?.to_string(),
             _ => (),
@@ -231,9 +242,9 @@ fn parse(bytes: &[u8]) -> Answer<Schema> {
     let mut descriptors = Vec::new();
     while let Some(p) = r.next()? {
         match p.number() {
-            1 => selected.push(p.string()?.to_string()),
+            1 => { if selected.len() >= MAX_FILES { return fail("file count exceeds schema limit"); } selected.push(p.string()?.to_string()); },
             2 => if !p.string()?.is_empty() { return fail("plugin parameters are unsupported"); },
-            15 => descriptors.push(p.message()?),
+            15 => { if descriptors.len() >= MAX_FILES { return fail("file count exceeds schema limit"); } descriptors.push(p.message()?); },
             _ => (),
         }
     }
@@ -422,6 +433,7 @@ fn validate(schema: &Schema) -> Answer<()> {
     // limits generated value layout and call graphs without boxing machinery.
     let mut resolved: Vec<String> = Vec::new();
     for _ in 0..schema.messages.len() {
+        let before = resolved.len();
         for m in &schema.messages {
             if resolved.iter().any(|n| n == &m.name) { continue; }
             let mut ready = true;
@@ -433,6 +445,7 @@ fn validate(schema: &Schema) -> Answer<()> {
             }
             if ready { resolved.push(m.name.clone()); }
         }
+        if resolved.len() == schema.messages.len() || resolved.len() == before { break; }
     }
     if resolved.len() != schema.messages.len() { return fail("recursive messages are unsupported"); }
     for (i, e) in schema.enums.iter().enumerate() {
