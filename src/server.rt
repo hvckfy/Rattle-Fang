@@ -1,5 +1,5 @@
 use crate::pool::Pool;
-use crate::{exchange_bounded, Middleware, Route, Router, Service, BODY_LIMIT};
+use crate::{exchange_bounded, Middleware, Route, Router, Service, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::Input;
 use std::io;
@@ -30,13 +30,15 @@ const ENOBUFS: i32 = 105;
 const EHOSTDOWN: i32 = 112;
 const EHOSTUNREACH: i32 = 113;
 
-/// Listener and per-connection limits. Both byte caps must be in 1..=65536. Timeouts
-/// must be positive and no longer than 24 hours.
+/// Listener and per-connection limits. Both byte caps must be in 1..=67108864 (64 MiB).
+/// Timeouts must be positive and no longer than 24 hours.
 /// Defaults: 65,536 bytes for each cap and five seconds for each timeout.
 pub struct ServerConfig {
     /// Requested Linux listen queue limit, 1..=i32::MAX (default 4096).
     /// Linux caps it at `net.core.somaxconn`.
     pub listen_backlog: u32,
+    /// Maximum decoded request body. Each worker can hold one body in memory. The complete body
+    /// must arrive within `read_timeout`, so raise both together.
     pub request_body_limit: usize,
     /// Maximum buffered body, raw stream unit, or encoded SSE event (not total stream size).
     pub response_body_limit: usize,
@@ -62,7 +64,7 @@ impl ServerConfig {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         for limit in [self.request_body_limit, self.response_body_limit] {
-            if limit == 0 || limit > BODY_LIMIT { return Err(io::ErrorKind::InvalidInput.into()); }
+            if limit == 0 || limit > MAX_BODY_LIMIT { return Err(io::ErrorKind::InvalidInput.into()); }
         }
         for timeout in [self.idle_timeout, self.read_timeout, self.write_timeout] {
             if timeout.is_zero() || timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
@@ -634,7 +636,11 @@ fn fatal_accept_joins_waiting_workers() {
 fn configuration_rejects_out_of_range_limits() {
     let mut config = ServerConfig::default();
     assert!(config.validate().is_ok());
-    for bad in [0, BODY_LIMIT + 1] {
+    for limit in [1, BODY_LIMIT + 1, MAX_BODY_LIMIT] {
+        assert!(ServerConfig { request_body_limit: limit, response_body_limit: limit, ..ServerConfig::default() }
+            .validate().is_ok());
+    }
+    for bad in [0, MAX_BODY_LIMIT + 1] {
         config.request_body_limit = bad;
         assert!(config.validate().is_err());
         config.request_body_limit = 1;
