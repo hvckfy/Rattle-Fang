@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+use crate::{Connection, Error, Transport, MAX_SUBJECT_BYTES};
+use crate::info::validate_consumer;
+use crate::protocol::number;
+
+const MAX_NAME_BYTES: usize = 64;
+
+fn name_valid(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > MAX_NAME_BYTES { return false; }
+    for b in name {
+        if !(*b >= b'a' && *b <= b'z') && !(*b >= b'A' && *b <= b'Z')
+            && !(*b >= b'0' && *b <= b'9') && *b != b'_' && *b != b'-' {
+            return false;
+        }
+    }
+    true
+}
+
+fn subject(prefix: &[u8], stream: &[u8], consumer: &[u8]) -> Vec<u8> {
+    let mut result = prefix.to_vec();
+    result.extend_from_slice(stream);
+    result.push(b'.');
+    result.extend_from_slice(consumer);
+    result
+}
+
+pub struct DeliveryMetadata {
+    pub deliveries: u64,
+    pub stream_sequence: u64,
+    pub consumer_sequence: u64,
+    pub timestamp_ns: u64,
+    pub pending: u64,
+}
+
+fn metadata(reply: &[u8], stream: &[u8], consumer: &[u8]) -> Result<DeliveryMetadata, Error> {
+    if reply.len() > MAX_SUBJECT_BYTES { return Err(Error::Limit); }
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    for i in 0..=reply.len() {
+        if i == reply.len() || reply[i] == b'.' {
+            if i == start || tokens.len() == 11 { return Err(Error::Protocol); }
+            tokens.push(&reply[start..i]);
+            start = i+1;
+        }
+    }
+    if tokens.len() != 9 && tokens.len() != 11 { return Err(Error::Protocol); }
+    if tokens[0] != b"$JS" || tokens[1] != b"ACK" { return Err(Error::Protocol); }
+    let offset = if tokens.len() == 11 { 4 } else { 2 };
+    if tokens[offset] != stream || tokens[offset+1] != consumer { return Err(Error::Protocol); }
+    let deliveries = number(tokens[offset+2])?;
+    let stream_sequence = number(tokens[offset+3])?;
+    let consumer_sequence = number(tokens[offset+4])?;
+    if deliveries == 0 || stream_sequence == 0 || consumer_sequence == 0 { return Err(Error::Protocol); }
+    Ok(DeliveryMetadata { deliveries, stream_sequence, consumer_sequence,
+        timestamp_ns: number(tokens[offset+5])?, pending: number(tokens[offset+6])? })
+}
+
+/// A pre-provisioned durable pull consumer using explicit acknowledgements.
+/// The caller configures retention, ack wait and maximum unacknowledged
+/// deliveries on the server. No consumer is created or deleted implicitly.
+pub struct DurablePull {
+    stream: Vec<u8>,
+    consumer: Vec<u8>,
+}
+
+impl DurablePull {
+    /// Verify the named consumer is a durable pull consumer with explicit ACKs.
+    /// The caller supplies a fresh unique reply subject for each request.
+    pub fn bind<T: Transport>(client: &mut Connection<T>, stream: &[u8], consumer: &[u8], inbox: &[u8]) -> Result<Self, Error> {
+        if !name_valid(stream) || !name_valid(consumer) { return Err(Error::InvalidInput); }
+        let query = subject(b"$JS.API.CONSUMER.INFO.", stream, consumer);
+        let message = client.request(&query, inbox, b"")?;
+        if message.status.is_some() { return Err(Error::Server); }
+        validate_consumer(&message.payload, stream, consumer)?;
+        Ok(Self { stream: stream.to_vec(), consumer: consumer.to_vec() })
+    }
+
+    /// Request exactly one currently available message without persistent
+    /// waiting pulls on the server. An empty 404 status returns None.
+    pub fn fetch<T: Transport>(&self, client: &mut Connection<T>, inbox: &[u8]) -> Result<Option<Delivery>, Error> {
+        let query = subject(b"$JS.API.CONSUMER.MSG.NEXT.", &self.stream, &self.consumer);
+        let message = client.request(&query, inbox, b"{\"batch\":1,\"no_wait\":true}")?;
+        if message.reply.is_none() {
+            if message.status == Some(404) && message.payload.is_empty() { return Ok(None); }
+            if message.status.is_some() { return Err(Error::Server); }
+        }
+        let ack_subject = match message.reply {
+            Some(reply) => reply,
+            None => return Err(Error::Protocol),
+        };
+        let details = metadata(&ack_subject, &self.stream, &self.consumer)?;
+        Ok(Some(Delivery { subject: message.subject, headers: message.headers,
+            payload: message.payload, metadata: details, ack_subject }))
+    }
+}
+
+/// One delivered message. Drop without acknowledgement leaves delivery
+/// pending; the server may redeliver it. ACK consumes the handle; a lost reply
+/// is ambiguous and no acknowledgement is automatically retried.
+pub struct Delivery {
+    pub subject: Vec<u8>,
+    pub headers: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub metadata: DeliveryMetadata,
+    ack_subject: Vec<u8>,
+}
+
+impl Delivery {
+    /// Request a server confirmation for an explicit acknowledgement (double
+    /// ack). An uncertain result does not imply the server failed to record it.
+    pub fn ack<T: Transport>(self, client: &mut Connection<T>, inbox: &[u8]) -> Result<(), Error> {
+        let confirmation = client.request(&self.ack_subject, inbox, b"+ACK")?;
+        if confirmation.status.is_some() || !confirmation.payload.is_empty() { return Err(Error::Protocol); }
+        Ok(())
+    }
+
+    /// Send a negative acknowledgement and wait for server PONG. A PONG
+    /// establishes protocol processing, not a confirmed durable state change.
+    pub fn nak<T: Transport>(self, client: &mut Connection<T>) -> Result<(), Error> {
+        client.publish_and_flush(&self.ack_subject, None, b"-NAK")
+    }
+}
+
+#[test]
+fn ack_subjects_are_bounded_and_tied_to_consumer() {
+    let v1 = metadata(b"$JS.ACK.orders.worker.2.3.4.5.6", b"orders", b"worker").unwrap();
+    assert_eq!(v1.deliveries, 2);
+    assert_eq!(v1.stream_sequence, 3);
+    let v2 = metadata(b"$JS.ACK._.hash.orders.worker.2.3.4.5.6", b"orders", b"worker").unwrap();
+    assert_eq!(v2.pending, 6);
+    assert!(metadata(b"$JS.ACK.orders.other.2.3.4.5.6", b"orders", b"worker").is_err());
+    assert!(metadata(b"$JS.ACK.orders.worker.0.3.4.5.6", b"orders", b"worker").is_err());
+    assert!(metadata(b"$JS.ACK.orders.worker.2.3.4.x.6", b"orders", b"worker").is_err());
+    assert!(metadata(b"$JS.ACK.orders.worker.2.3.4.18446744073709551616.6", b"orders", b"worker").is_err());
+    assert!(metadata(b"OTHER.orders.worker.2.3.4.5.6", b"orders", b"worker").is_err());
+    assert!(!name_valid(b"other.*"));
+}

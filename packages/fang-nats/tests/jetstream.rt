@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+use fang_nats::{Client, Credentials, Delivery, DurablePull, Error, Options};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn options(password: &[u8]) -> Options {
+    Options::new(Duration::from_secs(3)).unwrap().with_credentials(Credentials::user_password(b"fang_fixture", password).unwrap())
+}
+
+fn next_inbox(serial: &mut u64) -> Vec<u8> {
+    *serial += 1;
+    let mut value = b"_INBOX.fang.jetstream.".to_vec();
+    value.extend_from_slice(serial.to_string().as_bytes());
+    value
+}
+
+fn next(consumer: &DurablePull, client: &mut Client, serial: &mut u64) -> Delivery {
+    for _ in 0..30 {
+        match consumer.fetch(client, &next_inbox(serial)).unwrap() {
+            Some(delivery) => return delivery,
+            None => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    panic!("expected JetStream delivery");
+}
+
+fn main() {
+    let password = std::env::var_bytes(b"FANG_NATS_TEST_PASSWORD").expect("missing fixture password");
+    let address: SocketAddr = "127.0.0.1:14222".parse().unwrap();
+    let opts = options(password);
+    let mut client = Client::connect(address, &opts).unwrap();
+    let mut serial = 0u64;
+    let stream = b"FANG_EVENTS";
+    let name = b"worker";
+    // Test-only administrative calls provision isolated resources; applications
+    // bind existing durable consumers using the scoped API.
+    let created = client.request(b"$JS.API.STREAM.CREATE.FANG_EVENTS", &next_inbox(&mut serial),
+        b"{\"name\":\"FANG_EVENTS\",\"subjects\":[\"events.fixture\"],\"storage\":\"memory\",\"max_msgs\":32,\"max_bytes\":1048576}").unwrap();
+    assert!(created.status.is_none() && !created.payload.is_empty());
+    let created = client.request(b"$JS.API.CONSUMER.CREATE.FANG_EVENTS.worker", &next_inbox(&mut serial),
+        b"{\"stream_name\":\"FANG_EVENTS\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\",\"ack_wait\":1000000000,\"max_ack_pending\":1}}").unwrap();
+    assert!(created.status.is_none() && !created.payload.is_empty());
+
+    assert!(DurablePull::bind(&mut client, stream, b"missing", &next_inbox(&mut serial)).is_err());
+    let durable = DurablePull::bind(&mut client, stream, name, &next_inbox(&mut serial)).unwrap();
+    assert!(durable.fetch(&mut client, &next_inbox(&mut serial)).unwrap().is_none());
+    let published = client.request(b"events.fixture", &next_inbox(&mut serial), b"\x00\xff").unwrap();
+    assert!(published.status.is_none() && !published.payload.is_empty());
+
+    let delivery = next(&durable, &mut client, &mut serial);
+    let sequence = delivery.metadata.stream_sequence;
+    assert_eq!(delivery.payload.as_slice(), b"\x00\xff");
+    assert_eq!(delivery.metadata.deliveries, 1);
+    delivery.nak(&mut client).unwrap();
+
+    let delivery = next(&durable, &mut client, &mut serial);
+    assert_eq!(delivery.metadata.stream_sequence, sequence);
+    assert!(delivery.metadata.deliveries >= 2);
+    // Closed connection means the ack was not sent. The same durable consumer
+    // can fetch the unacknowledged message after its configured ack wait.
+    client.close();
+    assert!(matches!(delivery.ack(&mut client, &next_inbox(&mut serial)), Err(Error::Closed)));
+    let mut client = Client::connect(address, &opts).unwrap();
+    let durable = DurablePull::bind(&mut client, stream, name, &next_inbox(&mut serial)).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    let delivery = next(&durable, &mut client, &mut serial);
+    assert_eq!(delivery.metadata.stream_sequence, sequence);
+    assert!(delivery.metadata.deliveries >= 3);
+    delivery.ack(&mut client, &next_inbox(&mut serial)).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(durable.fetch(&mut client, &next_inbox(&mut serial)).unwrap().is_none());
+
+    // Reject a server-provisioned non-explicit consumer rather than silently
+    // acknowledging other workers' deliveries via AckAll.
+    let _created = client.request(b"$JS.API.CONSUMER.CREATE.FANG_EVENTS.allack", &next_inbox(&mut serial),
+        b"{\"stream_name\":\"FANG_EVENTS\",\"config\":{\"durable_name\":\"allack\",\"ack_policy\":\"all\"}}").unwrap();
+    assert!(DurablePull::bind(&mut client, stream, b"allack", &next_inbox(&mut serial)).is_err());
+    println!("JetStream durable pull ACK/NAK and redelivery integration passed");
+}

@@ -346,7 +346,7 @@ impl<T: Transport> Session<T> {
         self.wire.send(&command, until)?;
         let message = self.receive(token, until)?;
         self.remove_subscription(token);
-        if message.status == Some(503) && message.payload.is_empty() {
+        if message.status == Some(503) && message.payload.is_empty() && message.reply.is_none() {
             return Err(Error::NoResponders);
         }
         Ok(message)
@@ -413,6 +413,21 @@ impl<T: Transport> Connection<T> {
         let until = deadline(self.timeout)?;
         let result = match &mut self.session {
             Some(session) => session.wire.send(&command, until),
+            None => return Err(Error::Closed),
+        };
+        self.finish(result)
+    }
+
+    /// Send PUB and wait for server PONG under one absolute deadline.
+    pub fn publish_and_flush(&mut self, subject: &[u8], reply: Option<&[u8]>, payload: &[u8]) -> Result<(), Error> {
+        if payload.len() > self.max_payload()? { return Err(Error::Limit); }
+        let command = publish_frame(subject, reply, payload)?;
+        let until = deadline(self.timeout)?;
+        let result = match &mut self.session {
+            Some(session) => match session.wire.send(&command, until) {
+                Ok(()) => session.flush(until),
+                Err(error) => Err(error),
+            },
             None => return Err(Error::Closed),
         };
         self.finish(result)
