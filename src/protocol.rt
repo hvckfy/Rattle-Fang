@@ -4,6 +4,8 @@ mod multipart;
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
 use crate::{hex, ApplicationError, JsonError, JsonObject, JsonRecordError, JsonText, RequestError, BODY_LIMIT, MAX_BODY_LIMIT};
+#[cfg(test)]
+use crate::MAX_STREAM_LIMIT;
 use std::net::{IpAddr, SocketAddr};
 
 pub(super) const LINE_LIMIT: usize = 2048;
@@ -732,21 +734,23 @@ pub(super) struct Chunks {
     state: ChunkState,
     line: Vec<u8>,
     overhead: usize,
+    overhead_limit: usize,
 }
 
 impl Chunks {
-    pub(super) fn new() -> Self {
-        Self { state: ChunkState::Size, line: Vec::new(), overhead: 0 }
+    pub(super) fn new(body_limit: usize) -> Self {
+        let overhead_limit = CHUNK_OVERHEAD_LIMIT.max(body_limit / BYTES_PER_OVERHEAD);
+        Self { state: ChunkState::Size, line: Vec::new(), overhead: 0, overhead_limit }
     }
 
-    // True consumes the final LF, never a byte of the next message.
+    // `limit` covers `body` and the chunks to come. True consumes the final LF, never a byte of the next message.
     pub(super) fn push(&mut self, b: u8, body: &mut Vec<u8>, limit: usize) -> Result<bool, ChunkError> {
         if let ChunkState::Data(left) = self.state {
             let Some(next) = chunk_data::consume(body, left, b) else { return Err(ChunkError::Malformed); };
             self.state = if next == 0 { ChunkState::DataCr } else { ChunkState::Data(next) };
             return Ok(false);
         }
-        if self.overhead == CHUNK_OVERHEAD_LIMIT.max(limit / BYTES_PER_OVERHEAD) { return Err(ChunkError::TooLarge); }
+        if self.overhead == self.overhead_limit { return Err(ChunkError::TooLarge); }
         self.overhead += 1;
         match self.state {
             ChunkState::Size => {
@@ -881,7 +885,6 @@ pub(super) struct Head {
     bytes: usize,
     request: Option<(Version, Request)>,
     routed: bool,
-    body_limit: usize,
     fields: Fields,
 }
 
@@ -893,8 +896,20 @@ impl Head {
     /// The declared length of a body that is not chunked.
     pub(super) fn length(&self) -> usize { self.fields.length.unwrap_or(0) }
 
-    pub(super) fn new(routed: bool, body_limit: usize) -> Self {
-        Self { line: Vec::new(), bytes: 0, request: None, routed, body_limit, fields: Fields::default() }
+    pub(super) fn has_body(&self) -> bool { self.chunked() || self.length() != 0 }
+
+    /// Prepare the request for a body that is read completely. False means that its
+    /// declared length exceeds the limit.
+    pub(super) fn reserve(&self, request: &mut Request, limit: usize) -> bool {
+        let length = self.length();
+        if length > limit { return false; }
+        // A declared length costs the client nothing, so a longer body gets its memory as it arrives.
+        request.body.resize(length.min(BODY_LIMIT), 0);
+        true
+    }
+
+    pub(super) fn new(routed: bool) -> Self {
+        Self { line: Vec::new(), bytes: 0, request: None, routed, fields: Fields::default() }
     }
 
     fn reject(&self) -> Progress {
@@ -916,17 +931,13 @@ impl Head {
         }
         if self.line.pop() != Some(b'\r') { return self.reject(); }
         if self.line.is_empty() {
-            let Some((version, mut request)) = self.request.take() else { return self.reject() };
+            let Some((version, request)) = self.request.take() else { return self.reject() };
             if matches!(version, Version::V11) && !self.fields.host {
                 return Progress::Reject(request.method() == b"HEAD");
             }
-            let length = self.length();
             if matches!(self.fields.transfer, Some(Coding::Unsupported)) {
                 return Progress::Unsupported(request.method() == b"HEAD");
             }
-            if length > self.body_limit { return Progress::TooLarge(request.method() == b"HEAD"); }
-            // A declared length costs the client nothing, so a longer body gets its memory as it arrives.
-            request.body.resize(length.min(BODY_LIMIT), 0);
             return Progress::Complete(version, request);
         }
         if let Some((version, request)) = self.request.as_mut() {
@@ -1105,10 +1116,14 @@ fn parse(input: &[u8]) -> Progress {
 
 #[cfg(test)]
 fn parse_with_limit(input: &[u8], limit: usize) -> Progress {
-    let mut head = Head::new(false, limit);
+    let mut head = Head::new(false);
     for &byte in input {
         match head.push(byte) {
             Progress::More => (),
+            Progress::Complete(version, mut request) => {
+                if !head.reserve(&mut request, limit) { return Progress::TooLarge(request.method() == b"HEAD"); }
+                return Progress::Complete(version, request);
+            }
             decision => return decision,
         }
     }
@@ -1141,7 +1156,7 @@ fn declared_length_reserves_no_more_than_the_default_cap() {
 #[cfg(test)]
 fn decode_chunks(wire: &[u8], limit: usize) -> Result<Option<Vec<u8>>, ChunkError> {
     let mut body = Vec::new();
-    let mut chunks = Chunks::new();
+    let mut chunks = Chunks::new(limit);
     for (index, &b) in wire.iter().enumerate() {
         if chunks.push(b, &mut body, limit)? {
             assert_eq!(index + 1, wire.len());
@@ -1272,12 +1287,12 @@ fn rejected_fields_and_framing() {
 fn content_length_step_checks_syntax_even_after_the_limit() {
     use crate::content_length::step;
     assert_eq!(step(0, b'0'), Some(0));
-    assert_eq!(step(6710886, b'4'), Some(MAX_BODY_LIMIT));
-    assert_eq!(step(MAX_BODY_LIMIT, b'9'), Some(671088649));
-    assert_eq!(step(MAX_BODY_LIMIT + 1, b'0'), Some(MAX_BODY_LIMIT + 1));
+    assert_eq!(step(109951162777, b'6'), Some(MAX_STREAM_LIMIT));
+    assert_eq!(step(MAX_STREAM_LIMIT, b'9'), Some(10995116277769));
+    assert_eq!(step(MAX_STREAM_LIMIT + 1, b'0'), Some(MAX_STREAM_LIMIT + 1));
     assert_eq!(step(usize::MAX, b'9'), Some(usize::MAX));
     assert_eq!(step(0, b'/'), None);
-    assert_eq!(step(MAX_BODY_LIMIT + 1, b':'), None);
+    assert_eq!(step(MAX_STREAM_LIMIT + 1, b':'), None);
     assert_eq!(step(usize::MAX, 255), None);
 }
 
@@ -1285,14 +1300,15 @@ fn content_length_step_checks_syntax_even_after_the_limit() {
 fn content_length_decode_caps_values_and_checks_every_byte() {
     use crate::content_length::decode;
     let accepted: &[(&[u8], usize)] = &[(b"", 0), (b"0", 0), (b"9", 9), (b"000", 0), (b"00012", 12),
-        (b"65536", 65536), (b"65537", 65537), (b"67108863", 67108863), (b"67108864", 67108864),
-        (b"0000000000000000000000067108864", 67108864), (b"67108865", 67108865), (b"67108870", 67108865),
-        (b"671088640", 67108865), (b"0099999999", 67108865),
-        (b"18446744073709551615", 67108865), (b"18446744073709551616", 67108865),
-        (b"184467440737095516160000000000000000000000", 67108865)];
+        (b"65536", 65536), (b"67108865", 67108865), (b"1099511627775", 1099511627775),
+        (b"1099511627776", 1099511627776), (b"00000000000000000001099511627776", 1099511627776),
+        (b"1099511627777", 1099511627777), (b"1099511627780", 1099511627777),
+        (b"10995116277760", 1099511627777), (b"009999999999999", 1099511627777),
+        (b"18446744073709551615", 1099511627777), (b"18446744073709551616", 1099511627777),
+        (b"184467440737095516160000000000000000000000", 1099511627777)];
     for (field, expected) in accepted { assert_eq!(decode(field), Some(*expected)); }
-    let rejected: &[&[u8]] = &[b"/", b":", b"-1", b"+1", b"1 2", b"0x10", b"67108864,", b"67108865/",
-        b"67108865:", b"184467440737095516160x", b"184467440737095516160x0", b"1\xff"];
+    let rejected: &[&[u8]] = &[b"/", b":", b"-1", b"+1", b"1 2", b"0x10", b"1099511627776,", b"1099511627777/",
+        b"1099511627777:", b"184467440737095516160x", b"184467440737095516160x0", b"1\xff"];
     for field in rejected { assert_eq!(decode(field), None); }
 }
 
