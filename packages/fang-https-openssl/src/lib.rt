@@ -189,6 +189,14 @@ fn set_backlog(listener: &TcpListener, backlog: u32) -> io::Result<()> {
     }
 }
 
+fn poll_accept(fd: i32, wait_ms: u32) -> isize {
+    // Pinned Linux x86-64 pollfd: fd, POLLIN, zero revents.
+    let [a, b, c, d] = fd.to_le_bytes();
+    let mut entry = [a, b, c, d, 1, 0, 0, 0];
+    let answer = linux::poll(&mut entry, 1, wait_ms);
+    answer
+}
+
 impl HttpsServer {
     /// Validate bounded leaf-first PEM certificate chain and unencrypted PKCS#8
     /// private key before opening a listener. The caller retains its inputs and
@@ -276,10 +284,7 @@ impl HttpsServer {
                 thread::try_sleep(Duration::from_millis(ACCEPT_POLL_MILLIS as u64))?;
                 hinted = false;
             } else {
-                // Pinned Linux x86-64 pollfd: fd, POLLIN, zero revents.
-                let [a, b, c, d] = fd.to_le_bytes();
-                let mut entry = [a, b, c, d, 1, 0, 0, 0];
-                match linux::poll(&mut entry, 1, wait_ms) {
+                match poll_accept(fd, wait_ms) {
                     0 => (),
                     -4 => { hinted = true; }
                     value if value > 0 => { hinted = true; }
