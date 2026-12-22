@@ -4,7 +4,7 @@
 
 Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle), an experimental language with machine-checked contracts and proofs. Fang implements bounded HTTP/1 serving and application development helpers, with explicit resource limits and a proof-enabled hosted Linux build. Fang is not production-ready and its API is unstable; Rattle itself warns against production use. Proof coverage and external assumptions are described in [status](docs/STATUS.md) and the [design reference](docs/DESIGN.md).
 
-The descriptions below cover the current default branch. The published `v0.1.0` is a reproducible **source-only** MVP at its own tagged commit, not a release of every newer feature on `master`. Download the archive and SHA-256 manifest from the release page. No registry publication is confirmed.
+The descriptions below cover the current default branch. The published `v0.1.0` is a reproducible **source-only** MVP at its own tagged commit, not a release of every newer feature on `master`. Download the archive and SHA-256 manifest from the release page, or resolve the same source through the [unofficial community Rattle Registry](https://rattle.onle.gs/).
 
 ## Current capabilities on master
 
@@ -16,7 +16,7 @@ The descriptions below cover the current default branch. The published `v0.1.0` 
 - Explicit concurrent [WebSocket sessions](docs/DESIGN.md#websocket-upgrades) with bounded frames/messages, origin policy, admission and backpressure; idle sessions are parked. Selected independent Autobahn conformance checks passed.
 - Opt-in CORS, request IDs, `nosniff`, Referrer-Policy and trusted proxy client-address handling. These are not authentication, sessions or a complete security policy.
 - Separate [optional buffered HTTPS module](packages/fang-https-openssl/README.md): one HTTP/1 exchange by default, opt-in 2–100 sequential exchanges per TLS connection, credential reload and cooperative stop. Idle TLS sessions occupy caller workers. No TLS dependency is added to ordinary Fang; WSS, TLS streaming, parked TLS I/O, encrypted HTTP/2 and HTTP/3 serving remain unsupported.
-- Separate experimental cleartext HTTP/2 prior-knowledge listener with bounded buffered requests and responses, pending exact hosted transport verification. It does not negotiate HTTP/1 Upgrade or TLS, support response trailers or gRPC, or change ordinary HTTP/1 serving. See the [transport evaluation](docs/HTTP2_EVALUATION.md).
+- Separate experimental cleartext HTTP/2 prior-knowledge listener with bounded buffered requests and responses. The [hosted pilot](https://github.com/hvckfy/Rattle-Fang/actions/runs/51193351938) at `9a072a68` passed ten raw-wire cases and an independent curl HTTP/2 exchange. It does not negotiate HTTP/1 Upgrade or TLS, support response trailers or gRPC, or switch ordinary HTTP/1 serving; broader conformance and matched performance remain open. See the [transport evaluation](docs/HTTP2_EVALUATION.md).
 
 ## Optional packages and developer tools
 
@@ -29,6 +29,7 @@ The independent experimental modules below are available from the default-branch
 | [NATS / JetStream](packages/fang-nats/README.md) and [TLS-first](packages/fang-nats/tls/README.md) | Synchronous publish/subscribe, request/reply, bounded subscriptions, durable pull ACK/NAK and redelivery; optional authenticated TLS-first, not exactly-once. |
 | [OpenSSL adapter](packages/fang-tls-openssl/README.md) and [HTTPS serving](packages/fang-https-openssl/README.md) | Optional foreign transport and cryptographic contracts; external OpenSSL code and trust configuration remain assumptions, not proved cryptography. |
 | [Protocol Buffers](packages/fang-protobuf/README.md) | Bounded native scalar, nested and repeated wire codec; independently verified, no HTTP/2 or gRPC serving. |
+| [Fang protoc](tools/fang-protoc/README.md) | Optional native developer tool generating bounded proto3 codecs and RPC metadata; no generator or gRPC transport in runtime. |
 | [Profiler](tools/fang-prof/README.md) | Independent Linux process measurements and explicit application-stage counters. |
 
 ## Performance
@@ -37,7 +38,7 @@ The independent experimental modules below are available from the default-branch
 
 ## Quick start
 
-A separate Rattle project can use a Fang checkout through Bazel's `local_path_override`; the tested arrangement is in [the consumer module](tests/consumer/MODULE.bazel). It requires the pinned Rattle toolchain and Bazel version documented in [status](docs/STATUS.md#rattle-baseline). There is no confirmed registry package. To use the released MVP rather than current development, use the tagged source archive.
+To depend on published `v0.1.0`, use `bazel_dep(name = "fang", version = "0.1.0")` with the [community registry configuration](docs/GETTING_STARTED.md#installation). The entry points to the immutable source archive; the pinned Rattle module and prebuilt compiler still require the [documented toolchain override](docs/STATUS.md#rattle-baseline). For current development, use a Fang checkout through Bazel's `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). That checkout-based build, not a registry-resolved build, is the verified CI path.
 
 The [App example](tests/consumer/app_example.rt) registers `GET /healthz` and serves it on `127.0.0.1:8080`:
 
