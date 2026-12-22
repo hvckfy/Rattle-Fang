@@ -70,7 +70,20 @@ Some helpers have their own limits, whatever the server allows:
 | `Request::multipart()` | The caller's `MultipartLimits`, whose defaults stay at 65,536 bytes of content. |
 | `Response::new()`, `text()`, `attachment()`, `set_body()` | 64 MiB. The server then answers a body above its own `response_body_limit` with the fixed 500. |
 
-A handler cannot read a body in parts yet; this is Planned. Send large responses as a [stream](#streaming-and-server-sent-events).
+Read larger bodies [in parts](#reading-a-body-in-parts), and send large responses as a [stream](#streaming-and-server-sent-events).
+
+### Reading a body in parts
+
+`App::route_with_reader(method, pattern, limits, handler)` registers a handler that also receives a `BodyReader`. `route_with_reader_in` registers it in a group. `RouterBuilder` has `add_pattern_with_reader` and `add_group_pattern_with_reader`. The [body reader example](../tests/consumer/body_reader_example.rt) shows complete, partial and failed reads.
+
+- **Limits:** `BodyLimits` belongs to the route. `bytes` accepts up to 1 TiB, and `time` up to 24 hours. They replace `request_body_limit` and `read_timeout` for the body, so the server can keep low limits for other routes. The head must still arrive within `read_timeout`, and each wait for bytes is limited by `idle_timeout`. `time` starts with the body and includes the time that the handler takes between reads.
+- **Reading:** `read(buffer)` waits for at least one byte and returns the number of bytes copied. Zero means the end of the body. Fang reads from the socket only when the handler asks, so a slow handler slows the client down. Fang itself holds at most the 1,024 bytes of its input buffer. `Request::body()` is empty, and `json()`, `form_pairs()` and `multipart()` see no body. The body does not count against `request_body_budget`.
+- **Order:** Middleware and the handler start after the head, before the body has arrived. A declared length above `bytes` gets a 413 before either runs.
+- **Reuse:** A connection serves another request only if the handler has read the body until `read` returned zero. For a fixed length, reading the last byte is enough. Otherwise the response carries `Connection: close`, and Fang discards the rest within its usual limits. Unread bytes are never parsed as a request.
+- **Errors:** `BodyError::Malformed` leads to the fixed 400 and `TooLarge` to the fixed 413, even if the handler has already read a part. `Interrupted` means that the client closed or was late; the connection closes without a response. In all three cases Fang ignores the response of the handler. The handler must undo its own side effects.
+- **Workers:** The handler occupies its worker for the whole upload. A stop of the server does not interrupt it; `time` and `idle_timeout` bound the wait for a client.
+
+`testing::exchange` gives the handler a body that is already complete, so it still allows at most 65,536 bytes.
 
 ### Routing and handlers (Implemented; API not stable)
 
