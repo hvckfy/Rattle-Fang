@@ -1,9 +1,10 @@
+use crate::pool::Pool;
 use crate::{exchange_bounded, Middleware, Route, Router, Service, BODY_LIMIT};
-use std::collections::VecDeque;
+#[cfg(test)]
+use crate::Input;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::{fd::AsRawFd, linux};
-use std::sync::{Condvar, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,7 +36,7 @@ pub struct ServerConfig {
     pub request_body_limit: usize,
     /// Maximum buffered body, raw stream unit, or encoded SSE event (not total stream size).
     pub response_body_limit: usize,
-    /// Maximum inactivity during a blocking receive.
+    /// Maximum inactivity during a receive, and maximum wait for the first bytes of a request.
     pub idle_timeout: Duration,
     /// Total receive budget per request, starting at accept for request one.
     pub read_timeout: Duration,
@@ -68,66 +69,17 @@ impl ServerConfig {
     }
 }
 
-/// Limits for opt-in concurrent serving. Zero drain time discards queued work.
+/// Limits for opt-in concurrent serving. Zero drain time closes every connection
+/// whose next request has not started.
 pub struct ConcurrentConfig {
     /// Fixed worker count, 1..=64.
     pub workers: usize,
-    /// Maximum accepted sockets waiting for a worker, 1..=1024.
+    /// Connection slots beyond the worker count, 1..=1024. A connection that waits
+    /// for its first or next request holds a slot, not a worker.
     pub queue_capacity: usize,
-    /// Time after observed stop during which queued exchanges may start (at most 24 hours).
+    /// Time after observed stop during which requests that wait for a worker, and the
+    /// first request of an accepted connection, may start (at most 24 hours).
     pub drain_timeout: Duration,
-}
-
-struct Queue {
-    jobs: VecDeque<(TcpStream, Instant)>,
-    draining: Option<Instant>,
-    closed: bool,
-}
-
-struct Pool {
-    queue: Mutex<Queue>,
-    ready: Condvar,
-}
-
-impl Pool {
-    fn new(capacity: usize) -> Self {
-        Self {
-            queue: Mutex::new(Queue { jobs: VecDeque::with_capacity(capacity), draining: None, closed: false }),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn next(&self) -> Option<(TcpStream, Instant)> {
-        self.next_locked(self.queue.lock().unwrap())
-    }
-
-    fn next_locked(&self, mut queue: MutexGuard<'_, Queue>) -> Option<(TcpStream, Instant)> {
-        loop {
-            if queue.closed { return None; }
-            if let Some(end) = queue.draining {
-                if Instant::try_now().ok()? >= end { return None; }
-            }
-            if let Some(job) = queue.jobs.pop_front() { return Some(job); }
-            if queue.draining.is_some() { return None; }
-            queue = self.ready.wait(queue).unwrap();
-        }
-    }
-
-    fn await_drain(&self, end: Instant) -> io::Result<()> {
-        while !self.queue.lock().unwrap().jobs.is_empty() {
-            let now = Instant::try_now()?;
-            if now >= end { break; }
-            thread::try_sleep(end.duration_since(now).min(Duration::from_millis(POLL_MILLIS)))?;
-        }
-        Ok(())
-    }
-
-    fn close(&self) {
-        let mut queue = self.queue.lock().unwrap();
-        queue.closed = true;
-        queue.jobs.clear();
-        self.ready.notify_all();
-    }
 }
 
 /// An owned listener. Connections close after one exchange unless explicitly configured for reuse.
@@ -145,8 +97,9 @@ impl Server {
     }
 
     /// Permit 2..=100 requests per connection, completing each response before
-    /// dispatching the next request. Idle connections occupy the serving worker
-    /// until activity, peer close, or the configured idle timeout.
+    /// dispatching the next request. An idle connection occupies a serial server,
+    /// or one slot of a concurrent one, until activity, peer close, or the
+    /// configured idle timeout.
     pub fn bind_with_keep_alive<A: ToSocketAddrs>(address: A, config: ServerConfig, max_requests: usize) -> io::Result<Self> {
         if max_requests < 2 || max_requests > MAX_REQUESTS { return Err(io::ErrorKind::InvalidInput.into()); }
         Self::bind_limited(address, config, max_requests)
@@ -178,12 +131,16 @@ impl Server {
         self.serve(Service::Compiled(router), stop)
     }
 
-    /// Run a compiled router on fixed scoped workers. A full queue closes the
-    /// newly accepted socket without parsing it. Queue time uses the read budget.
+    /// Run a compiled router on fixed scoped workers. Waiting connections hold
+    /// slots, not workers. Without a free slot the newly accepted socket closes
+    /// unparsed. The first request's read budget includes its wait for a worker. A
+    /// follow-up can wait for one more read timeout, and its read budget starts when
+    /// a worker receives it.
     /// Uses the same one-way stop flag and idle polling interval as `run`.
-    /// On stop the listener closes before queued work drains. At the cutoff
-    /// unstarted exchanges are dropped; in-flight callbacks must still return.
-    /// Spawn, accept and idle-wait failures discard queued work and join started workers.
+    /// On stop the listener closes before accepted connections drain, and connections
+    /// between requests close. At the cutoff requests that have not started are
+    /// dropped; in-flight callbacks must still return.
+    /// Spawn, accept and wait failures close waiting connections and join started workers.
     pub fn run_concurrent(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
         // The accept closure owns the descriptor until admit finishes waiting.
@@ -271,23 +228,20 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let service = Service::Compiled(router);
-    let pool = Pool::new(limits.queue_capacity);
+    let pool = Pool::new(limits.workers + limits.queue_capacity, Service::Compiled(router), config, stop, max_requests)?;
+    // Workers beyond the number of CPUs take turns. Without a count nobody does.
+    let spare = match thread::available_parallelism() {
+        Ok(cpus) => limits.workers.saturating_sub(cpus.get()),
+        Err(_) => 0,
+    };
     thread::scope(|scope| {
         for _ in 0..limits.workers {
-            if let Err(error) = thread::Builder::new().spawn_scoped(scope, || {
-                while let Some((stream, start)) = pool.next() {
-                    let _ = exchange_bounded(stream, start, &service, config, max_requests, || {
-                        let queue = pool.queue.lock().unwrap();
-                        !queue.closed && queue.draining.is_none() && !stop.load(Ordering::Acquire)
-                    });
-                }
-            }) {
+            if let Err(error) = thread::Builder::new().spawn_scoped(scope, || pool.work(spare)) {
                 pool.close();
                 return Err(error);
             }
         }
-        let deadline = admit(accept, poll, &pool, stop, &limits);
+        let deadline = admit(accept, poll, &pool, stop, limits.drain_timeout);
         let result = deadline.and_then(|end| pool.await_drain(end));
         pool.close();
         result
@@ -296,47 +250,40 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
 
 fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
     mut accept: F, mut poll: P, pool: &Pool,
-    stop: &AtomicBool, limits: &ConcurrentConfig) -> io::Result<Instant> {
+    stop: &AtomicBool, drain_timeout: Duration) -> io::Result<Instant> {
     let mut hinted = false;
-    // Keep the dequeuer excluded from the nonblocking accept through an error
-    // or stop transition. Never hold this lock during the idle wait.
-    let (mut queue, outcome) = loop {
-        let mut queue = pool.queue.lock().unwrap();
-        if stop.load(Ordering::Acquire) { break (queue, Ok(())); }
-        match accept() {
+    let mut swept = None;
+    let outcome = loop {
+        if stop.load(Ordering::Acquire) { break Ok(()); }
+        let accepted = accept();
+        let now = match Instant::try_now() {
+            Ok(now) => now,
+            Err(error) => break Err(error),
+        };
+        match accepted {
             Ok((stream, _)) => {
                 hinted = false;
-                let start = match Instant::try_now() {
-                    Ok(now) => now,
-                    Err(error) => break (queue, Err(error)),
-                };
-                if stop.load(Ordering::Acquire) { break (queue, Ok(())); }
-                if queue.jobs.len() < limits.queue_capacity {
-                    queue.jobs.push_back((stream, start));
-                    pool.ready.notify_one();
-                }
+                if stop.load(Ordering::Acquire) { break Ok(()); }
+                pool.admit(stream, now);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if stop.load(Ordering::Acquire) { break (queue, Ok(())); }
-                drop(queue);
-                if let Err(error) = wait_after_block(&mut hinted, || poll(), thread::try_sleep) {
-                    break (pool.queue.lock().unwrap(), Err(error));
-                }
+                if stop.load(Ordering::Acquire) { break Ok(()); }
+                if let Err(error) = wait_after_block(&mut hinted, || poll(), thread::try_sleep) { break Err(error); }
             }
             Err(error) if retry_accept(&error) => (),
-            Err(error) => break (queue, Err(error)),
+            Err(error) => break Err(error),
+        }
+        // Constant arrivals must not postpone the deadlines of waiting connections.
+        let is_due = match swept {
+            Some(last) => now.duration_since(last) >= Duration::from_millis(POLL_MILLIS),
+            None => true,
+        };
+        if is_due {
+            swept = Some(now);
+            if let Err(error) = pool.sweep(now) { break Err(error); }
         }
     };
-    let deadline = outcome.and_then(|_| Instant::try_now()?.checked_add(limits.drain_timeout)
-        .ok_or(io::ErrorKind::InvalidInput.into()));
-    if deadline.is_err() { queue.closed = true; }
-    drop(accept); // Releases the owned listener before any worker can dequeue.
-    match &deadline {
-        Ok(end) => queue.draining = Some(*end),
-        Err(_) => queue.jobs.clear(),
-    }
-    pool.ready.notify_all();
-    deadline
+    pool.end_admission(accept, outcome, drain_timeout)
 }
 
 fn retry_accept(error: &io::Error) -> bool {
@@ -390,53 +337,120 @@ fn pending_connection_wakes_listener_poll() {
     assert!(listener.accept().is_ok());
 }
 
+/// A connected client whose complete request is waiting, and the accepted end.
+#[cfg(test)]
+pub(super) fn requested(listener: &TcpListener) -> (TcpStream, TcpStream) {
+    use std::io::Write;
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    (client, stream)
+}
+
+/// The peer closed the connection without a response.
+#[cfg(test)]
+pub(super) fn assert_unanswered(client: &mut TcpStream) {
+    use std::io::Read;
+    match client.read(&mut [0; 1]) {
+        Ok(count) => assert_eq!(count, 0),
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionReset),
+    }
+}
+
 #[test]
 fn idle_admission_rechecks_accept_and_stop() {
+    use std::io::Read;
     for fatal in [false, true] {
-        let pool = Pool::new(1);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut served, first) = requested(&listener);
+        let (mut late, second) = requested(&listener);
+        let config = ServerConfig::default();
         let stop = AtomicBool::new(false);
+        let pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
+        let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+        let mut second = Some(second);
         let mut accepts = 0;
         let mut polls = 0;
+        pool.admit(first, Instant::now());
         let result = admit(|| {
             accepts += 1;
             assert!(accepts <= 4);
             Err(io::ErrorKind::WouldBlock.into())
         }, || {
-            assert!(pool.queue.try_lock().is_ok());
             polls += 1;
             match polls {
-                1 => poll_hint(0), // Timeout, accept again.
+                1 => { // Timeout, accept again. A worker serves during the wait.
+                    assert!(pool.step(&mut input));
+                    let mut wire = Vec::new();
+                    served.read_to_end(&mut wire)?;
+                    assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+                    poll_hint(0)
+                }
                 2 => poll_hint(1), // Spurious: accept, back off, accept.
-                3 if fatal => poll_hint(-12),
                 3 => {
+                    if let Some(stream) = second.take() { pool.admit(stream, Instant::now()); }
+                    if fatal { return poll_hint(-12); }
                     stop.store(true, Ordering::Release);
                     poll_hint(INTERRUPTED)
                 }
                 _ => panic!("unexpected poll"),
             }
-        }, &pool, &stop, &ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO });
+        }, &pool, &stop, Duration::ZERO);
         assert_eq!(accepts, 4);
         assert_eq!(polls, 3);
-        if fatal {
-            assert_eq!(result.unwrap_err().raw_os_error(), Some(12));
-            assert!(pool.queue.lock().unwrap().closed);
-        } else { assert!(result.is_ok()); }
+        if fatal { assert_eq!(result.unwrap_err().raw_os_error(), Some(12)); }
+        else { assert!(result.is_ok()); }
+        assert!(pool.step(&mut input));
+        assert_unanswered(&mut late);
     }
 }
 
 #[test]
 fn accept_reports_invalid_descriptor_after_poll_hint() {
-    let pool = Pool::new(1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (mut client, stream) = requested(&listener);
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.admit(stream, Instant::now());
     let mut accepts = 0;
     let result = admit(|| {
         accepts += 1;
         if accepts == 1 { Err(io::ErrorKind::WouldBlock.into()) }
         else { Err(io::Error::from_raw_os_error(EBADF)) }
-    }, || poll_hint(1), &pool, &AtomicBool::new(false),
-        &ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO });
+    }, || poll_hint(1), &pool, &stop, Duration::from_secs(60));
     assert_eq!(accepts, 2);
     assert_eq!(result.unwrap_err().raw_os_error(), Some(EBADF));
-    assert!(pool.queue.lock().unwrap().closed);
+    assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+    assert_unanswered(&mut client);
+}
+
+#[test]
+fn constant_arrivals_do_not_postpone_deadlines() {
+    use std::io::Read;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut silent = TcpStream::connect(address).unwrap();
+    silent.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+    let mut first = Some(listener.accept().unwrap());
+    let config = ServerConfig { idle_timeout: Duration::from_millis(20), ..ServerConfig::default() };
+    let stop = AtomicBool::new(false);
+    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    let start = Instant::now();
+    // Every accept finds a connection, so admission never waits for the listener.
+    admit(|| {
+        if let Some(connection) = first.take() { return Ok(connection); }
+        match silent.read(&mut [0; 1]) {
+            Ok(count) => {
+                assert_eq!(count, 0);
+                stop.store(true, Ordering::Release);
+            }
+            Err(_) => assert!(start.elapsed() < Duration::from_secs(5), "the deadline did not close the connection"),
+        }
+        let _client = TcpStream::connect(address)?;
+        listener.accept()
+    }, || panic!("unexpected poll"), &pool, &stop, Duration::ZERO).unwrap();
 }
 
 #[test]
@@ -456,71 +470,13 @@ fn spurious_poll_wake_backs_off_before_polling_again() {
     assert!(!hinted);
 }
 
-#[test]
-fn fatal_release_excludes_dequeue() { probe_listener_release(true); }
-
-#[test]
-fn graceful_release_excludes_dequeue() { probe_listener_release(false); }
-
-fn wait_for_test_flag(flag: &AtomicBool) {
+#[cfg(test)]
+pub(super) fn wait_for_test_flag(flag: &AtomicBool) {
     let start = Instant::now();
     while !flag.load(Ordering::Acquire) {
         assert!(start.elapsed() < Duration::from_secs(10), "test rendezvous timed out");
         thread::sleep(Duration::from_millis(1));
     }
-}
-
-fn probe_listener_release(fatal: bool) {
-    use std::sync::TryLockError;
-
-    // The accept closure owns this listener. Pause its real destructor before
-    // the field closes so the worker probes admission at exactly that boundary.
-    struct ListenerProbe<'a> {
-        socket: TcpListener,
-        releasing: &'a AtomicBool,
-        attempted: &'a AtomicBool,
-    }
-    impl ListenerProbe<'_> {
-        fn fail_accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
-            assert!(self.socket.local_addr().is_ok());
-            Err(io::Error::from_raw_os_error(24))
-        }
-    }
-    impl Drop for ListenerProbe<'_> {
-        fn drop(&mut self) {
-            self.releasing.store(true, Ordering::Release);
-            wait_for_test_flag(self.attempted);
-        }
-    }
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let _client = TcpStream::connect(address).unwrap();
-    let (job, _) = listener.accept().unwrap();
-    let pool = Pool::new(1);
-    pool.queue.lock().unwrap().jobs.push_back((job, Instant::now()));
-    let releasing = AtomicBool::new(false);
-    let attempted = AtomicBool::new(false);
-    let finished = AtomicBool::new(false);
-    let probe = ListenerProbe { socket: listener, releasing: &releasing, attempted: &attempted };
-    thread::scope(|scope| {
-        let worker = scope.spawn(|| {
-            wait_for_test_flag(&releasing);
-            // Acquiring this lock is the first step of Pool::next. The destructor
-            // cannot return before this attempt, regardless of thread scheduling.
-            assert!(matches!(pool.queue.try_lock(), Err(TryLockError::WouldBlock)));
-            attempted.store(true, Ordering::Release);
-            assert_eq!(pool.next().is_some(), !fatal);
-            assert!(TcpListener::bind(address).is_ok());
-            finished.store(true, Ordering::Release);
-        });
-        let result = admit(move || probe.fail_accept(), || panic!("unexpected poll"), &pool, &AtomicBool::new(!fatal),
-            &ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::from_secs(60) });
-        if fatal { assert_eq!(result.unwrap_err().raw_os_error(), Some(24)); }
-        else { assert!(result.is_ok()); }
-        wait_for_test_flag(&finished);
-        worker.join().unwrap();
-    });
 }
 
 #[test]
@@ -583,12 +539,13 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
         let router = builder.build().unwrap();
         let stop = AtomicBool::new(false);
         let stop_ref = &stop;
-        let client = &mut active;
         let mut accepted = 0;
         let admission_start = Instant::now();
         let release = ReleaseOnDrop(release);
         let fd = listener.as_raw_fd();
         let result = concurrent(move || {
+            // Dropping this closure releases /held while the listener closes.
+            let _held = &release;
             if admission_start.elapsed() >= Duration::from_secs(8) {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -601,23 +558,15 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
                 return Ok(connection);
             }
             // One worker is in /held and one complete request is queued.
-            // Finish the active exchange while the acceptor owns the transition.
-            if cap == 1 {
-                release.open();
-                let mut wire = Vec::new();
-                client.read_to_end(&mut wire)?;
-                assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
-            }
-            // For a persistent connection, dropping the accept closure releases
-            // /held while admission still owns the transition lock.
             if fatal { return Err(io::Error::from_raw_os_error(24)); }
             stop_ref.store(true, Ordering::Release);
             Err(io::ErrorKind::WouldBlock.into())
         }, || poll_listener(fd), &ServerConfig::default(), &router, &stop,
             ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::from_secs(5) }, cap);
-        if cap == 2 {
-            let mut wire = Vec::new();
-            active.read_to_end(&mut wire).unwrap();
+        let mut wire = Vec::new();
+        active.read_to_end(&mut wire).unwrap();
+        if cap == 1 { assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n")); }
+        else {
             if streaming {
                 assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n1\r\nb\r\n0\r\n\r\n");
             } else {
@@ -626,11 +575,7 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
         }
         if fatal {
             assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
-            let mut byte = [0; 1];
-            match queued.read(&mut byte) {
-                Ok(n) => assert_eq!(n, 0),
-                Err(e) => assert_eq!(e.kind(), io::ErrorKind::ConnectionReset),
-            }
+            assert_unanswered(&mut queued);
         } else {
             result.unwrap();
             let mut wire = Vec::new();
@@ -644,33 +589,24 @@ fn teardown_serializes_listener_release_and_queued_dispatch() {
 
 #[test]
 fn fatal_accept_joins_waiting_workers() {
-    for _ in 0..3 {
-        let pool = Pool::new(1);
-        let parking = AtomicBool::new(false);
+    use crate::RouterBuilder;
+    let router = RouterBuilder::new(&[]).build().unwrap();
+    for pause in [0, 0, 20] {
         let joined = AtomicBool::new(false);
-        thread::scope(|outer| {
-            // Only signal after the entire inner thread scope returns. A missed
-            // wakeup or a blocked join aborts the test, not the hosted job.
-            outer.spawn(|| wait_for_test_flag(&joined));
-            thread::scope(|inner| {
-                inner.spawn(|| {
-                    let queue = pool.queue.lock().unwrap();
-                    parking.store(true, Ordering::Release);
-                    assert!(pool.next_locked(queue).is_none());
-                });
-                wait_for_test_flag(&parking);
-                // The worker still owns the queue at its announcement. With
-                // no jobs and no stop state, only Condvar::wait releases it.
-                // `admit` must acquire it before the injected accept can run.
-                let mut calls = 0;
-                let result = admit(|| {
-                    calls += 1;
-                    Err(io::Error::from_raw_os_error(if calls == 1 { EPROTO } else { 24 }))
-                }, || panic!("unexpected poll"), &pool, &AtomicBool::new(false),
-                    &ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO });
-                assert_eq!(calls, 2);
-                assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
-            });
+        thread::scope(|scope| {
+            // Only signal after every worker has returned. A missed wakeup or a
+            // blocked join aborts the test, not the hosted job.
+            scope.spawn(|| wait_for_test_flag(&joined));
+            let mut calls = 0;
+            let result = concurrent(|| {
+                calls += 1;
+                // The failure may come before or after the workers start waiting.
+                if calls == 2 { thread::sleep(Duration::from_millis(pause)); }
+                Err(io::Error::from_raw_os_error(if calls == 1 { EPROTO } else { 24 }))
+            }, || panic!("unexpected poll"), &ServerConfig::default(), &router, &AtomicBool::new(false),
+                ConcurrentConfig { workers: 3, queue_capacity: 1, drain_timeout: Duration::ZERO }, 1);
+            assert_eq!(calls, 2);
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(24));
             joined.store(true, Ordering::Release);
         });
     }

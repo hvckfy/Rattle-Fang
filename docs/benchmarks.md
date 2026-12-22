@@ -58,7 +58,7 @@ Benchmark a change that can affect work done on every request or connection.
 
 | Trigger | Applies to |
 | --- | --- |
-| Automatic on pull requests | Changes to `benchmarks/**`, `.github/workflows/benchmarks.yml`, `src/server.rt`, `src/stream.rt`, `src/buffered_body.rt`, `MODULE.bazel*` or `.bazel*`. |
+| Automatic on pull requests | Changes to `benchmarks/**`, `.github/workflows/benchmarks.yml`, `src/server.rt`, `src/pool.rt`, `src/readiness.rt`, `src/stream.rt`, `src/buffered_body.rt`, `MODULE.bazel*` or `.bazel*`. |
 | Automatic on `master` | Pushes that match the path filter in the [workflow](../.github/workflows/benchmarks.yml). |
 | `benchmark` label required | Changes to request parsing, route dispatch, middleware execution, response serialization, buffering, workers, queueing, admission or timeouts outside the automatic paths; opt-in features that run on each request, to check that the disabled path adds no noticeable cost; proof work that changes production code on these paths; any pull request that claims a performance effect. |
 | Not needed | Documentation, tests, proofs that leave production code unchanged, and helpers that run only when a handler calls them. |
@@ -119,10 +119,50 @@ Two causes explain the highest P99 values:
 - **Keep-alive with more clients than workers:** a worker stays with one connection for all of its 16 requests. The last connections in the queue wait for `clients / 64 - 1` turns of 64 × 16 requests. At the measured throughput, that is 17 ms with 256 clients and 90 ms with 1,024.
 - **New TCP with 256 or more clients:** the listen queue overflows, the kernel drops the SYN, and the client sends it again after one second. In 53 of the 57 Fang samples with requests of 1 s or more, their number equals the number of SYN retransmits. In the other 4, some requests needed more than one retry. Gin has no such request and no SYN retransmit.
 
+### Shared readiness
+
+Runs [51034553019](https://github.com/hvckfy/Rattle-Fang/actions/runs/51034553019) (AMD EPYC 7763), [51034544430](https://github.com/hvckfy/Rattle-Fang/actions/runs/51034544430) and [51034561147](https://github.com/hvckfy/Rattle-Fang/actions/runs/51034561147) (both Intel Xeon Platinum 8573C) compare the [shared readiness scheduler](DESIGN.md#bounded-concurrent-server) at [`469a1e9`](https://github.com/hvckfy/Rattle-Fang/commit/469a1e9982ffa3be38b117c5d2a2e48c7c24e1cb) with [`d0b6e36`](https://github.com/hvckfy/Rattle-Fang/commit/d0b6e36d437884e47602ddb54ce0e61d46b27943), which gives each connection a worker. Both sides use the default settings, including the listen backlog of 4,096. All 864 samples, including those of Gin, passed with zero errors, and no request took 1 s. The table shows the first two runs. P99 values are medians of six samples, written as before → after / Gin, and changes are medians of six paired changes.
+
+| Mode | Clients | Payload | P99 ms, EPYC 7763 | Change | Req/s change | P99 ms, Xeon 8573C | Change | Req/s change |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Keep-alive | 16 | Plaintext | 1.68 → 0.83 / 1.25 | -51% | +17% | 1.14 → 0.61 / 0.90 | -47% | +6% |
+| Keep-alive | 16 | Static JSON | 1.68 → 0.81 / 1.24 | -51% | +17% | 1.10 → 0.58 / 0.92 | -48% | +7% |
+| Keep-alive | 64 | Plaintext | 7.76 → 2.97 / 4.25 | -63% | +36% | 5.24 → 2.17 / 2.96 | -57% | +23% |
+| Keep-alive | 64 | Static JSON | 7.88 → 2.83 / 4.25 | -64% | +36% | 5.08 → 2.17 / 2.87 | -58% | +24% |
+| Keep-alive | 256 | Plaintext | 47.27 → 10.30 / 16.44 | -78% | +25% | 27.86 → 7.13 / 10.28 | -74% | +14% |
+| Keep-alive | 256 | Static JSON | 47.50 → 10.21 / 16.34 | -79% | +27% | 27.78 → 6.95 / 10.79 | -76% | +16% |
+| Keep-alive | 1,024 | Plaintext | 209.61 → 39.01 / 58.15 | -82% | +22% | 119.78 → 28.36 / 37.30 | -77% | +12% |
+| Keep-alive | 1,024 | Static JSON | 212.52 → 40.15 / 56.43 | -81% | +20% | 124.74 → 27.07 / 39.07 | -78% | +12% |
+| New TCP | 16 | Plaintext | 3.65 → 2.20 / 2.78 | -40% | +23% | 2.44 → 1.37 / 1.82 | -44% | +30% |
+| New TCP | 16 | Static JSON | 3.64 → 2.16 / 2.80 | -41% | +23% | 2.52 → 1.38 / 1.82 | -45% | +31% |
+| New TCP | 64 | Plaintext | 10.96 → 7.97 / 10.27 | -28% | +26% | 6.89 → 4.76 / 5.99 | -30% | +27% |
+| New TCP | 64 | Static JSON | 11.05 → 8.08 / 10.38 | -27% | +25% | 6.77 → 4.57 / 6.18 | -32% | +28% |
+| New TCP | 256 | Plaintext | 23.06 → 39.30 / 47.07 | +73% | +18% | 12.85 → 21.62 / 26.42 | +71% | +10% |
+| New TCP | 256 | Static JSON | 23.24 → 39.59 / 46.65 | +71% | +17% | 12.70 → 21.75 / 25.97 | +73% | +10% |
+| New TCP | 1,024 | Plaintext | 61.17 → 118.76 / 167.78 | +96% | +16% | 35.63 → 71.39 / 91.05 | +100% | +10% |
+| New TCP | 1,024 | Static JSON | 61.98 → 126.31 / 171.26 | +100% | +16% | 35.25 → 66.89 / 96.72 | +93% | +7% |
+
+- **Keep-alive:** P99 falls by 47% to 82% in every cell of the three runs. P50 rises, because requests wait evenly instead of behind a few favored connections.
+- **New TCP with 16 and 64 clients:** P99 falls by 27% to 45%.
+- **Known limitation, new TCP with 256 and 1,024 clients:** P99 rises by 63% to 73% with 256 clients and by 74% to 100% with 1,024, although P50 falls and throughput rises. It stays below the P99 of Gin in every cell. Garbage collection in the load generator causes part of the rise: [without it](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964076211), at `760ea0f`, the rise is 30% with 256 clients and 5% with 1,024. The cause of the rest is not established.
+- **Listen backlog of 128:** in [run 50964082101](https://github.com/hvckfy/Rattle-Fang/actions/runs/50964082101) the listen queue overflowed, and about twice as many requests as before took 1 s or more with 1,024 new-TCP clients. The same can happen when `net.core.somaxconn` or the configuration limits the queue.
+- **Variation between runners:** two runs of the earlier revision `0733c60` on other processors ([50954466627](https://github.com/hvckfy/Rattle-Fang/actions/runs/50954466627), [50954473325](https://github.com/hvckfy/Rattle-Fang/actions/runs/50954473325)) lost 13% to 31% of the throughput with 1,024 keep-alive clients and a backlog of 128. In the three runs above, throughput rises in every cell.
+
+Handlers in this matrix do almost no work. [Run 50970115646](https://github.com/hvckfy/Rattle-Fang/actions/runs/50970115646) measures handlers that compute, with keep-alive connections, a backlog of 4,096, three CPUs for the server and the fourth for the clients. Values are medians of five samples. The last column is the same scheduler at `85d97cf`, whose workers do not take turns.
+
+| Clients | Server CPU per request | P99 ms | Change | Without turns |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 61 µs | 0.85 → 0.49 | -42% | 3.53 |
+| 64 | 61 µs | 2.94 → 1.83 | -38% | 18.12 |
+| 256 | 61 µs | 66.34 → 9.07 | -86% | 41.16 |
+| 16 | 111 µs | 1.57 → 0.73 | -54% | 8.66 |
+| 64 | 111 µs | 6.19 → 2.68 | -57% | 42.08 |
+| 256 | 111 µs | 122.81 → 11.71 | -90% | 69.33 |
+
 ## Workload
 
 - Both [Fang](../benchmarks/fang_server.rt) and [Gin](../benchmarks/gin/main.go) register the two endpoints below with no middleware or access logging. Each request is bodyless HTTP/1.1 and expects `200`, without compression or TLS.
-- Both bind an OS-assigned port on `127.0.0.1`. Both use five-second idle/read/write timeout settings, but their timeout accounting, framing, kernel socket options, and admission are not identical. Fang uses the public `App` to compile the router, plus `Server::run_concurrent` with 64 workers, a queue of 1024 accepted connections and a 100-request keep-alive cap. This is **not** the serial README example. Gin uses `gin.New` in release mode with Go `net/http` connection scheduling, not a 64-worker emulation. At more than 64 clients, Fang can queue connections while workers remain tied to active sockets.
+- Both bind an OS-assigned port on `127.0.0.1`. Both use five-second idle/read/write timeout settings, but their timeout accounting, framing, kernel socket options, and admission are not identical. Fang uses the public `App` to compile the router, plus `Server::run_concurrent` with 64 workers, 1,088 connection slots (the workers plus a `queue_capacity` of 1024) and a 100-request keep-alive cap. This is **not** the serial README example. Gin uses `gin.New` in release mode with Go `net/http` connection scheduling, not a 64-worker emulation. A Fang connection holds a worker only from the first byte of a request to the end of its response.
 - The [request generator](../benchmarks/client/main.go) runs a fixed number of sequential clients with one socket each and no pipelining, retries, or redirects. New-TCP opens one connection per request and sends `Connection: close`. Keep-alive sends up to 16 sequential requests on each socket and sends `Connection: close` on the last one. Smaller final batches are allowed: at 1024 clients the measured batch is four requests. Both frameworks get the same request sequence and reconnect pattern for a given case.
 - Each sample starts a fresh process, waits for its bound port, checks one readiness request, then warms up with at least 1024 total requests and four per client. The measured phase uses 4096 requests split equally among the clients. The harness verifies the HTTP version, status, content type, length, body, expected connection policy, and request/connection counts. Closing the control pipe requests clean shutdown; a timeout or nonzero exit fails the sample.
 - Builds and client tests finish before sampling. The [runner script](../benchmarks/run.py) runs the servers sequentially with the same inherited CPU affinity and orders each case Fang, Gin, Gin, Fang. Server and load generator share the runner. CPU quota, hardware, neighboring workload, and process history can vary across workflow runs. The benchmark has no performance threshold.

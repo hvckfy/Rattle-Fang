@@ -1,0 +1,205 @@
+//! Linux readiness shared by the serving workers, and socket calls that never wait.
+
+use std::io;
+use std::net::TcpStream;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::linux;
+
+const CLOSE_ON_EXEC: u32 = 0x80000;
+const NONBLOCKING: u32 = 0x800;
+const CONTROL_ADD: u32 = 1;
+const CONTROL_MODIFY: u32 = 3;
+const READABLE: u32 = 1;
+const ONE_SHOT: u32 = 0x4000_0000;
+const NO_TIMEOUT: u32 = 0xffff_ffff;
+const DONT_WAIT: u32 = 0x40;
+const DONT_WAIT_OR_SIGNAL: u32 = 0x4040;
+const PEEK_WITHOUT_WAITING: u32 = 0x42;
+const INTERRUPTED: isize = -4;
+
+/// Reported to every current and later waiter after `ring`.
+pub(super) const BELL: u64 = 0xffff_ffff_ffff_fffe;
+
+/// Descriptors that report readability to one waiter at a time.
+///
+/// A registration reports once and then stays silent until it is armed again, so
+/// whoever takes its token owns the descriptor until then. Closing a descriptor
+/// ends its registration.
+pub(super) struct Readiness {
+    events: OwnedFd,
+    bell: OwnedFd,
+}
+
+impl Readiness {
+    pub(super) fn new() -> io::Result<Self> {
+        let events = owned(linux::epoll_create1(CLOSE_ON_EXEC))?;
+        let bell = owned(linux::eventfd2(0, CLOSE_ON_EXEC | NONBLOCKING))?;
+        let readiness = Self { events, bell };
+        // Nobody reads the bell, so it stays readable for every waiter.
+        readiness.register(readiness.bell.as_raw_fd(), READABLE, BELL)?;
+        Ok(readiness)
+    }
+
+    /// Register a descriptor for one report.
+    pub(super) fn add(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.register(fd, READABLE | ONE_SHOT, token)
+    }
+
+    fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
+        let event = encode(interest, token);
+        let answer = linux::epoll_ctl_add(self.events.as_raw_fd() as u32, CONTROL_ADD, fd as u32, Some(&event));
+        checked(answer).map(|_| ())
+    }
+
+    /// Allow one more report. Pending bytes or a pending close report at once.
+    pub(super) fn arm(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        let event = encode(READABLE | ONE_SHOT, token);
+        let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
+        checked(answer).map(|_| ())
+    }
+
+    /// Wait for the oldest report. None means that a signal interrupted the wait.
+    pub(super) fn wait(&self) -> io::Result<Option<u64>> { self.next(NO_TIMEOUT) }
+
+    /// Take the oldest report if there is one now.
+    pub(super) fn look(&self) -> io::Result<Option<u64>> { self.next(0) }
+
+    fn next(&self, timeout_ms: u32) -> io::Result<Option<u64>> {
+        let mut event = [0; 12];
+        let answer = linux::epoll_wait(self.events.as_raw_fd() as u32, &mut event, 1, timeout_ms);
+        if answer == INTERRUPTED { return Ok(None); }
+        if checked(answer)? == 0 { return Ok(None); }
+        Ok(Some(decode(event)))
+    }
+
+    /// Wake every waiter for good.
+    pub(super) fn ring(&self) -> io::Result<()> {
+        checked(linux::write(self.bell.as_raw_fd() as u32, &1u64.to_le_bytes())).map(|_| ())
+    }
+}
+
+/// Pinned Linux x86-64 `epoll_event`: packed interest, then the caller's token.
+fn encode(interest: u32, token: u64) -> [u8; 12] {
+    let [a, b, c, d] = interest.to_le_bytes();
+    let [e, f, g, h, i, j, k, l] = token.to_le_bytes();
+    [a, b, c, d, e, f, g, h, i, j, k, l]
+}
+
+fn decode(event: [u8; 12]) -> u64 {
+    let [_, _, _, _, a, b, c, d, e, f, g, h] = event;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
+fn owned(answer: isize) -> io::Result<OwnedFd> {
+    let fd = checked(answer)?;
+    // SAFETY: the call just returned this new descriptor and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+fn checked(answer: isize) -> io::Result<usize> {
+    if answer >= 0 { return Ok(answer as usize); }
+    if answer >= -4095 { return Err(io::Error::from_raw_os_error(-(answer as i32))); }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+/// Every wait fails, because a bell takes the place of the `epoll` instance.
+#[cfg(test)]
+pub(super) fn broken() -> Readiness {
+    let events = owned(linux::eventfd2(0, CLOSE_ON_EXEC)).unwrap();
+    let bell = owned(linux::eventfd2(0, CLOSE_ON_EXEC)).unwrap();
+    Readiness { events, bell }
+}
+
+/// Receive what is already here. `WouldBlock` means nothing is, and zero means the peer closed.
+pub(super) fn receive(stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
+    checked(linux::recvfrom_no_address(stream.as_raw_fd() as u32, buffer, DONT_WAIT, 0))
+}
+
+/// Whether bytes, a close or an error is waiting to be received.
+pub(super) fn is_readable(stream: &TcpStream) -> bool {
+    match peek(stream) {
+        Ok(_) => true,
+        Err(error) => error.kind() != io::ErrorKind::WouldBlock,
+    }
+}
+
+/// Whether bytes are waiting to be received. A close or an error alone does not count.
+pub(super) fn has_bytes(stream: &TcpStream) -> bool { matches!(peek(stream), Ok(count) if count != 0) }
+
+fn peek(stream: &TcpStream) -> io::Result<usize> {
+    let mut byte = [0; 1];
+    checked(linux::recvfrom_no_address(stream.as_raw_fd() as u32, &mut byte, PEEK_WITHOUT_WAITING, 0))
+}
+
+/// Send what the socket buffer takes now. `WouldBlock` means that it is full.
+pub(super) fn send(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
+    checked(linux::sendto(stream.as_raw_fd() as u32, bytes, DONT_WAIT_OR_SIGNAL, None, 0))
+}
+
+#[test]
+fn a_registration_reports_once_until_it_is_armed_again() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut early = TcpStream::connect(address).unwrap();
+    let (first, _) = listener.accept().unwrap();
+    let mut late = TcpStream::connect(address).unwrap();
+    let (second, _) = listener.accept().unwrap();
+    let readiness = Readiness::new().unwrap();
+    // Reports follow the arrival of bytes, not the registration.
+    readiness.add(second.as_raw_fd(), 2).unwrap();
+    readiness.add(first.as_raw_fd(), 1).unwrap();
+    assert_eq!(readiness.look().unwrap(), None);
+    early.write_all(b"a").unwrap();
+    late.write_all(b"b").unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(1));
+    early.write_all(b"a").unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(2));
+    readiness.arm(first.as_raw_fd(), 3).unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(3));
+    // A closed descriptor reports nothing, and the bell reports to every waiter.
+    readiness.arm(second.as_raw_fd(), 4).unwrap();
+    drop(second);
+    readiness.ring().unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(BELL));
+    assert_eq!(readiness.wait().unwrap(), Some(BELL));
+    assert_eq!(readiness.look().unwrap(), Some(BELL));
+}
+
+#[test]
+fn socket_calls_never_wait_or_raise_a_signal() {
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener};
+    use std::time::{Duration, Instant};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let mut buffer = [0; 4];
+    assert!(!is_readable(&stream) && !has_bytes(&stream));
+    assert_eq!(receive(&stream, &mut buffer).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    client.write_all(b"ab").unwrap();
+    assert!(is_readable(&stream) && has_bytes(&stream));
+    assert_eq!(receive(&stream, &mut buffer).unwrap(), 2);
+    assert_eq!(&buffer[..2], b"ab");
+    client.shutdown(Shutdown::Write).unwrap();
+    assert!(is_readable(&stream) && !has_bytes(&stream));
+    assert_eq!(receive(&stream, &mut buffer).unwrap(), 0);
+    // Nobody reads, so the buffers fill up.
+    let start = Instant::now();
+    let error = loop {
+        assert!(start.elapsed() < Duration::from_secs(5), "the send buffer did not fill");
+        if let Err(error) = send(&stream, &[0; 4096]) { break error; }
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    drop(client);
+    // The reset discards the buffered bytes. Sending then fails instead of ending the process.
+    let error = loop {
+        assert!(start.elapsed() < Duration::from_secs(10), "the reset did not arrive");
+        match send(&stream, b"c") {
+            Err(error) if error.kind() != io::ErrorKind::WouldBlock => break error,
+            _ => (),
+        }
+    };
+    assert!(matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe));
+}

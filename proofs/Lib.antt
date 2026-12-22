@@ -13,6 +13,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-d
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 
 pub buffered_partition {ℓ} : {A : Type ℓ} (start count : ℕ) (buf : List A)
     → take count (drop start buf) ++ drop (start + count) buf ≡ drop start buf

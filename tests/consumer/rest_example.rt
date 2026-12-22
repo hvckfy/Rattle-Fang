@@ -76,7 +76,7 @@ fn clients(address: &SocketAddr) -> io::Result<()> {
     exchange(&mut first, b"POST /api/labels/main HTTP/1.1\r\nHost:x\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n\"\\u0061\"",
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n\"unset\"")?;
 
-    // Keep the first worker occupied while the second changes the same slot.
+    // Keep the first connection open while a second one changes the same label.
     closed_exchange(connect(address)?, b"POST /api/labels/main HTTP/1.0\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n\"abcdefgh\"",
         b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 3\r\n\r\n\"a\"")?;
     let bad = b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n";

@@ -179,7 +179,7 @@ fn concurrent_clients(address: &SocketAddr) -> io::Result<()> {
     request_health(&mut first)?;
     let mut second = TcpStream::connect_timeout(address, timeout)?;
     request_health(&mut second)?;
-    // The second connection was served while the first still held a worker.
+    // The second connection was served while the first one stayed open.
     request_health(&mut first)
 }
 
