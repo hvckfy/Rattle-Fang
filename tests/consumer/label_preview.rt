@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
-use fang::{quote_json_string, testing::exchange, App, ApplicationError, JsonError, JsonFieldError, JsonText,
-    Request, RequestValues, Response, Router, Status};
+use fang::{testing::exchange, App, ApplicationError, JsonError, JsonRecordError, JsonWriter, Request, RequestValues,
+    Response, Router, Status};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::time::Duration;
@@ -20,85 +20,31 @@ fn preview(request: &Request, _: &mut RequestValues) -> Result<Response, Applica
     }.map_err(|_| ApplicationError::Internal)
 }
 
-// An explicit record codec: plain functions, owned fields, fixed encoded field order.
+// The record owns its fields and names them explicitly for decoding and encoding.
 struct Label {
     name: Vec<u8>,
     note: Option<Vec<u8>>,
     pinned: bool,
 }
 
-// Field names are application constants; no variant carries submitted bytes.
-enum DecodeError {
-    Document,
-    Lookup(&'static str, JsonFieldError),
-    Missing(&'static str),
-    WrongType(&'static str),
-}
-
-fn lookup<'a>(doc: &JsonText<'a>, name: &'static str) -> Result<Option<JsonText<'a>>, DecodeError> {
-    doc.field(name).map_err(|error| DecodeError::Lookup(name, error))
-}
-
-fn required<'a>(doc: &JsonText<'a>, name: &'static str) -> Result<JsonText<'a>, DecodeError> {
-    lookup(doc, name)?.ok_or(DecodeError::Missing(name))
-}
-
-fn decode_label(request: &Request) -> Result<Label, DecodeError> {
-    let doc = request.json().map_err(|_| DecodeError::Document)?;
-    let name = required(&doc, "name")?.decode_string().map_err(|_| DecodeError::WrongType("name"))?;
-    let mut note = None;
-    if let Some(value) = lookup(&doc, "note")? {
-        if value.as_bytes() != b"null" {
-            note = Some(value.decode_string().map_err(|_| DecodeError::WrongType("note"))?);
-        }
-    }
-    let flag = required(&doc, "pinned")?;
-    let pinned = flag.as_bytes() == b"true";
-    if !pinned && flag.as_bytes() != b"false" { return Err(DecodeError::WrongType("pinned")); }
-    Ok(Label { name, note, pinned })
+fn decode_label(request: &Request) -> Result<Label, JsonRecordError> {
+    let object = request.json_object()?;
+    Ok(Label { name: object.string("name")?, note: object.optional_string("note")?, pinned: object.boolean("pinned")? })
 }
 
 fn encode_label(label: &Label) -> Result<Vec<u8>, JsonError> {
-    let mut out = b"{\"name\":".to_vec();
-    out.extend_from_slice(&quote_json_string(&label.name)?);
-    out.extend_from_slice(b",\"note\":");
-    match &label.note {
-        Some(note) => out.extend_from_slice(&quote_json_string(note)?),
-        None => out.extend_from_slice(b"null"),
-    }
-    out.extend_from_slice(b",\"pinned\":");
-    if label.pinned { out.extend_from_slice(b"true"); } else { out.extend_from_slice(b"false"); }
-    out.push(b'}');
-    Ok(out)
-}
-
-fn refuse(error: DecodeError) -> Result<Response, ApplicationError> {
-    let mut reason = Vec::new();
-    match error {
-        DecodeError::Document => reason.extend_from_slice(b"invalid document"),
-        DecodeError::Lookup(_, JsonFieldError::NotObject) => reason.extend_from_slice(b"not an object"),
-        DecodeError::Lookup(_, JsonFieldError::TooManyFields) => reason.extend_from_slice(b"too many fields"),
-        DecodeError::Lookup(name, JsonFieldError::DuplicateField) => {
-            reason.extend_from_slice(b"duplicate ");
-            reason.extend_from_slice(name.as_bytes());
-        }
-        DecodeError::Lookup(_, JsonFieldError::Invalid) => return Err(ApplicationError::Internal),
-        DecodeError::Missing(name) => {
-            reason.extend_from_slice(b"missing ");
-            reason.extend_from_slice(name.as_bytes());
-        }
-        DecodeError::WrongType(name) => {
-            reason.extend_from_slice(b"wrong type ");
-            reason.extend_from_slice(name.as_bytes());
-        }
-    }
-    Response::json_string(Status::BadRequest, &reason).map_err(|_| ApplicationError::Internal)
+    let writer = JsonWriter::new().string("name", &label.name)?;
+    let writer = match &label.note {
+        Some(note) => writer.string("note", note)?,
+        None => writer.null("note")?,
+    };
+    Ok(writer.boolean("pinned", label.pinned)?.finish())
 }
 
 fn echo_record(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
     let label = match decode_label(request) {
         Ok(label) => label,
-        Err(error) => return refuse(error),
+        Err(error) => return error.response(),
     };
     // The encoded document is complete before a response exists.
     let body = encode_label(&label).map_err(|_| ApplicationError::Internal)?;
@@ -141,17 +87,17 @@ fn check_records(router: &Router) {
     check_record(router, &full, b"200 OK", b"{\"name\":\"a\",\"note\":null,\"pinned\":true}");
     excess.extend_from_slice(b",\"x\":0}");
     let rejected: &[(&[u8], &[u8])] = &[
-        (b"{\"name\":\"a\"", b"\"invalid document\""),
-        (b"[]", b"\"not an object\""),
-        (excess.as_slice(), b"\"too many fields\""),
-        (b"{\"pinned\":true}", b"\"missing name\""),
-        (b"{\"name\":\"a\"}", b"\"missing pinned\""),
-        (b"{\"name\":null,\"pinned\":true}", b"\"wrong type name\""),
-        (b"{\"name\":\"a\",\"pinned\":null}", b"\"wrong type pinned\""),
-        (b"{\"name\":\"a\",\"pinned\":\"true\"}", b"\"wrong type pinned\""),
-        (b"{\"name\":\"a\",\"note\":7,\"pinned\":true}", b"\"wrong type note\""),
-        (b"{\"name\":\"a\",\"n\\u0061me\":\"a\",\"pinned\":true}", b"\"duplicate name\""),
-        (b"{\"name\":\"a\",\"note\":null,\"note\":null,\"pinned\":true}", b"\"duplicate note\""),
+        (b"{\"name\":\"a\"", b"{\"error\":\"invalid_document\"}"),
+        (b"[]", b"{\"error\":\"not_an_object\"}"),
+        (excess.as_slice(), b"{\"error\":\"too_many_fields\"}"),
+        (b"{\"pinned\":true}", b"{\"error\":\"missing\",\"field\":\"name\"}"),
+        (b"{\"name\":\"a\"}", b"{\"error\":\"missing\",\"field\":\"pinned\"}"),
+        (b"{\"name\":null,\"pinned\":true}", b"{\"error\":\"wrong_type\",\"field\":\"name\"}"),
+        (b"{\"name\":\"a\",\"pinned\":null}", b"{\"error\":\"wrong_type\",\"field\":\"pinned\"}"),
+        (b"{\"name\":\"a\",\"pinned\":\"true\"}", b"{\"error\":\"wrong_type\",\"field\":\"pinned\"}"),
+        (b"{\"name\":\"a\",\"note\":7,\"pinned\":true}", b"{\"error\":\"wrong_type\",\"field\":\"note\"}"),
+        (b"{\"name\":\"a\",\"n\\u0061me\":\"a\",\"pinned\":true}", b"{\"error\":\"duplicate\",\"field\":\"name\"}"),
+        (b"{\"name\":\"a\",\"note\":null,\"note\":null,\"pinned\":true}", b"{\"error\":\"duplicate\",\"field\":\"note\"}"),
     ];
     for &(body, reply) in rejected { check_record(router, body, b"400 Bad Request", reply); }
 

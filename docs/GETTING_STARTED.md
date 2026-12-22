@@ -81,13 +81,36 @@ Each call handles one request, ignores bytes after it, and always closes the exc
 
 The [label preview example](../tests/consumer/label_preview.rt) registers `POST /labels/preview`. Send a JSON string with `Content-Type: application/json`. The handler calls `request.json()?.decode_string()` and accepts labels from 1 through 16 decoded UTF-8 bytes. For example, `"A\u0022B"` becomes the three-byte label `A"B`; `Response::json_string` returns `"A\"B"` on the wire. The constructor limits the encoded body, quotes and escapes included, to 65,536 bytes.
 
-Malformed input, a non-string root, the wrong media type, and an invalid label all receive the same application-defined 400 with body `"invalid label"`. Fang does not bind fields or validate a schema. A declared body above the transport cap receives 413 before the handler runs. The hosted consumer target is `//:label_preview_test`.
+Malformed input, a non-string root, the wrong media type, and an invalid label all receive the same application-defined 400 with body `"invalid label"`. A declared body above the transport cap receives 413 before the handler runs. The hosted consumer target is `//:label_preview_test`.
+
+## Update a typed JSON record
+
+The [task example](../tests/consumer/record_example.rt) updates a record with `PUT /tasks/:id` and reads it back with `GET`. Name each field once to decode it, and check application rules before changing state:
+
+```rattle
+let object = request.json_object()?;
+let title = object.string("title")?;
+let priority = object.integer("priority")?;
+if priority < 0 || priority > 100 { return Err(JsonRecordError::Invalid("priority")); }
+```
+
+`JsonRecordError::response()` turns a failure into a 400 or 422 with a body such as `{"error":"missing","field":"title"}`. Build a reply with `JsonWriter` and pass it to `Response::json`. The [record contract](DESIGN.md#typed-json-record-contract) lists field types, limits and errors. The hosted consumer target is `//:record_example_test`.
 
 ## Opt in to `nosniff`
 
 Call `App::enable_nosniff()` before compiling the application to append `X-Content-Type-Options: nosniff` to normal and early responses from matched routes. It is off by default and does not change parser rejections, path misses, or method mismatches. If a matched response already sets the field or leaves insufficient response-metadata capacity, Fang discards that response and sends its fixed redacted `500 Internal Server Error`; the callback-error policy does not run. The [proof-enabled consumer example](../tests/consumer/nosniff_example.rt) checks the exact wire responses.
 
 To control what browsers send in `Referer`, call `App::enable_referrer_policy(ReferrerPolicy::StrictOriginWhenCrossOrigin)` or another `ReferrerPolicy` value. The field follows the same rules as `nosniff`, including the 500 when a matched response already sets it.
+
+## Run behind a reverse proxy
+
+A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP/1.1 to Fang. The [nginx configuration](../tests/consumer/proxy-nginx.conf) shows the settings that matter:
+
+- **Connections:** Each idle upstream connection occupies one Fang worker. Keep the total `keepalive` count of all nginx worker processes below `ConcurrentConfig::workers`. Close idle connections before Fang's five-second idle timeout, so that nginx does not reuse a connection that Fang is closing.
+- **Server-sent events:** With buffering on, nginx holds small events until more data arrives or the stream ends. Set `proxy_buffering off`, or add `X-Accel-Buffering: no` to the response with `add_header`.
+- **Slow clients:** With buffering off, a slow client slows the Fang stream, and the stream must still finish within Fang's write timeout.
+
+The hosted `consumer` check runs a [fixture](../tests/consumer/proxy_fixture.rt) directly and through nginx 1.30.9, pinned by image digest. The [check](../tests/consumer/check-proxy.py) compares status, application fields and body for GET and HEAD, and covers connection reuse, event timing, slow and stalled readers, and client cancellation. It runs over plain loopback HTTP and does not cover TLS, HTTP/2, request bodies or performance.
 
 ## Generate a response request ID
 

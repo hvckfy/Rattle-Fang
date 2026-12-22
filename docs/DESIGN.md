@@ -218,7 +218,7 @@ There is no asynchronous queue or compression. Writes block on the socket; `flus
 
 ### JSON string responses
 
-`Response::json_string(status, value)` borrows UTF-8 bytes and returns an owned JSON string response. It rejects `NoContent` before inspecting the value, then quotes the value and revalidates the resulting document through `Response::json`. The 65,536-byte cap includes the enclosing quotes and every escape. A lower configured response cap still applies when serving. The [label preview example](../tests/consumer/label_preview.rt) decodes and validates a string explicitly; Fang does not bind JSON to application types or infer a schema.
+`Response::json_string(status, value)` borrows UTF-8 bytes and returns an owned JSON string response. It rejects `NoContent` before inspecting the value, then quotes the value and revalidates the resulting document through `Response::json`. The 65,536-byte cap includes the enclosing quotes and every escape. A lower configured response cap still applies when serving. The [label preview example](../tests/consumer/label_preview.rt) decodes and validates a string explicitly.
 
 ### JSON object field access (hosted verification passed)
 
@@ -226,7 +226,7 @@ There is no asynchronous queue or compression. Writes block on the socket; `flus
 
 `JsonFieldError::NotObject` means the root is not an object. `TooManyFields` means it contains more than 32 member occurrences, regardless of earlier matches or duplicates. Nested members do not count. Within the limit, `DuplicateField` means the requested decoded name occurs more than once; duplicates of other names do not affect lookup. `Invalid` is reserved for an inconsistent scanner result or range. Malformed input and invalid UTF-8 are rejected by `parse`, not by field lookup.
 
-Each call scans the document again in linear time with a fixed delimiter stack and no heap allocation. It does not copy or revalidate the returned slice. Handlers choose which fields to require, how to check their types and values, and what to return on failure. There is no typed object codec or schema binding.
+Each call scans the document again in linear time with a fixed delimiter stack and no heap allocation. It does not copy or revalidate the returned slice. Handlers choose which fields to require, how to check their types and values, and what to return on failure. [Typed records](#typed-json-record-contract) build on this lookup.
 
 `JsonText::field_i64(name)` applies the same lookup and converts the value to `i64`, from -9,223,372,036,854,775,808 through 9,223,372,036,854,775,807. An absent member returns `Ok(None)`; JSON `null` does not. Only an optional minus sign followed by digits is an integer. Any fraction or exponent is rejected, even when the number is whole, so `1.0` and `1e3` fail and nothing is rounded. `-0` returns 0.
 
@@ -234,7 +234,7 @@ Each call scans the document again in linear time with a fixed delimiter stack a
 
 ### REST consumer example
 
-The [label example](../tests/consumer/rest_example.rt) accepts `POST /api/labels/main` with a JSON string containing one to eight lowercase ASCII letters. The request body, including quotes and escapes, must fit in ten bytes. The handler replaces the shared label under a mutex and returns the previous label as a validated JSON string. Global and group middleware pass the label policy through request-local values. This uses string helpers, not object-field binding or typed serialization; neither is implemented.
+The [label example](../tests/consumer/rest_example.rt) accepts `POST /api/labels/main` with a JSON string containing one to eight lowercase ASCII letters. The request body, including quotes and escapes, must fit in ten bytes. The handler replaces the shared label under a mutex and returns the previous label as a validated JSON string. Global and group middleware pass the label policy through request-local values. It uses a JSON string root; the [task example](../tests/consumer/record_example.rt) updates a typed record.
 
 Run the loopback example from `tests/consumer` on the pinned hosted Linux toolchain:
 
@@ -244,25 +244,34 @@ bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_
 
 ### Typed JSON record contract
 
-Fang has no typed record codec. This contract defines how application code decodes and encodes one record with the existing helpers, and it is the basis for planned binding and encoding work. The [label record example](../tests/consumer/label_preview.rt) implements it for `name` (required string), `note` (nullable string) and `pinned` (required Boolean) with two plain functions and no new Fang API. The [pinned Rattle guide](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/GUIDE.md) states that the language has no procedural macros, so a codec cannot be derived from a struct; each record names its fields explicitly.
+`Request::json_object()` returns a `JsonObject` that reads one flat object into owned values. `JsonWriter` writes one flat object, and `JsonRecordError` reports why input is not a valid record. This API is implemented but not stable. The [pinned Rattle guide](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/GUIDE.md) states that the language has no procedural macros, so a codec cannot be derived from a struct; each record names its fields explicitly. The [label record example](../tests/consumer/label_preview.rt) shows a small codec, and the [task example](../tests/consumer/record_example.rt) adds validation, a stored update and a read-back.
 
-- **Ownership:** The decoder borrows the request body through `JsonText` only during the call. The record owns every decoded value, so it can outlive the request. The encoder borrows the record and returns owned bytes.
-- **Scalars:** A string becomes owned UTF-8 bytes through `decode_string()` and is written with `quote_json_string()`. A Boolean must be exactly `true` or `false`. There is no coercion: `"true"`, `1` and `null` are not Booleans. `field_i64()` converts one integer member, but integer record fields and their error mapping remain Planned; fractional numbers, arrays and nested objects are outside the contract.
-- **Missing and null:** They are different inputs. A required field rejects absence as missing and `null` as a wrong type. A nullable field decodes both to `None` and encodes `None` as `null`. A record that must tell them apart, such as a partial update, needs a separate representation.
-- **Unknown fields:** The decoder ignores them, even when repeated, and does not preserve them. `JsonText` has no member enumeration, so a decoder cannot detect them.
-- **Duplicates:** A repeated record field is an error, even if the values are equal. Names compare after escape decoding.
-- **Bounds:** Input has the 65,536-byte, 32-level and 32-root-member limits, and unknown members count toward the last. Decoding `n` fields scans the document `n` times. Each quoted string and the final document are limited to 65,536 bytes. The encoder's buffer can exceed that before the final check, by at most the sum of its quoted strings and fixed text.
-- **Encoding order:** The encoder writes every field in a fixed order without extra whitespace. It returns a complete document or an error, and `Response::json` validates that document before a response exists. A failure never sends a partial success.
+| Field | Required | Optional | Written with |
+| --- | --- | --- | --- |
+| String | `string` | `optional_string` | `string` |
+| Integer, full `i64` range | `integer` | `optional_integer` | `integer` |
+| Boolean | `boolean` | `optional_boolean` | `boolean` |
 
-The decoder checks fields in record order and reports the first failure. Errors name only application-defined fields and never carry submitted bytes. The contract maps failures as follows:
+- **Ownership:** `JsonObject` borrows the request body. Every returned value is owned, so a record can outlive the request. The writer copies its input.
+- **Scalars:** Strings are UTF-8 bytes. There is no coercion: `"true"`, `1` and `null` are not Booleans. Integers follow [`field_i64()`](#json-object-field-access-hosted-verification-passed). Fractional numbers, arrays and nested objects are not supported.
+- **Missing and null:** A required field rejects absence as missing and `null` as a wrong type. An optional field returns `None` for both, and `JsonWriter::null` writes `null`. A record that must tell them apart, such as a partial update, can use `JsonText::field()`.
+- **Unknown fields:** They are ignored, even when repeated, and cannot be detected.
+- **Duplicates:** A repeated record field is an error, even if the values are equal. Names compare after escape decoding. The writer does not detect names that the application repeats.
+- **Bounds:** Input has the 65,536-byte, 32-level and 32-root-member limits, and unknown members count toward the last. Each field call scans the document again; an optional integer scans it twice. The writer limits the complete document to 65,536 bytes. Each value is quoted in its own buffer of at most that size before it is copied.
+- **Encoding order:** Fields appear in call order without extra whitespace. A failed call consumes the writer, so a partial document cannot be sent. `Response::json` validates the finished document again.
 
-| Failure | Response |
+Calls run in the order the application makes them, so the first failure is the one reported. Errors contain only field names chosen by the application, never submitted bytes. `JsonRecordError::response()` maps them to a JSON body such as `{"error":"missing","field":"title"}`:
+
+| Failure | Status and `error` value |
 | --- | --- |
 | Transport rejection, such as an oversized declared body | Fang's fixed response, before the handler runs |
-| Wrong media type, malformed JSON, or a document limit | 400 |
-| Non-object root, too many members, or a missing, duplicate or wrongly typed field | 400 |
-| Decoded value breaks an application rule | 422, chosen by the handler; the example has no such rule |
-| Encoding failure, or `JsonFieldError::Invalid` | Fixed redacted 500 |
+| `Document`: wrong media type, malformed JSON, or a document limit | 400 `invalid_document`, without `field` |
+| `NotObject`, `TooManyFields` | 400 `not_an_object`, `too_many_fields`, without `field` |
+| `Missing`, `Duplicate`, `WrongType`, `OutOfRange` | 400 `missing`, `duplicate`, `wrong_type`, `out_of_range` |
+| `Invalid`: the application rejects a decoded value | 422 `invalid` |
+| `Internal`, or an encoding failure mapped by the handler | Fixed redacted 500 |
+
+Fang has no declarative validation. The handler checks lengths and ranges and returns `JsonRecordError::Invalid` with the field name.
 
 ### Bounded HTML text escaping (implemented; hosted verification passed)
 
