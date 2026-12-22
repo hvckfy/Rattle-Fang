@@ -7,7 +7,7 @@ tracepoint:sock:inet_sock_set_state
 
 kprobe:sock_def_readable
 /@est[arg0] && !@req[arg0]/
-{ @req[arg0] = nsecs; @arrived++; @place[arg0] = @arrived; }
+{ @req[arg0] = nsecs; }
 
 kretprobe:inet_csk_accept
 /@est[retval]/
@@ -24,10 +24,13 @@ kprobe:tcp_sendmsg
   @dial[$port] = @req[arg0] - @est[arg0];
   @queue[$port] = $from - @req[arg0];
   @serve[$port] = nsecs - $from;
-  @answered++;
-  $gap = (int64)@answered - (int64)@place[arg0];
-  @overtaken = hist($gap > 0 ? $gap : 0);
-  delete(@est[arg0]); delete(@req[arg0]); delete(@acc[arg0]); delete(@place[arg0]);
+  // Microseconds between this arrival and the latest arrival that was answered before it.
+  // Zero means that no later arrival was answered first. A shared counter would lose updates.
+  $mine = @req[arg0];
+  $latest = @latest;
+  @overtaken = hist($latest > $mine ? ($latest - $mine) / 1000 : 0);
+  if ($mine > $latest) { @latest = $mine; }
+  delete(@est[arg0]); delete(@req[arg0]); delete(@acc[arg0]);
 }
 
 // Called once data was copied to a reader. A return probe on tcp_recvmsg would lose
@@ -49,6 +52,6 @@ kprobe:tcp_rcv_space_adjust
 }
 
 END {
-  clear(@est); clear(@req); clear(@acc); clear(@place); clear(@snt); clear(@begin);
-  clear(@dial); clear(@queue); clear(@serve); clear(@arrived); clear(@answered);
+  clear(@est); clear(@req); clear(@acc); clear(@snt); clear(@begin);
+  clear(@dial); clear(@queue); clear(@serve); clear(@latest);
 }
