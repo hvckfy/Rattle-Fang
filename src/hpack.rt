@@ -1,0 +1,291 @@
+#![dialect(Rust)]
+
+use crate::hpack_integer::step;
+use crate::hpack_table::{HUFFMAN, STATIC};
+
+pub(crate) const MAX_TABLE_BYTES: usize = 4096;
+pub(crate) const MAX_BLOCK_BYTES: usize = 32768;
+pub(crate) const MAX_LIST_BYTES: usize = 16384;
+pub(crate) const MAX_FIELD_BYTES: usize = 8192;
+pub(crate) const MAX_FIELDS: usize = 64;
+const FIELD_OVERHEAD: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Error {
+    Integer,
+    Truncated,
+    Index,
+    Huffman,
+    TableUpdate,
+    Limit,
+    Poisoned,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Header {
+    pub(crate) name: Vec<u8>,
+    pub(crate) value: Vec<u8>,
+    // Preserve the never-indexed representation when forwarding this field.
+    pub(crate) sensitive: bool,
+}
+
+impl Header {
+    fn cost(&self) -> Result<usize, Error> {
+        let bytes = self.name.len().checked_add(self.value.len()).ok_or(Error::Limit)?;
+        if bytes > MAX_FIELD_BYTES { return Err(Error::Limit); }
+        bytes.checked_add(FIELD_OVERHEAD).ok_or(Error::Limit)
+    }
+}
+
+struct Cursor<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+impl Cursor<'_> {
+    fn next(&mut self) -> Result<u8, Error> {
+        if self.pos == self.input.len() { return Err(Error::Truncated); }
+        let value = self.input[self.pos];
+        self.pos += 1;
+        Ok(value)
+    }
+
+    fn integer(&mut self, first: u8, mask: u8) -> Result<u32, Error> {
+        let mut value = (first & mask) as u32;
+        if value < mask as u32 { return Ok(value); }
+        let mut factor = 1u32;
+        // A 32-bit integer requires at most five continuation octets.
+        for _ in 0..5 {
+            let b = self.next()?;
+            value = step(value, b & 127, factor, u32::MAX).ok_or(Error::Integer)?;
+            if b & 128 == 0 { return Ok(value); }
+            factor = factor.checked_mul(128).ok_or(Error::Integer)?;
+        }
+        Err(Error::Integer)
+    }
+
+    fn string(&mut self, limit: usize) -> Result<Vec<u8>, Error> {
+        let first = self.next()?;
+        let size = self.integer(first, 127)? as usize;
+        if size > self.input.len()-self.pos { return Err(Error::Truncated); }
+        let bytes = &self.input[self.pos..self.pos+size];
+        self.pos += size;
+        if first & 128 == 0 {
+            if size > limit { return Err(Error::Limit); }
+            Ok(bytes.to_vec())
+        } else {
+            huffman(bytes, limit)
+        }
+    }
+}
+
+fn huffman(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    let mut output = Vec::new();
+    let mut node = 0usize;
+    let mut tail = 0usize;
+    let mut ones = true;
+    for byte in input {
+        for shift in (0..8).rev() {
+            let bit = ((*byte >> shift) & 1) as usize;
+            tail += 1;
+            ones = ones && bit == 1;
+            let next = HUFFMAN[node][bit];
+            if next < 0 {
+                let symbol = (-next-1) as u16;
+                if symbol == 256 { return Err(Error::Huffman); }
+                if output.len() == limit { return Err(Error::Limit); }
+                output.push(symbol as u8);
+                node = 0;
+                tail = 0;
+                ones = true;
+            } else {
+                node = next as usize;
+            }
+        }
+    }
+    // EOS is thirty ones. Its prefix of at most seven bits is valid padding;
+    // a full EOS, overlong padding, or any other unfinished code is invalid.
+    if node != 0 && (tail > 7 || !ones) { return Err(Error::Huffman); }
+    Ok(output)
+}
+
+/// One connection's inbound compression context. A rejected header block
+/// permanently poisons this context; the transport must close with a
+/// connection compression error rather than reuse partially changed state.
+pub(crate) struct Decoder {
+    entries: Vec<Header>,
+    bytes: usize,
+    max: usize,
+    allowed: usize,
+    block: Vec<u8>,
+    poisoned: bool,
+}
+
+impl Decoder {
+    /// Initialize with the agreed decoder table limit. The current transport
+    /// design advertises the RFC default 4096-byte maximum for its lifetime.
+    pub(crate) fn new(allowed: usize) -> Result<Self, Error> {
+        if allowed > MAX_TABLE_BYTES { return Err(Error::Limit); }
+        Ok(Self {
+            entries: Vec::new(), bytes: 0, max: allowed, allowed,
+            block: Vec::new(), poisoned: false,
+        })
+    }
+
+    fn evict_to(&mut self, max: usize) {
+        while self.bytes > max {
+            // Every inserted entry costs at least FIELD_OVERHEAD.
+            let entry = self.entries.remove(self.entries.len()-1);
+            self.bytes -= entry.name.len()+entry.value.len()+FIELD_OVERHEAD;
+        }
+    }
+
+    fn insert(&mut self, field: &Header, cost: usize) {
+        if cost > self.max {
+            self.evict_to(0);
+            return;
+        }
+        self.evict_to(self.max-cost);
+        self.entries.insert(0, field.clone());
+        self.bytes += cost;
+    }
+
+    fn lookup(&self, index: u32) -> Result<Header, Error> {
+        if index == 0 { return Err(Error::Index); }
+        if index <= STATIC.len() as u32 {
+            let (name, value) = STATIC[(index-1) as usize];
+            return Ok(Header { name: name.to_vec(), value: value.to_vec(), sensitive: false });
+        }
+        let offset = index as usize-STATIC.len()-1;
+        if offset >= self.entries.len() { return Err(Error::Index); }
+        Ok(self.entries[offset].clone())
+    }
+
+    fn decode_block(&mut self, block: &[u8]) -> Result<Vec<Header>, Error> {
+        let mut cursor = Cursor { input: block, pos: 0 };
+        let mut fields = Vec::new();
+        let mut total = 0usize;
+        while cursor.pos < block.len() {
+            let first = cursor.next()?;
+            if first & 0xe0 == 0x20 {
+                if !fields.is_empty() { return Err(Error::TableUpdate); }
+                let size = cursor.integer(first, 31)? as usize;
+                if size > self.allowed { return Err(Error::TableUpdate); }
+                self.max = size;
+                self.evict_to(size);
+                continue;
+            }
+            if fields.len() == MAX_FIELDS || total > MAX_LIST_BYTES-FIELD_OVERHEAD {
+                return Err(Error::Limit);
+            }
+            let remaining = (MAX_LIST_BYTES-total-FIELD_OVERHEAD).min(MAX_FIELD_BYTES);
+            let indexed = first & 0x80 != 0;
+            let insert = first & 0xc0 == 0x40;
+            let sensitive = first & 0xf0 == 0x10;
+            let field = if indexed {
+                self.lookup(cursor.integer(first, 127)?)?
+            } else {
+                let mask = if insert { 63 } else { 15 };
+                let index = cursor.integer(first, mask)?;
+                let name = if index == 0 {
+                    cursor.string(remaining)?
+                } else {
+                    self.lookup(index)?.name
+                };
+                if name.len() > remaining { return Err(Error::Limit); }
+                let value = cursor.string(remaining-name.len())?;
+                Header { name, value, sensitive }
+            };
+            let cost = field.cost()?;
+            if cost > MAX_LIST_BYTES-total { return Err(Error::Limit); }
+            total += cost;
+            if insert { self.insert(&field, cost); }
+            fields.push(field);
+        }
+        Ok(fields)
+    }
+
+    /// Input fragments are in wire order and belong to one header block.
+    /// No decoding or table mutation occurs before END_HEADERS. Empty
+    /// fragments are allowed; the frame layer separately limits their count.
+    pub(crate) fn push(&mut self, fragment: &[u8], end_headers: bool) -> Result<Option<Vec<Header>>, Error> {
+        if self.poisoned { return Err(Error::Poisoned); }
+        if fragment.len() > MAX_BLOCK_BYTES-self.block.len() {
+            self.poison();
+            return Err(Error::Limit);
+        }
+        self.block.extend_from_slice(fragment);
+        if !end_headers { return Ok(None); }
+        let block = std::mem::take(&mut self.block);
+        match self.decode_block(&block) {
+            Ok(fields) => Ok(Some(fields)),
+            Err(error) => {
+                self.poison();
+                Err(error)
+            }
+        }
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+        self.block.clear();
+        self.entries.clear();
+        self.bytes = 0;
+    }
+}
+
+fn write_integer(out: &mut Vec<u8>, value: usize, mask: u8, flags: u8) {
+    if value < mask as usize {
+        out.push(flags | value as u8);
+        return;
+    }
+    out.push(flags | mask);
+    let mut value = value-mask as usize;
+    while value >= 128 {
+        out.push(((value & 127) as u8) | 128);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn write_string(out: &mut Vec<u8>, bytes: &[u8]) {
+    write_integer(out, bytes.len(), 127, 0);
+    out.extend_from_slice(bytes);
+}
+
+fn sensitive_name(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"authorization")
+        || name.eq_ignore_ascii_case(b"proxy-authorization")
+        || name.eq_ignore_ascii_case(b"cookie")
+        || name.eq_ignore_ascii_case(b"set-cookie")
+}
+
+/// Stateless encoder; all fields use literal representations. Sensitive
+/// fields, including forwarded never-indexed fields, are never indexed.
+pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {
+    if fields.len() > MAX_FIELDS { return Err(Error::Limit); }
+    let mut total = 0usize;
+    for field in fields {
+        let cost = field.cost()?;
+        if cost > MAX_LIST_BYTES-total { return Err(Error::Limit); }
+        total += cost;
+    }
+    let mut output = Vec::new();
+    for field in fields {
+        let flags = if field.sensitive || sensitive_name(&field.name) { 0x10 } else { 0 };
+        let mut index = 0usize;
+        for i in 0..STATIC.len() {
+            if STATIC[i].0 == field.name.as_slice() {
+                index = i+1;
+                break;
+            }
+        }
+        write_integer(&mut output, index, 15, flags);
+        if index == 0 { write_string(&mut output, &field.name); }
+        write_string(&mut output, &field.value);
+        // Each raw string uses fewer than FIELD_OVERHEAD framing bytes,
+        // hence the list budget also bounds this non-Huffman encoding.
+        if output.len() > MAX_BLOCK_BYTES { return Err(Error::Limit); }
+    }
+    Ok(output)
+}
