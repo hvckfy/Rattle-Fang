@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary")
+rattle_library(
+    name = "fang_proto",
+    root = "generated/fang_proto.rt",
+    srcs = ["generated/fang_proto.rt"],
+    proofs = [],
+    deps = ["@fang_protobuf//:fang_protobuf", "@rattle//library/std"],
+)
+rattle_binary(
+    name = "consumer",
+    root = "consumer.rt",
+    srcs = ["consumer.rt"],
+    proofs = [],
+    deps = [":fang_proto", "@rattle//library/std"],
+)
