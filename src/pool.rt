@@ -4,7 +4,7 @@
 //! or a close arrive, the shared readiness set reports it to one worker.
 
 use crate::body_budget::BodyBudget;
-use crate::readiness::{self, Readiness, BELL};
+use crate::readiness::{self, Readiness, BELL, ENDED_TOKEN};
 use crate::server::ServerConfig;
 use crate::worker_policy::Demand;
 use crate::{close_budget, discard_unread, exchange_message_mode, remaining, write_response, Input, Next, Service, CLOSE_DRAIN_BYTES};
@@ -38,6 +38,11 @@ struct Connection {
     /// Completed responses.
     served: usize,
     registered: bool,
+    /// The last report came with the end of the peer's stream.
+    ended: bool,
+    /// The worker has received everything that was there, so whatever comes later
+    /// makes a new report.
+    drained: bool,
     session: Option<Box<Session>>,
     deferred: Option<Box<Suspended>>,
 }
@@ -52,6 +57,8 @@ struct Suspended {
 struct Slot {
     /// Tells a report about this connection from a late one about an earlier connection.
     turn: u32,
+    /// A report came while a worker owned the connection.
+    missed: bool,
     parked: Option<Connection>,
 }
 
@@ -127,7 +134,7 @@ impl<'a> Pool<'a> {
         let mut slots = Vec::with_capacity(capacity);
         let mut free = Vec::with_capacity(capacity);
         for index in 0..capacity {
-            slots.push(Mutex::new(Slot { turn: 0, parked: None }));
+            slots.push(Mutex::new(Slot { turn: 0, missed: false, parked: None }));
             free.push(index);
         }
         Ok(Self {
@@ -352,7 +359,8 @@ impl<'a> Pool<'a> {
         self.park(Lease {
             index,
             turn,
-            connection: Connection { stream, peer, since: now, served: 0, registered: false, session: None, deferred: None },
+            connection: Connection { stream, peer, since: now, served: 0, registered: false, ended: false, drained: false,
+                session: None, deferred: None },
         });
     }
 
@@ -365,12 +373,17 @@ impl<'a> Pool<'a> {
     }
 
     fn claim(&self, token: u64) -> Option<Lease> {
-        let index = (token & 0x7fff_ffff) as usize;
+        let index = (token & 0x3fff_ffff) as usize;
         let mut slot = self.slots.get(index)?.lock().unwrap();
         let turn = slot.turn;
         if turn != (token >> 32) as u32 { return None; }
         if token & DEFERRED_TOKEN != 0 && slot.parked.as_ref()?.deferred.is_none() { return None; }
-        let connection = slot.parked.take()?;
+        let Some(mut connection) = slot.parked.take() else {
+            slot.missed = true;
+            return None;
+        };
+        connection.ended = token & ENDED_TOKEN != 0;
+        connection.drained = false;
         Some(Lease { index, turn, connection })
     }
 
@@ -383,11 +396,19 @@ impl<'a> Pool<'a> {
         // Holding the slot keeps the descriptor open until its report is armed,
         // and keeps a worker that gets the report from finding an empty slot.
         if !self.closed.load(Ordering::Acquire) {
+            let missed = mem::replace(&mut slot.missed, false);
+            let is_http = connection.session.is_none();
+            // The registration is still good, and nothing has come that nobody has seen.
+            if is_http && connection.drained && !missed {
+                slot.parked = Some(connection);
+                return;
+            }
             let wants_write = connection.session.as_ref().map_or(false, |session| session.wants_write());
             let armed = if connection.registered {
-                if wants_write { self.readiness.arm_socket(fd, token, false, true) }
+                if is_http { self.readiness.arm_lasting(fd, token) }
+                else if wants_write { self.readiness.arm_socket(fd, token, false, true) }
                 else { self.readiness.arm(fd, token) }
-            } else { self.readiness.add(fd, token) };
+            } else { self.readiness.add_lasting(fd, token) };
             if armed.is_ok() {
                 connection.registered = true;
                 slot.parked = Some(connection);
@@ -404,8 +425,15 @@ impl<'a> Pool<'a> {
         input.next = 0;
         input.end = match readiness::receive(&lease.connection.stream, &mut input.bytes) {
             Ok(0) => return self.release(lease),
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return self.park(lease),
+            Ok(count) => {
+                // A full buffer may leave bytes behind. So may an end that came with the last bytes.
+                lease.connection.drained = count < input.bytes.len() && !lease.connection.ended;
+                count
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                lease.connection.drained = !lease.connection.ended;
+                return self.park(lease);
+            }
             Err(_) => return self.release(lease),
         };
         if lease.connection.served != 0 {
@@ -616,7 +644,9 @@ impl<'a> Pool<'a> {
 
     /// Ignore every later report about the connection that leaves this slot.
     fn retire(&self, index: usize, turn: u32) {
-        self.slots[index].lock().unwrap().turn = turn.wrapping_add(1);
+        let mut slot = self.slots[index].lock().unwrap();
+        slot.turn = turn.wrapping_add(1);
+        slot.missed = false;
     }
 
     /// End a connection without waiting for its peer.
@@ -986,6 +1016,92 @@ fn a_drain_waits_for_a_connection_that_returns_to_its_slot() {
     let mut wire = Vec::new();
     client.read_to_end(&mut wire).unwrap();
     assert_eq!(wire, b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n".to_vec());
+}
+
+#[test]
+fn a_request_that_arrives_while_a_worker_owns_the_connection_is_reported_again() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let routes: [crate::Route; 0] = [];
+    let middleware: [crate::Middleware; 0] = [];
+    let pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &stop, 3).unwrap();
+    let (mut client, _) = answered(&pool, &listener);
+    client.write_all(b"\r").unwrap();
+    let token = pool.readiness.wait().unwrap().unwrap();
+    let mut lease = pool.claim(token).unwrap();
+    assert_eq!(readiness::receive(&lease.connection.stream, &mut [0; 8]).unwrap(), 1);
+    lease.connection.drained = true;
+    // Another worker takes the report and finds nothing to serve.
+    client.write_all(KEPT_REQUEST).unwrap();
+    let early = pool.readiness.wait().unwrap().unwrap();
+    assert!(pool.claim(early).is_none());
+    assert_eq!(pool.readiness.look().unwrap(), None);
+    pool.park(lease);
+    let again = pool.readiness.look().unwrap().unwrap();
+    pool.serve(pool.claim(again).unwrap(), &mut Input { bytes: [0; 1024], next: 0, end: 0 });
+    let mut wire = vec![0; KEPT_RESPONSE.len()];
+    client.read_exact(&mut wire).unwrap();
+    assert_eq!(wire.as_slice(), KEPT_RESPONSE);
+}
+
+#[test]
+fn requests_behind_a_full_buffer_are_served() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let routes: [crate::Route; 0] = [];
+    let middleware: [crate::Middleware; 0] = [];
+    let pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &stop, 100).unwrap();
+    let (mut client, _) = answered(&pool, &listener);
+    // 32 requests fill the buffer exactly, and eight stay in the socket.
+    let request = b"GET / HTTP/1.1\r\nHost:xxxxxxx\r\n\r\n";
+    assert_eq!(request.len(), 32);
+    let mut requests = Vec::new();
+    for _ in 0..40 { requests.extend_from_slice(request); }
+    client.write_all(&requests).unwrap();
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    for count in [32, 8] {
+        let token = pool.readiness.look().unwrap().unwrap();
+        pool.serve(pool.claim(token).unwrap(), &mut input);
+        for _ in 0..count {
+            let mut wire = vec![0; KEPT_RESPONSE.len()];
+            client.read_exact(&mut wire).unwrap();
+            assert_eq!(wire.as_slice(), KEPT_RESPONSE);
+        }
+    }
+    assert_eq!(pool.readiness.look().unwrap(), None);
+}
+
+#[test]
+fn a_close_that_comes_with_a_request_frees_the_slot() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let routes: [crate::Route; 0] = [];
+    let middleware: [crate::Middleware; 0] = [];
+    let pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &stop, 3).unwrap();
+    let (mut client, _) = answered(&pool, &listener);
+    client.write_all(KEPT_REQUEST).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let token = pool.readiness.look().unwrap().unwrap();
+    assert_ne!(token & ENDED_TOKEN, 0);
+    pool.serve(pool.claim(token).unwrap(), &mut input);
+    let mut wire = vec![0; KEPT_RESPONSE.len()];
+    client.read_exact(&mut wire).unwrap();
+    assert_eq!(wire.as_slice(), KEPT_RESPONSE);
+    assert!(!pool.is_empty());
+    // One report covered the request and the close, so the close needs another one.
+    let token = pool.readiness.look().unwrap().unwrap();
+    pool.serve(pool.claim(token).unwrap(), &mut input);
+    assert!(pool.is_empty());
 }
 
 #[test]
