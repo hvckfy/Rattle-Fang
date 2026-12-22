@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+
+use fang_tls_openssl::{constant_time_eq, hmac_sha256, pbkdf2_sha256, random_fill, sha256, TlsStream};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+fn crypto() -> io::Result<()> {
+    assert_eq!(sha256(b"abc")?, [
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+    ]);
+    assert_eq!(hmac_sha256(&[0x0b; 20], b"Hi There")?, [
+        0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1, 0x2b,
+        0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7,
+    ]);
+    assert_eq!(pbkdf2_sha256(b"password", b"salt", 1)?, [
+        0x12, 0x0f, 0xb6, 0xcf, 0xfc, 0xf8, 0xb3, 0x2c, 0x43, 0xe7, 0x22, 0x52, 0x56, 0xc4, 0xf8, 0x37,
+        0xa8, 0x65, 0x48, 0xc9, 0x2c, 0xcc, 0x35, 0x48, 0x08, 0x05, 0x98, 0x7c, 0xb7, 0x0b, 0xe1, 0x7b,
+    ]);
+    assert!(pbkdf2_sha256(b"password", b"salt", 0).is_err());
+    assert!(pbkdf2_sha256(b"password", b"salt", 1_000_001).is_err());
+    assert!(constant_time_eq(b"", b""));
+    assert!(constant_time_eq(b"abc", b"abc"));
+    assert!(!constant_time_eq(b"abc", b"abd"));
+    assert!(!constant_time_eq(b"abc", b"ab"));
+    let mut random = [0; 32];
+    random_fill(&mut random)?;
+    random_fill(&mut [])?;
+    Ok(())
+}
+
+fn text<'a>(bytes: &'a [u8]) -> io::Result<&'a str> {
+    std::str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+fn send_ping(stream: &mut TlsStream) -> io::Result<()> {
+    let timeout = Duration::from_secs(3);
+    let mut sent = 0;
+    while sent < 4 { sent += stream.write_with_timeout(&b"ping"[sent..], timeout)?; }
+    let mut answer = [0; 4];
+    let mut received = 0;
+    while received < 4 {
+        let n = stream.read_with_timeout(&mut answer[received..], timeout)?;
+        if n == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+        received += n;
+    }
+    assert_eq!(&answer, b"pong");
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let mode = args.next_bytes().ok_or(io::ErrorKind::InvalidInput)?;
+    if mode == b"crypto" {
+        assert!(args.next_bytes().is_none());
+        return crypto();
+    }
+    let address_bytes = args.next_bytes().ok_or(io::ErrorKind::InvalidInput)?;
+    let address: SocketAddr = text(&address_bytes)?.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+    let identity_bytes = args.next_bytes().ok_or(io::ErrorKind::InvalidInput)?;
+    let ca_bytes = args.next_bytes().ok_or(io::ErrorKind::InvalidInput)?;
+    assert!(args.next_bytes().is_none());
+    let identity = text(&identity_bytes)?;
+    let ca = text(&ca_bytes)?;
+    let short = Duration::from_millis(300);
+    let long = Duration::from_secs(3);
+
+    if mode == b"cleanup" {
+        // The parent records process descriptor counts before and after the failures.
+        io::stdout().write_all(b"READY\n")?;
+        io::stdout().flush()?;
+        let mut input = [0; 1];
+        io::stdin().read_exact(&mut input)?;
+        for _ in 0..12 {
+            assert!(TlsStream::connect(&address, identity, ca, long).is_err());
+        }
+        io::stdout().write_all(b"DONE\n")?;
+        io::stdout().flush()?;
+        io::stdin().read_exact(&mut input)?;
+        return Ok(());
+    }
+
+    if mode == b"reject" {
+        assert!(TlsStream::connect(&address, identity, ca, long).is_err());
+        return Ok(());
+    }
+    if mode == b"timeout" {
+        let result = TlsStream::connect(&address, identity, ca, short);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+        return Ok(());
+    }
+    if mode == b"upgrade" {
+        let mut raw = TcpStream::connect_timeout(&address, long)?;
+        raw.set_read_timeout(Some(long))?;
+        raw.set_write_timeout(Some(long))?;
+        raw.write_all(b"upgrade")?;
+        let mut reply = [0; 1];
+        raw.read_exact(&mut reply)?;
+        assert_eq!(reply, [b'S']);
+        let mut stream = TlsStream::upgrade(raw, identity, ca, long)?;
+        return send_ping(&mut stream);
+    }
+    let mut stream = TlsStream::connect(&address, identity, ca, long)?;
+    if mode == b"success" {
+        return send_ping(&mut stream);
+    }
+    if mode == b"clean-eof" {
+        let mut buf = [0; 8];
+        assert_eq!(stream.read_with_timeout(&mut buf, long)?, 0);
+        return Ok(());
+    }
+    if mode == b"disconnect" {
+        let mut buf = [0; 8];
+        assert!(stream.read_with_timeout(&mut buf, long).is_err());
+        assert!(stream.write_with_timeout(b"no", long).is_err());
+        return Ok(());
+    }
+    if mode == b"read-timeout" {
+        let mut buf = [0; 8];
+        assert!(matches!(stream.read_with_timeout(&mut buf, short), Err(error) if error.kind() == io::ErrorKind::TimedOut));
+        assert!(stream.write_with_timeout(b"no", long).is_err());
+        return Ok(());
+    }
+    Err(io::ErrorKind::InvalidInput.into())
+}

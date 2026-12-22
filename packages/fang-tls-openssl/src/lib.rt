@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+
+//! Optional outbound TLS. The foreign contracts are assumptions, not proofs of OpenSSL.
+
+mod ffi;
+pub mod crypto;
+pub use crypto::{constant_time_eq, hmac_sha256, pbkdf2_sha256, random_fill, sha256};
+
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+
+const MAX_TIMEOUT: Duration = Duration::from_secs(86_400);
+const MAX_CHUNK: usize = 1_048_576;
+
+fn duration_ms(timeout: Duration) -> io::Result<u64> {
+    if timeout.is_zero() || timeout > MAX_TIMEOUT {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // Round up the fractional millisecond, preserving a positive poll budget.
+    let ms = timeout.as_millis() as u64;
+    Ok(ms + if timeout.subsec_nanos() % 1_000_000 != 0 { 1 } else { 0 })
+}
+
+fn failure(code: i32) -> io::Error {
+    match code {
+        -1 => io::ErrorKind::InvalidInput.into(),
+        -2 => io::ErrorKind::TimedOut.into(),
+        -3 => io::ErrorKind::PermissionDenied.into(),
+        -4 => io::ErrorKind::InvalidData.into(),
+        _ => io::ErrorKind::Other.into(),
+    }
+}
+
+/// A verified TLS client stream. The original TCP socket stays owned by the
+/// wrapper, and the foreign handle is private and has a single owner.
+pub struct TlsStream {
+    handle: u64,
+    stream: Option<TcpStream>,
+    eof: bool,
+}
+
+impl TlsStream {
+    /// Connect to a caller-resolved socket address and authenticate the explicitly
+    /// configured certificate identity (DNS name or numeric IP).
+    pub fn connect(address: &SocketAddr, identity: &str, ca_file: &str, timeout: Duration) -> io::Result<Self> {
+        duration_ms(timeout)?;
+        let start = Instant::try_now()?;
+        let stream = TcpStream::connect_timeout(address, timeout)?;
+        let elapsed = Instant::try_now()?.checked_duration_since(start).ok_or(io::ErrorKind::Other)?;
+        let remaining = timeout.checked_sub(elapsed).ok_or(io::ErrorKind::TimedOut)?;
+        if remaining.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+        Self::upgrade(stream, identity, ca_file, remaining)
+    }
+
+    /// Upgrade an owned connected socket after a protocol's explicit TLS negotiation.
+    /// On any failure the TCP connection is dropped, never returned as plaintext.
+    pub fn upgrade(stream: TcpStream, identity: &str, ca_file: &str, timeout: Duration) -> io::Result<Self> {
+        let timeout_ms = duration_ms(timeout)?;
+        stream.set_nonblocking(true)?;
+        let mut code = -5;
+        let handle = ffi::fang_tls_open(stream.as_raw_fd(), identity.as_bytes(), ca_file.as_bytes(), timeout_ms, &mut code);
+        if handle == 0 { return Err(failure(code)); }
+        Ok(Self { handle, stream: Some(stream), eof: false })
+    }
+
+    /// Read at most one bounded chunk. Clean TLS close_notify is EOF; abrupt
+    /// transport closure, malformed data or timeout permanently invalidates the stream.
+    pub fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        let timeout_ms = duration_ms(timeout)?;
+        if data.is_empty() || self.eof { return Ok(0); }
+        if self.handle == 0 { return Err(io::ErrorKind::NotConnected.into()); }
+        let count = data.len().min(MAX_CHUNK);
+        let answer = ffi::fang_tls_read(self.handle, &mut data[..count], timeout_ms);
+        if answer < 0 {
+            self.close();
+            return Err(failure(answer));
+        }
+        let received = answer as usize;
+        if received > count {
+            self.close();
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if received == 0 { self.eof = true; }
+        Ok(received)
+    }
+
+    /// Write at most one bounded chunk. A failed operation closes the connection.
+    /// Protocols must loop on partial progress using their own remaining deadline.
+    pub fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize> {
+        let timeout_ms = duration_ms(timeout)?;
+        if data.is_empty() { return Ok(0); }
+        if self.handle == 0 || self.eof { return Err(io::ErrorKind::NotConnected.into()); }
+        let count = data.len().min(MAX_CHUNK);
+        let answer = ffi::fang_tls_write(self.handle, &data[..count], timeout_ms);
+        if answer <= 0 {
+            self.close();
+            return Err(failure(answer));
+        }
+        let sent = answer as usize;
+        if sent > count {
+            self.close();
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(sent)
+    }
+
+    fn close(&mut self) {
+        if self.handle != 0 {
+            ffi::fang_tls_close(self.handle);
+            self.handle = 0;
+        }
+        let _ = self.stream.take();
+    }
+}
+
+impl Drop for TlsStream {
+    fn drop(&mut self) { self.close(); }
+}

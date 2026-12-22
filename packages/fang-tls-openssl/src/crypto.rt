@@ -1,0 +1,52 @@
+#![dialect(Rust)]
+
+//! Minimal OpenSSL-backed SCRAM-SHA-256 primitives; no protocol or key storage.
+
+use crate::ffi;
+use std::io;
+
+const MAX_BYTES: usize = 1_048_576;
+const MAX_ITERATIONS: u32 = 1_000_000;
+
+fn validate(bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > MAX_BYTES { return Err(io::ErrorKind::InvalidInput.into()); }
+    Ok(())
+}
+
+pub fn sha256(data: &[u8]) -> io::Result<[u8; 32]> {
+    validate(data)?;
+    let mut output = [0; 32];
+    if !ffi::fang_crypto_sha256(data, &mut output) { return Err(io::ErrorKind::Other.into()); }
+    Ok(output)
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> io::Result<[u8; 32]> {
+    validate(key)?;
+    validate(data)?;
+    let mut output = [0; 32];
+    if !ffi::fang_crypto_hmac_sha256(key, data, &mut output) { return Err(io::ErrorKind::Other.into()); }
+    Ok(output)
+}
+
+pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> io::Result<[u8; 32]> {
+    validate(password)?;
+    validate(salt)?;
+    if iterations == 0 || iterations > MAX_ITERATIONS { return Err(io::ErrorKind::InvalidInput.into()); }
+    let mut output = [0; 32];
+    if !ffi::fang_crypto_pbkdf2_sha256(password, salt, iterations, &mut output) {
+        return Err(io::ErrorKind::Other.into());
+    }
+    Ok(output)
+}
+
+pub fn random_fill(output: &mut [u8]) -> io::Result<()> {
+    validate(output)?;
+    if !ffi::fang_crypto_random_fill(output) { return Err(io::ErrorKind::Other.into()); }
+    Ok(())
+}
+
+/// Compare equal-length inputs without data-dependent early exit in OpenSSL.
+/// Length is not secret; oversized inputs return false.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.len() <= MAX_BYTES && ffi::fang_crypto_constant_time_eq(a, b)
+}
