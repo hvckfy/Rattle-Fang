@@ -6,7 +6,7 @@ This document describes the implemented core exchange and planned capabilities, 
 
 ## API reference (unstable)
 
-Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [cross-origin resource sharing](#cross-origin-resource-sharing-implemented-hosted-verification-pending), [request bodies](#chunked-request-bodies), [server behavior](#serial-standalone-server-implemented-hosted-verification-passed), and [testing support](#testing-support-unstable-api). These references describe only the behavior and limits documented below.
+Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [cross-origin resource sharing](#cross-origin-resource-sharing-implemented-hosted-verification-passed), [request bodies](#chunked-request-bodies), [server behavior](#serial-standalone-server-implemented-hosted-verification-passed), and [testing support](#testing-support-unstable-api). These references describe only the behavior and limits documented below.
 
 ## Purpose (Planned)
 
@@ -311,7 +311,7 @@ The compiled router can independently configure path-miss, method-miss, and call
 
 A policy may edit the stock response draft and accept it, or decline and preserve the stock response. Accepted drafts preserve the stock status and `Allow` and fit the configured response-body cap, including for `HEAD`. Invalid or oversized drafts become a fixed redacted 500 without another policy call. A matched response that exceeds the cap after post-handlers also becomes a fixed 500; post-added metadata is discarded and the error policy is not called. Defaults and fallbacks do not include request data or diagnostics. Application-authored policy content is the application's responsibility. Parser 400/413 responses, I/O failures, and panics bypass these policies. `Response::set_body` preserves existing headers, so applications must ensure metadata such as `Content-Type` still describes a replacement body.
 
-### Cross-origin resource sharing (implemented; hosted verification pending)
+### Cross-origin resource sharing (implemented; hosted verification passed)
 
 `App::enable_cors(policy)` or `RouterBuilder::enable_cors(policy)` attaches one owned `Cors` policy to the compiled router; a later call replaces it. CORS is off by default, and exact routes never apply it. The policy only controls whether a browser exposes a response to a cross-origin script. It does not authenticate or block requests: a simple cross-origin request reaches its handler whatever the policy says, and `Origin` is client-supplied. Protect state-changing routes with authentication and CSRF defenses.
 
