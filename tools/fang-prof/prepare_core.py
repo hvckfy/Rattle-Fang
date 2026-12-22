@@ -17,6 +17,7 @@ INJECTIONS = {
          "HEAD_BUFFER", "0"),
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
+        ("        let count = stream.read(&mut request.body[offset..]).ok()?;", "SOCKET_BODY_READ", "0"),
         ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
@@ -53,8 +54,14 @@ INJECTIONS = {
 # A scope around the parsed-buffer loop, not around every parsed byte.
 SPECIAL = {
     "HEAD_BUFFER": (
-        "        while input.next < input.end {\n            let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n        while input.next < input.end {\n"
         "            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {"
+    ),
+    "SOCKET_BODY_READ": (
+        "        let count = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::SOCKET_BODY_READ, request.body.len() - offset);\n"
+        "            stream.read(&mut request.body[offset..]).ok()?\n"
+        "        };"
     ),
     "CONTEXT_PRE": (
         "Handler::Context(f, pre) => {\n            for &callback in pre {\n"

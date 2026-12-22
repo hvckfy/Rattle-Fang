@@ -74,7 +74,7 @@ def parse_stages(stdout, prefix, names):
 
 CORE_NAMES = ('head_buffer', 'body_read', 'socket_fill', 'socket_write', 'route_lookup', 'dispatch',
               'pre_middleware', 'post_middleware', 'context_pre', 'handler', 'serialize', 'readiness',
-              'socket_receive', 'worker_wait', 'admission', 'slot_claim', 'body_reservation')
+              'socket_receive', 'socket_body_read', 'worker_wait', 'admission', 'slot_claim', 'body_reservation')
 
 
 def one(binary, workload, instrumented, mode, directory, core=False):
@@ -119,12 +119,17 @@ def one(binary, workload, instrumented, mode, directory, core=False):
     if core:
         assert set(core_stages) == set(CORE_NAMES), core_stages
         for stage in core_stages.values():
+            assert stage["selected"] == (stage["calls"] + 15) // 16, stage
             assert stage["measured"] + stage["missing_clock"] == stage["selected"], stage
             assert stage["total_ns"] >= stage["max_ns"], stage
         for name in ("head_buffer", "dispatch", "handler", "serialize", "post_middleware", "socket_write"):
             assert core_stages[name]["calls"] >= CLIENTS * PER_CLIENT, (name, core_stages[name])
             assert core_stages[name]["measured"] > 0, (name, core_stages[name])
+        # Fixed localhost fixture sends short whole headers; this guards against
+        # accidental per-byte span placement, not arbitrary TCP fragmentation.
+        assert core_stages["head_buffer"]["calls"] <= CLIENTS * PER_CLIENT * 16, core_stages["head_buffer"]
         if workload == "buffer":
+            assert core_stages["socket_body_read"]["measured"] > 0
             assert core_stages["serialize"]["observed_bytes"] > 0
             assert core_stages["body_reservation"]["observed_bytes"] > 0
     else:

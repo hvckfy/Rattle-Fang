@@ -61,6 +61,17 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_core.replace_once(text, "anchor", "span")
 
+    def test_head_buffer_span_is_outside_byte_loop(self):
+        replacement = prepare_core.SPECIAL["HEAD_BUFFER"]
+        self.assertLess(replacement.index("profile_meter::span"),
+                        replacement.index("while input.next < input.end"))
+        self.assertEqual(replacement.count("profile_meter::span"), 1)
+
+    def test_body_socket_span_wraps_read_once(self):
+        replacement = prepare_core.SPECIAL["SOCKET_BODY_READ"]
+        self.assertLess(replacement.index("profile_meter::span"), replacement.index("stream.read"))
+        self.assertEqual(replacement.count("stream.read"), 1)
+
     def test_collection_bound(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "proc"
