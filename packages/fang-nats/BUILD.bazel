@@ -29,3 +29,10 @@ rattle_binary(
     srcs = ["tests/token.rt"],
     deps = [":fang_nats", "@rattle//library/std"],
 )
+
+rattle_binary(
+    name = "jetstream_integration",
+    root = "tests/jetstream.rt",
+    srcs = ["tests/jetstream.rt"],
+    deps = [":fang_nats", "@rattle//library/std"],
+)
