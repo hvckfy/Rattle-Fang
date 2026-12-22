@@ -130,7 +130,7 @@ impl<'a> Field<'a> {
             Value::Bytes(_) => 2, Value::Group => 3, Value::Fixed32(_) => 5 }
     }
     pub fn uint32(&self) -> Result<u32, Error> { self.varint().map(|v| low_u32(v)) }
-    pub fn uint64(&self) -> Result<u64, Error> { self.varint().map(|v| v) }
+    pub fn uint64(&self) -> Result<u64, Error> { self.varint() }
     pub fn int32(&self) -> Result<i32, Error> { self.varint().map(|v| low_i32(v)) }
     pub fn int64(&self) -> Result<i64, Error> { self.varint().map(|v| signed64(v)) }
     pub fn sint32(&self) -> Result<i32, Error> { self.varint().map(|v| decode_sint32(low_u32(v))) }
@@ -139,8 +139,10 @@ impl<'a> Field<'a> {
     pub fn enum_number(&self) -> Result<i32, Error> { self.varint().map(|v| low_i32(v)) }
     pub fn sfixed32(&self) -> Result<i32, Error> { self.fixed32().map(|v| i32::from_le_bytes(v.to_le_bytes())) }
     pub fn sfixed64(&self) -> Result<i64, Error> { self.fixed64().map(|v| signed64(v)) }
-    pub fn float_bits(&self) -> Result<u32, Error> { self.fixed32().map(|v| v) }
-    pub fn double_bits(&self) -> Result<u64, Error> { self.fixed64().map(|v| v) }
+    pub fn float_bits(&self) -> Result<u32, Error> { self.fixed32() }
+    pub fn double_bits(&self) -> Result<u64, Error> { self.fixed64() }
+    pub fn float(&self) -> Result<f32, Error> { Ok(f32::from_bits(self.float_bits()?)) }
+    pub fn double(&self) -> Result<f64, Error> { Ok(f64::from_bits(self.double_bits()?)) }
 }
 
 pub struct Reader<'a> { cursor: Cursor<'a>, depth: usize }
@@ -179,7 +181,7 @@ impl<'a> PackedReader<'a> {
         if self.cursor.rest.is_empty() { Ok(None) } else { Ok(Some(self.cursor.fixed64()?)) }
     }
     pub fn next_uint32(&mut self) -> Result<Option<u32>, Error> { Ok(self.next_varint()?.map(|v| low_u32(v))) }
-    pub fn next_uint64(&mut self) -> Result<Option<u64>, Error> { Ok(self.next_varint()?.map(|v| v)) }
+    pub fn next_uint64(&mut self) -> Result<Option<u64>, Error> { self.next_varint() }
     pub fn next_int32(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_varint()?.map(|v| low_i32(v))) }
     pub fn next_int64(&mut self) -> Result<Option<i64>, Error> { Ok(self.next_varint()?.map(|v| signed64(v))) }
     pub fn next_sint32(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_varint()?.map(|v| decode_sint32(low_u32(v)))) }
@@ -188,8 +190,10 @@ impl<'a> PackedReader<'a> {
     pub fn next_enum_number(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_varint()?.map(|v| low_i32(v))) }
     pub fn next_sfixed32(&mut self) -> Result<Option<i32>, Error> { Ok(self.next_fixed32()?.map(|v| i32::from_le_bytes(v.to_le_bytes()))) }
     pub fn next_sfixed64(&mut self) -> Result<Option<i64>, Error> { Ok(self.next_fixed64()?.map(|v| signed64(v))) }
-    pub fn next_float_bits(&mut self) -> Result<Option<u32>, Error> { Ok(self.next_fixed32()?.map(|v| v)) }
-    pub fn next_double_bits(&mut self) -> Result<Option<u64>, Error> { Ok(self.next_fixed64()?.map(|v| v)) }
+    pub fn next_float_bits(&mut self) -> Result<Option<u32>, Error> { self.next_fixed32() }
+    pub fn next_double_bits(&mut self) -> Result<Option<u64>, Error> { self.next_fixed64() }
+    pub fn next_float(&mut self) -> Result<Option<f32>, Error> { Ok(self.next_float_bits()?.map(|v| f32::from_bits(v))) }
+    pub fn next_double(&mut self) -> Result<Option<f64>, Error> { Ok(self.next_double_bits()?.map(|v| f64::from_bits(v))) }
 }
 
 // Protocol Buffers uses two's-complement and low-word conversion, whereas
@@ -214,17 +218,29 @@ fn decode_sint64(value: u64) -> i64 {
 
 // Wire output is bounded before any field bytes are appended. A rejected
 // field leaves the existing message intact.
-fn varint_bytes(mut value: u64) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    while value >= 128 {
-        bytes.push(((value & 127) as u8) | 128);
-        value >>= 7;
-    }
-    bytes.push(value as u8);
-    bytes
+struct EncodedVarint { bytes: [u8; 10], len: usize }
+
+impl EncodedVarint {
+    fn as_slice(&self) -> &[u8] { &self.bytes[..self.len.min(10)] }
 }
 
-fn tag_bytes(number: u32, wire: u8) -> Result<Vec<u8>, Error> {
+fn varint_bytes(mut value: u64) -> EncodedVarint {
+    let mut bytes = [0; 10];
+    for i in 0usize..9 {
+        let low = (value & 127) as u8;
+        if value < 128 {
+            bytes[i] = low;
+            return EncodedVarint { bytes, len: i + 1 };
+        }
+        bytes[i] = low | 128;
+        value >>= 7;
+    }
+    // Nine shifts consume 63 bits; only the top bit can remain.
+    bytes[9] = (value & 1) as u8;
+    EncodedVarint { bytes, len: 10 }
+}
+
+fn tag_bytes(number: u32, wire: u8) -> Result<EncodedVarint, Error> {
     if number == 0 || number > MAX_FIELD_NUMBER { return Err(Error::FieldNumber); }
     Ok(varint_bytes((u64::from(number) << 3) | u64::from(wire)))
 }
@@ -245,19 +261,20 @@ impl Writer {
     pub fn finish(self) -> Vec<u8> { self.bytes }
 
     fn field(&mut self, number: u32, wire: u8, value: &[u8]) -> Result<(), Error> {
-        let tag = tag_bytes(number, wire)?;
+        let encoded = tag_bytes(number, wire)?;
+        let tag = encoded.as_slice();
         if tag.len() > MAX_MESSAGE_BYTES || value.len() > MAX_MESSAGE_BYTES - tag.len() {
             return Err(Error::Limit);
         }
         let count = tag.len() + value.len();
         if self.bytes.len() > MAX_MESSAGE_BYTES - count { return Err(Error::Limit); }
-        self.bytes.extend_from_slice(&tag);
+        self.bytes.extend_from_slice(tag);
         self.bytes.extend_from_slice(value);
         Ok(())
     }
 
     pub fn varint(&mut self, number: u32, value: u64) -> Result<(), Error> {
-        self.field(number, 0, &varint_bytes(value))
+        self.field(number, 0, varint_bytes(value).as_slice())
     }
     pub fn fixed32(&mut self, number: u32, value: u32) -> Result<(), Error> {
         self.field(number, 5, &value.to_le_bytes())
@@ -266,14 +283,18 @@ impl Writer {
         self.field(number, 1, &value.to_le_bytes())
     }
     pub fn bytes(&mut self, number: u32, value: &[u8]) -> Result<(), Error> {
-        let mut prefix = tag_bytes(number, 2)?;
+        let encoded = tag_bytes(number, 2)?;
+        let tag = encoded.as_slice();
         if value.len() > MAX_MESSAGE_BYTES { return Err(Error::Limit); }
-        prefix.extend_from_slice(&varint_bytes(value.len() as u64));
-        if prefix.len() > MAX_MESSAGE_BYTES || value.len() > MAX_MESSAGE_BYTES - prefix.len() {
+        let encoded_length = varint_bytes(value.len() as u64);
+        let length = encoded_length.as_slice();
+        let prefix = tag.len().checked_add(length.len()).ok_or(Error::Limit)?;
+        if prefix > MAX_MESSAGE_BYTES || value.len() > MAX_MESSAGE_BYTES - prefix {
             return Err(Error::Limit);
         }
-        if self.bytes.len() > MAX_MESSAGE_BYTES - (prefix.len() + value.len()) { return Err(Error::Limit); }
-        self.bytes.extend_from_slice(&prefix);
+        if self.bytes.len() > MAX_MESSAGE_BYTES - (prefix + value.len()) { return Err(Error::Limit); }
+        self.bytes.extend_from_slice(tag);
+        self.bytes.extend_from_slice(length);
         self.bytes.extend_from_slice(value);
         Ok(())
     }
@@ -302,6 +323,8 @@ impl Writer {
     pub fn sfixed64(&mut self, number: u32, value: i64) -> Result<(), Error> { self.fixed64(number, unsigned64(value)) }
     pub fn float_bits(&mut self, number: u32, value: u32) -> Result<(), Error> { self.fixed32(number, value) }
     pub fn double_bits(&mut self, number: u32, value: u64) -> Result<(), Error> { self.fixed64(number, value) }
+    pub fn float(&mut self, number: u32, value: f32) -> Result<(), Error> { self.float_bits(number, value.to_bits()) }
+    pub fn double(&mut self, number: u32, value: f64) -> Result<(), Error> { self.double_bits(number, value.to_bits()) }
 }
 
 pub struct PackedWriter { bytes: Vec<u8> }
@@ -310,7 +333,7 @@ impl PackedWriter {
     pub fn new() -> Self { Self { bytes: Vec::new() } }
     pub fn as_bytes(&self) -> &[u8] { &self.bytes }
     pub fn varint(&mut self, value: u64) -> Result<(), Error> {
-        append(&mut self.bytes, &varint_bytes(value))
+        append(&mut self.bytes, varint_bytes(value).as_slice())
     }
     pub fn fixed32(&mut self, value: u32) -> Result<(), Error> {
         append(&mut self.bytes, &value.to_le_bytes())
@@ -330,6 +353,8 @@ impl PackedWriter {
     pub fn sfixed64(&mut self, value: i64) -> Result<(), Error> { self.fixed64(unsigned64(value)) }
     pub fn float_bits(&mut self, value: u32) -> Result<(), Error> { self.fixed32(value) }
     pub fn double_bits(&mut self, value: u64) -> Result<(), Error> { self.fixed64(value) }
+    pub fn float(&mut self, value: f32) -> Result<(), Error> { self.float_bits(value.to_bits()) }
+    pub fn double(&mut self, value: f64) -> Result<(), Error> { self.double_bits(value.to_bits()) }
 }
 
 fn encode_sint32(value: i32) -> u64 {
@@ -391,6 +416,24 @@ mod tests {
         assert_eq!(packed.next_sint64().unwrap(), Some(20));
         assert_eq!(packed.next_sint64().unwrap(), None);
         assert!(reader.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn typed_floats_use_wire_bits() {
+        let mut writer = Writer::new();
+        writer.float(1, -1.5f32).unwrap();
+        writer.double(2, 2.5f64).unwrap();
+        let mut values = PackedWriter::new();
+        values.float(3.0f32).unwrap();
+        writer.packed(3, &values).unwrap();
+        let mut values = PackedWriter::new();
+        values.double(f64::from_bits(0x8000_0000_0000_0000)).unwrap();
+        writer.packed(4, &values).unwrap();
+        let mut reader = Reader::new(writer.as_bytes()).unwrap();
+        assert_eq!(reader.next().unwrap().unwrap().float().unwrap().to_bits(), 0xbfc0_0000);
+        assert_eq!(reader.next().unwrap().unwrap().double().unwrap().to_bits(), 0x4004_0000_0000_0000);
+        assert_eq!(reader.next().unwrap().unwrap().packed().unwrap().next_float().unwrap().unwrap().to_bits(), 0x4040_0000);
+        assert_eq!(reader.next().unwrap().unwrap().packed().unwrap().next_double().unwrap().unwrap().to_bits(), 0x8000_0000_0000_0000);
     }
 
     #[test]
