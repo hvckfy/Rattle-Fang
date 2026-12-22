@@ -61,7 +61,11 @@ jobs:
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Install exact approved OpenSSL package
-        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+        run: |
+          bash packages/fang-tls-openssl/ci/install-openssl.sh
+          for package in openssl libssl-dev libssl3t64; do
+            test "$(dpkg-query -W -f='${Version}' "$package")" = '3.0.13-0ubuntu3.18'
+          done
       - name: Build optional adapter and explicit conditional verdict
         working-directory: packages/fang-redis/tls
         run: |

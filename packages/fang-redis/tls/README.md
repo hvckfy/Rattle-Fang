@@ -9,3 +9,18 @@ TLS 1.2 and 1.3 are supported; OpenSSL verifies the configured peer identity and
 The module is version 0.1.0; it uses Fang Redis 0.1.0 and Fang TLS OpenSSL 0.1.0 with the same pinned Rattle toolchain. The module's local path overrides exercise the checked-out versions in hosted CI, not a released package. OpenSSL is foreign trusted code and is not proven by Rattle; the TLS dependency documents its exact toolchain/linker/foreign assumptions. No production security certification or end-to-end cryptographic proof is claimed.
 
 The service fixture creates ephemeral CA and server certificates for pinned Redis and Valkey, tests matching DNS and IP identities, rejects unrelated CAs and mismatched identities, exercises auth, binary values, pipeline, forced connection dropout, replacement acquisition without replaying a non-idempotent command, and pool disposal. No remote services or actual credentials are used by tests.
+
+## Consumer setup
+
+Use the pinned toolchain and local module declarations from [MODULE.bazel](MODULE.bazel) for a checkout-based consumer; point local overrides at the three checked-out package roots. Use Bazel 9.3.1, the nightly toolchain setting in [.bazelrc](.bazelrc), and install dependencies with the [shared OpenSSL installer](../../fang-tls-openssl/ci/install-openssl.sh) on supported Ubuntu 24.04 amd64. Depend on `@fang_redis_tls//:fang_redis_tls` and `@fang_redis//:fang_redis` from the consumer target. Keep the native package as the only dependency if TLS is not needed.
+
+```rust
+let options = SessionOptions::new(Duration::from_secs(3))?
+    .with_credentials(Credentials::password(password)?);
+let connector = TlsConnector::new(address, "redis.example.org", ca_file)?;
+let pool = connector.pool(options, 4)?;
+let mut lease = pool.acquire()?;
+let reply = lease.execute(Command::Ping)?;
+```
+
+Import `SessionOptions`, `Credentials`, and `Command` from `fang_redis`, `TlsConnector` from `fang_redis_tls`, and `Duration` from `std::time`. Supply the resolved address, password bytes obtained through the application's secret management, and CA file path. Mutual TLS/client certificate authentication and automatic credential-memory zeroization are not implemented. See [the hosted backend fixture](tests/backend.rt) for a complete executable example.
