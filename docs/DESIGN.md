@@ -6,7 +6,7 @@ This document describes the implemented core exchange and planned capabilities, 
 
 ## API reference (unstable)
 
-Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [cross-origin resource sharing](#cross-origin-resource-sharing-implemented-hosted-verification-passed), [request bodies](#chunked-request-bodies), [server behavior](#serial-standalone-server-implemented-hosted-verification-passed), and [testing support](#testing-support-unstable-api). These references describe only the behavior and limits documented below.
+Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [cross-origin resource sharing](#cross-origin-resource-sharing-implemented-hosted-verification-passed), [client address](#client-address-and-trusted-proxies), [request bodies](#chunked-request-bodies), [server behavior](#serial-standalone-server-implemented-hosted-verification-passed), and [testing support](#testing-support-unstable-api). These references describe only the behavior and limits documented below.
 
 ## Purpose (Planned)
 
@@ -58,7 +58,7 @@ Malformed framing receives 400; exceeding a size-line, framing-overhead or decod
 
 The handler borrows a read-only request. `method()` and `target()` expose the original bytes; `path()` stops before the first literal `?`. `body()` borrows the exact request-owned payload as bytes, without text decoding. Matching compares both method and path byte for byte: case, trailing slashes, dot segments, and percent escapes are significant. The query never participates. Fang does not dispatch by prefix or decode the path.
 
-`peer_addr()` returns the address and port of the connection's peer, as the listener reported them when it accepted the connection. Every request on a persistent connection returns the same value. Behind a reverse proxy it is the proxy's address, not the client's. `X-Forwarded-For`, `Forwarded` and other fields never change it: any client can send them, and Fang has no trusted-proxy setting. Requests from `testing::exchange` have no connection, so the result is `None`.
+`peer_addr()` returns the address and port of the connection's peer, as the listener reported them when it accepted the connection. Every request on a persistent connection returns the same value. Behind a reverse proxy it is the proxy's address, not the client's. `X-Forwarded-For`, `Forwarded` and other fields never change it. Requests from `testing::exchange` have no connection, so the result is `None`. `client_ip()` returns the address of the client, for which an application can [trust its proxies](#client-address-and-trusted-proxies).
 
 `header_values(name)` borrows each matching request-owned value in wire order, ignoring ASCII name case and trimming surrounding spaces and tabs. A missing or invalid name returns no values. An empty field returns one empty slice. Commas and interior whitespace remain intact.
 
@@ -336,11 +336,32 @@ Normal and early matched-route responses and callback-error responses get CORS f
 
 There is one router-wide policy. Per-route policies, pattern or suffix origin matching, wildcard method and header lists, and `Access-Control-Allow-Private-Network` are not supported. The [consumer example](../tests/consumer/cors_example.rt) checks exact wire responses for listed, wildcard, and default policies, including preflights, early and error responses, and a field collision.
 
+### Client address and trusted proxies
+
+Any client can send `X-Forwarded-For`, so Fang ignores it by default and `Request::client_ip()` returns the address of the connection's peer. `App::trust_proxies(policy)` or `RouterBuilder::trust_proxies(policy)` attaches one owned `TrustedProxies` policy to the compiled router; a later call replaces it. Exact routes never use one.
+
+`TrustedProxies::new()` trusts nobody. `trust(network)` adds one IPv4 or IPv6 address, or a CIDR network such as `10.0.0.0/8`, and fails for anything else. It also rejects a zero prefix, which would trust every host, address bits after the prefix, IPv4 addresses in their IPv6-mapped form, and more than 64 entries.
+
+Fang decides before any middleware, handler or error policy runs. It starts at the peer. While the current address is a trusted proxy, it takes the next entry of `X-Forwarded-For`, from right to left, because each proxy appends the address that it saw. The first address that is not trusted is the client. Entries before it are the client's own claim, and Fang does not read them. Repeated fields form one list in wire order.
+
+| Peer | `X-Forwarded-For` | `client_ip()` |
+| --- | --- | --- |
+| No policy, or not trusted | Anything | The peer |
+| Trusted | Absent | The peer |
+| Trusted | Contains an untrusted address | The rightmost untrusted address |
+| Trusted | Only trusted addresses | The leftmost address |
+| Trusted | An empty or malformed entry before an untrusted address is found | `None` |
+| None, in `testing::exchange` | Anything | `None` |
+
+An entry is a plain IPv4 or IPv6 address. A port, brackets, a zone, `unknown` and an empty entry are malformed. `None` keeps an application from mistaking the proxy for the client, so do not replace it with the peer when the address decides about access. An IPv6-mapped IPv4 address counts as the IPv4 address, both in the comparison and in the result.
+
+The result is only as good as the proxy. It must append the address of its own peer or replace the field. If a trusted proxy forwards the field unchanged, a client can choose its address. Do not trust a network from which clients connect directly. Fang does not read `Forwarded`, `X-Real-IP`, `X-Forwarded-Proto` or `X-Forwarded-Host`. The [consumer example](../tests/consumer/trusted_proxy_example.rt) covers the policy over sockets.
+
 ### Testing support (unstable API)
 
 `fang::testing::exchange(&Router, &[u8]) -> Option<Vec<u8>>` runs one request without a socket. Compile an `App` with `into_router()` and pass raw HTTP/1 bytes to the helper, as in the [consumer test](../tests/consumer/in_process.rt). It uses the production HTTP/1 parser, compiled router with its error policies, and response serializer. Request and response **body** limits are 65,536 bytes each; the usual head and chunk-framing limits also apply.
 
-The request has no connection, so `Request::peer_addr()` returns `None`. The result contains the full response bytes with `Connection: close`. Parser rejections return the same fixed wire errors as a one-shot server. If input ends before the parser decides, or serialization cannot produce a response, the result is `None`. Bytes after the first completed message are ignored. A panic or heap exhaustion aborts the process.
+The request has no connection, so `Request::peer_addr()` and `Request::client_ip()` return `None`. The result contains the full response bytes with `Connection: close`. Parser rejections return the same fixed wire errors as a one-shot server. If input ends before the parser decides, or serialization cannot produce a response, the result is `None`. Bytes after the first completed message are ignored. A panic or heap exhaustion aborts the process.
 
 Use socket tests for streaming bodies, peer behavior, timing and deadlines, persistent connections, real segmentation and backpressure, concurrency, admission, and shutdown. The helper never invokes stream producers: it returns the finalized head for HEAD and `None` when the response requires streaming a body.
 

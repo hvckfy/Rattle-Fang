@@ -4,7 +4,7 @@ mod multipart;
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
 use crate::{hex, ApplicationError, JsonError, JsonObject, JsonRecordError, JsonText, RequestError, BODY_LIMIT};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 pub(super) const LINE_LIMIT: usize = 2048;
 const HEAD_LIMIT: usize = 8192;
@@ -37,7 +37,8 @@ pub enum QueryIntegerError {
 
 /// Read-only request data borrowed by middleware and route handlers.
 pub struct Request {
-    pub(super) peer: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+    pub(super) client: Option<IpAddr>,
     method: Vec<u8>,
     target: Vec<u8>,
     path_end: usize,
@@ -74,8 +75,21 @@ impl Request {
 
     fn from_line(method: &[u8], target: &[u8]) -> Self {
         let path_end = target.iter().position(|b| *b == b'?').unwrap_or(target.len());
-        Self { peer: None, method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(), headers: Vec::new(), body: Vec::new() }
+        Self { peer: None, client: None, method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(),
+            headers: Vec::new(), body: Vec::new() }
     }
+
+    /// Record the connection's peer, which is also the client until a trusted-proxy policy decides.
+    pub(super) fn set_peer(&mut self, peer: Option<SocketAddr>) {
+        self.peer = peer;
+        self.client = peer.map(|address| address.ip().to_canonical());
+    }
+
+    /// Return the address of the client, as far as the router's `TrustedProxies` can establish it.
+    /// Without a policy, or for a peer that is not a trusted proxy, this is the address of the peer.
+    /// `None` means that a trusted proxy sent an unusable `X-Forwarded-For`, or that the request
+    /// comes from `testing::exchange`. IPv6-mapped IPv4 addresses are returned as IPv4.
+    pub fn client_ip(&self) -> Option<IpAddr> { self.client }
 
     /// Return the address and port of the peer of this connection, as reported by the listener.
     /// Behind a proxy this is the proxy. Header fields never change it.

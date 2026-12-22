@@ -1,6 +1,6 @@
 use crate::cors::{self, Cors};
 use crate::protocol::{self, Request, Response, Status};
-use crate::{ApplicationError, ReferrerPolicy, RequestValues};
+use crate::{ApplicationError, ReferrerPolicy, RequestValues, TrustedProxies};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// An application failure label. Fang never serializes this label.
@@ -314,6 +314,7 @@ pub struct RouterBuilder {
     nosniff: bool,
     referrer_policy: Option<ReferrerPolicy>,
     cors: Option<Cors>,
+    proxies: Option<TrustedProxies>,
     request_id: bool,
 }
 
@@ -323,7 +324,7 @@ impl RouterBuilder {
         let mut steps = Vec::new();
         append_legacy(&mut steps, middleware);
         Self { entries: Vec::new(), middleware: steps, global_layers: Vec::new(), policies: ErrorHandlers::default(),
-            nosniff: false, referrer_policy: None, cors: None, request_id: false }
+            nosniff: false, referrer_policy: None, cors: None, proxies: None, request_id: false }
     }
 
     /// Append X-Content-Type-Options: nosniff after all matched-route posts, including on early responses.
@@ -339,6 +340,10 @@ impl RouterBuilder {
     /// middleware or the handler; matched and callback-error responses get CORS fields before nosniff.
     /// A field collision or insufficient metadata capacity sends the fixed redacted 500.
     pub fn enable_cors(&mut self, policy: Cors) { self.cors = Some(policy); }
+
+    /// Replace the router's trusted proxies, which decide `Request::client_ip` before any callback runs.
+    /// Without this call, forwarded fields are ignored.
+    pub fn trust_proxies(&mut self, policy: TrustedProxies) { self.proxies = Some(policy); }
 
     /// Append a router-local decimal X-Request-ID after posts and nosniff, with the same failure behavior.
     pub fn enable_request_id(&mut self) { self.request_id = true; }
@@ -422,7 +427,7 @@ impl RouterBuilder {
         append_layers(&mut self.middleware, &self.global_layers);
         let next_request_id = if self.request_id { Some(AtomicUsize::new(1)) } else { None };
         Ok(Router { entries: self.entries, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
-            referrer_policy: self.referrer_policy, cors: self.cors, next_request_id })
+            referrer_policy: self.referrer_policy, cors: self.cors, proxies: self.proxies, next_request_id })
     }
 }
 
@@ -434,6 +439,7 @@ pub struct Router {
     nosniff: bool,
     referrer_policy: Option<ReferrerPolicy>,
     cors: Option<Cors>,
+    proxies: Option<TrustedProxies>,
     next_request_id: Option<AtomicUsize>,
 }
 
@@ -479,6 +485,9 @@ impl Router {
     }
 
     pub(super) fn dispatch(&self, request: &mut Request, response_limit: usize) -> Result<Outcome, ApplicationError> {
+        if let (Some(policy), Some(peer)) = (&self.proxies, request.peer_addr()) {
+            request.client = policy.client_ip(peer.ip(), &request.header_values(b"X-Forwarded-For"));
+        }
         if let Some(policy) = &self.cors {
             if cors::is_preflight(request) && self.entries.iter().any(|entry| entry.matches(request.path(), None)) {
                 let mut response = policy.preflight(request).map_err(|_| ApplicationError::Internal)?;

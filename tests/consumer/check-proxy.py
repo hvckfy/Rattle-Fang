@@ -19,6 +19,8 @@ HOP_FIELDS = {"connection", "date", "server", "transfer-encoding", "x-accel-buff
 EVENT_DELAY = 1.0
 WRITE_TIMEOUT = 5.0
 PROXY_IDLE_TIMEOUT = 4.0
+# Another loopback address than the 127.0.0.1 that Fang trusts and nginx connects from.
+CLIENT = "127.0.0.2"
 UNIT_BYTES = 65536
 SLOW_UNITS = 128
 ESTABLISHED = "01"
@@ -63,6 +65,22 @@ def check_buffered_responses():
         for port in (BUFFERED, UNBUFFERED):
             proxied = fetch(port, "/text", method)
             require(proxied == direct, f"{method} differs on port {port}: {proxied} != {direct}")
+
+
+def check_client_address():
+    """A client cannot choose the address that Fang sees, with or without the proxy."""
+    for route, port in ROUTES.items():
+        for fields in ({}, {"X-Forwarded-For": "203.0.113.7"}, {"X-Forwarded-For": "127.0.0.1"}):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10, source_address=(CLIENT, 0))
+            try:
+                connection.request("GET", "/client", headers=fields)
+                response = connection.getresponse()
+                body = response.read()
+                check_route(port, response)
+            finally:
+                connection.close()
+            require((response.status, body) == (200, CLIENT.encode()),
+                    f"the {route} route reported the client {body!r} for {fields}")
 
 
 def upstream_ports():
@@ -229,6 +247,7 @@ def main():
                     wait_for_port(nginx, BUFFERED)
                     wait_for_port(nginx, UNBUFFERED)
                     check_buffered_responses()
+                    check_client_address()
                     check_upstream_reuse(BUFFERED)
                     check_upstream_reuse(UNBUFFERED)
                     check_events()

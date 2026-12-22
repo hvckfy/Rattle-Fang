@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, ConcurrentConfig, Request, RequestValues, Response, StreamWriter};
+use fang::{App, ApplicationError, ConcurrentConfig, Request, RequestValues, Response, StreamWriter,
+    TrustedProxies};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -60,6 +61,12 @@ fn endless(failed: &Arc<AtomicUsize>) -> Response {
 fn main() -> io::Result<()> {
     let failed = Arc::new(AtomicUsize::new(0));
     let mut app = App::new();
+    let policy = TrustedProxies::new().trust(b"127.0.0.1")
+        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
+    app.trust_proxies(policy);
+    app.get(b"/client", |request: &Request, _: &mut RequestValues| {
+        Response::text(&request.client_ip().ok_or(ApplicationError::BadRequest)?.to_string())
+    })?;
     app.get(b"/text", text)?;
     app.head(b"/text", text)?;
     app.get(b"/events", |_: &Request, _: &mut RequestValues| Ok(events()))?;
