@@ -128,6 +128,11 @@ impl<S: Source> Decoder<'_, S> {
                 Ok(Reply::Bulk(Some(value)))
             }
             b'*' => {
+                // depth counts enclosing arrays. A scalar may follow sixteen
+                // array nodes, but another array (even empty/null) may not.
+                if depth >= MAX_NESTING {
+                    return Err(Error::Limit);
+                }
                 let line = self.line()?;
                 let count = match length(&line, MAX_ARRAY_ITEMS)? {
                     Some(count) => count,
@@ -306,15 +311,39 @@ fn malformed_frames_rejected() {
 }
 
 #[test]
+fn exact_array_nesting_limit_includes_empty_and_null_nodes() {
+    // At depth sixteen only scalar values are legal.
+    let mut nested = Vec::new();
+    for _ in 0..MAX_NESTING {
+        nested.extend_from_slice(b"*1\r\n");
+    }
+    let mut scalar = nested.as_slice().to_vec();
+    scalar.extend_from_slice(b"+OK\r\n");
+    assert!(decode(&scalar).is_ok());
+
+    // A final empty or null array is itself a node, not a scalar.
+    let terminals: &[&[u8]] = &[b"*0\r\n", b"*-1\r\n"];
+    for &terminal in terminals {
+        let mut allowed = Vec::new();
+        for _ in 1..MAX_NESTING {
+            allowed.extend_from_slice(b"*1\r\n");
+        }
+        allowed.extend_from_slice(terminal);
+        assert!(decode(&allowed).is_ok());
+
+        let mut rejected = nested.as_slice().to_vec();
+        rejected.extend_from_slice(terminal);
+        assert!(matches!(decode(&rejected), Err(Error::Limit)));
+    }
+
+    nested.extend_from_slice(b"*1\r\n+OK\r\n");
+    assert!(matches!(decode(&nested), Err(Error::Limit)));
+}
+
+#[test]
 fn limits_and_binary_command() {
     assert!(matches!(decode(b"$1000001\r\n"), Err(Error::Limit)));
     assert!(matches!(decode(b"*1025\r\n"), Err(Error::Limit)));
-    let mut nested = Vec::new();
-    for _ in 0..=MAX_NESTING {
-        nested.extend_from_slice(b"*1\r\n");
-    }
-    nested.extend_from_slice(b"+OK\r\n");
-    assert!(matches!(decode(&nested), Err(Error::Limit)));
     let mut long = vec![b'+'; MAX_LINE_BYTES + 2];
     long.extend_from_slice(b"\r\n");
     assert!(matches!(decode(&long), Err(Error::Limit)));
