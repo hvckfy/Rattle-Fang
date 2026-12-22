@@ -49,7 +49,10 @@ fn send_ping(stream: &mut TlsStream) -> io::Result<()> {
     Ok(())
 }
 
+fn require_send<T: Send>() {}
+
 fn main() -> io::Result<()> {
+    require_send::<TlsStream>();
     let mut args = std::env::args();
     let _ = args.next_bytes();
     let mode = args.next_bytes().ok_or(io::ErrorKind::InvalidInput)?;
@@ -68,6 +71,8 @@ fn main() -> io::Result<()> {
     let long = Duration::from_secs(3);
 
     if mode == b"cleanup" {
+        // Warm up the OpenSSL context/provider before counting live descriptors.
+        assert!(TlsStream::connect(&address, identity, ca, long).is_err());
         // The parent records process descriptor counts before and after the failures.
         io::stdout().write_all(b"READY\n")?;
         io::stdout().flush()?;

@@ -14,11 +14,22 @@ def command(*args):
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
 
 def certificate(root, name, san):
-    key, cert = root / (name + ".key"), root / (name + ".pem")
+    ca_key, ca = root / (name + "-ca.key"), root / (name + "-ca.pem")
+    key, cert, csr = root / (name + ".key"), root / (name + ".pem"), root / (name + ".csr")
+    ext = root / (name + ".ext")
     command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
-            "-days", "1", "-subj", "/CN=localhost", "-addext", f"subjectAltName={san}",
-            "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", str(key), "-out", str(cert))
-    return key, cert
+            "-days", "1", "-subj", f"/CN={name} test root",
+            "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout", str(ca_key), "-out", str(ca))
+    command("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-subj", "/CN=localhost", "-keyout", str(key), "-out", str(csr))
+    ext.write_text(f"subjectAltName={san}\nbasicConstraints=critical,CA:FALSE\n"
+                   "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")
+    command("openssl", "x509", "-req", "-sha256", "-days", "1",
+            "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key),
+            "-CAcreateserial", "-extfile", str(ext), "-out", str(cert))
+    return key, cert, ca
 
 def context(key, cert, version):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -87,7 +98,7 @@ def run(ctx, action, mode, identity, ca):
     errors = []
     with listener() as sock:
         address = f"127.0.0.1:{sock.getsockname()[1]}"
-        worker = threading.Thread(target=peer, args=(sock, ctx, action, 12 if mode == "cleanup" else 1, errors))
+        worker = threading.Thread(target=peer, args=(sock, ctx, action, 13 if mode == "cleanup" else 1, errors))
         worker.start()
         if mode == "cleanup":
             with subprocess.Popen([str(binary), mode, address, identity, str(ca)],
@@ -115,20 +126,22 @@ if __name__ == "__main__":
     print("PASS SHA-256, RFC 4231 HMAC, PBKDF2-SHA256 vector and random API")
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        key, cert = certificate(root, "trusted", "DNS:localhost,IP:127.0.0.1")
-        _, other = certificate(root, "untrusted", "DNS:localhost")
+        key, cert, ca = certificate(root, "trusted", "DNS:localhost,IP:127.0.0.1")
+        _, _, other = certificate(root, "untrusted", "DNS:localhost")
         for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
             ctx = context(key, cert, version)
-            run(ctx, "success", "success", "localhost", cert)
-            run(ctx, "success", "success", "127.0.0.1", cert)
+            run(ctx, "success", "success", "localhost", ca)
+            run(ctx, "success", "success", "127.0.0.1", ca)
         ctx = context(key, cert, ssl.TLSVersion.TLSv1_3)
-        run(ctx, "upgrade", "upgrade", "localhost", cert)
-        run(ctx, "reject", "reject", "wrong.example", cert)
-        run(ctx, "reject", "reject", "127.0.0.2", cert)
+        run(ctx, "upgrade", "upgrade", "localhost", ca)
+        run(ctx, "reject", "reject", "wrong.example", ca)
+        run(ctx, "reject", "reject", "127.0.0.2", ca)
         run(ctx, "reject", "reject", "localhost", other)
-        run(ctx, "reject", "cleanup", "wrong.example", cert)
-        run(ctx, "stall-handshake", "timeout", "localhost", cert)
-        run(ctx, "malformed", "reject", "localhost", cert)
-        run(ctx, "disconnect", "disconnect", "localhost", cert)
-        run(ctx, "clean-eof", "clean-eof", "localhost", cert)
-        run(ctx, "read-timeout", "read-timeout", "localhost", cert)
+        run(ctx, "reject", "reject", "", ca)
+        run(ctx, "reject", "reject", "-invalid.example", ca)
+        run(ctx, "reject", "cleanup", "wrong.example", ca)
+        run(ctx, "stall-handshake", "timeout", "localhost", ca)
+        run(ctx, "malformed", "reject", "localhost", ca)
+        run(ctx, "disconnect", "disconnect", "localhost", ca)
+        run(ctx, "clean-eof", "clean-eof", "localhost", ca)
+        run(ctx, "read-timeout", "read-timeout", "localhost", ca)

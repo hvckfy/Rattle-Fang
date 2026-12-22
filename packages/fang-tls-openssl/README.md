@@ -4,7 +4,7 @@
 
 ## Build and verification
 
-Use the repository's pinned prebuilt Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1, and maintained Ubuntu 24.04 OpenSSL 3 system packages (Apache-2.0). The independent hosted workflow pins the exact security-maintained distribution package and records it in the job log. Do not select an arbitrary OpenSSL installation or downgrade to an older system version. The foreign image's Rust compiler and toolchain are pinned to Rattle's own toolchain configuration; the C shim is built separately.
+Use the repository's pinned prebuilt Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1, and maintained Ubuntu 24.04 OpenSSL 3 system packages (Apache-2.0). The independent hosted workflow invokes [the pinned package installer](ci/install-openssl.sh), which selects the exact security-maintained distribution package and records it in the job log. Do not select an arbitrary OpenSSL installation or downgrade to an older system version. The foreign image's Rust compiler and toolchain are pinned to Rattle's own toolchain configuration; the C shim is built separately.
 
 Build the library in this module using `bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:fang_tls_openssl`. An optional downstream Bazel module can depend on `fang_tls_openssl` at a reviewed commit using a source override with `strip_prefix = "packages/fang-tls-openssl"` (or a local source override during development). Declare the same pinned Rattle toolchain and foreign-image tooling in the consumer root; the module is not published to a registry.
 
