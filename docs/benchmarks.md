@@ -201,7 +201,48 @@ Select `matrix=waiting` to compare synchronous waiting handlers at different wor
 
 A sleep is a controlled surrogate for a blocking operation, not a database or asynchronous-handler benchmark. This matrix does not measure long-lived SSE or establish any worker-count recommendation. Compare the ordinary 64-worker results separately against the base latency matrix before judging a change.
 
+### Explicit worker capacity evidence
+
+The [waiting runs](https://github.com/hvckfy/Rattle-Fang/actions/runs/51070446356) at `9006195` passed 800 of 800 samples over two attempts on Xeon 6975P-C runners. In attempt 1 at 1,024 clients with a 20 ms requested delay, Fang with 64 workers delivered 3,092 req/s (P99 324 ms), Fang with 1,024 delivered 30,481 req/s (56.5 ms, peak RSS 48.9 MiB), and Gin delivered 29,359 req/s (57.6 ms, 56.8 MiB). Attempt 2 put Fang with 1,024 at 29,521 req/s, P99 59.6 ms, and peak RSS 48.9 MiB, versus Gin at 30,563 req/s, 54.9 ms, 52.5 MiB. Increasing workers does not remove the native-thread cost or establish a universal win.
+
+The [worker memory run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51078542982/attempts/1) at `a0c1b3e` passed 75 of 75 samples on Xeon 8573C. With 1,024 clients and a 20 ms requested delay (65,536 measured requests per sample):
+
+| Workers | Req/s | P99 ms | Peak RSS MiB |
+| ---: | ---: | ---: | ---: |
+| 64 | 3,178 | 323.96 | 3.43 |
+| 256 | 12,617 | 82.30 | 11.74 |
+| 512 | 24,888 | 46.57 | 22.80 |
+| 768 | 36,683 | 40.58 | 33.87 |
+| 1,024 | 46,014 | 42.21 | 44.93 |
+
+These are medians, not fixed-throughput comparisons. Ready RSS for 1,024 workers was 8.96 MiB, versus 8,484.6 MiB virtual address space. Anonymous/private-dirty mappings increased after work; the available mapping data does not identify individual stacks or allocator ownership. The [SSE run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51078542982/attempts/2) passed all 16 samples on AMD EPYC 9V74, preserving all initial/final events. With 64 occupied producers, ordinary probe P99 was 2,985.61 / 0.85 / 0.81 ms for 64 / 256 / 1,024 workers, versus Gin 0.86 ms. Peak RSS was 3.45 / 5.16 / 11.43 MiB versus Gin 11.50 MiB.
+
+In the [matched regression run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51078542982/attempts/3) (AMD EPYC 7763, `a0c1b3e` against `7dde604`, same 64 workers, backlog and workload), all 384 samples passed with 25,165,824 measured requests and zero errors. Across 16 cells, geometric mean of paired median changes was −0.21% throughput, −0.10% P99, +0.14% server CPU/request, +0.35% peak RSS; the per-cell paired medians ranged from −0.89% to +0.29% throughput and −4.05% to +3.71% P99. The shared runner does not isolate client scheduling, and these results precede later master changes. Use the same-head hosted comparison for current release decisions. See #192 and #241 for CPU-affinity isolation, #238 for asynchronous waiting comparison.
+
+A [second matched regression](https://github.com/hvckfy/Rattle-Fang/actions/runs/51088449209) on AMD EPYC 9V74 at `7cbea91` versus `421a8d2` passed all 384 samples and 25,165,824 measured requests with zero errors. Geometric mean paired median changes were +0.09% throughput, +0.56% P99, −0.52% CPU/request, +0.33% peak RSS. The per-cell paired medians ranged −2.04% to +1.93% throughput and −4.08% to +8.68% P99. The largest P99 increase was plaintext keep-alive at 256 clients, with individual paired changes from −19.72% to +14.78%; the earlier EPYC 7763 run showed +1.6% median in that cell. This single-cell result is variable, not evidence that the maximum itself adds a systematic fixed-path cost. The head leaves the default worker count and worker loop unchanged; the evidence is specific to the measured runners and configurations.
+
+
 ### Held event stream matrix
+
+### Blocking and asynchronous waiting comparison
+
+Select `matrix=waiting-async` or label a pull request `benchmark-waiting-async`. Five rotating arms compare Fang with 64, 256, and 1,024 explicitly configured workers, Gin's runtime and Axum's Tokio runtime. Each cell has the same 16,384 measured requests, static JSON, keep-alive connection policy, and 1, 20, or 100 ms requested delay at 64, 256, or 1,024 clients. Axum uses `tokio::time::sleep(...).await` rather than occupying a native worker while it waits. The default zero-delay fixture is unchanged. The requested duration does not guarantee identical actual wake-up time or timer granularity.
+
+[Run 51087698231](https://github.com/hvckfy/Rattle-Fang/actions/runs/51087698231) at `dc63b63` (Intel Xeon 6975P-C, pinned toolchains and shared four-vCPU runner): 225 of 225 samples passed, 3,686,400 measured requests, zero errors. The following medians select Fang with the same configured worker count as clients, not the fastest of its three tested configurations. Each cell includes five repetitions.
+
+| Requested wait ms | Clients | Req/s Fang / Gin / Axum | P99 ms Fang / Gin / Axum | Peak server RSS MiB Fang / Gin / Axum |
+| ---: | ---: | --- | --- | --- |
+| 1 | 64 | 54,903 / 38,321 / 26,334 | 1.59 / 2.68 / 3.17 | 3.4 / 16.5 / 5.9 |
+| 1 | 256 | 102,077 / 93,731 / 84,247 | 8.01 / 7.29 / 6.70 | 11.7 / 24.4 / 9.9 |
+| 1 | 1,024 | 94,408 / 100,002 / 121,640 | 36.44 / 33.88 / 32.46 | 44.9 / 52.4 / 26.4 |
+| 20 | 64 | 3,162 / 3,062 / 2,992 | 21.03 / 21.83 / 22.38 | 3.4 / 16.6 / 5.8 |
+| 20 | 256 | 12,493 / 12,084 / 11,708 | 22.08 / 23.33 / 23.28 | 11.7 / 24.5 / 10.0 |
+| 20 | 1,024 | 43,398 / 41,140 / 40,225 | 47.37 / 53.33 / 55.42 | 44.9 / 56.9 / 24.9 |
+| 100 | 64 | 638 / 633 / 631 | 101.18 / 102.11 / 102.64 | 3.4 / 16.5 / 6.0 |
+| 100 | 256 | 2,547 / 2,529 / 2,511 | 102.36 / 103.98 / 104.11 | 11.7 / 24.9 / 10.5 |
+| 100 | 1,024 | 9,839 / 9,764 / 9,735 | 132.55 / 128.79 / 127.36 | 44.9 / 57.2 / 24.7 |
+
+At 1,024 clients requesting a 20 ms delay, Fang with 1,024 workers shows higher throughput and lower P99 than Axum, but Axum uses 24.9 MiB peak process RSS and 13.4 µs server CPU per request versus Fang's 44.9 MiB and 20.1 µs. At 1 ms and 1,024 clients, the better tested Fang configuration was 256 workers (108,503 req/s, P99 31.19 ms, peak RSS 11.7 MiB), still below Axum's throughput. At 100 ms and 1,024 clients, all three full-capacity configurations are similarly limited by the delay, and Axum has lower P99 and CPU cost. Fang's fixed 64 workers remain memory-efficient but cannot cover 1,024 simultaneous blocking handlers. This is a closed-loop synthetic sleep diagnostic, not a database-driver benchmark, hard memory bound or universal superiority claim. Full P99.9, CPU, context switch, memory and error data for all five arms and repetitions is in `waiting-async-results.json` in the run artifact. The shared runner does not separate client CPU contention (#241).
 
 Select `matrix=sse` or label a pull request `benchmark-sse` to measure ordinary HTTP requests while 64 event streams have each sent an initial event and hold their producer for three seconds. The harness requires the setup to finish within two seconds, then sends 16 concurrent static JSON requests and checks both SSE events on every stream. Fang uses 64, 256 or 1,024 explicitly configured workers; Gin uses its normal runtime. Four repetitions rotate the arms. The artifact records setup time, probe latency, peak RSS, stream counts and failures. This tests blocking stream producers, not an asynchronous stream implementation.
 

@@ -1,0 +1,182 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, InputError, InputErrorKind, InputErrors, JsonError, JsonWriter,
+    Request, RequestValues, Response, Router, Status, TextValue};
+use std::io;
+
+const DEFAULT_LIMIT: u64 = 20;
+const MAX_LIMIT: u64 = 100;
+
+struct Prices {
+    min: f64,
+    max: f64,
+}
+
+struct Search {
+    shop: u64,
+    limit: u64,
+    tenant: Vec<u8>,
+    prices: Prices,
+}
+
+fn limit(request: &Request) -> Result<u64, InputError> {
+    let Some(value) = request.query_values()?.optional("limit")? else { return Ok(DEFAULT_LIMIT); };
+    let limit = value.unsigned()?;
+    if limit < 1 || limit > MAX_LIMIT { return Err(value.invalid()); }
+    Ok(limit)
+}
+
+fn tenant(request: &Request) -> Result<Vec<u8>, InputError> {
+    let values = request.header_values(b"X-Tenant");
+    if values.len() != 1 { return Err(InputError::new(InputErrorKind::Missing, b"X-Tenant".to_vec())); }
+    TextValue::new("X-Tenant", values[0]).string()
+}
+
+fn prices(request: &Request) -> Result<Prices, InputError> {
+    let tree = request.json_tree()?;
+    let range = tree.root().field("price")?;
+    let max = range.field("max")?;
+    let prices = Prices { min: range.field("min")?.number()?, max: max.number()? };
+    // This rule needs two fields.
+    if prices.max < prices.min { return Err(max.invalid()); }
+    Ok(prices)
+}
+
+/// Read every source before answering, so that one response names all rejected fields.
+fn decode(request: &Request) -> Result<Search, InputErrors> {
+    let mut errors = InputErrors::new();
+    let shop = errors.keep(request.param_value("shop").and_then(|value| value.unsigned()));
+    let limit = errors.keep(limit(request));
+    let tenant = errors.keep(tenant(request));
+    let prices = errors.keep(prices(request));
+    match (shop, limit, tenant, prices) {
+        (Some(shop), Some(limit), Some(tenant), Some(prices)) => Ok(Search { shop, limit, tenant, prices }),
+        _ => Err(errors),
+    }
+}
+
+fn encode(search: &Search) -> Result<Vec<u8>, JsonError> {
+    let prices = JsonWriter::new().number("min", search.prices.min)?.number("max", search.prices.max)?;
+    Ok(JsonWriter::new().string("shop", search.shop.to_string().as_bytes())?
+        .string("limit", search.limit.to_string().as_bytes())?.string("tenant", &search.tenant)?
+        .object("price", prices)?.finish())
+}
+
+fn search(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let search = match decode(request) {
+        Ok(search) => search,
+        Err(errors) => return errors.response(),
+    };
+    let body = encode(&search).map_err(|_| ApplicationError::Internal)?;
+    Response::json(Status::Ok, body).map_err(|_| ApplicationError::Internal)
+}
+
+/// Stop at the first rejected field.
+fn subscribe(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    match accepted(request) {
+        Ok(topics) => Response::text(&topics.to_string()),
+        Err(error) => error.response(),
+    }
+}
+
+fn accepted(request: &Request) -> Result<usize, InputError> {
+    let form = request.form_values()?;
+    let terms = form.field("terms")?;
+    if !terms.boolean()? { return Err(terms.invalid()); }
+    Ok(form.all("topic").len())
+}
+
+fn segment(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    match request.param_value("name").and_then(|value| value.string()) {
+        Ok(name) => Response::json_string(Status::Ok, &name).map_err(|_| ApplicationError::Internal),
+        Err(error) => error.response(),
+    }
+}
+
+fn literal(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> { Response::text("literal") }
+
+fn unknown(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    match request.param_value("other") {
+        Ok(_) => Err(ApplicationError::Internal),
+        Err(error) => error.response(),
+    }
+}
+
+fn send(router: &Router, line: &[u8], headers: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut input = line.to_vec();
+    input.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n");
+    input.extend_from_slice(headers);
+    input.extend_from_slice(b"Content-Length: ");
+    input.extend_from_slice(body.len().to_string().as_bytes());
+    input.extend_from_slice(b"\r\n\r\n");
+    input.extend_from_slice(body);
+    exchange(router, &input).unwrap()
+}
+
+fn check(wire: Vec<u8>, status: &[u8], body: &[u8]) {
+    let mut line = b"HTTP/1.1 ".to_vec();
+    line.extend_from_slice(status);
+    line.extend_from_slice(b"\r\n");
+    assert!(wire.starts_with(&line));
+    let mut end = b"\r\n\r\n".to_vec();
+    end.extend_from_slice(body);
+    assert!(wire.ends_with(&end));
+}
+
+fn check_search(router: &Router) {
+    let headers = b"X-Tenant: acme\r\nContent-Type: application/json\r\n";
+    check(send(router, b"POST /shops/18446744073709551615/search", headers, b"{\"price\":{\"min\":0.5,\"max\":2}}"),
+        b"200 OK", b"{\"shop\":\"18446744073709551615\",\"limit\":\"20\",\"tenant\":\"acme\",\"price\":{\"min\":0.5,\"max\":2}}");
+    // One response reports the path, the query, the header and the body.
+    check(send(router, b"POST /shops/x/search?limit=1&limit=2", b"Content-Type: application/json\r\n",
+            b"{\"price\":{\"min\":\"1\",\"max\":2}}"), b"400 Bad Request",
+        b"{\"errors\":[{\"error\":\"wrong_type\",\"field\":\"shop\"},{\"error\":\"duplicate\",\"field\":\"limit\"},{\"error\":\"missing\",\"field\":\"X-Tenant\"},{\"error\":\"wrong_type\",\"field\":\"price.min\"}]}");
+    // Only application rules fail, so the status is 422.
+    check(send(router, b"POST /shops/1/search?limit=101", headers, b"{\"price\":{\"min\":3,\"max\":2}}"),
+        b"422 Unprocessable Content", b"{\"errors\":[{\"error\":\"invalid\",\"field\":\"limit\"},{\"error\":\"invalid\",\"field\":\"price.max\"}]}");
+    // An unreadable query and an unreadable body have no field.
+    check(send(router, b"POST /shops/18446744073709551616/search?limit=%00", headers, b"{"), b"400 Bad Request",
+        b"{\"errors\":[{\"error\":\"out_of_range\",\"field\":\"shop\"},{\"error\":\"invalid_document\"},{\"error\":\"invalid_document\"}]}");
+}
+
+fn check_form(router: &Router) {
+    let form = b"Content-Type: application/x-www-form-urlencoded\r\n";
+    check(send(router, b"POST /subscriptions", form, b"terms=true&topic=a&topic=b"), b"200 OK", b"2");
+    check(send(router, b"POST /subscriptions", form, b"terms=false"), b"422 Unprocessable Content",
+        b"{\"error\":\"invalid\",\"field\":\"terms\"}");
+    check(send(router, b"POST /subscriptions", form, b"terms=1"), b"400 Bad Request",
+        b"{\"error\":\"wrong_type\",\"field\":\"terms\"}");
+    check(send(router, b"POST /subscriptions", form, b""), b"400 Bad Request", b"{\"error\":\"missing\",\"field\":\"terms\"}");
+    check(send(router, b"POST /subscriptions", b"", b"terms=true"), b"400 Bad Request", b"{\"error\":\"invalid_document\"}");
+}
+
+/// Routes compare the raw path. Decoding happens once, after the route is chosen.
+fn check_segments(router: &Router) {
+    let ok = b"200 OK".as_slice();
+    check(send(router, b"GET /names/new", b"", b""), ok, b"literal");
+    check(send(router, b"GET /names/%6eew", b"", b""), ok, b"\"new\"");
+    check(send(router, b"GET /names/a%2Fb+c%252F%c3%a9", b"", b""), ok, b"\"a/b+c%2F\xc3\xa9\"");
+    check(send(router, b"GET /trees/a/%20/b", b"", b""), ok, b"\"a/ /b\"");
+    let bad = b"{\"error\":\"wrong_type\",\"field\":\"name\"}";
+    for &target in &[b"GET /names/%ff".as_slice(), b"GET /names/%1f", b"GET /names/%7F"] {
+        check(send(router, target, b"", b""), b"400 Bad Request", bad);
+    }
+    // The transport refuses a malformed escape before routing.
+    assert!(send(router, b"GET /names/%z1", b"", b"").starts_with(b"HTTP/1.0 400 Bad Request\r\n"));
+    check(send(router, b"GET /unknown/a", b"", b""), b"400 Bad Request", b"{\"error\":\"missing\",\"field\":\"other\"}");
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.post(b"/shops/:shop/search", search)?;
+    app.post(b"/subscriptions", subscribe)?;
+    app.get(b"/names/new", literal)?;
+    app.get(b"/names/:name", segment)?;
+    app.get(b"/trees/*name", segment)?;
+    app.get(b"/unknown/:name", unknown)?;
+    let router = app.into_router()?;
+    check_search(&router);
+    check_form(&router);
+    check_segments(&router);
+    Ok(())
+}

@@ -52,7 +52,7 @@ Malformed framing receives 400; exceeding a size-line, framing-overhead or decod
 
 ### Body limits
 
-`ServerConfig.request_body_limit` and `response_body_limit` default to 65,536 bytes each and accept 1 byte to 67,108,864 bytes (64 MiB). The one-shot functions, the `App` run methods and `testing::exchange` use the defaults. To raise a limit, compile the application with `into_router()` and pass a `ServerConfig` to `Server`, as the [large body example](../tests/consumer/large_body_example.rt) does.
+`ServerConfig.request_body_limit` and `response_body_limit` default to 65,536 bytes each and accept 1 byte to 67,108,864 bytes (64 MiB). The one-shot functions and `testing::exchange` use the defaults. To raise a limit, pass a `ServerConfig` to `App::configure()` or to `Server`. The [large body example](../tests/consumer/large_body_example.rt) shows the effect on both framings.
 
 - **Requests:** A body is complete in memory before middleware and the handler run. A longer declared length or chunk gets a 413 before Fang reads the excess. A body that ends early, is late or stops arriving closes the connection without a response and without a call to the handler.
 - **Time:** The head and the complete body must arrive within `read_timeout`, five seconds by default, and the response must leave within `write_timeout`. Raise them for large bodies and slow clients.
@@ -70,7 +70,20 @@ Some helpers have their own limits, whatever the server allows:
 | `Request::multipart()` | The caller's `MultipartLimits`, whose defaults stay at 65,536 bytes of content. |
 | `Response::new()`, `text()`, `attachment()`, `set_body()` | 64 MiB. The server then answers a body above its own `response_body_limit` with the fixed 500. |
 
-A handler cannot read a body in parts yet; this is Planned. Send large responses as a [stream](#streaming-and-server-sent-events).
+Read larger bodies [in parts](#reading-a-body-in-parts), and send large responses as a [stream](#streaming-and-server-sent-events).
+
+### Reading a body in parts
+
+`App::route_with_reader(method, pattern, limits, handler)` registers a handler that also receives a `BodyReader`. `route_with_reader_in` registers it in a group. `RouterBuilder` has `add_pattern_with_reader` and `add_group_pattern_with_reader`. The [body reader example](../tests/consumer/body_reader_example.rt) shows complete, partial and failed reads.
+
+- **Limits:** `BodyLimits` belongs to the route. `bytes` accepts up to 1 TiB, and `time` up to 24 hours. They replace `request_body_limit` and `read_timeout` for the body, so the server can keep low limits for other routes. The head must still arrive within `read_timeout`, and each wait for bytes is limited by `idle_timeout`. `time` starts with the body and includes the time that the handler takes between reads.
+- **Reading:** `read(buffer)` waits for at least one byte and returns the number of bytes copied. Zero means the end of the body. Fang reads from the socket only when the handler asks, so a slow handler slows the client down. Fang itself holds at most the 1,024 bytes of its input buffer. `Request::body()` is empty, and `json()`, `form_pairs()` and `multipart()` see no body. The body does not count against `request_body_budget`.
+- **Order:** Middleware and the handler start after the head, before the body has arrived. A declared length above `bytes` gets a 413 before either runs.
+- **Reuse:** A connection serves another request only if the handler has read the body until `read` returned zero. For a fixed length, reading the last byte is enough. Otherwise the response carries `Connection: close`, and Fang discards the rest within its usual limits. Unread bytes are never parsed as a request.
+- **Errors:** `BodyError::Malformed` leads to the fixed 400 and `TooLarge` to the fixed 413, even if the handler has already read a part. `Interrupted` means that the client closed or was late; the connection closes without a response. In all three cases Fang ignores the response of the handler. The handler must undo its own side effects.
+- **Workers:** The handler occupies its worker for the whole upload. A stop of the server does not interrupt it; `time` and `idle_timeout` bound the wait for a client.
+
+`testing::exchange` gives the handler a body that is already complete, so it still allows at most 65,536 bytes.
 
 ### Routing and handlers (Implemented; API not stable)
 
@@ -272,7 +285,7 @@ bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_
 
 ### Typed JSON record contract
 
-`Request::json_object()` returns a `JsonObject` that reads one flat object into owned values. `JsonWriter` writes one flat object, and `JsonRecordError` reports why input is not a valid record. This API is implemented but not stable. The [pinned Rattle guide](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/GUIDE.md) states that the language has no procedural macros, so a codec cannot be derived from a struct; each record names its fields explicitly. The [label record example](../tests/consumer/label_preview.rt) shows a small codec, and the [task example](../tests/consumer/record_example.rt) adds validation, a stored update and a read-back.
+`Request::json_object()` returns a `JsonObject` that reads one flat object into owned values. `JsonWriter` writes one object, and `JsonRecordError` reports why input is not a valid record. This API is implemented but not stable. The [pinned Rattle guide](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/GUIDE.md) states that the language has no procedural macros, so a codec cannot be derived from a struct; each record names its fields explicitly. The [label record example](../tests/consumer/label_preview.rt) shows a small codec, and the [task example](../tests/consumer/record_example.rt) adds validation, a stored update and a read-back.
 
 | Field | Required | Optional | Written with |
 | --- | --- | --- | --- |
@@ -281,8 +294,8 @@ bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_
 | Boolean | `boolean` | `optional_boolean` | `boolean` |
 
 - **Ownership:** `JsonObject` borrows the request body. Every returned value is owned, so a record can outlive the request. The writer copies its input.
-- **Scalars:** Strings are UTF-8 bytes. There is no coercion: `"true"`, `1` and `null` are not Booleans. Integers follow [`field_i64()`](#json-object-field-access-hosted-verification-passed). Fractional numbers, arrays and nested objects are not supported.
-- **Missing and null:** A required field rejects absence as missing and `null` as a wrong type. An optional field returns `None` for both, and `JsonWriter::null` writes `null`. A record that must tell them apart, such as a partial update, can use `JsonText::field()`.
+- **Scalars:** Strings are UTF-8 bytes. There is no coercion: `"true"`, `1` and `null` are not Booleans. Integers follow [`field_i64()`](#json-object-field-access-hosted-verification-passed). [Nested JSON](#nested-json) covers fractional numbers, arrays and nested objects.
+- **Missing and null:** A required field rejects absence as missing and `null` as a wrong type. An optional field returns `None` for both, and `JsonWriter::null` writes `null`. A record that must tell them apart, such as a partial update, can use [`JsonTree`](#nested-json).
 - **Unknown fields:** They are ignored, even when repeated, and cannot be detected.
 - **Duplicates:** A repeated record field is an error, even if the values are equal. Names compare after escape decoding. The writer does not detect names that the application repeats.
 - **Bounds:** Input has the 65,536-byte, 32-level and 32-root-member limits, and unknown members count toward the last. Each field call scans the document again; an optional integer scans it twice. The writer limits the complete document to 65,536 bytes. Each value is quoted in its own buffer of at most that size before it is copied.
@@ -300,6 +313,49 @@ Calls run in the order the application makes them, so the first failure is the o
 | `Internal`, or an encoding failure mapped by the handler | Fixed redacted 500 |
 
 Fang has no declarative validation. The handler checks lengths and ranges and returns `JsonRecordError::Invalid` with the field name.
+
+### Nested JSON
+
+`Request::json_tree()` parses the body once and returns a `JsonTree` with an index of its values. `root()` returns a `JsonValue`, and explicit calls read objects, arrays and scalars from there. The [order example](../tests/consumer/order_example.rt) decodes a nested object and a list of records, checks them, and writes a nested reply. This API is implemented but not stable.
+
+| Read with | Result |
+| --- | --- |
+| `field(name)` | A required object member; absence is `Missing` |
+| `optional(name)` | `None` only for an absent member |
+| `nullable()` | `None` only for `null` |
+| `items()` | The elements of an array, in order |
+| `string()`, `integer()`, `boolean()` | The conversions of [typed records](#typed-json-record-contract) |
+| `number()` | The nearest `f64` |
+| `text()` | The original spelling as a `JsonText` |
+
+- **One parse:** A field or element is found through the index. `field()` compares the names of one object and skips the contents of its members. `string()` and `number()` scan only their own value.
+- **Bounds:** Input has the 65,536-byte and 32-level limits of [bounded JSON](#bounded-json-implemented-hosted-verification-passed) and at most 8,192 values. Every object, array and scalar counts, unknown members included. An object can have any number of members within that. The index takes 40 bytes per value on a 64-bit system, so at most 320 KiB, plus the spare capacity of a growing vector.
+- **Numbers:** `number()` rounds to the nearest `f64`, and a tie goes to the value with an even last bit. A number beyond the finite range is `OutOfRange`. A number too close to zero becomes zero. `integer()` still rejects `1.0` and `1e3`. An `f64` cannot hold most decimal fractions exactly; for money, send an integer of the smallest unit or convert the digits from `text()`.
+- **Errors:** `InputError` has a `kind()` and a `path()` such as `lines[2].price`. The path is empty for the whole document. It contains only names that the application asked for and element positions, never submitted values. A name that contains `.` or `[` is not escaped. `invalid()` creates the error for a broken application rule. `response()` uses the body format and statuses of `JsonRecordError`, with the path in `field`. Every failure of `json_tree()` itself is `Document`.
+- **Writing:** `JsonWriter::object` and `JsonWriter::array` put a finished `JsonWriter` or `JsonArray` into an object, and `JsonArray` has the same calls without names. A nested value is always complete, so the document is always valid JSON. The limits are 65,536 bytes and 32 levels for the complete document. Each level copies its contents once more.
+- **Written numbers:** `number()` writes the shortest decimal that reads back as the same `f64`. It has no exponent, so `1e21` is written with 22 digits, and a whole number has no fraction. Infinities and NaN are `JsonError::Invalid`.
+
+### Request input
+
+Path, query, form, header and JSON values can share one error type, `InputError`. Each field gets a plain function that returns `Result<T, InputError>`, and `InputErrors` collects the failures of several fields. The [input example](../tests/consumer/input_example.rt) reads one record from four sources. This API is implemented but not stable.
+
+| Source | Read with | Absent | Unreadable as a whole |
+| --- | --- | --- | --- |
+| Path capture | `param_value(name)` | `Missing` | — |
+| Query | `query_values()`, then `field`, `optional` or `all` | `Missing`, `None` or empty | `Document` |
+| Form | `form_values()`, then the same calls | `Missing`, `None` or empty | `Document` |
+| JSON | [`json_tree()`](#nested-json) | `Missing` or `None` | `Document` |
+| Header or another source | `TextValue::new(name, bytes)` | The application decides | — |
+
+- **Path values:** `param_value` percent-decodes the captured bytes once. `+` stays a plus. `%2F` becomes a slash in the value, also in a `:name` capture, so do not use the value as a file path without a check. A decoded C0 control such as NUL, or DEL, is `WrongType`. A malformed escape gets the fixed 400 before routing. Routes compare the raw path before this, so decoding never selects a route, and `param()` still returns the raw bytes.
+- **Conversions:** `string()` requires UTF-8, and `as_bytes()` returns the decoded bytes without that check. `unsigned()` accepts ASCII digits in the full `u64` range, with the rules of `query_u64`. `boolean()` accepts `true` and `false`. An empty value is only a string. For other types, convert `as_bytes()` and return `invalid()`.
+- **Repeated names:** `field` and `optional` return `Duplicate`; `all` returns every value in wire order.
+- **Cost:** `query_values()` and `form_values()` decode all pairs, so call each once per request and pass the result on when several functions need it.
+- **Application rules:** `invalid()` rejects a value that was read. For a rule about several fields, choose the field to name, or use `InputError::new`.
+- **Several errors:** `InputErrors::keep(result)` returns the value as `Some`, or records the error. `response()` builds `{"errors":[{"error":"missing","field":"limit"}]}` with the objects of a single error, in call order. The status is 422 if every error is `Invalid` and 400 otherwise. It keeps the first 32 errors.
+- **Names:** The error names the field and not its source, so give the values of one endpoint different names.
+
+Fang has no trait for this. Without procedural macros, an implementation would still name and convert each field, and the trait would only shorten the call that starts the conversion.
 
 ### Bounded HTML text escaping (implemented; hosted verification passed)
 
@@ -419,6 +475,12 @@ The [getting-started guide](GETTING_STARTED.md) uses a one-shot loopback example
 
 The value is a decimal counter starting at 1 per compiled router, assigned atomically across its workers. The policy ignores inbound `X-Request-ID` and does not expose the generated value to handlers. Values can have gaps on failure or arrive out of order under concurrency. They can repeat across routers, restarts, or after counter wrap; they are not secrets or globally unique identifiers. See the [request ID consumer example](../tests/consumer/request_id_example.rt).
 
-`into_router()` consumes the App and compiles the table. Both invalid registrations and an invalid combined method list return `io::ErrorKind::InvalidInput`. `run_on(address)` compiles before binding, propagates server errors, and serves serially with `ServerConfig::default()` (65,536-byte request and response caps; five-second idle, read, and write budgets). It enables at most 100 requests per connection. `run()` uses `127.0.0.1:8080`. Neither serial convenience method exposes a stop handle or bounds handler execution.
+`into_router()` consumes the App and compiles the table. Both invalid registrations and an invalid combined method list return `io::ErrorKind::InvalidInput`. `run_on(address)` compiles before binding, propagates server errors, and serves serially. `run()` uses `127.0.0.1:8080`. Neither short method exposes a stop handle or bounds handler execution.
 
-`run_concurrent_on(address, &stop, limits)` consumes the App and uses the same compile and bind steps, server defaults, and keep-alive cap. After binding it delegates to the [bounded concurrent server](#bounded-concurrent-server), which validates `ConcurrentConfig` before starting workers. Set the caller-owned `AtomicBool` to true to stop admission; the call waits for active handlers to return. For custom socket budgets or ephemeral port discovery, compile with `into_router()`, then bind and run `Server` directly. `Server::bind` and `serve_one*` retain their close-after-one semantics.
+An `App` starts with `ServerConfig::default()` (65,536-byte request and response caps; five-second idle, read, and write budgets) and at most 100 requests per connection. `configure(config)` replaces the first, and `set_requests_per_connection(count)` sets the second to 1–100. Every method that binds uses them. An invalid value returns `InvalidInput` from that method, after the routes have compiled and before the listener opens. `into_router()` drops both, because a `Router` has no server.
+
+`bind(address)` opens the listener and returns a `BoundApp`. `local_addr()` then gives the actual port when the address uses port zero. `run(&stop)` serves serially with a stop flag, and `run_concurrent(&stop, limits)` serves on bounded workers. Clients can connect once `bind` returns, but wait until one of them runs. The [configuration example](../tests/consumer/app_config_example.rt) covers these options and their errors.
+
+`App` also passes `set_error_handlers`, CORS, security-field, request-ID and proxy policies to the router. Legacy middleware and callbacks for one route are available only on `RouterBuilder`; with `App`, put the route into a [group with layers](#scoped-middleware-and-configurable-errors-implemented-hosted-verification-passed) or use `RouterBuilder` and `Server`.
+
+`run_concurrent_on(address, &stop, limits)` consumes the App and uses the same compile and bind steps and server options. After binding it delegates to the [bounded concurrent server](#bounded-concurrent-server), which validates `ConcurrentConfig` before starting workers. Set the caller-owned `AtomicBool` to true to stop admission; the call waits for active handlers to return. `Server::bind` and `serve_one*` retain their close-after-one semantics.

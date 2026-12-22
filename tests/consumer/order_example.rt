@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, InputError, JsonArray, JsonError, JsonValue, JsonWriter, Request,
+    RequestValues, Response, Router, Status};
+use std::io;
+
+const SKU_BYTES: usize = 16;
+const LINES: usize = 3;
+
+struct Line {
+    sku: Vec<u8>,
+    quantity: i64,
+    price: f64,
+    tags: Vec<Vec<u8>>,
+}
+
+/// A partial update must tell an absent note from a note to clear.
+enum Note {
+    Keep,
+    Clear,
+    Set(Vec<u8>),
+}
+
+struct Order {
+    city: Vec<u8>,
+    note: Note,
+    lines: Vec<Line>,
+}
+
+fn decode_line(value: JsonValue) -> Result<Line, InputError> {
+    let sku = value.field("sku")?;
+    let quantity = value.field("quantity")?;
+    let price = value.field("price")?;
+    let mut line = Line { sku: sku.string()?, quantity: quantity.integer()?, price: price.number()?, tags: Vec::new() };
+    if line.sku.is_empty() || line.sku.len() > SKU_BYTES { return Err(sku.invalid()); }
+    if line.quantity < 1 { return Err(quantity.invalid()); }
+    if line.price < 0.0 { return Err(price.invalid()); }
+    if let Some(tags) = value.optional("tags")? {
+        for tag in tags.items()? { line.tags.push(tag.string()?); }
+    }
+    Ok(line)
+}
+
+fn decode(request: &Request) -> Result<Order, InputError> {
+    let tree = request.json_tree()?;
+    let root = tree.root();
+    let note = match root.optional("note")? {
+        None => Note::Keep,
+        Some(value) => match value.nullable() {
+            None => Note::Clear,
+            Some(text) => Note::Set(text.string()?),
+        },
+    };
+    let city = root.field("customer")?.field("address")?.field("city")?.string()?;
+    let list = root.field("lines")?;
+    let values = list.items()?;
+    if values.is_empty() || values.len() > LINES { return Err(list.invalid()); }
+    let mut lines = Vec::new();
+    for value in values { lines.push(decode_line(value)?); }
+    Ok(Order { city, note, lines })
+}
+
+fn encode(order: &Order) -> Result<Vec<u8>, JsonError> {
+    let mut total = 0.0;
+    let mut lines = JsonArray::new();
+    for line in &order.lines {
+        total += line.price * line.quantity as f64;
+        let mut tags = JsonArray::new();
+        for tag in &line.tags { tags = tags.string(tag)?; }
+        lines = lines.object(JsonWriter::new().string("sku", &line.sku)?.integer("quantity", line.quantity)?
+            .number("price", line.price)?.array("tags", tags)?)?;
+    }
+    let note = match &order.note {
+        Note::Keep => JsonWriter::new().string("action", b"keep")?,
+        Note::Clear => JsonWriter::new().string("action", b"clear")?,
+        Note::Set(text) => JsonWriter::new().string("action", b"set")?.string("text", text)?,
+    };
+    Ok(JsonWriter::new().string("city", &order.city)?.object("note", note)?.array("lines", lines)?
+        .number("total", total)?.finish())
+}
+
+fn quote(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let order = match decode(request) {
+        Ok(order) => order,
+        Err(error) => return error.response(),
+    };
+    let body = encode(&order).map_err(|_| ApplicationError::Internal)?;
+    Response::json(Status::Ok, body).map_err(|_| ApplicationError::Internal)
+}
+
+fn post(router: &Router, media: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut input = b"POST /quotes HTTP/1.1\r\nHost: x\r\nContent-Type: ".to_vec();
+    input.extend_from_slice(media);
+    input.extend_from_slice(b"\r\nContent-Length: ");
+    input.extend_from_slice(body.len().to_string().as_bytes());
+    input.extend_from_slice(b"\r\n\r\n");
+    input.extend_from_slice(body);
+    exchange(router, &input).unwrap()
+}
+
+fn check(router: &Router, body: &[u8], status: &[u8], expected: &[u8]) {
+    let mut wire = b"HTTP/1.1 ".to_vec();
+    wire.extend_from_slice(status);
+    wire.extend_from_slice(b"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ");
+    wire.extend_from_slice(expected.len().to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend_from_slice(expected);
+    assert_eq!(post(router, b"application/json", body), wire);
+}
+
+/// Wrap one line and one note member into an otherwise valid order.
+fn order(note: &[u8], line: &[u8]) -> Vec<u8> {
+    let mut body = b"{\"customer\":{\"address\":{\"city\":\"Oslo\"}},".to_vec();
+    body.extend_from_slice(note);
+    body.extend_from_slice(b"\"lines\":[{\"sku\":\"a\",\"quantity\":2,\"price\":0.25},");
+    body.extend_from_slice(line);
+    body.extend_from_slice(b"]}");
+    body
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.post(b"/quotes", quote)?;
+    let router = app.into_router()?;
+    let ok = b"200 OK".as_slice();
+    let line = b"{\"price\":1e1,\"quantity\":1,\"sku\":\"b\\u0022\",\"tags\":[\"x\",\"\"]}".as_slice();
+    let notes: &[(&[u8], &[u8])] = &[(b"", b"{\"action\":\"keep\"}"), (b"\"note\":null,", b"{\"action\":\"clear\"}"),
+        (b"\"note\":\"hi\",", b"{\"action\":\"set\",\"text\":\"hi\"}")];
+    for &(note, written) in notes {
+        let mut expected = b"{\"city\":\"Oslo\",\"note\":".to_vec();
+        expected.extend_from_slice(written);
+        expected.extend_from_slice(b",\"lines\":[{\"sku\":\"a\",\"quantity\":2,\"price\":0.25,\"tags\":[]},{\"sku\":\"b\\\"\",\"quantity\":1,\"price\":10,\"tags\":[\"x\",\"\"]}],\"total\":10.5}");
+        check(&router, &order(note, line), ok, &expected);
+    }
+
+    // Each error names the exact element and never repeats the submitted value.
+    let bad = b"400 Bad Request".as_slice();
+    let rejected = b"422 Unprocessable Content".as_slice();
+    let lines: &[(&[u8], &[u8], &[u8])] = &[
+        (b"{\"quantity\":1,\"price\":1}", bad, b"{\"error\":\"missing\",\"field\":\"lines[1].sku\"}"),
+        (b"{\"sku\":\"b\",\"quantity\":1.5,\"price\":1}", bad, b"{\"error\":\"wrong_type\",\"field\":\"lines[1].quantity\"}"),
+        (b"{\"sku\":\"b\",\"quantity\":1,\"price\":1e999}", bad, b"{\"error\":\"out_of_range\",\"field\":\"lines[1].price\"}"),
+        (b"{\"sku\":\"b\",\"quantity\":1,\"price\":1,\"price\":2}", bad, b"{\"error\":\"duplicate\",\"field\":\"lines[1].price\"}"),
+        (b"{\"sku\":\"b\",\"quantity\":1,\"price\":1,\"tags\":[\"x\",7]}", bad, b"{\"error\":\"wrong_type\",\"field\":\"lines[1].tags[1]\"}"),
+        (b"{\"sku\":\"b\",\"quantity\":0,\"price\":1}", rejected, b"{\"error\":\"invalid\",\"field\":\"lines[1].quantity\"}"),
+        (b"7", bad, b"{\"error\":\"wrong_type\",\"field\":\"lines[1]\"}")];
+    for &(line, status, expected) in lines { check(&router, &order(b"", line), status, expected); }
+    check(&router, b"{\"customer\":{\"address\":null}}", bad, b"{\"error\":\"wrong_type\",\"field\":\"customer.address\"}");
+    check(&router, b"[]", bad, b"{\"error\":\"wrong_type\"}");
+    check(&router, b"{", bad, b"{\"error\":\"invalid_document\"}");
+    check(&router, b"{\"customer\":{\"address\":{\"city\":\"Oslo\"}},\"lines\":[]}", rejected,
+        b"{\"error\":\"invalid\",\"field\":\"lines\"}");
+    assert!(post(&router, b"text/plain", b"{}").ends_with(b"{\"error\":\"invalid_document\"}"));
+    Ok(())
+}
