@@ -1,0 +1,34 @@
+#![dialect(Rust)]
+
+use strike::{App, Response};
+use std::io;
+use std::time::Duration;
+
+fn plaintext() -> Response {
+    Response::text(200, "Hello, World!")
+}
+
+fn json() -> Response {
+    // Match Fang's pre-encoded payload, not a JSON serializer benchmark.
+    Response::bytes(200, "application/json", b"{\"message\":\"Hello, World!\"}".to_vec())
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new(());
+    app.settings.docs = false;
+    app.settings.access_log = false;
+    app.settings.redirect_slashes = false;
+    app.settings.server.address = "127.0.0.1:0".to_string();
+    app.settings.server.backlog = 4096;
+    app.settings.server.max_connections = 1088;
+    app.settings.server.max_requests_per_connection = 100;
+    app.settings.server.limits.max_header = 8192;
+    app.settings.server.limits.max_body = 65536;
+    app.settings.server.limits.header_timeout = Duration::from_secs(5);
+    app.settings.server.limits.body_timeout = Duration::from_secs(5);
+    app.settings.server.limits.idle_timeout = Duration::from_secs(5);
+    app.settings.server.write_timeout = Duration::from_secs(5);
+    app.get("/plaintext", plaintext);
+    app.get("/json", json);
+    app.serve()
+}
