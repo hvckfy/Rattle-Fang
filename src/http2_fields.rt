@@ -12,6 +12,7 @@ const BODY_LIMIT: usize = 65536;
 pub(super) enum Error {
     Malformed,
     Unsupported,
+    ExpectationFailed,
     Limit,
 }
 
@@ -156,7 +157,6 @@ pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) 
     let mut path: Option<Vec<u8>> = None;
     let mut target_authority: Option<Vec<u8>> = None;
     let mut host: Option<Vec<u8>> = None;
-    let mut extended_protocol: Option<Vec<u8>> = None;
     let mut length: Option<usize> = None;
     let mut regular = false;
     let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -171,7 +171,10 @@ pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) 
                 b":scheme" if scheme.is_none() => scheme = Some(value),
                 b":path" if path.is_none() => path = Some(value),
                 b":authority" if target_authority.is_none() => target_authority = Some(value),
-                b":protocol" if extended_protocol.is_none() => extended_protocol = Some(value),
+                // No SETTINGS_ENABLE_CONNECT_PROTOCOL negotiation occurs in
+                // this subset. The pseudo-field itself is malformed until an
+                // actual extended CONNECT implementation enables it.
+                b":protocol" => return Err(Error::Malformed),
                 _ => return Err(Error::Malformed),
             }
         } else {
@@ -189,6 +192,11 @@ pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) 
                     length = Some(count);
                     headers.push((name, value));
                 }
+                // Validate before allocating or waiting for the request body.
+                // The driver must answer 417 (without a producer/body wait) or
+                // close/reset according to its stream/credit state. There is
+                // no 100 Continue support in the buffered subset.
+                b"expect" => return Err(Error::ExpectationFailed),
                 b"te" => {
                     if !value.eq_ignore_ascii_case(b"trailers") { return Err(Error::Malformed); }
                     headers.push((name, value));
@@ -220,28 +228,21 @@ pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) 
         }
     }
 
-    // Extended CONNECT and ordinary CONNECT are never routed as normal
-    // requests. Validate basic pseudo-field shape before reporting unsupported.
+    // Ordinary CONNECT is never routed as a normal request. Validate its
+    // pseudo-field shape before reporting unsupported; extended CONNECT's
+    // unnegotiated :protocol already failed pre-body validation above.
     if method.as_slice() == b"CONNECT" {
-        if target_authority.is_none() { return Err(Error::Malformed); }
-        if let Some(extension) = extended_protocol {
-            if !protocol::method_token(&extension) || scheme.is_none() || path.is_none() { return Err(Error::Malformed); }
-            if scheme.as_ref().map(|value| value.as_slice()) != Some(expected.bytes()) { return Err(Error::Malformed); }
-            if !matches!(&path, Some(value) if protocol::target(value)) { return Err(Error::Malformed); }
-        } else {
-            if scheme.is_some() || path.is_some() { return Err(Error::Malformed); }
-            let Some(target) = &target_authority else { return Err(Error::Malformed); };
-            let explicit_port = if target.starts_with(b"[") {
-                match target.iter().position(|byte| *byte == b']') {
-                    Some(end) => target[end + 1..].starts_with(b":"),
-                    None => false,
-                }
-            } else { target.contains(&b':') };
-            if !explicit_port { return Err(Error::Malformed); }
-        }
+        if scheme.is_some() || path.is_some() { return Err(Error::Malformed); }
+        let Some(target) = &target_authority else { return Err(Error::Malformed); };
+        let explicit_port = if target.starts_with(b"[") {
+            match target.iter().position(|byte| *byte == b']') {
+                Some(end) => target[end + 1..].starts_with(b":"),
+                None => false,
+            }
+        } else { target.contains(&b':') };
+        if !explicit_port { return Err(Error::Malformed); }
         return Err(Error::Unsupported);
     }
-    if extended_protocol.is_some() { return Err(Error::Malformed); }
 
     let scheme = scheme.ok_or(Error::Malformed)?;
     if scheme.as_slice() != expected.bytes() { return Err(Error::Malformed); }
@@ -282,8 +283,11 @@ pub(super) fn trailers(fields: Vec<Header>) -> Result<Vec<Header>, Error> {
 }
 
 /// Encode response trailers as a separate HPACK block; the future transport
-/// emits this block in terminal HEADERS after body DATA, subject to peer limits.
-pub(super) fn encode_trailers(fields: Vec<Header>, peer_limit: Option<u32>) -> Result<Vec<u8>, Error> {
+/// emits this block in terminal HEADERS after body DATA, subject to peer
+/// limits. It must pass the mapped response's permission; HEAD, 204, 205
+/// and 304 responses never carry trailer fields in this buffered subset.
+pub(super) fn encode_trailers(fields: Vec<Header>, peer_limit: Option<u32>, permitted: bool) -> Result<Vec<u8>, Error> {
+    if !permitted { return Err(Error::Unsupported); }
     let fields = trailers(fields)?;
     let ceiling = peer_limit.map(|value| value as usize).unwrap_or(hpack::MAX_LIST_BYTES);
     list_limit(&fields, ceiling)?;
@@ -293,6 +297,11 @@ pub(super) fn encode_trailers(fields: Vec<Header>, peer_limit: Option<u32>) -> R
 pub(super) struct EncodedResponse {
     pub(super) field_block: Vec<u8>,
     pub(super) body: Vec<u8>,
+    trailers_allowed: bool,
+}
+
+impl EncodedResponse {
+    pub(super) fn allows_trailers(&self) -> bool { self.trailers_allowed }
 }
 
 fn response_fields(reason: &[u8], headers: Vec<(Vec<u8>, Vec<u8>)>, body_len: usize,
@@ -347,8 +356,9 @@ pub(super) fn response(draft: Response, method: &[u8], body_limit: usize, peer_l
     let is_head = method == b"HEAD";
     let fields = response_fields(reason, headers, body.len(), peer_limit)?;
     let field_block = hpack::encode(&fields).map_err(|_| Error::Limit)?;
-    let body = if is_head || matches!(&reason[..3], b"204" | b"205" | b"304") { Vec::new() } else { body };
-    Ok(EncodedResponse { field_block, body })
+    let trailers_allowed = !is_head && !matches!(&reason[..3], b"204" | b"205" | b"304");
+    let body = if trailers_allowed { body } else { Vec::new() };
+    Ok(EncodedResponse { field_block, body, trailers_allowed })
 }
 
 #[cfg(test)]
@@ -453,7 +463,7 @@ fn connect_and_options_asterisk_are_not_routed() {
     assert!(matches!(request(fields, Scheme::Http, BODY_LIMIT), Err(Error::Unsupported)));
     let fields = vec![field(b":method", b"CONNECT"), field(b":scheme", b"http"), field(b":path", b"/socket"),
         field(b":authority", b"example.test"), field(b":protocol", b"websocket")];
-    assert!(matches!(request(fields, Scheme::Http, BODY_LIMIT), Err(Error::Unsupported)));
+    assert!(matches!(request(fields, Scheme::Http, BODY_LIMIT), Err(Error::Malformed)));
     let fields = vec![field(b":method", b"CONNECT")];
     assert!(matches!(request(fields, Scheme::Http, BODY_LIMIT), Err(Error::Malformed)));
     let fields = vec![field(b":method", b"OPTIONS"), field(b":scheme", b"http"), field(b":path", b"*")];
@@ -501,9 +511,9 @@ fn trailers_are_validated_without_reopening_request_metadata() {
     assert!(matches!(trailers(vec![field(b"x", b"a\nb")]), Err(Error::Malformed)));
     let req = request(ordinary(), Scheme::Http, BODY_LIMIT).unwrap().finish(Vec::new(), None).unwrap();
     assert!(req.header_values(b"x-result").is_empty());
-    let encoded = encode_trailers(vec![field(b"grpc-status", b"0")], None).unwrap();
+    let encoded = encode_trailers(vec![field(b"grpc-status", b"0")], None, true).unwrap();
     assert_eq!(decoded_response(&encoded), vec![field(b"grpc-status", b"0")]);
-    assert!(matches!(encode_trailers(vec![field(b"grpc-status", b"0")], Some(16)), Err(Error::Limit)));
+    assert!(matches!(encode_trailers(vec![field(b"grpc-status", b"0")], Some(16), true), Err(Error::Limit)));
 }
 
 #[test]
@@ -513,6 +523,7 @@ fn buffered_response_maps_status_headers_body_and_head() {
     draft.set_cookie(b"a", b"1").unwrap();
     let output = response(draft, b"GET", BODY_LIMIT, None).unwrap();
     assert_eq!(output.body, b"hello");
+    assert!(output.allows_trailers());
     let fields = decoded_response(&output.field_block);
     assert_eq!(fields[0].name, b":status");
     assert_eq!(fields[0].value, b"200");
@@ -522,10 +533,14 @@ fn buffered_response_maps_status_headers_body_and_head() {
     assert!(fields.iter().any(|field| field.name.as_slice() == b"set-cookie" && field.sensitive));
     let output = response(Response::text("hello").unwrap(), b"HEAD", BODY_LIMIT, None).unwrap();
     assert!(output.body.is_empty());
+    assert!(!output.allows_trailers());
+    assert!(matches!(encode_trailers(vec![field(b"x", b"y")], None, output.allows_trailers()), Err(Error::Unsupported)));
     assert_eq!(decoded_response(&output.field_block)[1].value, b"5");
     let output = response(Response::no_content(), b"GET", BODY_LIMIT, None).unwrap();
     let fields = decoded_response(&output.field_block);
     assert!(output.body.is_empty());
+    assert!(!output.allows_trailers());
+    assert!(matches!(encode_trailers(vec![field(b"x", b"y")], None, output.allows_trailers()), Err(Error::Unsupported)));
     assert_eq!(fields.len(), 1);
     assert_eq!(fields[0].value, b"204");
 }
@@ -545,4 +560,14 @@ fn response_normally_forbidden_fields_are_filtered_defensively() {
     assert!(matches!(response(Response::text("hello").unwrap(), b"GET", BODY_LIMIT, Some(40)), Err(Error::Limit)));
     let producer = Response::stream(|_| panic!("not invoked"));
     assert!(matches!(response(producer, b"GET", BODY_LIMIT, None), Err(Error::Unsupported)));
+}
+
+#[test]
+fn expect_is_rejected_by_metadata_mapping_before_any_body_wait() {
+    for value in [b"100-continue".as_slice(), b"100-Continue", b"unknown", b""] {
+        let mut fields = ordinary();
+        fields.push(field(b"content-length", b"65536"));
+        fields.push(field(b"expect", value));
+        assert!(matches!(request(fields, Scheme::Http, BODY_LIMIT), Err(Error::ExpectationFailed)));
+    }
 }
