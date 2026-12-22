@@ -1,0 +1,249 @@
+use crate::{wire, Error, Parameter, QueryResult, MAX_FRAME_BYTES, MAX_RESULT_BYTES, MAX_ROWS};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+const MAX_OPERATION: Duration = Duration::from_secs(60);
+const STARTUP_MESSAGES: usize = 64;
+const QUERY_MESSAGES: usize = MAX_ROWS + 128;
+
+/// The state reported by PostgreSQL's ReadyForQuery message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionStatus { Idle, InTransaction, Failed }
+
+fn ready(body: &[u8]) -> Result<TransactionStatus, Error> {
+    match body {
+        b"I" => Ok(TransactionStatus::Idle),
+        b"T" => Ok(TransactionStatus::InTransaction),
+        b"E" => Ok(TransactionStatus::Failed),
+        _ => Err(Error::Protocol),
+    }
+}
+
+fn io_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
+        _ => Error::Io,
+    }
+}
+
+/// A single deadline covers all partial reads/writes; a peer cannot extend it
+/// indefinitely by delivering one byte before each socket timeout.
+struct Deadline {
+    start: Instant,
+    timeout: Duration,
+}
+
+impl Deadline {
+    fn new(timeout: Duration) -> Result<Self, Error> {
+        if timeout == Duration::ZERO || timeout > MAX_OPERATION { return Err(Error::InvalidInput); }
+        Ok(Self { start: Instant::now(), timeout })
+    }
+
+    fn remaining(&self) -> Result<Duration, Error> {
+        let spent = self.start.elapsed();
+        if spent >= self.timeout { return Err(Error::Timeout); }
+        Ok(self.timeout - spent)
+    }
+
+    fn read(&self, stream: &mut TcpStream, mut buffer: &mut [u8]) -> Result<(), Error> {
+        while !buffer.is_empty() {
+            stream.set_read_timeout(Some(self.remaining()?)).map_err(io_error)?;
+            match stream.read(buffer) {
+                Ok(0) => return Err(Error::Io),
+                Ok(n) => {
+                    if n > buffer.len() { return Err(Error::Protocol); }
+                    buffer = &mut buffer[n..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        self.remaining()?;
+        Ok(())
+    }
+
+    fn write(&self, stream: &mut TcpStream, mut bytes: &[u8]) -> Result<(), Error> {
+        while !bytes.is_empty() {
+            stream.set_write_timeout(Some(self.remaining()?)).map_err(io_error)?;
+            match stream.write(bytes) {
+                Ok(0) => return Err(Error::Io),
+                Ok(n) => {
+                    if n > bytes.len() { return Err(Error::Protocol); }
+                    bytes = &bytes[n..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                Err(error) => return Err(io_error(error)),
+            }
+        }
+        self.remaining()?;
+        Ok(())
+    }
+
+    fn frame(&self, stream: &mut TcpStream, used: &mut usize, limit: usize) -> Result<(u8, Vec<u8>), Error> {
+        let mut header = [0; 5];
+        self.read(stream, &mut header)?;
+        let n = wire::body_length([header[1], header[2], header[3], header[4]])?;
+        if *used > limit || n + 5 > limit - *used { return Err(Error::Limit); }
+        *used += n + 5;
+        let mut body = vec![0; n];
+        self.read(stream, &mut body)?;
+        Ok((header[0], body))
+    }
+}
+
+/// A synchronous session with one query in flight, owned by its caller.
+/// A timeout, malformed response or I/O failure closes it; no statement is retried.
+pub struct Connection {
+    stream: Option<TcpStream>,
+    status: TransactionStatus,
+    timeout: Duration,
+}
+
+impl Connection {
+    /// Connect only to 127.0.0.1 and accept AuthenticationOk without a password.
+    /// This test-only transport must be used only with a disposable trust-authenticated
+    /// local server. It never accepts a remote address or sends a password.
+    pub fn connect_loopback_trust(port: u16, user: &str, database: &str, timeout: Duration) -> Result<Self, Error> {
+        if port == 0 { return Err(Error::InvalidInput); }
+        let bytes = wire::startup(user, database)?;
+        let deadline = Deadline::new(timeout)?;
+        let address: SocketAddr = format!("127.0.0.1:{}", port).parse().map_err(|_| Error::InvalidInput)?;
+        let mut stream = TcpStream::connect_timeout(&address, deadline.remaining()?).map_err(io_error)?;
+        stream.set_nodelay(true).map_err(io_error)?;
+        deadline.write(&mut stream, &bytes)?;
+        let mut used = 0;
+        let mut authenticated = false;
+        for _ in 0..STARTUP_MESSAGES {
+            let (tag, body) = deadline.frame(&mut stream, &mut used, MAX_FRAME_BYTES)?;
+            match tag {
+                b'R' if !authenticated => { wire::authentication(&body)?; authenticated = true; }
+                b'S' if authenticated => wire::parameter_status(&body)?,
+                b'K' if authenticated && body.len() == 8 => (), // cancellation unsupported
+                b'N' => wire::notice(&body)?,
+                b'E' => return Err(Error::Database(wire::sql_state(&body)?)),
+                b'Z' if authenticated => {
+                    let status = ready(&body)?;
+                    if status != TransactionStatus::Idle { return Err(Error::Protocol); }
+                    return Ok(Self { stream: Some(stream), status, timeout });
+                }
+                _ => return Err(Error::Protocol),
+            }
+        }
+        Err(Error::Limit)
+    }
+
+    /// The last ReadyForQuery state, or None after a fatal/protocol/transport failure.
+    pub fn transaction_status(&self) -> Option<TransactionStatus> {
+        if self.stream.is_some() { Some(self.status) } else { None }
+    }
+
+    /// Execute exactly one extended-query statement. SQL text must be trusted by
+    /// the application; parameter data uses a separate typed binary Bind message.
+    /// A reported SQLSTATE is recoverable only after ReadyForQuery has arrived.
+    pub fn query(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<QueryResult, Error> {
+        self.query_with_timeout(sql, parameters, self.timeout)
+    }
+
+    /// Override this operation's timeout without changing the configured default.
+    pub fn query_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration) -> Result<QueryResult, Error> {
+        let deadline = Deadline::new(timeout)?;
+        let request = wire::request(sql, parameters)?;
+        let mut stream = self.stream.take().ok_or(Error::Closed)?;
+        // Restore the owned stream only after an entire successful or SQL-error cycle.
+        let (answer, status) = cycle(&mut stream, &deadline, &request)?;
+        self.status = status;
+        self.stream = Some(stream);
+        answer
+    }
+
+    pub fn begin(&mut self) -> Result<(), Error> {
+        if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::TransactionState); }
+        self.query("BEGIN", &[])?;
+        self.expect_status(TransactionStatus::InTransaction)
+    }
+
+    pub fn commit(&mut self) -> Result<(), Error> {
+        if self.transaction_status() != Some(TransactionStatus::InTransaction) { return Err(Error::TransactionState); }
+        self.query("COMMIT", &[])?;
+        self.expect_status(TransactionStatus::Idle)
+    }
+
+    pub fn rollback(&mut self) -> Result<(), Error> {
+        match self.transaction_status() {
+            Some(TransactionStatus::InTransaction) | Some(TransactionStatus::Failed) => (),
+            _ => return Err(Error::TransactionState),
+        }
+        self.query("ROLLBACK", &[])?;
+        self.expect_status(TransactionStatus::Idle)
+    }
+
+    fn expect_status(&mut self, expected: TransactionStatus) -> Result<(), Error> {
+        if self.transaction_status() == Some(expected) { return Ok(()); }
+        self.stream = None;
+        Err(Error::Protocol)
+    }
+
+    /// Consume the session and send Terminate if still synchronized. Dropping
+    /// the connection also closes its socket and never performs a blocking query.
+    pub fn close(mut self) -> Result<(), Error> {
+        match self.stream.take() {
+            Some(mut stream) => Deadline::new(self.timeout)?.write(&mut stream, b"X\0\0\0\x04"),
+            None => Ok(()),
+        }
+    }
+}
+
+fn cycle(stream: &mut TcpStream, deadline: &Deadline, request: &[u8])
+    -> Result<(Result<QueryResult, Error>, TransactionStatus), Error> {
+    deadline.write(stream, request)?;
+    let mut result = QueryResult::new();
+    let mut phase = 0;
+    let mut described_rows = false;
+    let mut error = None;
+    let mut used = 0;
+    for _ in 0..QUERY_MESSAGES {
+        let (tag, body) = deadline.frame(stream, &mut used, MAX_RESULT_BYTES)?;
+        match tag {
+            b'S' => { wire::parameter_status(&body)?; continue; }
+            b'N' => { wire::notice(&body)?; continue; }
+            b'E' if error.is_none() => { error = Some(wire::sql_state(&body)?); continue; }
+            b'Z' => {
+                let status = ready(&body)?;
+                if let Some(code) = error { return Ok((Err(Error::Database(code)), status)); }
+                if phase != 4 { return Err(Error::Protocol); }
+                return Ok((Ok(result), status));
+            }
+            _ => (),
+        }
+        if error.is_some() { return Err(Error::Protocol); }
+        match tag {
+            b'1' if phase == 0 && body.is_empty() => phase = 1,
+            b'2' if phase == 1 && body.is_empty() => phase = 2,
+            b'T' if phase == 2 => {
+                result.columns = wire::columns(&body)?;
+                described_rows = true;
+                phase = 3;
+            }
+            b'n' if phase == 2 && body.is_empty() => phase = 3,
+            b'D' if phase == 3 && described_rows => {
+                if result.rows.len() == MAX_ROWS { return Err(Error::Limit); }
+                result.rows.push(wire::row(&body, &result.columns)?);
+            }
+            b'C' if phase == 3 => { result.command = wire::command(&body)?; phase = 4; }
+            b'I' if phase == 3 && !described_rows && body.is_empty() => phase = 4,
+            b's' if phase == 3 => return Err(Error::Limit),
+            _ => return Err(Error::Protocol),
+        }
+    }
+    Err(Error::Limit)
+}
+
+#[test]
+fn ready_status_is_exact() {
+    assert_eq!(ready(b"I"), Ok(TransactionStatus::Idle));
+    assert_eq!(ready(b"T"), Ok(TransactionStatus::InTransaction));
+    assert_eq!(ready(b"E"), Ok(TransactionStatus::Failed));
+    assert_eq!(ready(b""), Err(Error::Protocol));
+    assert_eq!(ready(b"II"), Err(Error::Protocol));
+}

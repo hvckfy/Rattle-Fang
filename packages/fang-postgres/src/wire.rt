@@ -1,0 +1,363 @@
+use crate::Error;
+use std::str;
+
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_RESULT_BYTES: usize = 4 * MAX_FRAME_BYTES;
+pub const MAX_ROWS: usize = 1024;
+pub(crate) const MAX_COLUMNS: usize = 128;
+pub(crate) const MAX_PARAMETERS: usize = 128;
+pub(crate) const MAX_SQL_BYTES: usize = 64 * 1024;
+const MAX_IDENTITY_BYTES: usize = 63;
+const MAX_REQUEST_BYTES: usize = 2 * MAX_FRAME_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type { Bool, I32, I64, Text, Bytes }
+
+impl Type {
+    fn oid(self) -> u32 {
+        match self { Self::Bool => 16, Self::I32 => 23, Self::I64 => 20, Self::Text => 25, Self::Bytes => 17 }
+    }
+}
+
+/// Values are transmitted separately from the SQL text in binary format. NULL has
+/// an explicit PostgreSQL type so Parse never depends on value interpolation.
+pub enum Parameter<'a> {
+    Null(Type),
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    Text(&'a str),
+    Bytes(&'a [u8]),
+}
+
+impl Parameter<'_> {
+    fn kind(&self) -> Type {
+        match self {
+            Self::Null(t) => *t, Self::Bool(_) => Type::Bool,
+            Self::I32(_) => Type::I32, Self::I64(_) => Type::I64,
+            Self::Text(_) => Type::Text, Self::Bytes(_) => Type::Bytes,
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        match self {
+            Self::Null(_) => { push_u32(out, u32::MAX); Ok(()) }
+            Self::Bool(v) => value(out, &[if *v { 1 } else { 0 }]),
+            Self::I32(v) => value(out, &v.to_be_bytes()),
+            Self::I64(v) => value(out, &v.to_be_bytes()),
+            Self::Text(v) => {
+                if v.as_bytes().contains(&0) { return Err(Error::InvalidInput); }
+                value(out, v.as_bytes())
+            }
+            Self::Bytes(v) => value(out, v),
+        }
+    }
+}
+
+fn value(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() > MAX_FRAME_BYTES || out.len() > MAX_FRAME_BYTES - 4
+        || bytes.len() > MAX_FRAME_BYTES - 4 - out.len() {
+        return Err(Error::Limit);
+    }
+    push_u32(out, bytes.len() as u32);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Column {
+    pub name: Vec<u8>,
+    pub oid: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Field {
+    Null,
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    Text(Vec<u8>),
+    Bytes(Vec<u8>),
+    /// Unsupported binary output type; consult the column OID before decoding.
+    Raw(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct QueryResult {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Field>>,
+    pub command: Vec<u8>,
+}
+
+impl QueryResult {
+    pub(crate) fn new() -> Self {
+        Self { columns: Vec::new(), rows: Vec::new(), command: Vec::new() }
+    }
+}
+
+fn push_u16(out: &mut Vec<u8>, n: u16) { out.extend_from_slice(&n.to_be_bytes()); }
+fn push_u32(out: &mut Vec<u8>, n: u32) { out.extend_from_slice(&n.to_be_bytes()); }
+
+fn cstring(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    if bytes.contains(&0) { return Err(Error::InvalidInput); }
+    out.extend_from_slice(bytes);
+    out.push(0);
+    Ok(())
+}
+
+fn append_frame(out: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), Error> {
+    if body.len() > MAX_FRAME_BYTES - 4 || out.len() > MAX_REQUEST_BYTES - 5
+        || body.len() > MAX_REQUEST_BYTES - 5 - out.len() {
+        return Err(Error::Limit);
+    }
+    out.push(tag);
+    push_u32(out, (body.len() + 4) as u32);
+    out.extend_from_slice(body);
+    Ok(())
+}
+
+pub(crate) fn startup(user: &str, database: &str) -> Result<Vec<u8>, Error> {
+    if user.is_empty() || database.is_empty() || user.len() > MAX_IDENTITY_BYTES
+        || database.len() > MAX_IDENTITY_BYTES {
+        return Err(Error::InvalidInput);
+    }
+    let mut body = Vec::new();
+    push_u32(&mut body, 196608); // protocol 3.0
+    cstring(&mut body, b"user")?;
+    cstring(&mut body, user.as_bytes())?;
+    cstring(&mut body, b"database")?;
+    cstring(&mut body, database.as_bytes())?;
+    cstring(&mut body, b"client_encoding")?;
+    cstring(&mut body, b"UTF8")?;
+    body.push(0);
+    let mut out = Vec::new();
+    push_u32(&mut out, (body.len() + 4) as u32);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub(crate) fn request(sql: &str, parameters: &[Parameter<'_>]) -> Result<Vec<u8>, Error> {
+    if sql.is_empty() || sql.len() > MAX_SQL_BYTES || parameters.len() > MAX_PARAMETERS {
+        return Err(Error::Limit);
+    }
+    let mut out = Vec::new();
+    let mut parse = vec![0]; // unnamed prepared statement
+    cstring(&mut parse, sql.as_bytes())?;
+    push_u16(&mut parse, parameters.len() as u16);
+    for p in parameters { push_u32(&mut parse, p.kind().oid()); }
+    append_frame(&mut out, b'P', &parse)?;
+
+    let mut bind = vec![0, 0]; // unnamed portal and prepared statement
+    if parameters.is_empty() { push_u16(&mut bind, 0); }
+    else { push_u16(&mut bind, 1); push_u16(&mut bind, 1); } // binary parameter format
+    push_u16(&mut bind, parameters.len() as u16);
+    for p in parameters { p.encode(&mut bind)?; }
+    push_u16(&mut bind, 1);
+    push_u16(&mut bind, 1); // binary result format, all columns
+    append_frame(&mut out, b'B', &bind)?;
+
+    append_frame(&mut out, b'D', b"P\0")?; // describe the portal
+    let mut execute = vec![0];
+    push_u32(&mut execute, (MAX_ROWS + 1) as u32);
+    append_frame(&mut out, b'E', &execute)?;
+    append_frame(&mut out, b'S', b"")?;
+    Ok(out)
+}
+
+pub(crate) fn body_length(header: [u8; 4]) -> Result<usize, Error> {
+    let n = u32::from_be_bytes(header) as usize;
+    if n < 4 { return Err(Error::Protocol); }
+    if n > MAX_FRAME_BYTES { return Err(Error::Limit); }
+    Ok(n - 4)
+}
+
+struct Cursor<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Cursor<'a> {
+    fn new(rest: &'a [u8]) -> Self { Self { rest } }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        if n > self.rest.len() { return Err(Error::Protocol); }
+        let bytes = &self.rest[..n];
+        self.rest = &self.rest[n..];
+        Ok(bytes)
+    }
+
+    fn byte(&mut self) -> Result<u8, Error> { Ok(self.take(1)?[0]) }
+
+    fn u16(&mut self) -> Result<u16, Error> {
+        let v = self.take(2)?;
+        Ok(u16::from_be_bytes([v[0], v[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, Error> {
+        let v = self.take(4)?;
+        Ok(u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+    }
+
+    fn cstring(&mut self) -> Result<&'a [u8], Error> {
+        let mut length = 0;
+        while length < self.rest.len() && self.rest[length] != 0 { length += 1; }
+        if length == self.rest.len() { return Err(Error::Protocol); }
+        let text = self.take(length)?;
+        self.take(1)?;
+        Ok(text)
+    }
+
+    fn finish(&self) -> Result<(), Error> {
+        if self.rest.is_empty() { Ok(()) } else { Err(Error::Protocol) }
+    }
+}
+
+pub(crate) fn authentication(body: &[u8]) -> Result<(), Error> {
+    let mut c = Cursor::new(body);
+    if c.u32()? != 0 { return Err(Error::AuthenticationRequired); }
+    c.finish()
+}
+
+pub(crate) fn parameter_status(body: &[u8]) -> Result<(), Error> {
+    let mut c = Cursor::new(body);
+    let name = c.cstring()?;
+    let value = c.cstring()?;
+    if name.is_empty() || (name == b"client_encoding" && value != b"UTF8") { return Err(Error::Protocol); }
+    c.finish()
+}
+
+pub(crate) fn sql_state(body: &[u8]) -> Result<[u8; 5], Error> {
+    let mut c = Cursor::new(body);
+    let mut code = None;
+    loop {
+        let tag = c.byte()?;
+        if tag == 0 { break; }
+        let value = c.cstring()?;
+        if tag == b'C' {
+            if code.is_some() || value.len() != 5 { return Err(Error::Protocol); }
+            for b in value {
+                if !b.is_ascii_digit() && !b.is_ascii_uppercase() { return Err(Error::Protocol); }
+            }
+            code = Some([value[0], value[1], value[2], value[3], value[4]]);
+        }
+    }
+    c.finish()?;
+    code.ok_or(Error::Protocol)
+}
+
+pub(crate) fn notice(body: &[u8]) -> Result<(), Error> {
+    let mut c = Cursor::new(body);
+    loop { if c.byte()? == 0 { break; } c.cstring()?; }
+    c.finish()
+}
+
+pub(crate) fn columns(body: &[u8]) -> Result<Vec<Column>, Error> {
+    let mut c = Cursor::new(body);
+    let count = c.u16()? as usize;
+    if count > MAX_COLUMNS { return Err(Error::Limit); }
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let name = c.cstring()?.to_vec();
+        c.u32()?; // relation OID
+        c.u16()?; // attribute number
+        let oid = c.u32()?;
+        c.u16()?; // type size
+        c.u32()?; // type modifier
+        if c.u16()? != 1 { return Err(Error::Protocol); }
+        out.push(Column { name, oid });
+    }
+    c.finish()?;
+    Ok(out)
+}
+
+fn field(oid: u32, bytes: &[u8]) -> Result<Field, Error> {
+    match oid {
+        16 => {
+            if bytes.len() != 1 || bytes[0] > 1 { return Err(Error::Protocol); }
+            Ok(Field::Bool(bytes[0] == 1))
+        }
+        23 => {
+            if bytes.len() != 4 { return Err(Error::Protocol); }
+            Ok(Field::I32(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])))
+        }
+        20 => {
+            if bytes.len() != 8 { return Err(Error::Protocol); }
+            Ok(Field::I64(i64::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])))
+        }
+        25 | 1043 => {
+            if bytes.contains(&0) || str::from_utf8(bytes).is_err() { return Err(Error::Protocol); }
+            Ok(Field::Text(bytes.to_vec()))
+        }
+        17 => Ok(Field::Bytes(bytes.to_vec())),
+        _ => Ok(Field::Raw(bytes.to_vec())),
+    }
+}
+
+pub(crate) fn row(body: &[u8], columns: &[Column]) -> Result<Vec<Field>, Error> {
+    let mut c = Cursor::new(body);
+    if c.u16()? as usize != columns.len() { return Err(Error::Protocol); }
+    let mut fields = Vec::new();
+    for column in columns {
+        let size = c.u32()?;
+        if size == u32::MAX { fields.push(Field::Null); }
+        else {
+            if size as usize > MAX_FRAME_BYTES { return Err(Error::Limit); }
+            fields.push(field(column.oid, c.take(size as usize)?)?);
+        }
+    }
+    c.finish()?;
+    Ok(fields)
+}
+
+pub(crate) fn command(body: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut c = Cursor::new(body);
+    let name = c.cstring()?.to_vec();
+    c.finish()?;
+    if name.is_empty() { return Err(Error::Protocol); }
+    Ok(name)
+}
+
+#[test]
+fn lengths_and_nulls() {
+    assert_eq!(body_length([0, 0, 0, 4]), Ok(0));
+    assert_eq!(body_length([0, 0, 0, 3]), Err(Error::Protocol));
+    assert_eq!(body_length([255, 255, 255, 255]), Err(Error::Limit));
+    assert_eq!(body_length([0, 16, 0, 0]), Ok(MAX_FRAME_BYTES - 4));
+    let cols = vec![Column { name: b"n".to_vec(), oid: 23 }];
+    assert_eq!(row(&[0, 1, 255, 255, 255, 255], &cols), Ok(vec![Field::Null]));
+    assert_eq!(row(&[0, 1, 0, 0, 0, 4, 255, 255, 255, 255], &cols), Ok(vec![Field::I32(-1)]));
+    assert_eq!(row(&[0, 1, 0, 0, 0, 9], &cols), Err(Error::Protocol));
+    assert_eq!(row(&[0, 1, 255, 255, 255, 255, 0], &cols), Err(Error::Protocol));
+    assert_eq!(row(&[0, 2], &cols), Err(Error::Protocol));
+}
+
+#[test]
+fn error_fields_are_bounded_and_redacted() {
+    assert_eq!(sql_state(b"Msecret database error\0C23505\0\0"), Ok(*b"23505"));
+    assert_eq!(sql_state(b"C23505\0C12345\0\0"), Err(Error::Protocol));
+    assert_eq!(sql_state(b"C23\0\0"), Err(Error::Protocol));
+    assert_eq!(sql_state(b"C23505\0"), Err(Error::Protocol));
+    assert_eq!(authentication(&[0, 0, 0, 0]), Ok(()));
+    assert_eq!(authentication(&[0, 0, 0, 10]), Err(Error::AuthenticationRequired));
+}
+
+#[test]
+fn exact_extended_request() {
+    let bytes = request("SELECT $1", &[Parameter::I32(-7)]).unwrap();
+    let mut c = Cursor::new(&bytes);
+    assert_eq!(c.byte(), Ok(b'P'));
+    let len = c.u32().unwrap() as usize;
+    assert_eq!(c.take(len - 4).unwrap(), b"\0SELECT $1\0\0\x01\0\0\0\x17");
+    assert_eq!(c.byte(), Ok(b'B'));
+    let len = c.u32().unwrap() as usize;
+    assert_eq!(c.take(len - 4).unwrap(), b"\0\0\0\x01\0\x01\0\x01\0\0\0\x04\xff\xff\xff\xf9\0\x01\0\x01");
+    assert_eq!(c.byte(), Ok(b'D'));
+    assert_eq!(c.u32(), Ok(6));
+    assert_eq!(c.take(2).unwrap(), b"P\0");
+    assert_eq!(c.byte(), Ok(b'E'));
+    assert_eq!(c.u32(), Ok(9));
+    assert_eq!(c.take(5).unwrap(), &[0, 0, 0, 4, 1]);
+    assert_eq!(c.byte(), Ok(b'S'));
+    assert_eq!(c.u32(), Ok(4));
+    assert_eq!(c.finish(), Ok(()));
+    assert_eq!(request("SELECT\0", &[]), Err(Error::InvalidInput));
+}

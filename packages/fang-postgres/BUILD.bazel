@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_postgres",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "protocol_test",
+    crate = ":fang_postgres",
+)
+
+rattle_binary(
+    name = "backend_test",
+    root = "tests/backend.rt",
+    srcs = ["tests/backend.rt"],
+    deps = [":fang_postgres", "@rattle//library/std"],
+)

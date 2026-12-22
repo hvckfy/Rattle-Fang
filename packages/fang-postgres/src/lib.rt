@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+
+//! A bounded, synchronous PostgreSQL protocol 3.0 client. The initial transport
+//! is explicitly limited to an isolated local test server with trust authentication.
+
+mod wire;
+mod connection;
+
+pub use crate::connection::{Connection, TransactionStatus};
+pub use crate::wire::{Column, Field, Parameter, QueryResult, Type, MAX_FRAME_BYTES, MAX_RESULT_BYTES, MAX_ROWS};
+
+/// Errors intentionally do not retain SQL, parameter values or server error messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidInput,
+    Limit,
+    AuthenticationRequired,
+    Protocol,
+    Io,
+    Timeout,
+    Database([u8; 5]),
+    Closed,
+    TransactionState,
+}

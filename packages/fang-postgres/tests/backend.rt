@@ -1,0 +1,69 @@
+#![dialect(Rust)]
+
+use fang_postgres::{Connection, Error, Field, Parameter, TransactionStatus, Type};
+use std::time::Duration;
+
+const PORT: u16 = 15432;
+const AUTH_PORT: u16 = 15433;
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn connect() -> Result<Connection, Error> {
+    Connection::connect_loopback_trust(PORT, "fang", "fang", TIMEOUT)
+}
+
+fn main() -> Result<(), Error> {
+    assert!(matches!(Connection::connect_loopback_trust(AUTH_PORT, "fang", "fang", TIMEOUT),
+        Err(Error::AuthenticationRequired)));
+    assert!(matches!(Connection::connect_loopback_trust(PORT, "fang", "missing", TIMEOUT),
+        Err(Error::Database(_))));
+
+    let mut conn = connect()?;
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::Idle));
+    let version = conn.query("SELECT current_setting('server_version_num')::int4", &[])?;
+    assert_eq!(version.rows, vec![vec![Field::I32(170006)]]);
+    let literal = "x'); DROP TABLE t; --";
+    let typed = conn.query(
+        "SELECT $1::int4, $2::int8, $3::bool, $4::text, $5::bytea, $6::text",
+        &[Parameter::I32(-7), Parameter::I64(i64::MAX), Parameter::Bool(true), Parameter::Text(literal),
+          Parameter::Bytes(b"\0\xff"), Parameter::Null(Type::Text)])?;
+    assert_eq!(typed.rows, vec![vec![Field::I32(-7), Field::I64(i64::MAX), Field::Bool(true),
+        Field::Text(literal.as_bytes().to_vec()), Field::Bytes(b"\0\xff".to_vec()), Field::Null]]);
+    assert_eq!(conn.query("SELECT $1::text", &[Parameter::Text("")])?.rows,
+        vec![vec![Field::Text(Vec::new())]]);
+    conn.query("CREATE TEMP TABLE items(n int4)", &[])?;
+    conn.begin()?;
+    conn.query("INSERT INTO items VALUES($1)", &[Parameter::I32(42)])?;
+    assert_eq!(conn.query("SELECT n FROM items", &[])?.rows, vec![vec![Field::I32(42)]]);
+    conn.rollback()?;
+    assert_eq!(conn.query("SELECT count(*) FROM items", &[])?.rows, vec![vec![Field::I64(0)]]);
+    conn.begin()?;
+    conn.query("INSERT INTO items VALUES($1)", &[Parameter::I32(43)])?;
+    conn.commit()?;
+    assert_eq!(conn.query("SELECT n FROM items", &[])?.rows, vec![vec![Field::I32(43)]]);
+
+    assert_eq!(conn.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::Idle));
+    conn.begin()?;
+    assert_eq!(conn.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::Failed));
+    assert_eq!(conn.commit(), Err(Error::TransactionState));
+    conn.rollback()?;
+    assert_eq!(conn.query("SELECT 1::int4", &[])?.rows, vec![vec![Field::I32(1)]]);
+    conn.close()?;
+
+    let mut oversized = connect()?;
+    assert_eq!(oversized.query("SELECT generate_series(1, 1025)", &[]), Err(Error::Limit));
+    assert_eq!(oversized.transaction_status(), None);
+    assert_eq!(oversized.query("SELECT 1", &[]), Err(Error::Closed));
+
+    let mut slow = connect()?;
+    assert_eq!(slow.query_with_timeout("SELECT pg_sleep(2)", &[], Duration::from_millis(100)),
+        Err(Error::Timeout));
+    assert_eq!(slow.transaction_status(), None);
+    let mut terminated = connect()?;
+    assert!(terminated.query("SELECT pg_terminate_backend(pg_backend_pid())", &[]).is_err());
+    assert_eq!(terminated.transaction_status(), None);
+    assert_eq!(connect()?.query("SELECT 2::int4", &[])?.rows, vec![vec![Field::I32(2)]]);
+    println!("PostgreSQL 17.6 protocol integration passed");
+    Ok(())
+}
