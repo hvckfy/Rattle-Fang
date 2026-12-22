@@ -1,0 +1,23 @@
+# Fang PostgreSQL secure transport
+
+This independent optional module adds verified TLS and SCRAM-SHA-256 to [fang-postgres](../fang-postgres/README.md), using the separately reviewed [OpenSSL adapter](../fang-tls-openssl/README.md). PostgreSQL protocol framing, typed queries, connection state and pool remain in native Rattle. Nothing is added to Fang core or to the default PostgreSQL module's dependencies.
+
+## Install from source
+
+This package declares version 0.1.0. It is not a published registry release. Use the checked-out, independently versioned `fang_postgres_secure`, `fang_postgres` and `fang_tls_openssl` modules together (the module file uses explicit local overrides within the repository). The shared adapter documents its pinned OpenSSL setup. Hosted checks use Rattle commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1. A separate application supplies its own module overrides for the same reviewed revisions.
+
+An [executable integration](tests/backend.rt) constructs the configuration, runs typed queries on an authenticated session and reuses a reset pool lease. A CA file and expected peer identity are required, not optional verification switches.
+
+## Security policy
+
+The caller supplies a resolved socket address, expected certificate identity, trusted CA file, database, user and password. There is no plaintext fallback: the driver requires the PostgreSQL SSLRequest acceptance byte, then verifies TLS through the OpenSSL adapter, then requires a complete mutually verified SCRAM-SHA-256 exchange. A trust authentication success in place of SCRAM is rejected. Password bytes are never sent directly or included in errors.
+
+This experimental implementation supports SCRAM-SHA-256 without channel binding, only printable ASCII usernames/passwords (to avoid incomplete SASLprep), server salt length 8–64 bytes, and iterations 4096–200000. SCRAM-SHA-256-PLUS, Unicode SASLprep, client certificates and other authentication mechanisms are not supported. The implementation uses OpenSSL's CSPRNG, SHA-256, HMAC, PBKDF2 and constant-time equality through the reviewed shared adapter; the wire state machine and base64 formatting are native Rattle. It does not claim cryptographic security or end-to-end proofs of OpenSSL. A bounded PBKDF2 call cannot be interrupted mid-call, even though its completion is checked against the startup deadline. Credentials have no Debug representation. Owned password and temporary key buffers are cleansed through OpenSSL on drop, but Rattle cannot guarantee erasure of every stack, heap or register copy; the caller retains responsibility for its own original password buffer.
+
+`Config::new` constructs an owned configuration. `connect` starts one secure session with independent startup and operation timeouts (each 1 nanosecond to 60 seconds). `pool` owns the configuration and builds the same bounded native session pool, which verifies startup for every new connection and resets idle sessions before reusing them. Closed or unhealthy sessions are discarded; no statement is automatically retried. See the core package for query and cancellation limitations.
+
+The proof-enabled build verifies Rattle code subject to the explicitly documented shared adapter's foreign-code assumptions. The hosted checks use the same pinned Rattle toolchain and a disposable PostgreSQL 17.6 service, test the published SCRAM-SHA-256 example from [RFC 7677](https://www.rfc-editor.org/rfc/rfc7677.html), malformed authentication messages, verified TLS with a test CA, wrong identity/CA/password and refusal of a server without TLS. No production-readiness guarantee is made.
+
+Protocol sources: [PostgreSQL SASL authentication](https://www.postgresql.org/docs/17/sasl-authentication.html), [PostgreSQL protocol message formats](https://www.postgresql.org/docs/17/protocol-message-formats.html), [RFC 5802](https://www.rfc-editor.org/rfc/rfc5802.html), [RFC 7677](https://www.rfc-editor.org/rfc/rfc7677.html).
+
+The package is part of the repository's [Apache-2.0 licensed source](../../LICENSE).

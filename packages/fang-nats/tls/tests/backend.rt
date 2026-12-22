@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 fn options(password: &[u8], duration: Duration) -> Options {
-    Options::new(duration).unwrap().with_credentials(Credentials::user_password(b"fang_fixture", password).unwrap())
+    Options::new(duration).unwrap().with_credentials(Credentials::token(password).unwrap())
 }
 
 fn main() {

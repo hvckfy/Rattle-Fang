@@ -138,10 +138,12 @@ pub(crate) fn control(line: &[u8]) -> Result<Control, Error> {
     if equals_op(op, b"INFO") {
         let mut start = op_end;
         while start < line.len() && (line[start] == b' ' || line[start] == b'\t') { start += 1; }
-        if start == line.len() || line[start] != b'{' || line[line.len()-1] != b'}' {
+        let mut end = line.len();
+        while end > start && (line[end-1] == b' ' || line[end-1] == b'\t') { end -= 1; }
+        if start == end || line[start] != b'{' || line[end-1] != b'}' {
             return Err(Error::Protocol);
         }
-        return Ok(Control::Ready(Frame::Info(line[start..].to_vec())));
+        return Ok(Control::Ready(Frame::Info(line[start..end].to_vec())));
     }
     if equals_op(op, b"-ERR") {
         return Ok(Control::Ready(Frame::ServerError));
@@ -280,6 +282,7 @@ pub fn publish_frame(subject: &[u8], reply: Option<&[u8]>, payload: &[u8]) -> Re
 
 #[test]
 fn binary_and_header_frames() {
+    assert!(matches!(decode(b"INFO {\"max_payload\":1024} \r\n"), Ok((Frame::Info(info), _)) if info.as_slice()==b"{\"max_payload\":1024}"));
     let bytes = b"mSg fruit 1 inbox 4\r\n\x00\r\n\xff\r\nPING\r\n";
     let (frame, used) = decode(bytes).unwrap();
     assert!(matches!(frame, Frame::Message(m) if m.payload.as_slice()==b"\x00\r\n\xff" && m.sid==1 && m.reply==Some(b"inbox".to_vec())));

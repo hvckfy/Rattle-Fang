@@ -101,7 +101,7 @@ jobs:
           export FANG_NATS_TEST_WRONG_CA="$keys/wrong.crt"
           docker run --detach --rm --name fang-nats-tls-fixture --memory=256m --pids-limit=64 \
             --volume "$keys/service:/tls:ro" --publish 127.0.0.1:14223:4222 "$IMAGE" \
-            --config /tls/nats.conf --jetstream --user fang_fixture --pass "$password"
+            --config /tls/nats.conf --jetstream --auth "$password"
           for attempt in $(seq 1 30); do
             if timeout 1s bash -c '</dev/tcp/127.0.0.1/14223' 2>/dev/null; then break; fi
             sleep 1
