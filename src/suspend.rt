@@ -36,7 +36,10 @@ fn timer(delay: Duration) -> io::Result<OwnedFd> {
         seconds[0], seconds[1], seconds[2], seconds[3], seconds[4], seconds[5], seconds[6], seconds[7],
         nanos[0], nanos[1], nanos[2], nanos[3], nanos[4], nanos[5], nanos[6], nanos[7],
     ];
-    let mut old = [0u8; 32];
+    let mut old = [
+        0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
     checked(linux::timerfd_settime(descriptor.as_raw_fd() as u32, 0, Some(&value), &mut old))?;
     Ok(descriptor)
 }

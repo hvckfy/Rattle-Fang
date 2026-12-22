@@ -54,5 +54,4 @@ suspend-timer-timerfd_settime-requires-clause-bytes_3 _ = refl
 
 pub suspend-timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
     needs.suspend-timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
-    unfolding native.List.replicate
 suspend-timer-timerfd_settime-requires-clause-buffer_4 _ = refl
