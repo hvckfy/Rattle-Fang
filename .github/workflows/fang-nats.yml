@@ -61,8 +61,13 @@ jobs:
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_nats
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:protocol_test
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fault_integration //:backend_integration //:token_integration
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fault_integration //:backend_integration //:token_integration //:jetstream_integration
           timeout 45s bazel-bin/fault_integration
+      - name: Build independent Fang application consumer
+        working-directory: packages/fang-nats/examples/consumer
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:publish_example
       - name: Exercise Core NATS against pinned service
         working-directory: packages/fang-nats
         env:
@@ -99,6 +104,8 @@ jobs:
               print("Independent fixture INFO verified, trailing spaces:", len(line[:-2])-len(line[:-2].rstrip()))
           PY
           timeout 60s bazel-bin/backend_integration
+          timeout 45s bazel-bin/jetstream_integration
+          timeout 45s examples/consumer/bazel-bin/publish_example
           docker rm -f fang-nats-fixture
           token=$(printf '%s%s' "$password" '\\"')
           echo "::add-mask::$token"

@@ -353,16 +353,17 @@ class WaitingTests(unittest.TestCase):
 
     def test_async_waiting_arms_and_equal_request_counts(self):
         cases = list(waiting_async_cases())
-        self.assertEqual(len(cases), 225)
-        order = [("fang", 64), ("fang", 256), ("fang", 1024), ("gin", None), ("axum", None)]
-        for i in range(0, len(cases), 5):
-            group = cases[i:i + 5]
+        self.assertEqual(len(cases), 300)
+        order = [("fang", 64, False), ("fang", 256, False), ("fang", 1024, False), ("gin", None, False), ("axum", None, False), ("fang", 64, True)]
+        for i in range(0, len(cases), 6):
+            group = cases[i:i + 6]
             rep = group[0][4]
             first = (rep - 1) % len(order)
-            self.assertEqual([(row[0], row[-1].get("workers")) for row in group], order[first:] + order[:first])
+            self.assertEqual([(row[0], row[-1].get("workers"), row[-1].get("deferred", False)) for row in group], order[first:] + order[:first])
             self.assertEqual(len({(row[1:5], row[-1]["wait_ms"], row[-1]["requests"]) for row in group}), 1)
             self.assertEqual(group[0][-1]["requests"], 16384)
             self.assertTrue(all(row[-1]["extended_tail"] for row in group))
+            self.assertTrue(all(row[-1].get("mixed", False) == (row[1] == "mixed") for row in group))
 
     def test_keratine_matrix_matches_backlog_workers_and_rotates(self):
         cases = list(keratine_cases())
@@ -383,6 +384,9 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual(server_command("fang", {"wait_ms": 20, "workers": 256}),
                          ["fang", "--workers=256", "--wait-ms=20"])
         self.assertEqual(server_command("gin", {"wait_ms": 20}), ["gin", "--wait-ms=20"])
+        self.assertEqual(server_command("fang", {"wait_ms": 20, "workers": 64, "deferred": True}),
+                         ["fang", "--workers=64", "--deferred", "--wait-ms=20"])
+        self.assertEqual(server_command("axum", {"wait_ms": 20, "mixed": True}), ["axum", "--wait-ms=20", "--mixed"])
 
 
 class LatencyTests(unittest.TestCase):
