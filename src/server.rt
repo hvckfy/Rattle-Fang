@@ -1200,7 +1200,7 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
     app.get(b"/timer", |_, _| Response::defer_after(Duration::from_millis(20), || Ok(b"timer".to_vec()))).unwrap();
     app.get(b"/health", |_, _| Response::text("ok")).unwrap();
     let router = app.into_router().unwrap();
-    let server = Server::bind("127.0.0.1:0", ServerConfig::default()).unwrap();
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 4).unwrap();
     let address = server.local_addr().unwrap();
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -1223,6 +1223,11 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
         let mut wire = Vec::new();
         timer.read_to_end(&mut wire).unwrap();
         assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n") && wire.ends_with(b"\r\n\r\ntimer"));
+
+        let mut pipelined = connect(address, b"GET /timer HTTP/1.1\r\nHost:x\r\n\r\nGET /health HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n");
+        let mut wire = Vec::new();
+        pipelined.read_to_end(&mut wire).unwrap();
+        assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ntimerHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nok");
 
         let mut expired = connect(address, b"GET /timeout HTTP/1.0\r\n\r\n");
         assert_unanswered(&mut expired);
