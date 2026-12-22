@@ -72,7 +72,7 @@ def main(executable):
                     conn.close()
             server.send_signal(signal.SIGTERM)
             assert server.wait(timeout=15) == 0
-            print("Strike native fixture: correct payloads, keep-alive cap, new TCP, graceful termination")
+            print("Strike UNPROVED external fixture: correct payloads, keep-alive cap, new TCP, graceful termination")
         finally:
             if server.poll() is None:
                 server.kill()

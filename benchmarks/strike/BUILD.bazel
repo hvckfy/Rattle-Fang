@@ -1,8 +1,10 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
 
-# The separate pinned checkout is unmodified. Keep the upstream crate graph
-# while using the same native proof-enabled toolchain as Fang.
+# The separate pinned checkout is unmodified. The maintainer approved an
+# explicitly UNPROVED external Strike-only comparison after the proof check
+# failed. No Fang target is present in this module.
 rattle_library(
+    proved = False,
     const_eval = True,
     name = "strike_crypto",
     root = "upstream/crypto/src/lib.rt",
@@ -11,6 +13,7 @@ rattle_library(
 )
 
 rattle_library(
+    proved = False,
     const_eval = True,
     name = "strike_json",
     root = "upstream/json/src/lib.rt",
@@ -19,6 +22,7 @@ rattle_library(
 )
 
 rattle_library(
+    proved = False,
     const_eval = True,
     name = "strike_pg",
     root = "upstream/postgres/src/lib.rt",
@@ -27,6 +31,7 @@ rattle_library(
 )
 
 rattle_library(
+    proved = False,
     const_eval = True,
     name = "strike",
     root = "upstream/strike/src/lib.rt",
@@ -35,7 +40,9 @@ rattle_library(
 )
 
 rattle_binary(
-    name = "strike_server",
+    name = "strike_server_unproved",
+    proved = False,
+    table_space = 33554432,
     root = "main.rt",
     srcs = ["main.rt"],
     deps = [":strike", "@rattle//library/std"],
