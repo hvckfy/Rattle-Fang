@@ -503,7 +503,9 @@ class FangOnlyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, \
                 patch("run.subprocess.run") as run, \
                 patch("run.subprocess.check_output", return_value="test\n") as output, \
+                patch("run.platform.uname") as uname, \
                 patch.dict("run.os.environ", {"RATTLE_COMMIT": "test"}):
+            uname.return_value._asdict.return_value = {"system": "Linux"}
             binaries = {"fang": Path(temp) / "fang", "client": Path(temp) / "client"}
             result = metadata([0, 1], binaries, Path(temp))
         run.assert_called_once()
