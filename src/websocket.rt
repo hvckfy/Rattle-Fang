@@ -1,0 +1,265 @@
+//! Bounded wire primitives for RFC 6455. These do not upgrade a connection or own a socket.
+
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+pub(super) const FRAME_LIMIT: usize = 65536;
+
+/// A version 13 key is the canonical Base64 encoding of exactly 16 bytes.
+fn valid_key(key: &[u8]) -> bool {
+    if key.len() != 24 || &key[22..] != b"==" { return false; }
+    for byte in &key[..21] {
+        if !ALPHABET.contains(byte) { return false; }
+    }
+    // Encoding one final byte uses only the first two bits of the last sextet.
+    matches!(key[21], b'A' | b'Q' | b'g' | b'w')
+}
+
+fn rotate(value: u32, bits: u32) -> u32 {
+    (value << bits) | (value >> (32 - bits))
+}
+
+fn sha1_block(state: &mut [u32; 5], block: &[u8]) {
+    let mut words = [0u32; 80];
+    for i in 0..16 {
+        let j = i * 4;
+        words[i] = (u32::from(block[j]) << 24) | (u32::from(block[j + 1]) << 16)
+            | (u32::from(block[j + 2]) << 8) | u32::from(block[j + 3]);
+    }
+    for i in 16..80 {
+        words[i] = rotate(words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16], 1);
+    }
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    for i in 0..80 {
+        let (function, constant) = if i < 20 {
+            ((b & c) | (!b & d), 0x5a827999)
+        } else if i < 40 {
+            (b ^ c ^ d, 0x6ed9eba1)
+        } else if i < 60 {
+            ((b & c) | (b & d) | (c & d), 0x8f1bbcdc)
+        } else {
+            (b ^ c ^ d, 0xca62c1d6)
+        };
+        let next = rotate(a, 5).wrapping_add(function).wrapping_add(e)
+            .wrapping_add(constant).wrapping_add(words[i]);
+        e = d;
+        d = c;
+        c = rotate(b, 30);
+        b = a;
+        a = next;
+    }
+    for (i, word) in [a, b, c, d, e].iter().enumerate() {
+        state[i] = state[i].wrapping_add(*word);
+    }
+}
+
+// SHA-1 is required for the fixed WebSocket nonce transform, not authentication.
+// The input always has 60 bytes (24 ASCII key bytes and 36 GUID bytes), so there
+// are exactly two padded blocks. This is deliberately not a public hash API.
+pub(super) fn accept_key(key: &[u8]) -> Option<[u8; 28]> {
+    if !valid_key(key) { return None; }
+    let mut padded = [0u8; 128];
+    for i in 0..24 { padded[i] = key[i]; }
+    for i in 0..36 { padded[24 + i] = GUID[i]; }
+    padded[60] = 0x80;
+    padded[126] = 1;
+    padded[127] = 0xe0; // 60 * 8 = 480 bits.
+    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    sha1_block(&mut state, &padded[..64]);
+    sha1_block(&mut state, &padded[64..]);
+
+    let mut digest = [0u8; 20];
+    for i in 0..5 {
+        for j in 0..4 {
+            digest[i * 4 + j] = ((state[i] >> (24 - 8 * j)) & 0xff) as u8;
+        }
+    }
+    let mut encoded = [b'='; 28];
+    for i in 0..6 {
+        let start = i * 3;
+        let a = usize::from(digest[start]);
+        let b = usize::from(digest[start + 1]);
+        let c = usize::from(digest[start + 2]);
+        encoded[i * 4] = ALPHABET[a >> 2];
+        encoded[i * 4 + 1] = ALPHABET[((a & 3) << 4) | (b >> 4)];
+        encoded[i * 4 + 2] = ALPHABET[((b & 15) << 2) | (c >> 6)];
+        encoded[i * 4 + 3] = ALPHABET[c & 63];
+    }
+    let a = usize::from(digest[18]);
+    let b = usize::from(digest[19]);
+    encoded[24] = ALPHABET[a >> 2];
+    encoded[25] = ALPHABET[((a & 3) << 4) | (b >> 4)];
+    encoded[26] = ALPHABET[(b & 15) << 2];
+    Some(encoded)
+}
+
+#[derive(Debug)]
+pub(super) enum FrameError {
+    Protocol,
+    TooLarge,
+    InvalidUtf8,
+}
+
+pub(super) struct ClientHeader {
+    pub(super) fin: bool,
+    pub(super) opcode: u8,
+    pub(super) length: usize,
+    pub(super) consumed: usize,
+    mask: [u8; 4],
+}
+
+fn valid_opcode(opcode: u8) -> bool {
+    matches!(opcode, 0 | 1 | 2 | 8 | 9 | 10)
+}
+
+fn validate_frame(fin: bool, opcode: u8, length: u64) -> Result<(), FrameError> {
+    if !valid_opcode(opcode) || (opcode >= 8 && (!fin || length > 125)) {
+        return Err(FrameError::Protocol);
+    }
+    if length > FRAME_LIMIT as u64 { return Err(FrameError::TooLarge); }
+    Ok(())
+}
+
+/// Decode just the masked client header. A partial input returns None; a
+/// rejected length never causes a payload allocation. Extensions are not negotiated.
+pub(super) fn client_header(input: &[u8]) -> Result<Option<ClientHeader>, FrameError> {
+    if input.len() < 2 { return Ok(None); }
+    let fin = input[0] & 0x80 != 0;
+    let opcode = input[0] & 0x0f;
+    if input[0] & 0x70 != 0 || input[1] & 0x80 == 0 { return Err(FrameError::Protocol); }
+    let short = input[1] & 0x7f;
+    if !valid_opcode(opcode) || (opcode >= 8 && (!fin || short > 125)) { return Err(FrameError::Protocol); }
+    let count = if short == 126 { 2 } else if short == 127 { 8 } else { 0 };
+    if input.len() < 2 + count { return Ok(None); }
+    let mut length = u64::from(short);
+    if count != 0 {
+        if count == 8 && input[2] & 0x80 != 0 { return Err(FrameError::Protocol); }
+        length = 0;
+        for i in 0..count {
+            length = (length << 8) | u64::from(input[2 + i]);
+        }
+        if (count == 2 && length < 126) || (count == 8 && length < 65536) {
+            return Err(FrameError::Protocol);
+        }
+    }
+    validate_frame(fin, opcode, length)?;
+    let start = 2 + count;
+    if input.len() < start + 4 { return Ok(None); }
+    Ok(Some(ClientHeader { fin, opcode, length: length as usize, consumed: start + 4,
+        mask: [input[start], input[start + 1], input[start + 2], input[start + 3]] }))
+}
+
+impl ClientHeader {
+    /// Apply the mask once to a complete payload of the declared length.
+    pub(super) fn unmask(&self, payload: &mut [u8]) -> Result<(), FrameError> {
+        if payload.len() != self.length { return Err(FrameError::Protocol); }
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= self.mask[i % 4];
+        }
+        Ok(())
+    }
+}
+
+/// Encode an unmasked, minimally sized server header into fixed scratch.
+pub(super) fn server_header(fin: bool, opcode: u8, length: usize) -> Result<([u8; 10], usize), FrameError> {
+    validate_frame(fin, opcode, length as u64)?;
+    let mut bytes = [0u8; 10];
+    bytes[0] = opcode | if fin { 0x80 } else { 0 };
+    if length <= 125 {
+        bytes[1] = length as u8;
+        return Ok((bytes, 2));
+    }
+    if length <= 65535 {
+        bytes[1] = 126;
+        bytes[2] = (length >> 8) as u8;
+        bytes[3] = (length & 0xff) as u8;
+        return Ok((bytes, 4));
+    }
+    bytes[1] = 127;
+    let length = length as u64;
+    for i in 0..8 {
+        bytes[2 + i] = ((length >> (56 - 8 * i)) & 0xff) as u8;
+    }
+    Ok((bytes, 10))
+}
+
+/// Validate a complete close payload, including the optional UTF-8 reason.
+pub(super) fn validate_close(payload: &[u8]) -> Result<(), FrameError> {
+    if payload.is_empty() { return Ok(()); }
+    if payload.len() < 2 || payload.len() > 125 { return Err(FrameError::Protocol); }
+    let code = (u16::from(payload[0]) << 8) | u16::from(payload[1]);
+    if !((code >= 1000 && code <= 1014 && !matches!(code, 1004 | 1005 | 1006))
+        || (code >= 3000 && code <= 4999)) {
+        return Err(FrameError::Protocol);
+    }
+    std::str::from_utf8(&payload[2..]).map_err(|_| FrameError::InvalidUtf8)?;
+    Ok(())
+}
+
+#[test]
+fn rfc_accept_key() {
+    assert_eq!(accept_key(b"dGhlIHNhbXBsZSBub25jZQ==").unwrap(), *b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    assert!(accept_key(b"dGhlIHNhbXBsZSBub25jZR==").is_none());
+    assert!(accept_key(b"dGhlIHNhbXBsZSBub25jZQ=A").is_none());
+    assert!(accept_key(b"dGhlIHNhbXBsZSBub25jZQ").is_none());
+    assert!(accept_key(b"!GhlIHNhbXBsZSBub25jZQ==").is_none());
+    assert!(accept_key(b" dGhlIHNhbXBsZSBub25jZQ==").is_none());
+}
+
+#[test]
+fn masked_hello_and_partial_header() {
+    // RFC 6455 section 5.7 example.
+    let wire = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    for i in 0..6 { assert!(client_header(&wire[..i]).unwrap().is_none()); }
+    let header = client_header(&wire).unwrap().unwrap();
+    assert!(header.fin);
+    assert_eq!(header.opcode, 1);
+    assert_eq!(header.consumed, 6);
+    assert_eq!(header.length, 5);
+    let mut payload = [0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    assert!(header.unmask(&mut payload[..4]).is_err());
+    header.unmask(&mut payload).unwrap();
+    assert_eq!(payload, *b"Hello");
+}
+
+#[test]
+fn rejects_reserved_unmasked_and_nonminimal_frames() {
+    for wire in [[0xc1, 0x80], [0x83, 0x80], [0x81, 0], [0x09, 0x80], [0x89, 0xfe]] {
+        assert!(matches!(client_header(&wire), Err(FrameError::Protocol)));
+    }
+    assert!(matches!(client_header(&[0x82, 0xfe, 0, 125]), Err(FrameError::Protocol)));
+    assert!(matches!(client_header(&[0x82, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff]), Err(FrameError::Protocol)));
+    assert!(matches!(client_header(&[0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0]), Err(FrameError::Protocol)));
+    assert!(matches!(client_header(&[0x82, 0xff, 0, 0, 0, 0, 0, 1, 0, 1]), Err(FrameError::TooLarge)));
+}
+
+#[test]
+fn minimally_encoded_lengths() {
+    for (length, expected) in [(0, 2), (125, 2), (126, 4), (65535, 4), (65536, 10)] {
+        let (bytes, count) = server_header(true, 2, length).unwrap();
+        assert_eq!(count, expected);
+        let mut wire = bytes[..count].to_vec();
+        wire[1] |= 0x80;
+        wire.extend_from_slice(&[0, 0, 0, 0]);
+        let parsed = client_header(&wire).unwrap().unwrap();
+        assert_eq!(parsed.length, length);
+        assert_eq!(parsed.consumed, count + 4);
+    }
+    assert!(server_header(true, 2, FRAME_LIMIT + 1).is_err());
+    assert!(server_header(false, 8, 0).is_err());
+    assert!(server_header(true, 9, 126).is_err());
+}
+
+#[test]
+fn close_payloads() {
+    assert!(validate_close(b"").is_ok());
+    assert!(validate_close(&[3, 232]).is_ok());
+    assert!(validate_close(&[3, 232, b'o', b'k']).is_ok());
+    assert!(validate_close(&[15, 160]).is_ok()); // Application status 4000.
+    assert!(matches!(validate_close(&[3]), Err(FrameError::Protocol)));
+    assert!(matches!(validate_close(&[3, 237]), Err(FrameError::Protocol))); // 1005 is never sent.
+    assert!(matches!(validate_close(&[3, 232, 0xff]), Err(FrameError::InvalidUtf8)));
+}

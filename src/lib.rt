@@ -20,6 +20,7 @@ mod stream;
 #[cfg(test)]
 mod stream_tests;
 mod trusted_proxies;
+mod websocket;
 
 pub use crate::app::App;
 pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
