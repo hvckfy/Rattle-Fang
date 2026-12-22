@@ -26,6 +26,7 @@ mod stream_tests;
 mod text_input;
 mod trusted_proxies;
 mod worker_policy;
+mod websocket;
 
 pub use crate::app::{App, BoundApp};
 pub use crate::body_reader::{BodyError, BodyLimits, BodyReader};
@@ -44,6 +45,7 @@ pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware,
 pub use crate::server::{AdaptiveConfig, ConcurrentConfig, Server, ServerConfig};
 pub use crate::stream::StreamWriter;
 pub use crate::text_input::{TextValue, TextValues};
+pub use crate::websocket::{WebSocketError, WebSocketEvent, WebSocketMessage, WebSocketWriter};
 pub use crate::trusted_proxies::TrustedProxies;
 
 use crate::body_budget::{BodyBudget, Reservation};
@@ -104,8 +106,9 @@ impl Input {
 
 // Bytes in next..end belong to this connection, not necessarily this message.
 fn read_head<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: Instant, routed: bool,
-    config: &ServerConfig, may_read: F) -> Option<(Head, Progress)> {
+    config: &ServerConfig, may_read: F, allow_upgrade: bool) -> Option<(Head, Progress)> {
     let mut head = Head::new(routed);
+    if allow_upgrade { head.enable_upgrade(); }
     loop {
         input.ready(stream, start, config, &may_read)?;
         while input.next < input.end {
@@ -148,7 +151,7 @@ fn read_body<F: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input, start: 
 /// Read one request with its whole body.
 #[cfg(test)]
 fn read_request(stream: &mut TcpStream, input: &mut Input, start: Instant, config: &ServerConfig) -> Option<Progress> {
-    let (head, decision) = read_head(stream, input, start, true, config, || true)?;
+    let (head, decision) = read_head(stream, input, start, true, config, || true, false)?;
     read_body(stream, input, start, config, &mut Reservation::new(None), || true, &head, decision)
 }
 
@@ -202,6 +205,7 @@ fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, peer: Option<SocketA
             Some(Next::Request) => wrote = true,
             Some(Next::Close) => return result,
             Some(Next::StagedClose) => { wrote = true; break; }
+            Some(Next::Upgrade(_, _)) => return None,
             None => { result = None; break; }
         }
     }
@@ -215,13 +219,22 @@ enum Next {
     /// The client sends nothing more, so closing cannot reset the response.
     Close,
     StagedClose,
+    Upgrade(Vec<u8>, websocket::EventHandler),
 }
 
 /// `may_continue` allows another request after this one. `may_dispatch` allows this
 /// one to go on while its bytes arrive.
 fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
-    peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
+    peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
+    exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
+        may_continue, may_dispatch, false)
+}
+
+fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
+    peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
+    budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
+    allow_upgrade: bool) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -232,8 +245,9 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
         }
         start = Instant::try_now().ok()?;
     }
+    let websocket = allow_upgrade && matches!(service, Service::Compiled(router) if router.websocket_enabled());
     let (head, mut decision) = read_head(stream, input, start, !matches!(service, Service::Fixed), config,
-        || may_dispatch())?;
+        || may_dispatch(), websocket)?;
     let limits = match (&decision, service) {
         (Progress::Complete(_, request), Service::Compiled(router)) if head.has_body() => router.body_limits(request),
         _ => None,
@@ -273,12 +287,14 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
             stream::send(stream, &head, is_head, producer, config)?;
             Some(Next::StagedClose)
         }
+        Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
     }
 }
 
 enum Wire {
     Buffered(Vec<u8>, Next),
     Stream(Vec<u8>, bool, protocol::Producer),
+    Upgrade(Vec<u8>, websocket::EventHandler),
 }
 
 fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
@@ -309,7 +325,29 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
                     let (mut response, normal) = match outcome {
                         Outcome::Normal(r) => (r, true), Outcome::Terminal(r) => (r, false),
                     };
-                    if let Some(producer) = response.producer.take() {
+                    if let Some(upgrade) = response.upgrade.take() {
+                        if !request.upgrade || !normal {
+                            return Some(Wire::Buffered(protocol::application_error(version,
+                                ApplicationError::BadRequest, request.method() == b"HEAD")?, Next::StagedClose));
+                        }
+                        let accept = websocket::handshake(request.method(), matches!(version, protocol::Version::V11),
+                            request.body().is_empty(), &request.header_values(b"Connection"), &request.header_values(b"Upgrade"),
+                            &request.header_values(b"Sec-WebSocket-Key"), &request.header_values(b"Sec-WebSocket-Version"),
+                            &request.header_values(b"Origin"), upgrade.origin.as_ref().map(|origin| origin.as_slice()));
+                        let head = match accept {
+                            Ok(key) => protocol::websocket_head(&response, &key),
+                            Err(websocket::HandshakeError::Version) => return Some(Wire::Buffered(
+                                protocol::websocket_wrong_version(), Next::StagedClose)),
+                            Err(error) => {
+                                let error = if matches!(error, websocket::HandshakeError::Origin) {
+                                    ApplicationError::Forbidden
+                                } else { ApplicationError::BadRequest };
+                                return Some(Wire::Buffered(protocol::application_error(version, error, false)?,
+                                    Next::StagedClose));
+                            }
+                        };
+                        return Some(Wire::Upgrade(head, upgrade.handler));
+                    } else if let Some(producer) = response.producer.take() {
                         let is_head = request.method() == b"HEAD";
                         if !is_head && matches!(version, protocol::Version::V10) {
                             protocol::application_error(version, ApplicationError::Internal, false)
@@ -942,7 +980,7 @@ pub mod testing {
         let mut body = BodyReader::memory(&complete);
         match response_wire(decision, &Service::Compiled(router), BODY_LIMIT, &mut body, || false)? {
             Wire::Buffered(wire, _) | Wire::Stream(wire, true, _) => Some(wire),
-            Wire::Stream(_, false, _) => None,
+            Wire::Stream(_, false, _) | Wire::Upgrade(_, _) => None,
         }
     }
 
