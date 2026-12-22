@@ -1,0 +1,42 @@
+#![dialect(Rust)]
+
+use fang_nats::{Client, Credentials, Error, Options};
+use fang_nats_tls::TlsConnector;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn options(password: &[u8], duration: Duration) -> Options {
+    Options::new(duration).unwrap().with_credentials(Credentials::token(password).unwrap())
+}
+
+fn main() {
+    let password = std::env::var_bytes(b"FANG_NATS_TEST_PASSWORD").expect("missing TLS fixture password");
+    let ca = std::env::var("FANG_NATS_TEST_CA").expect("missing CA");
+    let wrong = std::env::var("FANG_NATS_TEST_WRONG_CA").expect("missing wrong CA");
+    let address: SocketAddr = "127.0.0.1:14223".parse().unwrap();
+    let opts = options(password, Duration::from_secs(3));
+    assert!(matches!(TlsConnector::new(address, "nats.integration", wrong.as_str()).unwrap().connect(&opts), Err(Error::Transport)));
+    assert!(matches!(TlsConnector::new(address, "wrong.integration", ca.as_str()).unwrap().connect(&opts), Err(Error::Transport)));
+    assert!(matches!(TlsConnector::new(address, "127.0.0.2", ca.as_str()).unwrap().connect(&opts), Err(Error::Transport)));
+    let dns = TlsConnector::new(address, "nats.integration", ca.as_str()).unwrap();
+    assert!(matches!(dns.connect(&options(b"wrong-fixture-password", Duration::from_secs(3))), Err(Error::Authentication)));
+    assert!(Client::connect(address, &options(password, Duration::from_millis(300))).is_err());
+    let mut publisher = dns.connect(&opts).unwrap();
+    let ip = TlsConnector::new(address, "127.0.0.1", ca.as_str()).unwrap();
+    let mut subscriber = ip.connect(&opts).unwrap();
+    let token = subscriber.subscribe(b"tls.sample", None).unwrap();
+    publisher.publish(b"tls.sample", None, b"\x00\xff").unwrap();
+    publisher.flush().unwrap();
+    let message = subscriber.receive(token).unwrap();
+    assert_eq!(message.payload.as_slice(), b"\x00\xff");
+    subscriber.unsubscribe(token).unwrap();
+    assert!(matches!(publisher.request(b"no.responder", b"_INBOX.fang.tls.1", b"sample"), Err(Error::NoResponders)));
+    let idle = subscriber.subscribe(b"not.sent", None).unwrap();
+    assert!(matches!(subscriber.receive(idle), Err(Error::Timeout)));
+    assert!(!subscriber.is_open());
+    publisher.close();
+    assert!(matches!(publisher.flush(), Err(Error::Closed)));
+    let mut replacement = dns.connect(&opts).unwrap();
+    replacement.flush().unwrap();
+    println!("authenticated TLS-first Core NATS integration passed");
+}

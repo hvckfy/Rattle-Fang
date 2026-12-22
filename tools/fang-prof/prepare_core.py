@@ -11,13 +11,13 @@ import tarfile
 # These spans intentionally overlap; each measures elapsed, not exclusive CPU.
 INJECTIONS = {
     "src/lib.rt": [
-        ("fn fill(&mut self, stream: &mut TcpStream, timeout: Duration) -> Option<()> {",
+        ("fn fill<T: BufferedHttpTransport>(&mut self, stream: &mut T, timeout: Duration) -> Option<()> {",
          "SOCKET_FILL", "0"),
         ("        while input.next < input.end {\n            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {",
          "HEAD_BUFFER", "0"),
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
-        ("        let count = stream.read(&mut request.body[offset..]).ok()?;", "SOCKET_BODY_READ", "0"),
+        ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
         ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
@@ -60,7 +60,8 @@ SPECIAL = {
     "SOCKET_BODY_READ": (
         "        let count = {\n"
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::SOCKET_BODY_READ, request.body.len() - offset);\n"
-        "            stream.read(&mut request.body[offset..]).ok()?\n"
+        "            stream.read_with_timeout(&mut request.body[offset..],\n"
+        "                remaining(start, config.read_timeout, config.idle_timeout)?).ok()?\n"
         "        };"
     ),
     "CONTEXT_PRE": (
