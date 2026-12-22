@@ -62,6 +62,8 @@ gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch> -f matri
 
 Each of the six repetitions visits all 16 cells, runs the servers of a cell back to back, and rotates their order. Every percent change compares a server with the reference in the same repetition; the reference is the first listed commit, or Gin without one. The range of six independent paired changes contains their median with probability `1 - 2 × 0.5^6`, about 97%. A failed sample does not stop the matrix, and the job still fails.
 
+The servers and the clients share a network namespace of their own. In the runner's namespace the kernel tracks each loopback connection until two minutes after it closes. The matrix opens enough connections to fill that table, and the kernel then drops new connections to every server.
+
 `fang-benchmarks-<attempt>` contains `latency-results.json` with throughput, P50, P95, P99, server and client CPU time, server context switches, peak RSS, errors, and the requests that took at least 100 ms or 1 s. The clients wait for each response before they send the next request, so mean latency stays close to the client count divided by throughput: a server that serves waiting connections evenly has a higher P50 and a lower P99 than one that favors a few connections.
 
 ## Workload

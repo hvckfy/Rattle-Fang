@@ -7,10 +7,10 @@ from pathlib import Path
 from unittest.mock import call, patch
 
 from run import (SERVER_TIMEOUT, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
-                 accept_trace, backlog_cases, binary_identity, calibrate_send_q, context_switches, diagnostic_cases,
-                 latency_cases, latency_comparisons, listener_cases, listener_context, main, observe_client, observed,
-                 queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot, trace_overhead,
-                 unavailable, verify_backlog)
+                 accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
+                 diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
+                 observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
+                 trace_overhead, unavailable, verify_backlog)
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -450,6 +450,13 @@ class LatencyTests(unittest.TestCase):
             (task / "status").write_text("voluntary_ctxt_switches:\tunknown\n")
             self.assertIn("reason", context_switches(42, proc))
 
+    def test_connection_tracking_reports_unreadable_counters(self):
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "nf_conntrack_count").write_text("12\n")
+            tracking = connection_tracking(Path(temp))
+        self.assertEqual(tracking["nf_conntrack_count"], observed(12))
+        self.assertIn("reason", tracking["nf_conntrack_max"])
+
     def test_comparison_pairs_repetitions_and_keeps_failures(self):
         rows = [latency_row("base", rep, rps, p99) for rep, rps, p99 in
                 ((1, 1000.0, 10.0), (2, 2000.0, 20.0), (3, 1000.0, 40.0), (5, 1000.0, 1.0))]
@@ -493,6 +500,7 @@ class LatencyTests(unittest.TestCase):
             result = json.loads((Path(temp) / "latency-results.json").read_text())
             text = (Path(temp) / "summary.md").read_text()
         self.assertEqual((status, result["status"], result["reference"]), (1, "failed", revision))
+        self.assertEqual(set(result["metadata"]["connection_tracking"]), {"before", "after"})
         self.assertEqual(seen[:3], ["fang", revision, "gin"])
         self.assertEqual(len(result["samples"]), 288)
         self.assertEqual(len(result["comparisons"]), 48)

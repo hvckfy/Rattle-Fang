@@ -121,6 +121,17 @@ def tcp_snapshot(root=Path("/proc/net")):
     return counters
 
 
+def connection_tracking(root=Path("/proc/sys/net/netfilter")):
+    """Read the tracked connections of this network namespace and the limit above which new ones are dropped."""
+    result = {}
+    for name in ("nf_conntrack_count", "nf_conntrack_max"):
+        try:
+            result[name] = observed(int((root / name).read_text()))
+        except (OSError, ValueError) as error:
+            result[name] = unavailable(str(error))
+    return result
+
+
 def queue_row(text, endpoint):
     rows = [line.split() for line in text.splitlines() if line.strip()]
     if len(rows) != 1:
@@ -988,9 +999,12 @@ def main():
     if args.matrix == "latency":
         report["reference"] = args.revision[0] if args.revision else "gin"
         report["metadata"]["binaries"] = binary_identity(binaries)
+        tracking = report["metadata"]["connection_tracking"] = {"before": connection_tracking()}
 
         def run_latency_sample(framework, workload, clients, mode, repetition, diagnostic):
-            return sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
+            row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
+            tracking["after"] = connection_tracking()
+            return row
 
         return run_matrix_cases(args.matrix, latency_cases(names[:-1]), report, publish, run_latency_sample)
 

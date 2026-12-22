@@ -235,7 +235,17 @@ jobs:
           read -ra revisions <<< "$REVISIONS"
           arguments=(--matrix "$BENCHMARK_MATRIX")
           for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
-          python3 -I benchmarks/run.py "${arguments[@]}" \
+          command=(python3 -I benchmarks/run.py)
+          if [[ "$BENCHMARK_MATRIX" == latency ]]; then
+            # The runner tracks loopback connections for two minutes after they close. This matrix opens
+            # enough to fill that table, and the kernel then drops new connections to every server.
+            sudo ip netns add latency
+            sudo ip -n latency link set lo up
+            command=(sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)"
+              nsenter --net=/run/netns/latency --setuid "$(id -u)" --setgid "$(id -g)"
+              env "PATH=$PATH" "HOME=$HOME" "${command[@]}")
+          fi
+          "${command[@]}" "${arguments[@]}" \
             --bin-dir "$RUNNER_TEMP/benchmark-bin" --output "$RUNNER_TEMP/benchmark-output" \
             2>&1 | tee "$RUNNER_TEMP/benchmark-output/harness.log"
       - name: Exercise the private probe with the proof-enabled server checks
