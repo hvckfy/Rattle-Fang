@@ -1,0 +1,36 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+cc_library(
+    name = "openssl_shim",
+    srcs = ["shim.c"],
+    hdrs = ["tls_policy.h"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"],
+    linkopts = ["-lssl", "-lcrypto", "-pthread"],
+)
+
+rattle_library(
+    name = "fang_tls_openssl",
+    deps = ["@rattle//library/std"],
+    cc_deps = [":openssl_shim"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_binary(
+    name = "tls_probe",
+    root = "tests/probe.rt",
+    srcs = ["tests/probe.rt"],
+    deps = [":fang_tls_openssl", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["fang_tls_openssl::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+cc_test(
+    name = "tls_policy_test",
+    srcs = ["tests/policy_test.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = [":openssl_shim"],
+)

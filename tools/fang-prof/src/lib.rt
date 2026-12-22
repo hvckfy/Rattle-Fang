@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+//! Optional, explicit application-stage counters. No dependency from Fang.
+use std::sync::Mutex;
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub struct Totals {
+    pub calls: usize,
+    pub selected: usize,
+    pub measured: usize,
+    pub missing_clock: usize,
+    pub total_ns: usize,
+    pub max_ns: usize,
+    pub observed_bytes: usize,
+}
+
+/// One fixed stage chosen by application code, not by a request path or header.
+pub struct Meter {
+    totals: Mutex<Totals>,
+}
+
+pub struct Sample {
+    selected: bool,
+    start: Option<Instant>,
+}
+
+impl Meter {
+    pub const fn new() -> Self {
+        Self { totals: Mutex::new(Totals {
+            calls: 0, selected: 0, measured: 0, missing_clock: 0,
+            total_ns: 0, max_ns: 0, observed_bytes: 0,
+        }) }
+    }
+
+    /// Select every sixteenth call, starting with the first.
+    /// No clock reads happen for non-selected calls.
+    pub fn begin(&self) -> Sample {
+        let selected = {
+            let mut totals = self.totals.lock().unwrap();
+            let selected = totals.calls % 16 == 0;
+            totals.calls = totals.calls.saturating_add(1);
+            if selected { totals.selected = totals.selected.saturating_add(1); }
+            selected
+        };
+        Sample { selected, start: if selected { Instant::try_now().ok() } else { None } }
+    }
+
+    /// Record the span before acquiring the aggregate lock.
+    /// Bytes are a caller-supplied logical buffer size, not allocator accounting.
+    pub fn finish(&self, sample: Sample, bytes: usize) {
+        if !sample.selected { return; }
+        let elapsed = match (sample.start, Instant::try_now().ok()) {
+            (Some(start), Some(end)) => end.checked_duration_since(start),
+            _ => None,
+        };
+        let mut totals = self.totals.lock().unwrap();
+        if let Some(duration) = elapsed {
+            let nanos = duration.as_nanos().min(usize::MAX as u128) as usize;
+            totals.measured = totals.measured.saturating_add(1);
+            totals.total_ns = totals.total_ns.saturating_add(nanos);
+            totals.max_ns = totals.max_ns.max(nanos);
+            totals.observed_bytes = totals.observed_bytes.saturating_add(bytes);
+        } else {
+            totals.missing_clock = totals.missing_clock.saturating_add(1);
+        }
+    }
+
+    pub fn totals(&self) -> Totals { *self.totals.lock().unwrap() }
+}
