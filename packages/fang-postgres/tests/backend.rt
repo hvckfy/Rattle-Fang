@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
-use fang_postgres::{Connection, Error, Field, Parameter, Pool, TransactionStatus, Type};
-use std::sync::Arc;
+use fang_postgres::{Connection, Error, Field, LoopbackTransport, Parameter, Pool, SessionPool, TransactionStatus, Type};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,8 +16,8 @@ fn connect() -> Result<Connection, Error> {
 fn pool_test() -> Result<(), Error> {
     let pool = Arc::new(Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?);
     let mut lease = pool.checkout(TIMEOUT)?;
-    let first_pid = lease.connection()?.query("SELECT pg_backend_pid()", &[])?.rows;
-    lease.connection()?.query("CREATE TEMP TABLE pool_private(n int4)", &[])?;
+    let first_pid = lease.query("SELECT pg_backend_pid()", &[])?.rows;
+    lease.query("CREATE TEMP TABLE pool_private(n int4)", &[])?;
     let other = pool.clone();
     let t = thread::spawn(move || {
         let start = Instant::now();
@@ -27,25 +27,39 @@ fn pool_test() -> Result<(), Error> {
     t.join().unwrap();
     lease.release()?;
     let mut again = pool.checkout(TIMEOUT)?;
-    assert_eq!(again.connection()?.query("SELECT pg_backend_pid()", &[])?.rows, first_pid);
-    assert_eq!(again.connection()?.query("SELECT to_regclass('pg_temp.pool_private')::text", &[])?.rows,
+    assert_eq!(again.query("SELECT pg_backend_pid()", &[])?.rows, first_pid);
+    assert_eq!(again.query("SELECT to_regclass('pg_temp.pool_private')::text", &[])?.rows,
         vec![vec![Field::Null]]);
-    again.connection()?.query("CREATE TABLE fang_pool_test(n int4)", &[])?;
-    again.connection()?.begin()?;
-    again.connection()?.query("INSERT INTO fang_pool_test VALUES (1)", &[])?;
+    again.query("CREATE TABLE fang_pool_test(n int4)", &[])?;
+    again.begin()?;
+    again.query("INSERT INTO fang_pool_test VALUES (1)", &[])?;
     // Unreleased lease closes an active transaction. A waiting checkout obtains
     // a new session only after its slot is freed.
     let other = pool.clone();
     let t = thread::spawn(move || -> Result<(), Error> {
         let mut lease = other.checkout(TIMEOUT)?;
-        assert_eq!(lease.connection()?.query("SELECT count(*) FROM fang_pool_test", &[])?.rows,
+        assert_eq!(lease.query("SELECT count(*) FROM fang_pool_test", &[])?.rows,
             vec![vec![Field::I64(0)]]);
-        lease.connection()?.query("DROP TABLE fang_pool_test", &[])?;
+        lease.query("DROP TABLE fang_pool_test", &[])?;
         lease.release()
     });
     thread::sleep(Duration::from_millis(50));
     drop(again);
     t.join().unwrap()?;
+    let mut timed = pool.checkout(TIMEOUT)?;
+    assert_eq!(timed.query_with_timeout("SELECT pg_sleep(2)", &[], Duration::from_millis(100)), Err(Error::Timeout));
+    assert!(timed.release().is_err());
+    let mut fresh = pool.checkout(TIMEOUT)?;
+    assert_eq!(fresh.query("SELECT 1::int4", &[])?.rows, vec![vec![Field::I32(1)]]);
+    fresh.release()?;
+
+    let first = AtomicBool::new(true);
+    let retry = SessionPool::<LoopbackTransport>::with_connector(1, TIMEOUT, move |timeout| {
+        if first.swap(false, Ordering::SeqCst) { return Err(Error::Io); }
+        Connection::connect_loopback_trust(PORT, "fang", "fang", timeout)
+    })?;
+    assert!(matches!(retry.checkout(TIMEOUT), Err(Error::Io)));
+    retry.checkout(TIMEOUT)?.release()?;
     Ok(())
 }
 

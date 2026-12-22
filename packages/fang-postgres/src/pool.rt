@@ -1,4 +1,4 @@
-use crate::{connection::Deadline, wire, Connection, Error, LoopbackTransport, Session, TransactionStatus, Transport};
+use crate::{connection::Deadline, wire, Connection, Error, LoopbackTransport, Parameter, QueryResult, Session, TransactionStatus, Transport};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -64,30 +64,18 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
             if state.live < self.capacity {
                 state.live += 1;
                 drop(state);
-                // Admission is reserved before releasing the mutex. On failure,
-                // the socket (if any) closes before that slot becomes available.
+                // The reservation is released on every failure, including a
+                // connector unwind. Drop the new socket before freeing the slot.
+                let mut reservation = Reservation { pool: self, live: true };
                 let connect_timeout = if remaining < self.operation_timeout { remaining } else { self.operation_timeout };
-                let connected = (self.connector)(connect_timeout);
-                match connected {
-                    Ok(mut conn) => {
-                        if let Err(error) = deadline.remaining() {
-                            drop(conn);
-                            self.remove_slot()?;
-                            return Err(error);
-                        }
-                        if conn.transaction_status() != Some(TransactionStatus::Idle) {
-                            drop(conn);
-                            self.remove_slot()?;
-                            return Err(Error::TransactionState);
-                        }
-                        conn.set_default_timeout(self.operation_timeout);
-                        return Ok(SessionLease { pool: self, connection: Some(conn) });
-                    }
-                    Err(error) => {
-                        self.remove_slot()?;
-                        return Err(error);
-                    }
+                let mut conn = (self.connector)(connect_timeout)?;
+                deadline.remaining()?;
+                if conn.transaction_status() != Some(TransactionStatus::Idle) {
+                    return Err(Error::TransactionState);
                 }
+                conn.set_default_timeout(self.operation_timeout);
+                reservation.live = false;
+                return Ok(SessionLease { pool: self, connection: Some(conn) });
             }
             let (guard, _) = self.room.wait_timeout(state, remaining).map_err(|_| Error::Closed)?;
             state = guard;
@@ -110,6 +98,16 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
     }
 }
 
+struct Reservation<'a, T: Transport + Send + 'static> {
+    pool: &'a SessionPool<T>,
+    live: bool,
+}
+impl<T: Transport + Send + 'static> Drop for Reservation<'_, T> {
+    fn drop(&mut self) {
+        if self.live { let _ = self.pool.remove_slot(); }
+    }
+}
+
 /// Exclusive lease of one PostgreSQL session. Call release to reset and reuse
 /// an idle session. Drop never executes SQL and always closes an unreleased
 /// socket, including any active or failed transaction.
@@ -119,33 +117,36 @@ pub struct SessionLease<'a, T: Transport + Send + 'static> {
 }
 
 impl<T: Transport + Send + 'static> SessionLease<'_, T> {
-    pub fn connection(&mut self) -> Result<&mut Session<T>, Error> {
+    fn connection(&mut self) -> Result<&mut Session<T>, Error> {
         self.connection.as_mut().ok_or(Error::Closed)
     }
+
+    pub fn transaction_status(&self) -> Option<TransactionStatus> {
+        match &self.connection { Some(conn) => conn.transaction_status(), None => None }
+    }
+
+    pub fn query(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<QueryResult, Error> {
+        self.connection()?.query(sql, parameters)
+    }
+
+    pub fn query_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration)
+        -> Result<QueryResult, Error> {
+        self.connection()?.query_with_timeout(sql, parameters, timeout)
+    }
+
+    pub fn begin(&mut self) -> Result<(), Error> { self.connection()?.begin() }
+    pub fn commit(&mut self) -> Result<(), Error> { self.connection()?.commit() }
+    pub fn rollback(&mut self) -> Result<(), Error> { self.connection()?.rollback() }
 
     /// Reset the session with DISCARD ALL before making it available to another
     /// caller. If it is not idle or reset fails, close it and release the slot.
     /// No transaction, temporary table or other session state is deliberately reused.
     pub fn release(mut self) -> Result<(), Error> {
-        let mut conn = self.connection.take().ok_or(Error::Closed)?;
-        let answer = match conn.transaction_status() {
-            Some(TransactionStatus::Idle) => {
-                match conn.query("DISCARD ALL", &[]) {
-                    Ok(_) if conn.transaction_status() == Some(TransactionStatus::Idle) => Ok(()),
-                    Ok(_) => Err(Error::Protocol),
-                    Err(error) => Err(error),
-                }
-            }
-            _ => Err(Error::TransactionState),
-        };
-        match answer {
-            Ok(()) => self.pool.return_idle(conn),
-            Err(error) => {
-                drop(conn);
-                self.pool.remove_slot()?;
-                Err(error)
-            }
-        }
+        if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::TransactionState); }
+        self.connection()?.query("DISCARD ALL", &[])?;
+        if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::Protocol); }
+        let conn = self.connection.take().ok_or(Error::Closed)?;
+        self.pool.return_idle(conn)
     }
 }
 

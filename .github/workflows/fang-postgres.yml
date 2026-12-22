@@ -81,6 +81,11 @@ jobs:
       - name: Run real PostgreSQL integration
         working-directory: packages/fang-postgres
         run: timeout 60 ./bazel-bin/backend_test
+      - name: Build and exercise an independent Fang application
+        working-directory: packages/fang-postgres/tests/fang-consumer
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example
+          timeout 30 ./bazel-bin/app_example
       - name: Remove disposable services
         if: always()
         run: docker rm -f fang-pg-trust fang-pg-auth || true
