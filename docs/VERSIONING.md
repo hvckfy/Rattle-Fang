@@ -1,6 +1,6 @@
 # Versions and compatibility
 
-Fang has no published release, and its API is not stable. This page defines what a Fang version promises, so that the first release and every later one can be judged against the same rules. The [project plan](../PLAN.md#phase-5-examples-guides-and-release) tracks the first release.
+Fang's first release, [v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0), is published and independently reproduced, and its API is not stable. This page defines what a Fang version promises, so that every release can be judged against the same rules. The [project plan](../PLAN.md#phase-5-examples-guides-and-release) records the release gates.
 
 ## Version numbers
 
@@ -11,8 +11,9 @@ Before 1.0:
 - A minor version, such as `0.2.0` after `0.1.x`, may break the public API and documented behavior.
 - A patch version, such as `0.1.1` after `0.1.0`, is meant to fix defects without breaking code that compiled against the previous patch. Its release notes name any exception, such as a security fix.
 - An item can be removed without a deprecation period, so read the release notes of each minor version.
+- A minor version may add variants to public enums, such as `Status` and `ApplicationError`, so an exhaustive `match` can stop compiling. A patch version adds none.
 
-**Planned:** from 1.0, versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). Only a major version may break the public API. A minor version marks an item deprecated before a later major version removes it. This policy takes effect only when the roadmap declares the API stable.
+**Planned:** from 1.0, versions follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). Only a major version may break the public API. A minor version marks an item deprecated before a later major version removes it. Adding a variant to a public enum breaks exhaustive matches, so it needs a major version unless the enum is documented as extensible. An extensible enum's documentation would say so and require a wildcard arm in every `match`; only such an enum could gain variants in a minor version. Fang has no extensible enums yet. This policy takes effect only when the roadmap declares the API stable.
 
 ## Public API
 
@@ -30,8 +31,7 @@ These are not covered, and any version may change them:
 - timing: polling intervals, scheduling, worker hand-offs and throughput or latency;
 - defaults, such as body caps, timeouts, the listen backlog and the number of requests per connection, when an application does not set them;
 - anything not exported from the crate root, including module paths of the source files;
-- `fang::testing`, which stays unstable;
-- new variants of public enums, such as `Status` and `ApplicationError`, so an exhaustive `match` can stop compiling.
+- `fang::testing`, which stays unstable.
 
 ## Toolchain
 
@@ -39,7 +39,7 @@ Each Fang version builds with one exact Rattle revision and one Bazel version. T
 
 ## Release artefacts
 
-A release publishes the source archive and the `SHA256SUMS` manifest that the [source release workflow](../.github/workflows/release.yml) builds and reproduces from the tag. It publishes no compiler, executable or registry module. A project that depends on a release can pin the archive by its SHA-256 digest; there is no package manager for Rattle.
+A release publishes the source archive and the `SHA256SUMS` manifest that the [source release workflow](../.github/workflows/release.yml) builds and reproduces from the tag. It publishes no compiler, executable or registry module. Publication is the maintainer's release gate, defined in [the plan](../PLAN.md#phase-5-examples-guides-and-release): protected tags (verified in #120), a verified candidate on `master` and a reproduced source archive come first. A project that depends on a release can pin the archive by its SHA-256 digest; there is no package manager for Rattle.
 
 ## Upgrading
 
@@ -48,6 +48,6 @@ Pin a release tag or an exact commit, together with the archive digest, and use 
 ## Planned
 
 - The release notes name the exact Rattle revision and Bazel version. Until then, read them from the Rattle baseline at the tagged commit.
-- The release workflow builds and publishes only `v0.1.0`; later versions need it generalized, with a check that the tag matches the version in `MODULE.bazel`.
+- A first publication of a version after `v0.1.0` through the generalized release workflow, which checks the tag against the version in `MODULE.bazel`; tracked in #255.
 - A changelog, with an entry required for each user-visible change.
 - An automated comparison of the public API between two versions.
