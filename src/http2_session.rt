@@ -517,7 +517,7 @@ impl<'a> Session<'a> {
     /// A completion for a reset or previously closed stream is dropped with
     /// its own reservation. Never deliver an obsolete callback result.
     pub(super) fn complete(&mut self, completion: Completion<'a>) -> Result<(), Fatal> {
-        let Completion { id, method, result, reservation } = completion;
+        let Completion { identity, id, method, result, reservation } = completion;
         if identity != self.identity || self.fatal || !self.state.can_publish(id) { return Ok(()); }
         let Some(index) = self.index(id) else { return Ok(()); };
         if !matches!(&self.slots[index].phase, Phase::Running) { return Ok(()); }
