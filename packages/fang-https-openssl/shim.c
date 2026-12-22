@@ -251,6 +251,7 @@ static bool load_key(SSL_CTX *ctx, const uint8_t *bytes, size_t len) {
     if (!bio) return false;
     bool ok = false;
     EVP_PKEY *key = NULL;
+    EVP_PKEY_CTX *check = NULL;
     PKCS8_PRIV_KEY_INFO *info = NULL;
     unsigned char *der = NULL;
     long der_len = 0;
@@ -262,8 +263,11 @@ static bool load_key(SSL_CTX *ctx, const uint8_t *bytes, size_t len) {
     info = d2i_PKCS8_PRIV_KEY_INFO(NULL, &cursor, der_len);
     if (!info || cursor != der + der_len) goto done;
     key = EVP_PKCS82PKEY(info);
-    ok = key && SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
+    if (key) check = EVP_PKEY_CTX_new_from_pkey(NULL, key, NULL);
+    ok = check && EVP_PKEY_pairwise_check(check) == 1 &&
+         SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_check_private_key(ctx) == 1;
 done:
+    EVP_PKEY_CTX_free(check);
     EVP_PKEY_free(key);
     PKCS8_PRIV_KEY_INFO_free(info);
     if (der_len > 0) OPENSSL_clear_free(der, (size_t)der_len);

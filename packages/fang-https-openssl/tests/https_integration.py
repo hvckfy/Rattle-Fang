@@ -10,7 +10,7 @@ import tempfile
 import time
 import warnings
 
-CONNECTIONS = 24
+CONNECTIONS = 25
 
 
 def openssl(*args):
@@ -24,7 +24,7 @@ def credentials(directory):
     wrong = directory / "wrong.pem"
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
             "-subj", "/CN=Fang HTTPS CA", "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", root_key, "-out", root)
+            "-addext", "keyUsage=critical,digitalSignature,keyCertSign,cRLSign", "-keyout", root_key, "-out", root)
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
             "-subj", "/CN=Wrong CA", "-keyout", directory / "wrong.key", "-out", wrong)
     ext = directory / "leaf.ext"
@@ -209,6 +209,8 @@ def exercise(f, first, second, wrong):
     # The live session pins the old context while its handler publishes the new one.
     assert wire.endswith(b"\r\n\r\nreloaded") and cert == first
     assert f.request(GET)[:2] == (HEALTH, second)
+    upgrade = f.request(b"GET /health HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")[0]
+    assert upgrade.startswith(b"HTTP/1.0 400"), upgrade
     wire = f.request(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")[0]
     assert wire.startswith(b"HTTP/") and b" 200 " not in wire
     assert f.request(GET + GET)[0] == HEALTH, "unsupported persistence unexpectedly served a second request"

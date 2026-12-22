@@ -77,3 +77,39 @@ fn buffered_transport_does_not_invoke_streaming_callbacks() {
     let config = ServerConfig { request_body_budget: Some(65536), ..ServerConfig::default() };
     assert!(run(&router, b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n", &config).is_err());
 }
+
+
+struct InvalidCounts {
+    read_bad: bool,
+    write_bad: usize,
+    sent: bool,
+}
+
+impl BufferedHttpTransport for InvalidCounts {
+    fn read_with_timeout(&mut self, data: &mut [u8], _: Duration) -> io::Result<usize> {
+        if self.read_bad { return Ok(data.len() + 1); }
+        if self.sent { return Ok(0); }
+        let request = b"GET /health HTTP/1.1\r\nHost:x\r\n\r\n";
+        data[..request.len()].copy_from_slice(request);
+        self.sent = true;
+        Ok(request.len())
+    }
+    fn write_with_timeout(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+        if self.write_bad == 0 { Ok(0) } else { Ok(data.len() + 1) }
+    }
+}
+
+#[test]
+fn buffered_transport_rejects_invalid_counts_and_upgrade() {
+    let mut app = App::new();
+    app.get(b"/health", |_: &Request, _: &mut RequestValues| Response::text("hello")).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig::default();
+    for (read_bad, write_bad) in [(true, 0), (false, 0), (false, 1)] {
+        let mut transport = InvalidCounts { read_bad, write_bad, sent: false };
+        assert!(serve_buffered_http1(&mut transport, &router, peer, &config).is_err());
+    }
+    assert!(run(&router, b"GET /health HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", &config)
+        .unwrap().starts_with(b"HTTP/1.0 400"));
+}
