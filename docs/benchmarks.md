@@ -89,6 +89,36 @@ The servers and the clients share a network namespace of their own. In the runne
 
 `fang-benchmarks-<attempt>` contains `latency-results.json` with throughput, P50, P95, P99, server and client CPU time, server context switches, peak RSS, errors, and the requests that took at least 100 ms or 1 s. The clients wait for each response before they send the next request, so mean latency stays close to the client count divided by throughput: a server that serves waiting connections evenly has a higher P50 and a lower P99 than one that favors a few connections.
 
+### Baseline
+
+[Run 50932990660](https://github.com/hvckfy/Rattle-Fang/actions/runs/50932990660) passed all 288 samples with zero errors on `ubuntu-24.04` image `20261129.29.1` with an Intel Xeon 6975P-C. It measured Fang commit [`c41e79bbd6dd674c1f5f5c2318f8025a41c1af80`](https://github.com/hvckfy/Rattle-Fang/commit/c41e79bbd6dd674c1f5f5c2318f8025a41c1af80) with the default listen backlog of 128. Values are medians of six samples, written as Fang / Gin. The last column is a total over the six samples.
+
+| Payload | Mode | Clients | Req/s | P50 ms | P95 ms | P99 ms | Server CPU µs/request | Requests ≥1 s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plaintext | Keep-alive | 16 | 173,730 / 117,627 | 0.04 / 0.11 | 0.35 / 0.31 | 0.79 / 0.63 | 9.6 / 17.0 | 0 / 0 |
+| Static JSON | Keep-alive | 16 | 180,239 / 116,631 | 0.03 / 0.11 | 0.35 / 0.31 | 0.77 / 0.63 | 9.5 / 17.4 | 0 / 0 |
+| Plaintext | Keep-alive | 64 | 172,398 / 127,992 | 0.06 / 0.40 | 1.81 / 1.34 | 3.66 / 2.05 | 10.5 / 16.1 | 0 / 0 |
+| Static JSON | Keep-alive | 64 | 174,585 / 126,120 | 0.07 / 0.40 | 1.81 / 1.36 | 3.67 / 2.04 | 10.2 / 16.6 | 0 / 0 |
+| Plaintext | Keep-alive | 256 | 179,946 / 127,988 | 0.06 / 1.46 | 15.28 / 5.25 | 19.18 / 7.29 | 8.9 / 16.3 | 0 / 0 |
+| Static JSON | Keep-alive | 256 | 175,860 / 126,253 | 0.06 / 1.44 | 15.23 / 5.21 | 18.48 / 7.41 | 9.1 / 16.6 | 23 / 0 |
+| Plaintext | Keep-alive | 1,024 | 170,494 / 133,276 | 0.05 / 5.57 | 67.78 / 17.15 | 86.07 / 27.06 | 8.6 / 15.4 | 3 / 0 |
+| Static JSON | Keep-alive | 1,024 | 172,282 / 131,537 | 0.07 / 5.71 | 69.75 / 17.34 | 85.23 / 26.07 | 8.9 / 15.7 | 9 / 0 |
+| Plaintext | New TCP | 16 | 45,899 / 44,176 | 0.27 / 0.30 | 0.78 / 0.73 | 1.65 / 1.28 | 32.9 / 36.8 | 0 / 0 |
+| Static JSON | New TCP | 16 | 46,050 / 43,585 | 0.27 / 0.31 | 0.75 / 0.75 | 1.59 / 1.28 | 32.5 / 38.0 | 0 / 0 |
+| Plaintext | New TCP | 64 | 50,021 / 46,566 | 1.02 / 1.15 | 3.10 / 3.16 | 4.65 / 4.36 | 28.5 / 35.0 | 0 / 0 |
+| Static JSON | New TCP | 64 | 49,729 / 46,304 | 1.01 / 1.16 | 3.08 / 3.17 | 4.72 / 4.37 | 28.7 / 35.2 | 0 / 0 |
+| Plaintext | New TCP | 256 | 39,573 / 44,882 | 2.19 / 4.81 | 5.03 / 13.43 | 7.50 / 18.02 | 24.2 / 35.6 | 755 / 0 |
+| Static JSON | New TCP | 256 | 39,140 / 44,436 | 2.10 / 4.86 | 4.84 / 13.51 | 7.48 / 18.27 | 24.3 / 36.2 | 761 / 0 |
+| Plaintext | New TCP | 1,024 | 21,519 / 47,384 | 8.89 / 18.40 | 17.31 / 46.05 | 1,040.56 / 61.30 | 22.7 / 33.4 | 6,486 / 0 |
+| Static JSON | New TCP | 1,024 | 20,751 / 46,799 | 7.01 / 18.74 | 14.13 / 43.37 | 1,036.48 / 58.61 | 23.3 / 34.3 | 7,205 / 0 |
+
+The run also measured a second, byte-identical copy of the Fang build. The median paired change between the copies is at most 7.4% for P99 and 5.6% for throughput. New TCP with 1,024 clients is the exception: there, the P99 of single samples ranges from 28 to 1,249 ms.
+
+Two causes explain the highest P99 values:
+
+- **Keep-alive with more clients than workers:** a worker stays with one connection for all of its 16 requests. The last connections in the queue wait for `clients / 64 - 1` turns of 64 × 16 requests. At the measured throughput, that is 17 ms with 256 clients and 90 ms with 1,024.
+- **New TCP with 256 or more clients:** the listen queue overflows, the kernel drops the SYN, and the client sends it again after one second. In 53 of the 57 Fang samples with requests of 1 s or more, their number equals the number of SYN retransmits. In the other 4, some requests needed more than one retry. Gin has no such request and no SYN retransmit.
+
 ## Workload
 
 - Both [Fang](../benchmarks/fang_server.rt) and [Gin](../benchmarks/gin/main.go) register the two endpoints below with no middleware or access logging. Each request is bodyless HTTP/1.1 and expects `200`, without compression or TLS.
