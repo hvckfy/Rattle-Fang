@@ -1,21 +1,31 @@
-use crate::{ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ReferrerPolicy, Request, RequestError,
+use crate::{ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ErrorHandlers, ReferrerPolicy, Request, RequestError,
     RequestValues, Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig, TrustedProxies};
 use std::io;
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::AtomicBool;
 
 const REQUESTS_PER_CONNECTION: usize = 100;
 
-/// Owned setup for a compiled router. Registration errors leave earlier routes intact.
+/// Owned setup for a compiled router and its server. Registration errors leave earlier routes intact.
 pub struct App {
     builder: RouterBuilder,
+    config: ServerConfig,
+    requests: usize,
+}
+
+/// An application whose listener is open but not served yet.
+pub struct BoundApp {
+    router: Router,
+    server: Server,
 }
 
 fn invalid_route(reason: RequestError) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, reason) }
 
 impl App {
     /// Start with no routes, middleware, or open listener.
-    pub fn new() -> Self { Self { builder: RouterBuilder::new(&[]) } }
+    pub fn new() -> Self {
+        Self { builder: RouterBuilder::new(&[]), config: ServerConfig::default(), requests: REQUESTS_PER_CONNECTION }
+    }
 
     /// Register an explicit, case-sensitive method and compiled path pattern.
     pub fn route<F>(&mut self, method: &[u8], pattern: &[u8], handler: F) -> io::Result<()>
@@ -107,23 +117,52 @@ impl App {
     /// Replace the proxies whose X-Forwarded-For is believed; see `RouterBuilder::trust_proxies`.
     pub fn trust_proxies(&mut self, policy: TrustedProxies) { self.builder.trust_proxies(policy); }
 
+    /// Replace the policies for route misses and callback errors; see `RouterBuilder::set_error_handlers`.
+    pub fn set_error_handlers(&mut self, policies: ErrorHandlers) { self.builder.set_error_handlers(policies); }
+
+    /// Replace the limits and timeouts of the server. `bind` and the run methods validate them.
+    pub fn configure(&mut self, config: ServerConfig) { self.config = config; }
+
+    /// Serve at most this many requests per connection, 1..=100 (default 100). One closes every
+    /// connection after its response. `bind` and the run methods reject other values.
+    pub fn set_requests_per_connection(&mut self, requests: usize) { self.requests = requests; }
+
     /// Compile without binding; use the result with a separately configured Server.
+    /// The server options of this application are dropped.
     pub fn into_router(self) -> io::Result<Router> { self.builder.build().map_err(invalid_route) }
 
     /// Block serving on IPv4 loopback, port 8080.
     pub fn run(self) -> io::Result<()> { self.run_on("127.0.0.1:8080") }
 
-    /// Compile before binding, then serve serially with bounded keep-alive.
-    pub fn run_on<A: ToSocketAddrs>(self, address: A) -> io::Result<()> {
-        let router = self.into_router()?;
-        let server = Server::bind_with_keep_alive(address, ServerConfig::default(), REQUESTS_PER_CONNECTION)?;
-        server.run_with_router(&router, &AtomicBool::new(false))
+    /// Compile the routes, validate the server options, then open the listener without serving it.
+    pub fn bind<A: ToSocketAddrs>(self, address: A) -> io::Result<BoundApp> {
+        let App { builder, config, requests } = self;
+        let router = builder.build().map_err(invalid_route)?;
+        let server = if requests == 1 { Server::bind(address, config)? }
+            else { Server::bind_with_keep_alive(address, config, requests)? };
+        Ok(BoundApp { router, server })
     }
 
-    /// Compile and bind as in `run_on`, then serve on bounded workers until stop or error.
+    /// Bind, then serve serially until an error.
+    pub fn run_on<A: ToSocketAddrs>(self, address: A) -> io::Result<()> {
+        self.bind(address)?.run(&AtomicBool::new(false))
+    }
+
+    /// Bind, then serve on bounded workers until stop or error.
     pub fn run_concurrent_on<A: ToSocketAddrs>(self, address: A, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
-        let router = self.into_router()?;
-        let server = Server::bind_with_keep_alive(address, ServerConfig::default(), REQUESTS_PER_CONNECTION)?;
-        server.run_concurrent(&router, stop, limits)
+        self.bind(address)?.run_concurrent(stop, limits)
+    }
+}
+
+impl BoundApp {
+    /// The address of the listener, with the port that the system chose for port zero.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> { self.server.local_addr() }
+
+    /// Serve one connection at a time until `stop` or an error; see `Server::run`.
+    pub fn run(self, stop: &AtomicBool) -> io::Result<()> { self.server.run_with_router(&self.router, stop) }
+
+    /// Serve on bounded workers until `stop` or an error; see `Server::run_concurrent`.
+    pub fn run_concurrent(self, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
+        self.server.run_concurrent(&self.router, stop, limits)
     }
 }
