@@ -35,7 +35,7 @@ Handler duration includes synchronous waiting in that operation, and buffer size
 
 ## Isolated core instrumentation
 
-For investigation of core request stages, [prepare_core.py](prepare_core.py) materializes a fresh copy from the exact Git checkout and injects fixed spans at checked source anchors. The source checkout is not modified and the ordinary Fang target does not contain these calls or counters. The generated copy must build with the same compiler and proofs; a missing or ambiguous anchor fails preparation rather than silently skipping a stage. Hosted CI executes root protocol and loopback tests on this copy before building the instrumented fixture.
+For investigation of core request stages, [prepare_core.py](prepare_core.py) materializes a fresh copy from the exact Git checkout and injects fixed spans at checked source anchors. The source checkout is not modified and the ordinary Fang target does not contain these calls or counters. The generated copy requests dependency codegen interfaces for static counter initialization (`const_eval = True`) and must build with the same compiler and proofs; a missing or ambiguous anchor fails preparation rather than silently skipping a stage. Hosted CI executes root protocol and loopback tests on this copy before building the instrumented fixture.
 
 The spans measure elapsed duration for every sixteenth call to each fixed operation:
 

@@ -98,6 +98,13 @@ def transform(root):
             stages.append("HANDLER")
         source.write_text(text)
 
+    # Static meters evaluate Mutex::new from the pinned standard library.
+    # This requests dependency codegen interfaces for constant evaluation only.
+    # The ordinary BUILD and all proof checks stay unchanged.
+    build = root / "BUILD.bazel"
+    build.write_text(replace_once(build.read_text(), '    name = "fang",\n',
+                                  '    name = "fang",\n    const_eval = True,\n'))
+
     # Reuse the canonical meter implementation in the isolated Fang module.
     meter_source = (root / "tools/fang-prof/src/lib.rt").read_text()
     meter_source = replace_once(meter_source, "#![dialect(Rust)]\n\n", "")
