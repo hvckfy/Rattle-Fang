@@ -1,6 +1,13 @@
 //! Byte-only HTTP/2 framing (RFC 9113 sections 3, 4 and 6).
 //! This internal codec does not own I/O, negotiate a protocol, decode HPACK,
 //! or implement stream state or flow control.
+//!
+//! The root proof-enabled Rattle build checks this Rust-dialect module's
+//! compiler-generated safety obligations. There are no new axioms or bespoke
+//! theorems claiming RFC conformance, absence of every panic, or a full
+//! lifecycle resource bound. The byte behavior, bounds and error scopes below
+//! are exercised by deterministic unit fixtures; socket and flow-control
+//! integration must be verified separately.
 
 pub(super) const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub(super) const HEADER_BYTES: usize = 9;
@@ -151,6 +158,7 @@ pub(super) struct Header {
 
 impl Header {
     pub(super) fn length(&self) -> usize { self.length }
+    pub(super) fn wire_length(&self) -> usize { HEADER_BYTES + self.length }
     pub(super) fn kind(&self) -> Kind { self.kind }
     pub(super) fn stream(&self) -> u32 { self.stream }
     pub(super) fn ends_stream(&self) -> bool {
@@ -179,9 +187,19 @@ fn word(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
-/// Only interpret the fixed header. Reserved stream-ID bit and all undefined
-/// flags are ignored on reception (including on unknown extension types).
-fn raw_header(input: &[u8]) -> Option<Header> {
+/// Interpret only the fixed header, without validating length, flags, stream
+/// legality, sender role or continuation state. Reserved stream-ID bit and
+/// undefined flags are ignored on reception. Use FieldBlock::header for
+/// admission; never allocate using this unvalidated length.
+///
+/// After a stream-scoped error, the caller can use this raw metadata to skip
+/// exactly the header and declared payload with bounded scratch reads. The
+/// caller must account for the entire DATA payload against connection-level
+/// receive credit even when discarding an invalid stream frame (RFC 9113
+/// section 6.9). This includes padding. Do not recover the stream's credit.
+/// If bounded draining/accounting is impossible, close the connection rather
+/// than interpreting payload bytes as the next frame or over-reserving memory.
+pub(super) fn raw_header(input: &[u8]) -> Option<Header> {
     if input.len() < HEADER_BYTES { return None; }
     let kind = Kind::from_wire(input[3]);
     Some(Header {
@@ -340,7 +358,7 @@ pub(super) struct Frame<'a> {
 }
 
 fn complete<'a>(head: Header, input: &'a [u8], sender: Peer) -> Result<Option<Frame<'a>>, FrameError> {
-    let end = HEADER_BYTES + head.length;
+    let end = head.wire_length();
     if input.len() < end { return Ok(None); }
     let payload = payload(head, &input[HEADER_BYTES..end], sender)?;
     Ok(Some(Frame { header: head, payload, consumed: end }))
@@ -378,7 +396,9 @@ impl FieldBlock {
 
     /// None consumes no input and changes no state; retain the complete partial
     /// frame, including its header. A successful call consumes exactly one frame,
-    /// leaving any following bytes for the next call.
+    /// leaving any following bytes for the next call. Errors consume no input;
+    /// stream-local errors require caller discard/accounting via raw_header or
+    /// connection termination.
     pub(super) fn decode<'a>(&mut self, input: &'a [u8], limit: FrameLimit, sender: Peer) -> Result<Option<Frame<'a>>, FrameError> {
         let Some(head) = self.header(input, limit, sender)? else { return Ok(None); };
         let Some(frame) = complete(head, input, sender)? else { return Ok(None); };
@@ -718,4 +738,38 @@ fn outbound_frames_match_independent_wire_bytes() {
     assert_eq!(encode(Kind::Unknown(99), 0, 0, &[], FrameLimit::initial(), Peer::Client, &mut output),
         Err(EncodeError::InvalidFrame));
     assert_eq!(output, [0xa5; 9]);
+}
+
+#[test]
+fn stream_error_preserves_exact_discard_boundary_and_data_accounting_metadata() {
+    let mut block = FieldBlock::new();
+    let wire = [0,0,4,2,0,0,0,0,3, 0,0,0,0, 0,0,8,6,0,0,0,0,0, 0,1,2,3,4,5,6,7];
+    // The malformed PRIORITY length is known at the header, before payload.
+    assert!(matches!(block.header(&wire[..HEADER_BYTES], FrameLimit::initial(), Peer::Client),
+        Err(FrameError { scope: Scope::Stream(3), code: ErrorCode::FrameSize })));
+    let late = raw_header(&wire[..HEADER_BYTES]).unwrap();
+    assert_eq!(late.kind(), Kind::Priority);
+    assert_eq!(late.stream(), 3);
+    assert_eq!(late.length(), 4);
+    assert_eq!(late.wire_length(), 13);
+    let next = all_splits(&mut block, &wire[late.wire_length()..], Peer::Client);
+    assert!(matches!(next.payload, Payload::Ping { ack: false, .. }));
+
+    let wire = [0,0,4,8,0,0,0,0,3, 0,0,0,0, 0,0,0,4,1,0,0,0,0];
+    assert!(matches!(block.decode(&wire, FrameLimit::initial(), Peer::Client),
+        Err(FrameError { scope: Scope::Stream(3), code: ErrorCode::Protocol })));
+    let late = raw_header(&wire).unwrap();
+    assert_eq!(late.wire_length(), 13);
+    let next = all_splits(&mut block, &wire[late.wire_length()..], Peer::Client);
+    assert!(matches!(next.payload, Payload::Settings { ack: true, .. }));
+
+    // Oversized padded DATA is rejected before receiving its payload. The raw
+    // declared length includes padding and is the connection credit charge.
+    let wire = [0,64,1,0,8,0,0,0,3];
+    assert!(matches!(block.header(&wire, FrameLimit::initial(), Peer::Client),
+        Err(FrameError { scope: Scope::Stream(3), code: ErrorCode::FrameSize })));
+    let late = raw_header(&wire).unwrap();
+    assert_eq!(late.kind(), Kind::Data);
+    assert_eq!(late.length(), DEFAULT_FRAME_LIMIT + 1);
+    assert_eq!(late.wire_length(), HEADER_BYTES + DEFAULT_FRAME_LIMIT + 1);
 }
