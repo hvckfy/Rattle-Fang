@@ -1,0 +1,472 @@
+#![dialect(Rust)]
+
+//! Pure bounded gRPC unary wire helpers; no HTTP transport or I/O.
+
+pub const MAX_MESSAGE_BYTES: usize = 65_531;
+pub const PREFIX_BYTES: usize = 5;
+pub const MAX_HEADER_BYTES: usize = 8192;
+pub const MAX_METADATA_ENTRIES: usize = 64;
+pub const MAX_METHOD_PATH: usize = 1024;
+pub const MAX_STATUS_MESSAGE_BYTES: usize = 1024;
+pub const ACCEPT_ENCODING: &str = "identity";
+
+/// The standard gRPC status codes. Display strings do not contain user input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Ok, Cancelled, Unknown, InvalidArgument, DeadlineExceeded, NotFound,
+    AlreadyExists, PermissionDenied, ResourceExhausted, FailedPrecondition,
+    Aborted, OutOfRange, Unimplemented, Internal, Unavailable, DataLoss,
+    Unauthenticated,
+}
+
+impl Status {
+    pub fn header(self) -> &'static str {
+        match self {
+            Self::Ok => "0", Self::Cancelled => "1", Self::Unknown => "2",
+            Self::InvalidArgument => "3", Self::DeadlineExceeded => "4",
+            Self::NotFound => "5", Self::AlreadyExists => "6",
+            Self::PermissionDenied => "7", Self::ResourceExhausted => "8",
+            Self::FailedPrecondition => "9", Self::Aborted => "10",
+            Self::OutOfRange => "11", Self::Unimplemented => "12",
+            Self::Internal => "13", Self::Unavailable => "14",
+            Self::DataLoss => "15", Self::Unauthenticated => "16",
+        }
+    }
+}
+
+/// Trailer values, not HTTP/2 frames. No diagnostic details leave by default.
+pub struct StatusTrailers {
+    status: &'static str,
+    message: Option<String>,
+}
+
+impl StatusTrailers {
+    pub fn new(status: Status) -> Self {
+        Self { status: status.header(), message: None }
+    }
+
+    pub fn status(&self) -> &'static str { self.status }
+    pub fn message(&self) -> Option<&str> {
+        match &self.message { Some(message) => Some(message.as_str()), None => None }
+    }
+
+    /// The caller explicitly supplies a public application message. Internal
+    /// and unknown failures always remain redacted; overlong messages fail
+    /// rather than being split mid-character. Use new() as a safe fallback.
+    pub fn with_public_message(status: Status, message: &str) -> Result<Self, Status> {
+        if status == Status::Internal || status == Status::Unknown || message.is_empty() {
+            return Ok(Self::new(status));
+        }
+        Ok(Self { status: status.header(), message: Some(encode_public_message(message)?) })
+    }
+}
+
+/// Percent-encode UTF-8 bytes for grpc-message, excluding '%' and non-printable
+/// bytes. Uppercase hexadecimal is used. At most 3 * MAX_STATUS_MESSAGE_BYTES.
+pub fn encode_public_message(message: &str) -> Result<String, Status> {
+    if message.len() > MAX_STATUS_MESSAGE_BYTES { return Err(Status::ResourceExhausted); }
+    let hex = b"0123456789ABCDEF";
+    let mut result = String::new();
+    for byte in message.as_bytes() {
+        let b = *byte;
+        if b >= 32 && b <= 126 && b != b'%' { result.push(b as char); }
+        else {
+            result.push('%');
+            result.push(hex[(b >> 4) as usize] as char);
+            result.push(hex[(b & 15) as usize] as char);
+        }
+    }
+    Ok(result)
+}
+
+/// Decode exactly one complete, uncompressed gRPC request from the aggregate
+/// body received at END_STREAM. No assumption about DATA frame boundaries.
+pub fn decode_unary<'a>(input: &'a [u8], encoding: Option<&str>) -> Result<&'a [u8], Status> {
+    if input.is_empty() { return Err(Status::Unimplemented); }
+    if input.len() > MAX_MESSAGE_BYTES + PREFIX_BYTES { return Err(Status::ResourceExhausted); }
+    if input.len() < PREFIX_BYTES { return Err(Status::Internal); }
+    let (prefix, body) = input.split_at(PREFIX_BYTES);
+    let [flag, a, b, c, d] = prefix else { return Err(Status::Internal); };
+    if *flag > 1 { return Err(Status::Internal); }
+    let length = u32::from_be_bytes([*a, *b, *c, *d]);
+    if length > MAX_MESSAGE_BYTES as u32 { return Err(Status::ResourceExhausted); }
+    let count = length as usize;
+    if body.len() < count { return Err(Status::Internal); }
+    if body.len() != count { return Err(Status::Unimplemented); }
+    if *flag == 1 {
+        return match encoding {
+            None | Some("identity") | Some("") => Err(Status::Internal),
+            Some(_) => Err(Status::Unimplemented),
+        };
+    }
+    Ok(body)
+}
+
+/// Produce exactly one uncompressed response message, including empty messages.
+pub fn encode_unary(payload: &[u8]) -> Result<Vec<u8>, Status> {
+    if payload.len() > MAX_MESSAGE_BYTES { return Err(Status::ResourceExhausted); }
+    let mut body = Vec::with_capacity(PREFIX_BYTES + payload.len());
+    body.push(0);
+    body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    body.extend_from_slice(payload);
+    Ok(body)
+}
+
+/// Parse 1-8 decimal digits and one gRPC unit. Omitted timeout uses the
+/// caller-supplied server limit. A valid zero is immediately expired. Return
+/// a relative nanosecond budget, not an absolute clock reading.
+pub fn timeout_ns(value: Option<&str>, server_cap_ns: u64) -> Result<u64, Status> {
+    let Some(value) = value else { return Ok(server_cap_ns); };
+    let bytes = value.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 9 { return Err(Status::InvalidArgument); }
+    let (digits, suffix) = bytes.split_at(bytes.len() - 1);
+    let unit = match suffix {
+        [b'H'] => 3_600_000_000_000u64, [b'M'] => 60_000_000_000,
+        [b'S'] => 1_000_000_000, [b'm'] => 1_000_000,
+        [b'u'] => 1_000, [b'n'] => 1,
+        _ => return Err(Status::InvalidArgument),
+    };
+    let mut count = 0u64;
+    for digit in digits {
+        if *digit < b'0' || *digit > b'9' { return Err(Status::InvalidArgument); }
+        // At most eight ASCII digits were admitted above.
+        count = count * 10 + u64::from(*digit - b'0');
+    }
+    if count > server_cap_ns / unit { Ok(server_cap_ns) }
+    else { Ok(count * unit) }
+}
+
+/// The bounded protobuf pilot deliberately rejects custom formats, parameters,
+/// JSON and grpc-web. HTTP layer returns 415 for an unsupported media type.
+pub fn is_protobuf_content_type(value: &str) -> bool {
+    value == "application/grpc" || value == "application/grpc+proto"
+}
+
+fn identifier(value: &str) -> bool {
+    if value.is_empty() { return false; }
+    let mut first = true;
+    for byte in value.as_bytes() {
+        let b = *byte;
+        let alpha = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_';
+        if !alpha && (first || b < b'0' || b > b'9') { return false; }
+        first = false;
+    }
+    true
+}
+
+/// Accept protobuf IDL method paths, including a service without a package.
+/// The caller compares the original path byte-for-byte, never lowercases it.
+pub fn valid_method_path(path: &str) -> bool {
+    if path.len() > MAX_METHOD_PATH { return false; }
+    let Some(rest) = path.strip_prefix("/") else { return false; };
+    let mut parts = rest.split('/');
+    let Some(service) = parts.next() else { return false; };
+    let Some(method) = parts.next() else { return false; };
+    if parts.next().is_some() || !identifier(method) { return false; }
+    for component in service.split('.') {
+        if !identifier(component) { return false; }
+    }
+    true
+}
+
+const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+fn sextet(b: u8) -> Option<u8> {
+    if b >= b'A' && b <= b'Z' { Some(b - b'A') }
+    else if b >= b'a' && b <= b'z' { Some(b - b'a' + 26) }
+    else if b >= b'0' && b <= b'9' { Some(b - b'0' + 52) }
+    else if b == b'+' { Some(62) }
+    else if b == b'/' { Some(63) }
+    else { None }
+}
+
+/// Decode canonical standard RFC 4648 Base64 with or without terminal padding.
+/// A comma-joined wire field must be split by the metadata collector first.
+pub fn decode_binary(value: &[u8]) -> Result<Vec<u8>, Status> {
+    if value.len() > MAX_HEADER_BYTES { return Err(Status::ResourceExhausted); }
+    let mut end = value.len();
+    while end > 0 && value[end - 1] == b'=' { end -= 1; }
+    let padding = value.len() - end;
+    let remainder = end % 4;
+    if padding > 2 || remainder == 1 ||
+        (padding != 0 && (value.len() % 4 != 0 ||
+            (padding == 1 && remainder != 3) || (padding == 2 && remainder != 2))) {
+        return Err(Status::InvalidArgument);
+    }
+    let mut result = Vec::with_capacity(end / 4 * 3 + remainder);
+    let mut carry = 0u32;
+    let mut bits = 0u32;
+    for b in &value[..end] {
+        let Some(n) = sextet(*b) else { return Err(Status::InvalidArgument); };
+        carry = (carry << 6) | u32::from(n);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            result.push((carry >> bits) as u8);
+            carry &= (1u32 << bits) - 1;
+        }
+    }
+    // Canonical pad bits must be zero, even when '=' padding was omitted.
+    if carry != 0 { return Err(Status::InvalidArgument); }
+    Ok(result)
+}
+
+/// Emit canonical unpadded standard Base64 within the wire metadata ceiling.
+pub fn encode_binary(value: &[u8]) -> Result<String, Status> {
+    if value.len() > MAX_HEADER_BYTES / 4 * 3 { return Err(Status::ResourceExhausted); }
+    let mut output = String::new();
+    let mut carry = 0u32;
+    let mut bits = 0u32;
+    for b in value {
+        carry = (carry << 8) | u32::from(*b);
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            output.push(BASE64[((carry >> bits) & 63) as usize] as char);
+            carry &= (1u32 << bits) - 1;
+        }
+    }
+    if bits > 0 {
+        output.push(BASE64[((carry << (6 - bits)) & 63) as usize] as char);
+    }
+    Ok(output)
+}
+
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while let Some((head, tail)) = value.split_first() {
+        if *head == b' ' || *head == b'\t' { value = tail; } else { break; }
+    }
+    while let Some((last, rest)) = value.split_last() {
+        if *last == b' ' || *last == b'\t' { value = rest; } else { break; }
+    }
+    value
+}
+
+/// Metadata is application data, not transport control. Names must already be
+/// lowercase HTTP/2 names. The reserved wire fields are not exposed as custom.
+pub fn custom_metadata_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_HEADER_BYTES || name.starts_with("grpc-") ||
+        name == "content-type" || name == "te" || name == "user-agent" {
+        return false;
+    }
+    for b in name.as_bytes() {
+        let b = *b;
+        if !((b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+            b == b'_' || b == b'-' || b == b'.') { return false; }
+    }
+    true
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum MetadataValue { Ascii(String), Binary(Vec<u8>) }
+
+/// No Debug implementation: metadata may hold authentication credentials.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MetadataEntry { pub name: String, pub value: MetadataValue }
+
+pub struct Metadata {
+    entries: Vec<MetadataEntry>,
+    wire_bytes: usize,
+    logical_bytes: usize,
+    limit: usize,
+}
+
+impl Metadata {
+    /// The caller subtracts the transport/protocol header accounting first.
+    /// Both wire and expanded logical accounting are capped at this budget.
+    pub fn new(available_header_bytes: usize) -> Self {
+        Self { entries: Vec::new(), wire_bytes: 0, logical_bytes: 0,
+            limit: available_header_bytes.min(MAX_HEADER_BYTES) }
+    }
+
+    pub fn entries(&self) -> &[MetadataEntry] { &self.entries }
+    pub fn wire_bytes(&self) -> usize { self.wire_bytes }
+
+    /// Ingest a single custom wire field. Account name + wire value + 32 bytes
+    /// before allocation. Joined binary values are split and account for each
+    /// logical name/value/32 overhead as well, so commas cannot amplify memory.
+    /// Commit only when the complete field validates. Invalid ASCII values
+    /// are discarded (false); the transport separately rejects invalid HTTP.
+    pub fn add(&mut self, name: &str, value: &[u8]) -> Result<bool, Status> {
+        if name.len() > MAX_HEADER_BYTES || value.len() > MAX_HEADER_BYTES {
+            return Err(Status::ResourceExhausted);
+        }
+        if !custom_metadata_name(name) { return Err(Status::InvalidArgument); }
+        let cost = name.len() + value.len() + 32;
+        if cost > self.limit - self.wire_bytes { return Err(Status::ResourceExhausted); }
+        let mut pending = Vec::new();
+        let mut logical = 0usize;
+        if name.ends_with("-bin") {
+            for part in value.split(|b| *b == b',') {
+                if pending.len() >= MAX_METADATA_ENTRIES - self.entries.len() {
+                    return Err(Status::ResourceExhausted);
+                }
+                let decoded = decode_binary(trim_ows(part))?;
+                let added = name.len() + decoded.len() + 32;
+                if added > self.limit - self.logical_bytes - logical {
+                    return Err(Status::ResourceExhausted);
+                }
+                logical += added;
+                pending.push(MetadataEntry { name: name.to_string(), value: MetadataValue::Binary(decoded) });
+            }
+        } else {
+            let trimmed = trim_ows(value);
+            for b in trimmed {
+                if *b < 32 || *b > 126 {
+                    self.wire_bytes += cost;
+                    return Ok(false);
+                }
+            }
+            if self.entries.len() >= MAX_METADATA_ENTRIES { return Err(Status::ResourceExhausted); }
+            logical = name.len() + trimmed.len() + 32;
+            if logical > self.limit - self.logical_bytes { return Err(Status::ResourceExhausted); }
+            let text = str::from_utf8(trimmed).map_err(|_| Status::InvalidArgument)?;
+            pending.push(MetadataEntry { name: name.to_string(), value: MetadataValue::Ascii(text.to_string()) });
+        }
+        self.entries.extend(pending);
+        self.wire_bytes += cost;
+        self.logical_bytes += logical;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_unary_frames_and_statuses() {
+        let wire = encode_unary(b"abc").unwrap();
+        assert_eq!(wire, b"\x00\x00\x00\x00\x03abc".to_vec());
+        assert_eq!(decode_unary(&wire, None).unwrap(), b"abc");
+        assert_eq!(decode_unary(&wire, Some("gzip")).unwrap(), b"abc");
+        assert_eq!(decode_unary(&encode_unary(b"").unwrap(), None).unwrap(), b"");
+        assert_eq!(decode_unary(b"", None), Err(Status::Unimplemented));
+        assert_eq!(decode_unary(b"\x00\x00", None), Err(Status::Internal));
+        assert_eq!(decode_unary(b"\x00\x00\x00\x00\x02a", None), Err(Status::Internal));
+        assert_eq!(decode_unary(b"\x00\x00\x00\x00\x01ab", None), Err(Status::Unimplemented));
+        assert_eq!(decode_unary(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", None), Err(Status::Unimplemented));
+        assert_eq!(decode_unary(b"\x02\x00\x00\x00\x00", None), Err(Status::Internal));
+        assert_eq!(decode_unary(b"\x01\x00\x00\x00\x00", None), Err(Status::Internal));
+        assert_eq!(decode_unary(b"\x01\x00\x00\x00\x00", Some("identity")), Err(Status::Internal));
+        assert_eq!(decode_unary(b"\x01\x00\x00\x00\x00", Some("gzip")), Err(Status::Unimplemented));
+        assert_eq!(decode_unary(b"\x00\xff\xff\xff\xff", None), Err(Status::ResourceExhausted));
+        let maximum = vec![7u8; MAX_MESSAGE_BYTES];
+        let wire = encode_unary(&maximum).unwrap();
+        assert_eq!(wire.len(), 65536);
+        assert_eq!(&wire[..5], b"\x00\x00\x00\xff\xfb");
+        assert_eq!(decode_unary(&wire, None).unwrap(), &maximum[..]);
+        assert_eq!(encode_unary(&vec![0u8; MAX_MESSAGE_BYTES + 1]), Err(Status::ResourceExhausted));
+        assert_eq!(decode_unary(&vec![0u8; MAX_MESSAGE_BYTES + PREFIX_BYTES + 1], None), Err(Status::ResourceExhausted));
+    }
+
+    #[test]
+    fn timeout_units_cap_and_invalid() {
+        assert_eq!(timeout_ns(None, 42), Ok(42));
+        assert_eq!(timeout_ns(Some("0n"), 42), Ok(0));
+        assert_eq!(timeout_ns(Some("00000000H"), u64::MAX), Ok(0));
+        assert_eq!(timeout_ns(Some("1H"), u64::MAX), Ok(3_600_000_000_000));
+        assert_eq!(timeout_ns(Some("2M"), u64::MAX), Ok(120_000_000_000));
+        assert_eq!(timeout_ns(Some("3S"), u64::MAX), Ok(3_000_000_000));
+        assert_eq!(timeout_ns(Some("4m"), u64::MAX), Ok(4_000_000));
+        assert_eq!(timeout_ns(Some("5u"), u64::MAX), Ok(5000));
+        assert_eq!(timeout_ns(Some("99999999n"), u64::MAX), Ok(99_999_999));
+        assert_eq!(timeout_ns(Some("99999999H"), u64::MAX), Ok(u64::MAX));
+        assert_eq!(timeout_ns(Some("1S"), 999_999_999), Ok(999_999_999));
+        assert_eq!(timeout_ns(Some("1n"), 0), Ok(0));
+        for value in ["", "H", "123456789n", "1h", " 1n", "-1n", "1.5S", "1ns", "١n"] {
+            assert_eq!(timeout_ns(Some(value), 42), Err(Status::InvalidArgument));
+        }
+    }
+
+    #[test]
+    fn trailers_escape_and_redaction() {
+        assert_eq!(Status::DeadlineExceeded.header(), "4");
+        assert_eq!(Status::Unimplemented.header(), "12");
+        assert_eq!(Status::Internal.header(), "13");
+        assert_eq!(Status::ResourceExhausted.header(), "8");
+        let status = StatusTrailers::new(Status::Ok);
+        assert_eq!(status.status(), "0");
+        assert_eq!(status.message(), None);
+        let status = StatusTrailers::with_public_message(Status::InvalidArgument, "hello %\n雪").unwrap();
+        assert_eq!(status.message(), Some("hello %25%0A%E9%9B%AA"));
+        assert_eq!(StatusTrailers::with_public_message(Status::Internal, "secret").unwrap().message(), None);
+        assert_eq!(StatusTrailers::with_public_message(Status::Unknown, "secret").unwrap().message(), None);
+        let mut maximum = String::new();
+        for _ in 0..MAX_STATUS_MESSAGE_BYTES { maximum.push('%'); }
+        assert_eq!(encode_public_message(&maximum).unwrap().len(), 3072);
+        maximum.push('x');
+        assert_eq!(encode_public_message(&maximum), Err(Status::ResourceExhausted));
+    }
+
+    #[test]
+    fn content_and_method() {
+        assert!(is_protobuf_content_type("application/grpc"));
+        assert!(is_protobuf_content_type("application/grpc+proto"));
+        for value in ["application/grpc-web", "application/grpc+json", "application/grpc; x=y", "application/grpc2", ""] {
+            assert!(!is_protobuf_content_type(value));
+        }
+        assert!(valid_method_path("/demo.Greeter/Greet"));
+        assert!(valid_method_path("/S/m"));
+        assert!(valid_method_path("/a_b.C2/M7"));
+        for value in ["/demo/Greet/extra", "/demo//Greet", "/.demo/Greet", "/demo./Greet", "/demo/Greet?x", "demo/Greet", "/demo/1m", "/demo/%47reet", "/demo/"] {
+            assert!(!valid_method_path(value));
+        }
+    }
+
+    #[test]
+    fn canonical_base64_vectors_and_limits() {
+        for (raw, padded, unpadded) in [
+            ("", "", ""), ("f", "Zg==", "Zg"), ("fo", "Zm8=", "Zm8"),
+            ("foo", "Zm9v", "Zm9v"), ("foob", "Zm9vYg==", "Zm9vYg"),
+            ("fooba", "Zm9vYmE=", "Zm9vYmE"), ("foobar", "Zm9vYmFy", "Zm9vYmFy"),
+        ] {
+            assert_eq!(encode_binary(raw.as_bytes()).unwrap(), unpadded);
+            assert_eq!(decode_binary(padded.as_bytes()).unwrap(), raw.as_bytes().to_vec());
+            assert_eq!(decode_binary(unpadded.as_bytes()).unwrap(), raw.as_bytes().to_vec());
+        }
+        assert_eq!(encode_binary(b"\x00\xff\xfe").unwrap(), "AP/+");
+        assert_eq!(decode_binary(b"AP/+").unwrap(), b"\x00\xff\xfe".to_vec());
+        let invalid: [&[u8]; 12] = [b"Z", b"Zg=", b"Zg===", b"Zh==", b"Zh", b"Zm9=", b"Zm9", b"==", b"Z=g=", b"Zg==x", b"Zg\n", b"-_8"];
+        for malformed in invalid {
+            assert_eq!(decode_binary(malformed), Err(Status::InvalidArgument));
+        }
+        let max = vec![0xabu8; 6144];
+        let encoded = encode_binary(&max).unwrap();
+        assert_eq!(encoded.len(), 8192);
+        assert_eq!(decode_binary(encoded.as_bytes()).unwrap(), max);
+        assert_eq!(encode_binary(&vec![0u8; 6145]), Err(Status::ResourceExhausted));
+        assert_eq!(decode_binary(&vec![b'A'; 8193]), Err(Status::ResourceExhausted));
+    }
+
+    #[test]
+    fn metadata_order_and_atomic_budget() {
+        let mut meta = Metadata::new(8192);
+        assert_eq!(meta.add("x-id", b"  value\t"), Ok(true));
+        assert_eq!(meta.add("x-bin", b"Zg==, Zm8,AP/+"), Ok(true));
+        assert_eq!(meta.add("x-bin", b""), Ok(true));
+        let entries = meta.entries();
+        assert_eq!(entries.len(), 5);
+        assert!(entries[0].value == MetadataValue::Ascii("value".to_string()));
+        assert!(entries[1].value == MetadataValue::Binary(b"f".to_vec()));
+        assert!(entries[2].value == MetadataValue::Binary(b"fo".to_vec()));
+        assert!(entries[3].value == MetadataValue::Binary(b"\x00\xff\xfe".to_vec()));
+        assert!(entries[4].value == MetadataValue::Binary(Vec::new()));
+        let before = meta.wire_bytes();
+        assert_eq!(meta.add("x-bin", b"Zg,invalid!"), Err(Status::InvalidArgument));
+        assert_eq!(meta.wire_bytes(), before);
+        assert_eq!(meta.entries().len(), 5);
+        assert_eq!(meta.add("x-text", b"\xff"), Ok(false));
+        assert_eq!(meta.entries().len(), 5);
+        assert!(meta.wire_bytes() > before);
+        assert_eq!(meta.add("grpc-status", b"0"), Err(Status::InvalidArgument));
+        assert_eq!(meta.add(":path", b"/demo.M/F"), Err(Status::InvalidArgument));
+        assert_eq!(meta.add("UPPER", b"x"), Err(Status::InvalidArgument));
+        let mut small = Metadata::new(50);
+        assert_eq!(small.add("x-bin", b",,"), Err(Status::ResourceExhausted));
+        assert_eq!(small.wire_bytes(), 0);
+        assert_eq!(small.entries().len(), 0);
+        let mut many = Metadata::new(8192);
+        for _ in 0..MAX_METADATA_ENTRIES { assert_eq!(many.add("x", b""), Ok(true)); }
+        assert_eq!(many.add("x", b""), Err(Status::ResourceExhausted));
+    }
+}
