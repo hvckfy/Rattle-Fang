@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
-from run import (SERVER_TIMEOUT, keratine_cases, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
+from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
                  accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
@@ -520,6 +520,20 @@ class WaitingTests(unittest.TestCase):
         self.assertEqual({(case[5]["wait_ms"], case[2]) for case in cases if case[5]["wait_ms"]},
                          {(delay, clients) for delay in (1, 20, 100) for clients in (64, 256, 1024)})
 
+    def test_adaptive_matrix_rotates_arms_and_preserves_burst_load(self):
+        cases = list(adaptive_cases())
+        self.assertEqual(len(cases), 36)
+        self.assertEqual(len({(row[1:5], row[-1]["variant"]) for row in cases}), len(cases))
+        order = ["fixed-64", "fixed-1024", "adaptive"]
+        for start in range(0, len(cases), 3):
+            group = cases[start:start + 3]
+            first = group[0][4] - 1
+            self.assertEqual([row[-1]["arm"] for row in group], order[first:] + order[:first])
+            self.assertEqual(len({(row[1:5], row[-1]["requests"], row[-1]["wait_ms"]) for row in group}), 1)
+            self.assertTrue(all(row[-1]["adaptive_profile"] for row in group))
+        self.assertEqual(server_command("fang", {"adaptive": True, "wait_ms": 20}),
+                         ["fang", "--adaptive", "--wait-ms=20"])
+
     def test_async_waiting_arms_and_equal_request_counts(self):
         cases = list(waiting_async_cases())
         self.assertEqual(len(cases), 225)
@@ -543,7 +557,8 @@ class WaitingTests(unittest.TestCase):
             self.assertEqual(a[-1]["workers"], 64)
             self.assertEqual(a[-1]["requested_backlog"], 128)
             self.assertFalse(a[-1]["sampling"])
-            self.assertEqual(a[-1]["requests"], 16384)
+            self.assertEqual(a[-1]["requests"], min(16384, a[2] * 4096))
+            self.assertLessEqual(a[-1]["requests"] // a[2], 4096)
 
     def test_waiting_server_options_do_not_change_stock_command(self):
         self.assertEqual(server_command("server", None), ["server"])
@@ -646,23 +661,27 @@ class LatencyTests(unittest.TestCase):
     def test_routine_matrix_compares_fang_with_each_target(self):
         seen = []
 
-        def fake_sample(framework, workload, clients, mode, repetition, *_):
+        def fake_sample(framework, workload, clients, mode, repetition, *args):
             seen.append(framework)
-            row = latency_row(framework, repetition, rps={"fang": 1000.0, "gin": 500.0, "axum": 2000.0}[framework],
+            self.assertEqual(args[-2]["requested_backlog"], 4096)
+            self.assertFalse(args[-2]["sampling"])
+            row = latency_row(framework, repetition, rps={"fang": 1000.0, "gin": 500.0, "axum": 2000.0, "keratine": 800.0}[framework],
                               clients=clients)
             return dict(row, workload=workload, mode=mode, executable_bytes=1, server_cpu_percent=observed(100))
 
         with tempfile.TemporaryDirectory() as temp, \
                 patch("run.metadata", return_value={"fang_commit": "test"}), \
+                patch("run.calibrate_send_q", return_value={}), \
                 patch("run.sample", side_effect=fake_sample), \
                 patch.object(sys, "argv", ["run.py", "--matrix", "routine", "--bin-dir", temp, "--output", temp]):
             self.assertEqual(main(), 0)
             result = json.loads((Path(temp) / "results.json").read_text())
             text = (Path(temp) / "summary.md").read_text()
-        self.assertEqual(seen[:6], ["fang", "gin", "axum", "axum", "gin", "fang"])
-        self.assertEqual((len(result["samples"]), len(result["comparisons"])), (48, 16))
+        self.assertEqual(seen[:8], ["fang", "gin", "axum", "keratine", "keratine", "axum", "gin", "fang"])
+        self.assertEqual((len(result["samples"]), len(result["comparisons"])), (64, 24))
         self.assertIn("| plaintext | keep-alive | 1 | Gin | 1000.00 | 500.00 | +100.00% | +0.00% |", text)
         self.assertIn("| plaintext | keep-alive | 1 | Axum | 1000.00 | 2000.00 | -50.00% | +0.00% |", text)
+        self.assertIn("| plaintext | keep-alive | 1 | Keratine | 1000.00 | 800.00 | +25.00% | +0.00% |", text)
 
     def test_revision_requires_the_latency_matrix(self):
         with patch.object(sys, "argv", ["run.py", "--matrix", "routine", "--revision", "c" * 40,

@@ -6,6 +6,7 @@
 use crate::body_budget::BodyBudget;
 use crate::readiness::{self, Readiness, BELL};
 use crate::server::ServerConfig;
+use crate::worker_policy::Demand;
 use crate::{close_budget, discard_unread, exchange_message_mode, remaining, write_response, Input, Next, Service, CLOSE_DRAIN_BYTES};
 use crate::websocket::{EventHandler, Session, SessionOutcome, WebSocketError};
 use std::collections::VecDeque;
@@ -74,6 +75,16 @@ struct Watch {
     watchers: usize,
     resting: usize,
     called: usize,
+    /// Idle workers asked to return, not including any worker called as a watcher.
+    retiring: usize,
+    /// Reserved or active adaptive workers. Fixed pools do not use this count.
+    live: usize,
+}
+
+struct AdaptiveWorkers {
+    minimum: usize,
+    maximum: usize,
+    cpus: Option<usize>,
 }
 
 pub(super) struct Pool<'a> {
@@ -95,6 +106,7 @@ pub(super) struct Pool<'a> {
     budget: Option<BodyBudget>,
     stop: &'a AtomicBool,
     max_requests: usize,
+    adaptive: Option<AdaptiveWorkers>,
     upgrade_limit: usize,
 }
 
@@ -109,7 +121,7 @@ impl<'a> Pool<'a> {
         }
         Ok(Self {
             readiness: Readiness::new()?,
-            watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0 }),
+            watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
             call: Condvar::new(),
             gate: Mutex::new(None),
             open: AtomicBool::new(true),
@@ -122,8 +134,78 @@ impl<'a> Pool<'a> {
             budget: config.request_body_budget.map(BodyBudget::new),
             stop,
             max_requests,
+            adaptive: None,
             upgrade_limit: 0,
         })
+    }
+
+    /// Select bounded adaptive behavior before starting any worker.
+    pub(super) fn enable_adaptive(&mut self, minimum: usize, maximum: usize, cpus: Option<usize>) {
+        self.adaptive = Some(AdaptiveWorkers { minimum, maximum, cpus });
+    }
+
+    /// Reserve a worker before spawning it. A refused spawn returns the reservation.
+    pub(super) fn reserve_worker(&self) -> bool {
+        let Some(adaptive) = &self.adaptive else { return false; };
+        let mut watch = self.watch.lock().unwrap();
+        if watch.live >= adaptive.maximum || self.closed.load(Ordering::Acquire) { return false; }
+        watch.live += 1;
+        true
+    }
+
+    pub(super) fn reserve_growth(&self, count: usize, observed_watchers: usize) -> usize {
+        let Some(adaptive) = &self.adaptive else { return 0; };
+        let mut watch = self.watch.lock().unwrap();
+        if watch.resting != 0 || !self.open.load(Ordering::Acquire) {
+            return 0;
+        }
+        // A watcher can take a ready connection between observation and reservation.
+        // Leave that much capacity unreserved; no ready event is consumed here.
+        let count = count.saturating_sub(watch.watchers.saturating_sub(observed_watchers))
+            .min(adaptive.maximum.saturating_sub(watch.live));
+        watch.live += count;
+        count
+    }
+
+    pub(super) fn cancel_worker_reservations(&self, count: usize) {
+        let mut watch = self.watch.lock().unwrap();
+        watch.live -= count;
+    }
+
+    /// Observe actual demand when no workers are resting. Readiness watchers
+    /// remain available to claim reports; growth accounts for their capacity.
+    /// Do not consume a report or scan parked sockets on the fixed path.
+    pub(super) fn adaptive_demand(&self) -> Option<Demand> {
+        let adaptive = self.adaptive.as_ref()?;
+        let (live, watchers, resting) = {
+            let watch = self.watch.lock().unwrap();
+            if watch.retiring != 0 { return None; }
+            (watch.live, watch.watchers, watch.resting)
+        };
+        let mut ready = 0;
+        if resting == 0 && live < adaptive.maximum {
+            for slot in &self.slots {
+                let slot = slot.lock().unwrap();
+                if let Some(connection) = &slot.parked {
+                    if connection.session.is_none() && readiness::has_bytes(&connection.stream) { ready += 1; }
+                }
+                if ready >= (adaptive.maximum - live).saturating_add(watchers) { break; }
+            }
+        }
+        Some(Demand { live, watchers, resting, ready })
+    }
+
+    /// Reserve retirement only from uncalled resting workers. Recheck the
+    /// snapshot under the watch lock because a worker may have been called.
+    pub(super) fn retire_workers(&self, count: usize) {
+        let Some(adaptive) = &self.adaptive else { return; };
+        let mut watch = self.watch.lock().unwrap();
+        let available = watch.resting.saturating_sub(watch.retiring);
+        let surplus = watch.live.saturating_sub(adaptive.minimum).saturating_sub(watch.retiring);
+        let count = count.min(available).min(surplus);
+        watch.retiring += count;
+        drop(watch);
+        if count != 0 { self.call.notify_all(); }
     }
 
     /// Reserve at most the extra connection-slot count for upgraded sessions,
@@ -156,6 +238,10 @@ impl<'a> Pool<'a> {
     /// Whether more workers are busy than there are CPUs.
     fn is_crowded(&self, spare: usize) -> bool {
         let watch = self.watch.lock().unwrap();
+        let spare = match &self.adaptive {
+            Some(adaptive) => adaptive.cpus.map(|cpus| watch.live.saturating_sub(cpus)).unwrap_or(0),
+            None => spare,
+        };
         watch.watchers + watch.resting < spare
     }
 
@@ -182,7 +268,7 @@ impl<'a> Pool<'a> {
         if !self.join_watch(false) {
             let ready = self.readiness.look()?;
             if ready.is_some() { return Ok(ready); }
-            self.join_watch(true);
+            if !self.join_watch(true) { return Ok(Some(BELL)); }
         }
         let report = self.readiness.wait();
         self.leave_watch();
@@ -198,16 +284,24 @@ impl<'a> Pool<'a> {
         }
         if !may_rest { return false; }
         watch.resting += 1;
-        while watch.called == 0 { watch = self.call.wait(watch).unwrap(); }
-        watch.called -= 1;
-        true
+        while watch.called == 0 && watch.retiring == 0 { watch = self.call.wait(watch).unwrap(); }
+        if watch.called != 0 {
+            watch.called -= 1;
+            return true;
+        }
+        // This worker has not been called and owns no connection. It takes one
+        // retirement reservation instead of joining the readiness watch.
+        watch.retiring -= 1;
+        watch.resting -= 1;
+        watch.live -= 1;
+        false
     }
 
     /// The last watcher calls a resting worker first, so the next report never
     /// waits for a handler. At the end the workers call each other this way.
     fn leave_watch(&self) {
         let mut watch = self.watch.lock().unwrap();
-        if watch.watchers > 1 || watch.resting == 0 {
+        if watch.watchers > 1 || watch.resting <= watch.retiring {
             watch.watchers -= 1;
             return;
         }
@@ -910,9 +1004,69 @@ fn workers_take_turns_only_while_more_are_busy_than_cpus() {
     let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     // Eight workers on four CPUs.
     for (watchers, resting, crowded) in [(0, 0, true), (2, 1, true), (2, 2, false), (1, 7, false)] {
-        *pool.watch.lock().unwrap() = Watch { watchers, resting, called: 0 };
+        *pool.watch.lock().unwrap() = Watch { watchers, resting, called: 0, retiring: 0, live: 0 };
         assert_eq!(pool.is_crowded(4), crowded);
         // With a CPU for every worker nobody takes turns.
         assert!(!pool.is_crowded(0));
     }
+}
+
+#[test]
+fn adaptive_growth_rechecks_watcher_capacity() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut pool = Pool::new(4, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.enable_adaptive(2, 4, Some(2));
+    *pool.watch.lock().unwrap() = Watch { watchers: 2, resting: 0, called: 0, retiring: 0, live: 2 };
+    assert_eq!(pool.reserve_growth(1, 1), 0);
+    assert_eq!(pool.reserve_growth(1, 2), 1);
+    pool.cancel_worker_reservations(1);
+    assert_eq!(pool.reserve_growth(9, 2), 2);
+    pool.cancel_worker_reservations(2);
+    *pool.watch.lock().unwrap() = Watch { watchers: 1, resting: 1, called: 0, retiring: 0, live: 2 };
+    assert_eq!(pool.reserve_growth(2, 1), 0);
+}
+
+#[test]
+fn adaptive_retires_only_uncalled_resting_workers() {
+    use crate::server::wait_for_test_flag;
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut pool = Pool::new(4, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.enable_adaptive(2, 4, Some(2));
+    let joined = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| wait_for_test_flag(&joined));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            assert!(pool.reserve_worker());
+            workers.push(scope.spawn(|| pool.work(0)));
+        }
+        assert!(!pool.reserve_worker());
+        let start = Instant::now();
+        loop {
+            let demand = pool.adaptive_demand().unwrap();
+            if demand.watchers == 2 && demand.resting == 2 { break; }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        pool.retire_workers(4);
+        let start = Instant::now();
+        loop {
+            if let Some(demand) = pool.adaptive_demand() {
+                if demand.live == 2 {
+                    assert_eq!(demand.watchers, 2);
+                    assert_eq!(demand.resting, 0);
+                    break;
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+        pool.retire_workers(2);
+        assert_eq!(pool.adaptive_demand().unwrap().live, 2);
+        pool.close();
+        for worker in workers { worker.join().unwrap(); }
+        joined.store(true, Ordering::Release);
+    });
 }

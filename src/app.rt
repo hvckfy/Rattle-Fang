@@ -1,4 +1,4 @@
-use crate::{ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ErrorHandlers, ReferrerPolicy, Request, RequestError,
+use crate::{AdaptiveConfig, ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ErrorHandlers, ReferrerPolicy, Request, RequestError,
     RequestValues, Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig, TrustedProxies};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -152,6 +152,11 @@ impl App {
     pub fn run_concurrent_on<A: ToSocketAddrs>(self, address: A, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
         self.bind(address)?.run_concurrent(stop, limits)
     }
+
+    /// Bind, then serve on an explicit bounded adaptive worker range until stop or error.
+    pub fn run_adaptive_on<A: ToSocketAddrs>(self, address: A, stop: &AtomicBool, limits: AdaptiveConfig) -> io::Result<()> {
+        self.bind(address)?.run_adaptive(stop, limits)
+    }
 }
 
 impl BoundApp {
@@ -164,5 +169,10 @@ impl BoundApp {
     /// Serve on bounded workers until `stop` or an error; see `Server::run_concurrent`.
     pub fn run_concurrent(self, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
         self.server.run_concurrent(&self.router, stop, limits)
+    }
+
+    /// Serve on an explicit bounded adaptive worker range.
+    pub fn run_adaptive(self, stop: &AtomicBool, limits: AdaptiveConfig) -> io::Result<()> {
+        self.server.run_adaptive(&self.router, stop, limits)
     }
 }
