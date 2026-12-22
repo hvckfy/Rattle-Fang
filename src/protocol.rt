@@ -1389,7 +1389,7 @@ fn field_value_bytes() {
     for byte in 0u8..=255 {
         let mut fields = Fields::default();
         let line = [b'X', b':', b'a', byte, b'z'];
-        assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10), byte == 9 || (byte >= 32 && byte < 127));
+        assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10, false), byte == 9 || (byte >= 32 && byte < 127));
     }
     assert!(matches!(parse(b"GET / HTTP/1.1\r\nHost: \texample.test\t \r\nContent-Length: \t00 \t\r\n\r\n"),
         Progress::Complete(Version::V11, _)));
