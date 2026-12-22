@@ -14,7 +14,7 @@ The decoder operates on `Request::body()`, after the HTTP exchange has validated
 
 These are the current bounded semantics, not a stable compatibility guarantee. The helper shares byte-pair decoding with query parsing but reads the body and checks its own media type. It returns an error rather than writing a response.
 
-## Regression cases
+## Boundary behavior
 
 | Input or condition | Expected behavior |
 | --- | --- |

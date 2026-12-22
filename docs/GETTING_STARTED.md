@@ -4,7 +4,7 @@ Start with the [README application](../README.md#quick-start). Its `get` handler
 
 ## Installation
 
-The published [v0.1.0 source archive](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) includes the verifier's pinned source and SHA-256 manifest, not a compiler or executable. No registry entry is confirmed. This guide describes the default branch, including features added after the release. Use Bazel's `local_path_override` to resolve the chosen Fang source checkout; see the [consumer module](../tests/consumer/MODULE.bazel) and [pinned Rattle toolchain requirements](STATUS.md#rattle-baseline).
+The published [v0.1.0 release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) provides a source archive and separate SHA-256 manifest, not a compiler or executable. No registry entry is confirmed. This guide describes the default branch, including features added after the release. Use Bazel's `local_path_override` to resolve the chosen Fang source checkout; see the [consumer module](../tests/consumer/MODULE.bazel) and [pinned Rattle toolchain requirements](STATUS.md#rattle-baseline).
 
 From `tests/consumer`, the hosted Linux job builds and exercises the exact README source:
 
