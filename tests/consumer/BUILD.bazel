@@ -257,3 +257,21 @@ program_test(
     interpret = False,
     loopback = True,
 )
+
+program_test(
+    name = "body_reader_example",
+    root = "body_reader_example.rt",
+    srcs = ["body_reader_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
+    name = "app_config_example",
+    root = "app_config_example.rt",
+    srcs = ["app_config_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)

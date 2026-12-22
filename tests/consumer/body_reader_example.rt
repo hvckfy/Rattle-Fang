@@ -1,0 +1,298 @@
+#![dialect(Rust)]
+
+use fang::{testing, App, ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, Request, RequestValues, Response,
+    RouteGroup, Router, Server, ServerConfig, Status};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+const MIB: usize = 1048576;
+
+/// The limits belong to a route, so the default limits of the server can stay low.
+fn upload() -> BodyLimits { BodyLimits { bytes: MIB, time: Duration::from_secs(20) } }
+
+/// Read a body of any size with a small buffer and report its length and checksum.
+fn digest(_: &Request, _: &mut RequestValues, body: &mut BodyReader) -> Result<Response, ApplicationError> {
+    let mut buffer = [0; 4096];
+    let mut length: usize = 0;
+    let mut sum: usize = 0;
+    loop {
+        let count = body.read(&mut buffer).map_err(|_| ApplicationError::BadRequest)?;
+        if count == 0 { break; }
+        length += count;
+        for &byte in &buffer[..count] { sum = (31 * sum + byte as usize) % 1000003; }
+    }
+    report(length, sum)
+}
+
+fn report(length: usize, sum: usize) -> Result<Response, ApplicationError> {
+    let mut text = length.to_string();
+    text.push_str(" ");
+    text.push_str(&sum.to_string());
+    Response::text(&text)
+}
+
+/// Decide after the first bytes and leave the rest unread.
+fn peek(request: &Request, _: &mut RequestValues, body: &mut BodyReader) -> Result<Response, ApplicationError> {
+    assert!(request.body().is_empty());
+    let mut first = [0; 1];
+    let _ = body.read(&mut first).map_err(|_| ApplicationError::BadRequest)?;
+    Response::text("seen")
+}
+
+/// Claim success whatever happened to the body.
+fn careless(_: &Request, _: &mut RequestValues, body: &mut BodyReader) -> Result<Response, ApplicationError> {
+    let mut buffer = [0; 16];
+    while let Ok(count) = body.read(&mut buffer) {
+        if count == 0 { break; }
+    }
+    Response::text("fine")
+}
+
+fn deny(_: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    Err(ApplicationError::Forbidden)
+}
+
+struct Gate {
+    open: AtomicBool,
+    started: AtomicUsize,
+}
+
+fn router(gate: &Arc<Gate>) -> io::Result<Router> {
+    let mut app = App::new();
+    app.route_with_reader(b"POST", b"/digest", upload(), digest)?;
+    app.route_with_reader(b"POST", b"/peek", upload(), peek)?;
+    app.route_with_reader(b"POST", b"/careless", BodyLimits { bytes: 8, ..upload() }, careless)?;
+    app.route_with_reader(b"POST", b"/late", BodyLimits { time: Duration::from_millis(200), ..upload() }, careless)?;
+    let denied = RouteGroup::new(b"/denied", &[])
+        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?
+        .with_layers(&[fang::ContextLayer { pre: Some(deny), post: None }]);
+    app.route_with_reader_in(&denied, b"POST", b"/upload", upload(),
+        |_: &Request, _: &mut RequestValues, _: &mut BodyReader| panic!("the layer must stop this request"))?;
+    let slow = Arc::clone(gate);
+    app.route_with_reader(b"POST", b"/slow", BodyLimits { bytes: 64 * MIB, ..upload() },
+        move |_: &Request, _: &mut RequestValues, body: &mut BodyReader| {
+            slow.started.fetch_add(1, Ordering::AcqRel);
+            while !slow.open.load(Ordering::Acquire) { thread::sleep(Duration::from_millis(5)); }
+            let mut buffer = vec![0; 65536];
+            let mut length: usize = 0;
+            loop {
+                let count = body.read(&mut buffer).map_err(|_| ApplicationError::BadRequest)?;
+                if count == 0 { return Response::text(&length.to_string()); }
+                length += count;
+            }
+        })?;
+    app.post(b"/buffered", |request: &Request, _: &mut RequestValues| Response::text(&request.body().len().to_string()))?;
+    app.into_router()
+}
+
+fn pattern(length: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(length);
+    for i in 0..length { bytes.push((i % 251) as u8); }
+    bytes
+}
+
+fn checksum(bytes: &[u8]) -> usize {
+    let mut sum = 0;
+    for &byte in bytes { sum = (31 * sum + byte as usize) % 1000003; }
+    sum
+}
+
+fn connect(address: &SocketAddr) -> io::Result<TcpStream> {
+    let timeout = Duration::from_secs(10);
+    let client = TcpStream::connect_timeout(address, timeout)?;
+    client.set_read_timeout(Some(timeout))?;
+    client.set_write_timeout(Some(timeout))?;
+    Ok(client)
+}
+
+fn fixed(path: &str, length: usize) -> Vec<u8> {
+    let mut wire = b"POST ".to_vec();
+    wire.extend_from_slice(path.as_bytes());
+    wire.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\nContent-Length: ");
+    wire.extend_from_slice(length.to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire
+}
+
+fn chunked(path: &str, body: &[u8]) -> Vec<u8> {
+    let mut wire = b"POST ".to_vec();
+    wire.extend_from_slice(path.as_bytes());
+    wire.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+fn answer(text: &str, last: bool) -> Vec<u8> {
+    let mut wire = b"HTTP/1.1 200 OK\r\n".to_vec();
+    if last { wire.extend_from_slice(b"Connection: close\r\n"); }
+    wire.extend_from_slice(b"Content-Type: text/plain; charset=utf-8\r\nContent-Length: ");
+    wire.extend_from_slice(text.len().to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend_from_slice(text.as_bytes());
+    wire
+}
+
+fn digest_text(body: &[u8]) -> String {
+    let mut text = body.len().to_string();
+    text.push_str(" ");
+    text.push_str(&checksum(body).to_string());
+    text
+}
+
+fn expect(client: &mut TcpStream, expected: &[u8]) -> io::Result<()> {
+    let mut wire = vec![0; expected.len()];
+    client.read_exact(&mut wire)?;
+    assert_eq!(wire.as_slice(), expected);
+    Ok(())
+}
+
+/// Send one request and return everything until the server closes.
+fn until_close(address: &SocketAddr, request: &[u8], half_close: bool) -> io::Result<Vec<u8>> {
+    let mut client = connect(address)?;
+    client.write_all(request)?;
+    if half_close { client.shutdown(Shutdown::Write)?; }
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire)?;
+    Ok(wire)
+}
+
+fn complete_bodies(address: &SocketAddr) -> io::Result<()> {
+    let mut client = connect(address)?;
+    for length in [1, 1023, 4096, 70000, MIB] {
+        let body = pattern(length);
+        client.write_all(&fixed("/digest", length))?;
+        client.write_all(&body)?;
+        expect(&mut client, &answer(&digest_text(&body), false))?;
+    }
+    let body = pattern(MIB);
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < MIB {
+        chunks.extend_from_slice(b"1000\r\n");
+        chunks.extend_from_slice(&body[start..start + 4096]);
+        chunks.extend_from_slice(b"\r\n");
+        start += 4096;
+    }
+    chunks.extend_from_slice(b"0\r\n\r\n");
+    client.write_all(&chunked("/digest", &chunks))?;
+    expect(&mut client, &answer(&digest_text(&body), false))?;
+    // The reader stops at the end of the body, so requests can follow without a pause.
+    let mut pipeline = fixed("/digest", 3);
+    pipeline.extend_from_slice(b"abc");
+    pipeline.extend_from_slice(&chunked("/digest", b"3\r\nabc\r\n0\r\n\r\n"));
+    pipeline.extend_from_slice(&fixed("/digest", 0));
+    pipeline.extend_from_slice(&fixed("/buffered", 2));
+    pipeline.extend_from_slice(b"ok");
+    client.write_all(&pipeline)?;
+    expect(&mut client, &answer(&digest_text(b"abc"), false))?;
+    expect(&mut client, &answer(&digest_text(b"abc"), false))?;
+    expect(&mut client, &answer("0 0", false))?;
+    expect(&mut client, &answer("2", false))
+}
+
+/// What follows an unread body must not become a request.
+fn unread_bodies(address: &SocketAddr) -> io::Result<()> {
+    let hidden = b"xPOST /buffered HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let mut request = fixed("/peek", hidden.len());
+    request.extend_from_slice(hidden);
+    assert_eq!(until_close(address, &request, false)?, answer("seen", true));
+    // Even a chunked body whose data was read, because its end was not.
+    assert_eq!(until_close(address, &chunked("/peek", b"1\r\nx\r\n0\r\n\r\n"), false)?, answer("seen", true));
+
+    let mut request = fixed("/denied/upload", 3);
+    request.extend_from_slice(b"abc");
+    let wire = until_close(address, &request, false)?;
+    assert!(wire.starts_with(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n"));
+    Ok(())
+}
+
+fn bad_bodies(address: &SocketAddr) -> io::Result<()> {
+    let too_large = b"HTTP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n";
+    let malformed = b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n";
+    assert_eq!(until_close(address, &fixed("/careless", 9), false)?.as_slice(), too_large);
+    // The handler has already read a part when these turn out to be bad.
+    assert_eq!(until_close(address, &chunked("/careless", b"8\r\n12345678\r\n1\r\n9\r\n"), false)?.as_slice(), too_large);
+    assert_eq!(until_close(address, &chunked("/careless", b"2\r\n12\r\nx\r\n"), false)?.as_slice(), malformed);
+    // A route without a reader keeps the limit of the server.
+    assert_eq!(until_close(address, &fixed("/buffered", 65537), false)?.as_slice(), too_large);
+
+    let mut request = fixed("/careless", 8);
+    request.extend_from_slice(b"1234");
+    assert!(until_close(address, &request, true)?.is_empty());
+    let mut request = fixed("/late", 8);
+    request.extend_from_slice(b"1234");
+    assert!(until_close(address, &request, false)?.is_empty());
+    Ok(())
+}
+
+/// While the handler does not read, the client can send only what the sockets hold.
+fn slow_handler(address: &SocketAddr, gate: &Gate) -> io::Result<()> {
+    let body = vec![b'x'; 64 * MIB];
+    let mut client = connect(address)?;
+    client.write_all(&fixed("/slow", body.len()))?;
+    client.set_write_timeout(Some(Duration::from_millis(300)))?;
+    let mut sent = 0;
+    while sent < body.len() {
+        match client.write(&body[sent..]) {
+            Ok(count) => sent += count,
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    assert_eq!(gate.started.load(Ordering::Acquire), 1);
+    assert!(sent < body.len() / 2);
+    gate.open.store(true, Ordering::Release);
+    client.set_write_timeout(Some(Duration::from_secs(10)))?;
+    client.write_all(&body[sent..])?;
+    expect(&mut client, &answer(&body.len().to_string(), false))
+}
+
+fn in_process(router: &Router) {
+    let mut request = fixed("/digest", 3);
+    request.extend_from_slice(b"abc");
+    assert_eq!(testing::exchange(router, &request).unwrap(), answer(&digest_text(b"abc"), true));
+    let mut request = fixed("/careless", 9);
+    request.extend_from_slice(b"123456789");
+    assert!(testing::exchange(router, &request).unwrap().starts_with(b"HTTP/1.0 413 "));
+}
+
+fn invalid_limits() {
+    let mut app = App::new();
+    for (bytes, time) in [(0, Duration::from_secs(1)), (1099511627777, Duration::from_secs(1)), (1, Duration::ZERO),
+        (1, Duration::from_secs(86401))] {
+        assert!(app.route_with_reader(b"POST", b"/", BodyLimits { bytes, time }, digest).is_err());
+    }
+    assert!(app.route_with_reader(b"POST", b"/", BodyLimits { bytes: 1099511627776, time: Duration::from_secs(86400) },
+        digest).is_ok());
+}
+
+fn main() -> io::Result<()> {
+    invalid_limits();
+    let gate = Arc::new(Gate { open: AtomicBool::new(false), started: AtomicUsize::new(0) });
+    let router = router(&gate)?;
+    in_process(&router);
+    // The limits of the server stay at their defaults, which are lower than those of the routes.
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let clients = scope.spawn(|| {
+            let result = (|| {
+                complete_bodies(&address)?;
+                unread_bodies(&address)?;
+                bad_bodies(&address)?;
+                slow_handler(&address, &gate)
+            })();
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = server.run_concurrent(&router, &stop,
+            ConcurrentConfig { workers: 2, queue_capacity: 2, drain_timeout: Duration::ZERO });
+        clients.join().unwrap()?;
+        served
+    })
+}
