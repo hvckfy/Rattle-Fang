@@ -583,12 +583,18 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     report["listener"] = listener_context(server.pid, port, calibration)
                     if "requested_backlog" in diagnostic:
                         verify_backlog(report["listener"], diagnostic["requested_backlog"])
+                if diagnostic and diagnostic.get("fang_only"):
+                    # Observe the actual listener before measurement; do not sample it in the timed window.
+                    report["fang_only_listener"] = listener_context(server.pid, port, calibration)
+                    verify_backlog(report["fang_only_listener"], diagnostic["requested_backlog"])
                 report["measurement"], report["server_cpu_percent"] = request_phase(
                     binaries["client"], port, workload, clients,
                     (diagnostic["requests"] if diagnostic else REQUESTS) // clients, batch, logs, "measurement", env,
                     server.pid, diagnostic, report.get("listener"),
                 )
                 report["server_peak_rss_bytes"] = peak_rss(server.pid)
+                if diagnostic and diagnostic.get("fang_only"):
+                    report["memory_after"] = process_memory(server.pid, logs, "after")
                 if diagnostic and diagnostic.get("memory_profile"):
                     report["memory"]["after"] = process_memory(
                         server.pid, logs, "after", repetition == 1, attribute_stacks=True)
@@ -1209,7 +1215,8 @@ def fang_only_cells(matrix, arms):
 
 def fang_only_cases(matrix, arms):
     levels, requests, repetitions = fang_only_cells(matrix, arms)
-    return latency_cases(arms, levels, requests, repetitions, matrix)
+    for *case, diagnostic in latency_cases(arms, levels, requests, repetitions, matrix):
+        yield (*case, dict(diagnostic, fang_only=True, extended_tail=True, requested_backlog=4096))
 
 
 def latency_metrics(row):
@@ -1218,7 +1225,7 @@ def latency_metrics(row):
     ticks = measurement["server_cpu_window"]["delta_ticks"]
     before, after = (measurement["server_context_switches"][side]["value"] for side in ("before", "after"))
     rss = row["server_peak_rss_bytes"]["value"]
-    return dict(
+    result = dict(
         requests_per_second=measurement["requests_per_second"],
         **{f"{name}_ms": measurement["latency_ms"][name] for name in ("p50", "p95", "p99")},
         server_cpu_us_per_request=(
@@ -1228,6 +1235,11 @@ def latency_metrics(row):
         server_switches_per_request=None if before is None or after is None else (after - before) / requests,
         server_peak_rss_mib=None if rss is None else rss / 2**20,
     )
+    if row.get("diagnostic", {}).get("fang_only"):
+        result["p99.9_ms"] = measurement["latency_ms"].get("p99.9")
+        pss = row.get("memory_after", {}).get("smaps_rollup", {}).get("value") or {}
+        result["server_pss_after_mib"] = pss["Pss"] / 2**20 if "Pss" in pss else None
+    return result
 
 
 def percent_change(value, base):
@@ -1290,15 +1302,20 @@ def latency_summary(report):
         "| Server CPU µs/req | Switches/req | Peak MiB |",
         "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    if fang_only:
+        lines[-2] = lines[-2].replace("P99 ms |", "P99 ms | P99.9 ms |") + " PSS after MiB |"
+        lines[-1] += " ---: | ---: |"
     for cell in report["comparisons"]:
         values = cell["values"].get
         lines.append("| " + " | ".join(map(str, (
             cell["workload"], cell["mode"], cell["clients"], label(cell["framework"]),
             f"{cell['passed']}/{cell['samples']}", median(values("requests_per_second"), 0),
             median(values("p50_ms"), 3), median(values("p95_ms"), 2), ranged(values("p99_ms"), ".2f"),
+            *([ranged(values("p99.9_ms"), ".2f")] if fang_only else []),
             cell["requests_ge_100ms"], cell["requests_ge_1s"], cell["errors"],
             median(values("server_cpu_us_per_request"), 1), median(values("server_switches_per_request"), 2),
-            median(values("server_peak_rss_mib"), 1)))) + " |")
+            median(values("server_peak_rss_mib"), 1),
+            *([median(values("server_pss_after_mib"), 1)] if fang_only else [])))) + " |")
     if fang_only and report["reference"] is None:
         lines += ["", "Single Fang revision: no comparison or speedup is inferred."]
         lines += ["", f"See `{report['matrix']}-results.json` and per-sample logs for raw latency and unavailable metrics."]
@@ -1309,12 +1326,16 @@ def latency_summary(report):
         "| Payload | Mode | Clients | Server | Req/s | P50 | P95 | P99 | Server CPU/req |",
         "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
+    change_metrics = ("requests_per_second", "p50_ms", "p95_ms", "p99_ms", "server_cpu_us_per_request")
+    if fang_only:
+        lines[-2] += " P99.9 | Peak RSS | PSS after |"
+        lines[-1] += " ---: | ---: | ---: |"
+        change_metrics += ("p99.9_ms", "server_peak_rss_mib", "server_pss_after_mib")
     for cell in report["comparisons"]:
         if cell["change_percent"] is not None:
             lines.append("| " + " | ".join(map(str, (
                 cell["workload"], cell["mode"], cell["clients"], label(cell["framework"]),
-                *(ranged(cell["change_percent"].get(name), "+.1f") for name in (
-                    "requests_per_second", "p50_ms", "p95_ms", "p99_ms", "server_cpu_us_per_request"))))) + " |")
+                *(ranged(cell["change_percent"].get(name), "+.1f") for name in change_metrics)))) + " |")
     lines += ["", f"See `{report['matrix']}-results.json` and the per-sample logs for raw latency and unavailable metrics."]
     return "\n".join(lines) + "\n"
 
@@ -1430,10 +1451,17 @@ def main():
             levels, requests, repetitions = fang_only_cells(args.matrix, names[:-1])
             report.update(requests_per_sample=requests, repetitions=repetitions, clients=list(levels))
             report["metadata"]["revision_by_arm"] = {"fang": report["metadata"]["fang_commit"], **{r: r for r in args.revision}}
+            report["send_q_calibration"] = calibrate_send_q()
+            report["metadata"]["requested_backlog"] = 4096
+            report["metadata"]["pss_scope"] = "post-measurement procfs smaps_rollup snapshot; not peak PSS"
         tracking = report["metadata"]["connection_tracking"] = {"before": connection_tracking()}
 
         def run_latency_sample(framework, workload, clients, mode, repetition, diagnostic):
-            row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
+            if fang_only:
+                row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env,
+                             diagnostic, report["send_q_calibration"])
+            else:
+                row = sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
             tracking["after"] = connection_tracking()
             return row
 

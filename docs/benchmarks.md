@@ -343,7 +343,11 @@ label keep their existing framework participants.
 | `fang-extended` | 1, 16, 64, 256, 1,024 | 4,096 | 2, or number of arms if larger |
 | `fang-latency` | 16, 64, 256, 1,024 | 65,536 | 6 |
 
-All three visit plaintext/JSON and keep-alive/new-TCP cells. In GitHub Actions,
+All three visit plaintext/JSON and keep-alive/new-TCP cells, verify the actual
+effective 4,096 listener backlog (capped by the same runner's somaxconn) before
+timing, and reject mismatched or unobservable listener queues rather than
+reporting unmatched runs. The listener observation is not performed during
+the timed workload. In GitHub Actions,
 select **Fang benchmarks → Run workflow**, choose the branch or tag whose Fang
 revision should be tested and select a Fang-only matrix. Leave `revisions`
 empty to measure just that selected head; no comparison percentage is
@@ -373,8 +377,10 @@ switch modes. The fast paired routine is a smoke comparison; use
 Read the linked workflow's step summary and the artifact file
 `fang-routine-results.json`, `fang-extended-results.json` or
 `fang-latency-results.json`. These retain per-repetition measurements,
-validation errors/unattempted requests, CPU and peak RSS, with raw client and
-server logs. The summaries compare medians of paired per-repetition changes,
+validation errors/unattempted requests, P50/P95/P99/P99.9, CPU/request, peak
+RSS and a post-measurement PSS snapshot where procfs reports it. The snapshot
+is not peak PSS; unavailable values stay unavailable. Raw client and server
+logs are retained. The summaries compare medians of paired per-repetition changes,
 not a ratio of independent medians. A single-revision run establishes no
 speedup; shared runner and load-generator limits still apply. A failed
 sample fails the job and remains in the artifact.

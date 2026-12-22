@@ -423,16 +423,22 @@ class FangOnlyTests(unittest.TestCase):
             with self.subTest(revisions=revisions):
                 seen = []
 
-                def fake_sample(framework, workload, clients, mode, repetition, binaries, *_):
+                def fake_sample(framework, workload, clients, mode, repetition, binaries, output, env, diagnostic, calibration):
                     self.assertEqual(set(binaries), {"fang", "client", *revisions})
+                    self.assertTrue(diagnostic["extended_tail"] and diagnostic["fang_only"])
+                    self.assertEqual(diagnostic["requested_backlog"], 4096)
                     seen.append(framework)
-                    return dict(latency_row(framework, repetition, rps=1100 if framework == "fang" else 1000,
-                                            clients=clients), workload=workload, mode=mode)
+                    row = dict(latency_row(framework, repetition, rps=1100 if framework == "fang" else 1000,
+                                           clients=clients), workload=workload, mode=mode, diagnostic=diagnostic)
+                    row["measurement"]["latency_ms"]["p99.9"] = 2.0
+                    row["memory_after"] = {"smaps_rollup": observed({"Pss": 3 * 2**20})}
+                    return row
 
                 with tempfile.TemporaryDirectory() as temp, \
                         patch("run.subprocess.check_output", return_value=head + "\n"), \
                         patch("run.metadata", return_value={"fang_commit": head, "cpu_model": "test"}), \
                         patch("run.binary_identity", return_value={}), \
+                        patch("run.calibrate_send_q", return_value={"status": "passed"}), \
                         patch("run.sample", side_effect=fake_sample), \
                         patch.object(sys, "argv", ["run.py", "--matrix", "fang-routine",
                                                    *[arg for revision in revisions for arg in ("--revision", revision)],
@@ -447,6 +453,11 @@ class FangOnlyTests(unittest.TestCase):
                 self.assertEqual(result["metadata"]["revision_by_arm"], {"fang": head, **{r: r for r in revisions}})
                 self.assertIn("Fang-only routine benchmark", text)
                 self.assertIn("samples of 4,096 requests", text)
+                self.assertIn("P99.9 ms", text)
+                self.assertIn("PSS after MiB", text)
+                self.assertTrue(all(row["values"]["p99.9_ms"]["median"] == 2.0 and
+                                    row["values"]["server_pss_after_mib"]["median"] == 3.0
+                                    for row in result["comparisons"]))
                 self.assertNotIn("| gin |", text)
                 self.assertNotIn("| axum |", text)
                 self.assertNotIn("| keratine |", text)
@@ -458,6 +469,35 @@ class FangOnlyTests(unittest.TestCase):
                 else:
                     self.assertNotIn("Percent change relative to", text)
                     self.assertTrue(all(row["change_percent"] is None for row in result["comparisons"]))
+
+    def test_fang_only_backlog_is_checked_before_measurement_without_sampling(self):
+        diagnostic = next(fang_only_cases("fang-routine", ("fang",)))[-1]
+        for backlog in (4096, 128):
+            with self.subTest(backlog=backlog), tempfile.TemporaryDirectory() as temp:
+                output = Path(temp)
+                binary = output / "fang"
+                binary.write_bytes(b"x")
+                listener = {"identity": observed({"send_q": backlog}),
+                            "sysctls": {"net/core/somaxconn": observed(4096)}}
+                with patch("run.subprocess.Popen") as popen, \
+                        patch("run.await_port", return_value=4096), \
+                        patch("run.request_phase", return_value=({"status": "passed"}, None)) as phase, \
+                        patch("run.peak_rss", return_value=observed(4)), \
+                        patch("run.listener_context", return_value=listener), \
+                        patch("run.process_memory", return_value={"smaps_rollup": observed({"Pss": 3})}):
+                    popen.return_value.wait.return_value = 0
+                    row = sample("fang", "json", 1, "new-tcp", 1,
+                                 {"fang": binary, "client": binary}, output, {}, diagnostic, {})
+                self.assertEqual(row["fang_only_listener"], listener)
+                if backlog == 4096:
+                    self.assertEqual(row["status"], "passed")
+                    self.assertEqual(phase.call_count, 3)
+                    self.assertIsNone(phase.call_args.args[-1])  # no ss sampling during timing
+                    self.assertIn("memory_after", row)
+                else:
+                    self.assertEqual(row["status"], "failed")
+                    self.assertEqual(phase.call_count, 2)
+                    self.assertIn("Send-Q differs", row["reason"])
 
     def test_fang_only_metadata_never_queries_foreign_binaries_or_rustc(self):
         with tempfile.TemporaryDirectory() as temp, \
