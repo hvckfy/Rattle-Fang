@@ -335,6 +335,28 @@ Fang has no declarative validation. The handler checks lengths and ranges and re
 - **Writing:** `JsonWriter::object` and `JsonWriter::array` put a finished `JsonWriter` or `JsonArray` into an object, and `JsonArray` has the same calls without names. A nested value is always complete, so the document is always valid JSON. The limits are 65,536 bytes and 32 levels for the complete document. Each level copies its contents once more.
 - **Written numbers:** `number()` writes the shortest decimal that reads back as the same `f64`. It has no exponent, so `1e21` is written with 22 digits, and a whole number has no fraction. Infinities and NaN are `JsonError::Invalid`.
 
+### Request input
+
+Path, query, form, header and JSON values can share one error type, `InputError`. Each field gets a plain function that returns `Result<T, InputError>`, and `InputErrors` collects the failures of several fields. The [input example](../tests/consumer/input_example.rt) reads one record from four sources. This API is implemented but not stable.
+
+| Source | Read with | Absent | Unreadable as a whole |
+| --- | --- | --- | --- |
+| Path capture | `param_value(name)` | `Missing` | — |
+| Query | `query_values()`, then `field`, `optional` or `all` | `Missing`, `None` or empty | `Document` |
+| Form | `form_values()`, then the same calls | `Missing`, `None` or empty | `Document` |
+| JSON | [`json_tree()`](#nested-json) | `Missing` or `None` | `Document` |
+| Header or another source | `TextValue::new(name, bytes)` | The application decides | — |
+
+- **Path values:** `param_value` percent-decodes the captured bytes once. `+` stays a plus. `%2F` becomes a slash in the value, also in a `:name` capture, so do not use the value as a file path without a check. A decoded C0 control such as NUL, or DEL, is `WrongType`. A malformed escape gets the fixed 400 before routing. Routes compare the raw path before this, so decoding never selects a route, and `param()` still returns the raw bytes.
+- **Conversions:** `string()` requires UTF-8, and `as_bytes()` returns the decoded bytes without that check. `unsigned()` accepts ASCII digits in the full `u64` range, with the rules of `query_u64`. `boolean()` accepts `true` and `false`. An empty value is only a string. For other types, convert `as_bytes()` and return `invalid()`.
+- **Repeated names:** `field` and `optional` return `Duplicate`; `all` returns every value in wire order.
+- **Cost:** `query_values()` and `form_values()` decode all pairs, so call each once per request and pass the result on when several functions need it.
+- **Application rules:** `invalid()` rejects a value that was read. For a rule about several fields, choose the field to name, or use `InputError::new`.
+- **Several errors:** `InputErrors::keep(result)` returns the value as `Some`, or records the error. `response()` builds `{"errors":[{"error":"missing","field":"limit"}]}` with the objects of a single error, in call order. The status is 422 if every error is `Invalid` and 400 otherwise. It keeps the first 32 errors.
+- **Names:** The error names the field and not its source, so give the values of one endpoint different names.
+
+Fang has no trait for this. Without procedural macros, an implementation would still name and convert each field, and the trait would only shorten the call that starts the conversion.
+
 ### Bounded HTML text escaping (implemented; hosted verification passed)
 
 `escape_html_text(bytes)` validates UTF-8 and returns owned bytes for ordinary HTML text. It escapes exactly `&` as `&amp;`, `<` as `&lt;`, `>` as `&gt;`, `"` as `&quot;`, and `'` as `&#x27;`. Other bytes, including non-ASCII UTF-8, are copied unchanged, and existing entity spellings such as `&amp;` are escaped literally.

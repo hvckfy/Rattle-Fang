@@ -23,6 +23,7 @@ mod server;
 mod stream;
 #[cfg(test)]
 mod stream_tests;
+mod text_input;
 mod trusted_proxies;
 
 pub use crate::app::{App, BoundApp};
@@ -31,7 +32,7 @@ pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
 pub use crate::cors::Cors;
 pub use crate::html::escape_html_text;
 pub use crate::mime::mime_type_for_name;
-pub use crate::input_error::{InputError, InputErrorKind};
+pub use crate::input_error::{InputError, InputErrorKind, InputErrors};
 pub use crate::json::{quote_json_string, JsonError, JsonFieldError, JsonIntegerError, JsonText};
 pub use crate::json_record::{JsonArray, JsonObject, JsonRecordError, JsonWriter};
 pub use crate::json_tree::{JsonTree, JsonValue};
@@ -41,6 +42,7 @@ pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
 pub use crate::server::{ConcurrentConfig, Server, ServerConfig};
 pub use crate::stream::StreamWriter;
+pub use crate::text_input::{TextValue, TextValues};
 pub use crate::trusted_proxies::TrustedProxies;
 
 use crate::body_budget::{BodyBudget, Reservation};
