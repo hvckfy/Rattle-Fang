@@ -421,6 +421,59 @@ fn fragmented_message_errors_and_bound() {
     assert!(matches!(messages.push(h, p), Err(FrameError::Protocol)));
 }
 
+/// Incremental UTF-8 validation across a text message. The first continuation
+/// bounds enforce shortest forms, exclude surrogates, and cap scalar values.
+struct Utf8State {
+    left: u8,
+    low: u8,
+    high: u8,
+}
+
+impl Utf8State {
+    fn new() -> Self { Self { left: 0, low: 0x80, high: 0xbf } }
+
+    fn push(&mut self, byte: u8) -> bool {
+        if self.left != 0 {
+            if byte < self.low || byte > self.high { return false; }
+            self.left -= 1;
+            self.low = 0x80;
+            self.high = 0xbf;
+            return true;
+        }
+        let (left, low, high) = match byte {
+            0..=0x7f => return true,
+            0xc2..=0xdf => (1, 0x80, 0xbf),
+            0xe0 => (2, 0xa0, 0xbf),
+            0xe1..=0xec | 0xee..=0xef => (2, 0x80, 0xbf),
+            0xed => (2, 0x80, 0x9f),
+            0xf0 => (3, 0x90, 0xbf),
+            0xf1..=0xf3 => (3, 0x80, 0xbf),
+            0xf4 => (3, 0x80, 0x8f),
+            _ => return false,
+        };
+        self.left = left;
+        self.low = low;
+        self.high = high;
+        true
+    }
+
+    fn complete(&self) -> bool { self.left == 0 }
+}
+
+#[test]
+fn utf8_state_rejects_non_scalar_and_incomplete_sequences() {
+    for bytes in [&[0xc0, 0x80][..], &[0xe0, 0x9f, 0x80], &[0xed, 0xa0, 0x80],
+        &[0xf0, 0x8f, 0xbf, 0xbf], &[0xf4, 0x90, 0x80, 0x80], &[0x80]] {
+        let mut state = Utf8State::new();
+        assert!(bytes.iter().any(|byte| !state.push(*byte)));
+    }
+    let mut state = Utf8State::new();
+    assert!(state.push(0xf0));
+    assert!(!state.complete());
+    assert!(state.push(0x9f) && state.push(0x98) && state.push(0x80));
+    assert!(state.complete());
+}
+
 /// State held by a parked upgraded connection. It keeps only received bytes,
 /// rather than eagerly reserving a declared payload for an idle peer.
 pub(super) struct Decoder {
@@ -429,6 +482,8 @@ pub(super) struct Decoder {
     header: Option<ClientHeader>,
     payload: Vec<u8>,
     messages: Messages,
+    utf8: Utf8State,
+    text_frame: bool,
 }
 
 impl Decoder {
@@ -437,7 +492,8 @@ impl Decoder {
     }
 
     pub(super) fn new() -> Self {
-        Self { header_bytes: [0; 14], header_count: 0, header: None, payload: Vec::new(), messages: Messages::new() }
+        Self { header_bytes: [0; 14], header_count: 0, header: None, payload: Vec::new(), messages: Messages::new(),
+            utf8: Utf8State::new(), text_frame: false }
     }
 
     /// Consume at most the supplied bytes and return at most one frame event.
@@ -452,6 +508,18 @@ impl Decoder {
                 self.header_count += 1;
                 used += 1;
                 if let Some(header) = client_header(&self.header_bytes[..self.header_count])? {
+                    self.text_frame = match header.opcode {
+                        1 | 2 => {
+                            if self.messages.pending.is_some() { return Err(FrameError::Protocol); }
+                            self.utf8 = Utf8State::new();
+                            header.opcode == 1
+                        }
+                        0 => {
+                            let Some((opcode, _)) = &self.messages.pending else { return Err(FrameError::Protocol); };
+                            *opcode == 1
+                        }
+                        _ => false,
+                    };
                     self.header = Some(header);
                     break;
                 }
@@ -459,9 +527,16 @@ impl Decoder {
         }
         let Some(header) = &self.header else { return Ok((used, None)); };
         let count = (header.length - self.payload.len()).min(input.len() - used);
+        if self.text_frame {
+            for i in 0..count {
+                let decoded = input[used + i] ^ header.mask[(self.payload.len() + i) % 4];
+                if !self.utf8.push(decoded) { return Err(FrameError::InvalidUtf8); }
+            }
+        }
         self.payload.extend_from_slice(&input[used..used + count]);
         used += count;
         if self.payload.len() != header.length { return Ok((used, None)); }
+        if self.text_frame && header.fin && !self.utf8.complete() { return Err(FrameError::InvalidUtf8); }
         let header = self.header.take().ok_or(FrameError::Protocol)?;
         let payload = std::mem::take(&mut self.payload);
         self.header_count = 0;
@@ -898,4 +973,16 @@ fn readiness_session_processes_buffered_and_partial_frames() {
     let mut close = [0; 4];
     client.read_exact(&mut close).unwrap();
     assert_eq!(close, [0x88, 2, 3, 232]);
+}
+
+#[test]
+fn decoder_rejects_invalid_utf8_before_frame_or_message_ends() {
+    let mut decoder = Decoder::new();
+    // A non-final text frame contains the start of a four-byte character.
+    let (_, event) = decoder.feed(&[0x01, 0x81, 0, 0, 0, 0, 0xf0]).unwrap();
+    assert!(matches!(event, Some(FrameEvent::Pending)));
+    // A continuation declares a longer payload but its first byte already
+    // violates the minimum scalar encoding. Do not wait for the rest.
+    assert!(matches!(decoder.feed(&[0x80, 0x83, 1, 2, 3, 4, 0x81]),
+        Err(FrameError::InvalidUtf8)));
 }
