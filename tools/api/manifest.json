@@ -544,6 +544,22 @@
       "path": "fang::App::set_error_handlers",
       "scope": "experimental_pre_1_core"
     },
+    "fang::App::set_request_log_sink|method|impl App": {
+      "attributes": [],
+      "bindings": {
+        "App": "crate::app::App",
+        "RequestLogEvent": "crate::request_log::RequestLogEvent"
+      },
+      "declaration": "impl App ; pub fn set_request_log_sink < F > ( & mut self , sink : F ) where F : Fn ( & RequestLogEvent < '_ > ) + Send + Sync + 'static",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl App"
+      },
+      "kind": "method",
+      "origin": "crate::app::App",
+      "path": "fang::App::set_request_log_sink",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::App::set_requests_per_connection|method|impl App": {
       "attributes": [],
       "bindings": {
@@ -3899,6 +3915,222 @@
       "reexport": "crate::routing::RequestError",
       "scope": "experimental_pre_1_core"
     },
+    "fang::RequestLogDraft::Buffered|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Buffered",
+      "details": {
+        "index": 0,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::request_log::RequestLogDraft",
+      "path": "fang::RequestLogDraft::Buffered",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogDraft::Deferred|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Deferred",
+      "details": {
+        "index": 3,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::request_log::RequestLogDraft",
+      "path": "fang::RequestLogDraft::Deferred",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogDraft::Rejected|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Rejected",
+      "details": {
+        "index": 4,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::request_log::RequestLogDraft",
+      "path": "fang::RequestLogDraft::Rejected",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogDraft::Stream|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Stream",
+      "details": {
+        "index": 1,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::request_log::RequestLogDraft",
+      "path": "fang::RequestLogDraft::Stream",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogDraft::Upgrade|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Upgrade",
+      "details": {
+        "index": 2,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::request_log::RequestLogDraft",
+      "path": "fang::RequestLogDraft::Upgrade",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogDraft|enum": {
+      "attributes": [
+        "derive ( Clone , Copy , Debug , PartialEq , Eq )"
+      ],
+      "bindings": {},
+      "declaration": "pub enum RequestLogDraft",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::request_log::RequestLogDraft",
+      "path": "fang::RequestLogDraft",
+      "reexport": "crate::request_log::RequestLogDraft",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogEvent.draft|field": {
+      "attributes": [],
+      "bindings": {
+        "RequestLogDraft": "crate::request_log::RequestLogDraft"
+      },
+      "declaration": "pub draft : RequestLogDraft",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::request_log::RequestLogEvent",
+      "path": "fang::RequestLogEvent.draft",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogEvent.elapsed|field": {
+      "attributes": [],
+      "bindings": {
+        "Duration": "std::time::Duration"
+      },
+      "declaration": "pub elapsed : Option < Duration >",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::request_log::RequestLogEvent",
+      "path": "fang::RequestLogEvent.elapsed",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogEvent.route|field": {
+      "attributes": [],
+      "bindings": {
+        "RequestLogRoute": "crate::request_log::RequestLogRoute"
+      },
+      "declaration": "pub route : RequestLogRoute < 'a >",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::request_log::RequestLogEvent",
+      "path": "fang::RequestLogEvent.route",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogEvent.status|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub status : Option < u16 >",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::request_log::RequestLogEvent",
+      "path": "fang::RequestLogEvent.status",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogEvent|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct RequestLogEvent < 'a >",
+      "details": {
+        "has_private_fields": false,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::request_log::RequestLogEvent",
+      "path": "fang::RequestLogEvent",
+      "reexport": "crate::request_log::RequestLogEvent",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogRoute::CorsPreflight|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "CorsPreflight",
+      "details": {
+        "index": 3,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::request_log::RequestLogRoute",
+      "path": "fang::RequestLogRoute::CorsPreflight",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogRoute::InvalidUpgrade|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "InvalidUpgrade",
+      "details": {
+        "index": 4,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::request_log::RequestLogRoute",
+      "path": "fang::RequestLogRoute::InvalidUpgrade",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogRoute::Matched|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Matched { method : & 'a [ u8 ] , pattern : & 'a [ u8 ] }",
+      "details": {
+        "index": 0,
+        "shape": "named"
+      },
+      "kind": "variant",
+      "origin": "crate::request_log::RequestLogRoute",
+      "path": "fang::RequestLogRoute::Matched",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogRoute::MethodNotAllowed|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "MethodNotAllowed",
+      "details": {
+        "index": 2,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::request_log::RequestLogRoute",
+      "path": "fang::RequestLogRoute::MethodNotAllowed",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogRoute::NotFound|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "NotFound",
+      "details": {
+        "index": 1,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::request_log::RequestLogRoute",
+      "path": "fang::RequestLogRoute::NotFound",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RequestLogRoute|enum": {
+      "attributes": [
+        "derive ( Clone , Copy , Debug , PartialEq , Eq )"
+      ],
+      "bindings": {},
+      "declaration": "pub enum RequestLogRoute < 'a >",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::request_log::RequestLogRoute",
+      "path": "fang::RequestLogRoute",
+      "reexport": "crate::request_log::RequestLogRoute",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::RequestValues::get_mut|method|impl RequestValues": {
       "attributes": [],
       "bindings": {
@@ -4769,6 +5001,22 @@
       "kind": "method",
       "origin": "crate::routing::RouterBuilder",
       "path": "fang::RouterBuilder::set_global_layers",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::RouterBuilder::set_request_log_sink|method|impl RouterBuilder": {
+      "attributes": [],
+      "bindings": {
+        "RequestLogEvent": "crate::request_log::RequestLogEvent",
+        "RouterBuilder": "crate::routing::RouterBuilder"
+      },
+      "declaration": "impl RouterBuilder ; pub fn set_request_log_sink < F > ( & mut self , sink : F ) where F : Fn ( & RequestLogEvent < '_ > ) + Send + Sync + 'static",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl RouterBuilder"
+      },
+      "kind": "method",
+      "origin": "crate::routing::RouterBuilder",
+      "path": "fang::RouterBuilder::set_request_log_sink",
       "scope": "experimental_pre_1_core"
     },
     "fang::RouterBuilder::trust_proxies|method|impl RouterBuilder": {
