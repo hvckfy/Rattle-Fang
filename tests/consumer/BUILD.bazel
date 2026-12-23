@@ -356,4 +356,5 @@ rattle_binary(
     srcs = ["h2spec_fixture.rt"],
     deps = ["@fang//:fang", "@rattle//library/std"],
     o3 = True,
+    tags = ["manual"],
 )

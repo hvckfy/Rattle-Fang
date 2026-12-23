@@ -2,7 +2,8 @@
 
 use fang::{App, ApplicationError, Http2Config, Http2Server, Response, Status};
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -17,6 +18,13 @@ fn main() -> io::Result<()> {
     app.get(b"/", response)?;
     app.head(b"/", response)?;
     app.post(b"/", response)?;
+    // Independent modern raw tests use this dispatch witness. The historical
+    // suite remains on / and never observes this counter.
+    let hits = Arc::new(AtomicUsize::new(0));
+    app.get(b"/witness", move |_: &fang::Request, _: &mut fang::RequestValues| {
+        hits.fetch_add(1, Ordering::Release);
+        Response::text(&format!("{}", hits.load(Ordering::Acquire)))
+    })?;
     let router = app.into_router()?;
     let server = Http2Server::bind("127.0.0.1:0", Http2Config {
         connections: 64, workers: 4, drain_timeout: Duration::from_secs(2),
