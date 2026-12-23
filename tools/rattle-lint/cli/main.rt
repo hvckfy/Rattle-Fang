@@ -1,0 +1,63 @@
+#![dialect(Rust)]
+
+use rattle_lint::{lint,valid_path,read_bounded,Config,MAX_CONFIG_BYTES,MAX_SOURCE_BYTES,MAX_FILES,MAX_TOTAL_BYTES,MAX_TOTAL_DIAGNOSTICS,ReadError};
+
+fn usage(){println!("rattle-lint [--config exact-exemptions.tsv] SOURCE.rt SOURCE.rs ...");}
+fn main()->u8{
+    let mut args=match std::env::try_args(){Ok(a)=>a,Err(_)=>{println!("<arguments>:1:1: error[RL091] invalid UTF-8 argument");return 2;}};
+    args.next();
+    let Some(first)=args.next() else{usage();return 2;};
+    if first=="--help"&&args.next().is_none(){usage();return 0;}
+    let mut config=Config::empty();let mut paths=Vec::new();
+    if first=="--config"{
+        let Some(path)=args.next() else{usage();return 2;};
+        if !valid_path(&path){println!("<config>:1:1: error[RL091] invalid relative path");return 2;}
+        let data=match read_bounded(&path,MAX_CONFIG_BYTES){
+            Ok(data)=>data,Err(ReadError::Limit)=>{println!("{}:1:1: error[RL092] config limit",path);return 2;},
+            Err(_)=>{println!("{}:1:1: error[RL091] config unavailable/unsafe path",path);return 2;}
+        };
+        config=match Config::parse(&data){
+            Ok(c)=>c,Err(e)=>{println!("{}:{}:1: error[RL091] invalid or duplicate exemption",path,e.line);return 2;}
+        };
+    }else{paths.push(first);}
+    for path in args{
+        if paths.len()>=MAX_FILES{println!("<arguments>:1:1: error[RL092] too many paths");return 2;}
+        paths.push(path);
+    }
+    if paths.is_empty(){usage();return 2;}
+    for path in &paths{
+        if !valid_path(path)||!(path.ends_with(".rt")||path.ends_with(".rs")){
+            println!("<arguments>:1:1: error[RL091] invalid source path");return 2;
+        }
+    }
+    paths.sort();
+    for i in 1..paths.len(){
+        if paths[i]==paths[i-1]{println!("<arguments>:1:1: error[RL091] duplicate source path");return 2;}
+    }
+    let mut exit=0u8;let mut total_bytes=0usize;let mut total_diagnostics=0usize;
+    for path in paths{
+        let data=if config.excluded(&path).is_some(){Vec::new()}else{match read_bounded(&path,MAX_SOURCE_BYTES){
+            Ok(data)=>data,Err(ReadError::Limit)=>{println!("{}:1:1: error[RL092] source limit",path);println!("{}: coverage=invalid",path);exit=2;continue;},
+            Err(_)=>{println!("{}:1:1: error[RL091] source unavailable/unsafe path",path);println!("{}: coverage=invalid",path);exit=2;continue;}
+        }};
+        if data.len()>MAX_TOTAL_BYTES-total_bytes{
+            println!("<inventory>:1:1: error[RL092] total source byte limit; remaining paths not analyzed");return 2;
+        }
+        total_bytes+=data.len();
+        let report=lint(&path,&data,&config);
+        let count=report.diagnostics.len()+report.suppressed.len();
+        if count>MAX_TOTAL_DIAGNOSTICS-total_diagnostics{
+            println!("<inventory>:1:1: error[RL092] total diagnostic limit; remaining paths not analyzed");return 2;
+        }
+        total_diagnostics+=count;
+        for d in &report.diagnostics{
+            println!("{}:{}:{}: {}[{}] {}: {}",path,d.line,d.column,d.rule.severity(),d.rule.id(),d.symbol,d.rule.message());
+        }
+        for d in &report.suppressed{
+            println!("{}:{}:{}: suppressed[{}] {}: {}",path,d.line,d.column,d.rule,d.symbol,d.reason);
+        }
+        println!("{}: coverage={} names={} opaque={} skipped={} violations={} suppressed={}",path,report.coverage.name(),report.examined_names,report.opaque_groups,report.skipped_contexts,report.diagnostics.len(),report.suppressed.len());
+        exit=exit.max(report.exit_status());
+    }
+    exit
+}
