@@ -85,6 +85,30 @@ fn failure(rule:Rule,coverage:Coverage,at:usize,lines:&[usize])->Report{
     Report{coverage,diagnostics:vec![Diagnostic{rule,line,column,symbol:String::from("-")}],
         examined_names:0,opaque_groups:0,skipped_contexts:0,suppressed:Vec::new()}
 }
+// In the Rust subset, the spelling "proof" can also denote an ordinary
+// value. Recognize only a direct let with a literal RHS, then an entire
+// positional argument in a directly nested call in that same brace group.
+// This is not name resolution: other uses remain unsupported.
+fn simple_proof_value(src:&[u8],tokens:&[lexer::Token],i:usize,frames:&mut [(usize,bool)])->bool{
+    let Some(&(top,_))=frames.last() else{return false;};
+    let text=|n:usize|match tokens.get(n){Some(t)=>t.text(src),None=>b"".as_slice()};
+    if tokens[top].text(src)==b"{" {
+        let local=(i>0&&text(i-1)==b"let")||(i>1&&text(i-2)==b"let"&&text(i-1)==b"mut");
+        if local&&text(i+1)==b"="&&matches!(tokens.get(i+2),Some(t) if t.kind==lexer::Kind::Literal)&&text(i+3)==b";"{
+            if let Some(frame)=frames.last_mut(){frame.1=true;}
+            return true;
+        }
+        return false;
+    }
+    if frames.len()<2||tokens[top].text(src)!=b"("||top==0||tokens[top-1].kind!=lexer::Kind::Name{
+        return false;
+    }
+    let (parent,declared)=frames[frames.len()-2];
+    let callee=tokens[top-1].text(src);
+    if !declared||tokens[parent].text(src)!=b"{"||naming::proof_word(callee)||i==0{return false;}
+    if callee==b"if"||callee==b"while"||callee==b"for"||callee==b"match"||callee==b"return"||callee==b"fn"||(top>1&&text(top-2)==b"fn"){return false;}
+    (text(i-1)==b"("||text(i-1)==b",")&&(text(i+1)==b")"||text(i+1)==b",")
+}
 /// Report deterministic in increasing source position. Unknown syntax discards
 /// *all* potential findings rather than reporting false success/partial names.
 pub fn lint(path:&str,src:&[u8],config:&Config)->Report{
@@ -101,10 +125,16 @@ pub fn lint(path:&str,src:&[u8],config:&Config)->Report{
     // Proof text, unsupported grammar, or unknown identifier/literal tokens
     // are not parsed. Any occurrence outside opaque groups invalidates the
     // whole source's coverage, even when earlier declarations looked obvious.
+    let mut frames:Vec<(usize,bool)>=Vec::new();
     for i in 0..tokens.len(){
-        let t=&tokens[i];
+        let t=&tokens[i];let word=t.text(src);
+        if t.kind==lexer::Kind::Punct{
+            if word==b"{"||word==b"["||word==b"("{frames.push((i,false));}
+            else if word==b"}"||word==b"]"||word==b")"{frames.pop();}
+        }
+        let proof_as_value=word==b"proof"&&simple_proof_value(src,&tokens,i,&mut frames);
         let proof_for=t.text(src)==b"for"&&matches!(tokens.get(i+1),Some(next) if next.kind==lexer::Kind::Literal);
-        if proof_for||t.kind==lexer::Kind::Unknown || (t.kind==lexer::Kind::Punct&&t.text(src)==b"$") || (t.kind==lexer::Kind::Name&&naming::proof_word(t.text(src))){
+        if proof_for||t.kind==lexer::Kind::Unknown || (t.kind==lexer::Kind::Punct&&t.text(src)==b"$") || (t.kind==lexer::Kind::Name&&naming::proof_word(word)&&!proof_as_value){
             return failure(Rule::Coverage,Coverage::Unsupported,t.start,&lines);
         }
     }
