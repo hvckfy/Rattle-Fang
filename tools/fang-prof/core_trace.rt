@@ -45,10 +45,18 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static WRITING: AtomicBool = AtomicBool::new(false);
 static BUSY_DROPS: AtomicUsize = AtomicUsize::new(0);
 static COUNT_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static ACTIVE_TRACE_RATE: AtomicUsize = AtomicUsize::new(TRACE_RATE);
 
-pub fn initialize_core_trace() {
-    if TRACE_RATE == 0 || TRACE_RATE > MAX_SAMPLE_RATE { return; }
+pub fn initialize_core_trace() { initialize_trace(TRACE_RATE); }
+
+/// Generated fixture-only entry point: retain every eligible span subject to the
+/// same fixed capacity and non-waiting writer gate.
+pub fn initialize_core_trace_all() { initialize_trace(1); }
+
+fn initialize_trace(rate: usize) {
+    if rate == 0 || rate > MAX_SAMPLE_RATE { return; }
     if let Some(timeline) = Timeline::new(TRACE_CAPACITY) {
+        ACTIVE_TRACE_RATE.store(rate, Ordering::Relaxed);
         *TRACE.lock().unwrap() = Some(TraceState { origin: Instant::try_now().ok(), timeline });
         ENABLED.store(true, Ordering::Release);
     }
@@ -62,15 +70,16 @@ struct TraceStart {
 fn begin_trace(ticket: usize) -> Option<TraceStart> {
     if !ENABLED.load(Ordering::Acquire) { return None; }
     let correlation = CURRENT.get();
+    let rate = ACTIVE_TRACE_RATE.load(Ordering::Relaxed);
     let selected = match correlation {
-        Some(id) => id.selected(TRACE_RATE),
-        None => ticket % TRACE_RATE == 0,
+        Some(id) => id.selected(rate),
+        None => ticket % rate == 0,
     };
     if !selected { return None; }
     Some(TraceStart { correlation, start: Instant::try_now().ok() })
 }
 
-fn finish_trace(stage: usize, trace: TraceStart, end: Option<Instant>, bytes: usize) {
+fn finish_trace(stage: usize, trace: TraceStart, end: Option<Instant>, bytes: usize, completion: Completion) {
     if WRITING.swap(true, Ordering::Acquire) {
         if BUSY_DROPS.fetch_add(1, Ordering::Relaxed) == usize::MAX {
             COUNT_OVERFLOW.store(true, Ordering::Relaxed);
@@ -95,7 +104,7 @@ fn finish_trace(stage: usize, trace: TraceStart, end: Option<Instant>, bytes: us
                 }
                 _ => None,
             };
-            state.timeline.record(stage, trace.correlation, timing, bytes);
+            state.timeline.record_with_completion(stage, trace.correlation, timing, bytes, completion);
         }
     }
     WRITING.store(false, Ordering::Release);
@@ -108,15 +117,20 @@ fn print_trace() {
     let timeline = state.timeline;
     let overflow = timeline.overflow();
     let missing = timeline.missing_clock();
-    println!("TRACE_META {} {} {} {} {} {} {} {}", TRACE_RATE, TRACE_CAPACITY,
+    println!("TRACE_META {} {} {} {} {} {} {} {}", ACTIVE_TRACE_RATE.load(Ordering::Relaxed), TRACE_CAPACITY,
         timeline.events().len(), overflow, missing, BUSY_DROPS.load(Ordering::Relaxed),
         if COUNT_OVERFLOW.load(Ordering::Relaxed) || overflow == usize::MAX || missing == usize::MAX { 1 } else { 0 },
         if GENERATION_EXHAUSTED.load(Ordering::Relaxed) { 1 } else { 0 });
     for event in timeline.events() {
+        let completion = match event.completion {
+            Completion::Unspecified => 0,
+            Completion::Resumed => 1,
+            Completion::Terminal => 2,
+        };
         match event.correlation {
-            Some(id) => println!("TRACE_EVENT {} {} {} {} {} {} {}", event.stage, id.slot,
-                id.generation, id.ordinal, event.start_ns, event.duration_ns, event.logical_bytes),
-            None => println!("TRACE_EVENT {} 0 0 0 {} {} {}", event.stage, event.start_ns, event.duration_ns, event.logical_bytes),
+            Some(id) => println!("TRACE_EVENT {} {} {} {} {} {} {} {}", event.stage, id.slot,
+                id.generation, id.ordinal, event.start_ns, event.duration_ns, event.logical_bytes, completion),
+            None => println!("TRACE_EVENT {} 0 0 0 {} {} {} {}", event.stage, event.start_ns, event.duration_ns, event.logical_bytes, completion),
         }
     }
 }
