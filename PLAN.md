@@ -199,6 +199,10 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 | Concurrency | Admission, slot and worker transitions in `src/server.rt` and `src/pool.rt` | Every transition preserves `active <= workers`, `connections <= workers + queue_capacity` and at most one socket in admission. Each live socket has exactly one owner: the acceptor, its slot, one worker or the set of answered connections. A report reaches only the connection that armed it, and refusal closes a socket without dispatch. Include empty and full slots. | No fairness or progress guarantee for blocked workers, callbacks or I/O. | Consumer capacity, overload and worker-lifecycle tests. | Planned |
 | Graceful shutdown | Serial stop and concurrent drain/join in `src/server.rt` and `src/pool.rt` | Allow at most the one admission already racing with stop; admit none after the drain transition. In concurrent drain, close the listener before any waiting request starts. Authorize a waiting request only when its sampled monotonic time is before the cutoff; do not claim that its dispatch completes before the cutoff. Zero drain permits no waiting request. Discard leftovers without dispatch; return only after started workers join. | Completion requires workers to be scheduled, callbacks and I/O to return, and the monotonic clock to progress. The cutoff is not a return deadline. | Consumer idle/active stop, drain, listener release and rebind cases. | Planned |
 
+#### Redis pool
+
+**FANG-035 [#357](https://github.com/hvckfy/Rattle-Fang/issues/357) — Implemented.** The optional [Redis pool](packages/fang-redis/src/pool.rt) uses [slot contracts](packages/fang-redis/src/slots.rt) for bounded admission, dial completion, lease return and closure. The live count includes the idle list, outstanding leases and reserved dials. See the [evidence matrix](docs/GUARANTEES.md) for the proof boundary and separate fault and backend tests.
+
 #### First proof increment
 
 - [ ] **FANG-035: Verify bounded request size steps** — In progress; Content-Length byte step and complete digit fold CI-verified and merged
