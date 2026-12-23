@@ -33,7 +33,7 @@ The [independent hosted fixture](tests/interop.rt) uses explicit schema code inc
 
 ## Cursor and writer contracts
 
-The [production helpers](src/bounds.rt) and [list lemmas](proofs/Lib.antt) specify each step. A successful read takes exactly the requested prefix and leaves its suffix. The length-delimited step rejects a size above 65,531 before conversion and checks the remaining bytes before slicing. A failed payload read leaves the payload untouched. The tag and length may already be consumed. Stop using the reader on error. String conversion preserves every byte on success and returns only `Utf8` on invalid input.
+The [production helpers](src/bounds.rt) and [list lemmas](proofs/Lib.antt) specify each step. A successful read takes exactly the requested prefix and leaves its suffix. The length-delimited step rejects a size above 65,531 before conversion and checks the remaining bytes before slicing. A rejected length-delimited split leaves the payload untouched. The tag and length may already be consumed. A truncated varint can consume all remaining bytes. Stop using the reader on error. String conversion preserves every byte on success and returns only `Utf8` on invalid input.
 
 An embedded message spends one level. While skipping groups, inherited depth plus the number of unmatched starts stays at most 16. Each matching end removes the most recent start. A mismatch terminates the read. A length-delimited payload inside a group is opaque even if it contains end-tag bytes.
 

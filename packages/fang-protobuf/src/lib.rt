@@ -510,12 +510,16 @@ mod tests {
         let mut reader = Reader::new(b"\x0eab").unwrap();
         assert!(matches!(reader.next(), Err(Error::WireType)));
         assert_eq!(reader.cursor.rest, b"ab");
+        let mut reader = Reader::new(b"\x08\x80").unwrap();
+        assert!(matches!(reader.next(), Err(Error::Truncated)));
+        assert!(reader.cursor.rest.is_empty());
     }
 
     #[test]
     fn nested_groups_share_the_message_depth_budget() {
+        // Two groups below 14 or 15 messages reach depths 16 and 17.
         // End tags inside the bytes payload must not close either group.
-        for depth in [MAX_DEPTH - 2, MAX_DEPTH - 1] {
+        for depth in [14, 15] {
             let mut nested = b"\x0b\x13\x1a\x02\x14\x0c\x14\x0c\x20\x09".to_vec();
             for _ in 0..depth {
                 let mut writer = Writer::new();
@@ -526,7 +530,7 @@ mod tests {
             for _ in 0..depth {
                 reader = reader.next().unwrap().unwrap().message().unwrap();
             }
-            if depth == MAX_DEPTH - 2 {
+            if depth == 14 {
                 assert_eq!(reader.next().unwrap().unwrap().wire_type(), 3);
                 assert_eq!(reader.cursor.rest, b"\x20\x09");
                 assert_eq!(reader.next().unwrap().unwrap().uint32(), Ok(9));
