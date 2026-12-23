@@ -27,6 +27,14 @@ fn config_and_math_boundaries() {
     assert!(!invalid.valid());
     assert!(matches!(PolicySet::new(&[]), Err(Error::InvalidConfig)));
     assert!(matches!(PolicySet::new(&vec![c; MAX_ENDPOINTS + 1]), Err(Error::InvalidConfig)));
+    assert!(math::same_epoch(u64::MAX, u64::MAX));
+    assert!(!math::same_epoch(0, u64::MAX));
+    assert!(!math::same_epoch(u64::MAX, 0));
+    assert_eq!(math::threshold_step(0, 1), None);
+    assert_eq!(math::threshold_step(0, 2), Some(1));
+    assert_eq!(math::threshold_step(u32::MAX - 2, u32::MAX), Some(u32::MAX - 1));
+    assert_eq!(math::threshold_step(u32::MAX - 1, u32::MAX), None);
+    assert_eq!(math::threshold_step(u32::MAX, u32::MAX), None);
     assert_eq!(math::reserve(u32::MAX, u32::MAX), None);
     assert_eq!(math::reserve(1, 2), Some(2));
     assert_eq!(math::release(0), None);

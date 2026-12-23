@@ -318,7 +318,7 @@ impl Core {
         self.release_physical()?;
         self.count_health(health);
         self.advance(now, false)?;
-        if ticket.generation != self.generation {
+        if !math::same_epoch(ticket.generation, self.generation) {
             self.metrics.stale = self.metrics.stale.saturating_add(1);
             return Ok(());
         }
@@ -327,8 +327,10 @@ impl Core {
             Phase::Closed => {
                 if health == Health::Success { self.failures = 0; }
                 else if health == Health::Failure {
-                    self.failures = math::capped_add(self.failures as u64, 1, c.failure_threshold as u64) as u32;
-                    if self.failures >= c.failure_threshold { self.open(now, c)?; }
+                    match math::threshold_step(self.failures, c.failure_threshold) {
+                        Some(count) => self.failures = count,
+                        None => self.open(now, c)?,
+                    }
                 }
             }
             Phase::HalfOpen { until, successes, probes } => {
@@ -336,13 +338,18 @@ impl Core {
                 let Some(probes) = math::release(probes) else { self.poison(); return Err(Error::Clock); };
                 if health == Health::Failure { self.open(now, c)?; }
                 else {
-                    let successes = if health == Health::Success { math::capped_add(successes as u64, 1, c.probe_successes as u64) as u32 } else { successes };
-                    if successes == c.probe_successes {
-                        self.bump()?;
-                        self.phase = Phase::Closed;
-                        self.failures = 0;
-                        self.metrics.recovered = self.metrics.recovered.saturating_add(1);
-                    } else { self.phase = Phase::HalfOpen { until, successes, probes }; }
+                    let progress = if health == Health::Success {
+                        math::threshold_step(successes, c.probe_successes)
+                    } else { Some(successes) };
+                    match progress {
+                        Some(successes) => self.phase = Phase::HalfOpen { until, successes, probes },
+                        None => {
+                            self.bump()?;
+                            self.phase = Phase::Closed;
+                            self.failures = 0;
+                            self.metrics.recovered = self.metrics.recovered.saturating_add(1);
+                        }
+                    }
                 }
             }
             Phase::Open { .. } => { self.poison(); return Err(Error::Clock); }
@@ -354,7 +361,7 @@ impl Core {
         if self.release_physical().is_err() { return; }
         self.metrics.abandoned = self.metrics.abandoned.saturating_add(1);
         self.count_health(Health::Neutral);
-        if ticket.generation != self.generation {
+        if !math::same_epoch(ticket.generation, self.generation) {
             self.metrics.stale = self.metrics.stale.saturating_add(1);
             return;
         }
