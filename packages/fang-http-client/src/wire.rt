@@ -1,0 +1,263 @@
+//! Bounded HTTP/1.1 request and response syntax, RFC 9110 and 9112.
+use crate::Error;
+pub const MAX_HEAD: usize = 16384;
+pub const MAX_LINE: usize = 4096;
+pub const MAX_FIELDS: usize = 64;
+pub const MAX_TRAILERS: usize = 8192;
+pub const MAX_BODY: usize = 16 * 1024 * 1024;
+const MAX_TARGET: usize = 2048;
+
+fn token(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+fn ascii_lower(b: u8) -> u8 { if b >= b'A' && b <= b'Z' { b + 32 } else { b } }
+pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x,y)| ascii_lower(*x) == ascii_lower(*y))
+}
+fn trim_leading(mut b: &[u8]) -> &[u8] {
+    while !b.is_empty() && (b[0]==b' ' || b[0]==b'\t') { b=&b[1..]; }
+    b
+}
+fn trim_ows(mut b: &[u8]) -> &[u8] {
+    while !b.is_empty() && (b[0] == b' ' || b[0] == b'\t') { b = &b[1..]; }
+    while !b.is_empty() && (b[b.len()-1] == b' ' || b[b.len()-1] == b'\t') { b = &b[..b.len()-1]; }
+    b
+}
+fn value_ok(b: &[u8]) -> bool { b.iter().all(|v| *v == b'\t' || (*v >= 32 && *v != 127)) }
+fn forbidden_request(n: &[u8]) -> bool {
+    [b"host".as_slice(), b"content-length", b"transfer-encoding", b"connection",
+        b"proxy-connection", b"keep-alive", b"upgrade", b"expect", b"te", b"trailer",
+        b"proxy-authorization", b"proxy-authenticate"].iter().any(|v| same(n,v))
+}
+
+/// Header values retain bytes. Construction rejects injection and excessive length.
+/// Not Debug: a value can contain a bearer token, cookie or private data.
+pub struct Header { name: Vec<u8>, value: Vec<u8> }
+impl Header {
+    pub fn new(name: &[u8], value: &[u8]) -> Result<Self, Error> {
+        if name.is_empty() || name.len() > 128 || value.len() > MAX_LINE
+            || !name.iter().all(|b| token(*b)) || !value_ok(value) {
+            return Err(Error::Input);
+        }
+        let value = trim_ows(value);
+        if name.len()+value.len()+2 > MAX_LINE { return Err(Error::Limit); }
+        Ok(Self { name: name.to_vec(), value: value.to_vec() })
+    }
+    pub fn name(&self) -> &[u8] { &self.name }
+    pub fn value(&self) -> &[u8] { &self.value }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Method { Get, Head, Post, Put, Delete, Patch, Options }
+impl Method {
+    fn bytes(self) -> &'static [u8] {
+        match self { Self::Get => b"GET", Self::Head => b"HEAD", Self::Post => b"POST",
+            Self::Put => b"PUT", Self::Delete => b"DELETE", Self::Patch => b"PATCH", Self::Options => b"OPTIONS" }
+    }
+}
+
+/// Caller-provided origin-form target, already URI-encoded. Redirects and
+/// arbitrary schemes are not interpreted by this type.
+pub struct Request { method: Method, target: Vec<u8>, fields: Vec<Header>, bytes: usize }
+impl Request {
+    pub fn new(method: Method, target: &[u8]) -> Result<Self, Error> {
+        if target.is_empty() || target.len() > MAX_TARGET || target[0] != b'/'
+            || target.starts_with(b"//") || !target.iter().all(|b| *b >= 33 && *b <= 126 && *b != b'#' && *b != b'\\') {
+            return Err(Error::Input);
+        }
+        let mut i=0;
+        while i<target.len() {
+            if target[i] == b'%' {
+                if target.len()-i < 3 || !target[i+1].is_ascii_hexdigit() || !target[i+2].is_ascii_hexdigit() { return Err(Error::Input); }
+                i+=3;
+            } else { i+=1; }
+        }
+        Ok(Self { method, target: target.to_vec(), fields: Vec::new(), bytes: 0 })
+    }
+    pub fn add_header(&mut self, field: Header) -> Result<(), Error> {
+        if forbidden_request(field.name()) { return Err(Error::Input); }
+        let length = field.name.len()+field.value.len()+4;
+        if self.fields.len() >= MAX_FIELDS-3 || length > MAX_HEAD-self.bytes { return Err(Error::Limit); }
+        self.bytes += length;
+        self.fields.push(field); Ok(())
+    }
+    pub fn method(&self) -> Method { self.method }
+    pub(crate) fn encode(&self, authority: &[u8], length: usize, close: bool) -> Result<Vec<u8>, Error> {
+        if length > MAX_BODY { return Err(Error::Limit); }
+        let mut b=Vec::new();
+        b.extend_from_slice(self.method.bytes()); b.push(b' '); b.extend_from_slice(&self.target);
+        b.extend_from_slice(b" HTTP/1.1\r\nHost: "); b.extend_from_slice(authority);
+        b.extend_from_slice(b"\r\nContent-Length: "); b.extend_from_slice(length.to_string().as_bytes());
+        b.extend_from_slice(b"\r\n");
+        if close { b.extend_from_slice(b"Connection: close\r\n"); }
+        for f in &self.fields {
+            b.extend_from_slice(f.name()); b.extend_from_slice(b": "); b.extend_from_slice(f.value()); b.extend_from_slice(b"\r\n");
+        }
+        b.extend_from_slice(b"\r\n");
+        if b.len() > MAX_HEAD { return Err(Error::Limit); }
+        Ok(b)
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BodyKind { None, Fixed(usize), Chunked, Close }
+
+pub struct ResponseHead { status: u16, fields: Vec<Header>, body: BodyKind, persistent: bool }
+impl ResponseHead {
+    pub fn status(&self) -> u16 { self.status }
+    pub fn fields(&self) -> &[Header] { &self.fields }
+    pub fn body_kind(&self) -> BodyKind { self.body }
+    pub fn persistent(&self) -> bool { self.persistent }
+}
+
+fn decimal(bytes: &[u8]) -> Result<usize, Error> {
+    if bytes.is_empty() || bytes.len()>20 { return Err(Error::Protocol); }
+    let mut n=0usize;
+    for b in bytes {
+        if !b.is_ascii_digit() { return Err(Error::Protocol); }
+        n=n.checked_mul(10).and_then(|v| v.checked_add((*b-b'0') as usize)).ok_or(Error::Limit)?;
+    }
+    Ok(n)
+}
+/// Read a CRLF-delimited line from an exact bounded block. No bare LF or obs-fold.
+pub(crate) fn line<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let source=*input;
+    let end=source.iter().position(|b| *b==b'\n').ok_or(Error::Protocol)?;
+    if end==0 || end>MAX_LINE+1 || source[end-1]!=b'\r' { return Err(Error::Protocol); }
+    let result=&source[..end-1];
+    if result.contains(&b'\r') { return Err(Error::Protocol); }
+    *input=&source[end+1..];
+    Ok(result)
+}
+pub(crate) fn field(bytes: &[u8]) -> Result<Header,Error> {
+    let colon=bytes.iter().position(|b| *b==b':').ok_or(Error::Protocol)?;
+    Header::new(&bytes[..colon],&bytes[colon+1..]).map_err(|e| if e==Error::Limit { e } else { Error::Protocol })
+}
+fn connection_close(v: &[u8]) -> Result<bool,Error> {
+    let mut close=false;
+    for part in v.split(|b| *b==b',') {
+        let p=trim_ows(part);
+        if p.is_empty() || !p.iter().all(|b| token(*b)) { return Err(Error::Protocol); }
+        if same(p,b"close") { close=true; }
+    }
+    Ok(close)
+}
+pub(crate) fn head(mut input: &[u8], method: Method) -> Result<ResponseHead,Error> {
+    if input.len()>MAX_HEAD { return Err(Error::Limit); }
+    let start=line(&mut input)?;
+    // HTTP/1.0 accepts only closure framing or an explicit length; never reuse it.
+    if start.len()<13 || start[8]!=b' ' || start[12]!=b' ' || !value_ok(&start[13..]) { return Err(Error::Protocol); }
+    let modern=&start[..8]==b"HTTP/1.1";
+    if !modern && &start[..8]!=b"HTTP/1.0" { return Err(Error::Unsupported); }
+    let status=decimal(&start[9..12])? as u16;
+    if status<100 || status>599 || status==101 { return Err(Error::Protocol); }
+    let mut fields=Vec::new(); let mut length=None; let mut chunked=false; let mut close=false;
+    loop {
+        let bytes=line(&mut input)?;
+        if bytes.is_empty() { break; }
+        if fields.len()>=MAX_FIELDS { return Err(Error::Limit); }
+        let f=field(bytes)?;
+        if same(f.name(),b"content-length") {
+            if length.is_some() { return Err(Error::Protocol); }
+            length=Some(decimal(f.value())?);
+        } else if same(f.name(),b"transfer-encoding") {
+            if chunked || !modern || !same(f.value(),b"chunked") { return Err(Error::Unsupported); }
+            chunked=true;
+        } else if same(f.name(),b"connection") {
+            close=connection_close(f.value())? || close;
+        }
+        fields.push(f);
+    }
+    if !input.is_empty() || (chunked && length.is_some()) { return Err(Error::Protocol); }
+    if (status<200 || status==204) && (chunked || length.is_some()) { return Err(Error::Protocol); }
+    let body=if method==Method::Head || status<200 || status==204 || status==304 { BodyKind::None }
+        else if chunked { BodyKind::Chunked }
+        else if let Some(n)=length { if n>MAX_BODY { return Err(Error::Limit); } BodyKind::Fixed(n) }
+        else { BodyKind::Close };
+    Ok(ResponseHead { status, fields, body, persistent: modern && !close && body!=BodyKind::Close })
+}
+
+pub(crate) fn chunk_size(line: &[u8]) -> Result<usize,Error> {
+    let stop=line.iter().position(|b| *b==b';' || *b==b' ' || *b==b'\t').unwrap_or(line.len());
+    if stop==0 || stop>16 { return Err(Error::Protocol); }
+    let mut value=0usize;
+    for b in &line[..stop] {
+        let v=if *b>=b'0' && *b<=b'9' { *b-b'0' }
+            else if *b>=b'a' && *b<=b'f' { *b-b'a'+10 }
+            else if *b>=b'A' && *b<=b'F' { *b-b'A'+10 }
+            else { return Err(Error::Protocol); };
+        value=value.checked_mul(16).and_then(|n| n.checked_add(v as usize)).ok_or(Error::Limit)?;
+    }
+    if value>MAX_BODY { return Err(Error::Limit); }
+    // RFC 9112 chunk-ext, ignored only after validating bounded syntax.
+    let mut rest=&line[stop..];
+    while !rest.is_empty() {
+        rest=trim_leading(rest);
+        if rest.is_empty() || rest[0]!=b';' { return Err(Error::Protocol); }
+        rest=trim_leading(&rest[1..]);
+        let name=rest.iter().take_while(|b| token(**b)).count();
+        if name==0 { return Err(Error::Protocol); }
+        rest=&rest[name..];
+        let before=rest;
+        rest=trim_leading(rest);
+        if !rest.is_empty() && rest[0]==b'=' {
+            rest=trim_leading(&rest[1..]);
+            if rest.is_empty() { return Err(Error::Protocol); }
+            if rest[0]==b'"' {
+                rest=&rest[1..];
+                let mut ended=false;
+                while !rest.is_empty() {
+                    let b=rest[0]; rest=&rest[1..];
+                    if b==b'"' { ended=true; break; }
+                    if b==b'\\' {
+                        if rest.is_empty() || !value_ok(&rest[..1]) { return Err(Error::Protocol); }
+                        rest=&rest[1..];
+                    } else if b==127 || (b<32 && b!=b'\t') { return Err(Error::Protocol); }
+                }
+                if !ended { return Err(Error::Protocol); }
+            } else {
+                let value=rest.iter().take_while(|b| token(**b)).count();
+                if value==0 { return Err(Error::Protocol); }
+                rest=&rest[value..];
+            }
+        } else {
+            // Whitespace alone is not a complete extension.
+            rest=before;
+        }
+    }
+    Ok(value)
+}
+pub(crate) fn trailer(bytes: &[u8]) -> Result<Header,Error> {
+    let f=field(bytes)?;
+    if forbidden_request(f.name()) || [b"authorization".as_slice(),b"cookie",b"set-cookie",
+        b"www-authenticate",b"content-encoding",b"content-type",b"content-range",b"location",
+        b"cache-control",b"vary"].iter().any(|n| same(f.name(),n)) { return Err(Error::Protocol); }
+    Ok(f)
+}
+
+#[test]
+fn syntax_and_ambiguity() {
+    assert!(Header::new(b"x-a",b"one\r\nInjected: yes").is_err());
+    assert!(Request::new(Method::Get,b"//other/a").is_err());
+    assert!(Request::new(Method::Get,b"/a%0").is_err());
+    let mut q=Request::new(Method::Post,b"/a?q=%20").unwrap();
+    assert!(q.add_header(Header::new(b"HOST",b"other").unwrap()).is_err());
+    q.add_header(Header::new(b"x-one",b"ok").unwrap()).unwrap();
+    assert_eq!(q.encode(b"example.test",3,false).unwrap(),b"POST /a?q=%20 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 3\r\nx-one: ok\r\n\r\n");
+    let r=head(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n",Method::Get).unwrap();
+    assert_eq!(r.body_kind(),BodyKind::Fixed(3)); assert!(r.persistent());
+    assert_eq!(head(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::None);
+    assert_eq!(head(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",Method::Head).unwrap().body_kind(),BodyKind::None);
+    assert_eq!(head(b"HTTP/1.1 200 OK\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::Close);
+    for bytes in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\nContent-Length: 1\n\n"[..],
+        &b"HTTP/1.1 200 OK\r\n Content-Length: 1\r\n\r\n"[..],
+        &b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"[..],
+        &b"HTTP/1.1 101 Switching Protocols\r\n\r\n"[..],
+    ] { assert!(head(bytes,Method::Get).is_err()); }
+    assert_eq!(chunk_size(b"ff"),Ok(255));
+    assert_eq!(chunk_size(b"A; foo=bar ; note=\"quoted; value\""),Ok(10));
+    assert!(chunk_size(b"1;unterminated=\"oops").is_err());
+    assert!(chunk_size(b"FFFFFFFFFFFFFFFFF").is_err());
+    assert!(trailer(b"Content-Length: 1").is_err());
+}

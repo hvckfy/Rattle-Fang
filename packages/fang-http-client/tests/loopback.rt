@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+use fang_http_client::{Method,Origin,Pool,Request,TcpConnector,Timeouts,Error};
+use std::io::{self,Read,Write};
+use std::net::{TcpListener,TcpStream};
+use std::thread;
+use std::time::{Duration,Instant};
+
+fn timeouts()->Timeouts{Timeouts{total:Duration::from_secs(8),connect:Duration::from_secs(2),read:Duration::from_secs(2),write:Duration::from_secs(2)}}
+fn request(stream:&mut TcpStream)->io::Result<()>{
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut bytes=Vec::new();
+    loop{
+        let mut b=[0;1];stream.read_exact(&mut b)?;bytes.push(b[0]);
+        assert!(bytes.len()<2048);
+        if bytes.ends_with(b"\r\n\r\n"){break;}
+    }
+    assert!(bytes.starts_with(b"POST /echo HTTP/1.1\r\n"));
+    assert!(bytes.ends_with(b"Content-Length: 3\r\n\r\n"));
+    let mut body=[0;3];stream.read_exact(&mut body)?;assert_eq!(&body,b"abc");
+    Ok(())
+}
+fn exchange(pool:&Pool<TcpConnector,fang_http_client::TcpTransport>,q:&Request)->Result<(),Error>{
+    let mut lease=pool.checkout(timeouts())?;
+    let mut writer=lease.start(q,3,None)?;
+    writer.write(b"a")?;writer.write(b"bc")?;
+    let mut response=writer.finish()?;
+    assert_eq!(response.head().status(),200);
+    let mut out=[0;2];let mut bytes=Vec::new();
+    loop{let n=response.read(&mut out)?;if n==0{break;}bytes.extend_from_slice(&out[..n]);}
+    assert_eq!(bytes,b"abc");assert!(response.complete_message());drop(response);
+    lease.release()
+}
+fn main()->io::Result<()>{
+    let listener=TcpListener::bind("127.0.0.1:0")?;
+    let origin=Origin::new(listener.local_addr()?,"localhost").unwrap();
+    let pool=Pool::new(TcpConnector,origin,1,Duration::from_secs(10)).unwrap();
+    let q=Request::new(Method::Post,b"/echo").unwrap();
+    let start=Instant::try_now()?;
+    thread::scope(|scope|->io::Result<()>{
+        let server=scope.spawn(||->io::Result<()>{
+            let (mut stream,_)=listener.accept()?;
+            for i in 0..100{
+                request(&mut stream)?;
+                if i%2==0{stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")?;}
+                else{
+                    for part in [&b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+                        &b"1\r\na\r\n2\r\nbc\r\n"[..],&b"0\r\nX-A: yes\r\n\r\n"[..]]{stream.write_all(part)?;}
+                }
+            }
+            Ok(())
+        });
+        let mut short=timeouts();short.total=Duration::from_millis(40);
+        let held=pool.checkout(timeouts()).unwrap();
+        assert!(matches!(pool.checkout(short),Err(Error::Timeout)));
+        held.release().unwrap();
+        for _ in 0..100{exchange(&pool,&q).unwrap();}
+        server.join().unwrap()
+    })?;
+    println!("100 validated fixed/chunked loopback responses on one connection; elapsed_us={}",Instant::try_now()?.checked_duration_since(start).unwrap().as_micros());
+    let listener=TcpListener::bind("127.0.0.1:0")?;
+    let origin=Origin::new(listener.local_addr()?,"localhost").unwrap();
+    let mut connection=fang_http_client::Connection::connect(&TcpConnector,&origin,timeouts()).unwrap();
+    thread::scope(|scope|->io::Result<()>{
+        let peer=scope.spawn(||->io::Result<()>{
+            let (mut stream,_)=listener.accept()?;request(&mut stream)?;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")?;
+            thread::sleep(Duration::from_millis(200));Ok(())
+        });
+        let mut short=timeouts();short.read=Duration::from_millis(50);
+        let mut writer=connection.start(&q,3,short,None).unwrap();writer.write(b"abc").unwrap();
+        let mut response=writer.finish().unwrap();
+        assert_eq!(response.read(&mut [0;3]),Err(Error::Timeout));
+        drop(response);assert!(!connection.is_open());
+        peer.join().unwrap()
+    })?;
+    println!("real loopback timeout retires connection; no automatic replay");
+    Ok(())
+}

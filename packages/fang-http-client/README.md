@@ -1,0 +1,43 @@
+# Fang outbound HTTP client
+
+Independent optional Rattle module `fang_http_client` 0.1.0, with no Fang server or foreign dependency. This first experimental milestone implements HTTP/1.1, not HTTP/2 or asynchronous task scheduling.
+
+## Evaluation
+
+- [rattle-https-tls at 27641b67](https://github.com/martinshane/rattle-https-tls/tree/27641b676838198480afff17aef7bb6b824ce443), Apache-2.0, has substantial proofs for its bounded URL/request/response grammars at the same pinned Rattle revision. Its network interface is a single buffered exchange, TLS 1.2 via BearSSL 0.6, three selected trust anchors, and no streaming, pool or redirect handling. The foreign network path has a separate conditional verdict. Adopting it would add an unreviewed cryptographic/FFI dependency.
+- [Keratine at 2e530b0d](https://github.com/benelog/keratine/blob/2e530b0ddb26a173b11bc185356f423bb3c3b693/keratine-client/BUILD.bazel), MIT, provides a client with checked response parsing over its own TLS and HTTP/2 graph. The client also depends on its server-core package. Its proof and trust boundaries differ from Fang's approved shared transport. Compatibility with the exact Fang compiler/release has not been independently built here.
+- The [Open Rattle maintainer's report](https://github.com/anthropics/rattle/issues/389) describes a separate compiler fork with tested but not formally proved HTTP client libraries. The compiler migration and proof scope are different.
+
+This independent implementation uses RFC [9110](https://www.rfc-editor.org/rfc/rfc9110.html) and [9112](https://www.rfc-editor.org/rfc/rfc9112.html) rather than copying these projects. No external runtime code or new FFI is introduced. Rattle 3237c1496bb7566637d2bacf51c67d8c984d4e56 and Bazel 9.3.1 are pinned.
+
+## API and ownership
+
+`Origin::new(address, identity)` fixes an already resolved, caller-approved socket address and DNS/IP identity. DNS, IDNA conversion, application authorization of the destination (including SSRF policy), URL resolution, proxy discovery and arbitrary redirects are outside the initial API. `Request::new(Method::Get, b"/path")` validates an already encoded origin-form target; request framing and Host are generated, not caller-overridable. The cleartext connector is explicit and must only be used for intended HTTP peers, not secrets.
+
+`Connection::connect(&TcpConnector, &origin, timeouts)` opens an exclusive synchronous socket. `start(request, exact_body_length, timeouts, cancel)` returns a request writer; the caller supplies bounded chunks and finishes at the declared length. The resulting response exposes its initial head and bounded streaming reads. Read until completion, or drop/cancel to close. A fully consumed response can reuse the connection only when framing and peer connection policy permit. There is no pipelining, transparent retry, implicit redirect, decompression or upgrading a socket to another protocol. HTTP status and Location are ordinary response fields; the application must explicitly approve any subsequent destination. Never propagate credentials to another origin by default.
+
+`Pool::new(connector, origin, capacity, idle_timeout)` scopes all sockets to one origin and connector. It reserves no more than capacity, opens outside the lock and returns exclusive leases. Checkout begins the total timeout for one exchange, including a new connect. Explicit release alone returns a healthy fully consumed socket; dropping a lease, partial delivery or malformed framing retires it. Idle TTL is lazily enforced on acquisition, not by a thread. A stale connection error is not automatically replayed.
+
+Each I/O call receives the lesser of its configured stage timeout and the remaining monotonic total. A stage timeout is a partial-operation bound, not a second total deadline. Cancellation is cooperative before/after each I/O; it cannot preempt a synchronous blocking system/TLS call. The caller must not infer that a timed-out/cancelled write was not partially sent. Do not retain bytes from a read that returned an error.
+
+| Logical resource | Limit |
+| --- | --- |
+| Request/response head including interim heads | 16 KiB |
+| Individual head/chunk/trailer line | 4 KiB |
+| Initial fields / trailer fields | 64 / 32 |
+| Request target | 2 KiB |
+| Request or response body | 16 MiB, streamed in caller buffers |
+| Chunk count / cumulative chunk size-line bytes | 65,536 / 1 MiB |
+| Trailer section | 8 KiB |
+| Interim statuses | 8 |
+| Pool capacity | 1–32 |
+| Positive deadlines and idle TTL | at most 60 s |
+| Read-ahead buffer per connection | 8 KiB |
+
+Limits are logical, not allocator, kernel socket or TLS buffer measurements. Strict parsing rejects bare LF, folded headers, duplicate Content-Length, conflicting transfer/length headers, unsupported transfer coding, protocol switch, malformed chunk sizes/extensions, disallowed trailer controls, unbounded allocations and premature EOF. HTTP/1.0 response sockets are not reused. HEAD, informational, 204 and 304 responses have no body. A close-delimited response has no intrinsic length-integrity guarantee. Extra bytes already buffered after the expected final boundary are rejected; an idle peer can still fail later. Trailers never overwrite headers.
+
+## Proof and hosted gates
+
+The proof-enabled native target and finite parser/fragmentation/loopback tests check the implementation with the pinned compiler. These are not a complete theorem for RFC framing, pool liveness or network behavior. The optional HTTPS connector will use the reviewed separately versioned OpenSSL adapter, with its explicit conditional foreign contracts. No additional TLS trust policy or ALPN negotiation is introduced in this first native stage. Multiplexed HTTP/2, explicit ALPN, independent oracle tests, fully reviewed redirect handling and stronger cancellation remain open in #288.
+
+The initial hosted workflow runs unit/protocol cases, 1..63 byte deterministic fragmentation, malformed/abandoned/cancelled responses, bounded pool acquisition, 100 live loopback exchanges and slow-peer timeout, recording process resource and elapsed-time evidence. No performance claim until actual results. The package README and independent fixtures are English only.
