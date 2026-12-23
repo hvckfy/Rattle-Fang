@@ -31,3 +31,5 @@ With a database session, use `fang_sql_postgres::execute(&mut session, &plan)`. 
 ## Verification
 
 The [production policy](src/policy.rt) carries exact scalar contracts for identifier byte length, initial/continuation bytes and the next positional slot or exhaustion. They do not prove the entire renderer or database engine. Unit fixtures check rendered text, parameter identity/order, invalid shapes and limits. The independent [consumer](tests/postgres/main.rt) uses the published module boundaries, a real digest-pinned PostgreSQL 17.6 CI service, bound text/bytes, NULL, joins, commit and rollback. See the [package workflow](../../.github/workflows/fang-sql.yml) for targets and service isolation; isolated loopback trust is a test arrangement, not a deployment default.
+
+The [hosted job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51349917751/job/158642622978) passed these checks at `7b5dde7b34517c32cd4de3f2f152199534673a7c`. It is evidence for that revision, not a proof of dialect portability.
