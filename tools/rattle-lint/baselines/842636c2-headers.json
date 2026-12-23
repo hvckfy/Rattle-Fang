@@ -1,0 +1,2160 @@
+{
+  "coverage": {
+    "declaration-headers-only": 6,
+    "supported-subset": 105,
+    "unsupported": 38
+  },
+  "files": {
+    "benchmarks/axum/src/main.rs": {
+      "blob": "ac39cede2395d1a770b949bb0121f69326691d67",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 5,
+      "opaque": 1,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "benchmarks/fang_server.rt": {
+      "blob": "800f17476cc7b5805b95e18b5aad61d8d134328a",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 16,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "benchmarks/keratine/main.rt": {
+      "blob": "f6d563305cb4dcc3e8349b7613cc9d331e6b8109",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 4,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "benchmarks/strike/main.rt": {
+      "blob": "72a3b78cb3806eab7a6ffd6c872dead06acf0e26",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 4,
+      "opaque": 1,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "benchmarks/websocket/axum/src/main.rs": {
+      "blob": "9e9e5fb1ac01bf0df704229886a793798f0796b6",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 9,
+      "opaque": 4,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "benchmarks/websocket/fang/main.rt": {
+      "blob": "f7b6dffb428b468785ba87524d24f2fb7f5b654c",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 2,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-crypto/consumer/main.rt": {
+      "blob": "0f60d54327da4093287e2f5923aad531ccaba64a",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 1,
+      "opaque": 11,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-crypto/src/lib.rt": {
+      "blob": "e9e543cacfc89b5b87dfcb8b60d0082db7204d3c",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 22,
+      "opaque": 30,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-crypto/src/policy.rt": {
+      "blob": "d39774362f2321c2954c38b9d723fca469cabe21",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 3,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "packages/fang-grpc/example/main.rt": {
+      "blob": "eed05509cfb219c33a7e8a4dbd0d781b35381198",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 4,
+      "opaque": 8,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-grpc/server/src/lib.rt": {
+      "blob": "7477975a04ee1f96dd1025c1c70c2f72b05b92ff",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 23,
+      "opaque": 2,
+      "skipped": 2,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-grpc/server/tests/fixture.rt": {
+      "blob": "d512fa256a170e45c9a2cf09f777cf5f45693647",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 8,
+      "opaque": 13,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-grpc/src/lib.rt": {
+      "blob": "228488e0b6bdf4cc2036492e50fede1fd6091ad6",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 78,
+      "opaque": 103,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-https-openssl/src/ffi.rt": {
+      "blob": "82c289d015dfd267620f95ba2542e5f7660cc3cf",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 0,
+      "opaque": 1,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-https-openssl/src/lib.rt": {
+      "blob": "6e25f0bb2fa3abc96b226d4567f5592b33a03569",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 50,
+      "opaque": 11,
+      "skipped": 4,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-https-openssl/tests/fixture.rt": {
+      "blob": "904a11be5bd6c54abfe8729a861bbd4aad130eef",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 11,
+      "opaque": 36,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/examples/consumer/publish_example.rt": {
+      "blob": "0d7128ff453ebd9b334f314df6964c14cf8f44e2",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 4,
+      "opaque": 4,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/src/client.rt": {
+      "blob": "3aeb195a22d9ef17d56190f0194777160b1ee00a",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 36,
+      "opaque": 8,
+      "skipped": 7,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/src/info.rt": {
+      "blob": "4325569f3074cd177c02a07733a07eb6852bd6f2",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 21,
+      "opaque": 19,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/src/jetstream.rt": {
+      "blob": "84e2737a5c351b9cf98f6d542a45cf4811452159",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 15,
+      "opaque": 11,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/src/lib.rt": {
+      "blob": "0eb1ef57e0a6417d885123af50c76fb4b32b3283",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 4,
+      "opaque": 1,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/src/protocol.rt": {
+      "blob": "1898e146960931534e0bfd8e91cfa2301984a83e",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 54,
+      "opaque": 20,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/tests/backend.rt": {
+      "blob": "4b7ac73b4ee7be458fad89ba098386a57fd093df",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 11,
+      "opaque": 31,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/tests/faults.rt": {
+      "blob": "f6f69abe81b9f9ec56616694d5a061f82f0d9c55",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 13,
+      "opaque": 21,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/tests/jetstream.rt": {
+      "blob": "cdc86e102989de8325b68712f75e4ca9797fc5c4",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 10,
+      "opaque": 32,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/tests/token.rt": {
+      "blob": "edb1b568bd58a7700cddd91ca761142d5b19062b",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 3,
+      "opaque": 5,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/tls/src/lib.rt": {
+      "blob": "742a4e554b792f2d5bef770b5d722ef5ee16d0aa",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 6,
+      "opaque": 1,
+      "skipped": 2,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-nats/tls/tests/backend.rt": {
+      "blob": "44b696952ed777f9eb6cbf4ae14732494fbea2dc",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 5,
+      "opaque": 18,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-postgres-secure/src/lib.rt": {
+      "blob": "02c061c7ea1411fb7316404b8ef1938b6af8d8ed",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 15,
+      "opaque": 7,
+      "skipped": 2,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-postgres-secure/src/scram.rt": {
+      "blob": "1e1aaa81a06b7e2d53847116d0bb84b0473eae8f",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 20,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "packages/fang-postgres-secure/tests/backend.rt": {
+      "blob": "0126c6720c578f0e286f747e14c439a0803882e7",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 6,
+      "opaque": 14,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-postgres/src/connection.rt": {
+      "blob": "1974a79667538432227db9a4bad545f1dc96bd5e",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "packages/fang-postgres/src/lib.rt": {
+      "blob": "5aec62d0a40e2916a3620ba47a96bdd9ecf224e9",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 15,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-postgres/src/pool.rt": {
+      "blob": "464ac264eec350b250a6a9b746955076e1316596",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "packages/fang-postgres/src/wire.rt": {
+      "blob": "f4b958461af530ee589fed8fea27b0af5aa0ef92",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 5,
+          "line": 4,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "packages/fang-postgres/tests/backend.rt": {
+      "blob": "3330b92986abbb41830d91e6ab3a79acf8a89592",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 15,
+      "opaque": 34,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-postgres/tests/fang-consumer/app_example.rt": {
+      "blob": "b1a24c1029ea39cafa1ffb8b4ceed8e44b854b04",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 3,
+      "opaque": 3,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-postgres/tests/peer.rt": {
+      "blob": "e624849627c341b578839abbfee912e1e65c6fb3",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 14,
+      "opaque": 14,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-protobuf/src/lib.rt": {
+      "blob": "135974ee62f7cc5e31253c8c1d786e1a788d8265",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 104,
+      "opaque": 53,
+      "skipped": 5,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-protobuf/tests/interop.rt": {
+      "blob": "0f04362b4114c5dd607ac53ffc3488825dab0783",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 18,
+      "opaque": 11,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-redis/examples/consumer/cache_example.rt": {
+      "blob": "38ec66c95443b8e663ab32baab2276ee1cf3e11e",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 4,
+      "opaque": 4,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-redis/src/client.rt": {
+      "blob": "e5d6c0bcebb7436d721ee618064d7c790c75f03d",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 36,
+      "opaque": 14,
+      "skipped": 8,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-redis/src/lib.rt": {
+      "blob": "313f54839104690d9a0826ebdd8d4ace9ddc6799",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 3,
+      "opaque": 1,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-redis/src/pool.rt": {
+      "blob": "4584b724731a4ab7725da91a2be7b50f53602b0c",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 6,
+      "opaque": 1,
+      "skipped": 4,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-redis/src/resp.rt": {
+      "blob": "300296a3b5daa1c71ebc1daeec9d32dc242364fd",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 52,
+      "opaque": 39,
+      "skipped": 2,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-redis/tests/backend.rt": {
+      "blob": "7e87ff0d72020864c9d85e8392253d1174be2108",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 16,
+      "opaque": 39,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-redis/tests/faults.rt": {
+      "blob": "085dbce71443c0afe8d3c5595193bb7e8b2a8562",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 16,
+      "opaque": 21,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-redis/tls/src/lib.rt": {
+      "blob": "091c249396aa199d56ff409cf2b06ce0d0ec17d7",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 8,
+      "opaque": 1,
+      "skipped": 2,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-redis/tls/tests/backend.rt": {
+      "blob": "7b2cde1eecfc1afbb8b5885187d2d6198392cfc2",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 15,
+      "opaque": 27,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-tls-openssl/src/crypto.rt": {
+      "blob": "7036e3a1b18348412dc8b3c892c805dcb91b9fd0",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 12,
+      "opaque": 1,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-tls-openssl/src/ffi.rt": {
+      "blob": "399143ddbe6230e9482ab9ed0e290c7e47954cec",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 0,
+      "opaque": 1,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-tls-openssl/src/lib.rt": {
+      "blob": "68916aebbdfba3b7176173b150d31b0d80bcce9a",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 13,
+      "opaque": 1,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "packages/fang-tls-openssl/tests/probe.rt": {
+      "blob": "b7540ebab99e3a4c155b9b119bb7f9ef3f240a9d",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 19,
+      "opaque": 32,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "src/app.rt": {
+      "blob": "a3c9ba3124c980e3dd4b619f7945185c4c8b5ff9",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/body_budget.rt": {
+      "blob": "cea5753341ce31befbfadd2723954751d7c0a4fb",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 1,
+          "line": 6,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/body_reader.rt": {
+      "blob": "391e9d4e10a0e2f1fac3e09dd0d1eefbf9e9a286",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 22,
+          "line": 3,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/buffered_body.rt": {
+      "blob": "e69056b3734e01f7b7996cc0e0f328f3ec57d724",
+      "coverage": "declaration-headers-only",
+      "findings": [],
+      "names": 1,
+      "opaque": 5,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "src/buffered_transport_tests.rt": {
+      "blob": "05fdde6fd787f86ffe65f5cfc9f07c9ccae9684d",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/chunk_size.rt": {
+      "blob": "baff8b60e0b33a1b6e2c856f06ae6b8687f75baa",
+      "coverage": "declaration-headers-only",
+      "findings": [],
+      "names": 1,
+      "opaque": 5,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "src/content_length.rt": {
+      "blob": "47a4e878f17e010e45365761068d5dd765a383d9",
+      "coverage": "declaration-headers-only",
+      "findings": [],
+      "names": 2,
+      "opaque": 9,
+      "skipped": 2,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "src/context.rt": {
+      "blob": "7fb45a5179f30e9ca6ce63eec24560b87837b1dc",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 1,
+          "line": 3,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/cors.rt": {
+      "blob": "23d339ef92a69363648e1e049be13eadc8178316",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 22,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/cors/allow_origin.rt": {
+      "blob": "9d4538335c44b3f5ab93f7001a87f4083c471285",
+      "coverage": "declaration-headers-only",
+      "findings": [],
+      "names": 1,
+      "opaque": 5,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "src/hpack.rt": {
+      "blob": "81e80c0546bdd4e0c3e5fc4ac7d3dc6776f12be7",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 81,
+      "opaque": 54,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "src/hpack_integer.rt": {
+      "blob": "431a0b44e9a2dda3b47df6d53f942df36a1cc92c",
+      "coverage": "declaration-headers-only",
+      "findings": [],
+      "names": 1,
+      "opaque": 5,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "src/hpack_table.rt": {
+      "blob": "6bc0218539ba69b43026f2ec04e10b055fa01dc0",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 2,
+      "opaque": 1,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "src/html.rt": {
+      "blob": "1df1fce7a237e5a9605d996983bf6c4166862ae6",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/http2_fields.rt": {
+      "blob": "97e053971099104358767bd8475476e06080e778",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 19,
+          "line": 4,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/http2_frame.rt": {
+      "blob": "0107dea6654addeedc677083a02386e469cc388b",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 12,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/http2_server.rt": {
+      "blob": "b44b06c215f38c602361c5bd0fecb6538690854a",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 27,
+          "line": 5,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/http2_session.rt": {
+      "blob": "b4709122e0338495c807e8cc9a46e92f446b8bc0",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 25,
+          "line": 5,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/http2_state.rt": {
+      "blob": "0aa141b6aa31b20da7b31a2028cbd3bb71827fe9",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 1,
+          "line": 5,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/input_error.rt": {
+      "blob": "81b52a2676d89bad66bdef34c4056a4dcbc417b3",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/json.rt": {
+      "blob": "bae800881a74c17038375c839aeb6371d23c6e7b",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/json_record.rt": {
+      "blob": "64fe94b5291045d623111fd2132f3ddee3428522",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 1,
+          "line": 2,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/json_tree.rt": {
+      "blob": "84f1f652c1bc326d00926d44af541bad897a1d42",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 18,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/lib.rt": {
+      "blob": "66a9b0c94dcb83f3407ab3da3fa6913bae92596c",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 173,
+      "opaque": 107,
+      "skipped": 2,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "src/mime.rt": {
+      "blob": "18f6cc24117d77dc5c8b5c4d8391f8499d952f93",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 43,
+          "line": 6,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/pool.rt": {
+      "blob": "6a638120bfaae05c4c476818778bce1e87af4078",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 23,
+          "line": 7,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/protocol.rt": {
+      "blob": "d648ac7fdf7d66e7595535c365e8b22d8dc9d14a",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 1,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/protocol/chunk_data.rt": {
+      "blob": "0b9b2cd62f745608211ab3917a2fbfd32a787132",
+      "coverage": "declaration-headers-only",
+      "findings": [],
+      "names": 1,
+      "opaque": 5,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "src/protocol/multipart.rt": {
+      "blob": "6b2a7df7b34c54ece766226431aae48706f49499",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/readiness.rt": {
+      "blob": "0107dbd28828ae6e42dfdef76ab15d68a18518e8",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 18,
+          "line": 5,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/referrer_policy.rt": {
+      "blob": "5760dad205e126ee63b73e4785111fade437669c",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 1,
+          "line": 4,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/routing.rt": {
+      "blob": "f4e79f747f7d6c49203954312a247bac0cffcc91",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 18,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/server.rt": {
+      "blob": "dde619ce7d9f873cf16f6241926d6698ca6f42c6",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 27,
+          "line": 2,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/stream.rt": {
+      "blob": "52c44f43722b1b2cfb0e4d9cc56dcedd21b80d1c",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/stream_tests.rt": {
+      "blob": "8f9a9c8903099366b49bcbe302c2d15f18676e27",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 1,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/suspend.rt": {
+      "blob": "c0f5a61ac30f514466c084aa5cf873d6b6e2ade5",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 22,
+          "line": 6,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/text_input.rt": {
+      "blob": "7c6f44a8a0342187534a6e2a1630fb3f4c7d8b33",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 12,
+          "line": 2,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/trusted_proxies.rt": {
+      "blob": "bda3e53e35bca11be88338d9129f9504ce38b639",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 1,
+          "line": 5,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/websocket.rt": {
+      "blob": "f1ba97bdddcfe5a747fd968744ff8cab64009e47",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 5,
+          "line": 8,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "src/worker_policy.rt": {
+      "blob": "31bc2efbf101993be9603554b1a3ba3b6fad1c08",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 16,
+          "line": 5,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "tests/consumer/app_concurrent_example.rt": {
+      "blob": "8070ddfa3e68b15cc9035561a7b1beddea657507",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 3,
+      "opaque": 1,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/app_config_example.rt": {
+      "blob": "fad889ff389b4b4fbaf41b17a7bc510b0514c522",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 20,
+      "opaque": 12,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/app_example.rt": {
+      "blob": "b431c0727e6b9fce3f587778813748fa9535e08f",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 2,
+      "opaque": 1,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/app_loopback.rt": {
+      "blob": "ec9fee516655c8061484e6a89b01f6cd34e050b1",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 66,
+      "opaque": 43,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/attachment_example.rt": {
+      "blob": "3580855f96b435b87829bca21faae04abff444e1",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 7,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/body_budget_fixture.rt": {
+      "blob": "bcb94ba6432be27d22314651a5137c81b79e12ee",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 7,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/body_reader_example.rt": {
+      "blob": "2f5acdd41e19e3e13de006ed6c975473aa6d9572",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 56,
+      "opaque": 23,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/borrowed_capture.rt": {
+      "blob": "1269a3763446b94d82f6c719b4a908743e5a09f1",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 2,
+      "opaque": 1,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/compose_example.rt": {
+      "blob": "bceb4a7fee0449dc1f19500ef133f6f5bb23ccf1",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 73,
+      "opaque": 26,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/compose_serving.rt": {
+      "blob": "e1cea4f2dd5cab3168d81f62582eb7f85480081c",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 43,
+      "opaque": 16,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/context_loopback.rt": {
+      "blob": "37714c028a7f77bfdf5f6d4f8651a50b3b78cb03",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 53,
+      "opaque": 46,
+      "skipped": 3,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/context_panic.rt": {
+      "blob": "4b9b826d7392b444280c9f9701d94777830f7cfd",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 3,
+      "opaque": 3,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/context_probe.rt": {
+      "blob": "9394240bd105a17ef4998a686071ef8a19e4e2e9",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 14,
+      "opaque": 13,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/cookie_example.rt": {
+      "blob": "d873ca5aac03a146d5e9fce32ff6af2c422b545b",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 18,
+      "opaque": 4,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/cors_example.rt": {
+      "blob": "af5aef0c9320abc7355c747d401a6937563eb226",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 27,
+      "opaque": 5,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/form_example.rt": {
+      "blob": "b068203a26e69ff4d5d4fe974a2da6f7f3432702",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 12,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/group_example.rt": {
+      "blob": "83095f005e929ca683719b083a79587dfd08e548",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 16,
+      "opaque": 4,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/h2spec_fixture.rt": {
+      "blob": "4d5e80cd2066240c0cc213f0fe27dfa415371f08",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 3,
+      "opaque": 4,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/health_example.rt": {
+      "blob": "e573d5431838744be5281b30bc5aa3187709a8f9",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 6,
+      "opaque": 3,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/http2_fixture.rt": {
+      "blob": "0c0e974134bbaf2a773d78074df87ac9b5cc0de5",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 5,
+      "opaque": 6,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/in_process.rt": {
+      "blob": "3c64413f0e0d41b3f72a75e3979262f0edcef967",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 5,
+      "opaque": 12,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/input_example.rt": {
+      "blob": "47aebff734a6d34279f04740d9cf84610c167cb0",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 26,
+      "opaque": 4,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/interruption_example.rt": {
+      "blob": "d349eb3c00d23d2d03c4c64d5847af5ad95a6234",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 40,
+      "opaque": 15,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/label_preview.rt": {
+      "blob": "9bc0684b51d7874ad7852e58570b9e93d0d782ee",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 22,
+      "opaque": 6,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/large_body_example.rt": {
+      "blob": "eff7dbaf66b0fe088312ffc2a6c1921ef08bcb14",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 30,
+      "opaque": 8,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/nosniff_example.rt": {
+      "blob": "9ddf7c8fb547b72a23846d0576c888f1ab5c0aa2",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 9,
+      "opaque": 8,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/order_example.rt": {
+      "blob": "aa2371f1001c73981ad2287f6c6b36915526e0df",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 26,
+      "opaque": 3,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/proxy_fixture.rt": {
+      "blob": "899f45d17a2d5dcb8e99b9b5607f4458128af562",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 12,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/query_integer_example.rt": {
+      "blob": "c0f1f5cba31f3c64d14520c2cf899ef3b1153f70",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 16,
+      "opaque": 3,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/record_example.rt": {
+      "blob": "14b8815884a67a5e7e7037f03be4df47d5a852e4",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 22,
+      "opaque": 15,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/referrer_policy_example.rt": {
+      "blob": "d328fac39cf8631bc9acdea1b786d38710908613",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 20,
+      "opaque": 12,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/request_id_example.rt": {
+      "blob": "2a2e3815e6a9142a4fa6a60609aa5f628ddc5378",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 11,
+      "opaque": 9,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/rest_example.rt": {
+      "blob": "7bdb068be66e16fcd33cd4e2ca91c3beb4e21bd4",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 16,
+      "opaque": 4,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/routing.rt": {
+      "blob": "5ff88a7ce20cf02d86b74267c5c01a1e9e4a467f",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 52,
+      "opaque": 41,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/sigterm_example.rt": {
+      "blob": "1c06909335b357f87b7da78e85edecc056760d27",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 10,
+      "opaque": 6,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/src/main.rt": {
+      "blob": "16ebd8b5085c825990d5bf9f3c64571fce66db4d",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 1,
+      "opaque": 1,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/sse_example.rt": {
+      "blob": "1b59f8dce5b52f7df89b3efccf7c2437b4f0dab4",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 3,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/standalone_server.rt": {
+      "blob": "1d37051345f4c6390775c08716a87a061760d764",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 94,
+      "opaque": 25,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/status_example.rt": {
+      "blob": "ba0f1eb2108c944399e7da483db33fb06d7b76f2",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 14,
+      "opaque": 10,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/trusted_proxy_example.rt": {
+      "blob": "f6cfc63ef59af415d087a33af2e088e6d8c8c440",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 11,
+      "opaque": 5,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/upload_example.rt": {
+      "blob": "84a1976171564158a7036ce9e29a4c350237b880",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 23,
+      "opaque": 13,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/consumer/websocket_fixture.rt": {
+      "blob": "bfbbaf82ae6a5fdb84def78496ecfbd44fade506",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 2,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tests/exchange.rt": {
+      "blob": "3884daf1273ca4f2a64a7fbe8d511afbf679d19a",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 20,
+      "opaque": 7,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/fang-prof/core_trace.rt": {
+      "blob": "9ae746afcb29cea96391a62072d1869aaf2c0954",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 24,
+          "line": 3,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "tools/fang-prof/fixture.rt": {
+      "blob": "31630da52402f2beed1a19515c17b031dd72fe0f",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 19,
+      "opaque": 6,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/fang-prof/logical_counts.rt": {
+      "blob": "ec4138291af49395340296ce484cee3621ded8f1",
+      "coverage": "unsupported",
+      "findings": [
+        {
+          "column": 1,
+          "line": 3,
+          "reason": "unsupported syntax or lexical coverage; no naming result",
+          "rule": "RL090",
+          "severity": "warning",
+          "symbol": "-"
+        }
+      ],
+      "names": 0,
+      "opaque": 0,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 1
+    },
+    "tools/fang-prof/src/lib.rt": {
+      "blob": "66434406f90d213250396bf9550da99657d54d80",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 44,
+      "opaque": 30,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/fang-protoc/example/consumer.rt": {
+      "blob": "a409ff93c609dcb07382fbb676c30a4f8b1ef237",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 3,
+      "opaque": 22,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/fang-protoc/src/main.rt": {
+      "blob": "b92d06211b81d4c787f24c104020fed0c5a39e82",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 83,
+      "opaque": 34,
+      "skipped": 1,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/rattle-lint/cli/main.rt": {
+      "blob": "dce928e8e6960ee03c6d484c838e4e735b2f42a3",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 8,
+      "opaque": 19,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/rattle-lint/src/config.rt": {
+      "blob": "512b39ecb36ffd2347b2f8296f5b6e3a621e152b",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 15,
+      "opaque": 3,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/rattle-lint/src/lexer.rt": {
+      "blob": "779afefc0ac6705681ee9f70775a94ea8a24708e",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 47,
+      "opaque": 5,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/rattle-lint/src/lib.rt": {
+      "blob": "add934c73ed0263a524c2373a8c0218acda7bb72",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 43,
+      "opaque": 10,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/rattle-lint/src/naming.rt": {
+      "blob": "d705bc7d877382e9b78bff1ea0e064bb417d9f90",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 26,
+      "opaque": 3,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/rattle-lint/src/paths.rt": {
+      "blob": "2b3e3df7a495843e6abed2097969e8fee9ab30ca",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 13,
+      "opaque": 2,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    },
+    "tools/rattle-lint/tests/lint_test.rt": {
+      "blob": "df418836489eb9023a1e5987e86e72ec8548c908",
+      "coverage": "supported-subset",
+      "findings": [],
+      "names": 1,
+      "opaque": 45,
+      "skipped": 0,
+      "suppressed": 0,
+      "suppressions": [],
+      "violations": 0
+    }
+  },
+  "finding_counts": {},
+  "schema_version": 1,
+  "source_sha": "842636c2476fdaa7f242b3a47d85b183e95873bf",
+  "subsystems": {
+    "benchmarks": {
+      "coverage": {
+        "supported-subset": 6
+      },
+      "coverage_diagnostics": {},
+      "definite_findings": {},
+      "files": 6,
+      "suppressions": {}
+    },
+    "packages/fang-crypto": {
+      "coverage": {
+        "supported-subset": 2,
+        "unsupported": 1
+      },
+      "coverage_diagnostics": {
+        "RL090": {
+          "warning": 1
+        }
+      },
+      "definite_findings": {},
+      "files": 3,
+      "suppressions": {}
+    },
+    "packages/fang-grpc": {
+      "coverage": {
+        "supported-subset": 4
+      },
+      "coverage_diagnostics": {},
+      "definite_findings": {},
+      "files": 4,
+      "suppressions": {}
+    },
+    "packages/fang-https-openssl": {
+      "coverage": {
+        "supported-subset": 3
+      },
+      "coverage_diagnostics": {},
+      "definite_findings": {},
+      "files": 3,
+      "suppressions": {}
+    },
+    "packages/fang-nats": {
+      "coverage": {
+        "supported-subset": 12
+      },
+      "coverage_diagnostics": {},
+      "definite_findings": {},
+      "files": 12,
+      "suppressions": {}
+    },
+    "packages/fang-postgres": {
+      "coverage": {
+        "supported-subset": 4,
+        "unsupported": 3
+      },
+      "coverage_diagnostics": {
+        "RL090": {
+          "warning": 3
+        }
+      },
+      "definite_findings": {},
+      "files": 7,
+      "suppressions": {}
+    },
+    "packages/fang-postgres-secure": {
+      "coverage": {
+        "supported-subset": 2,
+        "unsupported": 1
+      },
+      "coverage_diagnostics": {
+        "RL090": {
+          "warning": 1
+        }
+      },
+      "definite_findings": {},
+      "files": 3,
+      "suppressions": {}
+    },
+    "packages/fang-protobuf": {
+      "coverage": {
+        "supported-subset": 2
+      },
+      "coverage_diagnostics": {},
+      "definite_findings": {},
+      "files": 2,
+      "suppressions": {}
+    },
+    "packages/fang-redis": {
+      "coverage": {
+        "supported-subset": 9
+      },
+      "coverage_diagnostics": {},
+      "definite_findings": {},
+      "files": 9,
+      "suppressions": {}
+    },
+    "packages/fang-tls-openssl": {
+      "coverage": {
+        "supported-subset": 4
+      },
+      "coverage_diagnostics": {},
+      "definite_findings": {},
+      "files": 4,
+      "suppressions": {}
+    },
+    "src": {
+      "coverage": {
+        "declaration-headers-only": 6,
+        "supported-subset": 3,
+        "unsupported": 31
+      },
+      "coverage_diagnostics": {
+        "RL090": {
+          "warning": 31
+        }
+      },
+      "definite_findings": {},
+      "files": 40,
+      "suppressions": {}
+    },
+    "tests": {
+      "coverage": {
+        "supported-subset": 43
+      },
+      "coverage_diagnostics": {},
+      "definite_findings": {},
+      "files": 43,
+      "suppressions": {}
+    },
+    "tools/fang-prof": {
+      "coverage": {
+        "supported-subset": 2,
+        "unsupported": 2
+      },
+      "coverage_diagnostics": {
+        "RL090": {
+          "warning": 2
+        }
+      },
+      "definite_findings": {},
+      "files": 4,
+      "suppressions": {}
+    },
+    "tools/fang-protoc": {
+      "coverage": {
+        "supported-subset": 2
+      },
+      "coverage_diagnostics": {},
+      "definite_findings": {},
+      "files": 2,
+      "suppressions": {}
+    },
+    "tools/rattle-lint": {
+      "coverage": {
+        "supported-subset": 7
+      },
+      "coverage_diagnostics": {},
+      "definite_findings": {},
+      "files": 7,
+      "suppressions": {}
+    }
+  },
+  "tool_binary_sha256": "4c436ba8f6a0bce7140647d77fa63fe75896bbf037a3b25b0353007d743e0f06",
+  "tool_sha": "749f27d400da3a76a18cc7bed0bab3a8b2a1bb81",
+  "tracked_bytes": 1519850,
+  "tracked_files": 149
+}

@@ -80,8 +80,7 @@ jobs:
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:backend_test
-          test -s bazel-bin/backend_test.verdict.axioms
-          cat bazel-bin/backend_test.verdict.axioms
+          bash ci/check-verdict.sh bazel-bin/backend_test.verdict.axioms
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false --test_output=errors //:mysql_test
       - name: Build independent Fang application with same conditional verdict
@@ -89,8 +88,7 @@ jobs:
         run: |
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:fixture
-          test -s bazel-bin/fixture.verdict.axioms
-          cat bazel-bin/fixture.verdict.axioms
+          bash ../ci/check-verdict.sh bazel-bin/fixture.verdict.axioms
       - name: Run the same semantic fixture against the pinned backend
         env:
           BACKEND: ${{ matrix.backend }}

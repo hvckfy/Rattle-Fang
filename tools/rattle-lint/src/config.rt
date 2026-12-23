@@ -1,0 +1,57 @@
+#![dialect(Rust)]
+
+use crate::{valid_path,MAX_CONFIG_BYTES};
+use crate::lexer::{ident_start,ident_part};
+const MAX_ENTRIES:usize=1024;
+const MAX_REASON:usize=256;
+
+#[derive(Clone,Debug)]
+pub struct Exemption{
+    pub path:String,pub rule:String,pub symbol:String,pub reason:String,
+}
+pub struct Config{entries:Vec<Exemption>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ConfigError{pub line:usize}
+fn identifier(s:&str)->bool{
+    let bytes=s.as_bytes();let b=if bytes.starts_with(b"r#"){&bytes[2..]}else{bytes};
+    !b.is_empty()&&b.len()<=255&&ident_start(b[0])&&b.iter().all(|c|ident_part(*c))
+}
+impl Config{
+    pub fn empty()->Self{Self{entries:Vec::new()}}
+    /// Exact tab-separated path, rule, symbol, rationale; no wildcard matching.
+    /// RL000/- excludes one specific file (coverage remains excluded/exit 2).
+    /// RL004/- suppresses final-newline rule for one path.
+    pub fn parse(bytes:&[u8])->Result<Self,ConfigError>{
+        if bytes.len()>MAX_CONFIG_BYTES{return Err(ConfigError{line:1});}
+        let text=std::str::from_utf8(bytes).map_err(|_|ConfigError{line:1})?;
+        let mut config=Self::empty();let mut start=0usize;let mut line=1usize;
+        for i in 0..=text.len(){
+            if i!=text.len()&&text.as_bytes()[i]!=b'\n'{continue;}
+            let mut row=&text[start..i];
+            if row.ends_with("\r"){row=&row[..row.len()-1];}
+            if !row.is_empty()&&!row.starts_with("#"){
+                if config.entries.len()>=MAX_ENTRIES{return Err(ConfigError{line});}
+                let mut tabs=Vec::new();
+                for j in 0..row.len(){if row.as_bytes()[j]==b'\t'{tabs.push(j);}}
+                if tabs.len()!=3{return Err(ConfigError{line});}
+                let path=&row[..tabs[0]];let rule=&row[tabs[0]+1..tabs[1]];let symbol=&row[tabs[1]+1..tabs[2]];let reason=&row[tabs[2]+1..];
+                if !valid_path(path)||!(path.ends_with(".rt")||path.ends_with(".rs"))||
+                   reason.is_empty()||reason.len()>MAX_REASON||!reason.as_bytes().iter().all(|c|*c>=32&&*c<=126)||
+                   !reason.as_bytes().iter().any(|c|*c!=b' '){
+                    return Err(ConfigError{line});
+                }
+                if rule=="RL000"||rule=="RL004"{if symbol!="-"{return Err(ConfigError{line});}}
+                else if !(rule=="RL001"||rule=="RL002"||rule=="RL003")||!identifier(symbol){return Err(ConfigError{line});}
+                if config.suppressed(path,rule,symbol).is_some(){return Err(ConfigError{line});}
+                config.entries.push(Exemption{path:String::from(path),rule:String::from(rule),symbol:String::from(symbol),reason:String::from(reason)});
+            }
+            start=i+1;line+=1;
+        }
+        Ok(config)
+    }
+    pub fn suppressed(&self,path:&str,rule:&str,symbol:&str)->Option<&str>{
+        for e in &self.entries{if e.path==path&&e.rule==rule&&e.symbol==symbol{return Some(e.reason.as_str());}}
+        None
+    }
+    pub fn excluded(&self,path:&str)->Option<&str>{self.suppressed(path,"RL000","-")}
+}
