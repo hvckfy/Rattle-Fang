@@ -209,3 +209,21 @@ fn buffered_transport_reports_only_the_handler_deadline() {
     let timed = ServerConfig { handler_timeout: Some(Duration::from_millis(1)), ..ServerConfig::default() };
     assert_eq!(run(&router, request, &timed).unwrap(), expected(b"deadline"));
 }
+
+#[test]
+fn repeated_transport_gives_each_exchange_its_own_deadline() {
+    // Each handler takes 120 ms of a 200 ms timeout, so the second request is
+    // inside its deadline only if the deadline restarts at its own dispatch.
+    let mut app = App::new();
+    app.get(b"/work", |request: &Request, _: &mut RequestValues| {
+        thread::sleep(Duration::from_millis(120));
+        Response::text(if request.interruption().is_none() { "in time" } else { "late" })
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig { handler_timeout: Some(Duration::from_millis(200)), ..ServerConfig::default() };
+    let input = b"GET /work HTTP/1.1\r\nHost:x\r\n\r\nGET /work HTTP/1.1\r\nHost:x\r\n\r\n";
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2, || true).unwrap();
+    assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nin timeHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nin time");
+}

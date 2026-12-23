@@ -48,7 +48,8 @@ pub enum QueryIntegerError {
 /// only answers `Request::interruption`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interruption {
-    /// A fixed or adaptive concurrent server has observed its stop flag and admits no more connections.
+    /// A fixed or adaptive concurrent server has ended admission, after an explicit stop
+    /// or a server failure, and admits no more connections.
     Stopping,
     /// The server's `handler_timeout` has passed since dispatch.
     Deadline,
