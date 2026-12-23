@@ -1,0 +1,74 @@
+name: Fang optional crypto provider
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-crypto/**'
+      - 'packages/fang-tls-openssl/**'
+      - '.github/workflows/fang-crypto.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-crypto/**'
+      - 'packages/fang-tls-openssl/**'
+      - '.github/workflows/fang-crypto.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  provider:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Install existing reviewed OpenSSL adapter dependency
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Prove size admission helpers and run published HMAC vectors, bounds and concurrent tests
+        working-directory: packages/fang-crypto
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=all //:crypto_test
+      - name: Build and verify independent version-pinned consumer conditional verdict
+        working-directory: packages/fang-crypto/consumer
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:consumer
+          test -s bazel-bin/consumer.verdict.axioms
+          cat bazel-bin/consumer.verdict.axioms
+          awk '/^axiom / { sub(/,$/, "", $2); print $2 }' bazel-bin/consumer.verdict.axioms | LC_ALL=C sort > "$RUNNER_TEMP/actual-crypto-axioms.txt"
+          diff -u ../expected-axioms.txt "$RUNNER_TEMP/actual-crypto-axioms.txt"
+      - name: Run independent version-pinned consumer
+        working-directory: packages/fang-crypto/consumer
+        run: timeout 60s bazel-bin/consumer
