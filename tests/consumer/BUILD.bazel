@@ -314,3 +314,10 @@ rattle_binary(
     deps = ["@fang//:fang", "@rattle//library/std"],
     o3 = True,
 )
+
+rattle_binary(
+    name = "sigterm_example",
+    root = "sigterm_example.rt",
+    srcs = ["sigterm_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
