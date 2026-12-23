@@ -1,6 +1,6 @@
 # Optional Fang HTTPS server
 
-This independent 0.1.0 experimental package links OpenSSL for HTTPS serving. It is not part of Fang's core and is not a published registry package. Use the reviewed OpenSSL security-maintained system pin from the [shared installer](../fang-tls-openssl/ci/install-openssl.sh) and the official prebuilt Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1. The underlying [HTTPS evaluation](../../docs/HTTPS_EVALUATION.md) records the dependency and trust decision.
+This independent 0.1.0 experimental package links OpenSSL for HTTPS serving. It is not part of Fang's core and is not a published registry package. Use the [shared optional provider](../fang-openssl-backend/README.md), default isolated static OpenSSL 3.5.10 or explicit consuming-root system compatibility mode, and use the official prebuilt Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1. The underlying [HTTPS evaluation](../../docs/HTTPS_EVALUATION.md) records the dependency and trust decision.
 
 ## Serving boundary
 
@@ -18,7 +18,7 @@ The buffered fixed-length/chunked request bodies and ordinary response framing i
 
 ## Credentials and transport policy
 
-TLS 1.2 and 1.3, ECDHE authenticated cipher suites for TLS 1.2 and standard TLS 1.3 suites only; OpenSSL's security level is at least 2. Disable renegotiation, compression, resumption and early data. The listener accepts no plaintext fallback or client certificate authentication. ALPN selects only http/1.1 from an offered list, rejects an incompatible nonempty list and allows HTTP/1.1 when there is no ALPN extension. No SNI certificate selection, mTLS, ACME or HTTP/2 is provided.
+TLS 1.2 and 1.3, ECDHE authenticated cipher suites for TLS 1.2 and standard TLS 1.3 suites only; OpenSSL's security level is at least 2. Isolated mode uses the reviewed classical group/signature policy; no implicit post-quantum negotiation. System mode intersects the inherited protocol bounds and cipher preferences with the server policy, does not replace inherited groups or signatures, and rejects an empty intersection or requested inherited client-certificate authentication (mTLS is not implemented). Disable renegotiation, compression, resumption and early data. The listener accepts no plaintext fallback or client certificate authentication. ALPN selects only http/1.1 from an offered list, rejects an incompatible nonempty list and allows HTTP/1.1 when there is no ALPN extension. No SNI certificate selection, mTLS, ACME or HTTP/2 is provided.
 
 `reload(chain, key)` validates a complete immutable replacement before publication. Failed reload leaves the previous certificate in service. OpenSSL sessions retain a reference to their admitted context; a new handshake uses the new context. One reload candidate is allowed at a time; no retired-context history is retained. The caller invokes reload explicitly with a coordinated replacement pair. Load errors and I/O errors are fixed categories; OpenSSL error strings, keys and credential bytes are not sent to clients.
 

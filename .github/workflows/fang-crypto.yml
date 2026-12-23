@@ -5,6 +5,12 @@ on:
     paths:
       - 'packages/fang-crypto/**'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-crypto.yml'
       - '.bazelversion'
   push:
@@ -12,6 +18,12 @@ on:
     paths:
       - 'packages/fang-crypto/**'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-crypto.yml'
       - '.bazelversion'
   workflow_dispatch:
@@ -25,6 +37,10 @@ concurrency:
 
 jobs:
   provider:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -51,19 +67,19 @@ jobs:
       - name: Reuse checked standard library proofs
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Install existing reviewed OpenSSL adapter dependency
+      - name: Install pinned independent peer and system-mode reference
         run: bash packages/fang-tls-openssl/ci/install-openssl.sh
       - name: Prove size admission helpers and run published HMAC vectors, bounds and concurrent tests
         working-directory: packages/fang-crypto
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
             --sandbox_default_allow_network=false --test_output=all //:crypto_test
       - name: Build and verify independent version-pinned consumer conditional verdict
         working-directory: packages/fang-crypto/consumer
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
             --sandbox_default_allow_network=false //:consumer
           test -s bazel-bin/consumer.verdict.axioms
           cat bazel-bin/consumer.verdict.axioms

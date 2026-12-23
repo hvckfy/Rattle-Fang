@@ -4,6 +4,7 @@ CPython's CI-only message observation records identifiers, never keys or payload
 import argparse
 import importlib.util
 import json
+import os
 import pathlib
 import ssl
 import subprocess
@@ -172,11 +173,131 @@ def server_measurement(https_binary):
                 process.wait(timeout=5)
     return records
 
+def negotiated(messages):
+    server = [item for item in messages if item["kind"] == "server_hello"][-1]
+    group = server["selected_group"]
+    if group is None:
+        group = [item["named_group"] for item in messages if item["kind"] == "server_key_exchange"][-1]
+    return {"cipher": server["cipher"], "group": group, "version": server["selected_version"]}
+
+def compare_default(data):
+    reference = json.loads((pathlib.Path(__file__).parent / "classical-baseline.json").read_text())
+    for item in data["fang_tls_client"]:
+        client_hello = next(msg for msg in item["messages"] if msg["kind"] == "client_hello")
+        for key, expected in reference["client_hello"].items():
+            assert client_hello[key] == expected, (item["version"], key, expected, client_hello[key])
+        assert negotiated(item["messages"]) == reference["negotiated"][item["version"]], item
+    for item in data["fang_https_server"]:
+        assert negotiated(item["messages"]) == reference["negotiated"][item["version"]], item
+        assert item["alpn"] == reference["server_alpn"]
+
+def strict_config(path, protocol, cipher):
+    path.write_text(
+        "openssl_conf = openssl_init\n[openssl_init]\nssl_conf = ssl_cfg\n"
+        "[ssl_cfg]\nsystem_default = stricter\n[stricter]\n"
+        f"MinProtocol = {protocol}\nMaxProtocol = {protocol}\n"
+        f"{cipher}\nGroups = P-384\n"
+    )
+
+def strict_client(tls_binary, mode):
+    fixture = import_fixture("tls_strict_fixture", ROOT / "packages/fang-tls-openssl/tests/tls_integration.py")
+    fixture.binary = tls_binary
+    with tempfile.TemporaryDirectory() as temp:
+        path = pathlib.Path(temp)
+        key, cert, ca = fixture.certificate(path, "strict", "DNS:localhost")
+        config = path / "strict.cnf"
+        strict_config(config, "TLSv1.3", "CipherSuites = TLS_AES_128_GCM_SHA256")
+        environment = dict(os.environ, OPENSSL_CONF=str(config))
+        # The system selection may not re-enable TLS 1.2 against an admin
+        # minimum of 1.3. The isolated backend intentionally ignores it.
+        old_peer = fixture.context(key, cert, ssl.TLSVersion.TLSv1_2)
+        action = "reject" if mode == "system" else "success"
+        fixture.run(old_peer, action, action, "localhost", ca, env=environment)
+        observations = []
+        peer = fixture.context(key, cert, ssl.TLSVersion.TLSv1_3)
+        recorder(peer, observations)
+        fixture.run(peer, "success", "success", "localhost", ca, env=environment)
+        selected = negotiated(observed(observations))
+        client = next(msg for msg in observations if msg["kind"] == "client_hello")
+        if mode == "system":
+            assert selected == {"cipher": 4865, "group": 24, "version": 772}, selected
+            assert client["groups"] == [24] and client["versions"] == [772], client
+        else:
+            assert selected == {"cipher": 4866, "group": 29, "version": 772}, selected
+        strict_config(config, "TLSv1.2", "CipherString = ECDHE-RSA-AES128-GCM-SHA256")
+        observations = []
+        peer = fixture.context(key, cert, ssl.TLSVersion.TLSv1_2)
+        recorder(peer, observations)
+        fixture.run(peer, "success", "success", "localhost", ca, env=environment)
+        selected12 = negotiated(observed(observations))
+        if mode == "system":
+            assert selected12 == {"cipher": 49199, "group": 24, "version": 771}, selected12
+        else:
+            assert selected12 == {"cipher": 49200, "group": 29, "version": 771}, selected12
+        return {"TLSv1_3": selected, "TLSv1_2": selected12, "TLSv1_2_against_strict_1_3": action}
+
+def strict_server(https_binary, mode):
+    fixture = import_fixture("https_strict_fixture", ROOT / "packages/fang-https-openssl/tests/https_integration.py")
+    results = {}
+    with tempfile.TemporaryDirectory() as temp:
+        directory = pathlib.Path(temp)
+        root, wrong, chains, keys, expired, fingerprints, invalid = fixture.credentials(directory)
+        del wrong
+        config = directory / "strict.cnf"
+        cmd = [str(https_binary), str(chains[0]), str(keys[0]), str(chains[1]),
+               str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
+               *map(str, invalid), "single"]
+        environment = dict(os.environ, OPENSSL_CONF=str(config))
+        for version, protocol, cipher in (
+            (ssl.TLSVersion.TLSv1_3, "TLSv1.3", "CipherSuites = TLS_AES_128_GCM_SHA256"),
+            (ssl.TLSVersion.TLSv1_2, "TLSv1.2", "CipherString = ECDHE-RSA-AES128-GCM-SHA256"),
+        ):
+            strict_config(config, protocol, cipher)
+            process = subprocess.Popen([*cmd, "2"], env=environment, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True)
+            try:
+                ready = process.stdout.readline()
+                assert ready.startswith("READY "), ready
+                f = fixture.Fixture(process, int(ready.split()[1]), root)
+                other = ssl.TLSVersion.TLSv1_2 if version == ssl.TLSVersion.TLSv1_3 else ssl.TLSVersion.TLSv1_3
+                if mode == "system":
+                    f.reject(version=other)
+                else:
+                    assert f.request(fixture.GET, version=other)[0] == fixture.HEALTH
+                original = f.context
+                observations = []
+                def context(*args, **kwargs):
+                    ctx = original(*args, **kwargs)
+                    recorder(ctx, observations)
+                    return ctx
+                f.context = context
+                response, fingerprint, alpn, actual_version = f.request(fixture.GET, version=version, alpn=["http/1.1"])
+                assert (response, fingerprint, alpn, actual_version) == (fixture.HEALTH, fingerprints[0], "http/1.1", protocol)
+                selected = negotiated(observed(observations))
+                wanted = (4865 if version == ssl.TLSVersion.TLSv1_3 else 49199) if mode == "system" else (4866 if version == ssl.TLSVersion.TLSv1_3 else 49200)
+                assert selected == {"cipher": wanted, "group": 24 if mode == "system" else 29, "version": int(version)}, selected
+                output, _ = process.communicate(timeout=10)
+                assert process.returncode == 0 and f.count == 2, output
+                results[version.name] = selected
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+        if mode == "system":
+            # An admin TLS1.2-only list with no overlap with the original
+            # ECDHE+AEAD server policy must not fall back to another suite.
+            strict_config(config, "TLSv1.2", "CipherString = AES128-SHA")
+            denied = subprocess.run([*cmd, "1"], env=environment, capture_output=True, timeout=15)
+            assert denied.returncode != 0 and b"READY " not in denied.stdout, denied.stdout
+            results["empty_intersection"] = "rejected before listening"
+    return results
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tls", required=True, type=pathlib.Path)
     parser.add_argument("--https", required=True, type=pathlib.Path)
     parser.add_argument("--out", required=True, type=pathlib.Path)
+    parser.add_argument("--mode", required=True, choices=["isolated", "system"])
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     data = {
@@ -184,6 +305,10 @@ def main():
         "fang_tls_client": client_measurement(args.tls.resolve()),
         "fang_https_server": server_measurement(args.https.resolve()),
     }
+    compare_default(data)
+    data["mode"] = args.mode
+    data["strict_client"] = strict_client(args.tls.resolve(), args.mode)
+    data["strict_server"] = strict_server(args.https.resolve(), args.mode)
     (args.out / "classical-negotiation.json").write_text(json.dumps(data, indent=2) + "\n")
     print(json.dumps(data, indent=2))
 

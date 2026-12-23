@@ -5,8 +5,6 @@ on:
     paths:
       - 'packages/fang-openssl-backend/**'
       - 'packages/fang-openssl35/**'
-      - 'packages/fang-tls-openssl/**'
-      - 'packages/fang-https-openssl/**'
       - '.github/workflows/fang-openssl-backend.yml'
       - '.bazelversion'
   push:
@@ -14,8 +12,6 @@ on:
     paths:
       - 'packages/fang-openssl-backend/**'
       - 'packages/fang-openssl35/**'
-      - 'packages/fang-tls-openssl/**'
-      - 'packages/fang-https-openssl/**'
       - '.github/workflows/fang-openssl-backend.yml'
       - '.bazelversion'
   workflow_dispatch:
@@ -63,69 +59,5 @@ jobs:
           path: |
             ${{ runner.temp }}/fang-provider-${{ matrix.mode }}-evidence
             ${{ runner.temp }}/fang-openssl35-evidence
-          if-no-files-found: warn
-          retention-days: 30
-  legacy-baseline:
-    name: Exact current Fang legacy classical negotiation
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - name: Verify the exact checkout
-        env:
-          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
-      - name: Install reviewed legacy system package
-        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      - name: Restore standard library proofs checked on master
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/rattle-proofs
-          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Reuse checked proofs
-        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Build current proved conditional adapters and retain exactly linked legacy evidence
-        run: |
-          set -euo pipefail
-          evidence="$RUNNER_TEMP/fang-provider-legacy-evidence"
-          mkdir -p "$evidence"
-          (
-            cd packages/fang-tls-openssl
-            test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-            bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:tls_probe
-            test -s bazel-bin/tls_probe.verdict.axioms
-            cp bazel-bin/tls_probe.verdict.axioms "$evidence/"
-            readelf -d bazel-bin/tls_probe > "$evidence/tls-probe-elf.txt"
-          )
-          (
-            cd packages/fang-https-openssl
-            test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-            bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:https_fixture
-            test -s bazel-bin/https_fixture.verdict.axioms
-            cp bazel-bin/https_fixture.verdict.axioms "$evidence/"
-            readelf -d bazel-bin/https_fixture > "$evidence/https-fixture-elf.txt"
-          )
-          dpkg-query -W openssl libssl-dev libssl3t64 > "$evidence/distribution-packages.txt"
-      - name: Record actual client hello and server negotiation from loopback peers
-        run: |
-          timeout 180 python3 -I packages/fang-openssl-backend/ci/legacy_capture.py \
-            --tls packages/fang-tls-openssl/bazel-bin/tls_probe \
-            --https packages/fang-https-openssl/bazel-bin/https_fixture \
-            --out "$RUNNER_TEMP/fang-provider-legacy-evidence"
-      - name: Retain legacy negotiation and existing conditional axiom lists
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: provider-legacy-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/fang-provider-legacy-evidence
           if-no-files-found: warn
           retention-days: 30

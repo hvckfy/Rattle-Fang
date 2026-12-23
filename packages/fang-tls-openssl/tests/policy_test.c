@@ -11,7 +11,7 @@ int main(void) {
     SSL_CTX_set_security_level(ctx, 0);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     SSL_CTX_set_min_proto_version(ctx, TLS1_VERSION);
-    SSL_CTX_set_max_proto_version(ctx, TLS1_1_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
     bool ok = fang_tls_configure_client(ctx);
     const uint64_t options = SSL_CTX_get_options(ctx);
     ok = ok && !(options & weak) &&
@@ -21,5 +21,24 @@ int main(void) {
         SSL_CTX_get_verify_mode(ctx) == SSL_VERIFY_PEER &&
         SSL_CTX_get_security_level(ctx) >= 2;
     SSL_CTX_free(ctx);
-    return ok ? 0 : 3;
+    if (!ok) return 3;
+    ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return 4;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_security_level(ctx, 3);
+    SSL_CTX_set_verify_depth(ctx, 4);
+    ok = fang_tls_configure_client(ctx) &&
+        SSL_CTX_get_min_proto_version(ctx) == TLS1_3_VERSION &&
+        SSL_CTX_get_max_proto_version(ctx) == TLS1_3_VERSION &&
+        SSL_CTX_get_security_level(ctx) == 3 && SSL_CTX_get_verify_depth(ctx) == 4;
+    SSL_CTX_free(ctx);
+    if (!ok) return 5;
+    ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return 6;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_1_VERSION);
+    ok = !fang_tls_configure_client(ctx);
+    SSL_CTX_free(ctx);
+    return ok ? 0 : 7;
 }
