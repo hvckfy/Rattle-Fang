@@ -26,6 +26,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify exact candidate checkout
         env:
@@ -58,3 +59,24 @@ jobs:
       - name: Verify actual CLI status, deterministic diagnostics and path bounds
         working-directory: tools/rattle-lint
         run: bash ci/cli-check.sh
+      - name: Check native inventory fixtures and scan the exact tracked source revisions
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+          TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          tool="$GITHUB_WORKSPACE/tools/rattle-lint/bazel-bin/rattle_lint_cli"
+          report="$RUNNER_TEMP/rattle-lint-inventory"
+          mkdir -p "$report"
+          python3 -I tools/rattle-lint/ci/test_inventory.py "$tool" "$TOOL_SHA"
+          python3 -I tools/rattle-lint/ci/inventory.py --repo . --tool "$tool" --source-sha "$SOURCE_SHA" --tool-sha "$TOOL_SHA" --report "$report/base.json"
+          if test "$SOURCE_SHA" != "$TOOL_SHA"; then
+            python3 -I tools/rattle-lint/ci/inventory.py --repo . --tool "$tool" --source-sha "$TOOL_SHA" --tool-sha "$TOOL_SHA" --report "$report/head.json"
+          fi
+      - name: Retain complete source inventory and explicit coverage
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rattle-lint-inventory-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rattle-lint-inventory
+          if-no-files-found: error
+          retention-days: 30
