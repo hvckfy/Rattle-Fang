@@ -13,7 +13,7 @@ let policies = PolicySet::new(&[Config::bulkhead(8)]).unwrap();
 let endpoint = policies.endpoint(0).unwrap();
 let mut operation = endpoint.operation(1000, Safety::NeverReplay).unwrap();
 let permit = operation.try_start().unwrap();
-// Give permit.remaining() to the caller-owned transport timeout logic.
+// Recompute permit.remaining() for each caller-owned blocking transport step.
 // Perform the actual call; retain permit until the local physical attempt ends.
 let decision = permit.finish(Health::Success, Replay::Permanent, 0);
 assert_eq!(decision, Decision::Finished);
@@ -29,7 +29,7 @@ Optionally supply a `CircuitConfig` with a failure threshold, open duration and 
 
 Generation changes separate closed/open/half-open epochs. A prior epoch's late completion releases its physical slot but cannot change current circuit health. A new half-open phase cannot manufacture capacity by forgetting old in-flight attempts. A clock failure, backward observation or epoch/deadline overflow fails closed, without wraparound or automatic recovery; discard the affected endpoint table and construct a new one only after the caller has resolved the failure and outstanding work. No forced cancellation of running work occurs.
 
-An `Operation` has one monotonic local deadline (1–3,600,000 ms), including admission, backoff and attempts. `try_start` yields one noncopyable permit borrowing that operation mutably. Its `remaining()` reports the budget for configuring caller-owned transport deadlines; the caller must use it appropriately. An expired deadline never automatically releases a physical permit. Retain the permit until the local attempt actually terminates or the caller has discarded its local resources; do not drop merely because a different thread reported timeout while physical local I/O continues. The permit is consumed by `finish` or returned exactly once by drop; an abandoned operation becomes terminal and counts neutral. Remote work may continue after a socket timeout, disconnect or local cancellation. There is no remote cancellation claim, exactly-once effect, or interruption of an already running callback.
+An `Operation` has one monotonic local deadline (1–3,600,000 ms), including admission, backoff and attempts after the first clock sample. That sample is taken after the initial state mutex is acquired, so contention while creating the operation is outside its deadline. `try_start` yields one noncopyable permit borrowing that operation mutably. Its `remaining()` reports the budget for configuring caller-owned transport deadlines. Recompute it before each blocking I/O step, cap that step's timeout, and recheck after progress; OS scheduling and timeout granularity can still delay return. An expired deadline never automatically releases a physical permit. Retain the permit until the local attempt actually terminates or the caller has discarded its local resources; do not drop merely because a different thread reported timeout while physical local I/O continues. The permit is consumed by `finish` or returned exactly once by drop; an abandoned operation becomes terminal and counts neutral. Intentionally forgetting the guard instead of running its destructor retains the physical slot and prevents another attempt on that operation; no automatic reclamation is claimed. Remote work may continue after a socket timeout, disconnect or local cancellation. There is no remote cancellation claim, exactly-once effect, or interruption of an already running callback.
 
 ## Explicit retries
 

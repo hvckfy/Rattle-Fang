@@ -7,21 +7,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-fn open(address: SocketAddr, permit: &AttemptPermit<'_, '_>, cap: Duration) -> io::Result<TcpStream> {
+fn budget(permit: &AttemptPermit<'_, '_>, cap: Duration) -> io::Result<Duration> {
     let remaining = permit.remaining().map_err(|_| io::ErrorKind::TimedOut)?.min(cap);
     if remaining.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
-    let stream = TcpStream::connect_timeout(&address, remaining)?;
-    stream.set_read_timeout(Some(remaining))?;
-    stream.set_write_timeout(Some(remaining))?;
+    Ok(remaining)
+}
+
+fn open(address: SocketAddr, permit: &AttemptPermit<'_, '_>, cap: Duration) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&address, budget(permit, cap)?)?;
+    budget(permit, cap)?;
     Ok(stream)
+}
+
+// This fixture's protocol uses one byte per step. Refresh the remaining
+// operation budget before each syscall, not just once at connect. Check
+// again after successful progress: an OS timeout is not a hard deadline.
+fn send_byte(socket: &mut TcpStream, permit: &AttemptPermit<'_, '_>, value: u8, cap: Duration) -> io::Result<()> {
+    socket.set_write_timeout(Some(budget(permit, cap)?))?;
+    if socket.write(&[value])? != 1 { return Err(io::ErrorKind::WriteZero.into()); }
+    budget(permit, cap)?;
+    Ok(())
+}
+
+fn read_byte(socket: &mut TcpStream, permit: &AttemptPermit<'_, '_>, cap: Duration) -> io::Result<u8> {
+    socket.set_read_timeout(Some(budget(permit, cap)?))?;
+    let mut response = [0u8; 1];
+    if socket.read(&mut response)? != 1 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+    budget(permit, cap)?;
+    Ok(response[0])
 }
 
 fn exchange(address: SocketAddr, permit: &AttemptPermit<'_, '_>, mode: u8, cap: Duration) -> io::Result<u8> {
     let mut socket = open(address, permit, cap)?;
-    socket.write_all(&[mode])?;
-    let mut response = [0u8; 1];
-    socket.read_exact(&mut response)?;
-    Ok(response[0])
+    send_byte(&mut socket, permit, mode, cap)?;
+    read_byte(&mut socket, permit, cap)
 }
 
 fn wait_flag(flag: &AtomicBool) -> io::Result<()> {
@@ -119,12 +138,11 @@ fn main() -> io::Result<()> {
             let mut work = bulkhead.operation(5000, Safety::NeverReplay).unwrap();
             let permit = work.try_start().unwrap();
             let mut socket = open(address, &permit, seconds)?;
-            socket.write_all(b"B")?;
+            send_byte(&mut socket, &permit, b'B', seconds)?;
             connected.store(true, Ordering::Release);
             wait_flag(&proceed)?;
-            socket.write_all(b"G")?;
-            let mut reply = [0u8; 1]; socket.read_exact(&mut reply)?;
-            assert_eq!(reply, *b"K");
+            send_byte(&mut socket, &permit, b'G', seconds)?;
+            assert_eq!(read_byte(&mut socket, &permit, seconds)?, b'K');
             assert_eq!(permit.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
             Ok(())
         });
@@ -137,6 +155,13 @@ fn main() -> io::Result<()> {
         assert_eq!(bulkhead.snapshot().in_flight, 0);
         Ok(())
     })?;
+    // A logical operation that expires before admission produces no ninth
+    // request. The independent peer verifies the exact eight wire requests.
+    let mut expired = bulkhead.operation(1, Safety::NeverReplay).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    assert!(matches!(expired.try_start(), Err(Error::Deadline)));
+    assert_eq!(expired.attempts(), 0);
+    assert_eq!(bulkhead.snapshot().in_flight, 0);
     println!("resilience peer verified");
     Ok(())
 }

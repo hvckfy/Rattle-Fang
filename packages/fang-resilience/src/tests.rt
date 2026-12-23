@@ -175,3 +175,34 @@ fn operation_drop_releases_and_is_terminal() {
     assert!(matches!(op.try_start(), Err(Error::Finished)));
     assert_eq!(competing.try_start().unwrap().finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
 }
+
+#[test]
+fn forgotten_permit_preserves_operation_and_bulkhead_ownership() {
+    let policies = PolicySet::new(&[Config::bulkhead(2)]).unwrap();
+    let endpoint = policies.endpoint(0).unwrap();
+    let mut op = endpoint.operation(1000, Safety::NeverReplay).unwrap();
+    let permit = op.try_start().unwrap();
+    std::mem::forget(permit);
+    assert!(matches!(op.try_start(), Err(Error::Active)));
+    assert_eq!(op.attempts(), 1);
+    assert_eq!(endpoint.snapshot().in_flight, 1);
+    let mut second = endpoint.operation(1000, Safety::NeverReplay).unwrap();
+    let permit = second.try_start().unwrap();
+    assert_eq!(endpoint.snapshot().in_flight, 2);
+    drop(permit);
+    assert_eq!(endpoint.snapshot().in_flight, 1);
+    assert!(matches!(second.try_start(), Err(Error::Finished)));
+}
+
+#[test]
+fn epoch_overflow_fails_closed_after_physical_release() {
+    let mut cfg = configured();
+    cfg.circuit.as_mut().unwrap().failure_threshold = 1;
+    let mut core = Core::new(cfg);
+    core.generation = u64::MAX;
+    let ticket = core.admit(0, false).unwrap();
+    assert_eq!(core.finish(ticket, 1, Health::Failure), Err(Error::Clock));
+    assert!(core.snapshot().clock_failed);
+    assert_eq!(core.snapshot().in_flight, 0);
+    assert!(matches!(core.admit(2, false), Err(Error::Clock)));
+}

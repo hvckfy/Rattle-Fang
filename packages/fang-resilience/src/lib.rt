@@ -95,7 +95,7 @@ pub enum Replay {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { InvalidConfig, InvalidTimeout, Clock, Deadline, Finished, CircuitOpen, BulkheadFull, RetryBudget, Backoff }
+pub enum Error { InvalidConfig, InvalidTimeout, Clock, Deadline, Finished, Active, CircuitOpen, BulkheadFull, RetryBudget, Backoff }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision { Finished, RetryAfter(Duration), Expired, ClockFailed }
@@ -409,14 +409,16 @@ impl Endpoint {
         Ok(time)
     }
 
-    /// The duration covers admission, every attempt and all caller backoff.
+    /// From the first sampled clock under the mutex, the duration covers
+    /// admission, every attempt and all caller backoff. Waiting for the initial
+    /// mutex acquisition before that sample is outside this operation deadline.
     /// No worker waits or transport I/O occurs while the policy mutex is held.
     pub fn operation(&self, timeout_ms: u64, safety: Safety) -> Result<Operation<'_>, Error> {
         if timeout_ms == 0 || timeout_ms > MAX_INTERVAL_MS { return Err(Error::InvalidTimeout); }
         let mut core = self.state.lock().unwrap();
         let now = self.tick(&mut core)?;
         let Some(deadline) = math::checked_deadline(now, span(timeout_ms)) else { core.poison(); return Err(Error::Clock); };
-        Ok(Operation { endpoint: self, safety, deadline, not_before: now, attempts: 0, finished: false })
+        Ok(Operation { endpoint: self, safety, deadline, not_before: now, attempts: 0, active: false, finished: false })
     }
 
     /// A passive snapshot; does not advance timers or add network activity.
@@ -430,6 +432,7 @@ pub struct Operation<'a> {
     deadline: u64,
     not_before: u64,
     attempts: u32,
+    active: bool,
     finished: bool,
 }
 
@@ -437,6 +440,9 @@ impl<'a> Operation<'a> {
     /// Admission is fail-fast. A denied attempt consumes neither capacity nor retry tokens.
     pub fn try_start(&mut self) -> Result<AttemptPermit<'_, 'a>, Error> {
         if self.finished { return Err(Error::Finished); }
+        // A forgotten guard consumes the physical slot indefinitely. It cannot
+        // grant another attempt on the same logical operation.
+        if self.active { return Err(Error::Active); }
         let endpoint = self.endpoint;
         let mut core = endpoint.state.lock().unwrap();
         let now = endpoint.tick(&mut core)?;
@@ -451,6 +457,7 @@ impl<'a> Operation<'a> {
         }
         let ticket = core.admit(now, self.attempts != 0)?;
         self.attempts += 1;
+        self.active = true;
         drop(core);
         Ok(AttemptPermit { operation: self, ticket: Some(ticket) })
     }
@@ -480,6 +487,7 @@ impl AttemptPermit<'_, '_> {
     pub fn finish(mut self, health: Health, replay: Replay, entropy: u64) -> Decision {
         let Some(ticket) = self.ticket.take() else { return Decision::ClockFailed; };
         let operation = &mut self.operation;
+        operation.active = false;
         let endpoint = operation.endpoint;
         let mut core = endpoint.state.lock().unwrap();
         let now = match endpoint.tick(&mut core) {
@@ -514,6 +522,7 @@ impl Drop for AttemptPermit<'_, '_> {
     fn drop(&mut self) {
         if let Some(ticket) = self.ticket.take() {
             let operation = &mut self.operation;
+            operation.active = false;
             operation.endpoint.state.lock().unwrap().abandon(ticket);
             operation.finished = true;
         }
