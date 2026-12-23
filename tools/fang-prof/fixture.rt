@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues, Response, Server, ServerConfig, Status};
+use fang::{App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues, Response, Server, ServerConfig, Status, WebSocketEvent, WebSocketMessage};
 use fang_prof::Meter;
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -71,6 +71,22 @@ fn main() -> io::Result<()> {
     app.get(b"/cancel", cancel)?;
     app.get(b"/pending", publications)?;
     app.get(b"/fast", fast)?;
+    app.websocket(b"/ws", |_, _| Response::websocket(None, |event, writer| {
+        match event {
+            WebSocketEvent::Message(WebSocketMessage::Text(text)) => writer.send_text(text.as_str()),
+            WebSocketEvent::Message(WebSocketMessage::Binary(bytes)) => writer.send_binary(&bytes),
+            _ => Ok(()),
+        }
+    }))?;
+    app.websocket(b"/ws-overflow", |_, _| Response::websocket(None, |event, writer| {
+        if let WebSocketEvent::Message(_) = event {
+            // Two maximum frames cannot coexist in one bounded output queue.
+            let data = vec![b'x'; 65536];
+            writer.send_binary(&data)?;
+            writer.send_binary(&data)?;
+        }
+        Ok(())
+    }))?;
     let meters = if instrument {
         let wait_meter = Arc::new(Meter::new());
         let cpu_meter = Arc::new(Meter::new());

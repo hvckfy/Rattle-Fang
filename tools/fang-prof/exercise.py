@@ -94,7 +94,15 @@ CORE_NAMES = ('head_buffer', 'body_read', 'socket_fill', 'socket_write', 'route_
               'park', 'release', 'finish', 'suspend', 'resume', 'exchange',
               'accept_call', 'watch_join', 'watch_leave', 'epoll_ctl_add', 'epoll_ctl_mod',
               'epoll_ctl_del', 'socket_peek', 'socket_send', 'deferred_buffer_copy', 'deferred_buffer_restore',
-              'deferred_wait', 'deferred_callback')
+              'deferred_wait', 'deferred_callback', 'ws_session', 'ws_upgrade_write', 'ws_turn', 'ws_release',
+              'ws_decoder_feed', 'ws_flush', 'ws_frame_dispatch', 'ws_abort', 'ws_enqueue', 'ws_callback',
+              'ws_payload_copy', 'ws_queue_reject', 'ws_queue_copy', 'ws_encode_copy', 'ws_backpressure_tail',
+              'ws_close_frame', 'ws_send_would_block')
+
+WS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("ws_"))
+# These shared wrappers can run under either ownership context.
+WS_SHARED_NAMES = frozenset(("socket_write", "socket_receive", "socket_send", "park", "release", "finish",
+                             "epoll_ctl_add", "epoll_ctl_mod", "epoll_ctl_del"))
 
 
 MAX_TRACE = 65536
@@ -149,12 +157,17 @@ def parse_timeline(stdout):
             if meta is None or len(events) >= meta["capacity"]:
                 raise RuntimeError("timeline exceeds capacity or lacks metadata")
             stage, slot, generation, ordinal, start, duration, logical_bytes, completion = numeric_fields(line[len("TRACE_EVENT "):], 8)
-            if stage not in names or (generation == 0 and (slot != 0 or ordinal != 0)) or (generation != 0 and ordinal == 0):
+            if stage not in names or (generation == 0 and (slot != 0 or ordinal != 0)):
+                raise RuntimeError("invalid timeline correlation")
+            name = names[stage]
+            websocket = generation != 0 and ordinal == 0
+            if (websocket and name not in WS_NAMES | WS_SHARED_NAMES) or (generation != 0 and not websocket and name in WS_NAMES):
                 raise RuntimeError("invalid timeline correlation")
             if (names[stage] == "deferred_wait" and completion not in (1, 2)) or (names[stage] != "deferred_wait" and completion != 0):
                 raise RuntimeError("invalid timeline completion disposition")
             events.append({"stage": names[stage], "correlation": None if generation == 0 else
-                           {"slot": slot, "generation": generation, "ordinal": ordinal},
+                           ({"slot": slot, "generation": generation, "ordinal": ordinal, "kind": "websocket_session"} if websocket else
+                            {"slot": slot, "generation": generation, "ordinal": ordinal}),
                            "start_ns": start, "duration_ns": duration, "logical_bytes": logical_bytes,
                            "completion": (None, "resumed", "terminal")[completion]})
     if meta is None:
@@ -799,7 +812,7 @@ def main():
         paranoid = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
     except OSError:
         paranoid = None
-    summary = {"schema_version": 4, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    summary = {"schema_version": 5, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                "toolchain": os.environ.get("RATTLE_COMMIT"), "runner": platform.machine(), "kernel": platform.release(),
                "cpu_model": cpu_model(), "cpu_affinity": available, "placements": masks,
                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),

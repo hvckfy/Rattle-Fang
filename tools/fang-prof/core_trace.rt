@@ -29,6 +29,11 @@ pub(super) fn enter(slot: usize, generation: Option<u64>, ordinal: usize) -> Con
     Context { previous: CURRENT.replace(identity) }
 }
 
+// Reserved ordinal zero identifies the WebSocket session, never an HTTP request.
+pub(super) fn enter_ws(slot: usize, generation: Option<u64>) -> Context {
+    enter(slot, generation, 0)
+}
+
 impl Drop for Context {
     fn drop(&mut self) { CURRENT.set(self.previous); }
 }
@@ -149,6 +154,11 @@ fn nested_context_restores_the_original_identity() {
     {
         let _inner = enter(2, Some(99), 2);
         assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 2 }));
+    }
+    assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 1 }));
+    {
+        let _ws = enter_ws(2, Some(99));
+        assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 0 }));
     }
     assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 1 }));
     drop(outer);
