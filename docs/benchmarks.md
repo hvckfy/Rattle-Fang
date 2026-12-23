@@ -471,6 +471,8 @@ not a ratio of independent medians. A single-revision run establishes no
 speedup; shared runner and load-generator limits still apply. A failed
 sample fails the job and remains in the artifact.
 
+For an actual Fang-only latency comparison crossing the original HTTP/2 listener boundary, see the [matched pre-listener evaluation and raw artifact](HTTP2_EVALUATION.md#matched-ordinary-http1-regression-pre-listener-reference). It compares exact revisions across an aggregate change history, not an isolated listener patch or a cross-framework ranking.
+
 ## Workload
 
 - [Fang](../benchmarks/fang_server.rt), [Gin](../benchmarks/gin/main.go), [Axum](../benchmarks/axum/src/main.rs) and the [pinned Keratine fixture](../benchmarks/keratine/MODULE.bazel) register the two endpoints below with no middleware or access logging. Each request is bodyless HTTP/1.1 and expects `200`, without compression or TLS.
