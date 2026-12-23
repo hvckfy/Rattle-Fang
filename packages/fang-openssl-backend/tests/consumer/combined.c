@@ -42,8 +42,8 @@ static void check_maps(void) {
 
 static void check_context(SSL_CTX *ctx, int restrictive) {
     CHECK(ctx);
-    printf("Observed minimum version=%d; security level=%d\n",
-           SSL_CTX_get_min_proto_version(ctx), SSL_CTX_get_security_level(ctx));
+    printf("Observed minimum version=%ld; security level=%d\n",
+           (long)SSL_CTX_get_min_proto_version(ctx), SSL_CTX_get_security_level(ctx));
 #if defined(FANG_OPENSSL_SYSTEM)
     if (restrictive) {
         CHECK(SSL_CTX_get_min_proto_version(ctx) == TLS1_3_VERSION);
