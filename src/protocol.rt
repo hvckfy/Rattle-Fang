@@ -526,6 +526,8 @@ struct Http2Trailers {
 }
 
 impl Response {
+    pub(super) fn request_log_status(&self) -> Option<u16> { crate::request_log::status_number(self.reason) }
+
     /// Accept an opted-in WebSocket route with an exact expected Origin. None
     /// is for non-browser clients that send no Origin. The callback runs on
     /// readiness events; an idle upgraded connection retains no worker.
@@ -1402,6 +1404,10 @@ pub(super) fn application_error(version: Version, error: ApplicationError, is_he
 pub(super) fn error_draft(error: &ApplicationError) -> Response {
     let (reason, body) = error_parts(error);
     Response::empty_headers(reason, body.to_vec())
+}
+
+pub(super) fn request_log_error_status(error: &ApplicationError) -> Option<u16> {
+    crate::request_log::status_number(error_parts(error).0)
 }
 
 fn error_parts(error: &ApplicationError) -> (&'static [u8], &'static [u8]) {

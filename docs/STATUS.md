@@ -4,6 +4,8 @@
 
 Fang is experimental, with a proof-enabled bounded HTTP/1 implementation on pinned Linux. Its current default branch contains development beyond the published source-only MVP. The public API remains unstable, and upstream Rattle warns against production use. Proof-enabled builds check declared Rattle contracts and typing; they do not prove every feature's protocol correctness, deployment safety, kernel behavior or foreign libraries.
 
+The opt-in [structured dispatch log sink](DESIGN.md#structured-dispatch-logging) exposes only registered route labels, response draft status/kind and monotonic dispatch time to an inline caller-owned sink. No default observation allocation, formatting, clock read or I/O; no wire-completion, transport lifecycle or asynchronous writer guarantee. Exact hosted consumer/overhead evidence is required before merge.
+
 ### Release and installation
 
 - [Fang v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) is published at `d12737fd7f55afa8113f3f9aee2f41bcd21e346a`, with a source archive and SHA-256 manifest. The [publication run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51128261655) completed package, reproduce and publish. The [independent reproduction](https://github.com/hvckfy/Rattle-Fang/actions/runs/51137249412) verified both published assets; its publish job was intentionally skipped. FANG-010 and #120 are complete.

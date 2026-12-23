@@ -247,6 +247,15 @@ program_test(
 )
 
 program_test(
+    name = "request_log_example",
+    root = "request_log_example.rt",
+    srcs = ["request_log_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
     name = "request_id_example",
     root = "request_id_example.rt",
     srcs = ["request_id_example.rt"],
