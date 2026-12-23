@@ -81,8 +81,20 @@ jobs:
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_rabbitmq_tls //:backend_tls
           test -s bazel-bin/backend_tls.verdict.axioms
           awk '/^axiom / { sub(/,$/, "", $2); print $2 }' bazel-bin/backend_tls.verdict.axioms > /tmp/fang-rabbitmq-axioms
-          test -s /tmp/fang-rabbitmq-axioms
-          if grep -v '^fang_tls_openssl::ffi::' /tmp/fang-rabbitmq-axioms; then exit 1; fi
+          LC_ALL=C sort -u /tmp/fang-rabbitmq-axioms > /tmp/fang-rabbitmq-actual
+          cat > /tmp/fang-rabbitmq-approved <<'EOF'
+          fang_tls_openssl::ffi::fang_crypto_cleanse
+          fang_tls_openssl::ffi::fang_crypto_constant_time_eq
+          fang_tls_openssl::ffi::fang_crypto_hmac_sha256
+          fang_tls_openssl::ffi::fang_crypto_pbkdf2_sha256
+          fang_tls_openssl::ffi::fang_crypto_random_fill
+          fang_tls_openssl::ffi::fang_crypto_sha256
+          fang_tls_openssl::ffi::fang_tls_close
+          fang_tls_openssl::ffi::fang_tls_open
+          fang_tls_openssl::ffi::fang_tls_read
+          fang_tls_openssl::ffi::fang_tls_write
+          EOF
+          diff -u /tmp/fang-rabbitmq-approved /tmp/fang-rabbitmq-actual
           cat bazel-bin/backend_tls.verdict.axioms
       - name: Exercise pinned real RabbitMQ TCP and authenticated TLS broker, plus Fang consumer
         working-directory: packages/fang-rabbitmq
