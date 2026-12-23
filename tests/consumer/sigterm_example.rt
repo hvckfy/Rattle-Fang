@@ -58,7 +58,7 @@ fn main() -> io::Result<()> {
         }
     });
     let mut app = App::new();
-    app.configure(ServerConfig { read_timeout: Duration::from_secs(30), ..ServerConfig::default() });
+    app.configure(ServerConfig { idle_timeout: Duration::from_secs(30), read_timeout: Duration::from_secs(30), ..ServerConfig::default() });
     app.get(b"/held", held)?;
     app.get(b"/queued", queued)?;
     let bound = app.bind("127.0.0.1:0")?;

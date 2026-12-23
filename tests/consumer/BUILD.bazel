@@ -320,4 +320,5 @@ rattle_binary(
     root = "sigterm_example.rt",
     srcs = ["sigterm_example.rt"],
     deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
 )

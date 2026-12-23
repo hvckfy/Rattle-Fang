@@ -85,6 +85,7 @@ def run_case(drain):
                 queued = stack.enter_context(request(port, b"/queued"))
                 # The only worker is inside /held. Closure of the next socket
                 # witnesses admission of /queued into the last free slot.
+                # The fixture's 30 s idle timeout exceeds this 5 s probe.
                 with connect(port) as overflow:
                     expect_closed(overflow)
                 process.send_signal(signal.SIGTERM)
