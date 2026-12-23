@@ -203,6 +203,10 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 **FANG-035 [#357](https://github.com/hvckfy/Rattle-Fang/issues/357) — Slot transitions CI-verified.** The optional [Redis pool](packages/fang-redis/src/pool.rt) uses [slot contracts](packages/fang-redis/src/slots.rt) for bounded admission, dial completion, lease return and closure. The live count includes the idle list, outstanding leases and reserved dials. [Hosted run 51426146520, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51426146520/attempts/1) checked `//:fang_redis` at `f112e780f2e64fe8ee27834c9303901ec959fd90`. See the [evidence matrix](docs/GUARANTEES.md) for the proof boundary and separate fault and backend tests.
 
+#### PostgreSQL pool
+
+**FANG-035 [#363](https://github.com/hvckfy/Rattle-Fang/issues/363) — Slot transitions CI-verified.** The optional [pool](packages/fang-postgres/src/pool.rt) uses [contracts](packages/fang-postgres/src/slots.rt) for bounded admission, single-use reservation and lease permits, reset eligibility and retirement. The mutex protects the real idle list. A rejected session keeps its charge until drop. See the [guarantee matrix](docs/GUARANTEES.md) for the separate clock, wire and ownership assumptions. [Attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51462503339/attempts/1) at `a1d5cf6d176d3a1dc23d1e68b7e315f3ca6f7cf1` checked `//:fang_postgres`, rejected the planted defects and passed the unit, peer, backend and application checks.
+
 #### First proof increment
 
 - [ ] **FANG-035: Verify bounded request size steps** — In progress; Content-Length byte step and complete digit fold CI-verified and merged
