@@ -178,8 +178,10 @@ pub(crate) struct Outbound {
 impl Outbound {
     #[total]
     pub(crate) fn new() -> Self
-        ensures { (result.window ≡ types.http2_credit-INITIAL_WINDOW) × (result.id ≡ 0)
-                  × (result.bytes ≡ 0) × (result.started ≡ false) × (result.terminal ≡ false) }
+        ensures {
+            (result.window ≡ types.http2_credit-INITIAL_WINDOW) × (result.id ≡ 0)
+            × (result.bytes ≡ 0) × (result.started ≡ false) × (result.terminal ≡ false)
+        }
     {
         Self { window: INITIAL_WINDOW, id: 0, bytes: 0, terminal: false, started: false }
     }
@@ -286,8 +288,10 @@ impl Outbound {
 
     #[total]
     fn clear(&mut self)
-        ensures { (self.new.id ≡ 0) × (self.new.window ≡ self.old.window)
-                  × (self.new.bytes ≡ 0) × (self.new.started ≡ false) × (self.new.terminal ≡ false) }
+        ensures {
+            (self.new.id ≡ 0) × (self.new.window ≡ self.old.window)
+            × (self.new.bytes ≡ 0) × (self.new.started ≡ false) × (self.new.terminal ≡ false)
+        }
     {
         self.bytes = 0;
         self.started = false;
