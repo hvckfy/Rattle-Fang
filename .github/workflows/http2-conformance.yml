@@ -49,6 +49,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - name: Verify the exact Fang checkout
         env:
           EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -154,3 +155,15 @@ jobs:
           path: ${{ runner.temp }}/h2spec-report
           if-no-files-found: warn
           retention-days: 30
+      - name: Check credit proof rejection on HTTP/2 credit changes or manual runs
+        if: github.event_name != 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
+              src/http2_credit.rt src/http2_frame.rt src/http2_state.rt src/http2_session.rt \
+              tests/h2spec/check_credit_proofs.py .github/workflows/http2-conformance.yml; then
+            echo "No HTTP/2 credit proof changes"
+            exit 0
+          fi
+          python3 -I tests/h2spec/check_credit_proofs.py

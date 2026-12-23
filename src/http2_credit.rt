@@ -1,0 +1,352 @@
+#![dialect(Rattle)]
+
+// A DATA frame spends its complete wire payload, including padding. A
+// discarded frame spends only connection credit. The two ledgers do not
+// share debt, and removing a stream never changes the connection ledger.
+pub(crate) const INITIAL_WINDOW: usize = 65535;
+pub(crate) const MAX_WINDOW: usize = 0x7fff_ffff;
+pub(crate) const MAX_FRAME: usize = 16384;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Receive {
+    // A single 16-bit debt represents the exact complement of the window.
+    owed: u16,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Charge {
+    ConnectionLimit,
+    Closed,
+    StreamLimit,
+    Accepted,
+}
+
+impl Receive {
+    #[total]
+    pub(crate) fn new() -> Self
+        ensures { result.owed ≡ 0 }
+    {
+        Self { owed: 0 }
+    }
+
+    #[total]
+    pub(crate) fn available(&self) -> usize
+        ensures { result + self.now.owed ≡ types.http2_credit-INITIAL_WINDOW }
+    {
+        INITIAL_WINDOW - self.owed as usize
+    }
+
+    #[total]
+    pub(crate) fn charge(&mut self, wire_bytes: usize) -> bool
+        ensures { result ≡ leb (self.old.owed + wire_bytes) types.http2_credit-INITIAL_WINDOW }
+        ensures {
+            cond result
+                (self.new.owed ≡ self.old.owed + wire_bytes)
+                (self.new ≡ self.old)
+        }
+    {
+        if wire_bytes > self.available() { return false; }
+        self.owed += wire_bytes as u16;
+        true
+    }
+
+    // A stream failure still consumes connection credit. The owner must
+    // dispose of that payload before returning the connection credit.
+    #[total]
+    pub(crate) fn data(&mut self, stream: &mut Receive, wire_bytes: usize, eligible: bool) -> Charge
+        ensures {
+            cond (leb (self.old.owed + wire_bytes) types.http2_credit-INITIAL_WINDOW)
+                (self.new.owed ≡ self.old.owed + wire_bytes)
+                (self.new ≡ self.old)
+        }
+        ensures {
+            elim result [
+                types.http2_credit-Charge.ConnectionLimit ↦ (types.http2_credit-INITIAL_WINDOW < self.old.owed + wire_bytes) × (stream.new ≡ stream.old)
+              | types.http2_credit-Charge.Closed ↦ (self.old.owed + wire_bytes ≤ types.http2_credit-INITIAL_WINDOW) × (eligible ≡ false) × (stream.new ≡ stream.old)
+              | types.http2_credit-Charge.StreamLimit ↦ (self.old.owed + wire_bytes ≤ types.http2_credit-INITIAL_WINDOW) × (eligible ≡ true)
+                    × (types.http2_credit-INITIAL_WINDOW < stream.old.owed + wire_bytes) × (stream.new ≡ stream.old)
+              | types.http2_credit-Charge.Accepted ↦ (self.old.owed + wire_bytes ≤ types.http2_credit-INITIAL_WINDOW) × (eligible ≡ true)
+                    × (stream.new.owed ≡ stream.old.owed + wire_bytes)
+            ]
+        }
+    {
+        if !self.charge(wire_bytes) { return Charge::ConnectionLimit; }
+        if !eligible { return Charge::Closed; }
+        if !stream.charge(wire_bytes) { return Charge::StreamLimit; }
+        Charge::Accepted
+    }
+
+    #[total]
+    pub(crate) fn restore(&mut self, bytes: usize, eligible: bool) -> bool
+        ensures { result ≡ (eligible && ltb 0 bytes && leb bytes self.old.owed) }
+        ensures {
+            cond result
+                (self.new.owed + bytes ≡ self.old.owed)
+                (self.new ≡ self.old)
+        }
+    {
+        if !eligible || bytes == 0 || bytes > self.owed as usize { return false; }
+        self.owed -= bytes as u16;
+        true
+    }
+}
+
+// Balances include any unwritten selection. Its bytes are unavailable to
+// another frame, but count towards the overflow limit until the first byte
+// commits. Reducing INITIAL_WINDOW_SIZE may make the stream balance negative.
+#[derive(Clone, Copy)]
+pub(crate) struct StreamWindow {
+    initial: u32,
+    balance: i32,
+}
+
+impl StreamWindow {
+    #[total]
+    pub(crate) fn new(initial: u32) -> Option<Self>
+        ensures {
+            elim result [
+                None ↦ types.http2_credit-MAX_WINDOW < initial
+              | Some stream ↦ (stream.initial ≡ initial) × (stream.balance ≡ pos initial)
+            ]
+        }
+    {
+        if initial as usize > MAX_WINDOW { return None; }
+        Some(Self { initial, balance: initial as i32 })
+    }
+
+    // Preview one SETTINGS value before changing any live stream. Each
+    // successive value in a SETTINGS frame uses the preceding value.
+    #[total]
+    pub(crate) fn adjusted(&self, next: u32) -> Option<Self>
+        ensures {
+            elim result [
+                None ↦ (types.http2_credit-MAX_WINDOW < next)
+                    ⊎ (self.now.balance +ℤ pos types.http2_credit-MAX_WINDOW <ℤ pos self.now.initial)
+                    ⊎ (pos types.http2_credit-MAX_WINDOW <ℤ self.now.balance +ℤ (pos next -ℤ pos self.now.initial))
+              | Some stream ↦ (stream.initial ≡ next)
+                    × (pos next ≤ℤ stream.balance +ℤ pos types.http2_credit-MAX_WINDOW)
+                    × (stream.balance ≡ self.now.balance +ℤ (pos next -ℤ pos self.now.initial))
+            ]
+        }
+    {
+        if next as usize > MAX_WINDOW { return None; }
+        let balance = self.balance as i64 + (next as i64 - self.initial as i64);
+        if balance > MAX_WINDOW as i64 || balance < next as i64 - MAX_WINDOW as i64 { return None; }
+        Some(Self { initial: next, balance: balance as i32 })
+    }
+
+    #[total]
+    pub(crate) fn update(&mut self, increment: u32) -> bool
+        ensures {
+            result ≡ (ltb 0 increment && leb increment types.http2_credit-MAX_WINDOW
+                && specs.leb_ℤ (self.old.balance +ℤ pos increment) (pos types.http2_credit-MAX_WINDOW))
+        }
+        ensures {
+            pos self.old.initial ≤ℤ self.old.balance +ℤ pos types.http2_credit-MAX_WINDOW
+            → pos self.new.initial ≤ℤ self.new.balance +ℤ pos types.http2_credit-MAX_WINDOW
+        }
+        ensures {
+            cond result
+                ((self.new.initial ≡ self.old.initial) × (self.new.balance ≡ self.old.balance +ℤ pos increment))
+                (self.new ≡ self.old)
+        }
+    {
+        if increment == 0 || increment as usize > MAX_WINDOW { return false; }
+        let next = self.balance as i64 + increment as i64;
+        if next > MAX_WINDOW as i64 { return false; }
+        self.balance = next as i32;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn balance(&self) -> i64 { self.balance as i64 }
+}
+
+// Stream zero cannot carry DATA, so id == 0 is the vacant position. A
+// selected frame owns this position until cancellation or full completion.
+// Start debits both balances once, even when only a header byte was sent.
+#[derive(Clone, Copy)]
+pub(crate) struct Outbound {
+    window: usize,
+    id: u32,
+    bytes: usize,
+    terminal: bool,
+    started: bool,
+}
+
+impl Outbound {
+    #[total]
+    pub(crate) fn new() -> Self
+        ensures { (result.window ≡ types.http2_credit-INITIAL_WINDOW) × (result.id ≡ 0)
+                  × (result.bytes ≡ 0) × (result.started ≡ false) × (result.terminal ≡ false) }
+    {
+        Self { window: INITIAL_WINDOW, id: 0, bytes: 0, terminal: false, started: false }
+    }
+
+    #[total]
+    pub(crate) fn update(&mut self, increment: u32) -> bool
+        ensures { result ≡ (ltb 0 increment && leb (self.old.window + increment) types.http2_credit-MAX_WINDOW) }
+        ensures { self.new.window ≡ cond result (self.old.window + increment) self.old.window }
+        ensures {
+            (self.new.id ≡ self.old.id) × (self.new.bytes ≡ self.old.bytes)
+            × (self.new.terminal ≡ self.old.terminal) × (self.new.started ≡ self.old.started)
+        }
+    {
+        if increment == 0 || self.window > MAX_WINDOW || increment as usize > MAX_WINDOW - self.window { return false; }
+        self.window += increment as usize;
+        true
+    }
+
+    #[total]
+    pub(crate) fn allowance(&self, stream: &StreamWindow, cap: usize, eligible: bool) -> usize
+        ensures {
+            result ≡ cond (eligible && eqb self.now.id 0)
+                (min (min (min cap types.http2_credit-MAX_FRAME) self.now.window) (specs.positive_part stream.now.balance)) 0
+        }
+    {
+        if !eligible || self.id != 0 || stream.balance <= 0 { return 0; }
+        cap.min(MAX_FRAME).min(self.window).min(stream.balance as usize)
+    }
+
+    #[total]
+    pub(crate) fn select(&mut self, stream: &StreamWindow, id: u32, bytes: usize, cap: usize, terminal: bool, eligible: bool) -> bool
+        ensures {
+            result ≡ (eligible && eqb self.old.id 0 && ltb 0 id && leb bytes cap
+                && leb bytes types.http2_credit-MAX_FRAME && leb bytes self.old.window
+                && cond (eqb bytes 0) terminal (specs.leb_ℤ (pos bytes) stream.now.balance))
+        }
+        ensures {
+            cond result
+                ((self.new.window ≡ self.old.window) × (self.new.id ≡ id) × (self.new.bytes ≡ bytes)
+                 × (self.new.terminal ≡ terminal) × (self.new.started ≡ false))
+                (self.new ≡ self.old)
+        }
+    {
+        if !eligible || self.id != 0 || id == 0 || bytes > cap || bytes > MAX_FRAME || bytes > self.window { return false; }
+        if bytes == 0 {
+            if !terminal { return false; }
+        } else if bytes as i32 > stream.balance { return false; }
+        self.id = id;
+        self.bytes = bytes;
+        self.terminal = terminal;
+        self.started = false;
+        true
+    }
+
+    #[total]
+    pub(crate) fn pending(&self) -> Option<u32>
+        ensures { result ≡ cond (ltb 0 self.now.id && not self.now.started) (Some self.now.id) None }
+    {
+        if self.id == 0 || self.started { return None; }
+        Some(self.id)
+    }
+
+    #[total]
+    pub(crate) fn can_start(&self, stream: &StreamWindow, id: u32, eligible: bool) -> bool
+        ensures {
+            result ≡ (eligible && ltb 0 id && eqb id self.now.id && not self.now.started
+                && leb self.now.bytes types.http2_credit-MAX_FRAME && leb self.now.bytes self.now.window
+                && (eqb self.now.bytes 0 || specs.leb_ℤ (pos self.now.bytes) stream.now.balance))
+        }
+    {
+        eligible && id != 0 && id == self.id && !self.started
+            && self.bytes <= MAX_FRAME && self.bytes <= self.window
+            && (self.bytes == 0 || self.bytes as i32 <= stream.balance)
+    }
+
+    #[total]
+    pub(crate) fn start(&mut self, stream: &mut StreamWindow, id: u32, eligible: bool) -> bool
+        ensures {
+            result ≡ (eligible && ltb 0 id && eqb id self.old.id && not self.old.started
+                && leb self.old.bytes types.http2_credit-MAX_FRAME && leb self.old.bytes self.old.window
+                && (eqb self.old.bytes 0 || specs.leb_ℤ (pos self.old.bytes) stream.old.balance))
+        }
+        ensures {
+            (stream.old.initial ≤ types.http2_credit-MAX_WINDOW)
+            → (pos stream.old.initial ≤ℤ stream.old.balance +ℤ pos types.http2_credit-MAX_WINDOW)
+            → pos stream.new.initial ≤ℤ stream.new.balance +ℤ pos types.http2_credit-MAX_WINDOW
+        }
+        ensures {
+            cond result
+                ((self.new.id ≡ self.old.id) × (self.new.terminal ≡ self.old.terminal)
+                 × (self.new.bytes ≡ self.old.bytes) × (self.new.started ≡ true)
+                 × (self.new.window + self.old.bytes ≡ self.old.window)
+                 × (stream.new.initial ≡ stream.old.initial)
+                 × (stream.new.balance ≡ stream.old.balance -ℤ pos self.old.bytes))
+                ((self.new ≡ self.old) × (stream.new ≡ stream.old))
+        }
+    {
+        if !self.can_start(stream, id, eligible) { return false; }
+        self.started = true;
+        self.window -= self.bytes;
+        stream.balance -= self.bytes as i32;
+        true
+    }
+
+    #[total]
+    fn clear(&mut self)
+        ensures { (self.new.id ≡ 0) × (self.new.window ≡ self.old.window)
+                  × (self.new.bytes ≡ 0) × (self.new.started ≡ false) × (self.new.terminal ≡ false) }
+    {
+        self.bytes = 0;
+        self.started = false;
+        self.terminal = false;
+        self.id = 0;
+    }
+
+    #[total]
+    pub(crate) fn finish(&mut self) -> Option<(u32, bool)>
+        ensures {
+            elim result [
+                None ↦ (self.old.started ≡ false) × (self.new ≡ self.old)
+              | Some frame ↦ (self.old.started ≡ true) × (frame.0 ≡ self.old.id) × (frame.1 ≡ self.old.terminal)
+                  × (self.new.id ≡ 0) × (self.new.window ≡ self.old.window)
+                  × (self.new.bytes ≡ 0) × (self.new.started ≡ false)
+            ]
+        }
+    {
+        if !self.started { return None; }
+        let frame = (self.id, self.terminal);
+        self.clear();
+        Some(frame)
+    }
+
+    // Clearing an unwritten selection makes exactly its bytes available
+    // again. Gross balances never changed, so no arithmetic refund can race
+    // an intervening WINDOW_UPDATE or leak to the next stream.
+    #[total]
+    pub(crate) fn abandon(&mut self) -> bool
+        ensures { result ≡ (ltb 0 self.old.id && not self.old.started) }
+        ensures {
+            cond result
+                ((self.new.id ≡ 0) × (self.new.window ≡ self.old.window)
+                 × (self.new.started ≡ false) × (self.new.bytes ≡ 0)
+                 × (self.old.bytes ≤ self.old.window → self.new.window ≡ self.old.window - self.old.bytes + self.old.bytes))
+                (self.new ≡ self.old)
+        }
+    {
+        if self.id == 0 || self.started { return false; }
+        self.clear();
+        true
+    }
+
+    #[total]
+    pub(crate) fn remove(&mut self, id: u32) -> bool
+        ensures { result ≡ not (eqb id self.old.id && self.old.started) }
+        ensures {
+            cond (ltb 0 id && eqb id self.old.id && not self.old.started)
+                ((self.new.id ≡ 0) × (self.new.window ≡ self.old.window) × (self.new.bytes ≡ 0) × (self.new.started ≡ false))
+                (self.new ≡ self.old)
+        }
+    {
+        if id != self.id { return true; }
+        if self.started { return false; }
+        self.abandon();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available(&self) -> usize {
+        if self.started { self.window } else { self.window.saturating_sub(self.bytes) }
+    }
+}

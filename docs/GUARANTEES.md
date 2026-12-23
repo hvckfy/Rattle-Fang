@@ -32,6 +32,16 @@ After the last payload byte, [`Chunks::push`](../src/protocol.rt) accounts for f
 
 The split-input protocol test retains one decoder across CR and LF and finishes a second nonempty chunk; a separate test supplies each incorrect byte in both positions and checks the body on rejection. These tests exercise caller integration, not a proof of socket delivery, complete framing, final-chunk handling or behavior after an error. Verification requires the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate this contract.
 
+### HTTP/2 flow control
+
+The [credit contracts](../src/http2_credit.rt) are implemented for the cleartext listener. Hosted verification of `//:fang` and `//:protocol_test` is pending.
+
+- `Receive::charge`, `data` and `restore` preserve window plus owed credit at 65,535. An accepted frame charges both ledgers for the same wire length. Stream rejection after a successful connection charge leaves the stream unchanged. DATA discarded at the flow-control boundary needs only the connection transition. A later body rejection returns only connection credit after both charges. A return requires a positive amount within the outstanding debt and an eligible receiver. A half-closed remote stream can retain debt until removal. Removing its ledger never releases connection credit.
+- `StreamWindow::adjusted` adds the signed difference between consecutive initial settings. The stream balance stays between the current initial setting minus 2,147,483,647 and 2,147,483,647. Both `update` methods reject zero, invalid increments and overflow. The connection has no SETTINGS delta.
+- `Outbound::allowance` and `select` enforce the active selection, both windows and the frame cap. Empty terminal DATA is allowed on a negative stream balance. For the selected stream and connection, available credit equals the stored balance minus any unstarted reservation. `start` commits that reservation by subtracting its length from both stored balances. `abandon` and `remove` can release only an unwritten reservation. `finish` consumes a started selection without another charge.
+
+The [state owner](../src/http2_state.rt) supplies the matching live stream, its eligibility and all ordered SETTINGS entries. The [session](../src/http2_session.rt) supplies the validated wire length including padding, processes discarded DATA once, and returns credit only after completing WINDOW_UPDATE. The [listener](../src/http2_server.rt) reports the first committed byte and completes partial output or closes. These caller obligations have state and wire tests. A connection error ends normal processing. A stream error requires disposal of the payload and stream while preserving connection accounting. The contracts assume the pinned compiler and runtime, the OS write result and single ownership. They do not establish admission, scheduler progress, TLS retry behavior, throughput or whole-protocol correctness.
+
 ## Root crate: tested behavior and remaining guarantees
 
 The root [Bazel targets](../BUILD.bazel), [loopback test](../tests/exchange.rt) and [consumer targets](../tests/consumer/BUILD.bazel) execute the supported subset under the pinned compiler; see the exact exchange and consumer jobs above and the independent transport checks below.

@@ -2,11 +2,10 @@
 //! One prospective I/O owner mutates this state. Frame and HPACK validation
 //! precede application admission; this module does not implement a listener.
 
-const MAX_WINDOW: i64 = 0x7fff_ffff;
-const INITIAL_WINDOW: i64 = 65535;
+use crate::http2_credit::{Charge, Outbound, Receive, StreamWindow, INITIAL_WINDOW, MAX_FRAME, MAX_WINDOW};
+
 const STREAM_LIMIT: usize = 16;
 const LIFETIME_STREAM_LIMIT: usize = 1024;
-const MAX_FRAME: usize = 16384;
 const CONTROL_LIMIT: usize = 32;
 const TERMINAL_RESERVE: usize = 2;
 
@@ -67,22 +66,12 @@ struct PendingHeaders {
 #[derive(Clone, Copy)]
 struct Stream {
     id: u32,
-    send_window: i64,
-    receive_window: i64,
-    /// Received DATA bytes not yet credited back at this stream level.
-    owed: i64,
+    send: StreamWindow,
+    receive: Receive,
     headers: bool,
     remote_end: bool,
     local_end: bool,
     dispatched: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Selected {
-    id: u32,
-    bytes: i64,
-    terminal: bool,
-    started: bool,
 }
 
 /// Refill from a monotonic millisecond clock supplied by the future I/O
@@ -156,17 +145,15 @@ pub(super) struct Connection {
     last_dispatched: u32,
     drain: Option<u32>,
     pending: Option<PendingHeaders>,
-    send_window: i64,
-    receive_window: i64,
-    owed: i64,
-    peer_initial: i64,
+    send: Outbound,
+    receive: Receive,
+    peer_initial: u32,
     peer_frame: usize,
     peer_header_list: Option<u32>,
     peer_table: u32,
     peer_push: bool,
     peer_settings: bool,
     local_settings_pending: bool,
-    selected: Option<Selected>,
     controls: Bucket,
     stream_events: Bucket,
 }
@@ -175,11 +162,11 @@ impl Connection {
     pub(super) fn new(now: u64) -> Self {
         Self {
             streams: Vec::new(), highest: 0, seen: Vec::new(), last_dispatched: 0,
-            drain: None, pending: None, send_window: INITIAL_WINDOW,
-            receive_window: INITIAL_WINDOW, owed: 0, peer_initial: INITIAL_WINDOW,
+            drain: None, pending: None, send: Outbound::new(),
+            receive: Receive::new(), peer_initial: INITIAL_WINDOW as u32,
             peer_frame: MAX_FRAME, peer_header_list: None, peer_table: 4096,
             peer_push: true, peer_settings: false, local_settings_pending: false,
-            selected: None, controls: Bucket::new(now, 256, 64),
+            controls: Bucket::new(now, 256, 64),
             stream_events: Bucket::new(now, 64, 32),
         }
     }
@@ -215,28 +202,31 @@ impl Connection {
     pub(super) fn active(&self) -> usize { self.streams.len() }
 
     #[cfg(test)]
-    pub(super) fn receive_available(&self) -> i64 { self.receive_window }
+    pub(super) fn receive_available(&self) -> usize { self.receive.available() }
 
     #[cfg(test)]
-    pub(super) fn stream_receive_available(&self, id: u32) -> Option<i64> {
-        self.index(id).map(|index| self.streams[index].receive_window)
+    pub(super) fn stream_receive_available(&self, id: u32) -> Option<usize> {
+        self.index(id).map(|index| self.streams[index].receive.available())
     }
 
     #[cfg(test)]
-    pub(super) fn send_available(&self) -> i64 { self.send_window }
+    pub(super) fn send_available(&self) -> usize { self.send.available() }
 
     pub(super) fn has_stream(&self, id: u32) -> bool { self.index(id).is_some() }
+
+    pub(super) fn receiving(&self, id: u32) -> bool {
+        let Some(index) = self.index(id) else { return false; };
+        !self.streams[index].remote_end
+    }
 
     pub(super) fn is_idle(&self, id: u32) -> bool { self.idle(id) }
 
     /// Maximum nonempty DATA payload currently selectable on this stream,
     /// without reserving or mutating either flow-control window.
     pub(super) fn send_allowance(&self, id: u32, limit: usize) -> usize {
-        if self.selected.is_some() || self.send_window <= 0 { return 0; }
         let Some(index) = self.index(id) else { return 0; };
         let entry = &self.streams[index];
-        if !entry.headers || entry.local_end || entry.send_window <= 0 { return 0; }
-        limit.min(self.max_send_frame()).min(self.send_window as usize).min(entry.send_window as usize)
+        self.send.allowance(&entry.send, limit.min(self.peer_frame), entry.headers && !entry.local_end)
     }
 
     pub(super) fn max_send_frame(&self) -> usize { self.peer_frame.min(MAX_FRAME) }
@@ -295,28 +285,18 @@ impl Connection {
     }
 
     fn initial_window(&mut self, next: u32) -> Result<(), Error> {
-        let next = i64::from(next);
-        if next > MAX_WINDOW { return Err(connection(ErrorCode::FlowControl)); }
-        let delta = next - self.peer_initial;
-        // A selected but unwritten DATA frame is already deducted; include
-        // its possible restoration when testing the upper flow-control bound.
+        if next as usize > MAX_WINDOW { return Err(connection(ErrorCode::FlowControl)); }
+        // Reject the entire value before updating any stream. The gross
+        // balance still includes the one possible unwritten reservation.
         for entry in &self.streams {
-            let reserved = match self.selected {
-                Some(selected) if selected.id == entry.id && !selected.started => selected.bytes,
-                _ => 0,
-            };
-            if entry.send_window + reserved + delta > MAX_WINDOW {
-                return Err(connection(ErrorCode::FlowControl));
-            }
+            if entry.send.adjusted(next).is_none() { return Err(connection(ErrorCode::FlowControl)); }
         }
-        for entry in &mut self.streams { entry.send_window += delta; }
+        for entry in &mut self.streams {
+            entry.send = entry.send.adjusted(next).ok_or(connection(ErrorCode::FlowControl))?;
+        }
         self.peer_initial = next;
-        // A SETTINGS reduction can invalidate an unstarted frame reserved
-        // earlier. Refund it before the owner can write the first byte.
-        if let Some(selected) = self.selected {
-            if !selected.started && !self.can_start_selected(selected.id) {
-                self.abandon_unwritten();
-            }
+        if let Some(id) = self.send.pending() {
+            if !self.can_start_selected(id) { self.abandon_unwritten(); }
         }
         Ok(())
     }
@@ -326,7 +306,7 @@ impl Connection {
     /// unless the connection terminates. The caller must pass global admission
     /// capacity and retain its reservation for an Opened result.
     pub(super) fn begin_headers(&mut self, id: u32, end_stream: bool, admit: bool, now: u64) -> Result<HeaderAdmission, Error> {
-        if self.pending.is_some() || id == 0 || id % 2 == 0 || i64::from(id) > MAX_WINDOW {
+        if self.pending.is_some() || id == 0 || id % 2 == 0 || id as usize > MAX_WINDOW {
             return Err(connection(ErrorCode::Protocol));
         }
         let disposition = if let Some(index) = self.index(id) {
@@ -349,8 +329,9 @@ impl Connection {
             if self.drain.is_some() || !admit || self.streams.len() >= STREAM_LIMIT {
                 HeaderAdmission::Refused
             } else {
-                self.streams.push(Stream { id, send_window: self.peer_initial,
-                    receive_window: INITIAL_WINDOW, owed: 0, headers: false,
+                let send = StreamWindow::new(self.peer_initial).ok_or(connection(ErrorCode::FlowControl))?;
+                self.streams.push(Stream { id, send,
+                    receive: Receive::new(), headers: false,
                     remote_end: false, local_end: false, dispatched: false });
                 HeaderAdmission::Opened
             }
@@ -399,17 +380,18 @@ impl Connection {
     /// oversized frames use raw-header discard accounting or terminate.
     pub(super) fn receive_data(&mut self, id: u32, bytes: usize, end_stream: bool) -> Result<DataAdmission, Error> {
         if bytes > MAX_FRAME { return Err(connection(ErrorCode::FrameSize)); }
-        let bytes = bytes as i64;
-        if bytes > self.receive_window { return Err(connection(ErrorCode::FlowControl)); }
-        self.receive_window -= bytes;
-        self.owed += bytes;
-        if self.idle(id) { return Err(connection(ErrorCode::Protocol)); }
-        let Some(index) = self.index(id) else { return Ok(DataAdmission::Discarded); };
+        let Some(index) = self.index(id) else {
+            self.discard_data(bytes)?;
+            if self.idle(id) { return Err(connection(ErrorCode::Protocol)); }
+            return Ok(DataAdmission::Discarded);
+        };
         let entry = &mut self.streams[index];
-        if entry.remote_end || !entry.headers { return Err(stream(id, ErrorCode::StreamClosed)); }
-        if bytes > entry.receive_window { return Err(stream(id, ErrorCode::FlowControl)); }
-        entry.receive_window -= bytes;
-        entry.owed += bytes;
+        match self.receive.data(&mut entry.receive, bytes, entry.headers && !entry.remote_end) {
+            Charge::ConnectionLimit => return Err(connection(ErrorCode::FlowControl)),
+            Charge::Closed => return Err(stream(id, ErrorCode::StreamClosed)),
+            Charge::StreamLimit => return Err(stream(id, ErrorCode::FlowControl)),
+            Charge::Accepted => (),
+        }
         if end_stream { entry.remote_end = true; }
         self.reap(id);
         Ok(DataAdmission::Accepted)
@@ -420,30 +402,20 @@ impl Connection {
     /// scope. A frame beyond connection credit terminates the connection.
     /// The transport uses this instead of receive_data, never both.
     pub(super) fn discard_data(&mut self, bytes: usize) -> Result<(), Error> {
-        if bytes > MAX_WINDOW as usize || bytes as i64 > self.receive_window {
-            return Err(connection(ErrorCode::FlowControl));
-        }
-        self.receive_window -= bytes as i64;
-        self.owed += bytes as i64;
+        if !self.receive.charge(bytes) { return Err(connection(ErrorCode::FlowControl)); }
         Ok(())
     }
 
     /// Positive increments can be emitted as WINDOW_UPDATE immediately after
     /// a reservation-backed credit return. No double return is permitted.
     pub(super) fn credit_connection(&mut self, bytes: usize) -> bool {
-        if bytes == 0 || bytes > self.owed as usize { return false; }
-        self.owed -= bytes as i64;
-        self.receive_window += bytes as i64;
-        true
+        self.receive.restore(bytes, true)
     }
 
     pub(super) fn credit_stream(&mut self, id: u32, bytes: usize) -> bool {
         let Some(index) = self.index(id) else { return false; };
         let entry = &mut self.streams[index];
-        if entry.remote_end || bytes == 0 || bytes > entry.owed as usize { return false; }
-        entry.owed -= bytes as i64;
-        entry.receive_window += bytes as i64;
-        true
+        entry.receive.restore(bytes, !entry.remote_end)
     }
 
     /// Receive a WINDOW_UPDATE that already passed byte-level validation.
@@ -451,28 +423,15 @@ impl Connection {
     /// even for an invalid increment. If the codec detects zero first, the
     /// driver must resolve scope with this method using the raw frame ID.
     pub(super) fn update_send_credit(&mut self, id: u32, increment: u32) -> Result<(), Error> {
-        if id != 0 {
-            if self.idle(id) { return Err(connection(ErrorCode::Protocol)); }
-            if self.index(id).is_none() { return Ok(()); }
-        }
-        if increment == 0 || i64::from(increment) > MAX_WINDOW {
-            return Err(if id == 0 { connection(ErrorCode::Protocol) } else { stream(id, ErrorCode::Protocol) });
-        }
-        let increment = i64::from(increment);
+        let invalid = increment == 0 || increment as usize > MAX_WINDOW;
         if id == 0 {
-            let reserved = match self.selected { Some(selected) if !selected.started => selected.bytes, Some(_) => 0, None => 0 };
-            if self.send_window + reserved + increment > MAX_WINDOW { return Err(connection(ErrorCode::FlowControl)); }
-            self.send_window += increment;
+            if invalid { return Err(connection(ErrorCode::Protocol)); }
+            if !self.send.update(increment) { return Err(connection(ErrorCode::FlowControl)); }
         } else {
-            if let Some(index) = self.index(id) {
-                let reserved = match self.selected {
-                    Some(selected) if selected.id == id && !selected.started => selected.bytes,
-                    _ => 0,
-                };
-                let entry = &mut self.streams[index];
-                if entry.send_window + reserved + increment > MAX_WINDOW { return Err(stream(id, ErrorCode::FlowControl)); }
-                entry.send_window += increment;
-            }
+            if self.idle(id) { return Err(connection(ErrorCode::Protocol)); }
+            let Some(index) = self.index(id) else { return Ok(()); };
+            if invalid { return Err(stream(id, ErrorCode::Protocol)); }
+            if !self.streams[index].send.update(increment) { return Err(stream(id, ErrorCode::FlowControl)); }
         }
         Ok(())
     }
@@ -517,16 +476,9 @@ impl Connection {
     /// The I/O owner must finish the frame, abandon it only while unwritten,
     /// or close the connection. Never select twice for a partial write.
     pub(super) fn select_data(&mut self, id: u32, bytes: usize, terminal: bool) -> bool {
-        if self.selected.is_some() || bytes > self.max_send_frame() || (bytes == 0 && !terminal) { return false; }
         let Some(index) = self.index(id) else { return false; };
-        let entry = &mut self.streams[index];
-        if !entry.headers || entry.local_end { return false; }
-        let bytes = bytes as i64;
-        if !(bytes == 0 && terminal) && (bytes > self.send_window || bytes > entry.send_window) { return false; }
-        self.send_window -= bytes;
-        entry.send_window -= bytes;
-        self.selected = Some(Selected { id, bytes, terminal, started: false });
-        true
+        let entry = &self.streams[index];
+        self.send.select(&entry.send, id, bytes, self.peer_frame, terminal, entry.headers && !entry.local_end)
     }
 
     /// The I/O owner must check this immediately BEFORE the first write of
@@ -534,52 +486,35 @@ impl Connection {
     /// reset or local completion may have automatically refunded/invalidated
     /// an unstarted reservation. Discard its prepared bytes and reselect.
     pub(super) fn can_start_selected(&self, id: u32) -> bool {
-        let Some(selected) = self.selected else { return false; };
-        if selected.id != id || selected.started { return false; }
         let Some(index) = self.index(id) else { return false; };
         let entry = &self.streams[index];
-        !entry.local_end && (selected.bytes == 0 || (entry.send_window >= 0 && self.send_window >= 0))
+        self.send.can_start(&entry.send, id, !entry.local_end)
     }
 
     /// Mark the first successful wire write (including a frame header byte)
     /// after can_start_selected. Afterwards reservation is not restorable,
     /// even if the peer resets the stream. Partial output must finish or close.
     pub(super) fn selected_started(&mut self, id: u32) -> bool {
-        if !self.can_start_selected(id) { return false; }
-        let Some(selected) = &mut self.selected else { return false; };
-        selected.started = true;
-        true
+        let Some(index) = self.index(id) else { return false; };
+        let entry = &mut self.streams[index];
+        self.send.start(&mut entry.send, id, !entry.local_end)
     }
 
     /// Account a completed DATA frame exactly once. An intervening reset may
     /// already have removed the stream. Its transmitted bytes still debit
     /// connection credit.
     pub(super) fn finish_selected(&mut self) -> bool {
-        if !matches!(self.selected, Some(selected) if selected.started) { return false; }
-        let Some(selected) = self.selected.take() else { return false; };
-        if selected.terminal { self.finish_local(selected.id); }
+        let Some((id, terminal)) = self.send.finish() else { return false; };
+        if terminal { self.finish_local(id); }
         true
     }
 
-    /// The owner may cancel a selected frame only before any wire byte has
-    /// been written. Restore connection credit even if the stream was reset.
-    pub(super) fn abandon_unwritten(&mut self) -> bool {
-        if !matches!(self.selected, Some(selected) if !selected.started) { return false; }
-        let Some(selected) = self.selected.take() else { return false; };
-        self.send_window += selected.bytes;
-        if let Some(index) = self.index(selected.id) { self.streams[index].send_window += selected.bytes; }
-        true
-    }
+    pub(super) fn abandon_unwritten(&mut self) -> bool { self.send.abandon() }
 
     /// Called only after a fully sent terminal HEADERS block or DATA frame.
     /// The initial response/trailer validation is a higher-level contract.
     pub(super) fn finish_local(&mut self, id: u32) -> bool {
-        if let Some(selected) = self.selected {
-            if selected.id == id {
-                if selected.started { return false; }
-                self.abandon_unwritten();
-            }
-        }
+        if !self.send.remove(id) { return false; }
         let Some(index) = self.index(id) else { return false; };
         if self.streams[index].local_end { return false; }
         self.streams[index].local_end = true;
@@ -589,9 +524,8 @@ impl Connection {
 
     fn remove_index(&mut self, index: usize) {
         let id = self.streams[index].id;
-        if let Some(selected) = self.selected {
-            if selected.id == id && !selected.started { self.abandon_unwritten(); }
-        }
+        // A started frame survives stream removal and still has to finish.
+        self.send.remove(id);
         let last = self.streams.len() - 1;
         self.streams[index] = self.streams[last];
         self.streams.truncate(last);
@@ -743,9 +677,9 @@ fn connection_and_stream_receive_credit_are_independent() {
         session.receive_data(1, 16384, false).unwrap();
         assert!(session.credit_connection(16384));
     }
-    assert_eq!(session.receive_window, INITIAL_WINDOW);
+    assert_eq!(session.receive_available(), INITIAL_WINDOW);
     let index = session.index(1).unwrap();
-    assert_eq!(session.streams[index].receive_window, 16383);
+    assert_eq!(session.streams[index].receive.available(), 16383);
     assert_eq!(session.receive_data(1, 16384, false), Err(stream(1, ErrorCode::FlowControl)));
     assert!(session.credit_connection(16384));
     assert!(!session.credit_connection(1));
@@ -758,9 +692,9 @@ fn connection_and_stream_receive_credit_are_independent() {
     assert!(session.credit_connection(12));
     assert!(session.discard_data(16385).is_ok());
     assert!(session.credit_connection(16385));
-    assert_eq!(session.receive_window, INITIAL_WINDOW);
+    assert_eq!(session.receive_available(), INITIAL_WINDOW);
     assert_eq!(session.discard_data(65536), Err(connection(ErrorCode::FlowControl)));
-    assert_eq!(session.receive_window, INITIAL_WINDOW);
+    assert_eq!(session.receive_available(), INITIAL_WINDOW);
 }
 
 #[test]
@@ -775,8 +709,8 @@ fn send_window_negative_zero_terminal_and_fair_stream_progress() {
     assert!(session.finish_selected());
     assert!(!session.finish_selected());
     apply_settings(&mut session, &[0,0,6,4,0,0,0,0,0,0,4,0,0,0,0]).unwrap();
-    assert_eq!(session.streams[session.index(1).unwrap()].send_window, -8192);
-    assert_eq!(session.streams[session.index(3).unwrap()].send_window, 0);
+    assert_eq!(session.streams[session.index(1).unwrap()].send.balance(), -8192);
+    assert_eq!(session.streams[session.index(3).unwrap()].send.balance(), 0);
     assert!(!session.select_data(1, 1, false));
     session.update_send_credit(3, 2).unwrap();
     assert!(session.select_data(3, 2, false));
@@ -800,7 +734,7 @@ fn unstarted_and_partial_selected_frames_have_distinct_reset_accounting() {
     assert!(!session.finish_selected());
     session.reset(1, 0).unwrap();
     assert!(!session.can_publish(1));
-    assert_eq!(session.send_window, INITIAL_WINDOW);
+    assert_eq!(session.send_available(), INITIAL_WINDOW);
     assert!(!session.can_start_selected(1));
     assert!(!session.selected_started(1));
     assert!(!session.abandon_unwritten());
@@ -812,7 +746,7 @@ fn unstarted_and_partial_selected_frames_have_distinct_reset_accounting() {
     session.reset(3, 0).unwrap();
     assert!(!session.abandon_unwritten());
     assert!(session.finish_selected());
-    assert_eq!(session.send_window, INITIAL_WINDOW - 10);
+    assert_eq!(session.send_available(), INITIAL_WINDOW - 10);
     assert!(!session.can_publish(3));
     assert_eq!(session.active(), 0);
 }
@@ -831,7 +765,7 @@ fn window_overflow_error_scope_and_closed_updates() {
     assert_eq!(session.update_send_credit(3, 1), Err(connection(ErrorCode::Protocol)));
     assert_eq!(session.update_send_credit(3, 0), Err(connection(ErrorCode::Protocol)));
     assert_eq!(session.initial_window(65536), Err(connection(ErrorCode::FlowControl)));
-    assert_eq!(session.peer_initial, INITIAL_WINDOW);
+    assert_eq!(session.peer_initial, INITIAL_WINDOW as u32);
     assert!(session.select_data(1, 10, false));
     assert_eq!(session.update_send_credit(0, 1), Err(connection(ErrorCode::FlowControl)));
     assert!(session.can_start_selected(1));
@@ -839,7 +773,7 @@ fn window_overflow_error_scope_and_closed_updates() {
     session.update_send_credit(0, 10).unwrap();
     session.update_send_credit(1, 10).unwrap();
     assert!(session.finish_selected());
-    assert_eq!(session.send_window, MAX_WINDOW);
+    assert_eq!(session.send_available(), MAX_WINDOW);
     session.reset(1, 0).unwrap();
     session.update_send_credit(1, 1).unwrap();
 }
@@ -909,8 +843,8 @@ fn settings_reduction_refunds_unstarted_data_before_any_write() {
     assert!(session.select_data(1, 16384, false));
     assert!(session.can_start_selected(1));
     apply_settings(&mut session, &[0,0,6,4,0,0,0,0,0,0,4,0,0,0,0]).unwrap();
-    assert_eq!(session.send_window, INITIAL_WINDOW);
-    assert_eq!(session.streams[session.index(1).unwrap()].send_window, 0);
+    assert_eq!(session.send_available(), INITIAL_WINDOW);
+    assert_eq!(session.streams[session.index(1).unwrap()].send.balance(), 0);
     assert!(!session.can_start_selected(1));
     assert!(!session.selected_started(1));
     assert!(!session.select_data(1, 1, false));
@@ -920,7 +854,7 @@ fn settings_reduction_refunds_unstarted_data_before_any_write() {
     assert!(session.finish_local(1));
     assert!(!session.can_start_selected(1));
     assert!(!session.selected_started(1));
-    assert_eq!(session.send_window, INITIAL_WINDOW);
+    assert_eq!(session.send_available(), INITIAL_WINDOW);
 }
 
 #[test]
@@ -974,4 +908,169 @@ fn pending_headers_after_local_abort_discard_without_second_reset() {
     session.abort_stream(7);
     assert_eq!(session.finish_headers(false).unwrap(), HeaderAdmission::Discard);
     assert_eq!(session.active(), 0);
+}
+
+#[test]
+fn padding_and_discard_credit_survive_stream_shutdown_once() {
+    use crate::http2_frame::{FieldBlock, FrameLimit, Peer, Payload};
+    let mut session = established();
+    open(&mut session, 1, false);
+    open(&mut session, 3, false);
+    // Pad Length and three padding bytes, with no application data at all.
+    let wire = [0,0,4,0,8,0,0,0,1,3,0,0,0];
+    let padded = FieldBlock::new().decode(&wire, FrameLimit::initial(), Peer::Client).unwrap().unwrap();
+    let length = padded.header.length();
+    assert!(matches!(padded.payload, Payload::Data(bytes) if bytes.is_empty()));
+    assert_eq!(session.receive_data(1, length, false), Ok(DataAdmission::Accepted));
+    assert_eq!(session.receive_available(), INITIAL_WINDOW - 4);
+    assert_eq!(session.stream_receive_available(1), Some(INITIAL_WINDOW - 4));
+    assert!(!session.credit_stream(1, 0));
+    assert!(!session.credit_stream(1, 5));
+    assert!(session.credit_stream(1, 2));
+    assert!(!session.credit_stream(1, 3));
+    assert_eq!(session.stream_receive_available(1), Some(INITIAL_WINDOW - 2));
+    session.reset(1, 0).unwrap();
+    assert!(!session.credit_stream(1, 2));
+    assert_eq!(session.receive_data(1, length, false), Ok(DataAdmission::Discarded));
+    session.discard_data(MAX_FRAME + 1).unwrap();
+    assert_eq!(session.stream_receive_available(3), Some(INITIAL_WINDOW));
+    assert_eq!(session.receive_data(3, 7, false), Ok(DataAdmission::Accepted));
+    assert_eq!(session.receive_data(3, 0, true), Ok(DataAdmission::Accepted));
+    assert!(!session.credit_stream(3, 7));
+    assert_eq!(session.stream_receive_available(3), Some(INITIAL_WINDOW - 7));
+
+    let total = 4 + 4 + (MAX_FRAME + 1) + 7;
+    assert_eq!(session.receive_available(), INITIAL_WINDOW - total);
+    assert!(!session.credit_connection(0));
+    assert!(session.credit_connection(4));
+    assert!(!session.credit_connection(total - 3));
+    assert!(session.credit_connection(total - 4));
+    assert!(!session.credit_connection(1));
+    assert_eq!(session.receive_available(), INITIAL_WINDOW);
+}
+
+#[test]
+fn exhausted_stream_charges_only_the_connection_on_error() {
+    let mut session = established();
+    open(&mut session, 1, false);
+    for bytes in [MAX_FRAME, MAX_FRAME, MAX_FRAME, MAX_FRAME - 1] {
+        assert_eq!(session.receive_data(1, bytes, false), Ok(DataAdmission::Accepted));
+        assert!(session.credit_connection(bytes));
+    }
+    assert_eq!(session.stream_receive_available(1), Some(0));
+    assert_eq!(session.receive_data(1, 1, false), Err(stream(1, ErrorCode::FlowControl)));
+    assert_eq!(session.stream_receive_available(1), Some(0));
+    assert_eq!(session.receive_available(), INITIAL_WINDOW - 1);
+    session.abort_stream(1);
+    assert!(session.credit_connection(1));
+    assert!(!session.credit_connection(1));
+    open(&mut session, 3, false);
+    session.discard_data(INITIAL_WINDOW as usize).unwrap();
+    assert_eq!(session.receive_data(3, 1, false), Err(connection(ErrorCode::FlowControl)));
+    assert_eq!(session.receive_available(), 0);
+    assert_eq!(session.stream_receive_available(3), Some(INITIAL_WINDOW));
+}
+
+#[test]
+fn settings_reduction_tracks_updates_and_commit_across_stream_removal() {
+    for started in [false, true] {
+        for next in [0, 5, 6, 7] {
+            let mut session = established();
+            open(&mut session, 1, true);
+            open(&mut session, 3, true);
+            assert!(session.select_data(3, 5, false));
+            assert!(session.selected_started(3));
+            assert!(session.finish_selected());
+            assert!(session.select_data(3, 3, false));
+            assert!(!session.selected_started(1));
+            assert_eq!(session.send_allowance(1, MAX_FRAME), 0);
+            if started { assert!(session.selected_started(3)); }
+            // Removing the first stream moves the selected stream to its slot.
+            session.reset(1, 0).unwrap();
+            session.update_send_credit(0, 3).unwrap();
+            session.update_send_credit(3, 2).unwrap();
+            assert_eq!(session.send_available(), INITIAL_WINDOW - 5);
+            session.initial_window(next).unwrap();
+            // The selection still fits exactly at next + 2 == 5 + 3.
+            assert_eq!(session.can_start_selected(3), !started && next >= 6);
+            assert_eq!(session.abandon_unwritten(), !started && next >= 6);
+            assert!(!session.abandon_unwritten());
+            assert_eq!(session.finish_selected(), started);
+            assert!(!session.finish_selected());
+            let committed = if started { 8 } else { 5 };
+            assert_eq!(session.send_available(), INITIAL_WINDOW + 3 - committed as usize);
+            let balance = i64::from(next) + 2 - committed;
+            assert_eq!(session.send_allowance(3, MAX_FRAME), balance.max(0) as usize);
+            // Repayment distinguishes a signed debt from a window clamped at zero.
+            session.update_send_credit(3, 6).unwrap();
+            assert_eq!(session.send_allowance(3, MAX_FRAME), (balance + 6) as usize);
+        }
+    }
+}
+
+#[test]
+fn later_settings_in_the_same_frame_cannot_revive_a_refunded_selection() {
+    let mut session = established();
+    open(&mut session, 1, true);
+    assert!(session.select_data(1, 4, false));
+    let settings = [0,0,12,4,0,0,0,0,0, 0,4,0,0,0,3, 0,4,0,0,0,4];
+    apply_settings(&mut session, &settings).unwrap();
+    assert!(!session.can_start_selected(1));
+    assert!(!session.abandon_unwritten());
+    assert_eq!(session.send_available(), INITIAL_WINDOW);
+    assert_eq!(session.send_allowance(1, MAX_FRAME), 4);
+}
+
+#[test]
+fn refundable_stream_bytes_count_towards_both_overflow_checks() {
+    for started in [false, true] {
+        let mut session = established();
+        session.initial_window(1).unwrap();
+        open(&mut session, 1, true);
+        assert!(session.select_data(1, 1, false));
+        if started { assert!(session.selected_started(1)); }
+        let update = session.update_send_credit(1, MAX_WINDOW as u32);
+        if started {
+            assert_eq!(update, Ok(()));
+            assert!(session.finish_selected());
+            assert_eq!(session.update_send_credit(1, 1), Err(stream(1, ErrorCode::FlowControl)));
+        } else {
+            assert_eq!(update, Err(stream(1, ErrorCode::FlowControl)));
+            session.abort_stream(1);
+            assert_eq!(session.send_available(), INITIAL_WINDOW);
+        }
+    }
+    let mut session = established();
+    session.initial_window(1).unwrap();
+    open(&mut session, 1, true);
+    open(&mut session, 3, true);
+    session.update_send_credit(3, (MAX_WINDOW - 1) as u32).unwrap();
+    assert!(session.select_data(3, 1, false));
+    assert_eq!(session.initial_window(2), Err(connection(ErrorCode::FlowControl)));
+    assert_eq!(session.peer_initial, 1);
+    assert_eq!(session.streams[session.index(1).unwrap()].send.balance(), 1);
+}
+
+#[test]
+fn depleted_connection_blocks_other_streams_until_credit_arrives() {
+    let mut session = established();
+    open(&mut session, 1, true);
+    open(&mut session, 3, true);
+    assert_eq!(session.send_allowance(1, 3), 3);
+    assert!(!session.select_data(1, MAX_FRAME + 1, false));
+    for bytes in [MAX_FRAME, MAX_FRAME, MAX_FRAME, MAX_FRAME - 1] {
+        assert_eq!(session.send_allowance(1, MAX_FRAME + 1), bytes);
+        assert!(session.select_data(1, bytes, false));
+        assert!(session.selected_started(1));
+        assert!(session.finish_selected());
+    }
+    assert_eq!(session.send_available(), 0);
+    assert_eq!(session.send_allowance(3, 1), 0);
+    assert!(!session.select_data(3, 1, true));
+    assert!(session.select_data(1, 0, true));
+    assert!(session.selected_started(1));
+    assert!(session.finish_selected());
+    session.update_send_credit(0, MAX_WINDOW as u32).unwrap();
+    assert_eq!(session.send_available(), MAX_WINDOW);
+    assert_eq!(session.send_allowance(3, MAX_FRAME + 1), MAX_FRAME);
 }

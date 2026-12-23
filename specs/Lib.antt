@@ -1,3 +1,4 @@
+pub from RattleIntegers.Integer use leb_ℤ, positive_part
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
 from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use ltb
