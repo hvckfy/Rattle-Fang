@@ -1,0 +1,4 @@
+module(name = "fang_websocket_benchmark")
+bazel_dep(name = "fang")
+bazel_dep(name = "rattle")
+local_path_override(module_name = "fang", path = "../../..")

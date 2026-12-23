@@ -1,0 +1,11 @@
+module(name = "fang_postgres", version = "0.1.0")
+
+bazel_dep(name = "rattle")
+
+# The hosted workflow installs the compiler and overrides this with the exact source checkout.
+git_override(
+    module_name = "rattle",
+    remote = "https://github.com/anthropics/rattle.git",
+    commit = "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    strip_prefix = "rattle",
+)

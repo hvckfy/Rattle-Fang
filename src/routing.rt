@@ -1,6 +1,6 @@
 use crate::cors::{self, Cors};
 use crate::protocol::{self, Request, Response, Status};
-use crate::{ApplicationError, ReferrerPolicy, RequestValues};
+use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// An application failure label. Fang never serializes this label.
@@ -59,10 +59,12 @@ fn append_layers(steps: &mut Vec<Step>, layers: &[ContextLayer]) {
 
 type LegacyHandler = fn(&Request) -> Result<Response, RequestError>;
 type OwnedHandler = Box<dyn Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static>;
+type ReadingHandler = Box<dyn Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static>;
 
 enum Handler {
     Legacy(LegacyHandler),
     Context(OwnedHandler, Vec<ContextMiddleware>),
+    Reading(ReadingHandler, BodyLimits),
 }
 
 /// An exact method-and-path route with a synchronous handler.
@@ -125,13 +127,13 @@ fn invoke_uncapped(chain: &[Middleware], handler: &Handler, request: &Request) -
     for &callback in chain {
         if let Some(response) = callback(request).map_err(|_| ApplicationError::Internal)? { return Ok(response); }
     }
-    call_handler(handler, request, &mut RequestValues::new()).map_err(|e| match e {
+    call_handler(handler, request, &mut RequestValues::new(), &mut BodyReader::memory(&[])).map_err(|e| match e {
         ErrorClass::Legacy => ApplicationError::Internal,
         ErrorClass::Typed(error) => error,
     })
 }
 
-fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues) -> Result<Response, ErrorClass> {
+fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues, body: &mut BodyReader) -> Result<Response, ErrorClass> {
     match handler {
         Handler::Legacy(f) => f(request).map_err(|_| ErrorClass::Legacy),
         Handler::Context(f, pre) => {
@@ -140,6 +142,7 @@ fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues
             }
             f(request, values).map_err(ErrorClass::Typed)
         },
+        Handler::Reading(f, _) => f(request, values, body).map_err(ErrorClass::Typed),
     }
 }
 
@@ -241,10 +244,34 @@ fn outranks(a: &[Segment], b: &[Segment]) -> bool {
 }
 
 struct Entry {
+    websocket: bool,
     method: Vec<u8>,
     segments: Vec<Segment>,
     middleware: Vec<Step>,
     handler: Handler,
+}
+
+// What mounting needs beyond the compiled entry. It stays in the builder, so the table that
+// every request scans keeps the same entry layout with or without modules.
+struct Origin {
+    // The full path and the index where its pattern starts; everything before is literal.
+    path: Vec<u8>,
+    pattern_start: usize,
+    // The callback-error policy of the innermost mounted `Routes` that set one.
+    on_error: Option<ErrorPolicy>,
+}
+
+fn compile_entry(method: &[u8], path: Vec<u8>, pattern_start: usize, handler: Handler, middleware: Vec<Step>,
+    on_error: Option<ErrorPolicy>, websocket: bool) -> Result<(Entry, Origin), RequestError> {
+    if path.len() > key_limit() || method.len() > key_limit() - path.len() || !protocol::routed_method(method) {
+        return Err("invalid route method or key length");
+    }
+    let segments = compile(&path, pattern_start)?;
+    Ok((Entry { websocket, method: method.to_vec(), segments, middleware, handler }, Origin { path, pattern_start, on_error }))
+}
+
+fn conflicts(entries: &[(Entry, Origin)], entry: &Entry) -> bool {
+    entries.iter().any(|(e, _)| e.method == entry.method && same_shape(&entry.segments, &e.segments))
 }
 
 fn enter(chain: &[Step], request: &Request, values: &mut RequestValues,
@@ -266,7 +293,7 @@ fn enter(chain: &[Step], request: &Request, values: &mut RequestValues,
 }
 
 impl Entry {
-    fn run(&self, global: &[Step], request: &Request) -> Result<Response, ErrorClass> {
+    fn run(&self, global: &[Step], request: &Request, body: &mut BodyReader) -> Result<Response, ErrorClass> {
         let mut values = RequestValues::new();
         let mut posts = Vec::new();
         let early = match enter(global, request, &mut values, &mut posts)? {
@@ -275,7 +302,7 @@ impl Entry {
         };
         let mut draft = match early {
             Some(response) => response,
-            None => call_handler(&self.handler, request, &mut values)?,
+            None => call_handler(&self.handler, request, &mut values, body)?,
         };
         while let Some(post) = posts.pop() {
             post(request, &mut values, &mut draft).map_err(ErrorClass::Typed)?;
@@ -307,13 +334,14 @@ impl Entry {
 
 /// Setup-time builder for opt-in pattern routing.
 pub struct RouterBuilder {
-    entries: Vec<Entry>,
+    entries: Vec<(Entry, Origin)>,
     middleware: Vec<Step>,
     global_layers: Vec<ContextLayer>,
     policies: ErrorHandlers,
     nosniff: bool,
     referrer_policy: Option<ReferrerPolicy>,
     cors: Option<Cors>,
+    proxies: Option<TrustedProxies>,
     request_id: bool,
 }
 
@@ -323,7 +351,7 @@ impl RouterBuilder {
         let mut steps = Vec::new();
         append_legacy(&mut steps, middleware);
         Self { entries: Vec::new(), middleware: steps, global_layers: Vec::new(), policies: ErrorHandlers::default(),
-            nosniff: false, referrer_policy: None, cors: None, request_id: false }
+            nosniff: false, referrer_policy: None, cors: None, proxies: None, request_id: false }
     }
 
     /// Append X-Content-Type-Options: nosniff after all matched-route posts, including on early responses.
@@ -340,6 +368,10 @@ impl RouterBuilder {
     /// A field collision or insufficient metadata capacity sends the fixed redacted 500.
     pub fn enable_cors(&mut self, policy: Cors) { self.cors = Some(policy); }
 
+    /// Replace the router's trusted proxies, which decide `Request::client_ip` before any callback runs.
+    /// Without this call, forwarded fields are ignored.
+    pub fn trust_proxies(&mut self, policy: TrustedProxies) { self.proxies = Some(policy); }
+
     /// Append a router-local decimal X-Request-ID after posts and nosniff, with the same failure behavior.
     pub fn enable_request_id(&mut self) { self.request_id = true; }
 
@@ -354,13 +386,13 @@ impl RouterBuilder {
     /// Register a pattern or return an error without changing the table.
     pub fn add_pattern(&mut self, method: &[u8], pattern: &[u8],
         handler: fn(&Request) -> Result<Response, RequestError>, middleware: &[Middleware]) -> Result<(), RequestError> {
-        self.add(method, &[], pattern, Handler::Legacy(handler), &[], middleware, &[])
+        self.add(method, &[], pattern, Handler::Legacy(handler), &[], middleware, &[], false)
     }
 
     /// Register a pattern below an owned group, without retaining a group borrow.
     pub fn add_group_pattern(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8],
         handler: fn(&Request) -> Result<Response, RequestError>, middleware: &[Middleware]) -> Result<(), RequestError> {
-        self.add(method, &group.prefix, pattern, Handler::Legacy(handler), &group.middleware, middleware, &[])
+        self.add(method, &group.prefix, pattern, Handler::Legacy(handler), &group.middleware, middleware, &[], false)
     }
 
     /// Register an owned handler with one fresh value store per matched dispatch.
@@ -381,59 +413,128 @@ impl RouterBuilder {
     pub fn add_pattern_with_layers<F>(&mut self, method: &[u8], pattern: &[u8], handler: F,
         local: &[Middleware], layers: &[ContextLayer], pre: &[ContextMiddleware]) -> Result<(), RequestError>
     where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
-        self.add(method, &[], pattern, Handler::Context(Box::new(handler), pre.to_vec()), &[], local, layers)
+        self.add(method, &[], pattern, Handler::Context(Box::new(handler), pre.to_vec()), &[], local, layers, false)
     }
 
     /// Register a contextual handler below a group with route-local legacy callbacks and layers.
     pub fn add_group_pattern_with_layers<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8], handler: F,
         local: &[Middleware], layers: &[ContextLayer], pre: &[ContextMiddleware]) -> Result<(), RequestError>
     where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
-        self.add(method, &group.prefix, pattern, Handler::Context(Box::new(handler), pre.to_vec()), &group.middleware, local, layers)
+        self.add(method, &group.prefix, pattern, Handler::Context(Box::new(handler), pre.to_vec()), &group.middleware, local, layers, false)
+    }
+
+    /// Register an explicit WebSocket upgrade route. Ordinary HTTP requests
+    /// and upgrades to ordinary routes do not execute this handler.
+    pub fn add_websocket_with_context<F>(&mut self, pattern: &[u8], handler: F,
+        pre: &[ContextMiddleware]) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.add(b"GET", &[], pattern, Handler::Context(Box::new(handler), pre.to_vec()), &[], &[], &[], true)
+    }
+
+    /// Register a handler that reads the request body in parts. It starts after the head, and
+    /// `Request::body()` is empty. `limits` replace the body limit and read timeout of the server.
+    pub fn add_pattern_with_reader<F>(&mut self, method: &[u8], pattern: &[u8], limits: BodyLimits, handler: F)
+        -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.add_reader(method, &[], pattern, limits, Box::new(handler), &[])
+    }
+
+    /// Register a handler that reads the request body in parts below a group.
+    pub fn add_group_pattern_with_reader<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8],
+        limits: BodyLimits, handler: F) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.add_reader(method, &group.prefix, pattern, limits, Box::new(handler), &group.middleware)
+    }
+
+    fn add_reader(&mut self, method: &[u8], prefix: &[u8], pattern: &[u8], limits: BodyLimits, handler: ReadingHandler,
+        group: &[Step]) -> Result<(), RequestError> {
+        if !limits.are_valid() { return Err("invalid body limits"); }
+        self.add(method, prefix, pattern, Handler::Reading(handler, limits), group, &[], &[], false)
     }
 
     fn add(&mut self, method: &[u8], prefix: &[u8], pattern: &[u8], handler: Handler,
-        group: &[Step], local: &[Middleware], layers: &[ContextLayer]) -> Result<(), RequestError> {
+        group: &[Step], local: &[Middleware], layers: &[ContextLayer], websocket: bool) -> Result<(), RequestError> {
         let path = compose_path(prefix, pattern)?;
-        if method.len() > key_limit() - path.len() || !protocol::routed_method(method) {
-            return Err("invalid route method or key length");
-        }
-        let segments = compile(&path, prefix.len() + 1)?;
-        if self.entries.iter().any(|e| e.method.as_slice() == method && same_shape(&segments, &e.segments)) {
-            return Err("duplicate route shape");
-        }
         let mut middleware = group.to_vec();
         append_legacy(&mut middleware, local);
         append_layers(&mut middleware, layers);
-        self.entries.push(Entry { method: method.to_vec(), segments, middleware, handler });
+        let route = compile_entry(method, path, prefix.len() + 1, handler, middleware, None, websocket)?;
+        if conflicts(&self.entries, &route.0) { return Err("duplicate route shape"); }
+        self.entries.push(route);
+        Ok(())
+    }
+
+    /// Add the routes of `module` below a literal `prefix`, or at the root for an empty prefix.
+    ///
+    /// Each mounted route enters `layers`, then the module's router-wide layers, then its own
+    /// group and route callbacks, all after this builder's router-wide steps. A module's
+    /// callback-error policy, if set, replaces this builder's for its routes. Only the module's
+    /// routes, router-wide layers and callback-error policy are used. A conflict with any
+    /// route already registered here, or an invalid prefix or key, rejects the whole module
+    /// and leaves this builder unchanged.
+    pub(super) fn mount(&mut self, prefix: &[u8], layers: &[ContextLayer], module: RouterBuilder) -> Result<(), RequestError> {
+        if !prefix.is_empty() { compose_path(&[], prefix)?; }
+        let RouterBuilder { entries, global_layers, policies, .. } = module;
+        let mut outer = Vec::new();
+        append_layers(&mut outer, layers);
+        append_layers(&mut outer, &global_layers);
+        let mut mounted: Vec<(Entry, Origin)> = Vec::new();
+        for (entry, origin) in entries {
+            let Entry { websocket, method, segments: _, middleware, handler } = entry;
+            let Origin { path, pattern_start, on_error } = origin;
+            let mut full = prefix.to_vec();
+            full.extend_from_slice(&path);
+            let mut steps = outer.as_slice().to_vec();
+            steps.extend_from_slice(&middleware);
+            let route = compile_entry(&method, full, prefix.len() + pattern_start, handler, steps,
+                on_error.or(policies.on_error), websocket)?;
+            if conflicts(&self.entries, &route.0) || conflicts(&mounted, &route.0) { return Err("duplicate route shape"); }
+            mounted.push(route);
+        }
+        for route in mounted { self.entries.push(route); }
         Ok(())
     }
 
     /// Reject configurations whose combined distinct method list exceeds 2048 bytes.
     pub fn build(mut self) -> Result<Router, RequestError> {
-        self.entries.sort_unstable_by(|a, b| a.method.as_slice().cmp(&b.method.as_slice()));
+        let mut routes = self.entries;
+        routes.sort_unstable_by(|a, b| a.0.method.as_slice().cmp(&b.0.method.as_slice()));
+        let mut entries = Vec::with_capacity(routes.len());
+        let mut route_policies = Vec::with_capacity(routes.len());
+        for (entry, origin) in routes {
+            entries.push(entry);
+            route_policies.push(origin.on_error);
+        }
         let mut size = 0;
-        for i in 0..self.entries.len() {
-            let method = &self.entries[i].method;
-            if i != 0 && *method == self.entries[i - 1].method { continue; }
+        for i in 0..entries.len() {
+            let method = &entries[i].method;
+            if i != 0 && *method == entries[i - 1].method { continue; }
             if i != 0 { size += 2; }
             size += method.len();
             if size > ALLOW_LIMIT { return Err("router method list too long"); }
         }
         append_layers(&mut self.middleware, &self.global_layers);
+        let has_readers = entries.iter().any(|entry| matches!(entry.handler, Handler::Reading(_, _)));
         let next_request_id = if self.request_id { Some(AtomicUsize::new(1)) } else { None };
-        Ok(Router { entries: self.entries, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
-            referrer_policy: self.referrer_policy, cors: self.cors, next_request_id })
+        let websocket = entries.iter().any(|entry| entry.websocket);
+        Ok(Router { entries, route_policies, has_readers, websocket, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
+            referrer_policy: self.referrer_policy, cors: self.cors, proxies: self.proxies, next_request_id })
     }
 }
 
 /// Immutable, reusable flat route table.
 pub struct Router {
     entries: Vec<Entry>,
+    // The module error policy of each entry, by index. Only the callback-error path reads it.
+    route_policies: Vec<Option<ErrorPolicy>>,
+    websocket: bool,
+    has_readers: bool,
     global: Vec<Step>,
     policies: ErrorHandlers,
     nosniff: bool,
     referrer_policy: Option<ReferrerPolicy>,
     cors: Option<Cors>,
+    proxies: Option<TrustedProxies>,
     next_request_id: Option<AtomicUsize>,
 }
 
@@ -449,12 +550,15 @@ fn finish_policy(stock: Response, draft: Response, accepted: Option<()>, limit: 
 }
 
 impl Router {
-    fn error(&self, request: &Request, class: ErrorClass, limit: usize) -> Result<Response, ApplicationError> {
+    pub(super) fn websocket_enabled(&self) -> bool { self.websocket }
+
+    fn error(&self, request: &Request, class: ErrorClass, limit: usize, own: Option<ErrorPolicy>)
+        -> Result<Response, ApplicationError> {
         let stock = match &class {
             ErrorClass::Legacy => protocol::error_draft(&ApplicationError::Internal),
             ErrorClass::Typed(error) => protocol::error_draft(error),
         };
-        let Some(policy) = self.policies.on_error else { return Ok(stock); };
+        let Some(policy) = own.or(self.policies.on_error) else { return Ok(stock); };
         let mut draft = stock.copy_draft();
         let accepted = policy(request, class, &mut draft);
         finish_policy(stock, draft, accepted, limit)
@@ -478,7 +582,42 @@ impl Router {
         Ok(())
     }
 
-    pub(super) fn dispatch(&self, request: &mut Request, response_limit: usize) -> Result<Outcome, ApplicationError> {
+    /// The module error policy of the route that `winner` selects. It repeats the scan
+    /// so that the per-request lookup keeps no extra state; only callback errors use it.
+    fn route_policy(&self, request: &Request) -> Option<ErrorPolicy> {
+        let mut winner: Option<usize> = None;
+        for index in 0..self.entries.len() {
+            let entry = &self.entries[index];
+            if entry.method.as_slice() == request.method() && entry.matches(request.path(), None) {
+                if winner.map_or(true, |w| outranks(&entry.segments, &self.entries[w].segments)) { winner = Some(index); }
+            }
+        }
+        self.route_policies[winner?]
+    }
+
+    fn winner(&self, request: &Request) -> Option<&Entry> {
+        let mut winner: Option<&Entry> = None;
+        for entry in &self.entries {
+            if entry.method.as_slice() == request.method() && entry.matches(request.path(), None) {
+                if winner.map_or(true, |w| outranks(&entry.segments, &w.segments)) { winner = Some(entry); }
+            }
+        }
+        winner
+    }
+
+    /// Limits of the body if the matched handler reads it in parts.
+    pub(super) fn body_limits(&self, request: &Request) -> Option<BodyLimits> {
+        if !self.has_readers { return None; }
+        match &self.winner(request)?.handler {
+            Handler::Reading(_, limits) => Some(*limits),
+            _ => None,
+        }
+    }
+
+    pub(super) fn dispatch(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize) -> Result<Outcome, ApplicationError> {
+        if let (Some(policy), Some(peer)) = (&self.proxies, request.peer_addr()) {
+            request.client = policy.client_ip(peer.ip(), &request.header_values(b"X-Forwarded-For"));
+        }
         if let Some(policy) = &self.cors {
             if cors::is_preflight(request) && self.entries.iter().any(|entry| entry.matches(request.path(), None)) {
                 let mut response = policy.preflight(request).map_err(|_| ApplicationError::Internal)?;
@@ -486,17 +625,12 @@ impl Router {
                 return Ok(Outcome::Normal(response));
             }
         }
-        let mut winner: Option<&Entry> = None;
-        for entry in &self.entries {
-            if entry.method.as_slice() == request.method() && entry.matches(request.path(), None) {
-                if winner.map_or(true, |w| outranks(&entry.segments, &w.segments)) { winner = Some(entry); }
-            }
-        }
-        if let Some(entry) = winner {
+        if let Some(entry) = self.winner(request) {
+            if entry.websocket != request.upgrade { return Err(ApplicationError::BadRequest); }
             let mut captures = Vec::new();
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
-            return match entry.run(&self.global, request) {
+            return match entry.run(&self.global, request, body) {
                 Ok(draft) => {
                     let mut response = draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal)?;
                     self.add_cors(request, &mut response)?;
@@ -508,12 +642,13 @@ impl Router {
                     Ok(Outcome::Normal(response))
                 }
                 Err(class) => {
-                    let mut response = self.error(request, class, response_limit)?;
+                    let mut response = self.error(request, class, response_limit, self.route_policy(request))?;
                     self.add_cors(request, &mut response)?;
                     Ok(Outcome::Terminal(response))
                 }
             };
         }
+        if request.upgrade { return Err(ApplicationError::BadRequest); }
         let mut allow = Vec::new();
         let mut last: &[u8] = &[];
         for entry in &self.entries {

@@ -1,0 +1,72 @@
+#![dialect(Rust)]
+
+use fang::{testing, App, ApplicationError, Request, RequestValues, Response, Router, TrustedProxies};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+fn client(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    // An application that decides by address must not guess when the address is unknown.
+    let ip = request.client_ip().ok_or(ApplicationError::BadRequest)?;
+    Response::text(&ip.to_string())
+}
+
+fn router(policy: Option<TrustedProxies>) -> io::Result<Router> {
+    let mut app = App::new();
+    app.get(b"/client", client)?;
+    if let Some(policy) = policy { app.trust_proxies(policy); }
+    app.into_router()
+}
+
+fn trust(network: &[u8]) -> io::Result<TrustedProxies> {
+    TrustedProxies::new().trust(network).map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))
+}
+
+/// Send one request from 127.0.0.1 and return the complete response.
+fn request(router: &Router, fields: &[u8]) -> io::Result<Vec<u8>> {
+    let timeout = Some(Duration::from_secs(5));
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut stream = TcpStream::connect(listener.local_addr()?)?;
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let mut input = b"GET /client HTTP/1.1\r\nHost: localhost\r\n".to_vec();
+    input.extend_from_slice(fields);
+    input.extend_from_slice(b"\r\n");
+    stream.write_all(&input)?;
+    fang::serve_one_with_router(&listener, router)?;
+    let mut wire = Vec::new();
+    stream.read_to_end(&mut wire)?;
+    Ok(wire)
+}
+
+fn check(router: &Router, fields: &[u8], expected: &[u8]) -> io::Result<()> {
+    let wire = request(router, fields)?;
+    assert!(wire.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let mut tail = b"\r\n\r\n".to_vec();
+    tail.extend_from_slice(expected);
+    assert!(wire.ends_with(&tail));
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let forwarded = b"X-Forwarded-For: 198.51.100.1, 203.0.113.7\r\n";
+
+    // Nobody is trusted by default, and neither is a peer outside the listed networks.
+    for policy in [None, Some(TrustedProxies::new()), Some(trust(b"192.0.2.0/24")?)] {
+        check(&router(policy)?, forwarded, b"127.0.0.1")?;
+    }
+
+    // The proxy on this host appends the address that it saw, so the entry before it stays unread.
+    let proxied = router(Some(trust(b"127.0.0.1")?))?;
+    check(&proxied, forwarded, b"203.0.113.7")?;
+    check(&proxied, b"x-forwarded-for: 198.51.100.1\r\nX-Forwarded-For: 2001:db8::7\r\n", b"2001:db8::7")?;
+    check(&proxied, b"", b"127.0.0.1")?;
+    check(&proxied, b"Forwarded: for=203.0.113.7\r\nX-Real-IP: 203.0.113.7\r\n", b"127.0.0.1")?;
+    let unknown = request(&proxied, b"X-Forwarded-For: unknown\r\n")?;
+    assert!(unknown.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+
+    // Without a connection there is no peer to trust.
+    let wire = testing::exchange(&proxied, b"GET /client HTTP/1.0\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n").unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 400 Bad Request\r\n"));
+    Ok(())
+}

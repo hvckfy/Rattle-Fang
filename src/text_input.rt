@@ -1,0 +1,97 @@
+use crate::protocol::parse_u64;
+use crate::{InputError, InputErrorKind, QueryIntegerError};
+
+/// One named text value of a request. Its errors carry the name and never the value.
+pub struct TextValue {
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+
+impl TextValue {
+    /// Name a value from another source, such as a header.
+    pub fn new(name: &str, value: &[u8]) -> Self { Self { name: name.as_bytes().to_vec(), value: value.to_vec() } }
+
+    pub fn as_bytes(&self) -> &[u8] { &self.value }
+
+    /// Copy the value if it is UTF-8. It can be empty.
+    pub fn string(&self) -> Result<Vec<u8>, InputError> {
+        if std::str::from_utf8(&self.value).is_err() { return Err(self.error(InputErrorKind::WrongType)); }
+        Ok(self.value.clone())
+    }
+
+    /// Convert ASCII digits in the full `u64` range. Leading zeros are allowed; a sign is not.
+    pub fn unsigned(&self) -> Result<u64, InputError> {
+        match parse_u64(&self.value) {
+            Ok(value) => Ok(value),
+            Err(QueryIntegerError::OutOfRange) => Err(self.error(InputErrorKind::OutOfRange)),
+            Err(_) => Err(self.error(InputErrorKind::WrongType)),
+        }
+    }
+
+    /// Accept exactly `true` or `false`.
+    pub fn boolean(&self) -> Result<bool, InputError> {
+        match self.value.as_slice() {
+            b"true" => Ok(true),
+            b"false" => Ok(false),
+            _ => Err(self.error(InputErrorKind::WrongType)),
+        }
+    }
+
+    /// Reject this value because it breaks an application rule.
+    pub fn invalid(&self) -> InputError { self.error(InputErrorKind::Invalid) }
+
+    fn error(&self, kind: InputErrorKind) -> InputError { InputError::new(kind, self.name.clone()) }
+}
+
+/// The decoded pairs of one query or form.
+pub struct TextValues {
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl TextValues {
+    pub(crate) fn new(pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Self { Self { pairs } }
+
+    /// Read a value that must occur exactly once.
+    pub fn field(&self, name: &str) -> Result<TextValue, InputError> {
+        match self.optional(name)? {
+            Some(value) => Ok(value),
+            None => Err(InputError::new(InputErrorKind::Missing, name.as_bytes().to_vec())),
+        }
+    }
+
+    /// Return `None` for an absent name. A repeated name is an error, even with equal values.
+    pub fn optional(&self, name: &str) -> Result<Option<TextValue>, InputError> {
+        let mut values = self.all(name);
+        if values.len() > 1 { return Err(InputError::new(InputErrorKind::Duplicate, name.as_bytes().to_vec())); }
+        Ok(values.pop())
+    }
+
+    /// Every value of a name that may repeat, in wire order.
+    pub fn all(&self, name: &str) -> Vec<TextValue> {
+        let mut values = Vec::new();
+        for (key, value) in &self.pairs {
+            if key.as_slice() == name.as_bytes() { values.push(TextValue::new(name, value)); }
+        }
+        values
+    }
+}
+
+#[test]
+fn text_conversions_name_the_field() {
+    let cases: &[(&[u8], InputErrorKind)] = &[(b"", InputErrorKind::WrongType), (b"-1", InputErrorKind::WrongType),
+        (b"+1", InputErrorKind::WrongType), (b"1x", InputErrorKind::WrongType),
+        (b"18446744073709551616", InputErrorKind::OutOfRange)];
+    for &(value, kind) in cases {
+        let error = TextValue::new("id", value).unsigned().unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.path(), b"id");
+    }
+    assert_eq!(TextValue::new("id", b"18446744073709551615").unsigned().unwrap(), u64::MAX);
+    assert_eq!(TextValue::new("id", b"007").unsigned().unwrap(), 7);
+    assert!(TextValue::new("b", b"true").boolean().unwrap());
+    assert!(!TextValue::new("b", b"false").boolean().unwrap());
+    assert_eq!(TextValue::new("b", b"1").boolean().unwrap_err().kind(), InputErrorKind::WrongType);
+    assert_eq!(TextValue::new("s", b"").string().unwrap().as_slice(), b"");
+    assert_eq!(TextValue::new("s", b"\xff").string().unwrap_err().kind(), InputErrorKind::WrongType);
+    assert_eq!(TextValue::new("s", b"\xff").as_bytes(), b"\xff");
+}

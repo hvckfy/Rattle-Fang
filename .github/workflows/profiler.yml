@@ -1,0 +1,233 @@
+name: Fang profiling toolkit
+
+on:
+  pull_request:
+    paths:
+      - 'tools/fang-prof/**'
+      - '.github/workflows/profiler.yml'
+      - 'src/**'
+      - 'packages/fang-grpc/**'
+      - 'packages/fang-protobuf/**'
+      - 'packages/fang-https-openssl/**'
+      - 'packages/fang-tls-openssl/ci/install-openssl.sh'
+      - 'tests/http2_wire.py'
+      - 'tests/consumer/http2_fixture.rt'
+      - 'tests/consumer/BUILD.bazel'
+      - 'tests/consumer/MODULE.bazel*'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazel*'
+  push:
+    branches: [master]
+    paths:
+      - 'tools/fang-prof/**'
+      - '.github/workflows/profiler.yml'
+  workflow_dispatch:
+    inputs:
+      baseline_sha:
+        description: 'Exact reviewed baseline commit SHA (compatible fixture and build inputs)'
+        default: '1534c59145b6251f4abbcb624c5f3944f329cf42'
+        type: string
+      candidate_sha:
+        description: 'Exact reviewed candidate commit SHA (compatible fixture and build inputs)'
+        default: '027a74e9559a50409b234f2b99e65097f95f676d'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  profiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse restored proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check profiler parsers and bounds
+        run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py'
+      - name: Build the proof-enabled profiling fixture
+        working-directory: tools/fang-prof
+        run: |
+          test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:profile_fixture
+      - name: Materialize isolated core instrumentation
+        run: |
+          python3 -I tools/fang-prof/prepare_core.py --source "$GITHUB_WORKSPACE" \
+            --destination "$RUNNER_TEMP/fang-prof-core"
+          git diff --exit-code
+      - name: Check proofs and semantics of isolated core instrumentation
+        run: |
+          cd "$RUNNER_TEMP/fang-prof-core"
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:protocol_test //tests:exchange_loopback_test
+      - name: Build isolated proof-enabled core profile fixture
+        run: |
+          cd "$RUNNER_TEMP/fang-prof-core/tools/fang-prof"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:profile_fixture
+      - name: Profile matched known workloads
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise.py --binary bazel-bin/profile_fixture \
+            --core-binary "$RUNNER_TEMP/fang-prof-core/tools/fang-prof/bazel-bin/profile_fixture" \
+            --output "$RUNNER_TEMP/fang-prof-output" --placement both
+      - name: Check targeted logical body budget and buffer lifecycle
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise_logical.py --binary "$RUNNER_TEMP/fang-prof-core/tools/fang-prof/bazel-bin/profile_fixture" \
+            --output "$RUNNER_TEMP/fang-prof-output/logical-budget"
+      - name: Profile matched WebSocket sessions and targeted lifecycle
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise_ws.py --binary bazel-bin/profile_fixture \
+            --core-binary "$RUNNER_TEMP/fang-prof-core/tools/fang-prof/bazel-bin/profile_fixture" \
+            --output "$RUNNER_TEMP/fang-prof-output/websocket"
+      - name: Build canonical proof-enabled HTTP/2 fixture and isolated copy
+        run: |
+          cd "$GITHUB_WORKSPACE/tests/consumer"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:http2_fixture
+          cd "$RUNNER_TEMP/fang-prof-core/tests/consumer"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:http2_fixture
+      - name: Profile matched HTTP/2 streams and targeted raw/curl scenarios
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise_h2.py --binary "$GITHUB_WORKSPACE/tests/consumer/bazel-bin/http2_fixture" \
+            --core-binary "$RUNNER_TEMP/fang-prof-core/tests/consumer/bazel-bin/http2_fixture" \
+            --output "$RUNNER_TEMP/fang-prof-output/http2"
+      - name: Install reviewed OpenSSL pin for optional TLS profiling
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Build canonical conditional HTTPS fixture and isolated copy
+        run: |
+          cd "$GITHUB_WORKSPACE/packages/fang-https-openssl"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:https_fixture
+          test -s bazel-bin/https_fixture.verdict.axioms
+          cat bazel-bin/https_fixture.verdict.axioms
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
+          cd "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:https_fixture
+          test -s bazel-bin/https_fixture.verdict.axioms
+          cmp bazel-bin/https_fixture.verdict.axioms "$GITHUB_WORKSPACE/packages/fang-https-openssl/bazel-bin/https_fixture.verdict.axioms"
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
+      - name: Profile matched HTTPS responses and targeted existing TLS cases
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise_tls.py --binary "$GITHUB_WORKSPACE/packages/fang-https-openssl/bazel-bin/https_fixture" \
+            --core-binary "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl/bazel-bin/https_fixture" \
+            --output "$RUNNER_TEMP/fang-prof-output/tls"
+      - name: Build canonical proof-enabled unary gRPC fixture and isolated copy
+        run: |
+          cd "$GITHUB_WORKSPACE/packages/fang-grpc/server"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fixture
+          cd "$RUNNER_TEMP/fang-prof-core/packages/fang-grpc/server"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fixture
+      - name: Profile matched unary RPCs and targeted existing raw/curl cases
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise_grpc.py --binary "$GITHUB_WORKSPACE/packages/fang-grpc/server/bazel-bin/fixture" \
+            --core-binary "$RUNNER_TEMP/fang-prof-core/packages/fang-grpc/server/bazel-bin/fixture" \
+            --output "$RUNNER_TEMP/fang-prof-output/grpc"
+      - name: Retain structured profiles
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-prof-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fang-prof-output
+          if-no-files-found: warn
+          retention-days: 30
+
+  revision-comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the exact checkout and reviewed ancestry reference
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          git fetch --no-tags origin refs/heads/master:refs/remotes/origin/master
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse restored proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check revision comparison compatibility and paired-ratio rules
+        run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_revision_compare.py'
+      - name: Materialize both exact reviewed revisions and their isolated archives
+        env:
+          BASELINE_SHA: ${{ inputs.baseline_sha || '1534c59145b6251f4abbcb624c5f3944f329cf42' }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha || '027a74e9559a50409b234f2b99e65097f95f676d' }}
+        run: |
+          python3 -I tools/fang-prof/revision_compare.py prepare --repository "$GITHUB_WORKSPACE" \
+            --workspace "$RUNNER_TEMP/fang-revision-pair" --baseline "$BASELINE_SHA" --candidate "$CANDIDATE_SHA"
+          git diff --exit-code
+      - name: Verify and build four proof-enabled exact-revision fixtures
+        run: |
+          for side in baseline candidate; do
+            cd "$RUNNER_TEMP/fang-revision-pair/$side/tools/fang-prof"
+            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+              --sandbox_default_allow_network=false //:profile_fixture
+            cd "$RUNNER_TEMP/fang-revision-pair/$side-isolated"
+            bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
+              --sandbox_default_allow_network=false //:protocol_test //tests:exchange_loopback_test
+            cd tools/fang-prof
+            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+              --sandbox_default_allow_network=false //:profile_fixture
+          done
+      - name: Run rotated ordinary and isolated same-runner revision pairs
+        run: |
+          python3 -I tools/fang-prof/revision_compare.py run --workspace "$RUNNER_TEMP/fang-revision-pair" \
+            --output "$RUNNER_TEMP/fang-revision-output"
+      - name: Retain structured revision comparison
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-prof-revisions-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fang-revision-output
+          if-no-files-found: error
+          retention-days: 30

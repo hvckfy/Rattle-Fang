@@ -172,6 +172,8 @@ class ClassifierTests(unittest.TestCase):
         for path, enabled in (
             ("src/lib.rt", {"exchange", "consumer"}),
             ("src/server.rt", {"exchange", "consumer", "benchmark"}),
+            ("src/pool.rt", {"exchange", "consumer", "benchmark"}),
+            ("src/readiness.rt", {"exchange", "consumer", "benchmark"}),
             ("src/stream.rt", {"exchange", "consumer", "benchmark"}),
             ("src/buffered_body.rt", {"exchange", "consumer", "benchmark"}),
             ("proofs/Lib.antt", {"exchange", "consumer"}),

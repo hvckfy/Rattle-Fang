@@ -1,0 +1,186 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, JsonError, JsonRecordError, JsonWriter, Request, RequestValues,
+    Response, Router, Status};
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+const TITLE_BYTES: usize = 16;
+const PRIORITY_MAX: i64 = 100;
+const NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n";
+
+struct Task {
+    title: Vec<u8>,
+    note: Option<Vec<u8>>,
+    priority: i64,
+    done: bool,
+}
+
+// The server creates every slot, so requests cannot grow the store.
+struct Slot {
+    id: &'static [u8],
+    task: Task,
+}
+
+fn decode(request: &Request) -> Result<Task, JsonRecordError> {
+    let object = request.json_object()?;
+    let task = Task {
+        title: object.string("title")?,
+        note: object.optional_string("note")?,
+        priority: object.integer("priority")?,
+        done: object.boolean("done")?,
+    };
+    if task.title.is_empty() || task.title.len() > TITLE_BYTES { return Err(JsonRecordError::Invalid("title")); }
+    if task.priority < 0 || task.priority > PRIORITY_MAX { return Err(JsonRecordError::Invalid("priority")); }
+    Ok(task)
+}
+
+fn encode(task: &Task) -> Result<Vec<u8>, JsonError> {
+    let writer = JsonWriter::new().string("title", &task.title)?;
+    let writer = match &task.note {
+        Some(note) => writer.string("note", note)?,
+        None => writer.null("note")?,
+    };
+    Ok(writer.integer("priority", task.priority)?.boolean("done", task.done)?.finish())
+}
+
+fn find(slots: &[Slot], request: &Request) -> Result<usize, ApplicationError> {
+    let id = request.param(b"id").ok_or(ApplicationError::Internal)?;
+    slots.iter().position(|slot| slot.id == id).ok_or(ApplicationError::NotFound)
+}
+
+fn task_app() -> io::Result<App> {
+    let mut slots = Vec::new();
+    for id in [b"home".as_slice(), b"work".as_slice()] {
+        slots.push(Slot { id, task: Task { title: b"new".to_vec(), note: None, priority: 0, done: false } });
+    }
+    let store = Arc::new(Mutex::new(slots));
+    let reader = Arc::clone(&store);
+    let mut app = App::new();
+    app.get(b"/tasks/:id", move |request: &Request, _: &mut RequestValues| {
+        let body = {
+            let slots = reader.lock().unwrap();
+            let index = find(slots.as_slice(), request)?;
+            encode(&slots[index].task).map_err(|_| ApplicationError::Internal)?
+        };
+        Response::json(Status::Ok, body).map_err(|_| ApplicationError::Internal)
+    })?;
+    app.put(b"/tasks/:id", move |request: &Request, _: &mut RequestValues| {
+        let task = match decode(request) {
+            Ok(task) => task,
+            Err(error) => return error.response(),
+        };
+        // Build the reply first, so a failure leaves the stored task unchanged.
+        let body = encode(&task).map_err(|_| ApplicationError::Internal)?;
+        let response = Response::json(Status::Ok, body).map_err(|_| ApplicationError::Internal)?;
+        let mut slots = store.lock().unwrap();
+        let index = find(slots.as_slice(), request)?;
+        slots[index].task = task;
+        Ok(response)
+    })?;
+    Ok(app)
+}
+
+fn get(router: &Router, id: &[u8]) -> Vec<u8> {
+    let mut input = b"GET /tasks/".to_vec();
+    input.extend_from_slice(id);
+    input.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n\r\n");
+    exchange(router, &input).unwrap()
+}
+
+fn put(router: &Router, id: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut input = b"PUT /tasks/".to_vec();
+    input.extend_from_slice(id);
+    input.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ");
+    input.extend_from_slice(body.len().to_string().as_bytes());
+    input.extend_from_slice(b"\r\n\r\n");
+    input.extend_from_slice(body);
+    exchange(router, &input).unwrap()
+}
+
+fn json(status: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut wire = b"HTTP/1.1 ".to_vec();
+    wire.extend_from_slice(status);
+    wire.extend_from_slice(b"\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ");
+    wire.extend_from_slice(body.len().to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+fn check_updates(router: &Router) {
+    let initial = json(b"200 OK", b"{\"title\":\"new\",\"note\":null,\"priority\":0,\"done\":false}");
+    assert_eq!(get(router, b"home"), initial);
+
+    // Exact limits, fields in another order and an ignored unknown field.
+    let updated = json(b"200 OK", b"{\"title\":\"1234567890123456\",\"note\":\"a\\\"b\",\"priority\":100,\"done\":true}");
+    assert_eq!(put(router, b"home",
+        b"{\"done\":true,\"priority\":100,\"x\":[],\"note\":\"a\\u0022b\",\"title\":\"1234567890123456\"}"), updated);
+    assert_eq!(get(router, b"home"), updated);
+    assert_eq!(get(router, b"work"), initial);
+    assert_eq!(get(router, b"none").as_slice(), NOT_FOUND);
+    assert_eq!(put(router, b"none", b"{\"title\":\"a\",\"priority\":1,\"done\":true}").as_slice(), NOT_FOUND);
+
+    let bad = b"400 Bad Request".as_slice();
+    let unprocessable = b"422 Unprocessable Content".as_slice();
+    let rejected: &[(&[u8], &[u8], &[u8])] = &[
+        (b"{", bad, b"{\"error\":\"invalid_document\"}"),
+        (b"[]", bad, b"{\"error\":\"not_an_object\"}"),
+        (b"{\"priority\":1,\"done\":true}", bad, b"{\"error\":\"missing\",\"field\":\"title\"}"),
+        (b"{\"title\":\"a\",\"title\":\"a\",\"priority\":1,\"done\":true}", bad,
+            b"{\"error\":\"duplicate\",\"field\":\"title\"}"),
+        (b"{\"title\":\"a\",\"priority\":\"1\",\"done\":true}", bad, b"{\"error\":\"wrong_type\",\"field\":\"priority\"}"),
+        (b"{\"title\":\"a\",\"priority\":1.5,\"done\":true}", bad, b"{\"error\":\"wrong_type\",\"field\":\"priority\"}"),
+        (b"{\"title\":\"a\",\"priority\":9223372036854775808,\"done\":true}", bad,
+            b"{\"error\":\"out_of_range\",\"field\":\"priority\"}"),
+        (b"{\"title\":\"\",\"priority\":1,\"done\":true}", unprocessable, b"{\"error\":\"invalid\",\"field\":\"title\"}"),
+        (b"{\"title\":\"12345678901234567\",\"priority\":1,\"done\":true}", unprocessable,
+            b"{\"error\":\"invalid\",\"field\":\"title\"}"),
+        (b"{\"title\":\"a\",\"priority\":-1,\"done\":true}", unprocessable,
+            b"{\"error\":\"invalid\",\"field\":\"priority\"}"),
+        (b"{\"title\":\"a\",\"priority\":101,\"done\":true}", unprocessable,
+            b"{\"error\":\"invalid\",\"field\":\"priority\"}"),
+    ];
+    for &(body, status, reply) in rejected {
+        assert_eq!(put(router, b"home", body), json(status, reply));
+        assert_eq!(get(router, b"home"), updated);
+    }
+
+    // The transport rejects an oversized body before the handler runs. Parser rejections use HTTP/1.0.
+    assert_eq!(exchange(router,
+        b"PUT /tasks/home HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 65537\r\n\r\n").unwrap().as_slice(),
+        b"HTTP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n");
+    // A valid note can grow past the response limit when it is quoted again.
+    let mut growing = b"{\"title\":\"a\",\"priority\":1,\"done\":true,\"note\":\"".to_vec();
+    for _ in 0..11000 { growing.extend_from_slice(b"\\n"); }
+    growing.extend_from_slice(b"\"}");
+    assert_eq!(put(router, b"home", &growing).as_slice(),
+        b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n");
+    assert_eq!(get(router, b"home"), updated);
+}
+
+// Readers see one complete task or the other, never fields from both.
+fn check_concurrent_updates(router: &Router) {
+    let first = b"{\"title\":\"first\",\"note\":null,\"priority\":1,\"done\":false}".as_slice();
+    let second = b"{\"title\":\"second\",\"note\":\"b\",\"priority\":2,\"done\":true}".as_slice();
+    assert_eq!(put(router, b"work", first), json(b"200 OK", first));
+    thread::scope(|scope| {
+        for body in [first, second] {
+            scope.spawn(move || {
+                for _ in 0..50 { assert_eq!(put(router, b"work", body), json(b"200 OK", body)); }
+            });
+        }
+        for _ in 0..50 {
+            let seen = get(router, b"work");
+            assert!(seen == json(b"200 OK", first) || seen == json(b"200 OK", second));
+        }
+    });
+}
+
+fn main() -> io::Result<()> {
+    let router = task_app()?.into_router()?;
+    check_updates(&router);
+    check_concurrent_updates(&router);
+    Ok(())
+}

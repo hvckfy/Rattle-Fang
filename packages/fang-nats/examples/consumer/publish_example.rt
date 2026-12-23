@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, Request, RequestValues, Response, Status};
+use fang_nats::{Client, Credentials, Options};
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn main() -> io::Result<()> {
+    let password = std::env::var_bytes(b"FANG_NATS_TEST_PASSWORD").expect("missing fixture password");
+    let address: SocketAddr = "127.0.0.1:14222".parse().unwrap();
+    let options = Options::new(Duration::from_secs(3)).unwrap()
+        .with_credentials(Credentials::user_password(b"fang_fixture", password).unwrap());
+
+    let mut subscriber = Client::connect(address, &options).unwrap();
+    let token = subscriber.subscribe(b"example.http", None).unwrap();
+
+    let mut app = App::new();
+    app.post(b"/events", move |_: &Request, _: &mut RequestValues| {
+        // This simple integration uses one bounded synchronous connection per
+        // request. A deployed app should select a lifecycle suited to its load.
+        let mut client = Client::connect(address, &options).map_err(|_| ApplicationError::ServiceUnavailable)?;
+        client.publish_and_flush(b"example.http", None, b"event").map_err(|_| ApplicationError::ServiceUnavailable)?;
+        Response::new(Status::Ok, b"sent".to_vec()).ok_or(ApplicationError::Internal)
+    })?;
+    let router = app.into_router()?;
+    let response = exchange(&router, b"POST /events HTTP/1.1\r\nHost:x\r\nContent-Length: 0\r\n\r\n").unwrap();
+    assert_eq!(response.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nsent");
+    assert_eq!(subscriber.receive(token).unwrap().payload.as_slice(), b"event");
+    subscriber.unsubscribe(token).unwrap();
+    println!("Fang NATS application consumer passed");
+    Ok(())
+}

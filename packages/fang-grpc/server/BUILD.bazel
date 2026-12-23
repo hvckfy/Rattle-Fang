@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary")
+rattle_library(
+    name = "fang_grpc_server",
+    deps = ["@fang//:fang", "@fang_grpc//:fang_grpc", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+rattle_binary(
+    name = "fixture",
+    root = "tests/fixture.rt",
+    srcs = ["tests/fixture.rt"],
+    proofs = [],
+    deps = [":fang_grpc_server", "@fang//:fang", "@fang_grpc//:fang_grpc", "@fang_protobuf//:fang_protobuf", "@rattle//library/std"],
+)
