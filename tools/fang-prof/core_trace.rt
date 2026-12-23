@@ -72,6 +72,26 @@ pub(super) fn tls_span_if_known(phase: TlsPhase, bytes: usize) -> Option<TlsScop
     Some(profile_tls_span(phase, bytes))
 }
 
+// The unary wrapper runs inside the existing H2 worker scope. Preserve
+// the numeric stream identity and its sampling cohort, but label the RPC
+// domain explicitly. No identity is created for a non-H2 invocation.
+pub struct GrpcContext { _context: Option<Context> }
+
+pub fn profile_grpc_enter() -> GrpcContext {
+    let context = match CURRENT.get() {
+        Some(identity) if identity.domain == Domain::Http2Stream => {
+            let id = identity.correlation;
+            Some(enter_domain(id.slot, Some(id.generation), id.ordinal, Domain::GrpcCall))
+        }
+        _ => None,
+    };
+    GrpcContext { _context: context }
+}
+
+fn in_grpc_context() -> bool {
+    matches!(CURRENT.get(), Some(identity) if identity.domain == Domain::GrpcCall)
+}
+
 impl Drop for Context {
     fn drop(&mut self) { CURRENT.set(self.previous); }
 }
@@ -189,6 +209,7 @@ fn print_trace() {
             Domain::Http2Stream => 4,
             Domain::TlsConnection => 5,
             Domain::TlsRequest => 6,
+            Domain::GrpcCall => 7,
         };
         match event.correlation {
             Some(id) => println!("TRACE_EVENT {} {} {} {} {} {} {} {} {}", event.stage, id.slot,

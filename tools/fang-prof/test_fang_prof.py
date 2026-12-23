@@ -180,6 +180,49 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_core.readiness_anchor(text, old)
 
+    def test_grpc_domain_and_exact_pre_grpc_vocabulary(self):
+        def header(names):
+            return "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(names))
+        meta = "\nTRACE_META 1 4 1 0 0 0 0 0\n"
+        def trace(stage, stream, domain, names=exercise.CORE_NAMES):
+            index = names.index(stage)
+            return exercise.parse_timeline(header(names) + meta + f"TRACE_EVENT {index} 2 9 {stream} 0 8 0 0 {domain}")
+        call = trace("grpc_handler", 3, 7)["events"][0]["correlation"]
+        h2 = trace("h2_terminal_trailer_written", 3, 4)["events"][0]["correlation"]
+        self.assertEqual(call, {"slot": 2, "generation": 9, "stream_id": 3, "kind": "grpc_call"})
+        self.assertEqual(h2, {"slot": 2, "generation": 9, "stream_id": 3, "kind": "http2_stream"})
+        for stage, stream, domain in (("grpc_handler", 0, 7), ("grpc_handler", 3, 4),
+                                      ("h2_terminal_trailer_written", 3, 7), ("handler", 3, 7),
+                                      ("grpc_handler", 0x80000000, 7), ("grpc_handler", 3, 1)):
+            with self.assertRaises(RuntimeError):
+                trace(stage, stream, domain)
+        # Exact pre-gRPC #408 vocabulary, including H2 and TLS but no new
+        # terminal cursor marker or RPC stages.
+        prior_tls = ("tls_reserve", "tls_reserve_refused", "tls_permit_hold", "tls_accept_wait", "tls_accept_call",
+                     "tls_accept_poll", "tls_accept_sleep", "tls_connection", "tls_context_new", "tls_context_dispose",
+                     "tls_reload", "tls_context_lock", "tls_session_create", "tls_handshake_call", "tls_handshake_ok",
+                     "tls_handshake_error", "tls_read_call", "tls_read_eof", "tls_read_error", "tls_write_call",
+                     "tls_write_error", "tls_shutdown_call", "tls_shutdown_ok", "tls_shutdown_error", "tls_close_ffi",
+                     "tls_socket_drop", "tls_outcome_served", "tls_outcome_rejected", "tls_outcome_exchange_failed",
+                     "tls_outcome_cancelled", "tls_exchange", "tls_idle_read", "tls_body_copy")
+        prior = tuple(name for name in exercise.CORE_NAMES if name in exercise.PRE_TLS_VOCABULARY) + prior_tls
+        self.assertEqual(set(prior), exercise.PRE_GRPC_VOCABULARY)
+        previous = trace("h2_worker_run", 3, 4, names=prior)
+        self.assertNotIn("grpc_dispatch", previous["stages"])
+        self.assertNotIn("h2_terminal_trailer_written", previous["stages"])
+        self.assertIn("tls_connection", previous["stages"])
+
+    def test_grpc_bridge_and_terminal_cursor_boundary(self):
+        self.assertEqual(set(name.lower() for _, name in prepare_core.GRPC_STAGES), exercise.GRPC_NAMES)
+        boundary = next(replacement for original, replacement in prepare_core.GRPC_SERVER.items()
+                        if "request.http2_context()" in original)
+        self.assertLess(boundary.index("request.http2_context()"), boundary.index("profile_grpc_enter"))
+        self.assertLess(boundary.index("profile_grpc_enter"), boundary.index("GrpcPhase::Dispatch"))
+        terminal = next(replacement for original, replacement in prepare_core.H2_SESSION.items()
+                        if "reply.trailer_pos" in original and "H2_TERMINAL_TRAILER_WRITTEN" in replacement)
+        self.assertLess(terminal.index("reply.trailer_pos += length"), terminal.index("H2_TERMINAL_TRAILER_WRITTEN"))
+        self.assertIn("if trailing && last && terminal", terminal)
+
     def test_tls_domains_and_exact_prior_h2_vocabulary(self):
         def header(names):
             return "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(names))

@@ -121,6 +121,7 @@ pub enum Domain {
     Http2Stream,
     TlsConnection,
     TlsRequest,
+    GrpcCall,
 }
 
 /// No request content or dynamic labels are retained by the isolated collector.
