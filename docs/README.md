@@ -18,7 +18,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Design direction](DESIGN.md) | Current unstable API reference, implemented features, limits, and non-goals. |
 | [Versions and compatibility](VERSIONING.md) | Version numbers, what the public API covers, the toolchain of each version, and how to upgrade. |
 | [Owned HTTP continuations](ASYNC_HANDLERS.md) | Experimental timer and readable-socket continuation contract and pinned runtime inventory. |
-| [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Planned transport, stream ownership, resource limits and implementation gates. |
+| [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Experimental cleartext HTTP/2 and unary gRPC pilots, stream ownership, resource limits and remaining gates. |
 | [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | Verified buffered/persistent HTTP/1 HTTPS, transport choices, ownership and remaining security gates. |
 | [Response compression evaluation](COMPRESSION_EVALUATION.md) | Evaluated codec/proxy choices, HTTP negotiation, security and resource gates; no native implementation. |
 | [URL-encoded form input](FORM_INPUT.md) | Implemented URL-encoded form-body decoding, limits and failure cases. |
@@ -29,7 +29,8 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts and bounded buffered/persistent HTTP/1 HTTPS; separate from core. |
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
 | [Native protoc plugin](../tools/fang-protoc/README.md) | Optional deterministic proto3 generator and independent consumer fixture; no runtime generator dependency. |
-| [gRPC wire helpers](../packages/fang-grpc/README.md) | Independent native protocol primitives and Protobuf consumer; no unary server or gRPC transport. |
+| [gRPC wire helpers](../packages/fang-grpc/README.md) | Independent native protocol primitives and Protobuf consumer; no listener dependency. |
+| [Unary gRPC server pilot](../packages/fang-grpc/server/README.md) | Separate experimental cleartext unary service router; independent raw-wire and curl checks, cooperative callback deadlines, remaining interoperability gates. |
 | [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling, explicit application-stage counters and an isolated bounded HTTP/1 timeline. |
 | [Project standards](../AGENTS.md) | Engineering, review, and CI standards. |
 | [Contributor guide](../CONTRIBUTING.md) | Branch, commit, pull request, and merge workflow. |
