@@ -700,7 +700,8 @@ class RateTests(unittest.TestCase):
         self.assertEqual(rated_connections(2, 6, 4), 4)
         self.assertEqual(rated_connections(1, 8, 4), 2)
         self.assertEqual(rated_connections(3, 5, 1), 15)
-        self.assertEqual(rated_connections(1024, 128, 64), 2 + 1023 * 3)
+        # Groups of 16 workers share a first length, and only the first group starts with a full connection.
+        self.assertEqual(rated_connections(1024, 128, 64), 16 * 2 + 1008 * 3)
 
     def test_only_the_generator_marks_a_sample_as_client_limited(self):
         for change, limits in (
