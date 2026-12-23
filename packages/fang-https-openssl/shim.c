@@ -113,7 +113,7 @@ static bool configure(SSL_CTX *ctx) {
     const uint64_t options = SSL_CTX_set_options(ctx, required);
     if ((options & permissive) || (options & required) != required) return false;
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
-    SSL_CTX_set_max_cert_list(ctx, 262144);
+    if (!fang_profile_limit_certificate_list(ctx, 262144)) return false;
     SSL_CTX_set_alpn_select_cb(ctx, select_http1, NULL);
     return true;
 }

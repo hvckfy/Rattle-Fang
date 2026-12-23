@@ -180,11 +180,19 @@ def negotiated(messages):
         group = [item["named_group"] for item in messages if item["kind"] == "server_key_exchange"][-1]
     return {"cipher": server["cipher"], "group": group, "version": server["selected_version"]}
 
-def compare_default(data):
+def compare_default(data, mode):
     reference = json.loads((pathlib.Path(__file__).parent / "classical-baseline.json").read_text())
     for item in data["fang_tls_client"]:
         client_hello = next(msg for msg in item["messages"] if msg["kind"] == "client_hello")
         for key, expected in reference["client_hello"].items():
+            # TLS_EMPTY_RENEGOTIATION_INFO_SCSV (0x00ff) is signaling,
+            # not a negotiable cipher. OpenSSL 3.5.10's
+            # ssl_cipher_list_to_bytes emits it only when TLS1.0 is
+            # permitted. Fang's TLS1.2 floor and disabled renegotiation
+            # must not be weakened to restore that obsolete signal.
+            if key == "ciphers" and mode == "isolated":
+                assert expected[-1] == 255 and 255 not in expected[:-1]
+                expected = expected[:-1]
             assert client_hello[key] == expected, (item["version"], key, expected, client_hello[key])
         assert negotiated(item["messages"]) == reference["negotiated"][item["version"]], item
     for item in data["fang_https_server"]:
@@ -305,8 +313,11 @@ def main():
         "fang_tls_client": client_measurement(args.tls.resolve()),
         "fang_https_server": server_measurement(args.https.resolve()),
     }
-    compare_default(data)
     data["mode"] = args.mode
+    # Retain exact observed identifiers even when a comparison fails. This
+    # preserves the evidence without treating any unknown difference as success.
+    (args.out / "classical-negotiation.json").write_text(json.dumps(data, indent=2) + "\n")
+    compare_default(data, args.mode)
     data["strict_client"] = strict_client(args.tls.resolve(), args.mode)
     data["strict_server"] = strict_server(args.https.resolve(), args.mode)
     (args.out / "classical-negotiation.json").write_text(json.dumps(data, indent=2) + "\n")

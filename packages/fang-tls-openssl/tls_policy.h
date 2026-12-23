@@ -30,7 +30,6 @@ static inline bool fang_tls_configure_client(SSL_CTX *ctx) {
     int inherited_depth = SSL_CTX_get_verify_depth(ctx);
     if (inherited_depth < 0 || inherited_depth > FANG_TLS_MAX_CHAIN_DEPTH)
         SSL_CTX_set_verify_depth(ctx, FANG_TLS_MAX_CHAIN_DEPTH);
-    SSL_CTX_set_max_cert_list(ctx, FANG_TLS_MAX_CERT_LIST);
-    return true;
+    return fang_profile_limit_certificate_list(ctx, FANG_TLS_MAX_CERT_LIST);
 }
 #endif

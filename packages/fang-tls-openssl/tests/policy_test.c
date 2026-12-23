@@ -28,10 +28,16 @@ int main(void) {
     SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
     SSL_CTX_set_security_level(ctx, 3);
     SSL_CTX_set_verify_depth(ctx, 4);
+    SSL_CTX_set_max_cert_list(ctx, 8192);
     ok = fang_tls_configure_client(ctx) &&
         SSL_CTX_get_min_proto_version(ctx) == TLS1_3_VERSION &&
         SSL_CTX_get_max_proto_version(ctx) == TLS1_3_VERSION &&
         SSL_CTX_get_security_level(ctx) == 3 && SSL_CTX_get_verify_depth(ctx) == 4;
+#if defined(FANG_OPENSSL_SYSTEM)
+    ok = ok && SSL_CTX_get_max_cert_list(ctx) == 8192;
+#else
+    ok = ok && SSL_CTX_get_max_cert_list(ctx) == FANG_TLS_MAX_CERT_LIST;
+#endif
     SSL_CTX_free(ctx);
     if (!ok) return 5;
     ctx = SSL_CTX_new(TLS_client_method());
@@ -40,5 +46,25 @@ int main(void) {
     SSL_CTX_set_max_proto_version(ctx, TLS1_1_VERSION);
     ok = !fang_tls_configure_client(ctx);
     SSL_CTX_free(ctx);
-    return ok ? 0 : 7;
+    if (!ok) return 7;
+    ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) return 8;
+    SSL_CTX_set_max_cert_list(ctx, 4096);
+    ok = fang_profile_limit_certificate_list(ctx, FANG_TLS_MAX_CERT_LIST);
+#if defined(FANG_OPENSSL_SYSTEM)
+    ok = ok && SSL_CTX_get_max_cert_list(ctx) == 4096;
+#else
+    ok = ok && SSL_CTX_get_max_cert_list(ctx) == FANG_TLS_MAX_CERT_LIST;
+#endif
+    SSL_CTX_free(ctx);
+    if (!ok) return 9;
+#if defined(FANG_OPENSSL_SYSTEM)
+    ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) return 10;
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    ok = !fang_profile_server(ctx);
+    SSL_CTX_free(ctx);
+    if (!ok) return 11;
+#endif
+    return 0;
 }

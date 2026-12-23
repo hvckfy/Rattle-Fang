@@ -46,6 +46,18 @@ static inline bool fang_profile_apply_bounds(SSL_CTX *ctx, int minimum, int maxi
         SSL_CTX_set_min_proto_version(ctx, minimum) == 1;
 }
 
+/* A configured smaller system certificate-list limit is a real policy
+ * constraint. The isolated backend retains the reviewed Fang ceiling. */
+static inline bool fang_profile_limit_certificate_list(SSL_CTX *ctx, long limit) {
+#if defined(FANG_OPENSSL_SYSTEM)
+    long inherited = SSL_CTX_get_max_cert_list(ctx);
+    if (inherited < 0) return false;
+    if (inherited < limit) limit = inherited;
+#endif
+    SSL_CTX_set_max_cert_list(ctx, limit);
+    return SSL_CTX_get_max_cert_list(ctx) == limit;
+}
+
 static inline bool fang_profile_classical(SSL_CTX *ctx) {
 #if defined(FANG_OPENSSL_ISOLATED)
     /* The 3.5 built-in list includes hybrid keyshares and ML-DSA signature
