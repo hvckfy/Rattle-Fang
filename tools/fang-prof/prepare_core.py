@@ -68,6 +68,13 @@ INJECTIONS = {
         ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {", "RESUME", "0"),
         ("            let served = lease.connection.served;\n            let start = lease.connection.since;", "EXCHANGE", "0"),
     ],
+    "src/websocket.rt": [
+        ("pub(super) fn feed(&mut self, input: &[u8]) -> Result<(usize, Option<FrameEvent>), FrameError> {", "WS_DECODER_FEED", "input.len()"),
+        ("fn flush(&mut self, stream: &TcpStream, config: &ServerConfig) -> Result<bool, WebSocketError> {", "WS_FLUSH", "self.pending.pending().len()"),
+        ("fn frame_event(&mut self, event: FrameEvent) -> Result<(), WebSocketError> {", "WS_FRAME_DISPATCH", "0"),
+        ("pub(super) fn abort(&mut self, stream: &TcpStream, error: &WebSocketError) {", "WS_ABORT", "0"),
+        ("pub(super) fn enqueue(&mut self, opcode: u8, data: &[u8]) -> Result<(), WebSocketError> {", "WS_ENQUEUE", "data.len()"),
+    ],
     "src/suspend.rt": [],
     "src/body_budget.rt": [
         ("pub(super) fn hold(&mut self, bytes: usize) -> bool {", "BODY_RESERVATION", "bytes"),
@@ -151,7 +158,7 @@ HANDLERS = {
 
 # End the old request's span before handing ownership to another protocol or
 # dispatching a buffered later request. The outer serve context may still exist
-# during an upgrade, so explicitly suppress it for the WebSocket handoff.
+# during an upgrade, so suppress it before the separate session context.
 TAIL_HANDOFFS = {
     "                    return self.upgrade(lease, input, head, handler);":
         "                    drop(_profile);\n"
@@ -206,6 +213,93 @@ DEFERRED_CALLBACKS = {
         "                resume(stream)\n"
         "            },",
 }
+
+
+# WS is a session, not a continuation of its HTTP upgrade request. This
+# reserved ordinal is used only while the generated session owner is active.
+WS_POOL = {
+    "        let buffered = input.bytes[input.next..input.end].to_vec();\n        input.next = 0;":
+        "        let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
+        "        let lifetime = crate::profile_meter::span(&crate::profile_meter::WS_SESSION, 0);\n"
+        "        let buffered = input.bytes[input.next..input.end].to_vec();\n        input.next = 0;",
+    "        lease.connection.session = Some(Box::new(Session::new(handler, buffered, start)));":
+        "        let mut session = Session::new(handler, buffered, start);\n"
+        "        session.profile_lifetime = Some(lifetime);\n"
+        "        lease.connection.session = Some(Box::new(session));",
+    "        if write_response(&mut lease.connection.stream, &head, true,\n"
+    "            || remaining(start, self.config.write_timeout, self.config.write_timeout)) != Some(true) {":
+        "        let written = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::WS_UPGRADE_WRITE, head.len());\n"
+        "            write_response(&mut lease.connection.stream, &head, true,\n"
+        "                || remaining(start, self.config.write_timeout, self.config.write_timeout))\n"
+        "        };\n        if written != Some(true) {",
+    "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input) {":
+        "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input) {\n"
+        "        let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::WS_TURN, 0);",
+    "        let upgraded = connection.session.is_some();":
+        "        let upgraded = connection.session.is_some();\n"
+        "        let _ws_context = if upgraded { Some(crate::profile_meter::enter_ws(index, connection.profile_generation)) } else { None };\n"
+        "        if let Some(session) = &mut connection.session { drop(session.profile_lifetime.take()); }\n"
+        "        let _ws_release = if upgraded { Some(crate::profile_meter::span(&crate::profile_meter::WS_RELEASE, 0)) } else { None };",
+    "        if let Some(session) = &mut lease.connection.session {\n            if !self.may_continue()":
+        "        if let Some(session) = &mut lease.connection.session {\n"
+        "            let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
+        "            if !self.may_continue()",
+    "            if let Some(session) = &mut connection.session {\n                session.abort":
+        "            if let Some(session) = &mut connection.session {\n"
+        "                let _ws_context = crate::profile_meter::enter_ws(index, connection.profile_generation);\n"
+        "                session.abort",
+}
+
+WS_SESSION = {
+    "pub(super) struct Session {\n    handler:":
+        "pub(super) struct Session {\n    pub(super) profile_lifetime: Option<crate::profile_meter::Scope>,\n    handler:",
+    "Self { handler, decoder: Decoder::new(), pending: PendingWrites::new(), buffered,":
+        "Self { profile_lifetime: None, handler, decoder: Decoder::new(), pending: PendingWrites::new(), buffered,",
+    "        (self.handler)(event, &mut WebSocketWriter { pending: &mut self.pending, closing: &mut self.closing })?;":
+        "        {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::WS_CALLBACK, 0);\n"
+        "            (self.handler)(event, &mut WebSocketWriter { pending: &mut self.pending, closing: &mut self.closing })?;\n"
+        "        }",
+    "        self.payload.extend_from_slice(&input[used..used + count]);":
+        "        {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::WS_PAYLOAD_COPY, count);\n"
+        "            self.payload.extend_from_slice(&input[used..used + count]);\n"
+        "        }",
+    "        if length > WRITE_QUEUE_LIMIT - self.pending().len() { return Err(WebSocketError::Backpressure); }":
+        "        if length > WRITE_QUEUE_LIMIT - self.pending().len() {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::WS_QUEUE_REJECT, length);\n"
+        "            return Err(WebSocketError::Backpressure);\n"
+        "        }",
+    "            next.extend_from_slice(self.pending());":
+        "            {\n"
+        "                let _profile = crate::profile_meter::span(&crate::profile_meter::WS_QUEUE_COPY, self.pending().len());\n"
+        "                next.extend_from_slice(self.pending());\n"
+        "            }",
+    "        self.bytes.extend_from_slice(&header[..count]);\n        self.bytes.extend_from_slice(data);":
+        "        {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::WS_ENCODE_COPY, length);\n"
+        "            self.bytes.extend_from_slice(&header[..count]);\n"
+        "            self.bytes.extend_from_slice(data);\n"
+        "        }",
+    "                self.buffered = input[offset..].to_vec();":
+        "                let _profile = crate::profile_meter::span(&crate::profile_meter::WS_BACKPRESSURE_TAIL, input.len() - offset);\n"
+        "                self.buffered = input[offset..].to_vec();",
+    "            FrameEvent::Close(bytes) => {\n                if !self.closing":
+        "            FrameEvent::Close(bytes) => {\n"
+        "                let _profile = crate::profile_meter::span(&crate::profile_meter::WS_CLOSE_FRAME, bytes.len());\n"
+        "                if !self.closing",
+    "            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(false),":
+        "            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {\n"
+        "                let _profile = crate::profile_meter::span(&crate::profile_meter::WS_SEND_WOULD_BLOCK, 0);\n"
+        "                Ok(false)\n"
+        "            },",
+}
+
+WS_POOL_STAGES = ["WS_SESSION", "WS_UPGRADE_WRITE", "WS_TURN", "WS_RELEASE"]
+WS_SESSION_STAGES = ["WS_CALLBACK", "WS_PAYLOAD_COPY", "WS_QUEUE_REJECT", "WS_QUEUE_COPY",
+                     "WS_ENCODE_COPY", "WS_BACKPRESSURE_TAIL", "WS_CLOSE_FRAME", "WS_SEND_WOULD_BLOCK"]
 
 
 def replace_once(text, old, new):
@@ -272,10 +366,17 @@ def transform(root, sample_rate=16, capacity=16384):
             for old, new in DEFERRED_CALLBACKS.items():
                 text = replace_once(text, old, new)
             stages.append("DEFERRED_CALLBACK")
+        if path == "src/websocket.rt":
+            for old, new in WS_SESSION.items():
+                text = replace_once(text, old, new)
+            stages.extend(WS_SESSION_STAGES)
         if path == "src/pool.rt":
             for old, new in DEFERRED_LIFECYCLE.items():
                 text = replace_once(text, old, new)
             stages.append("DEFERRED_WAIT")
+            for old, new in WS_POOL.items():
+                text = replace_once(text, old, new)
+            stages.extend(WS_POOL_STAGES)
             for old, new in TAIL_HANDOFFS.items():
                 text = replace_once(text, old, new)
             # A registration turn can change for one live connection. Keep a

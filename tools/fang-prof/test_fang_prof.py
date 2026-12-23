@@ -8,6 +8,7 @@ import tempfile
 import fang_prof as prof
 import prepare_core
 import exercise
+import exercise_ws
 
 
 class ProfileTests(unittest.TestCase):
@@ -155,6 +156,16 @@ class ProfileTests(unittest.TestCase):
             if "upgrade" in target:
                 self.assertLess(replacement.index("enter(0, None, 0)"), replacement.index(target))
 
+    def test_websocket_lifetime_uses_separate_owner(self):
+        start = next(replacement for original, replacement in prepare_core.WS_POOL.items()
+                     if "let buffered = input.bytes" in original)
+        self.assertLess(start.index("enter_ws"), start.index("WS_SESSION"))
+        release = next(replacement for original, replacement in prepare_core.WS_POOL.items()
+                       if "let upgraded =" in original)
+        self.assertLess(release.index("profile_lifetime.take()"), release.index("WS_RELEASE"))
+        self.assertEqual(len(prepare_core.WS_POOL_STAGES) + len(prepare_core.WS_SESSION_STAGES)
+                         + len(prepare_core.INJECTIONS["src/websocket.rt"]), len(exercise.WS_NAMES))
+
     def test_trace_config_and_supported_readiness_anchors(self):
         for rate, capacity in ((0, 1), (1, 0), (65537, 1), (1, 65537)):
             with self.assertRaises(ValueError):
@@ -168,6 +179,32 @@ class ProfileTests(unittest.TestCase):
         for text in ("missing", old + new, old + old):
             with self.assertRaises(ValueError):
                 prepare_core.readiness_anchor(text, old)
+
+    def test_matched_websocket_zero_retained_session_pairs(self):
+        stages = {name: {"calls": 0} for name in exercise.CORE_NAMES}
+        for name in ("ws_session", "ws_release", "ws_upgrade_write", "ws_turn", "ws_decoder_feed",
+                     "ws_payload_copy", "ws_enqueue", "ws_encode_copy", "ws_flush", "ws_frame_dispatch", "ws_close_frame"):
+            stages[name]["calls"] = 1
+        stages["ws_callback"]["calls"] = exercise_ws.MESSAGES_PER_SESSION + 2
+        trace = {"metadata": {"recorded": 1, "counter_overflow": 0, "generation_exhausted": 0},
+                 "events": [{"correlation": None, "stage": "readiness"}]}
+        result = exercise_ws.validate_session_trace(trace, stages, sessions=1, target=False)
+        self.assertEqual(result["retained_pair_status"], "no_retained_pair")
+        self.assertEqual(result["callback_inside_lifetime_pairs"], 0)
+        self.assertEqual(result["retained_session_identities"], 0)
+
+    def test_websocket_correlation_is_session_only(self):
+        header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
+        def trace(stage, ordinal):
+            index = exercise.CORE_NAMES.index(stage)
+            return exercise.parse_timeline(header + f"\nTRACE_META 1 4 1 0 0 0 0 0\nTRACE_EVENT {index} 2 9 {ordinal} 0 8 0 0")
+        session = trace("ws_session", 0)["events"][0]["correlation"]
+        self.assertEqual(session, {"slot": 2, "generation": 9, "ordinal": 0, "kind": "websocket_session"})
+        self.assertEqual(trace("socket_send", 0)["events"][0]["correlation"], session)
+        self.assertEqual(trace("exchange", 1)["events"][0]["correlation"], {"slot": 2, "generation": 9, "ordinal": 1})
+        for stage, ordinal in (("exchange", 0), ("deferred_wait", 0), ("ws_callback", 1)):
+            with self.assertRaises(RuntimeError):
+                trace(stage, ordinal)
 
     def test_timeline_bounds_correlation_and_distribution(self):
         header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))

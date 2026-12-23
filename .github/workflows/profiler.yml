@@ -82,6 +82,12 @@ jobs:
           python3 -I exercise.py --binary bazel-bin/profile_fixture \
             --core-binary "$RUNNER_TEMP/fang-prof-core/tools/fang-prof/bazel-bin/profile_fixture" \
             --output "$RUNNER_TEMP/fang-prof-output" --placement both
+      - name: Profile matched WebSocket sessions and targeted lifecycle
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise_ws.py --binary bazel-bin/profile_fixture \
+            --core-binary "$RUNNER_TEMP/fang-prof-core/tools/fang-prof/bazel-bin/profile_fixture" \
+            --output "$RUNNER_TEMP/fang-prof-output/websocket"
       - name: Retain structured profiles
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
