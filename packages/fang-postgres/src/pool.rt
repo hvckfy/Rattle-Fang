@@ -344,6 +344,31 @@ mod checkout_tests {
     }
 
     #[test]
+    fn failed_connect_cannot_refund_a_different_reservation() {
+        let pending = Arc::new(Pause::new());
+        let connector = pending.clone();
+        let first = AtomicBool::new(true);
+        let fail = AtomicBool::new(true);
+        let pool = SessionPool::with_connector(2, TIMEOUT, move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                connector.stop();
+            } else if fail.swap(false, Ordering::SeqCst) {
+                return Err(Error::Io);
+            }
+            session(false, None)
+        }).unwrap();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| { drop(pool.checkout(TIMEOUT).unwrap()); });
+            wait(&pending.entered);
+            assert!(matches!(pool.checkout(TIMEOUT), Err(Error::Io)));
+            let replacement = pool.checkout(TIMEOUT).unwrap();
+            pending.check_full(&pool);
+            worker.join().unwrap();
+            drop(replacement);
+        });
+    }
+
+    #[test]
     fn waiting_spends_the_connector_budget() {
         let first = AtomicBool::new(true);
         let pool = SessionPool::with_connector(1, TIMEOUT, move |remaining| {
