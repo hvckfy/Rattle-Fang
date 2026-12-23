@@ -20,6 +20,7 @@ fn main() {
     let mut db=connect();
     let mut other=connect();
     assert_eq!(db.query("SELECT current_setting('server_version_num')::int4",&[]).unwrap().rows,vec![vec![Field::I32(170006)]]);
+    db.query("SET default_transaction_isolation = 'repeatable read'",&[]).unwrap();
     let root=Manifest::parse(ROOT).unwrap();
     assert_eq!(plan(&mut db,&root).unwrap(),vec![1,2]);
     assert!(!exists(&mut db,"public.__fang_migrations"));

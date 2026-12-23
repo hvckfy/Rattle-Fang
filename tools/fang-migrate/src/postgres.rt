@@ -34,7 +34,10 @@ fn digest<T:Transport>(db:&mut Session<T>, migration:&Migration<'_>) -> Result<V
 }
 
 fn process<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) -> Result<Vec<i32>,Error> {
-    if !write { query(db,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",&[])?; }
+    // Do not inherit a stale repeatable-read writer snapshot from the session.
+    let mode=if write { "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE" }
+        else { "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY" };
+    query(db,mode,&[])?;
     query(db,"SET LOCAL search_path TO pg_catalog",&[])?;
     if write && !flag(&query(db,LOCK,&[])?)? { return Err(Error::Busy); }
     let exists=flag(&query(db,PRESENT,&[])?)?;
