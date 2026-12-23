@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import unicodedata
 
 BASELINE = "91fe99fe7cb911741f12cbcf7b6196cd09534f54"
 SCHEMA = 1
@@ -293,6 +294,29 @@ def canonical_type_tokens(values):
 
 def normalized(values):
     return normal(canonical_type_tokens(values))
+
+
+def generic_names(values):
+    """Known explicit type/const generic binders, not lifetime or value names."""
+    tokens = canonical_type_tokens(values)
+    result = set()
+    for i, token in enumerate(tokens):
+        if token == "impl":
+            start = i + 1
+        elif token in ("fn", "struct", "enum", "trait", "type") and i + 1 < len(tokens) and IDENT.fullmatch(tokens[i + 1]):
+            start = i + 2
+        else:
+            continue
+        if start >= len(tokens) or tokens[start] != "<":
+            continue
+        end = angle_end(tokens, start)
+        for part in split_top(tokens[start + 1:end - 1]):
+            name = part[1] if part[0] == "const" and len(part) > 1 else part[0]
+            if IDENT.fullmatch(name):
+                result.add(name)
+            elif not LIFETIME.fullmatch(name):
+                fail("unsupported generic binder form")
+    return result
 
 
 def attrs(t, i):
@@ -748,16 +772,28 @@ class Inventory:
     def item(self, origin):
         return self.modules[origin[:-1]].items[origin[-1]]
 
-    def bindings(self, module, tokens):
+    def bindings(self, module, tokens, inherited=(), member_name=None):
         bindings, references, i = {}, set(), 0
+        generics = set(inherited) | generic_names(tokens)
+        skipped_member = False
         while i < len(tokens):
             tok = tokens[i]
             if not IDENT.fullmatch(tok):
                 i += 1
                 continue
             path, end = path_prefix(tokens, i)
-            # Ignore syntactic keywords, parameter names and unresolved
-            # generic/prelude identifiers; resolve explicit lexical bindings.
+            previous = tokens[i - 1] if i else None
+            following = tokens[end] if end < len(tokens) else None
+            # Declaration names, labels/parameters/field names, local
+            # generic binders and method selectors are not type references.
+            if (previous in ("fn", "struct", "enum", "trait", "type", "const", "static", "mod", ".")
+                    or following == ":" or path[0] in generics):
+                i = end
+                continue
+            if member_name is not None and not skipped_member and path == (member_name,):
+                skipped_member = True
+                i = end
+                continue
             if path[0] in ("crate", "self", "super") and len(path) == 1:
                 i = end
                 continue
@@ -766,7 +802,7 @@ class Inventory:
                 label = "::".join(path)
                 resolved = ("crate::" if kind != "external" else "") + "::".join(target + suffix)
                 bindings[label] = resolved
-                if kind == "item":
+                if kind == "item" and self.item(target).kind in ("struct", "enum", "trait", "type", "const", "static"):
                     references.add(target)
             i = end
         return bindings, references
@@ -826,9 +862,9 @@ class Inventory:
                 return "reachable_trait_implementation"
             return "experimental_pre_1_core"
 
-        def add(key, kind, path, tokens, decorations, module, origin, details=None, reexport=None):
+        def add(key, kind, path, tokens, decorations, module, origin, details=None, reexport=None, inherited=(), member_name=None):
             details = details or {}
-            bindings, references = self.bindings(module, tokens)
+            bindings, references = self.bindings(module, tokens, inherited, member_name)
             for reference in references:
                 if reference not in exported_origins:
                     if len(pending) >= MAX_TOKENS:
@@ -883,7 +919,8 @@ class Inventory:
             for member in item.members:
                 member_path = prefix + ("." if member.kind == "field" else "::") + member.name
                 add(member_path + "|" + member.kind, member.kind, member_path, member.tokens,
-                    member.attrs, item.module, origin, member.details)
+                    member.attrs, item.module, origin, member.details,
+                    inherited=generic_names(item.tokens), member_name=member.name if member.kind == "variant" else None)
             for impl, target, trait in impls:
                 if target[0] == "item" and target[1] == origin:
                     add_impl(impl, target, trait, prefix, origin)
@@ -955,7 +992,7 @@ def parse_json(raw):
 
 def validate_manifest(value):
     if (not isinstance(value, dict) or set(value) != {"schema_version", "baseline_revision", "scope", "toolchain", "entries"}
-            or value["schema_version"] != SCHEMA or value["baseline_revision"] != BASELINE
+            or type(value["schema_version"]) is not int or value["schema_version"] != SCHEMA or value["baseline_revision"] != BASELINE
             or value["scope"] != "experimental root Fang source declarations; independent optional packages excluded"):
         fail("unsupported manifest schema, baseline or scope")
     toolchain = value["toolchain"]
@@ -1061,6 +1098,7 @@ def require_intention(reader, old, new, changes):
     expected = {"schema_version", "base_manifest_sha256", "candidate_manifest_sha256", "issue", "reason", "classification"}
     required_class = "potentially_breaking" if any(c["classification"] == "potentially_breaking" for c in changes) else "additive"
     if (not isinstance(record, dict) or set(record) != expected or record["schema_version"] != SCHEMA
+            or type(record["schema_version"]) is not int
             or record["base_manifest_sha256"] != manifest_digest(old)
             or record["candidate_manifest_sha256"] != manifest_digest(new)
             or type(record["issue"]) is not int or not 1 <= record["issue"] <= 1_000_000_000
@@ -1116,7 +1154,8 @@ def compare_readers(base, head):
 def readable(base, head, changes, intention, errors):
     def safe(value):
         return "".join("&#" + str(ord(char)) + ";" if char in "|[]*_!#" + chr(96)
-                       else html.escape(char) for char in str(value).replace("\n", " "))
+                       else html.escape(char) for char in "".join(" " if unicodedata.category(c).startswith("C") else c
+                                                               for c in str(value)))
     lines = ["# Fang experimental API declaration comparison", "",
              "Exact base: " + safe(base), "Exact candidate: " + safe(head), "",
              "Source-only conservative comparison; not 1.0 support, semantic compatibility or proof.", "",
@@ -1181,15 +1220,23 @@ def main():
         head = GitReader(args.repository, args.head)
         md, ok = report_check(base, head, args.output)
     except (InventoryError, OSError, UnicodeError, ValueError) as error:
-        print("API inventory unavailable: " + str(error), file=sys.stderr)
-        return 1
+        message = str(error) if isinstance(error, InventoryError) else "required inventory input or output unavailable"
+        try:
+            args.output.mkdir(parents=True, exist_ok=True)
+            md = readable(base_sha, args.head, [], None, [message])
+            (args.output / "review.md").write_text(md)
+            (args.output / "changes.json").write_text(encoded({"status": "unsupported_or_invalid", "errors": [message]}))
+        except OSError:
+            print("API inventory failed; review artifact unavailable", file=sys.stderr)
+            return 1
+        ok = False
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         # Report is bounded by the manifest size, but the Actions summary is
         # smaller; always retain full changes.json/review.md as an artifact.
         with open(summary, "a", encoding="utf-8") as file:
             file.write(md[:128_000])
-    print(md[:128_000])
+    print("API declaration check verified" if ok else "API declaration check failed; inspect structured review artifact")
     return 0 if ok else 1
 
 

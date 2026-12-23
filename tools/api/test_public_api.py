@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -91,6 +92,31 @@ class PublicApiTests(unittest.TestCase):
         self.assertEqual(m["fang::testing::probe|fn"]["scope"], "experimental_testing")
         self.assertEqual(m["fang::BufferedHttpTransport|trait"]["scope"], "experimental_transport")
         self.assertTrue(any(k.startswith("trait_impl::fang::BufferedHttpTransport for std::net::TcpStream") for k in m))
+
+    def test_labels_method_names_and_generic_shadowing_do_not_reach_private_items(self):
+        source = """
+        mod hidden;
+        use crate::hidden::Same as T;
+        fn target() {}
+        fn not_found() {}
+        pub struct A { pub not_found: u8 }
+        impl A {
+            pub fn target(&self, not_found: u8) {}
+            pub fn generic<T>(&self, target: T) -> T { target }
+        }
+        pub struct Generic<T> { pub value: T }
+        """
+        extras = {"src/hidden.rt": "pub struct Same { pub value: u8 }"}
+        m = self.manifest(source, extras)["entries"]
+        self.assertFalse(any(key.startswith("reachable::") for key in m))
+        method = next(row for key, row in m.items() if "fang::A::generic|method" in key)
+        self.assertNotIn("T", method["bindings"])
+        self.assertNotIn("target", method["bindings"])
+        self.assertNotIn("not_found", m["fang::A.not_found|field"]["bindings"])
+        self.assertNotIn("T", m["fang::Generic.value|field"]["bindings"])
+        m = self.manifest(source + "pub fn actual() -> T { panic!(\"no\") }", extras)["entries"]
+        self.assertIn("reachable::crate::hidden::Same|struct", m)
+        self.assertEqual(m["fang::actual|fn"]["bindings"]["T"], "crate::hidden::Same")
 
     def test_explicit_import_binding_change_and_reexport_change(self):
         root1 = "mod a;\nmod b;\nuse crate::a::Data;\npub fn get() -> Data { panic!(\"no\") }\npub use crate::a::Data as Public;"
@@ -199,6 +225,80 @@ class PublicApiTests(unittest.TestCase):
             self.assertNotIn("No normalized declaration changes", md)
             self.assertEqual(json.loads((output / "changes.json").read_text())["status"],
                              "unsupported_or_invalid")
+
+
+    def test_git_reader_exact_regular_blobs_and_candidate_worktree_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL, text=True).strip()
+            def write(path, content):
+                target = repo / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+            git("init", "-q")
+            git("config", "user.name", "API fixture")
+            git("config", "user.email", "api-fixture@example.invalid")
+            reader = MemoryReader("pub fn f() -> u8 { 1 }")
+            for path, content in reader.data.items():
+                write(path, content)
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            write("src/lib.rt", "pub fn f() -> u16 { 1 }")
+            git("add", "src/lib.rt")
+            git("commit", "-qm", "candidate")
+            head = git("rev-parse", "HEAD")
+            # Deliberately change the working copy after committing.
+            write("src/lib.rt", "pub fn fake() {}")
+            old = api.generate(api.GitReader(repo, base))
+            new = api.generate(api.GitReader(repo, head))
+            self.assertIn("fang::f|fn", new["entries"])
+            self.assertNotIn("fang::fake|fn", new["entries"])
+            self.assertEqual(api.difference(old, new)[0]["classification"], "potentially_breaking")
+            with self.assertRaises(api.InventoryError):
+                api.GitReader(repo, head[:12])
+
+            # Real Git tree modes, not a mock Reader: reject symlinks and
+            # gitlinks without dereferencing their target or opening a checkout.
+            git("restore", "src/lib.rt")
+            (repo / "src/link.rt").symlink_to("lib.rt")
+            git("add", "src/link.rt")
+            git("commit", "-qm", "symlink")
+            with self.assertRaisesRegex(api.InventoryError, "nonregular"):
+                api.GitReader(repo, git("rev-parse", "HEAD"))
+            git("rm", "-q", "src/link.rt")
+            git("update-index", "--add", "--cacheinfo", "160000," + base + ",src/link.rt")
+            git("commit", "-qm", "gitlink")
+            with self.assertRaisesRegex(api.InventoryError, "nonregular"):
+                api.GitReader(repo, git("rev-parse", "HEAD"))
+            git("update-index", "--force-remove", "src/link.rt")
+            write("src/orphan.rt", "pub fn orphan() {}")
+            git("add", "src/orphan.rt")
+            git("commit", "-qm", "orphan")
+            with self.assertRaisesRegex(api.InventoryError, "undeclared"):
+                api.generate(api.GitReader(repo, git("rev-parse", "HEAD")))
+            git("rm", "-q", "src/orphan.rt")
+            write("src/bad name.rt", "pub fn bad() {}")
+            git("add", "src/bad name.rt")
+            git("commit", "-qm", "bad path")
+            with self.assertRaisesRegex(api.InventoryError, "unsupported tracked path"):
+                api.GitReader(repo, git("rev-parse", "HEAD"))
+            git("rm", "-q", "src/bad name.rt")
+            write("src/lib.rt", " " * (api.MAX_FILE + 1))
+            git("add", "src/lib.rt")
+            git("commit", "-qm", "oversize")
+            with self.assertRaisesRegex(api.InventoryError, "exceeds byte bound"):
+                api.generate(api.GitReader(repo, git("rev-parse", "HEAD")))
+
+    def test_pin_mismatch_and_strict_schema_type(self):
+        reader = MemoryReader("pub fn f() {}")
+        m = api.generate(reader)
+        with self.assertRaises(api.InventoryError):
+            api.validate_manifest(dict(m, schema_version=True))
+        reader.data[api.PIN_CHECKS[1]] = reader.data[api.PIN_FILE].replace("b" * 40, "c" * 40)
+        with self.assertRaisesRegex(api.InventoryError, "inconsistent pinned"):
+            api.generate(reader)
 
 
 if __name__ == "__main__":
