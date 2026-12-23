@@ -46,6 +46,13 @@ static WRITING: AtomicBool = AtomicBool::new(false);
 static BUSY_DROPS: AtomicUsize = AtomicUsize::new(0);
 static COUNT_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static ACTIVE_TRACE_RATE: AtomicUsize = AtomicUsize::new(TRACE_RATE);
+static DEFERRED_PUBLICATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Called under the slot lock, after the parked connection has been assigned.
+/// Saturation never reuses a count; the fixture rejects any unexpected total.
+pub(super) fn note_deferred_publication() {
+    let _ = DEFERRED_PUBLICATIONS.fetch_update(Ordering::Release, Ordering::Relaxed, |count| count.checked_add(1));
+}
 
 pub fn initialize_core_trace() { initialize_trace(TRACE_RATE); }
 

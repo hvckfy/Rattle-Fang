@@ -181,7 +181,8 @@ DEFERRED_LIFECYCLE = {
         "                wait.set_completion(crate::profile_meter::Completion::Terminal);\n"
         "                pending.profile_wait = Some(wait);\n"
         "            }\n"
-        "            slot.parked = Some(lease.connection);",
+        "            slot.parked = Some(lease.connection);\n"
+        "            crate::profile_meter::note_deferred_publication();",
     "        let Some(pending) = lease.connection.deferred.take() else { return self.release(lease); };":
         "        let Some(mut pending) = lease.connection.deferred.take() else { return self.release(lease); };\n"
         "        if let Some(mut wait) = pending.profile_wait.take() {\n"
@@ -342,7 +343,7 @@ fn print_meter(name: &str, meter: &Meter) {
         v.measured, v.missing_clock, v.total_ns, v.max_ns, v.observed_bytes);
 }
 
-pub fn profile_deferred_publications() -> usize { DEFERRED_WAIT.totals().calls }
+pub fn profile_deferred_publications() -> usize { DEFERRED_PUBLICATIONS.load(Ordering::Acquire) }
 
 pub fn print_core_profile() {
 """

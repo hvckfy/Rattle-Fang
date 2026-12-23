@@ -262,6 +262,7 @@ class ProfileTests(unittest.TestCase):
         publish = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "slot.parked" in old)
         self.assertLess(publish.index("arm_cancel"), publish.index("DEFERRED_WAIT"))
         self.assertLess(publish.index("Completion::Terminal"), publish.index("slot.parked"))
+        self.assertLess(publish.index("slot.parked"), publish.index("note_deferred_publication"))
         resume = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "deferred.take()" in old)
         self.assertLess(resume.index("Completion::Resumed"), resume.index("drop(wait)"))
         terminal = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "remove_wait" in old)

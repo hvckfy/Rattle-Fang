@@ -539,6 +539,8 @@ def run_deferred_lifecycle(binary, directory, placement_name, placement):
                     with conn.makefile("rb") as reader:
                         read_fixture_response(reader, b"defer")
                         read_fixture_response(reader, b"fast")
+                        if reader.read(1) != b"":
+                            raise RuntimeError("unexpected data after the terminal pipelined response")
             # These timers are deliberately much longer than the bounded fixture.
             # The callback panics if invoked. Keep the peers open until stop.
             for _ in range(CANCELLED_DEFERRED):
