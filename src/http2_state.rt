@@ -249,6 +249,8 @@ impl Connection {
 
     pub(super) fn peer_table(&self) -> u32 { self.peer_table }
 
+    pub(super) fn settings_ready(&self) -> bool { self.peer_settings && !self.local_settings_pending }
+
     /// The initial frame following the client preface must be a non-ACK
     /// SETTINGS. The transport must apply it before accepting other frames.
     pub(super) fn require_first(&self, kind: crate::http2_frame::Kind) -> Result<(), Error> {

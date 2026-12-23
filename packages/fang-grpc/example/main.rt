@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+use fang_grpc::{decode_unary, encode_unary, timeout_ns, valid_method_path, Metadata, Status, StatusTrailers};
+use fang_protobuf::{Reader, Writer};
+
+fn main() {
+    // This is a byte-only example. There is no HTTP transport in this package.
+    let path = "/demo.Greeter/Greet";
+    assert!(valid_method_path(path));
+    let mut metadata = Metadata::new(1024);
+    assert!(metadata.add("trace-bin", b"AAE").unwrap());
+    assert_eq!(timeout_ns(Some("10m"), 20_000_000).unwrap(), 10_000_000);
+
+    let mut request = Writer::new();
+    request.uint32(1, 42).unwrap();
+    let framed = encode_unary(&request.finish()).unwrap();
+    let mut reader = Reader::new(decode_unary(&framed, None).unwrap()).unwrap();
+    assert_eq!(reader.next().unwrap().unwrap().uint32().unwrap(), 42);
+    assert!(reader.next().unwrap().is_none());
+
+    let trailers = StatusTrailers::new(Status::Ok);
+    assert_eq!(trailers.status(), "0");
+    assert_eq!(trailers.message(), None);
+}
