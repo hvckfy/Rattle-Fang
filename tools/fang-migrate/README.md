@@ -31,3 +31,5 @@ The tool reconstructs a digest for each row as PostgreSQL's native SHA-256 over 
 ## Verification
 
 The [production policy](src/policy.rt) specifies the exact accepted next ordinal and the identifier length bound. It is not a proof of transaction isolation, SQL semantics, SHA-256, full parsing, or the database. The [fixture](tests/postgres.rt) and [hosted workflow](../../.github/workflows/fang-migrate.yml) run against isolated, digest-pinned PostgreSQL 17.6 and test repeat apply, read-only plan, history drift, contention and real DDL rollback; a separate database exercises the executable and independently compares its stored checksum. No new digest library, database extension or Fang dependency is needed.
+
+The [hosted job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51352334307/job/158650920201) passed at `f720688cb61404c10491d5217ab48535d9b3fdd3` with the tightened explicit read-committed writer isolation. The fixture starts from a repeatable-read session default.
