@@ -4,6 +4,7 @@
 //! or a close arrive, the shared readiness set reports it to one worker.
 
 use crate::body_budget::BodyBudget;
+use crate::metrics::MetricsState;
 use crate::readiness::{self, Readiness, BELL, ENDED_TOKEN};
 use crate::server::ServerConfig;
 use crate::worker_policy::Demand;
@@ -119,6 +120,7 @@ pub(super) struct Pool<'a> {
     /// A worker could not wait for readiness.
     failure: Mutex<Option<io::Error>>,
     service: Service<'a>,
+    metrics: Option<&'a MetricsState>,
     config: &'a ServerConfig,
     budget: Option<BodyBudget>,
     stop: &'a AtomicBool,
@@ -137,6 +139,7 @@ impl<'a> Pool<'a> {
             slots.push(Mutex::new(Slot { turn: 0, missed: false, parked: None }));
             free.push(index);
         }
+        let metrics = service.metrics();
         Ok(Self {
             readiness: Readiness::new()?,
             watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
@@ -148,6 +151,7 @@ impl<'a> Pool<'a> {
             room: Mutex::new(Room { upgrades: 0, deferred: 0, free, lingering: VecDeque::new() }),
             failure: Mutex::new(None),
             service,
+            metrics,
             config,
             budget: config.request_body_budget.map(BodyBudget::new),
             stop,
@@ -285,6 +289,7 @@ impl<'a> Pool<'a> {
             Ok(Some(token)) => {
                 let claimed = self.claim(token);
                 if let Some(lease) = claimed {
+                    let _busy = self.metrics.map(|metrics| metrics.busy());
                     if lease.connection.deferred.is_some() {
                         if token & DEFERRED_TOKEN != 0 { self.resume_deferred(lease, input); }
                         else { self.release(lease); }
@@ -352,7 +357,10 @@ impl<'a> Pool<'a> {
     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
     pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
         let taken = self.take_slot();
-        let Some((index, evicted)) = taken else { return };
+        let Some((index, evicted)) = taken else {
+            if let Some(metrics) = self.metrics { metrics.refuse(); }
+            return;
+        };
         // Closing with unread bytes would reset the response.
         if let Some(mut linger) = evicted { let _ = linger.discard(); }
         let turn = self.slots[index].lock().unwrap().turn;
@@ -368,6 +376,7 @@ impl<'a> Pool<'a> {
     fn take_slot(&self) -> Option<(usize, Option<Linger>)> {
         let mut room = self.room.lock().unwrap();
         let index = room.free.pop()?;
+        if let Some(metrics) = self.metrics { metrics.admit(); }
         let evicted = if room.lingering.len() > room.free.len() { room.lingering.pop_front() } else { None };
         Some((index, evicted))
     }
@@ -619,6 +628,10 @@ impl<'a> Pool<'a> {
         self.open.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire)
     }
 
+    pub(super) fn note_shortage(&self, descriptor: bool) {
+        if let Some(metrics) = self.metrics { metrics.shortage(descriptor); }
+    }
+
     /// Whether a connection that waited may start its request.
     fn may_start(&self) -> bool {
         if self.open.load(Ordering::Acquire) { return true; }
@@ -641,6 +654,7 @@ impl<'a> Pool<'a> {
         let mut room = self.room.lock().unwrap();
         if upgraded { room.upgrades -= 1; }
         if deferred { room.deferred -= 1; }
+        if let Some(metrics) = self.metrics { metrics.release(); }
         room.free.push(index);
     }
 
@@ -663,6 +677,7 @@ impl<'a> Pool<'a> {
         let parted = part(connection);
         self.retire(index, turn);
         let mut room = self.room.lock().unwrap();
+        if let Some(metrics) = self.metrics { metrics.release(); }
         room.free.push(index);
         let Some(linger) = parted else { return };
         if !self.closed.load(Ordering::Acquire) {
@@ -731,6 +746,9 @@ impl<'a> Pool<'a> {
                 self.release(Lease { index, turn, connection });
                 continue;
             }
+            // Ordinary parked slots leave the closed pool directly rather
+            // than via release/finish. Count each removed slot exactly once.
+            if let Some(metrics) = self.metrics { metrics.release(); }
             if !self.lingers(&connection) { continue; }
             if let Some(linger) = part(connection) { lingering.push_back(linger); }
         }
@@ -1404,4 +1422,71 @@ fn adaptive_retires_only_uncalled_resting_workers() {
         for worker in workers { worker.join().unwrap(); }
         joined.store(true, Ordering::Release);
     });
+}
+
+#[test]
+fn metrics_count_slot_lifecycle_refusals_busy_and_linger() {
+    use crate::{App, MetricRoute, Response};
+    use crate::server::{assert_unanswered, requested};
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let mut app = App::new();
+    let metrics = app.enable_metrics();
+    assert!(metrics.snapshot().is_none());
+    let captured = metrics.clone();
+    app.get(b"/", move |_, _| {
+        let s = captured.snapshot().unwrap();
+        assert_eq!(s.active_connections, 1);
+        assert_eq!(s.busy_workers, 1);
+        Response::text("ok")
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 1).unwrap();
+    let (mut client, stream) = requested(&listener);
+    pool.admit(stream, None, Instant::now());
+    assert_eq!(metrics.snapshot().unwrap().active_connections, 1);
+    let (mut refused, stream) = requested(&listener);
+    pool.admit(stream, None, Instant::now());
+    assert_unanswered(&mut refused);
+    assert_eq!(metrics.snapshot().unwrap().refused_connections, 1);
+    assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+    let s = metrics.snapshot().unwrap();
+    assert_eq!(s.active_connections, 0);
+    assert_eq!(s.busy_workers, 0);
+    assert!(matches!(&s.routes[0].route, MetricRoute::Matched { .. }));
+    assert_eq!(s.routes[0].status_classes[2], 1);
+    // Expiry closes an admitted but unserved slot.
+    let (mut expired, stream) = requested(&listener);
+    let start = Instant::now();
+    pool.admit(stream, None, start);
+    pool.sweep(start.checked_add(config.read_timeout).unwrap()).unwrap();
+    assert_unanswered(&mut expired);
+    assert_eq!(metrics.snapshot().unwrap().active_connections, 0);
+    // Close directly removes ordinary parked connections.
+    let (mut parked, stream) = requested(&listener);
+    pool.admit(stream, None, Instant::now());
+    pool.close();
+    assert_unanswered(&mut parked);
+    assert_eq!(metrics.snapshot().unwrap().active_connections, 0);
+    assert_eq!(metrics.snapshot().unwrap().busy_workers, 0);
+
+    // Answered keep-alive expiry frees its slot while kernel-tail linger
+    // remains in the pool. Reusing the same router aggregates listener gauges.
+    let mut builder = crate::RouterBuilder::new(&[]);
+    let m = builder.enable_metrics();
+    let router = builder.build().unwrap();
+    let pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 3).unwrap();
+    let (_client, since) = answered(&pool, &listener);
+    assert_eq!(m.snapshot().unwrap().active_connections, 1);
+    pool.sweep(since.checked_add(config.idle_timeout + config.read_timeout).unwrap()).unwrap();
+    assert_eq!(m.snapshot().unwrap().active_connections, 0);
+    assert_eq!(m.snapshot().unwrap().busy_workers, 0);
+    pool.close();
 }

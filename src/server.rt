@@ -201,6 +201,7 @@ impl Server {
     }
 
     fn serve(self, service: Service, stop: &AtomicBool) -> io::Result<()> {
+        let metrics = service.metrics();
         let mut hinted = false;
         while !stop.load(Ordering::Acquire) {
             match self.listener.accept() {
@@ -208,6 +209,8 @@ impl Server {
                     hinted = false;
                     let start = Instant::try_now()?;
                     if stop.load(Ordering::Acquire) { break; }
+                    let _active = metrics.map(|state| state.serial_active());
+                    let _busy = metrics.map(|state| state.busy());
                     let _ = exchange_bounded(stream, Some(peer), start, &service, &self.config,
                         self.max_requests, || !stop.load(Ordering::Acquire));
                 }
@@ -215,7 +218,10 @@ impl Server {
                     wait_after_block(&mut hinted, || poll_listener(self.listener.as_raw_fd()), thread::try_sleep)?;
                 }
                 Err(error) if retry_accept(&error) => (),
-                Err(error) if is_shortage(&error) => await_resources()?,
+                Err(error) if is_shortage(&error) => {
+                    if let Some(state) = metrics { state.shortage(is_descriptor_shortage(&error)); }
+                    await_resources()?;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -409,7 +415,10 @@ fn admit_with_tick<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
                 if let Err(error) = wait_after_block(&mut hinted, || poll(), thread::try_sleep) { break Err(error); }
             }
             Err(error) if retry_accept(&error) => (),
-            Err(error) if is_shortage(&error) => if let Err(error) = await_resources() { break Err(error); },
+            Err(error) if is_shortage(&error) => {
+                pool.note_shortage(is_descriptor_shortage(&error));
+                if let Err(error) = await_resources() { break Err(error); }
+            }
             Err(error) => break Err(error),
         }
         // Constant arrivals must not postpone the deadlines of waiting connections.
@@ -438,6 +447,10 @@ pub(super) fn retry_accept(error: &io::Error) -> bool {
 /// The connection stays in the listen queue.
 pub(super) fn is_shortage(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(EMFILE | ENFILE | ENOBUFS | ENOMEM))
+}
+
+fn is_descriptor_shortage(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(EMFILE | ENFILE))
 }
 
 /// Pause before the next accept. A poll would return at once, because the
@@ -1279,4 +1292,81 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
         for mut client in pending { assert_unanswered(&mut client); }
         assert_eq!(completed.load(Ordering::Acquire), 1);
     });
+}
+
+#[test]
+fn metrics_distinguish_accept_descriptor_and_memory_shortages() {
+    let mut builder = crate::RouterBuilder::new(&[]);
+    let metrics = builder.enable_metrics();
+    let router = builder.build().unwrap();
+    let stop = AtomicBool::new(false);
+    let shortages = [EMFILE, ENFILE, ENOMEM, ENOBUFS];
+    let mut calls = 0;
+    concurrent(|| {
+        if calls < shortages.len() {
+            let code = shortages[calls];
+            calls += 1;
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        stop.store(true, Ordering::Release);
+        Err(io::ErrorKind::WouldBlock.into())
+    }, || panic!("unexpected poll"), &ServerConfig::default(), &router, &stop,
+        ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO }, 1).unwrap();
+    assert_eq!(calls, 4);
+    let s = metrics.snapshot().unwrap();
+    assert_eq!(s.descriptor_shortages, 2);
+    assert_eq!(s.memory_shortages, 2);
+    assert_eq!(s.refused_connections, 0);
+    assert_eq!(s.active_connections, 0);
+    assert_eq!(s.busy_workers, 0);
+}
+
+#[test]
+fn metrics_cover_serial_and_adaptive_active_exchange() {
+    use crate::{App, Response};
+    use std::io::{Read, Write};
+    for adaptive in [false, true] {
+        let mut app = App::new();
+        let metrics = app.enable_metrics();
+        let captured = metrics.clone();
+        app.get(b"/", move |_, _| {
+            let s = captured.snapshot().unwrap();
+            assert_eq!(s.active_connections, 1);
+            assert_eq!(s.busy_workers, 1);
+            Response::text("ok")
+        }).unwrap();
+        let router = app.into_router().unwrap();
+        let server = Server::bind("127.0.0.1:0", ServerConfig::default()).unwrap();
+        let address = server.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                let result = (|| -> io::Result<()> {
+                    let timeout = Duration::from_secs(5);
+                    let mut stream = TcpStream::connect_timeout(&address, timeout)?;
+                    stream.set_read_timeout(Some(timeout))?;
+                    stream.set_write_timeout(Some(timeout))?;
+                    stream.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+                    let mut wire = Vec::new();
+                    stream.read_to_end(&mut wire)?;
+                    assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+                    Ok(())
+                })();
+                stop.store(true, Ordering::Release);
+                result
+            });
+            let served = if adaptive {
+                server.run_adaptive(&router, &stop, AdaptiveConfig {
+                    minimum_workers: 2, maximum_workers: 4, queue_capacity: 4,
+                    quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO,
+                })
+            } else { server.run_with_router(&router, &stop) };
+            client.join().unwrap().unwrap();
+            served.unwrap();
+        });
+        let s = metrics.snapshot().unwrap();
+        assert_eq!(s.active_connections, 0);
+        assert_eq!(s.busy_workers, 0);
+        assert_eq!(s.routes[0].status_classes[2], 1);
+    }
 }

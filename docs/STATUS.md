@@ -6,6 +6,8 @@ Fang is experimental, with a proof-enabled bounded HTTP/1 implementation on pinn
 
 The opt-in [structured dispatch log sink](DESIGN.md#structured-dispatch-logging) exposes only registered route labels, response draft status/kind and monotonic dispatch time to an inline caller-owned sink. No default observation allocation, formatting, clock read or I/O; no wire-completion, transport lifecycle or asynchronous writer guarantee. Exact hosted consumer/overhead evidence is required before merge.
 
+Optional [bounded metrics](METRICS.md) use the same dispatch observation point and aggregate ordinary compiled HTTP/1 listener admitted/refused slots, busy leases and accept shortages; fixed setup labels and counters, no exporter/dependency. Exact native/consumer and overhead evidence is required before merge; no wire-completion or all-protocol lifecycle claim.
+
 ### Release and installation
 
 - [Fang v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) is published at `d12737fd7f55afa8113f3f9aee2f41bcd21e346a`, with a source archive and SHA-256 manifest. The [publication run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51128261655) completed package, reproduce and publish. The [independent reproduction](https://github.com/hvckfy/Rattle-Fang/actions/runs/51137249412) verified both published assets; its publish job was intentionally skipped. FANG-010 and #120 are complete.

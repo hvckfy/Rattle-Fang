@@ -1,0 +1,200 @@
+//! Optional bounded dispatch and HTTP/1 listener metrics. No exporter or I/O.
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+/// Enabled metrics reject larger registered route tables at setup.
+pub const MAX_METRIC_ROUTES: usize = 256;
+pub const MAX_METRIC_METHOD_BYTES: usize = 64;
+pub const MAX_METRIC_PATTERN_BYTES: usize = 1024;
+/// Finite inclusive nanosecond bounds; the ninth bucket is +Inf.
+/// Buckets are disjoint, not cumulative. Missing clock observations are separate.
+pub const METRIC_DURATION_BOUNDS_NS: [u64; 8] = [100_000, 1_000_000, 5_000_000, 10_000_000,
+    50_000_000, 100_000_000, 500_000_000, 1_000_000_000];
+
+/// Immutable registered route labels or fixed low-cardinality categories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetricRoute {
+    Matched { method: Vec<u8>, pattern: Vec<u8> },
+    NotFound,
+    MethodNotAllowed,
+    CorsPreflight,
+    InvalidUpgrade,
+}
+
+/// A single route's independently sampled counters.
+pub struct RouteMetrics {
+    pub route: MetricRoute,
+    /// Indices: unknown (outside 100..599 or unavailable), 1xx, 2xx, 3xx, 4xx, 5xx.
+    pub status_classes: [u64; 6],
+    /// Disjoint buckets in METRIC_DURATION_BOUNDS_NS order, then +Inf.
+    pub duration_buckets: [u64; 9],
+    pub duration_sum_ns: u64,
+    pub missing_clock: u64,
+}
+
+/// Independent counters: the fields are not an atomic globally coherent snapshot.
+pub struct MetricsSnapshot {
+    pub routes: Vec<RouteMetrics>,
+    /// Admitted HTTP/1 connection slots, including parked/upgraded/deferred slots
+    /// but excluding answered kernel-tail linger. Serial listeners include the
+    /// active exchange, including its synchronous close.
+    pub active_connections: usize,
+    /// Workers holding a claimed connection lease; serial active exchange is
+    /// counted as one. Not a CPU utilization measurement.
+    pub busy_workers: usize,
+    /// Accepted sockets refused because the concurrent slot budget is full.
+    pub refused_connections: u64,
+    /// Accept attempts that hit EMFILE or ENFILE and back off.
+    pub descriptor_shortages: u64,
+    /// Accept attempts that hit ENOBUFS or ENOMEM and back off.
+    pub memory_shortages: u64,
+}
+
+/// Cloneable, read-only observation handle. No metrics before successful router
+/// build; the final router's immutable route inventory is installed once.
+#[derive(Clone)]
+pub struct MetricsHandle {
+    state: Arc<Mutex<Option<Arc<MetricsState>>>>,
+}
+impl MetricsHandle {
+    pub(super) fn new() -> Self { Self { state: Arc::new(Mutex::new(None)) } }
+    pub(super) fn install(&self, state: Arc<MetricsState>) {
+        *self.state.lock().unwrap() = Some(state);
+    }
+    /// Snapshot may allocate and synchronize on the calling thread only.
+    pub fn snapshot(&self) -> Option<MetricsSnapshot> {
+        let state = self.state.lock().unwrap().as_ref()?.clone();
+        Some(state.snapshot())
+    }
+}
+
+struct Counter {
+    value: AtomicU64,
+    saturated: AtomicBool,
+}
+impl Counter {
+    fn new() -> Counter { Counter { value: AtomicU64::new(0), saturated: AtomicBool::new(false) } }
+    // A single atomic RMW, no spin retry. Normal-range quiescent values are
+    // exact; a theoretical overflow publishes a permanent saturation marker.
+    fn add(&self, n: u64) {
+        if self.saturated.load(Ordering::Acquire) { return; }
+        let old = self.value.fetch_add(n, Ordering::AcqRel);
+        if n > u64::MAX - old { self.saturated.store(true, Ordering::Release); }
+    }
+    fn get(&self) -> u64 {
+        let n = self.value.load(Ordering::Acquire);
+        if self.saturated.load(Ordering::Acquire) { u64::MAX } else { n }
+    }
+}
+
+struct Row {
+    label: MetricRoute,
+    status: [Counter; 6],
+    buckets: [Counter; 9],
+    sum: Counter,
+    missing: Counter,
+}
+impl Row {
+    fn new(label: MetricRoute) -> Row {
+        Row { label,
+            status: [Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new()],
+            buckets: [Counter::new(), Counter::new(), Counter::new(), Counter::new(), Counter::new(),
+                Counter::new(), Counter::new(), Counter::new(), Counter::new()],
+            sum: Counter::new(), missing: Counter::new() }
+    }
+    fn record(&self, status: Option<u16>, elapsed: Option<Duration>) {
+        let index = match status {
+            Some(s) if s >= 100 && s < 600 => (s / 100) as usize,
+            _ => 0,
+        };
+        self.status[index].add(1);
+        if let Some(duration) = elapsed {
+            let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
+            let index = METRIC_DURATION_BOUNDS_NS.iter().position(|bound| ns <= *bound).unwrap_or(8);
+            self.buckets[index].add(1);
+            self.sum.add(ns);
+        } else { self.missing.add(1); }
+    }
+    fn snapshot(&self) -> RouteMetrics {
+        let mut status_classes = [0; 6];
+        let mut duration_buckets = [0; 9];
+        for i in 0..6 { status_classes[i] = self.status[i].get(); }
+        for i in 0..9 { duration_buckets[i] = self.buckets[i].get(); }
+        RouteMetrics { route: self.label.clone(), status_classes, duration_buckets,
+            duration_sum_ns: self.sum.get(), missing_clock: self.missing.get() }
+    }
+}
+
+pub(super) struct MetricsState {
+    rows: Vec<Row>,
+    active: AtomicUsize,
+    busy: AtomicUsize,
+    refused: Counter,
+    descriptor: Counter,
+    memory: Counter,
+}
+impl MetricsState {
+    /// Input labels follow immutable compiled routing order. Sentinel rows are
+    /// appended in the same fixed order used by router observation.
+    pub(super) fn new(labels: Vec<MetricRoute>) -> Self {
+        let mut rows = Vec::with_capacity(labels.len() + 4);
+        for label in labels { rows.push(Row::new(label)); }
+        for label in [MetricRoute::NotFound, MetricRoute::MethodNotAllowed, MetricRoute::CorsPreflight, MetricRoute::InvalidUpgrade] {
+            rows.push(Row::new(label));
+        }
+        Self { rows, active: AtomicUsize::new(0), busy: AtomicUsize::new(0),
+            refused: Counter::new(), descriptor: Counter::new(), memory: Counter::new() }
+    }
+    pub(super) fn record(&self, index: usize, status: Option<u16>, elapsed: Option<Duration>) {
+        if let Some(row) = self.rows.get(index) { row.record(status, elapsed); }
+    }
+    pub(super) fn admit(&self) { self.active.fetch_add(1, Ordering::AcqRel); }
+    pub(super) fn release(&self) { self.active.fetch_sub(1, Ordering::AcqRel); }
+    pub(super) fn refuse(&self) { self.refused.add(1); }
+    pub(super) fn shortage(&self, descriptor: bool) {
+        if descriptor { self.descriptor.add(1); } else { self.memory.add(1); }
+    }
+    pub(super) fn serial_active(&self) -> GaugeGuard<'_> { GaugeGuard::enter(&self.active) }
+    pub(super) fn busy(&self) -> GaugeGuard<'_> { GaugeGuard::enter(&self.busy) }
+    fn snapshot(&self) -> MetricsSnapshot {
+        let mut routes = Vec::with_capacity(self.rows.len());
+        for row in &self.rows { routes.push(row.snapshot()); }
+        MetricsSnapshot { routes, active_connections: self.active.load(Ordering::Acquire),
+            busy_workers: self.busy.load(Ordering::Acquire), refused_connections: self.refused.get(),
+            descriptor_shortages: self.descriptor.get(), memory_shortages: self.memory.get() }
+    }
+}
+/// A claimed worker/serial exchange, released on every normal return.
+pub(super) struct GaugeGuard<'a> { gauge: &'a AtomicUsize }
+impl<'a> GaugeGuard<'a> {
+    fn enter(gauge: &'a AtomicUsize) -> Self {
+        gauge.fetch_add(1, Ordering::AcqRel);
+        Self { gauge }
+    }
+}
+impl Drop for GaugeGuard<'_> {
+    fn drop(&mut self) { self.gauge.fetch_sub(1, Ordering::AcqRel); }
+}
+
+#[test]
+fn buckets_status_missing_and_saturation_are_disjoint() {
+    let row = Row::new(MetricRoute::NotFound);
+    row.record(Some(99), None);
+    row.record(Some(101), Some(Duration::from_nanos(100_000)));
+    row.record(Some(200), Some(Duration::from_nanos(100_001)));
+    row.record(Some(302), Some(Duration::from_millis(5)));
+    row.record(Some(404), Some(Duration::from_millis(100)));
+    row.record(Some(503), Some(Duration::from_secs(2)));
+    row.record(Some(600), None);
+    let s = row.snapshot();
+    assert_eq!(s.status_classes, [2, 1, 1, 1, 1, 1]);
+    assert_eq!(s.duration_buckets, [1, 1, 1, 0, 0, 1, 0, 0, 1]);
+    assert_eq!(s.duration_sum_ns, 2_105_200_001);
+    assert_eq!(s.missing_clock, 2);
+    row.sum.value.store(u64::MAX - 1, Ordering::Release);
+    row.sum.add(2);
+    assert_eq!(row.sum.get(), u64::MAX);
+    row.sum.add(1);
+    assert_eq!(row.sum.get(), u64::MAX);
+}

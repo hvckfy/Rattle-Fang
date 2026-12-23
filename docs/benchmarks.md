@@ -583,6 +583,10 @@ The [dedicated request-log diagnostic](../.github/workflows/request-log-diagnost
 
 The retained raw samples record throughput, nearest-rank P95/P99, server CPU time per successful request, and peak RSS. The comparison pairs each arm with the same repetition; it does not claim that enabling observation is free or that a synchronous storage sink has bounded latency. The ordinary base/head regression matrix independently checks the default disabled path. No queued writer comparison is included; #138 tracks it. Exact observed outcomes must be recorded before merging.
 
+## Bounded metrics overhead
+
+The [metrics diagnostic](../.github/workflows/metrics-diagnostic.yml) uses one proof-enabled O3 native server executable, canonical Go request generator and existing measurement helpers, alternating disabled/enabled metrics arms per plaintext/JSON, keep-alive/new-TCP and 16/64/256-client cell, four repetitions and 16,384 successful measured requests per sample. No logger or exporter is enabled: this measures native status/duration and HTTP/1 listener counters, not a scrape handler. Only the enabled arm allocates its observation state. It verifies exact event count including readiness/warmup, no missing clocks/shortages/refusals and zero active/busy gauges after shutdown. Retained raw samples report RPS, P95/P99, server CPU time per successful request and peak RSS. The ordinary paired base/head regression gate independently checks the disabled path. Exact evidence is required before merge; no hard real-time or generic exporter claim.
+
 ## Reproduce on hosted Linux
 
 The workflow runs the routine matrix on `master` pushes that match its path filter. Pull requests follow the [benchmark policy](#when-to-run-benchmarks). To rerun both modes at all five client counts on an authorized branch with the workflow available, dispatch:

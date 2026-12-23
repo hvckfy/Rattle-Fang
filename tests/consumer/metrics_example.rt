@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+// Demonstration only: bind to loopback; protect diagnostic routes in real apps.
+use fang::{App, ApplicationError, ConcurrentConfig, Cors, MetricRoute, MetricsSnapshot, Request, RequestValues,
+    Response, Server, ServerConfig, Status, METRIC_DURATION_BOUNDS_NS};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+fn early(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    if req.path() == b"/early" { Ok(Some(Response::new(Status::Accepted, Vec::new()).ok_or(ApplicationError::Internal)?)) }
+    else { Ok(None) }
+}
+
+fn do_requests(address: SocketAddr) -> io::Result<()> {
+    let requests: &[(&[u8], &[u8])] = &[
+        (b"GET /items/private-id?secret=private-query HTTP/1.1\r\nHost:x\r\nAuthorization: Bearer private-token\r\nConnection: close\r\n\r\n", b"HTTP/1.1 200 OK\r\n"),
+        (b"GET /early?secret=private-query HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"HTTP/1.1 202 Accepted\r\n"),
+        (b"GET /fail HTTP/1.1\r\nHost:x\r\nX-Private: private-header\r\nConnection: close\r\n\r\n", b"HTTP/1.1 500 Internal Server Error\r\n"),
+        (b"GET /private-miss?private-query HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"HTTP/1.1 404 Not Found\r\n"),
+        (b"PRIVATE /items/private-id HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"HTTP/1.1 405 Method Not Allowed\r\n"),
+        (b"OPTIONS /items/private-id HTTP/1.1\r\nHost:x\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: GET\r\nConnection: close\r\n\r\n", b"HTTP/1.1 204 No Content\r\n"),
+        (b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n"),
+    ];
+    let timeout = Duration::from_secs(5);
+    for &(request, status) in requests {
+        let mut client = TcpStream::connect_timeout(&address, timeout)?;
+        client.set_read_timeout(Some(timeout))?;
+        client.set_write_timeout(Some(timeout))?;
+        client.write_all(request)?;
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire)?;
+        assert!(wire.starts_with(status));
+    }
+    Ok(())
+}
+
+
+// Reversible ASCII label encoding for registered bytes. Percent, quote, backslash
+// and nonprintable/non-ASCII bytes are encoded as %XX (slash stays literal).
+fn label(bytes: &[u8]) -> String {
+    let mut result = String::new();
+    let hex = b"0123456789ABCDEF";
+    for b in bytes {
+        let v = *b;
+        if v >= 32 && v < 127 && v != b'%' && v != b'"' && v != b'\\' {
+            result.push(v as char);
+        } else {
+            result.push('%');
+            result.push(hex[(v >> 4) as usize] as char);
+            result.push(hex[(v & 15) as usize] as char);
+        }
+    }
+    result
+}
+
+fn render(s: &MetricsSnapshot) -> String {
+    let mut out = String::new();
+    out.push_str("# TYPE fang_dispatch_requests_total counter\n");
+    for row in &s.routes {
+        let (kind, method, pattern) = match &row.route {
+            MetricRoute::Matched { method, pattern } => ("matched", label(method), label(pattern)),
+            MetricRoute::NotFound => ("not_found", String::new(), String::new()),
+            MetricRoute::MethodNotAllowed => ("method_not_allowed", String::new(), String::new()),
+            MetricRoute::CorsPreflight => ("cors_preflight", String::new(), String::new()),
+            MetricRoute::InvalidUpgrade => ("invalid_upgrade", String::new(), String::new()),
+        };
+        let classes = ["unknown", "1xx", "2xx", "3xx", "4xx", "5xx"];
+        for i in 0..6 {
+            out.push_str(&format!("fang_dispatch_requests_total{{kind=\"{}\",method=\"{}\",pattern=\"{}\",status_class=\"{}\"}} {}\n",
+                kind, method, pattern, classes[i], row.status_classes[i]));
+        }
+    }
+    // The core reports disjoint counts. Convert to cumulative buckets for
+    // Prometheus. This small example uses integer nanoseconds explicitly.
+    out.push_str("# TYPE fang_dispatch_duration_nanoseconds histogram\n");
+    for row in &s.routes {
+        let (kind, method, pattern) = match &row.route {
+            MetricRoute::Matched { method, pattern } => ("matched", label(method), label(pattern)),
+            MetricRoute::NotFound => ("not_found", String::new(), String::new()),
+            MetricRoute::MethodNotAllowed => ("method_not_allowed", String::new(), String::new()),
+            MetricRoute::CorsPreflight => ("cors_preflight", String::new(), String::new()),
+            MetricRoute::InvalidUpgrade => ("invalid_upgrade", String::new(), String::new()),
+        };
+        let mut count = 0u64;
+        for i in 0..9 {
+            count = count.saturating_add(row.duration_buckets[i]);
+            let bound = if i < 8 { METRIC_DURATION_BOUNDS_NS[i].to_string() } else { "+Inf".to_string() };
+            out.push_str(&format!("fang_dispatch_duration_nanoseconds_bucket{{kind=\"{}\",method=\"{}\",pattern=\"{}\",le=\"{}\"}} {}\n",
+                kind, method, pattern, bound, count));
+        }
+        out.push_str(&format!("fang_dispatch_duration_nanoseconds_sum{{kind=\"{}\",method=\"{}\",pattern=\"{}\"}} {}\n",
+            kind, method, pattern, row.duration_sum_ns));
+        out.push_str(&format!("fang_dispatch_duration_nanoseconds_count{{kind=\"{}\",method=\"{}\",pattern=\"{}\"}} {}\n",
+            kind, method, pattern, count));
+    }
+    out.push_str("# TYPE fang_dispatch_missing_clock_total counter\n");
+    for row in &s.routes {
+        let (kind, method, pattern) = match &row.route {
+            MetricRoute::Matched { method, pattern } => ("matched", label(method), label(pattern)),
+            MetricRoute::NotFound => ("not_found", String::new(), String::new()),
+            MetricRoute::MethodNotAllowed => ("method_not_allowed", String::new(), String::new()),
+            MetricRoute::CorsPreflight => ("cors_preflight", String::new(), String::new()),
+            MetricRoute::InvalidUpgrade => ("invalid_upgrade", String::new(), String::new()),
+        };
+        out.push_str(&format!("fang_dispatch_missing_clock_total{{kind=\"{}\",method=\"{}\",pattern=\"{}\"}} {}\n",
+            kind, method, pattern, row.missing_clock));
+    }
+    out.push_str(&format!("# TYPE fang_active_connections gauge\nfang_active_connections {}\n", s.active_connections));
+    out.push_str(&format!("# TYPE fang_busy_workers gauge\nfang_busy_workers {}\n", s.busy_workers));
+    out.push_str(&format!("# TYPE fang_refused_connections_total counter\nfang_refused_connections_total {}\n", s.refused_connections));
+    out.push_str(&format!("# TYPE fang_descriptor_shortages_total counter\nfang_descriptor_shortages_total {}\n", s.descriptor_shortages));
+    out.push_str(&format!("# TYPE fang_memory_shortages_total counter\nfang_memory_shortages_total {}\n", s.memory_shortages));
+    out
+}
+
+fn scrape(address: SocketAddr) -> io::Result<()> {
+    let timeout = Duration::from_secs(5);
+    let mut client = TcpStream::connect_timeout(&address, timeout)?;
+    client.set_read_timeout(Some(timeout))?;
+    client.set_write_timeout(Some(timeout))?;
+    client.write_all(b"GET /metrics HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n")?;
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire)?;
+    assert!(wire.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let expected = b"fang_dispatch_requests_total{kind=\"matched\",method=\"GET\",pattern=\"/items/:id\",status_class=\"2xx\"} 4\n";
+    assert!(wire.windows(expected.len()).any(|x| x == expected));
+    let expected = b"fang_dispatch_requests_total{kind=\"matched\",method=\"GET\",pattern=\"/metrics\",status_class=\"2xx\"} 0\n";
+    assert!(wire.windows(expected.len()).any(|x| x == expected));
+    for secret in [b"private-id".as_slice(), b"private-query", b"private-token", b"private-header", b"PRIVATE"] {
+        assert!(!wire.windows(secret.len()).any(|x| x == secret));
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    let metrics = app.enable_metrics();
+    assert!(metrics.snapshot().is_none());
+    app.get(b"/items/:id", |_, _| Response::text("ok"))?;
+    app.get(b"/early", |_, _| panic!("the middleware returns early"))?;
+    app.get(b"/fail", |_, _| Err(ApplicationError::Internal))?;
+    app.websocket(b"/ws", |_, _| panic!("this is not an upgrade request"))?;
+    app.use_middleware(early);
+    app.enable_cors(Cors::new().allow_origin(b"https://app.example").unwrap());
+    let for_scrape = metrics.clone();
+    app.get(b"/metrics", move |_, _| {
+        let snapshot = for_scrape.snapshot().ok_or(ApplicationError::Internal)?;
+        let text = render(&snapshot);
+        Response::binary(Status::Ok, b"text/plain; version=0.0.4", text.as_bytes().to_vec())
+    })?;
+    let events = Arc::new(AtomicUsize::new(0));
+    let observed = events.clone();
+    app.set_request_log_sink(move |event| {
+        assert!(event.elapsed.is_some());
+        observed.fetch_add(1, Ordering::Relaxed);
+    });
+    let router = app.into_router()?;
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default())?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let client = scope.spawn(|| {
+            let result = thread::scope(|clients| -> io::Result<()> {
+                let mut handles = Vec::new();
+                for _ in 0..4 { handles.push(clients.spawn(|| do_requests(address))); }
+                let mut result = Ok(());
+                for handle in handles {
+                    if let Err(error) = handle.join().unwrap() { result = Err(error); }
+                }
+                result
+            }).and_then(|_| scrape(address));
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let result = server.run_concurrent(&router, &stop, ConcurrentConfig {
+            workers: 4, queue_capacity: 16, drain_timeout: Duration::ZERO,
+        });
+        client.join().unwrap()?;
+        result
+    })?;
+    assert_eq!(events.load(Ordering::Acquire), 29);
+    let s = metrics.snapshot().unwrap();
+    assert_eq!(s.routes.len(), 9);
+    assert_eq!(s.active_connections, 0);
+    assert_eq!(s.busy_workers, 0);
+    assert_eq!(s.refused_connections + s.descriptor_shortages + s.memory_shortages, 0);
+    for row in &s.routes {
+        let (count, class) = match &row.route {
+            MetricRoute::Matched { method, pattern } => {
+                assert_eq!(method.as_slice(), b"GET");
+                match pattern.as_slice() {
+                    b"/items/:id" | b"/early" => (4, 2),
+                    b"/fail" => (4, 5),
+                    b"/ws" => (0, 0),
+                    b"/metrics" => (1, 2),
+                    _ => panic!("unexpected label"),
+                }
+            }
+            MetricRoute::NotFound | MetricRoute::MethodNotAllowed | MetricRoute::InvalidUpgrade => (4, 4),
+            MetricRoute::CorsPreflight => (4, 2),
+        };
+        let mut total = 0u64;
+        let mut durations = 0u64;
+        for n in row.status_classes { total += n; }
+        for n in row.duration_buckets { durations += n; }
+        assert_eq!(total, count);
+        assert_eq!(row.status_classes[class], count);
+        assert_eq!(durations, count);
+        assert_eq!(row.missing_clock, 0);
+    }
+    Ok(())
+}

@@ -2,6 +2,8 @@ use crate::cors::{self, Cors};
 use crate::protocol::{self, Request, Response, Status};
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
+use crate::metrics::{MetricRoute, MetricsHandle, MetricsState, MAX_METRIC_ROUTES, MAX_METRIC_METHOD_BYTES, MAX_METRIC_PATTERN_BYTES};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -346,6 +348,7 @@ pub struct RouterBuilder {
     proxies: Option<TrustedProxies>,
     request_id: bool,
     request_log: Option<RequestLogSink>,
+    metrics: Option<MetricsHandle>,
 }
 
 impl RouterBuilder {
@@ -354,7 +357,7 @@ impl RouterBuilder {
         let mut steps = Vec::new();
         append_legacy(&mut steps, middleware);
         Self { entries: Vec::new(), middleware: steps, global_layers: Vec::new(), policies: ErrorHandlers::default(),
-            nosniff: false, referrer_policy: None, cors: None, proxies: None, request_id: false, request_log: None }
+            nosniff: false, referrer_policy: None, cors: None, proxies: None, request_id: false, request_log: None, metrics: None }
     }
 
     /// Append X-Content-Type-Options: nosniff after all matched-route posts, including on early responses.
@@ -383,6 +386,16 @@ impl RouterBuilder {
     pub fn set_request_log_sink<F>(&mut self, sink: F)
     where F: Fn(&RequestLogEvent<'_>) + Send + Sync + 'static {
         self.request_log = Some(Box::new(sink));
+    }
+
+    /// Enable bounded dispatch and HTTP/1 listener metrics; returns the same
+    /// read-only handle on repeated calls. Snapshot is None until a successful build.
+    /// A mounted module's handle is not used by the final router.
+    pub fn enable_metrics(&mut self) -> MetricsHandle {
+        if let Some(handle) = &self.metrics { return handle.clone(); }
+        let handle = MetricsHandle::new();
+        self.metrics = Some(handle.clone());
+        handle
     }
 
     /// Replace the router-wide matched-route layers, including for previously added routes.
@@ -508,10 +521,17 @@ impl RouterBuilder {
     /// Reject configurations whose combined distinct method list exceeds 2048 bytes.
     pub fn build(mut self) -> Result<Router, RequestError> {
         let mut routes = self.entries;
+        if self.metrics.is_some() && routes.len() > MAX_METRIC_ROUTES { return Err("metrics route limit exceeded"); }
         routes.sort_unstable_by(|a, b| a.0.method.as_slice().cmp(&b.0.method.as_slice()));
         let mut entries = Vec::with_capacity(routes.len());
         let mut route_policies = Vec::with_capacity(routes.len());
-        let mut log_patterns = self.request_log.as_ref().map(|_| Vec::with_capacity(routes.len()));
+        let mut log_patterns = if self.request_log.is_some() || self.metrics.is_some() {
+            Some(Vec::with_capacity(routes.len()))
+        } else { None };
+        if self.metrics.is_some() && routes.iter().any(|route|
+            route.0.method.len() > MAX_METRIC_METHOD_BYTES || route.1.path.len() > MAX_METRIC_PATTERN_BYTES) {
+            return Err("metrics label limit exceeded");
+        }
         for (entry, origin) in routes {
             entries.push(entry);
             route_policies.push(origin.on_error);
@@ -529,11 +549,21 @@ impl RouterBuilder {
         let has_readers = entries.iter().any(|entry| matches!(entry.handler, Handler::Reading(_, _)));
         let next_request_id = if self.request_id { Some(AtomicUsize::new(1)) } else { None };
         let websocket = entries.iter().any(|entry| entry.websocket);
+        // Install the handle only after every fallible configuration check.
+        let observed = if let Some(patterns) = log_patterns {
+            let metrics = if let Some(handle) = &self.metrics {
+                let mut labels = Vec::with_capacity(entries.len());
+                for i in 0..entries.len() {
+                    labels.push(MetricRoute::Matched { method: entries[i].method.clone(), pattern: patterns[i].clone() });
+                }
+                let state = Arc::new(MetricsState::new(labels));
+                handle.install(state.clone());
+                Some(state)
+            } else { None };
+            Some(Observers { sink: self.request_log, patterns, metrics })
+        } else { None };
         Ok(Router { entries, route_policies, has_readers, websocket, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
-            referrer_policy: self.referrer_policy, cors: self.cors, proxies: self.proxies, next_request_id,
-            request_log: match (self.request_log, log_patterns) {
-                (Some(sink), Some(patterns)) => Some((sink, patterns)), _ => None,
-            } })
+            referrer_policy: self.referrer_policy, cors: self.cors, proxies: self.proxies, next_request_id, observed })
     }
 }
 
@@ -551,8 +581,14 @@ pub struct Router {
     cors: Option<Cors>,
     proxies: Option<TrustedProxies>,
     next_request_id: Option<AtomicUsize>,
-    // Patterns are kept only for the enabled sink, outside the hot route table.
-    request_log: Option<(RequestLogSink, Vec<Vec<u8>>)>,
+    // Patterns and state are absent unless a router observer was enabled.
+    observed: Option<Observers>,
+}
+
+struct Observers {
+    sink: Option<RequestLogSink>,
+    patterns: Vec<Vec<u8>>,
+    metrics: Option<Arc<MetricsState>>,
 }
 
 pub(super) enum Outcome {
@@ -568,6 +604,11 @@ fn finish_policy(stock: Response, draft: Response, accepted: Option<()>, limit: 
 
 impl Router {
     pub(super) fn websocket_enabled(&self) -> bool { self.websocket }
+
+    pub(super) fn metrics(&self) -> Option<&MetricsState> {
+        let state = self.observed.as_ref()?.metrics.as_ref()?;
+        Some(&**state)
+    }
 
     fn error(&self, request: &Request, class: ErrorClass, limit: usize, own: Option<ErrorPolicy>)
         -> Result<Response, ApplicationError> {
@@ -633,33 +674,34 @@ impl Router {
 
     // Use the same winner and route-shape uniqueness rule as dispatch. This
     // extra lookup is performed only for an explicitly enabled observer.
-    fn request_log_route<'a>(&'a self, request: &Request, patterns: &'a [Vec<u8>]) -> RequestLogRoute<'a> {
+    fn request_log_route<'a>(&'a self, request: &Request, patterns: &'a [Vec<u8>]) -> (RequestLogRoute<'a>, usize) {
+        let sentinel = self.entries.len();
         if self.cors.is_some() && cors::is_preflight(request)
             && self.entries.iter().any(|entry| entry.matches(request.path(), None)) {
-            return RequestLogRoute::CorsPreflight;
+            return (RequestLogRoute::CorsPreflight, sentinel + 2);
         }
         if let Some(selected) = self.winner(request) {
-            if selected.websocket != request.upgrade { return RequestLogRoute::InvalidUpgrade; }
+            if selected.websocket != request.upgrade { return (RequestLogRoute::InvalidUpgrade, sentinel + 3); }
             for (index, entry) in self.entries.iter().enumerate() {
                 if entry.method == selected.method && same_shape(&entry.segments, &selected.segments) {
                     if let Some(pattern) = patterns.get(index) {
-                        return RequestLogRoute::Matched { method: entry.method.as_slice(), pattern: pattern.as_slice() };
+                        return (RequestLogRoute::Matched { method: entry.method.as_slice(), pattern: pattern.as_slice() }, index);
                     }
                 }
             }
         }
-        if request.upgrade { return RequestLogRoute::InvalidUpgrade; }
+        if request.upgrade { return (RequestLogRoute::InvalidUpgrade, sentinel + 3); }
         if self.entries.iter().any(|entry| entry.matches(request.path(), None)) {
-            RequestLogRoute::MethodNotAllowed
-        } else { RequestLogRoute::NotFound }
+            (RequestLogRoute::MethodNotAllowed, sentinel + 1)
+        } else { (RequestLogRoute::NotFound, sentinel) }
     }
 
     pub(super) fn dispatch(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize) -> Result<Outcome, ApplicationError> {
-        let Some((sink, patterns)) = &self.request_log else {
+        let Some(observers) = &self.observed else {
             return self.dispatch_unobserved(request, body, response_limit);
         };
         let started = Instant::try_now().ok();
-        let route = self.request_log_route(request, patterns);
+        let (route, index) = self.request_log_route(request, &observers.patterns);
         let result = self.dispatch_unobserved(request, body, response_limit);
         let elapsed = match (started, Instant::try_now().ok()) {
             (Some(start), Some(end)) if end >= start => Some(end.duration_since(start)),
@@ -675,7 +717,8 @@ impl Router {
             }
             Err(error) => (protocol::request_log_error_status(error), RequestLogDraft::Rejected),
         };
-        sink(&RequestLogEvent { route, status, draft, elapsed });
+        if let Some(metrics) = &observers.metrics { metrics.record(index, status, elapsed); }
+        if let Some(sink) = &observers.sink { sink(&RequestLogEvent { route, status, draft, elapsed }); }
         result
     }
 
@@ -771,4 +814,52 @@ fn aggregate_allow_boundary_counts_only_distinct_tokens() {
         builder.add_pattern(&b, b"/", unused, &[]).unwrap();
         assert_eq!(builder.build().is_ok(), extra == 0);
     }
+}
+
+#[test]
+fn metrics_setup_is_bounded_and_handle_installation_is_once() {
+    fn ok(_: &Request) -> Result<Response, RequestError> { Ok(Response::text("ok").unwrap()) }
+    let mut builder = RouterBuilder::new(&[]);
+    let metrics = builder.enable_metrics();
+    let same = builder.enable_metrics();
+    assert!(metrics.snapshot().is_none());
+    builder.add_pattern(b"GET", b"/known", ok, &[]).unwrap();
+    let _router = builder.build().unwrap();
+    assert_eq!(metrics.snapshot().unwrap().routes.len(), 5);
+    assert_eq!(same.snapshot().unwrap().routes.len(), 5);
+
+    let mut too_many = RouterBuilder::new(&[]);
+    let unavailable = too_many.enable_metrics();
+    for i in 0..=MAX_METRIC_ROUTES {
+        let p = format!("/r{}", i);
+        too_many.add_pattern(b"GET", p.as_bytes(), ok, &[]).unwrap();
+    }
+    assert!(too_many.build().is_err());
+    assert!(unavailable.snapshot().is_none());
+    let mut too_long = RouterBuilder::new(&[]);
+    let unavailable = too_long.enable_metrics();
+    let method = [b'X'; MAX_METRIC_METHOD_BYTES + 1];
+    too_long.add_pattern(&method, b"/", ok, &[]).unwrap();
+    assert!(too_long.build().is_err());
+    assert!(unavailable.snapshot().is_none());
+    let mut too_long_pattern = RouterBuilder::new(&[]);
+    let unavailable = too_long_pattern.enable_metrics();
+    let mut pattern = [b'a'; MAX_METRIC_PATTERN_BYTES + 1];
+    pattern[0] = b'/';
+    too_long_pattern.add_pattern(b"GET", &pattern, ok, &[]).unwrap();
+    assert!(too_long_pattern.build().is_err());
+    assert!(unavailable.snapshot().is_none());
+    let mut bounded = RouterBuilder::new(&[]);
+    let metrics = bounded.enable_metrics();
+    let method_at_limit = [b'X'; MAX_METRIC_METHOD_BYTES];
+    bounded.add_pattern(&method_at_limit, &pattern[..MAX_METRIC_PATTERN_BYTES], ok, &[]).unwrap();
+    for i in 1..MAX_METRIC_ROUTES {
+        let p = format!("/bound{}", i);
+        bounded.add_pattern(b"GET", p.as_bytes(), ok, &[]).unwrap();
+    }
+    let _router = bounded.build().unwrap();
+    assert_eq!(metrics.snapshot().unwrap().routes.len(), MAX_METRIC_ROUTES + 4);
+    let mut disabled = RouterBuilder::new(&[]);
+    disabled.add_pattern(&method, b"/", ok, &[]).unwrap();
+    assert!(disabled.build().unwrap().metrics().is_none());
 }

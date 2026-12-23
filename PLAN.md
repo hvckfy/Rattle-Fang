@@ -290,6 +290,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
   - **Objective:** Provide composable opt-in controls for common deployments.
   - **Scope:** Request IDs, structured logging boundary, security response headers, CORS, rate limiting, request-size/timeout policy, and explicit trusted-proxy configuration. Authentication remains application-provided unless a concrete safe primitive is justified.
   - **Structured dispatch logging slice:** #83 adds an opt-in bounded borrowed event and inline caller-owned sink at compiled-router dispatch, excluding raw request data and transport completion. See [design](docs/DESIGN.md#structured-dispatch-logging) and the [consumer](tests/consumer/request_log_example.rt); exact hosted verification and matched disabled overhead are required. The queued writer (#138), server metrics (#213) and external exporters remain separate.
+  - **Metrics slice:** #213 adds opt-in bounded registered-pattern/status and dispatch-duration counters, ordinary compiled HTTP/1 listener active/refused slots, busy leases and accept shortages. See [metrics](docs/METRICS.md) and [consumer](tests/consumer/metrics_example.rt); exact hosted and matched on/off evidence required. A general optional exporter (#382) remains separate.
   - **Dependencies:** FANG-013, FANG-018, FANG-019.
   - **Acceptance:** Each included policy has default/allow/deny/boundary tests and an executable consumer example; proxy metadata is ignored unless explicitly trusted.
 

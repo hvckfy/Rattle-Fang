@@ -1,6 +1,6 @@
 use crate::{AdaptiveConfig, ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors,
     ErrorHandlers, ErrorPolicy, ReferrerPolicy, Request, RequestError, RequestValues, Response, RouteGroup, Router, RouterBuilder,
-    RequestLogEvent, Server, ServerConfig, TrustedProxies};
+    MetricsHandle, RequestLogEvent, Server, ServerConfig, TrustedProxies};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::AtomicBool;
@@ -117,6 +117,9 @@ impl App {
     where F: Fn(&RequestLogEvent<'_>) + Send + Sync + 'static {
         self.builder.set_request_log_sink(sink);
     }
+
+    /// Enable bounded dispatch and HTTP/1 listener metrics; see `RouterBuilder::enable_metrics`.
+    pub fn enable_metrics(&mut self) -> MetricsHandle { self.builder.enable_metrics() }
 
     /// Replace the compiled router's CORS policy; see `RouterBuilder::enable_cors`.
     pub fn enable_cors(&mut self, policy: Cors) { self.builder.enable_cors(policy); }
