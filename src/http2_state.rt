@@ -216,7 +216,15 @@ impl Connection {
 
     pub(super) fn receiving(&self, id: u32) -> bool {
         let Some(index) = self.index(id) else { return false; };
-        !self.streams[index].remote_end
+        self.receive_eligible(index)
+    }
+
+    fn receive_eligible(&self, index: usize) -> bool {
+        let entry = &self.streams[index];
+        // END_STREAM is on HEADERS, even when its field block needs a
+        // CONTINUATION before finish_headers records the stream transition.
+        entry.headers && !entry.remote_end
+            && !matches!(self.pending, Some(pending) if pending.id == entry.id && pending.end_stream)
     }
 
     pub(super) fn is_idle(&self, id: u32) -> bool { self.idle(id) }
@@ -414,8 +422,8 @@ impl Connection {
 
     pub(super) fn credit_stream(&mut self, id: u32, bytes: usize) -> bool {
         let Some(index) = self.index(id) else { return false; };
-        let entry = &mut self.streams[index];
-        entry.receive.restore(bytes, !entry.remote_end)
+        let eligible = self.receive_eligible(index);
+        self.streams[index].receive.restore(bytes, eligible)
     }
 
     /// Receive a WINDOW_UPDATE that already passed byte-level validation.

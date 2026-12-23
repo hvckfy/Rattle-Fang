@@ -1367,7 +1367,10 @@ fn excess_stream_credit_is_fatal_only_while_receiving() {
 
 #[test]
 fn remote_end_cancels_only_unwritten_stream_updates() {
-    for stage in 0..3 {
+    let trailer = hpack::encode(&[hpack::Header {
+        name: b"x-result".to_vec(), value: b"ok".to_vec(), sensitive: false,
+    }]).unwrap();
+    for (stage, split) in [(0,false), (1,false), (2,false), (0,true), (1,true), (2,true)] {
         let budget = BodyBudget::new(STREAM_BYTES);
         let mut session = established(&budget);
         let block = request_block(b"POST", &[]);
@@ -1378,7 +1381,12 @@ fn remote_end_cancels_only_unwritten_stream_updates() {
         if stage >= 1 { assert_eq!(session.output().unwrap().unwrap(), &update); }
         if stage == 2 { session.wrote(1).unwrap(); }
 
-        session.receive(&client(Kind::Data, END_STREAM, 1, &[]), 0).unwrap();
+        if split {
+            session.receive(&client(Kind::Headers, END_STREAM, 1, &trailer[..1]), 0).unwrap();
+            assert!(!session.has_work());
+        } else {
+            session.receive(&client(Kind::Data, END_STREAM, 1, &[]), 0).unwrap();
+        }
         if stage == 2 {
             assert_eq!(session.output().unwrap().unwrap(), &update[1..]);
             session.wrote(update.len() - 1).unwrap();
@@ -1386,6 +1394,10 @@ fn remote_end_cancels_only_unwritten_stream_updates() {
         assert!(session.output().unwrap().is_none());
         assert_eq!(session.state.receive_available(), 65535);
         assert_eq!(session.state.stream_receive_available(1), Some(65531));
+        if split {
+            session.receive(&client(Kind::Continuation, END_HEADERS, 1, &trailer[1..]), 0).unwrap();
+            assert!(session.output().unwrap().is_none());
+        }
         assert_eq!(session.take_work().unwrap().request.body(), b"a");
     }
 }
