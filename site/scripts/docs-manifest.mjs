@@ -16,6 +16,7 @@ export const DOCS = [
   { source: 'docs/GETTING_STARTED.md', id: 'getting-started', fallbackTitle: 'Getting started' },
   { source: 'docs/DESIGN.md', id: 'design', fallbackTitle: 'Design direction' },
   { source: 'docs/STATUS.md', id: 'status', fallbackTitle: 'Status' },
+  { source: 'docs/GUARANTEES.md', id: 'guarantees', fallbackTitle: 'Guarantee and evidence matrix' },
   { source: 'PLAN.md', id: 'roadmap', fallbackTitle: 'Fang project plan' },
   { source: 'CONTRIBUTING.md', id: 'contributing', fallbackTitle: 'Contributing to Fang' },
   { source: 'docs/benchmarks.md', id: 'benchmarks', fallbackTitle: 'Benchmarks', optional: true },
@@ -65,6 +66,7 @@ export const SIDEBAR = [
     items: [
       { label: 'Documentation', id: 'docs/index' },
       { label: 'Status', id: 'status' },
+      { label: 'Guarantees and evidence', id: 'guarantees' },
       { label: 'Roadmap', id: 'roadmap' },
     ],
   },
