@@ -14,7 +14,7 @@ Fang is experimental, with a proof-enabled bounded HTTP/1 implementation on pinn
 
 | Area | Implemented behavior and limits |
 | --- | --- |
-| HTTP/1 | Bounded framing and Host validation; fixed-length and bounded chunked bodies; exact and compiled routing, path captures, nested groups; opt-in persistent connections and in-order pipelining. [Design](DESIGN.md#core-http-exchange-implemented). |
+| HTTP/1 | Bounded framing and Host validation; fixed-length and bounded chunked bodies; exact and compiled routing, path captures, nested groups, mounted route modules; opt-in persistent connections and in-order pipelining. [Design](DESIGN.md#core-http-exchange-implemented). |
 | Server | Serial and opt-in bounded concurrent serving, idle connections without workers, fixed/adaptive workers, configured limits and cooperative drain. Blocking synchronous handlers are not interruptible; they can check [`Request::interruption`](DESIGN.md#deadlines-and-lost-clients) for a stop, an opt-in deadline or a reset client. [Server reference](DESIGN.md#bounded-concurrent-server). |
 | Input and responses | Typed request metadata, query/cookies/form/multipart input, bounded JSON text, typed record and nested JSON, integer/text conversion, redacted errors, response metadata, checked 4xx/5xx statuses, selectable redirects, HTML and explicit-media-type bodies, MIME names, attachment bytes and HTML text escaping. [Input reference](DESIGN.md#request-input). |
 | Middleware | Scoped pre/post steps, configurable errors, request-local typed values, CORS, request IDs, nosniff, Referrer-Policy and trusted proxy client address; not authentication/session security. [Application reference](DESIGN.md#application-setup). |
