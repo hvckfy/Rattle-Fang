@@ -75,6 +75,15 @@ INJECTIONS = {
         ("pub(super) fn abort(&mut self, stream: &TcpStream, error: &WebSocketError) {", "WS_ABORT", "0"),
         ("pub(super) fn enqueue(&mut self, opcode: u8, data: &[u8]) -> Result<(), WebSocketError> {", "WS_ENQUEUE", "data.len()"),
     ],
+    "src/http2_server.rt": [],
+    "src/http2_session.rt": [],
+    "src/http2_state.rt": [
+        ("pub(super) fn update_send_credit(&mut self, id: u32, increment: u32) -> Result<(), Error> {", "H2_WINDOW_UPDATE", "increment as usize"),
+    ],
+    "src/hpack.rt": [
+        ("pub(crate) fn push(&mut self, fragment: &[u8], end_headers: bool) -> Result<Option<Vec<Header>>, Error> {", "H2_HPACK_PUSH", "fragment.len()"),
+        ("pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {", "H2_HPACK_ENCODE", "0"),
+    ],
     "src/suspend.rt": [],
     "src/body_budget.rt": [
         ("pub(super) fn hold(&mut self, bytes: usize) -> bool {", "BODY_RESERVATION", "bytes"),
@@ -302,6 +311,211 @@ WS_SESSION_STAGES = ["WS_CALLBACK", "WS_PAYLOAD_COPY", "WS_QUEUE_REJECT", "WS_QU
                      "WS_ENCODE_COPY", "WS_BACKPRESSURE_TAIL", "WS_CLOSE_FRAME", "WS_SEND_WOULD_BLOCK"]
 
 
+# Separate H2 owner/stream domains: preserve native Identity and its equality;
+# only the generated Session owns a non-reused profiler generation.
+H2_SERVER = {
+    "    fn submit(&self, work: Work<'a>) -> bool {":
+        "    fn submit(&self, mut work: Work<'a>) -> bool {",
+    "        queue.outstanding += 1;\n        queue.waiting.push_back(work);":
+        "        queue.outstanding += 1;\n"
+        "        let _context = crate::profile_meter::enter_h2(work.identity.slot(), work.profile_generation, work.id);\n"
+        "        let mut wait = crate::profile_meter::span(&crate::profile_meter::H2_QUEUE_WAIT, 0);\n"
+        "        wait.set_completion(crate::profile_meter::Completion::Terminal);\n"
+        "        work.profile_wait = Some(wait);\n"
+        "        queue.waiting.push_back(work);",
+    "                let Some(work) = queue.waiting.pop_front() else { return; };\n                work":
+        "                let Some(mut work) = queue.waiting.pop_front() else { return; };\n"
+        "                if let Some(mut wait) = work.profile_wait.take() {\n"
+        "                    wait.set_completion(crate::profile_meter::Completion::Resumed);\n"
+        "                    drop(wait);\n"
+        "                }\n                work",
+    "    fn read_turn(&mut self, time: u64) -> Result<(), PeerError> {":
+        "    fn read_turn(&mut self, time: u64) -> Result<(), PeerError> {\n"
+        "        let _context = self.session.profile_context(0);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_OWNER_READ, 0);",
+    "                    self.input.extend_from_slice(&scratch[..received]);":
+        "                    {\n"
+        "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_INPUT_COPY, received);\n"
+        "                        self.input.extend_from_slice(&scratch[..received]);\n"
+        "                    }",
+    "    fn write_turn(&mut self, time: u64) -> Result<(), PeerError> {":
+        "    fn write_turn(&mut self, time: u64) -> Result<(), PeerError> {\n"
+        "        let _context = self.session.profile_context(0);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_OWNER_WRITE, 0);",
+    "    fn submit(&mut self, mailbox: &Mailbox<'a>, time: u64) -> Result<(), PeerError> {":
+        "    fn submit(&mut self, mailbox: &Mailbox<'a>, time: u64) -> Result<(), PeerError> {\n"
+        "        let _context = self.session.profile_context(0);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_OWNER_SUBMIT, 0);",
+    "    fn tick(&mut self, time: u64) -> Result<(), PeerError> {":
+        "    fn tick(&mut self, time: u64) -> Result<(), PeerError> {\n"
+        "        let _context = self.session.profile_context(0);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_OWNER_TICK, 0);",
+    "    fn handle(&mut self, error: PeerError) -> bool {":
+        "    fn handle(&mut self, error: PeerError) -> bool {\n"
+        "        let _context = self.session.profile_context(0);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_OWNER_ERROR, 0);",
+    "    fn arm(&mut self, readiness: &Readiness, token: u64, time: u64) -> io::Result<bool> {":
+        "    fn arm(&mut self, readiness: &Readiness, token: u64, time: u64) -> io::Result<bool> {\n"
+        "        let _context = self.session.profile_context(0);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_OWNER_ARM, 0);",
+    "    while let Some(completion) = mailbox.take() {":
+        "    while let Some(completion) = mailbox.take() {\n"
+        "        let _context = crate::profile_meter::enter_h2(completion.identity.slot(), completion.profile_generation, completion.id);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_COMPLETION, 0);",
+}
+
+H2_SESSION = {
+    "pub(super) struct Work<'a> {\n    pub(super) identity: Identity,":
+        "pub(super) struct Work<'a> {\n"
+        "    pub(super) profile_generation: Option<u64>,\n"
+        "    pub(super) profile_wait: Option<crate::profile_meter::Scope>,\n"
+        "    pub(super) identity: Identity,",
+    "pub(super) struct Completion<'a> {\n    pub(super) identity: Identity,":
+        "pub(super) struct Completion<'a> {\n"
+        "    pub(super) profile_generation: Option<u64>,\n"
+        "    pub(super) identity: Identity,",
+    "        let Work { identity, id, mut request, reservation, gate, deadline, admitted_at, header_bytes } = self;":
+        "        let Work { identity, id, mut request, reservation, gate, deadline, admitted_at, header_bytes, profile_generation, profile_wait } = self;\n"
+        "        drop(profile_wait);\n"
+        "        let _context = crate::profile_meter::enter_h2(identity.slot(), profile_generation, id);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_WORKER_RUN, 0);",
+    "        Completion { identity, id, method, result, reservation }":
+        "        Completion { identity, id, method, result, reservation, profile_generation }",
+    "pub(super) struct Session<'a> {\n    identity: Identity,":
+        "pub(super) struct Session<'a> {\n"
+        "    profile_generation: Option<u64>,\n"
+        "    profile_lifetime: Option<crate::profile_meter::Scope>,\n"
+        "    identity: Identity,",
+    "let mut session = Self { identity, budget, peer, state: Connection::new(now), field_block: FieldBlock::new(),":
+        "let mut session = Self { profile_generation: crate::profile_meter::next_generation(), profile_lifetime: None,\n"
+        "            identity, budget, peer, state: Connection::new(now), field_block: FieldBlock::new(),",
+    "        session.queue(Control::Settings)?;\n        Ok(session)":
+        "        let _context = session.profile_context(0);\n"
+        "        session.profile_lifetime = Some(crate::profile_meter::span(&crate::profile_meter::H2_CONNECTION, 0));\n"
+        "        session.queue(Control::Settings)?;\n        Ok(session)",
+    "    pub(super) fn preface(&mut self, input: &[u8]) -> Result<Option<usize>, Fatal> {":
+        "    pub(super) fn profile_context(&self, stream: u32) -> crate::profile_meter::Context {\n"
+        "        crate::profile_meter::enter_h2(self.identity.slot(), self.profile_generation, stream)\n"
+        "    }\n\n"
+        "    pub(super) fn preface(&mut self, input: &[u8]) -> Result<Option<usize>, Fatal> {\n"
+        "        let _context = self.profile_context(0);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_PREFACE, input.len());",
+    "    pub(super) fn frame_length(&self, input: &[u8]) -> Result<Option<usize>, Fatal> {":
+        "    pub(super) fn frame_length(&self, input: &[u8]) -> Result<Option<usize>, Fatal> {\n"
+        "        let _context = self.profile_context(0);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_FRAME_LENGTH, input.len());",
+    "        self.state.require_first(header.kind()).map_err(|error| Fatal(error.code.wire()))?;":
+        "        let _context = self.profile_context(header.stream());\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_FRAME_RECEIVE, input.len());\n"
+        "        self.state.require_first(header.kind()).map_err(|error| Fatal(error.code.wire()))?;",
+    "        let decoded = match self.field_block.decode(input, FrameLimit::initial(), Peer::Client) {":
+        "        let decoded = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::H2_FRAME_DECODE, input.len());\n"
+        "            self.field_block.decode(input, FrameLimit::initial(), Peer::Client)\n"
+        "        };\n        let decoded = match decoded {",
+    "                body.extend_from_slice(bytes);":
+        "                {\n"
+        "                    let _profile = crate::profile_meter::span(&crate::profile_meter::H2_BODY_COPY, bytes.len());\n"
+        "                    body.extend_from_slice(bytes);\n"
+        "                }",
+    "    fn ready(&mut self, id: u32) -> Result<(), Fatal> {":
+        "    fn ready(&mut self, id: u32) -> Result<(), Fatal> {\n"
+        "        let _context = self.profile_context(id);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_READY, 0);",
+    "        let id = self.slots[index].id;\n        if now >= self.slots[index].deadline || !self.state.dispatch(id)":
+        "        let id = self.slots[index].id;\n"
+        "        let _context = self.profile_context(id);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_WORK_TAKE, 0);\n"
+        "        if now >= self.slots[index].deadline || !self.state.dispatch(id)",
+    "Some(Work { identity: self.identity, id, request, reservation, gate, deadline:":
+        "Some(Work { profile_generation: self.profile_generation, profile_wait: None, identity: self.identity, id, request, reservation, gate, deadline:",
+    "        let Completion { identity, id, method, result, reservation } = completion;":
+        "        let Completion { identity, id, method, result, reservation, profile_generation } = completion;\n"
+        "        let _context = crate::profile_meter::enter_h2(identity.slot(), profile_generation, id);",
+    "    fn header_output(&mut self, id: u32) -> Result<bool, Fatal> {":
+        "    fn header_output(&mut self, id: u32) -> Result<bool, Fatal> {\n"
+        "        let _context = self.profile_context(id);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_HEADER_OUTPUT, 0);",
+    "    fn data_output(&mut self, id: u32) -> Result<bool, Fatal> {":
+        "    fn data_output(&mut self, id: u32) -> Result<bool, Fatal> {\n"
+        "        let _context = self.profile_context(id);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_DATA_OUTPUT, 0);",
+    "        if length == 0 { return Ok(false); }\n        let terminal = length == left":
+        "        if length == 0 {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::H2_ZERO_ALLOWANCE, left);\n"
+        "            return Ok(false);\n"
+        "        }\n        let terminal = length == left",
+    "        let flags = (if last { END_HEADERS } else { 0 }) | (if start == 0 && terminal { END_STREAM } else { 0 });\n"
+    "        let bytes = wire(kind, flags, id, &fields[start..start + length])?;":
+        "        let flags = (if last { END_HEADERS } else { 0 }) | (if start == 0 && terminal { END_STREAM } else { 0 });\n"
+        "        let _trailer = if trailing { Some(crate::profile_meter::span(&crate::profile_meter::H2_TRAILER_OUTPUT, length)) } else { None };\n"
+        "        let bytes = wire(kind, flags, id, &fields[start..start + length])?;",
+    "                    let bytes = control_wire(control)?;":
+        "                    let id = match control { Control::Window(id, _) | Control::Reset(id, _) => id, _ => 0 };\n"
+        "                    let _context = self.profile_context(id);\n"
+        "                    let bytes = control_wire(control)?;",
+    "    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {\n        let Some(current) = &mut self.current":
+        "    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {\n"
+        "        let id = match self.current.as_ref().map(|current| current.sent) {\n"
+        "            Some(Sent::Header { id, .. }) | Some(Sent::Data { id, .. }) => id,\n"
+        "            Some(Sent::Control(Control::Window(id, _))) | Some(Sent::Control(Control::Reset(id, _))) => id,\n"
+        "            _ => 0,\n"
+        "        };\n"
+        "        let _context = self.profile_context(id);\n"
+        "        let Some(current) = &mut self.current",
+    "        if count == 0 || count > current.bytes.len() - current.offset { return Err(Fatal(INTERNAL)); }\n        if current.offset == 0 {":
+        "        if count == 0 || count > current.bytes.len() - current.offset { return Err(Fatal(INTERNAL)); }\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_WRITE_PROGRESS, count);\n"
+        "        if current.offset == 0 {",
+    "                    Control::Window(0, bytes) => if !self.state.credit_connection(bytes as usize) { return Err(Fatal(INTERNAL)); },":
+        "                    Control::Window(0, bytes) => {\n"
+        "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);\n"
+        "                        if !self.state.credit_connection(bytes as usize) { return Err(Fatal(INTERNAL)); }\n"
+        "                    },",
+    "                        self.state.credit_stream(id, bytes as usize);":
+        "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);\n"
+        "                        self.state.credit_stream(id, bytes as usize);",
+    "    fn receive_credit(&mut self, id: u32, bytes: usize, stream: bool) -> Result<(), Fatal> {":
+        "    fn receive_credit(&mut self, id: u32, bytes: usize, stream: bool) -> Result<(), Fatal> {\n"
+        "        let _context = self.profile_context(id);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_RECEIVE_CREDIT, bytes);",
+    "    fn reset_local(&mut self, id: u32, code: u32) -> Result<(), Fatal> {":
+        "    fn reset_local(&mut self, id: u32, code: u32) -> Result<(), Fatal> {\n"
+        "        let _context = self.profile_context(id);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_STREAM_RESET, 0);",
+    "    fn discard(&mut self, id: u32) {":
+        "    fn discard(&mut self, id: u32) {\n"
+        "        let _context = self.profile_context(id);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_STREAM_DISCARD, 0);",
+    "    fn finish_reply(&mut self, id: u32) -> Result<(), Fatal> {":
+        "    fn finish_reply(&mut self, id: u32) -> Result<(), Fatal> {\n"
+        "        let _context = self.profile_context(id);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_STREAM_FINISHED, 0);",
+    "    pub(super) fn begin_drain(&mut self) -> Result<(), Fatal> {":
+        "    pub(super) fn begin_drain(&mut self) -> Result<(), Fatal> {\n"
+        "        let _context = self.profile_context(0);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_DRAIN, 0);",
+    "    pub(super) fn fail(&mut self, code: u32) -> bool {":
+        "    pub(super) fn fail(&mut self, code: u32) -> bool {\n"
+        "        let _context = self.profile_context(0);\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CONNECTION_FAIL, 0);",
+    "impl<'a> Drop for Session<'a> {\n    fn drop(&mut self) {":
+        "impl<'a> Drop for Session<'a> {\n    fn drop(&mut self) {\n"
+        "        drop(self.profile_lifetime.take());",
+    "fn wire(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<Vec<u8>, Fatal> {":
+        "fn wire(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<Vec<u8>, Fatal> {\n"
+        "    let _profile = crate::profile_meter::span(&crate::profile_meter::H2_WIRE_ENCODE, payload.len());",
+}
+
+H2_SERVER_STAGES = ["H2_QUEUE_WAIT", "H2_OWNER_READ", "H2_OWNER_WRITE", "H2_OWNER_SUBMIT", "H2_OWNER_TICK",
+                    "H2_OWNER_ARM", "H2_OWNER_ERROR", "H2_INPUT_COPY", "H2_COMPLETION"]
+H2_SESSION_STAGES = ["H2_CONNECTION", "H2_WORKER_RUN", "H2_PREFACE", "H2_FRAME_LENGTH", "H2_FRAME_RECEIVE",
+                     "H2_FRAME_DECODE", "H2_BODY_COPY", "H2_READY", "H2_WORK_TAKE", "H2_HEADER_OUTPUT",
+                     "H2_DATA_OUTPUT", "H2_TRAILER_OUTPUT", "H2_ZERO_ALLOWANCE", "H2_WRITE_PROGRESS", "H2_CREDIT_WRITTEN",
+                     "H2_RECEIVE_CREDIT", "H2_STREAM_RESET", "H2_STREAM_DISCARD", "H2_STREAM_FINISHED",
+                     "H2_DRAIN", "H2_CONNECTION_FAIL", "H2_WIRE_ENCODE"]
+
+
 def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError(f"instrumentation anchor must match once: {old}")
@@ -366,6 +580,14 @@ def transform(root, sample_rate=16, capacity=16384):
             for old, new in DEFERRED_CALLBACKS.items():
                 text = replace_once(text, old, new)
             stages.append("DEFERRED_CALLBACK")
+        if path == "src/http2_server.rt":
+            for old, new in H2_SERVER.items():
+                text = replace_once(text, old, new)
+            stages.extend(H2_SERVER_STAGES)
+        if path == "src/http2_session.rt":
+            for old, new in H2_SESSION.items():
+                text = replace_once(text, old, new)
+            stages.extend(H2_SESSION_STAGES)
         if path == "src/websocket.rt":
             for old, new in WS_SESSION.items():
                 text = replace_once(text, old, new)
@@ -465,6 +687,22 @@ pub fn print_core_profile() {
                                 "    if trace_all { fang::initialize_core_trace_all(); } else { fang::initialize_core_trace(); }")
     fixture_text = replace_once(fixture_text, "0usize.to_le_bytes().to_vec()", "fang::profile_deferred_publications().to_le_bytes().to_vec()")
     fixture.write_text(replace_once(fixture_text, '    Ok(())\n}\n', '    fang::print_core_profile();\n    Ok(())\n}\n'))
+    # Use the canonical independent H2 consumer fixture. Only the archived
+    # instrumented copy gains a trace selector/export; baseline is unmodified.
+    h2 = root / "tests/consumer/http2_fixture.rt"
+    h2_text = replace_once(h2.read_text(), "fn main() -> io::Result<()> {",
+                           "fn main() -> io::Result<()> {\n"
+                           "    let mut args = std::env::args();\n"
+                           "    let _ = args.next_bytes();\n"
+                           "    match args.next_bytes() {\n"
+                           "        None => fang::initialize_core_trace(),\n"
+                           '        Some(arg) if arg == b"--trace-all" => fang::initialize_core_trace_all(),\n'
+                           "        _ => return Err(io::ErrorKind::InvalidInput.into()),\n"
+                           "    }\n"
+                           "    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }")
+    h2.write_text(replace_once(h2_text, "        served\n    })\n}\n",
+                               "        served\n    })?;\n    fang::print_core_profile();\n    Ok(())\n}\n"))
+
 
 
 def materialize(source, destination, sample_rate=16, capacity=16384):

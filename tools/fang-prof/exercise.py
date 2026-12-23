@@ -97,12 +97,24 @@ CORE_NAMES = ('head_buffer', 'body_read', 'socket_fill', 'socket_write', 'route_
               'deferred_wait', 'deferred_callback', 'ws_session', 'ws_upgrade_write', 'ws_turn', 'ws_release',
               'ws_decoder_feed', 'ws_flush', 'ws_frame_dispatch', 'ws_abort', 'ws_enqueue', 'ws_callback',
               'ws_payload_copy', 'ws_queue_reject', 'ws_queue_copy', 'ws_encode_copy', 'ws_backpressure_tail',
-              'ws_close_frame', 'ws_send_would_block')
+              'ws_close_frame', 'ws_send_would_block',
+              'h2_connection', 'h2_owner_read', 'h2_owner_write', 'h2_owner_submit', 'h2_owner_tick', 'h2_owner_arm', 'h2_owner_error', 'h2_input_copy', 'h2_preface', 'h2_frame_length', 'h2_frame_receive', 'h2_frame_decode', 'h2_hpack_push', 'h2_hpack_encode', 'h2_body_copy', 'h2_ready', 'h2_work_take', 'h2_queue_wait', 'h2_worker_run', 'h2_completion', 'h2_header_output', 'h2_data_output', 'h2_trailer_output', 'h2_zero_allowance', 'h2_wire_encode', 'h2_write_progress', 'h2_receive_credit', 'h2_window_update', 'h2_credit_written', 'h2_stream_reset', 'h2_stream_discard', 'h2_stream_finished', 'h2_drain', 'h2_connection_fail')
 
 WS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("ws_"))
 # These shared wrappers can run under either ownership context.
 WS_SHARED_NAMES = frozenset(("socket_write", "socket_receive", "socket_send", "park", "release", "finish",
                              "epoll_ctl_add", "epoll_ctl_mod", "epoll_ctl_del"))
+H2_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("h2_"))
+H2_STREAM_ONLY = frozenset(("h2_body_copy", "h2_ready", "h2_work_take", "h2_queue_wait", "h2_worker_run",
+                           "h2_completion", "h2_header_output", "h2_data_output", "h2_trailer_output", "h2_zero_allowance",
+                           "h2_hpack_push", "h2_hpack_encode",
+                           "h2_stream_reset", "h2_stream_discard", "h2_stream_finished"))
+H2_CONNECTION_ONLY = frozenset(("h2_connection", "h2_owner_read", "h2_owner_write", "h2_owner_submit",
+                               "h2_owner_tick", "h2_owner_arm", "h2_owner_error", "h2_input_copy",
+                               "h2_preface", "h2_frame_length", "h2_drain", "h2_connection_fail"))
+H2_CONNECTION_SHARED = frozenset(("socket_receive", "socket_send", "epoll_ctl_add", "epoll_ctl_mod", "epoll_ctl_del"))
+H2_SHARED_NAMES = H2_CONNECTION_SHARED | frozenset(("body_reservation", "route_lookup", "dispatch",
+                                                   "pre_middleware", "post_middleware", "context_pre", "handler"))
 
 
 MAX_TRACE = 65536
@@ -156,20 +168,39 @@ def parse_timeline(stdout):
         elif line.startswith("TRACE_EVENT "):
             if meta is None or len(events) >= meta["capacity"]:
                 raise RuntimeError("timeline exceeds capacity or lacks metadata")
-            stage, slot, generation, ordinal, start, duration, logical_bytes, completion = numeric_fields(line[len("TRACE_EVENT "):], 8)
-            if stage not in names or (generation == 0 and (slot != 0 or ordinal != 0)):
+            fields = line[len("TRACE_EVENT "):]
+            count = len(fields.split())
+            if count not in (8, 9):
+                raise RuntimeError("invalid timeline identity shape")
+            values = numeric_fields(fields, count)
+            stage, slot, generation, ordinal, start, duration, logical_bytes, completion = values[:8]
+            # Historical HTTP/WS profiles used an implicit domain. Never infer
+            # HTTP/2 from a legacy record or from the numeric identifier alone.
+            domain = values[8] if count == 9 else (0 if generation == 0 else 2 if ordinal == 0 else 1)
+            if stage not in names or domain not in (0, 1, 2, 3, 4):
                 raise RuntimeError("invalid timeline correlation")
             name = names[stage]
-            websocket = generation != 0 and ordinal == 0
-            if (websocket and name not in WS_NAMES | WS_SHARED_NAMES) or (generation != 0 and not websocket and name in WS_NAMES):
+            if ((domain == 0 and (generation != 0 or slot != 0 or ordinal != 0))
+                    or (domain != 0 and generation == 0)
+                    or (domain == 1 and (ordinal == 0 or name in WS_NAMES | H2_NAMES))
+                    or (domain == 2 and (ordinal != 0 or name not in WS_NAMES | WS_SHARED_NAMES))
+                    or (domain == 3 and (ordinal != 0 or name not in (H2_NAMES - H2_STREAM_ONLY) | H2_CONNECTION_SHARED))
+                    or (domain == 4 and (not 0 < ordinal <= 0x7fff_ffff or name not in (H2_NAMES - H2_CONNECTION_ONLY) | H2_SHARED_NAMES))):
                 raise RuntimeError("invalid timeline correlation")
-            if (names[stage] == "deferred_wait" and completion not in (1, 2)) or (names[stage] != "deferred_wait" and completion != 0):
+            wait = name in ("deferred_wait", "h2_queue_wait")
+            if (wait and completion not in (1, 2)) or (not wait and completion != 0):
                 raise RuntimeError("invalid timeline completion disposition")
-            events.append({"stage": names[stage], "correlation": None if generation == 0 else
-                           ({"slot": slot, "generation": generation, "ordinal": ordinal, "kind": "websocket_session"} if websocket else
-                            {"slot": slot, "generation": generation, "ordinal": ordinal}),
+            identity = None if domain == 0 else {"slot": slot, "generation": generation, "ordinal": ordinal}
+            if domain == 2:
+                identity["kind"] = "websocket_session"
+            elif domain in (3, 4):
+                identity = {"slot": slot, "generation": generation,
+                            "kind": "http2_connection" if domain == 3 else "http2_stream",
+                            "stream_id": ordinal}
+            outcomes = (None, "dequeued", "terminal") if name == "h2_queue_wait" else (None, "resumed", "terminal")
+            events.append({"stage": name, "correlation": identity,
                            "start_ns": start, "duration_ns": duration, "logical_bytes": logical_bytes,
-                           "completion": (None, "resumed", "terminal")[completion]})
+                           "completion": outcomes[completion]})
     if meta is None:
         if names or events:
             raise RuntimeError("timeline lacks metadata")
@@ -184,7 +215,9 @@ def parse_timeline(stdout):
     return {"metadata": meta, "clock": "process-local monotonic ns relative to trace initialization",
             "events": events, "stages": {name: trace_distribution(group) for name, group in groups.items()},
             "deferred_wait_outcomes": {outcome: trace_distribution([event for event in groups["deferred_wait"]
-                if event["completion"] == outcome]) for outcome in ("resumed", "terminal")}}
+                if event["completion"] == outcome]) for outcome in ("resumed", "terminal")},
+            "h2_queue_outcomes": {outcome: trace_distribution([event for event in groups["h2_queue_wait"]
+                if event["completion"] == outcome]) for outcome in ("dequeued", "terminal")}}
 
 
 def validate_fixture_correlation(timeline):
@@ -193,7 +226,7 @@ def validate_fixture_correlation(timeline):
     by_id = {}
     for event in timeline["events"]:
         correlation = event["correlation"]
-        if correlation is not None:
+        if correlation is not None and "ordinal" in correlation:
             key = (correlation["slot"], correlation["generation"], correlation["ordinal"])
             by_id.setdefault(key, []).append(event)
     compared = 0
@@ -211,7 +244,7 @@ def validate_fixture_correlation(timeline):
 
 def correlation_key(event):
     identity = event["correlation"]
-    return None if identity is None else (identity["slot"], identity["generation"], identity["ordinal"])
+    return None if identity is None or "ordinal" not in identity else (identity["slot"], identity["generation"], identity["ordinal"])
 
 
 def span_end(event):
@@ -812,7 +845,7 @@ def main():
         paranoid = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
     except OSError:
         paranoid = None
-    summary = {"schema_version": 5, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    summary = {"schema_version": 6, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                "toolchain": os.environ.get("RATTLE_COMMIT"), "runner": platform.machine(), "kernel": platform.release(),
                "cpu_model": cpu_model(), "cpu_affinity": available, "placements": masks,
                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),

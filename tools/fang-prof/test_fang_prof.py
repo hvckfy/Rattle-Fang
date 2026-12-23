@@ -180,6 +180,38 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_core.readiness_anchor(text, old)
 
+    def test_http2_explicit_domains_and_queue_dispositions(self):
+        header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
+        def trace(stage, stream, domain, completion=0, generation=9):
+            index = exercise.CORE_NAMES.index(stage)
+            return exercise.parse_timeline(header + f"\nTRACE_META 1 4 1 0 0 0 0 0\nTRACE_EVENT {index} 2 {generation} {stream} 0 8 0 {completion} {domain}")
+        conn = trace("h2_connection", 0, 3)["events"][0]["correlation"]
+        self.assertEqual(conn, {"slot": 2, "generation": 9, "stream_id": 0, "kind": "http2_connection"})
+        sid = trace("h2_worker_run", 3, 4)["events"][0]["correlation"]
+        self.assertEqual(sid, {"slot": 2, "generation": 9, "stream_id": 3, "kind": "http2_stream"})
+        self.assertEqual(trace("h2_queue_wait", 3, 4, 1)["h2_queue_outcomes"]["dequeued"]["count"], 1)
+        self.assertEqual(trace("h2_queue_wait", 3, 4, 2)["h2_queue_outcomes"]["terminal"]["count"], 1)
+        self.assertEqual(trace("exchange", 3, 1)["events"][0]["correlation"]["ordinal"], 3)
+        for stage, stream, domain in (("h2_worker_run", 3, 1), ("exchange", 3, 4),
+                                      ("h2_queue_wait", 0, 3), ("h2_connection", 3, 4),
+                                      ("h2_frame_receive", 0x80000000, 4), ("ws_session", 0, 3)):
+            with self.assertRaises(RuntimeError):
+                trace(stage, stream, domain)
+        with self.assertRaises(RuntimeError):
+            trace("h2_connection", 0, 3, generation=0)
+
+    def test_http2_queue_scope_stays_with_work_owner(self):
+        publication = next(replacement for original, replacement in prepare_core.H2_SERVER.items()
+                           if "queue.waiting.push_back(work)" in original)
+        self.assertLess(publication.index("Completion::Terminal"), publication.index("profile_wait = Some"))
+        self.assertLess(publication.index("profile_wait = Some"), publication.index("queue.waiting.push_back(work)"))
+        dequeue = next(replacement for original, replacement in prepare_core.H2_SERVER.items()
+                       if "queue.waiting.pop_front()" in original)
+        self.assertLess(dequeue.index("queue.waiting.pop_front()"), dequeue.index("Completion::Resumed"))
+        self.assertEqual(len(prepare_core.H2_SERVER_STAGES) + len(prepare_core.H2_SESSION_STAGES)
+                         + len(prepare_core.INJECTIONS["src/http2_state.rt"])
+                         + len(prepare_core.INJECTIONS["src/hpack.rt"]), len(exercise.H2_NAMES))
+
     def test_matched_websocket_zero_retained_session_pairs(self):
         stages = {name: {"calls": 0} for name in exercise.CORE_NAMES}
         for name in ("ws_session", "ws_release", "ws_upgrade_write", "ws_turn", "ws_decoder_feed",
