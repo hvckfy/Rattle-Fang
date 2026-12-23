@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test", "rattle_binary")
+
+rattle_library(
+    name = "fang_http_client",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+rattle_test(
+    name = "http_client_test",
+    crate = ":fang_http_client",
+    fallback = False,
+)
+rattle_binary(
+    name = "loopback",
+    root = "tests/loopback.rt",
+    srcs = ["tests/loopback.rt"],
+    proofs = [],
+    deps = [":fang_http_client", "@rattle//library/std"],
+    fallback = False,
+)
