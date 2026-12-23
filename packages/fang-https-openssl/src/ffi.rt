@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+
+// Server-only foreign contracts. The shim is assumed to initialize outputs,
+// borrow slices only for the call, enforce bounds and preserve socket/context
+// ownership. The conditional verdict names these assumptions explicitly.
+unsafe extern "C" {
+    pub safe fn fang_https_context(chain: &[u8], key: &[u8], error: &mut i32) -> u64;
+    pub safe fn fang_https_context_close(handle: u64);
+    pub safe fn fang_https_session(context: u64, fd: i32, error: &mut i32) -> u64;
+    pub safe fn fang_https_session_close(handle: u64);
+    pub safe fn fang_https_handshake(handle: u64, timeout_ms: u64) -> i32;
+    pub safe fn fang_https_read(handle: u64, data: &mut [u8], timeout_ms: u64) -> i32;
+    pub safe fn fang_https_write(handle: u64, data: &[u8], timeout_ms: u64) -> i32;
+    pub safe fn fang_https_shutdown(handle: u64, timeout_ms: u64) -> i32;
+}

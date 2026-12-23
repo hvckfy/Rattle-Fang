@@ -1,0 +1,12 @@
+module(name = "fang_keratine_benchmark")
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "keratine")
+
+git_override(
+    module_name = "keratine",
+    remote = "https://github.com/benelog/keratine.git",
+    commit = "5d84eab947e4fee822792d3d63e0abb3be192a91",
+    patches = ["//:keratine-backlog.patch"],
+    patch_strip = 1,
+)

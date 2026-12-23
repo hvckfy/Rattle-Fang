@@ -57,7 +57,7 @@ fn terminal_streams_frame_only_complete_admitted_units() {
         let mut config = ServerConfig::default();
         config.response_body_limit = 8;
         if mode.starts_with("late") { config.write_timeout = Duration::from_millis(200); }
-        let _ = exchange_bounded(stream, Instant::now(), &Service::Exact(&routes, &[]), &config, 2, || true);
+        let _ = exchange_bounded(stream, None, Instant::now(), &Service::Exact(&routes, &[]), &config, 2, || true);
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
         let mut expected = HEAD.to_vec();
@@ -78,7 +78,7 @@ fn unsupported_suppressed_and_replaced_producers_never_run() {
     ] {
         let (mut client, stream) = pair(request.as_bytes());
         let routes = [Route::new(b"GET", b"/", draft).unwrap(), Route::new(b"HEAD", b"/", draft).unwrap()];
-        exchange_bounded(stream, Instant::now(), &Service::Exact(&routes, &[]), &ServerConfig::default(), 2, || true).unwrap();
+        exchange_bounded(stream, None, Instant::now(), &Service::Exact(&routes, &[]), &ServerConfig::default(), 2, || true).unwrap();
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
         assert_eq!(wire.as_slice(), expected.as_bytes());
@@ -115,7 +115,7 @@ fn post_middleware_finishes_or_discards_stream_before_commit() {
         ("GET /?discard HTTP/1.1\r\nHost:x\r\n\r\n", "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n"),
     ] {
         let (mut client, stream) = pair(req.as_bytes());
-        exchange_bounded(stream, Instant::now(), &Service::Compiled(&router), &ServerConfig::default(), 2, || true).unwrap();
+        exchange_bounded(stream, None, Instant::now(), &Service::Compiled(&router), &ServerConfig::default(), 2, || true).unwrap();
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
         assert_eq!(wire.as_slice(), expected.as_bytes());
@@ -154,7 +154,7 @@ fn client_observes_first_chunk_while_producer_is_gated() {
             Ok(response)
         }, &[]).unwrap()];
         thread::scope(|scope| {
-            let worker = scope.spawn(|| exchange_bounded(stream, Instant::now(), &Service::Exact(&routes, &[]),
+            let worker = scope.spawn(|| exchange_bounded(stream, None, Instant::now(), &Service::Exact(&routes, &[]),
                 &ServerConfig::default(), 1, || false));
             let mut expected = HEAD.to_vec();
             expected.extend_from_slice(b"1\r\na\r\n1\r\n");

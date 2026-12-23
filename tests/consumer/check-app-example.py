@@ -1,9 +1,43 @@
 """Run the serial and concurrent App examples and check their HTTP/1.1 behavior."""
 
+import os
+import resource
 import socket
 import subprocess
 import time
 from pathlib import Path
+
+
+def cpu_seconds(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def check_descriptor_shortage(app, port):
+    """The server must outlast a time without free descriptors, and must not spin."""
+    # Let the server finish closing the previous connection.
+    time.sleep(0.5)
+    used = {int(name) for name in os.listdir(f"/proc/{app.pid}/fd")}
+    first_free = next(fd for fd in range(len(used) + 1) if fd not in used)
+    soft, hard = resource.prlimit(app.pid, resource.RLIMIT_NOFILE)
+    resource.prlimit(app.pid, resource.RLIMIT_NOFILE, (first_free, hard))
+    with socket.create_connection(("127.0.0.1", port), timeout=1) as client:
+        client.sendall(b"GET /healthz HTTP/1.0\r\n\r\n")
+        cpu_start = cpu_seconds(app.pid)
+        try:
+            client.recv(1)
+            raise ValueError("the server accepted a connection without a free descriptor")
+        except TimeoutError:
+            pass
+        if app.poll() is not None:
+            raise RuntimeError(f"the server stopped without free descriptors: {app.returncode}")
+        if cpu_seconds(app.pid) - cpu_start > 0.3:
+            raise ValueError("the server spins without free descriptors")
+        resource.prlimit(app.pid, resource.RLIMIT_NOFILE, (soft, hard))
+        client.settimeout(5)
+        with client.makefile("rb") as wire:
+            if not wire.read().startswith(b"HTTP/1.0 200 OK\r\n"):
+                raise ValueError("the server did not recover")
 
 
 def check_app(binary, port):
@@ -31,6 +65,7 @@ def check_app(binary, port):
                         raise ValueError(f"{binary} returned unexpected responses or missed its connection cap")
             if app.poll() is not None:
                 raise RuntimeError(f"{binary} stopped after serving a connection")
+            check_descriptor_shortage(app, port)
         finally:
             if app.poll() is None:
                 try:

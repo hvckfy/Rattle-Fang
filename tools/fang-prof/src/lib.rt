@@ -1,0 +1,244 @@
+#![dialect(Rust)]
+
+//! Optional, explicit application-stage counters. No dependency from Fang.
+use std::sync::Mutex;
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub struct Totals {
+    pub calls: usize,
+    pub selected: usize,
+    pub measured: usize,
+    pub missing_clock: usize,
+    pub total_ns: usize,
+    pub max_ns: usize,
+    pub observed_bytes: usize,
+}
+
+/// One fixed stage chosen by application code, not by a request path or header.
+pub struct Meter {
+    totals: Mutex<Totals>,
+}
+
+pub struct Sample {
+    selected: bool,
+    ticket: usize,
+    start: Option<Instant>,
+}
+
+impl Meter {
+    pub const fn new() -> Self {
+        Self { totals: Mutex::new(Totals {
+            calls: 0, selected: 0, measured: 0, missing_clock: 0,
+            total_ns: 0, max_ns: 0, observed_bytes: 0,
+        }) }
+    }
+
+    /// Select every sixteenth call, starting with the first.
+    /// No clock reads happen for non-selected calls.
+    pub fn begin(&self) -> Sample {
+        let (selected, ticket) = {
+            let mut totals = self.totals.lock().unwrap();
+            let ticket = totals.calls;
+            let selected = ticket % 16 == 0;
+            totals.calls = totals.calls.saturating_add(1);
+            if selected { totals.selected = totals.selected.saturating_add(1); }
+            (selected, ticket)
+        };
+        Sample { selected, ticket, start: if selected { Instant::try_now().ok() } else { None } }
+    }
+
+    /// Record the span before acquiring the aggregate lock.
+    /// Bytes are a caller-supplied logical buffer size, not allocator accounting.
+    pub fn finish(&self, sample: Sample, bytes: usize) {
+        if !sample.selected { return; }
+        self.finish_at(sample, bytes, Instant::try_now().ok());
+    }
+
+    fn finish_at(&self, sample: Sample, bytes: usize, end: Option<Instant>) {
+        if !sample.selected { return; }
+        let elapsed = match (sample.start, end) {
+            (Some(start), Some(end)) => end.checked_duration_since(start),
+            _ => None,
+        };
+        let mut totals = self.totals.lock().unwrap();
+        if let Some(duration) = elapsed {
+            let nanos = duration.as_nanos().min(usize::MAX as u128) as usize;
+            totals.measured = totals.measured.saturating_add(1);
+            totals.total_ns = totals.total_ns.saturating_add(nanos);
+            totals.max_ns = totals.max_ns.max(nanos);
+            totals.observed_bytes = totals.observed_bytes.saturating_add(bytes);
+        } else {
+            totals.missing_clock = totals.missing_clock.saturating_add(1);
+        }
+    }
+
+    pub fn totals(&self) -> Totals { *self.totals.lock().unwrap() }
+}
+
+// A profile-local admission generation remains stable even if the kernel
+// registration turn changes. Exhausted generations are not reused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Correlation {
+    pub slot: usize,
+    pub generation: u64,
+    pub ordinal: usize,
+}
+
+impl Correlation {
+    /// Deterministic cohort selection; this is not random sampling.
+    pub fn selected(&self, rate: usize) -> bool {
+        if rate == 0 { return false; }
+        let mixed = self.generation.wrapping_mul(0x9e3779b97f4a7c15)
+            ^ (self.slot as u64).wrapping_mul(0xbf58476d1ce4e5b9)
+            ^ (self.ordinal as u64).wrapping_mul(0x94d049bb133111eb);
+        // Mix high bits into low bits so powers of two use the whole identity.
+        let mixed = (mixed ^ (mixed >> 32)).wrapping_mul(0xbf58476d1ce4e5b9);
+        (mixed ^ (mixed >> 29)) % rate as u64 == 0
+    }
+}
+
+pub const MAX_TRACE_EVENTS: usize = 65536;
+pub const MAX_SAMPLE_RATE: usize = 65536;
+
+/// A parked or queued wait ends at entry to resume/dequeue or terminal disposal. Other spans
+/// do not claim a completion outcome.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    Unspecified,
+    Resumed,
+    Terminal,
+}
+
+/// Numeric correlation is interpreted only within its explicit protocol domain.
+/// An HTTP/2 stream identifier denotes an attempted wire stream, not admission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Domain {
+    Uncorrelated,
+    Http1,
+    WebSocket,
+    Http2Connection,
+    Http2Stream,
+    TlsConnection,
+    TlsRequest,
+    GrpcCall,
+}
+
+/// No request content or dynamic labels are retained by the isolated collector.
+/// Stage numbers identify a fixed, build-time vocabulary.
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub stage: usize,
+    pub correlation: Option<Correlation>,
+    pub domain: Domain,
+    pub start_ns: u64,
+    pub duration_ns: u64,
+    pub logical_bytes: usize,
+    pub completion: Completion,
+}
+
+pub struct Timeline {
+    capacity: usize,
+    events: Vec<Event>,
+    overflow: usize,
+    missing_clock: usize,
+}
+
+impl Timeline {
+    /// Preallocate once. A full buffer drops later spans and never grows.
+    pub fn new(capacity: usize) -> Option<Self> {
+        if capacity == 0 || capacity > MAX_TRACE_EVENTS { return None; }
+        Some(Self { capacity, events: Vec::with_capacity(capacity), overflow: 0, missing_clock: 0 })
+    }
+
+    pub fn record(&mut self, stage: usize, correlation: Option<Correlation>, timing: Option<(u64, u64)>, logical_bytes: usize) {
+        self.record_with_completion(stage, correlation, timing, logical_bytes, Completion::Unspecified);
+    }
+
+    pub fn record_with_completion(&mut self, stage: usize, correlation: Option<Correlation>,
+        timing: Option<(u64, u64)>, logical_bytes: usize, completion: Completion) {
+        let domain = match correlation {
+            Some(id) if id.ordinal == 0 => Domain::WebSocket,
+            Some(_) => Domain::Http1,
+            None => Domain::Uncorrelated,
+        };
+        self.record_with_domain(stage, correlation, timing, logical_bytes, completion, domain);
+    }
+
+    pub fn record_with_domain(&mut self, stage: usize, correlation: Option<Correlation>,
+        timing: Option<(u64, u64)>, logical_bytes: usize, completion: Completion, domain: Domain) {
+        let Some((start_ns, duration_ns)) = timing else {
+            self.missing_clock = self.missing_clock.saturating_add(1);
+            return;
+        };
+        if self.events.len() >= self.capacity {
+            self.overflow = self.overflow.saturating_add(1);
+            return;
+        }
+        self.events.push(Event { stage, correlation, domain, start_ns, duration_ns, logical_bytes, completion });
+    }
+
+    pub fn events(&self) -> &[Event] { self.events.as_slice() }
+    pub fn overflow(&self) -> usize { self.overflow }
+    pub fn missing_clock(&self) -> usize { self.missing_clock }
+}
+
+#[test]
+fn timeline_capacity_drops_new_events_and_missing_clock_is_distinct() {
+    assert!(Timeline::new(0).is_none());
+    assert!(Timeline::new(MAX_TRACE_EVENTS + 1).is_none());
+    let mut trace = Timeline::new(2).unwrap();
+    let first = Correlation { slot: 1, generation: 7, ordinal: 1 };
+    let reused = Correlation { slot: 1, generation: 8, ordinal: 1 };
+    trace.record(1, Some(first), Some((5, 20)), 12);
+    trace.record(2, Some(reused), Some((9, 3)), 0);
+    trace.record(3, None, None, 0);
+    trace.record(3, None, Some((1, 1)), 0);
+    assert_eq!(trace.events().len(), 2);
+    assert!(trace.events()[0].correlation == Some(first));
+    assert!(trace.events()[1].correlation == Some(reused));
+    assert_eq!(trace.events()[0].start_ns, 5);
+    assert!(trace.events()[0].completion == Completion::Unspecified);
+    assert_eq!(trace.overflow(), 1);
+    assert_eq!(trace.missing_clock(), 1);
+    trace.overflow = usize::MAX;
+    trace.record(4, None, Some((0, 0)), 0);
+    assert_eq!(trace.overflow(), usize::MAX);
+}
+
+#[test]
+fn sampling_same_identity_is_stable_and_rate_one_selects_every_identity() {
+    let identity = Correlation { slot: 17, generation: 43, ordinal: 2 };
+    assert!(identity.selected(1));
+    assert!(!identity.selected(0));
+    let selected = identity.selected(16);
+    for _ in 0..8 { assert_eq!(identity.selected(16), selected); }
+    let mut count = 0;
+    for generation in 1..129 {
+        if (Correlation { slot: 17, generation, ordinal: 2 }).selected(16) { count += 1; }
+    }
+    assert!(count > 0 && count < 128);
+}
+
+#[test]
+fn timeline_retains_wait_disposition_with_its_original_identity() {
+    let mut trace = Timeline::new(2).unwrap();
+    let first = Correlation { slot: 1, generation: 7, ordinal: 1 };
+    let reused = Correlation { slot: 1, generation: 8, ordinal: 1 };
+    trace.record_with_completion(1, Some(first), Some((5, 20)), 0, Completion::Resumed);
+    trace.record_with_completion(1, Some(reused), Some((9, 3)), 0, Completion::Terminal);
+    assert!(trace.events()[0].correlation == Some(first));
+    assert!(trace.events()[0].completion == Completion::Resumed);
+    assert!(trace.events()[1].correlation == Some(reused));
+    assert!(trace.events()[1].completion == Completion::Terminal);
+}
+
+#[test]
+fn timeline_keeps_explicit_http2_domain_separate_from_request_ordinal() {
+    let mut trace = Timeline::new(4).unwrap();
+    let stream = Correlation { slot: 1, generation: 7, ordinal: 3 };
+    trace.record(1, Some(stream), Some((1, 2)), 0);
+    trace.record_with_domain(2, Some(stream), Some((3, 4)), 0, Completion::Unspecified, Domain::Http2Stream);
+    assert!(trace.events()[0].domain == Domain::Http1);
+    assert!(trace.events()[1].domain == Domain::Http2Stream);
+}

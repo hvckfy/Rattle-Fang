@@ -1,0 +1,125 @@
+#![dialect(Rust)]
+
+//! Optional verified-TLS PostgreSQL sessions. PostgreSQL framing and query
+//! execution stay in fang_postgres; all crypto and TLS use the OpenSSL adapter.
+
+mod scram;
+
+use fang_postgres::{Error, Session, SessionPool, Transport};
+use fang_tls_openssl::{cleanse, TlsStream};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+pub struct SecureTransport { stream: TlsStream }
+
+impl Transport for SecureTransport {
+    fn read_with_timeout(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.stream.read_with_timeout(buffer, timeout)
+    }
+    fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> io::Result<usize> {
+        self.stream.write_with_timeout(bytes, timeout)
+    }
+}
+
+pub type Connection = Session<SecureTransport>;
+pub type Pool = SessionPool<SecureTransport>;
+
+/// Owned connection configuration; intentionally not Debug. The caller supplies
+/// a specific address, expected certificate identity and trusted CA file.
+pub struct Config {
+    address: SocketAddr,
+    identity: String,
+    ca_file: String,
+    user: String,
+    database: String,
+    password: Vec<u8>,
+}
+
+impl Config {
+    pub fn new(address: SocketAddr, identity: &str, ca_file: &str, user: &str, database: &str,
+        password: &[u8]) -> Result<Self, Error> {
+        scram::validate_credentials(user, password)?;
+        if address.port() == 0 || identity.is_empty() || identity.len() > 253 || identity.as_bytes().contains(&0)
+            || ca_file.is_empty() || ca_file.len() > 4095 || ca_file.as_bytes().contains(&0)
+            || database.is_empty() || database.len() > 63 || database.as_bytes().contains(&0) {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self {
+            address, identity: String::from(identity), ca_file: String::from(ca_file),
+            user: String::from(user), database: String::from(database), password: password.to_vec(),
+        })
+    }
+}
+
+impl Drop for Config {
+    fn drop(&mut self) { cleanse(self.password.as_mut_slice()); }
+}
+
+fn remaining(start: &Instant, timeout: Duration) -> Result<Duration, Error> {
+    let elapsed = start.elapsed();
+    if elapsed >= timeout { return Err(Error::Timeout); }
+    Ok(timeout - elapsed)
+}
+
+fn transport_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
+        _ => Error::TransportSecurity,
+    }
+}
+
+/// Establish the PostgreSQL SSLRequest negotiation, require TLS, verify the
+/// server certificate/identity, then require mutual SCRAM-SHA-256 proof.
+/// No plaintext fallback, trust authentication, or password messages in clear.
+pub fn connect(config: &Config, startup_timeout: Duration, operation_timeout: Duration) -> Result<Connection, Error> {
+    let max = Duration::from_secs(60);
+    if startup_timeout == Duration::ZERO || startup_timeout > max
+        || operation_timeout == Duration::ZERO || operation_timeout > max {
+        return Err(Error::InvalidInput);
+    }
+    let start = Instant::now();
+    let mut socket = TcpStream::connect_timeout(&config.address, remaining(&start, startup_timeout)?)
+        .map_err(transport_error)?;
+    socket.set_nodelay(true).map_err(transport_error)?;
+    let mut request: &[u8] = &[0, 0, 0, 8, 4, 210, 22, 47]; // PostgreSQL SSLRequest
+    while !request.is_empty() {
+        socket.set_write_timeout(Some(remaining(&start, startup_timeout)?)).map_err(transport_error)?;
+        match socket.write(request) {
+            Ok(0) => return Err(Error::TransportSecurity),
+            Ok(n) => {
+                if n > request.len() { return Err(Error::Protocol); }
+                request = &request[n..];
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+            Err(error) => return Err(transport_error(error)),
+        }
+    }
+    let mut response = [0; 1];
+    socket.set_read_timeout(Some(remaining(&start, startup_timeout)?)).map_err(transport_error)?;
+    socket.read_exact(&mut response).map_err(transport_error)?;
+    if response[0] != b'S' { return Err(Error::TransportSecurity); }
+    let stream = TlsStream::upgrade(socket, config.identity.as_str(), config.ca_file.as_str(),
+        remaining(&start, startup_timeout)?).map_err(transport_error)?;
+    let mut auth = scram::Scram::new(config.user.as_str(), &config.password)?;
+    Session::authenticate(SecureTransport { stream }, config.user.as_str(), config.database.as_str(),
+        &mut auth, remaining(&start, startup_timeout)?, operation_timeout)
+}
+
+/// Own the connection configuration in a bounded lazy pool. Explicit release
+/// resets idle sessions; dropping an unreleased lease closes the connection.
+pub fn pool(config: Config, capacity: usize, operation_timeout: Duration) -> Result<Pool, Error> {
+    SessionPool::with_connector(capacity, operation_timeout, move |timeout| {
+        connect(&config, timeout, operation_timeout)
+    })
+}
+
+#[test]
+fn rejects_incomplete_secure_configuration() {
+    let address: SocketAddr = "127.0.0.1:5432".parse().unwrap();
+    assert!(Config::new(address, "", "/ca.pem", "u", "d", b"password").is_err());
+    assert!(Config::new(address, "localhost", "", "u", "d", b"password").is_err());
+    assert!(Config::new(address, "localhost", "/ca.pem", "u", "d", &[0]).is_err());
+    assert!(Config::new(address, "localhost", "/ca.pem", "u", "d", &vec![b'a'; 1025]).is_err());
+    assert!(Config::new(address, "localhost", "/ca.pem", "u", "d", b"password").is_ok());
+}

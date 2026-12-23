@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+
+// No foreign pointer is exposed to Rattle. Foreign handles are validated
+// numeric identifiers; invalid or already-released identifiers are rejected.
+// Every slice is passed as address and length, borrowed only for this call.
+// The shim is assumed to respect these bounds and initialize its outputs;
+// the verdict explicitly names these imported contracts. No cryptographic
+// or transport correctness theorem follows from them.
+unsafe extern "C" {
+    pub safe fn fang_tls_open(fd: i32, identity: &[u8], ca_file: &[u8], timeout_ms: u64, error: &mut i32) -> u64;
+    pub safe fn fang_tls_read(handle: u64, data: &mut [u8], timeout_ms: u64) -> i32;
+    pub safe fn fang_tls_write(handle: u64, data: &[u8], timeout_ms: u64) -> i32;
+    pub safe fn fang_tls_close(handle: u64);
+    pub safe fn fang_crypto_sha256(data: &[u8], output: &mut [u8]) -> bool;
+    pub safe fn fang_crypto_hmac_sha256(key: &[u8], data: &[u8], output: &mut [u8]) -> bool;
+    pub safe fn fang_crypto_pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, output: &mut [u8]) -> bool;
+    pub safe fn fang_crypto_random_fill(output: &mut [u8]) -> bool;
+    pub safe fn fang_crypto_cleanse(data: &mut [u8]);
+    pub safe fn fang_crypto_constant_time_eq(a: &[u8], b: &[u8]) -> bool;
+}

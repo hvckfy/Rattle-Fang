@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "app_example",
+    root = "app_example.rt",
+    srcs = ["app_example.rt"],
+    deps = ["@fang//:fang", "@fang_postgres//:fang_postgres", "@rattle//library/std"],
+)

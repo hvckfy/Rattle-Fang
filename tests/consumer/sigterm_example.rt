@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, Request, RequestValues, Response, ServerConfig, Status};
+use std::io::{self, Read};
+use std::signal::{Signal, Signals};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static SIGNAL_FAILED: AtomicBool = AtomicBool::new(false);
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+fn held(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    println!("ENTERED");
+    // The test releases this synchronous handler after observing listener closure.
+    let mut release = [0u8; 1];
+    io::stdin().read_exact(&mut release).map_err(|_| ApplicationError::Internal)?;
+    if release[0] != b'R' { return Err(ApplicationError::Internal); }
+    Response::new(Status::Ok, b"active".to_vec()).ok_or(ApplicationError::Internal)
+}
+
+fn queued(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    QUEUED.fetch_add(1, Ordering::AcqRel);
+    Response::new(Status::Ok, b"queued".to_vec()).ok_or(ApplicationError::Internal)
+}
+
+fn main() -> io::Result<()> {
+    // All subsequently created threads inherit the blocked SIGTERM mask.
+    let signals = Signals::new(&[Signal::Terminate])?;
+    let mut mode = [0u8; 1];
+    io::stdin().read_exact(&mut mode)?;
+    let drain_timeout = match mode[0] {
+        b'D' => Duration::from_secs(20),
+        b'X' => Duration::ZERO,
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    thread::spawn_detached(move || {
+        let mut first = true;
+        loop {
+            match signals.wait() {
+                Ok(Signal::Terminate) => {
+                    if first {
+                        STOP.store(true, Ordering::Release);
+                        first = false;
+                        println!("STOP");
+                    } else {
+                        // This application deliberately does not escalate a second SIGTERM.
+                        println!("SECOND");
+                    }
+                }
+                _ => {
+                    SIGNAL_FAILED.store(true, Ordering::Release);
+                    STOP.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    });
+    let mut app = App::new();
+    app.configure(ServerConfig { idle_timeout: Duration::from_secs(30), read_timeout: Duration::from_secs(30), ..ServerConfig::default() });
+    app.get(b"/held", held)?;
+    app.get(b"/queued", queued)?;
+    let bound = app.bind("127.0.0.1:0")?;
+    println!("READY {}", bound.local_addr()?.port());
+    bound.run_concurrent(&STOP, ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout })?;
+    if SIGNAL_FAILED.load(Ordering::Acquire) { return Err(io::ErrorKind::Other.into()); }
+    println!("DONE {}", QUEUED.load(Ordering::Acquire));
+    Ok(())
+}

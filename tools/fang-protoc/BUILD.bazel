@@ -1,0 +1,5 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+rattle_binary(
+    name = "protoc_gen_rattle",
+    deps = ["@fang_protobuf//:fang_protobuf", "@rattle//library/std"],
+)

@@ -1,0 +1,146 @@
+#![dialect(Rust)]
+
+use fang::{Http2Config, Http2Server};
+use fang_grpc::{MetadataValue, Status};
+use fang_grpc_server::{Call, CallError, GrpcRouter};
+use fang_protobuf::{Reader, Writer};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn echo(_: &Call<'_>, payload: &[u8]) -> Result<Vec<u8>, CallError> {
+    let mut reader = Reader::new(payload).map_err(|_| Status::Internal)?;
+    let mut value = 0u32;
+    while let Some(field) = reader.next().map_err(|_| Status::Internal)? {
+        if field.number() == 1 { value = field.uint32().map_err(|_| Status::Internal)?; }
+    }
+    let mut writer = Writer::new();
+    writer.uint32(1, value).map_err(|_| Status::Internal)?;
+    Ok(writer.finish())
+}
+
+fn main() -> io::Result<()> {
+    let mut app = GrpcRouter::new();
+    app.add_unary("/demo.Greeter/Echo", echo).unwrap();
+    assert!(app.add_unary("/demo.Greeter/Echo", echo).is_err());
+    assert!(app.add_unary("/demo.Greeter/Echo?x", echo).is_err());
+    app.add_unary("/demo.Greeter/Empty", |_: &Call<'_>, _| Ok(Vec::new())).unwrap();
+    app.add_unary("/demo.Greeter/Metadata", |call: &Call<'_>, payload| {
+        let mut binaries = Vec::new();
+        let mut text = false;
+        for entry in call.metadata() {
+            if entry.name == "trace-bin" {
+                if let MetadataValue::Binary(bytes) = &entry.value { binaries.push(bytes.clone()); }
+                else { return Err(Status::Internal.into()); }
+            }
+            if entry.name == "x-id" {
+                text = entry.value == MetadataValue::Ascii("value".to_string());
+            }
+        }
+        if !text || binaries != vec![b"f".to_vec(), b"fo".to_vec(), b"\x00\xff".to_vec(), Vec::new()] {
+            return Err(Status::InvalidArgument.into());
+        }
+        echo(call, payload)
+    }).unwrap();
+    app.add_unary("/demo.Greeter/PublicError", |_: &Call<'_>, _| {
+        Err(CallError::with_public_message(Status::InvalidArgument, " bad%\n雪 ").unwrap())
+    }).unwrap();
+    app.add_unary("/demo.Greeter/Internal", |_: &Call<'_>, _| {
+        Err(CallError::with_public_message(Status::Internal, "private exception").unwrap())
+    }).unwrap();
+    let overrun = Arc::new(AtomicUsize::new(0));
+    let overrun_count = overrun.clone();
+    app.add_unary("/demo.Greeter/Overrun", move |_: &Call<'_>, _| {
+        thread::sleep(Duration::from_millis(700));
+        overrun.fetch_add(1, Ordering::Release);
+        Ok(b"late".to_vec())
+    }).unwrap();
+    app.add_unary("/demo.Greeter/OverrunCount", move |_: &Call<'_>, _| {
+        Ok(vec![overrun_count.load(Ordering::Acquire) as u8])
+    }).unwrap();
+    app.add_unary("/demo.Greeter/Large", |_: &Call<'_>, _| Ok(vec![b'x'; 32768])).unwrap();
+    app.add_unary("/demo.Greeter/TooLarge", |_: &Call<'_>, _| Ok(vec![b'x'; 65532])).unwrap();
+    // Independent-client fixture: opaque message at the exact unary cap.
+    app.add_unary("/demo.Greeter/Reflect", |_: &Call<'_>, payload| Ok(payload.to_vec())).unwrap();
+    let deadline_started = Arc::new(AtomicUsize::new(0));
+    let deadline_observed = Arc::new(AtomicUsize::new(0));
+    let drain_started = Arc::new(AtomicUsize::new(0));
+    let drain_observed = Arc::new(AtomicUsize::new(0));
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let ds = deadline_started.clone();
+    let observed = deadline_observed.clone();
+    app.add_unary("/demo.Greeter/DeadlineWitness", move |call: &Call<'_>, _| {
+        ds.fetch_add(1, Ordering::Release);
+        // Observe the server's own absolute clock deadline even if the client
+        // locally times out and resets first. This fixture is not a handler pattern.
+        while Instant::try_now().map_err(|_| Status::Internal)? < call.deadline() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(call.is_cancelled());
+        observed.fetch_add(1, Ordering::Release);
+        Ok(Vec::new())
+    }).unwrap();
+    let drain_entered = drain_started.clone();
+    let drain_expected = drain_started.clone();
+    let after_stop = drain_observed.clone();
+    let stop_latch = stop_requested.clone();
+    app.add_unary("/demo.Greeter/DrainWitness", move |_: &Call<'_>, payload| {
+        drain_entered.fetch_add(1, Ordering::Release);
+        // A successful reply must follow actual publication of the stop flag.
+        for _ in 0..5000 {
+            if stop_latch.load(Ordering::Acquire) {
+                after_stop.fetch_add(1, Ordering::Release);
+                return Ok(payload.to_vec());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(Status::Internal.into())
+    }).unwrap();
+    app.add_unary("/demo.Greeter/Witness", move |_: &Call<'_>, _| {
+        Ok(vec![deadline_started.load(Ordering::Acquire) as u8,
+            deadline_observed.load(Ordering::Acquire) as u8,
+            drain_started.load(Ordering::Acquire) as u8])
+    }).unwrap();
+    let started = Arc::new(AtomicUsize::new(0));
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let cancelled_early = Arc::new(AtomicUsize::new(0));
+    let observe_early = cancelled_early.clone();
+    let observe_started = started.clone();
+    let observe_cancelled = cancelled.clone();
+    app.add_unary("/demo.Greeter/Cooperative", move |call: &Call<'_>, _| {
+        started.fetch_add(1, Ordering::Release);
+        while !call.is_cancelled() { thread::sleep(Duration::from_millis(1)); }
+        if Instant::try_now().map_err(|_| Status::Internal)? < call.deadline() {
+            cancelled_early.fetch_add(1, Ordering::Release);
+        }
+        cancelled.fetch_add(1, Ordering::Release);
+        Ok(Vec::new())
+    }).unwrap();
+    app.add_unary("/demo.Greeter/Observe", move |_: &Call<'_>, _| {
+        Ok(vec![observe_started.load(Ordering::Acquire) as u8, observe_cancelled.load(Ordering::Acquire) as u8])
+    }).unwrap();
+    app.add_unary("/demo.Greeter/ObserveEarlyCancel", move |_: &Call<'_>, _| {
+        Ok(vec![observe_early.load(Ordering::Acquire) as u8])
+    }).unwrap();
+    let router = app.build().unwrap();
+    let server = Http2Server::bind("127.0.0.1:0", Http2Config {
+        connections: 64, workers: 4, drain_timeout: Duration::from_secs(2),
+    })?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            stop_requested.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run(&router, &stop);
+        control.join().unwrap()?;
+        assert_eq!(drain_expected.load(Ordering::Acquire), drain_observed.load(Ordering::Acquire));
+        served
+    })
+}

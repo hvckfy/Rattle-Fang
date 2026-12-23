@@ -1,0 +1,131 @@
+//! One-shot owned continuation: timer or readable socket, then one bounded response.
+//!
+//! The wait descriptor is owned by a parked connection, not by a sleeping worker.
+
+use crate::context::ApplicationError;
+use crate::protocol::{self, Response, Version};
+use crate::readiness::{checked, owned};
+use std::io;
+use std::net::TcpStream;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::linux;
+use std::time::{Duration, Instant};
+
+const MAX_WAIT_SECONDS: u64 = 60;
+const CLOCK_MONOTONIC: u32 = 1;
+const CLOSE_ON_EXEC: u32 = 0x80000;
+const NONBLOCKING: u32 = 0x800;
+
+pub(super) type Resume = Box<dyn FnOnce() -> Result<Vec<u8>, ApplicationError> + Send + Sync + 'static>;
+pub(super) type ReadResume = Box<dyn FnOnce(TcpStream) -> Result<Vec<u8>, ApplicationError> + Send + Sync + 'static>;
+
+pub(super) enum Plan {
+    After(Duration, Resume),
+    Readable(TcpStream, Duration, ReadResume),
+}
+
+pub(super) fn valid_wait(wait: Duration) -> bool { !wait.is_zero() && wait <= Duration::from_secs(MAX_WAIT_SECONDS) }
+
+fn timer(delay: Duration) -> io::Result<OwnedFd> {
+    let descriptor = owned(linux::timerfd_create(CLOCK_MONOTONIC, CLOSE_ON_EXEC | NONBLOCKING))?;
+    // Linux x86-64 itimerspec: interval zero, then relative value (seconds, nanoseconds).
+    let seconds = delay.as_secs().to_le_bytes();
+    let nanos = (delay.subsec_nanos() as u64).to_le_bytes();
+    let value = [
+        0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        seconds[0], seconds[1], seconds[2], seconds[3], seconds[4], seconds[5], seconds[6], seconds[7],
+        nanos[0], nanos[1], nanos[2], nanos[3], nanos[4], nanos[5], nanos[6], nanos[7],
+    ];
+    let mut old = [
+        0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    checked(linux::timerfd_settime(descriptor.as_raw_fd() as u32, 0, Some(&value), &mut old))?;
+    Ok(descriptor)
+}
+
+enum ActiveWait {
+    After(OwnedFd, Resume),
+    Readable(TcpStream, ReadResume),
+}
+
+pub(super) struct Reply {
+    pub(super) version: Version,
+    pub(super) is_head: bool,
+    pub(super) response: Response,
+    pub(super) plan: Box<Plan>,
+    pub(super) reuse: bool,
+    pub(super) may_close: bool,
+}
+
+/// A connection may store one active wait. No request or borrowed worker input is retained.
+pub(super) struct Active {
+    version: Version,
+    is_head: bool,
+    response: Response,
+    wait: ActiveWait,
+    deadline: Instant,
+    reuse: bool,
+    may_close: bool,
+}
+
+impl Reply {
+    pub(super) fn start(self, now: Instant, read_timeout: Duration) -> io::Result<Active> {
+        let (wait, duration) = match *self.plan {
+            Plan::After(delay, resume) => {
+                let fd = timer(delay)?;
+                // Allow a bounded scheduling grace after the kernel timer becomes ready.
+                (ActiveWait::After(fd, resume), delay + read_timeout.min(Duration::from_secs(MAX_WAIT_SECONDS)))
+            }
+            Plan::Readable(stream, timeout, resume) => {
+                stream.set_nonblocking(true)?;
+                (ActiveWait::Readable(stream, resume), timeout)
+            }
+        };
+        let deadline = now.checked_add(duration).ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(Active { version: self.version, is_head: self.is_head, response: self.response,
+            wait, deadline, reuse: self.reuse, may_close: self.may_close })
+    }
+}
+
+impl Active {
+    pub(super) fn fd(&self) -> RawFd {
+        match &self.wait {
+            ActiveWait::After(fd, _) => fd.as_raw_fd(),
+            ActiveWait::Readable(stream, _) => stream.as_raw_fd(),
+        }
+    }
+
+    // A caller may retain another handle to the same socket description. Its
+    // epoll registration cannot be left behind when this owner's descriptor closes.
+    pub(super) fn is_socket(&self) -> bool { matches!(&self.wait, ActiveWait::Readable(_, _)) }
+
+    pub(super) fn expired(&self, now: Instant) -> bool { now >= self.deadline }
+
+    /// The caller must own the unique parked connection and a matching readiness report.
+    /// Dropping an Active without this call drops the continuation without invoking it.
+    pub(super) fn finish<F: Fn() -> bool>(self, now: Instant, limit: usize, allow_reuse: F) -> Option<(Vec<u8>, bool, bool)> {
+        if self.expired(now) { return None; }
+        let Active { version, is_head, mut response, wait, reuse, may_close, .. } = self;
+        let result = match wait {
+            ActiveWait::After(fd, resume) => {
+                let mut expirations = [0u8; 8];
+                if checked(linux::read(fd.as_raw_fd() as u32, &mut expirations)).ok() != Some(8)
+                    || u64::from_le_bytes(expirations) == 0 { return None; }
+                resume()
+            }
+            ActiveWait::Readable(stream, resume) => resume(stream),
+        };
+        let body = match result {
+            Ok(body) if body.len() <= limit => body,
+            Ok(_) => return Some((protocol::application_error(version, ApplicationError::Internal, is_head)?, false, false)),
+            Err(error) => return Some((protocol::application_error(version, error, is_head)?, false, false)),
+        };
+        if response.set_body(body).is_err() {
+            return Some((protocol::application_error(version, ApplicationError::Internal, is_head)?, false, false));
+        }
+        let reuse = reuse && allow_reuse();
+        let method: &[u8] = if is_head { b"HEAD" } else { b"GET" };
+        Some((protocol::handler_response(version, &response, method, reuse)?, reuse, may_close))
+    }
+}

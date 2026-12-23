@@ -3,7 +3,7 @@ name: Source release
 on:
   pull_request:
   push:
-    tags: [v0.1.0]
+    tags: ['v*.*.*']
   workflow_dispatch:
 
 permissions:
@@ -15,13 +15,15 @@ concurrency:
 
 env:
   SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+  # Empty on pull requests; package-source.sh checks the tag against MODULE.bazel.
+  RELEASE_TAG: ${{ github.event_name != 'pull_request' && github.ref_name || '' }}
 
 jobs:
   package:
     if: >-
       always() && !cancelled() && (
         github.event_name == 'pull_request' ||
-        (github.ref == 'refs/tags/v0.1.0' &&
+        (startsWith(github.ref, 'refs/tags/v') &&
          (github.event_name == 'workflow_dispatch' ||
           (github.event.created && !github.event.deleted && !github.event.forced)))
       )
@@ -29,6 +31,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
+      archive: ${{ steps.archive.outputs.archive }}
+      directory: ${{ steps.archive.outputs.directory }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -42,7 +46,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
           echo "Source commit: $SOURCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
           if [[ $GITHUB_EVENT_NAME != pull_request ]]; then
-            test "$GITHUB_REF" = refs/tags/v0.1.0
+            test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG"
             test "$(git rev-parse --verify "$GITHUB_REF")" = "$GITHUB_SHA"
             git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master
             if [[ $GITHUB_EVENT_NAME == push ]]; then
@@ -58,7 +62,12 @@ jobs:
             sha256sum --version | head -n 1
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Archive the source commit
-        run: bash scripts/package-source.sh "$SOURCE_COMMIT" "$RUNNER_TEMP/package"
+        id: archive
+        run: |
+          bash scripts/package-source.sh "$SOURCE_COMMIT" "$RUNNER_TEMP/package" ${RELEASE_TAG:+"$RELEASE_TAG"}
+          archive=$(sed 's/^[0-9a-f]\{64\}  //' "$RUNNER_TEMP/package/SHA256SUMS")
+          test -f "$RUNNER_TEMP/package/$archive"
+          printf 'archive=%s\ndirectory=%s\n' "$archive" "${archive%.tar.gz}" >> "$GITHUB_OUTPUT"
       - id: upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -72,6 +81,9 @@ jobs:
     if: ${{ !cancelled() && needs.package.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      rattle: ${{ steps.toolchain.outputs.rattle }}
+      bazel: ${{ steps.toolchain.outputs.bazel }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -82,6 +94,8 @@ jobs:
           artifact-ids: ${{ needs.package.outputs.artifact }}
           path: ${{ runner.temp }}/candidate
       - name: Compare both files byte for byte and extract the candidate
+        env:
+          ARCHIVE: ${{ needs.package.outputs.archive }}
         run: |
           {
             git --version
@@ -91,24 +105,25 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cd "$RUNNER_TEMP/candidate"
           test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$SOURCE_COMMIT"
-          (cd "$GITHUB_WORKSPACE" && bash scripts/package-source.sh "$SOURCE_COMMIT" "$RUNNER_TEMP/rebuilt")
-          cmp fang-v0.1.0.tar.gz ../rebuilt/fang-v0.1.0.tar.gz
+          (cd "$GITHUB_WORKSPACE" && bash scripts/package-source.sh "$SOURCE_COMMIT" "$RUNNER_TEMP/rebuilt" ${RELEASE_TAG:+"$RELEASE_TAG"})
+          cmp "$ARCHIVE" "../rebuilt/$ARCHIVE"
           cmp SHA256SUMS ../rebuilt/SHA256SUMS
           sha256sum --check --strict SHA256SUMS
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
-          tar -xzf fang-v0.1.0.tar.gz -C "$RUNNER_TEMP"
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP"
       - name: Compare with the published assets on manual reproduction
         if: github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ needs.package.outputs.archive }}
         run: |
           cd "$RUNNER_TEMP"
-          gh release download v0.1.0 --repo "$GITHUB_REPOSITORY" --dir published \
-            --pattern fang-v0.1.0.tar.gz --pattern SHA256SUMS
-          cmp rebuilt/fang-v0.1.0.tar.gz published/fang-v0.1.0.tar.gz
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir published \
+            --pattern "$ARCHIVE" --pattern SHA256SUMS
+          cmp "rebuilt/$ARCHIVE" "published/$ARCHIVE"
           cmp rebuilt/SHA256SUMS published/SHA256SUMS
       - name: Check documentation from the extracted archive
-        working-directory: ${{ runner.temp }}/fang-v0.1.0
+        working-directory: ${{ runner.temp }}/${{ needs.package.outputs.directory }}
         run: |
           # The documentation checker uses git ls-files as its file inventory.
           git init -q
@@ -121,6 +136,10 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
+      - name: Record the toolchain for the release notes
+        id: toolchain
+        working-directory: ${{ runner.temp }}/${{ needs.package.outputs.directory }}
+        run: printf 'rattle=%s\nbazel=%s\n' "$RATTLE_COMMIT" "$(cat .bazelversion)" >> "$GITHUB_OUTPUT"
       - name: Restore the standard library proofs checked on master
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -131,7 +150,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Verify the archived runtime and dependent consumer
-        working-directory: ${{ runner.temp }}/fang-v0.1.0
+        working-directory: ${{ runner.temp }}/${{ needs.package.outputs.directory }}
         shell: bash
         run: |
           options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false)
@@ -145,22 +164,24 @@ jobs:
           bazel build "${options[@]}" //:consumer
           test -f bazel-bin/consumer
           test -x bazel-bin/consumer
-          bazel test "${options[@]}" --test_output=errors //:routing_loopback_test //:group_example_test //:health_example_test //:form_example_test //:cookie_example_test //:standalone_server_test //:context_loopback_test //:context_panic_test
-          bazel test "${options[@]}" --test_output=errors //:app_loopback_test //:nosniff_example_test //:cors_example_test //:referrer_policy_example_test //:in_process_test //:query_integer_example_test //:attachment_example_test //:upload_example_test //:sse_example_test //:label_preview_test //:request_id_example_test //:rest_example_test
-          bazel build "${options[@]}" //:app_example //:app_concurrent_example
+          bazel test "${options[@]}" --test_output=errors //:routing_loopback_test //:group_example_test //:compose_example_test //:compose_serving_test //:health_example_test //:form_example_test //:cookie_example_test //:standalone_server_test //:interruption_example_test //:context_loopback_test //:context_panic_test
+          bazel test "${options[@]}" --test_output=errors //:app_loopback_test //:nosniff_example_test //:cors_example_test //:referrer_policy_example_test //:trusted_proxy_example_test //:large_body_example_test //:body_reader_example_test //:app_config_example_test //:in_process_test //:status_example_test //:query_integer_example_test //:attachment_example_test //:upload_example_test //:sse_example_test //:label_preview_test //:record_example_test //:order_example_test //:input_example_test //:request_id_example_test //:rest_example_test
+          bazel build "${options[@]}" //:app_example //:app_concurrent_example //:body_budget_fixture //:sigterm_example
           timeout 20s python3 -I check-app-example.py
+          timeout 60s python3 -I check-body-budget.py
+          timeout 60s python3 -I check-sigterm.py
 
   publish:
     needs: [package, reproduce]
     if: >-
       github.repository == 'hvckfy/Rattle-Fang' && github.event_name == 'push' &&
-      github.ref == 'refs/tags/v0.1.0' && github.event.created &&
+      startsWith(github.ref, 'refs/tags/v') && github.event.created &&
       !github.event.deleted && !github.event.forced
     permissions:
       contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    concurrency: publish-fang-v0.1.0
+    concurrency: publish-fang-${{ github.ref_name }}
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -170,12 +191,16 @@ jobs:
         working-directory: assets
         env:
           GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ needs.package.outputs.archive }}
+          RATTLE: ${{ needs.reproduce.outputs.rattle }}
+          BAZEL: ${{ needs.reproduce.outputs.bazel }}
         run: |
-          target=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.1.0" --jq .object.sha)
+          test -n "$RATTLE" && test -n "$BAZEL"
+          target=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq .object.sha)
           test "$target" = "$GITHUB_SHA"
           existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
-            --jq '.[] | select(.tag_name == "v0.1.0") | .id')
+            --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")
           test -z "$existing"
-          gh release create v0.1.0 fang-v0.1.0.tar.gz SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --title 'Fang v0.1.0' \
-            --notes "Source only, from commit $GITHUB_SHA. No compiler or binary package."
+          gh release create "$RELEASE_TAG" "$ARCHIVE" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Fang $RELEASE_TAG" \
+            --notes "Source only, from commit $GITHUB_SHA. No compiler or binary package. Checked with Rattle $RATTLE and Bazel $BAZEL."
