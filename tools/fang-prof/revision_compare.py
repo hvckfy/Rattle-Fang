@@ -24,7 +24,8 @@ REPS = 4
 WORKLOAD = "buffer"
 MIN_CPU_TICKS = 20
 COMMON_PATHS = ("tools/fang-prof", ".bazelversion", ".bazelrc", "MODULE.bazel",
-                "MODULE.bazel.lock", "BUILD.bazel", "bazel", "proofs")
+                "MODULE.bazel.lock", "BUILD.bazel", "bazel", "proofs", "specs",
+                "tests/BUILD.bazel", "tests/exchange.rt")
 UNITS = {"rps": "completed validated HTTP responses/s",
          "p99_ns": "per-response round-trip ns",
          "server_cpu_ns_per_request": "process CPU ns/completed response",
@@ -63,8 +64,10 @@ def common_inputs(repo, sha):
         proc = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", sha + ":" + path],
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         result[path] = proc.stdout.strip() if proc.returncode == 0 else None
-    if not result["tools/fang-prof"] or not result[".bazelversion"] or not result["MODULE.bazel"] or not result["BUILD.bazel"]:
-        raise ValueError("compatible fixture and root build inputs are required")
+    required = ("tools/fang-prof", ".bazelversion", "MODULE.bazel", "BUILD.bazel",
+                "proofs", "specs", "tests/BUILD.bazel", "tests/exchange.rt")
+    if any(not result[path] for path in required):
+        raise ValueError("compatible fixture, root build/proof/spec and exchange test inputs are required")
     return result
 
 
@@ -221,6 +224,10 @@ def validate_rows(rows, masks, revisions, metadata):
             raise ValueError("arm rotation mismatch")
     if not all(row.get("binary_sha256") == metadata["binary_sha256"][row["comparison_arm"]] for row in rows):
         raise ValueError("binary identity mismatch")
+    for row in rows:
+        process = row.get("server_metrics", {})
+        if process.get("status") != "measured" or process.get("cpu", {}).get("status") != "measured":
+            raise ValueError("required process endpoint/CPU snapshot unavailable; comparison did not complete")
     ticks = {row["server_metrics"]["raw_cpu_ticks"]["ticks_per_second"] for row in rows
              if row.get("server_metrics", {}).get("raw_cpu_ticks") is not None}
     if type(metadata["ticks_per_second"]) is not int or metadata["ticks_per_second"] <= 0 or ticks - {metadata["ticks_per_second"]}:
@@ -299,7 +306,8 @@ def markdown(report):
               "", "Ordinary revision deltas and each revision's instrumentation overhead are separate comparisons. "
               "Do not subtract overhead as a causal correction. This buffer workload is not the JSON new-TCP benchmark.",
               "", "Server CPU ratios require at least 20 raw ticks per arm (a resolution warning threshold, "
-              "not an accuracy guarantee). Unavailable fields are not zero. RSS/PSS are endpoint observations; "
+              "not an accuracy guarantee). Required endpoint/CPU snapshot failure aborts the comparison; optional "
+              "unavailable fields are not zero. RSS/PSS are endpoint observations; "
               "instrumented logical copy/reservation lengths are not allocator totals or exclusive CPU.",
               "", "See the JSON for exact source/build identities, raw ticks/timebase, per-repeat metrics, "
               "observed affinity, aggregate stage observations and retention/loss."]

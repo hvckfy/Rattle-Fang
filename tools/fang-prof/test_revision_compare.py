@@ -30,7 +30,8 @@ class ComparisonTests(unittest.TestCase):
                               "arm": "baseline" if mode == "ordinary" else "core_instrumented",
                               "timeline": {"metadata": {"sample_rate": 16, "capacity": 16384}}
                               if mode == "isolated" else None,
-                              "server_metrics": {"raw_cpu_ticks": {"ticks_per_second": 100,
+                              "server_metrics": {"status": "measured", "cpu": {"status": "measured"},
+                                                 "raw_cpu_ticks": {"ticks_per_second": 100,
                                                                    "user": 20, "system": 10,
                                                                    "snapshot_elapsed_ns": 10**9}}})
 
@@ -65,6 +66,13 @@ class ComparisonTests(unittest.TestCase):
         next(r for r in rows if r["timeline"])["timeline"]["metadata"]["sample_rate"] = 1
         with self.assertRaises(ValueError):
             rev.validate_rows(rows, self.masks, self.revisions, self.meta)
+
+    def test_required_process_snapshot_failure(self):
+        for metrics in ({}, {"status": "measured"}, {"status": "measured", "cpu": {"status": "unavailable"}}):
+            rows = copy.deepcopy(self.rows)
+            rows[0]["server_metrics"] = metrics
+            with self.assertRaisesRegex(ValueError, "required process endpoint/CPU snapshot unavailable"):
+                rev.validate_rows(rows, self.masks, self.revisions, self.meta)
 
     def test_incompatible_metadata_and_timebase(self):
         for field, value in (("schema_version", 0), ("toolchain", "wrong"),
