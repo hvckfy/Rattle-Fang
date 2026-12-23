@@ -912,6 +912,83 @@ def number_spans(text):
                   r"profile_meter::span(&crate::profile_meter::\1, crate::profile_meter::ID_\1, ", text)
 
 
+# Fixed, all-event logical counters: no dynamic labels, no timestamps or heap
+# accounting. These anchors are applied after existing TLS/HTTP transformations.
+LOGICAL_NAMES = ("BUDGET_ACQUIRE", "BUDGET_REFUSE", "BUDGET_RELEASE",
+                 "BUDGET_NOOP", "UNBUDGETED_NOOP", "UNBUDGETED_GROW",
+                 "UNBUDGETED_DROP", "BODY_INITIAL_RESIZE", "BODY_GROW_RESIZE",
+                 "CHUNK_GROWTH", "BODY_BUFFER_COPY", "SERIALIZED_OUTPUT", "SERIALIZED_BODY_COPY")
+
+LOGICAL_COUNTERS = {
+    "src/body_budget.rt": [
+        ("        if bytes > *left { return false; }\n        *left -= bytes;\n        true",
+         "        let before = *left;\n"
+         "        if bytes > *left {\n"
+         "            crate::profile_meter::LOGICAL_BUDGET_REFUSE.record(before, *left, bytes);\n"
+         "            return false;\n        }\n"
+         "        *left -= bytes;\n"
+         "        crate::profile_meter::LOGICAL_BUDGET_ACQUIRE.record(before, *left, bytes);\n        true"),
+        ("        if bytes <= self.bytes { return true; }\n"
+         "        if let Some(budget) = self.budget {\n"
+         "            if !budget.take(bytes - self.bytes) { return false; }\n        }\n"
+         "        self.bytes = bytes;\n        true",
+         "        let before = self.bytes;\n"
+         "        if bytes <= self.bytes {\n"
+         "            if self.budget.is_some() { crate::profile_meter::LOGICAL_BUDGET_NOOP.record(before, self.bytes, bytes); }\n"
+         "            else { crate::profile_meter::LOGICAL_UNBUDGETED_NOOP.record(before, self.bytes, bytes); }\n"
+         "            return true;\n        }\n"
+         "        if let Some(budget) = self.budget {\n"
+         "            if !budget.take(bytes - self.bytes) { return false; }\n        }\n"
+         "        self.bytes = bytes;\n"
+         "        if self.budget.is_none() { crate::profile_meter::LOGICAL_UNBUDGETED_GROW.record(before, self.bytes, self.bytes - before); }\n"
+         "        true"),
+        ("        if let Some(budget) = self.budget { *budget.left.lock().unwrap() += self.bytes; }",
+         "        if let Some(budget) = self.budget {\n"
+         "            let mut left = budget.left.lock().unwrap();\n"
+         "            let before = *left;\n"
+         "            *left += self.bytes;\n"
+         "            crate::profile_meter::LOGICAL_BUDGET_RELEASE.record(before, *left, self.bytes);\n"
+         "        } else {\n"
+         "            crate::profile_meter::LOGICAL_UNBUDGETED_DROP.record(self.bytes, 0, self.bytes);\n"
+         "        }"),
+    ],
+    "src/lib.rt": [
+        ("        if offset == request.body.len() { request.body.resize(length.min(2 * offset), 0); }",
+         "        if offset == request.body.len() {\n"
+         "            let before = request.body.len();\n"
+         "            request.body.resize(length.min(2 * offset), 0);\n"
+         "            let after = request.body.len();\n"
+         "            crate::profile_meter::LOGICAL_BODY_GROW_RESIZE.record(before, after, after.saturating_sub(before));\n"
+         "        }"),
+        ("        let copied = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;\n",
+         "        let copied = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;\n"
+         "        crate::profile_meter::LOGICAL_BODY_BUFFER_COPY.record(0, copied, copied);\n"),
+        ("    let mut chunks = protocol::Chunks::new(config.request_body_limit);",
+         "    let mut chunks = protocol::Chunks::new(config.request_body_limit);\n"
+         "    let mut logical_growth = crate::profile_meter::ChunkGrowth::new();"),
+        ("            match chunks.push(byte, &mut request.body, config.request_body_limit) {",
+         "            let before = request.body.len();\n"
+         "            let decision = chunks.push(byte, &mut request.body, config.request_body_limit);\n"
+         "            logical_growth.observe(before, request.body.len());\n"
+         "            match decision {"),
+    ],
+    "src/protocol.rt": [
+        ("        request.body.resize(length.min(BODY_LIMIT), 0);",
+         "        let before = request.body.len();\n"
+         "        request.body.resize(length.min(BODY_LIMIT), 0);\n"
+         "        let after = request.body.len();\n"
+         "        crate::profile_meter::LOGICAL_BODY_INITIAL_RESIZE.record(before, after, after.saturating_sub(before));"),
+        ("    if payload { wire.extend_from_slice(body); }\n    Some(wire)",
+         "    if payload {\n"
+         "        let before = wire.len();\n"
+         "        wire.extend_from_slice(body);\n"
+         "        crate::profile_meter::LOGICAL_SERIALIZED_BODY_COPY.record(before, wire.len(), body.len());\n"
+         "    }\n"
+         "    crate::profile_meter::LOGICAL_SERIALIZED_OUTPUT.record(0, wire.len(), wire.len());\n    Some(wire)"),
+    ],
+}
+
+
 def transform(root, sample_rate=16, capacity=16384):
     trace_config(sample_rate, capacity)
     stages = []
@@ -973,6 +1050,8 @@ def transform(root, sample_rate=16, capacity=16384):
                                 "if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }\n"
                                 "        let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, "
                                 "lease.connection.served.saturating_add(1));")
+        for old, new in LOGICAL_COUNTERS.get(path, []):
+            text = replace_once(text, old, new)
         # Every span has a fixed numeric vocabulary entry in the isolated copy.
         text = number_spans(text)
         source.write_text(text)
@@ -1014,6 +1093,8 @@ def transform(root, sample_rate=16, capacity=16384):
     meter_source += "\n" + "\n".join(f"pub(super) const ID_{name}: usize = {index};" for index, name in enumerate(stages))
     meter_source += f"\nconst TRACE_RATE: usize = {sample_rate};\nconst TRACE_CAPACITY: usize = {capacity};\n"
     meter_source += (root / "tools/fang-prof/core_trace.rt").read_text()
+    meter_source += "\n" + "\n".join(f"pub(super) static LOGICAL_{name}: LogicalCounter = LogicalCounter::new();" for name in LOGICAL_NAMES) + "\n"
+    meter_source += (root / "tools/fang-prof/logical_counts.rt").read_text()
     meter_source += "\npub enum TlsPhase {\n" + "\n".join(f"    {variant}," for variant, _ in TLS_STAGES) + "\n}\n"
     meter_source += """
 // Exported only by the generated archive; no production Fang API change.
@@ -1088,10 +1169,11 @@ pub fn print_core_profile() {
 """
     meter_source += "\n".join(f'    print_meter("{name.lower()}", &{name});' for name in stages) + "\n"
     meter_source += "\n".join(f'    println!("TRACE_STAGE {index} {name.lower()}");' for index, name in enumerate(stages))
+    meter_source += "\n" + "\n".join(f'    LOGICAL_{name}.report("{name.lower()}");' for name in LOGICAL_NAMES)
     meter_source += "\n    print_trace();\n}\n"
     (root / "src/profile_meter.rt").write_text(meter_source)
     lib = root / "src/lib.rt"
-    lib.write_text(replace_once(lib.read_text(), "mod pool;\n", "mod pool;\nmod profile_meter;\npub use crate::profile_meter::{initialize_core_trace, initialize_core_trace_all, profile_deferred_publications, print_core_profile, profile_tls_connection_id, profile_tls_enter, profile_tls_span, TlsPhase, TlsScope, TlsContext, profile_grpc_enter, profile_grpc_span, GrpcPhase, GrpcScope, GrpcContext};\n"))
+    lib.write_text(replace_once(lib.read_text(), "mod pool;\n", "mod pool;\nmod profile_meter;\npub use crate::profile_meter::{initialize_core_trace, initialize_core_trace_all, profile_deferred_publications, profile_budget_totals, print_core_profile, profile_tls_connection_id, profile_tls_enter, profile_tls_span, TlsPhase, TlsScope, TlsContext, profile_grpc_enter, profile_grpc_span, GrpcPhase, GrpcScope, GrpcContext};\n"))
     fixture = root / "tools/fang-prof/fixture.rt"
     fixture_text = replace_once(fixture.read_text(), "    let instrument = match args.next_bytes() {",
                                 "    let mut trace_all = false;\n    let instrument = match args.next_bytes() {")
@@ -1102,6 +1184,7 @@ pub fn print_core_profile() {
                                 "    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }\n"
                                 "    if trace_all { fang::initialize_core_trace_all(); } else { fang::initialize_core_trace(); }")
     fixture_text = replace_once(fixture_text, "0usize.to_le_bytes().to_vec()", "fang::profile_deferred_publications().to_le_bytes().to_vec()")
+    fixture_text = replace_once(fixture_text, "let (acquired, released) = (0usize, 0usize);", "let (acquired, released) = fang::profile_budget_totals();")
     fixture.write_text(replace_once(fixture_text, '    Ok(())\n}\n', '    fang::print_core_profile();\n    Ok(())\n}\n'))
     # Use the canonical independent H2 consumer fixture. Only the archived
     # instrumented copy gains a trace selector/export; baseline is unmodified.
