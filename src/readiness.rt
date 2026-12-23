@@ -35,8 +35,9 @@ const LASTING_TOKEN: u64 = 0x2000_0000;
 ///
 /// A registration for one report stays silent after it until it is armed again, so
 /// whoever takes its token owns the descriptor until then. A lasting registration
-/// reports every arrival, also while somebody owns the descriptor. Closing a
-/// descriptor ends its registration.
+/// reports again after a later arrival, also while somebody owns the descriptor.
+/// Arrivals that come before a report is taken can share it, so nobody may count
+/// reports. Closing a descriptor ends its registration.
 pub(super) struct Readiness {
     events: OwnedFd,
     bell: OwnedFd,
@@ -57,8 +58,8 @@ impl Readiness {
         self.register(fd, READABLE | ONE_SHOT, token)
     }
 
-    /// Register a socket for a report of every arrival. Bytes that stay unread are
-    /// not reported again. The token leaves `LASTING_TOKEN` and `ENDED_TOKEN` clear.
+    /// Register a socket for a report after each new arrival. Several arrivals can
+    /// share one report, and bytes that stay unread are not reported again. The token leaves `LASTING_TOKEN` and `ENDED_TOKEN` clear.
     pub(super) fn add_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {
         self.register(fd, READABLE | PEER_CLOSED | EVERY_ARRIVAL, token | LASTING_TOKEN)
     }

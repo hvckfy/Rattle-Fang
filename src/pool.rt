@@ -1078,6 +1078,20 @@ fn requests_behind_a_full_buffer_are_served() {
     assert_eq!(pool.readiness.look().unwrap(), None);
 }
 
+/// Wait until the end of the only connection has arrived. A separate registration
+/// observes it, so the report of the pool stays untaken and then covers the end too.
+#[cfg(test)]
+fn await_end(pool: &Pool) {
+    let fd = pool.slots[0].lock().unwrap().parked.as_ref().unwrap().stream.as_raw_fd();
+    let observer = Readiness::new().unwrap();
+    observer.add_lasting(fd, 0).unwrap();
+    let start = Instant::now();
+    while observer.look().unwrap() != Some(ENDED_TOKEN) {
+        assert!(start.elapsed() < Duration::from_secs(5), "the end did not arrive");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn a_reset_that_comes_with_a_request_frees_the_slot() {
     use std::io::Write;
@@ -1097,13 +1111,18 @@ fn a_reset_that_comes_with_a_request_frees_the_slot() {
     // Closing with an unread response resets the connection behind the request.
     assert!(readiness::is_readable(&client));
     drop(client);
-    let token = pool.readiness.wait().unwrap().unwrap();
+    await_end(&pool);
+    let token = pool.readiness.look().unwrap().unwrap();
     assert_ne!(token & ENDED_TOKEN, 0);
     pool.serve(pool.claim(token).unwrap(), &mut input);
     // No sweep runs here, so only a report can free the slot.
+    let start = Instant::now();
     while !pool.is_empty() {
-        let token = pool.readiness.look().unwrap().unwrap();
-        pool.serve(pool.claim(token).unwrap(), &mut input);
+        assert!(start.elapsed() < Duration::from_secs(5), "the slot stayed in use");
+        match pool.readiness.look().unwrap() {
+            Some(token) => if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input); },
+            None => thread::sleep(Duration::from_millis(1)),
+        }
     }
 }
 
@@ -1120,6 +1139,7 @@ fn a_close_that_comes_with_a_request_frees_the_slot() {
     let (mut client, _) = answered(&pool, &listener);
     client.write_all(KEPT_REQUEST).unwrap();
     client.shutdown(Shutdown::Write).unwrap();
+    await_end(&pool);
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     let token = pool.readiness.look().unwrap().unwrap();
     assert_ne!(token & ENDED_TOKEN, 0);
