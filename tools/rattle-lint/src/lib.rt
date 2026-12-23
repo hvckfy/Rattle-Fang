@@ -1,0 +1,131 @@
+#![dialect(Rust)]
+
+//! Standalone, conservative lexical lint. Supported subset only: no semantic
+//! compiler, macro expansion, AnTT proof analysis or automatic correction.
+mod lexer;
+mod naming;
+mod config;
+mod paths;
+pub use crate::config::{Config, Exemption, ConfigError};
+pub use crate::paths::{valid_path, read_bounded, ReadError};
+pub const MAX_SOURCE_BYTES:usize=1_048_576;
+pub const MAX_CONFIG_BYTES:usize=65_536;
+pub const MAX_DEPTH:usize=128;
+pub const MAX_TOKENS:usize=200_000;
+pub const MAX_DIAGNOSTICS:usize=4096;
+pub const MAX_FILES:usize=4096;
+pub const MAX_TOTAL_BYTES:usize=64*MAX_SOURCE_BYTES;
+pub const MAX_TOTAL_DIAGNOSTICS:usize=100_000;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Rule{Snake,Pascal,Upper,FinalNewline,Coverage,Input,Limit}
+impl Rule{
+    pub fn id(self)->&'static str{
+        match self{Self::Snake=>"RL001",Self::Pascal=>"RL002",Self::Upper=>"RL003",Self::FinalNewline=>"RL004",
+            Self::Coverage=>"RL090",Self::Input=>"RL091",Self::Limit=>"RL092"}
+    }
+    pub fn severity(self)->&'static str{
+        match self{Self::Coverage=>"warning",_=>"error"}
+    }
+    pub fn message(self)->&'static str{
+        match self{Self::Snake=>"name must be snake_case",Self::Pascal=>"name must be PascalCase",Self::Upper=>"name must be UPPER_SNAKE_CASE",
+            Self::FinalNewline=>"source must end in a newline",Self::Coverage=>"unsupported syntax or lexical coverage; no naming result",
+            Self::Input=>"invalid source/path/config input",Self::Limit=>"bounded analysis limit exceeded"}
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Coverage{Supported,Unsupported,Invalid,Excluded}
+impl Coverage{
+    pub fn name(self)->&'static str{
+        match self{Self::Supported=>"supported-subset",Self::Unsupported=>"unsupported",Self::Invalid=>"invalid",Self::Excluded=>"excluded"}
+    }
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Diagnostic{
+    pub rule:Rule,pub line:usize,pub column:usize,pub symbol:String,
+}
+#[derive(Debug)]
+pub struct Suppression{
+    pub rule:String,pub line:usize,pub column:usize,pub symbol:String,pub reason:String,
+}
+#[derive(Debug)]
+pub struct Report{
+    pub coverage:Coverage,
+    pub diagnostics:Vec<Diagnostic>,
+    pub examined_names:usize,
+    pub opaque_groups:usize,
+    pub skipped_contexts:usize,
+    pub suppressed:Vec<Suppression>,
+}
+impl Report{
+    pub fn exit_status(&self)->u8{
+        match self.coverage{
+            Coverage::Unsupported|Coverage::Invalid|Coverage::Excluded=>2,
+            Coverage::Supported=>if self.diagnostics.is_empty(){0}else{1},
+        }
+    }
+}
+fn location(lines:&[usize],offset:usize)->(usize,usize){
+    let mut lo=0;let mut hi=lines.len();
+    while lo+1<hi{
+        let mid=lo+(hi-lo)/2;
+        if lines[mid]<=offset{lo=mid;}else{hi=mid;}
+    }
+    (lo+1,offset-lines[lo]+1)
+}
+fn line_starts(src:&[u8])->Vec<usize>{
+    let mut starts=vec![0usize];
+    for i in 0..src.len(){if src[i]==b'\n'{starts.push(i+1);}}
+    starts
+}
+fn excluded(reason:&str)->Report{Report{coverage:Coverage::Excluded,diagnostics:Vec::new(),examined_names:0,opaque_groups:0,skipped_contexts:0,
+    suppressed:vec![Suppression{rule:String::from("RL000"),line:1,column:1,symbol:String::from("-"),reason:String::from(reason)}]}}
+fn failure(rule:Rule,coverage:Coverage,at:usize,lines:&[usize])->Report{
+    let (line,column)=location(lines,at);
+    Report{coverage,diagnostics:vec![Diagnostic{rule,line,column,symbol:String::from("-")}],
+        examined_names:0,opaque_groups:0,skipped_contexts:0,suppressed:Vec::new()}
+}
+/// Report deterministic in increasing source position. Unknown syntax discards
+/// *all* potential findings rather than reporting false success/partial names.
+pub fn lint(path:&str,src:&[u8],config:&Config)->Report{
+    if !valid_path(path)||!(path.ends_with(".rt")||path.ends_with(".rs")){
+        return failure(Rule::Input,Coverage::Invalid,0,&[0]);
+    }
+    if let Some(reason)=config.excluded(path){return excluded(reason);}
+    if src.len()>MAX_SOURCE_BYTES{return failure(Rule::Limit,Coverage::Invalid,0,&[0]);}
+    let lines=line_starts(src);
+    if src.contains(&0)||std::str::from_utf8(src).is_err(){return failure(Rule::Input,Coverage::Invalid,0,&lines);}
+    let raw=match lexer::lex(src){Ok(v)=>v,Err(e)=>return failure(if e.limit{Rule::Limit}else{Rule::Coverage},if e.limit{Coverage::Invalid}else{Coverage::Unsupported},e.at,&lines)};
+    let (tokens,opaque,rust)=match lexer::visible(src,&raw){Ok(v)=>v,Err(e)=>return failure(if e.limit{Rule::Limit}else{Rule::Coverage},if e.limit{Coverage::Invalid}else{Coverage::Unsupported},e.at,&lines)};
+    if path.ends_with(".rt")&&!rust{return failure(Rule::Coverage,Coverage::Unsupported,0,&lines);}
+    // Proof text, unsupported grammar, or unknown identifier/literal tokens
+    // are not parsed. Any occurrence outside opaque groups invalidates the
+    // whole source's coverage, even when earlier declarations looked obvious.
+    for i in 0..tokens.len(){
+        let t=&tokens[i];
+        let proof_for=t.text(src)==b"for"&&matches!(tokens.get(i+1),Some(next) if next.kind==lexer::Kind::Literal);
+        if proof_for||t.kind==lexer::Kind::Unknown || (t.kind==lexer::Kind::Punct&&t.text(src)==b"$") || (t.kind==lexer::Kind::Name&&naming::proof_word(t.text(src))){
+            return failure(Rule::Coverage,Coverage::Unsupported,t.start,&lines);
+        }
+    }
+    let scan=match naming::scan(src,&tokens){
+        Ok(v)=>v,Err(at)=>return failure(Rule::Limit,Coverage::Invalid,at,&lines),
+    };
+    let mut diagnostics=Vec::new();let mut suppressed=Vec::new();
+    for finding in scan.findings{
+        let symbol=String::from_utf8(src[finding.start..finding.end].to_vec()).unwrap();
+        let (line,column)=location(&lines,finding.start);
+        if let Some(reason)=config.suppressed(path,finding.rule.id(),&symbol){
+            suppressed.push(Suppression{rule:String::from(finding.rule.id()),line,column,symbol,reason:String::from(reason)});continue;
+        }
+        diagnostics.push(Diagnostic{rule:finding.rule,line,column,symbol});
+    }
+    if !src.is_empty()&&src[src.len()-1]!=b'\n'{
+        if diagnostics.len()>=MAX_DIAGNOSTICS{return failure(Rule::Limit,Coverage::Invalid,src.len(),&lines);}
+        let(line,column)=location(&lines,src.len());
+        if let Some(reason)=config.suppressed(path,Rule::FinalNewline.id(),"-"){
+            suppressed.push(Suppression{rule:String::from(Rule::FinalNewline.id()),line,column,symbol:String::from("-"),reason:String::from(reason)});
+        }else{diagnostics.push(Diagnostic{rule:Rule::FinalNewline,line,column,symbol:String::from("-")});}
+    }
+    Report{coverage:Coverage::Supported,diagnostics,examined_names:scan.examined,opaque_groups:opaque,skipped_contexts:scan.skipped,suppressed}
+}
