@@ -1,0 +1,125 @@
+#![dialect(Rust)]
+
+use fang_mysql::{Config, Connection, Error, Parameter, Pool, Reply, Type, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::thread;
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(8);
+
+fn config(port: u16, identity: &str, ca: &str, password: &[u8]) -> Result<Config, Error> {
+    let address: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
+    Config::new(address, identity, ca, "fang", "fang", password)
+}
+
+fn rows(reply: Reply) -> Vec<Vec<Value>> {
+    match reply { Reply::Rows(set) => set.rows, _ => panic!("expected result rows") }
+}
+fn done(reply: Reply) -> u64 {
+    match reply { Reply::Done(done) => done.affected, _ => panic!("expected command completion") }
+}
+
+fn no_tls_greeting(ca: &str, password: &[u8]) -> Result<(), Error> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| Error::Io)?;
+    let address = listener.local_addr().map_err(|_| Error::Io)?;
+    thread::scope(|scope| -> Result<(), Error> {
+        let peer = scope.spawn(|| -> Result<(), Error> {
+            let (mut stream, _) = listener.accept().map_err(|_| Error::Io)?;
+            stream.set_read_timeout(Some(WAIT)).map_err(|_| Error::Io)?;
+            // Valid protocol-41 greeting deliberately does not advertise SSL.
+            let mut hello = vec![10];
+            hello.extend_from_slice(b"fixture\0");
+            hello.extend_from_slice(&0u32.to_le_bytes());
+            hello.extend_from_slice(b"12345678\0");
+            hello.extend_from_slice(&0x8208u16.to_le_bytes());
+            hello.push(45);
+            hello.extend_from_slice(&2u16.to_le_bytes());
+            hello.extend_from_slice(&8u16.to_le_bytes());
+            hello.push(21);
+            hello.extend_from_slice(&[0; 10]);
+            hello.extend_from_slice(b"abcdefghijkl\0caching_sha2_password\0");
+            let length = (hello.len() as u32).to_le_bytes();
+            stream.write_all(&[length[0], length[1], length[2], 0]).map_err(|_| Error::Io)?;
+            stream.write_all(&hello).map_err(|_| Error::Io)?;
+            assert_eq!(stream.read(&mut [0; 1]).map_err(|_| Error::Io)?, 0);
+            Ok(())
+        });
+        let config = Config::new(address, "localhost", ca, "fang", "fang", password)?;
+        let result = Connection::connect(&config, WAIT, WAIT);
+        assert!(matches!(result, Err(Error::TransportSecurity)));
+        peer.join().unwrap()
+    })
+}
+
+fn main() -> Result<(), Error> {
+    let mut args = std::env::args();
+    args.next_bytes();
+    let password_path = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec()).map_err(|_| Error::InvalidInput)?;
+    let ca = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec()).map_err(|_| Error::InvalidInput)?;
+    let wrong_ca = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec()).map_err(|_| Error::InvalidInput)?;
+    let version = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec()).map_err(|_| Error::InvalidInput)?;
+    if args.next_bytes().is_some() { return Err(Error::InvalidInput); }
+    let password = fs::read(password_path.as_str()).map_err(|_| Error::Io)?;
+    let port = 13306;
+    no_tls_greeting(&ca, &password)?;
+    assert!(matches!(Connection::connect(&config(port, "wrong.invalid", &ca, &password)?, WAIT, WAIT),
+        Err(Error::TransportSecurity)));
+    assert!(matches!(Connection::connect(&config(port, "localhost", &wrong_ca, &password)?, WAIT, WAIT),
+        Err(Error::TransportSecurity)));
+    assert!(matches!(Connection::connect(&config(port, "localhost", &ca, b"wrong-password")?, WAIT, WAIT),
+        Err(Error::Server(1045)) | Err(Error::Authentication)));
+
+    let mut conn = Connection::connect(&config(port, "localhost", &ca, &password)?, WAIT, WAIT)?;
+    let v = rows(conn.execute("SELECT VERSION()", &[])?);
+    assert!(matches!(&v[0][0], Value::Text(bytes) if bytes.starts_with(version.as_bytes())));
+    let ssl = rows(conn.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'", &[])?);
+    assert!(matches!(&ssl[0][1], Value::Text(bytes) if !bytes.is_empty()));
+    conn.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, label VARCHAR(100), payload VARBINARY(32), note VARCHAR(16))", &[])?;
+    let label = "snow 雪'; DROP TABLE items; --";
+    let p = [Parameter::I64(1), Parameter::Text(label), Parameter::Bytes(b"\x00\xff"), Parameter::Null(Type::Text)];
+    assert_eq!(done(conn.execute("INSERT INTO items VALUES (?, ?, ?, ?)", &p)?), 1);
+    let read = rows(conn.execute("SELECT id, label, payload, note FROM items WHERE id = ?", &[Parameter::I64(1)])?);
+    assert_eq!(read, vec![vec![Value::I64(1), Value::Text(label.as_bytes().to_vec()), Value::Bytes(b"\x00\xff".to_vec()), Value::Null]]);
+    assert_eq!(rows(conn.execute("SELECT CAST(? AS UNSIGNED)", &[Parameter::U64(u64::MAX)])?),
+        vec![vec![Value::U64(u64::MAX)]]);
+    conn.begin()?;
+    assert!(conn.in_transaction());
+    conn.execute("INSERT INTO items VALUES (2, 'rollback', X'00', NULL)", &[])?;
+    conn.rollback()?;
+    assert_eq!(rows(conn.execute("SELECT id FROM items ORDER BY id", &[])?), vec![vec![Value::I64(1)]]);
+    conn.begin()?;
+    conn.execute("INSERT INTO items VALUES (3, 'commit', X'00', NULL)", &[])?;
+    conn.commit()?;
+    assert_eq!(rows(conn.execute("SELECT id FROM items ORDER BY id", &[])?), vec![vec![Value::I64(1)], vec![Value::I64(3)]]);
+    let slow = Duration::from_millis(100);
+    let mut short = Connection::connect(&config(port, "localhost", &ca, &password)?, WAIT, slow)?;
+    assert!(matches!(short.execute("SELECT SLEEP(1)", &[]), Err(Error::Timeout)));
+    assert!(!short.is_open());
+
+    let pool = Pool::new(config(port, "localhost", &ca, &password)?, 1, WAIT)?;
+    let mut lease = pool.checkout(WAIT)?;
+    let before = rows(lease.execute("SELECT CONNECTION_ID()", &[])?);
+    lease.execute("SET @fang_test=123", &[])?;
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    lease.release()?;
+    let mut lease = pool.checkout(WAIT)?;
+    assert_eq!(rows(lease.execute("SELECT CONNECTION_ID()", &[])?), before);
+    assert_eq!(rows(lease.execute("SELECT @fang_test", &[])?), vec![vec![Value::Null]]);
+    lease.begin()?;
+    lease.execute("INSERT INTO items VALUES (4, 'abandoned', X'01', NULL)", &[])?;
+    assert!(matches!(lease.release(), Err(Error::InvalidInput)));
+    let mut lease = pool.checkout(WAIT)?;
+    assert_ne!(rows(lease.execute("SELECT CONNECTION_ID()", &[])?), before);
+    assert_eq!(rows(lease.execute("SELECT id FROM items ORDER BY id", &[])?),
+        vec![vec![Value::I64(1)], vec![Value::I64(3)]]);
+    lease.release()?;
+    assert!(matches!(conn.execute("INSERT INTO items VALUES (1, 'duplicate', X'00', NULL)", &[]), Err(Error::Server(1062))));
+    assert!(!conn.is_open());
+    let mut conn = Connection::connect(&config(port, "localhost", &ca, &password)?, WAIT, WAIT)?;
+    assert!(matches!(conn.execute("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<257) SELECT n FROM seq", &[]), Err(Error::Limit)));
+    assert!(!conn.is_open());
+    println!("Verified real MySQL-compatible TLS, bound values, transactions and pool lifecycle");
+    Ok(())
+}
