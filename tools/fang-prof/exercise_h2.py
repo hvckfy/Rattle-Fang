@@ -162,7 +162,7 @@ def validate(trace, stages, target, streams=None, connections=None):
         assert len(waits) <= 1 and len(workers) <= 1 and len(completions) <= 1, (key, group)
         if waits:
             if waits[0]["completion"] == "terminal":
-                assert not workers, (key, group)
+                assert not workers and not group.get("handler") and not completions, (key, group)
                 terminals += 1
                 if key[2] in (9, 11, 13, 15):
                     intended_terminal[key[:2]] = intended_terminal.get(key[:2], 0) + 1
@@ -184,12 +184,24 @@ def validate(trace, stages, target, streams=None, connections=None):
                 assert life[0]["start_ns"] <= event["start_ns"] and ex.span_end(event) <= ex.span_end(life[0]), (key, life, event)
                 frame_lifetime += 1
     outcomes = trace["h2_queue_outcomes"]
+    checked_queued = 0
     if target:
         assert meta["sample_rate"] == 1 and not meta["capacity_dropped"] and not meta["missing_clock"], meta
         assert connections_seen and frame_lifetime and queue_worker and handler_worker and worker_completion and terminals
-        intended = max(intended_terminal.values(), default=0)
+        assert len(intended_terminal) == 1, intended_terminal
+        owner, intended = next(iter(intended_terminal.items()))
         assert 0 < intended <= 4, intended_terminal
         assert intended + meta["contended_dropped"] >= 4, (intended_terminal, meta)
+        # Identify this target connection from a retained terminal wait.
+        # Check every retained intended stream on it, even when its own
+        # wait span was dropped by the non-waiting writer gate.
+        for sid in (9, 11, 13, 15):
+            group = stream.get((*owner, sid))
+            if group:
+                assert not group.get("h2_worker_run") and not group.get("handler") and not group.get("h2_completion"), (owner, sid, group)
+                waits = group.get("h2_queue_wait", [])
+                assert all(wait["completion"] == "terminal" for wait in waits), (owner, sid, waits)
+                checked_queued += 1
     else:
         assert outcomes["terminal"]["count"] == 0, outcomes
     return {"retained_pair_status": "observed" if queue_worker else "no_retained_pair",
@@ -198,7 +210,8 @@ def validate(trace, stages, target, streams=None, connections=None):
             "handler_worker_pairs": handler_worker, "worker_completion_pairs": worker_completion,
             "owner_frame_inside_connection_lifetime_pairs": frame_lifetime,
             "retained_terminal_queue_waits": terminals,
-            "retained_target_queued_terminal_streams": max(intended_terminal.values(), default=0)}
+            "retained_target_queued_terminal_streams": max(intended_terminal.values(), default=0),
+            "retained_target_queued_ids_without_worker_handler_or_completion": checked_queued}
 
 
 def run(binary, core, target, directory, placement_name, placement):

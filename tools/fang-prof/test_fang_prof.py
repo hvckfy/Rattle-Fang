@@ -225,10 +225,48 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(result["callback_inside_lifetime_pairs"], 0)
         self.assertEqual(result["retained_session_identities"], 0)
 
+    def test_legacy_actual_websocket_vocabulary_and_mixed_rejection(self):
+        # The generated stage order from the #405 archived source, rather than
+        # a synthetic dictionary containing H2 names absent from that artifact.
+        prior = ("socket_fill", "head_buffer", "body_read", "socket_body_read", "socket_write",
+                 "route_lookup", "dispatch", "pre_middleware", "post_middleware", "context_pre", "handler",
+                 "serialize", "readiness", "socket_receive", "epoll_ctl_add", "epoll_ctl_mod", "epoll_ctl_del",
+                 "socket_peek", "socket_send", "accept_call", "worker_wait", "watch_join", "watch_leave",
+                 "admission", "slot_claim", "park", "release", "finish", "suspend", "deferred_buffer_copy",
+                 "deferred_buffer_restore", "resume", "exchange", "deferred_wait",
+                 "ws_session", "ws_upgrade_write", "ws_turn", "ws_release", "ws_decoder_feed", "ws_flush",
+                 "ws_frame_dispatch", "ws_abort", "ws_enqueue", "ws_callback", "ws_payload_copy",
+                 "ws_queue_reject", "ws_queue_copy", "ws_encode_copy", "ws_backpressure_tail",
+                 "ws_close_frame", "ws_send_would_block", "deferred_callback", "body_reservation")
+        self.assertEqual(set(prior), set(exercise.LEGACY_CORE_NAMES))
+        def header(names):
+            return "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(names))
+        old = f"TRACE_EVENT {prior.index('ws_session')} 2 9 0 0 8 0 0"
+        meta = "\nTRACE_META 1 4 1 0 0 0 0 0\n"
+        result = exercise.parse_timeline(header(prior) + meta + old)
+        self.assertEqual(result["events"][0]["correlation"]["kind"], "websocket_session")
+        self.assertNotIn("h2_queue_wait", result["stages"])
+        self.assertNotIn("h2_queue_outcomes", result)
+        older = tuple(name for name in prior if not name.startswith("ws_"))
+        old_request = f"TRACE_EVENT {older.index('exchange')} 2 9 1 0 8 0 0"
+        self.assertEqual(exercise.parse_timeline(header(older) + meta + old_request)["events"][0]["correlation"]["ordinal"], 1)
+        for malformed in (header(prior) + meta + old + " 2",
+                          header(exercise.CORE_NAMES) + meta + f"TRACE_EVENT {exercise.CORE_NAMES.index('exchange')} 2 9 1 0 8 0 0",
+                          header(prior) + "\nTRACE_META 1 4 2 0 0 0 0 0\n" + old + "\n" + old + " 2",
+                          header(prior[:-1]) + meta + old):
+            with self.assertRaises(RuntimeError):
+                exercise.parse_timeline(malformed)
+
+    def test_numbered_stage_identifiers_include_protocol_digit(self):
+        for name in ("H2_OWNER_ERROR", "WS_TURN", "DEFERRED_WAIT"):
+            original = f"crate::profile_meter::span(&crate::profile_meter::{name}, 0)"
+            numbered = prepare_core.number_spans(original)
+            self.assertEqual(numbered, f"crate::profile_meter::span(&crate::profile_meter::{name}, crate::profile_meter::ID_{name}, 0)")
+
     def test_websocket_correlation_is_session_only(self):
-        header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
+        header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.LEGACY_CORE_NAMES))
         def trace(stage, ordinal):
-            index = exercise.CORE_NAMES.index(stage)
+            index = exercise.LEGACY_CORE_NAMES.index(stage)
             return exercise.parse_timeline(header + f"\nTRACE_META 1 4 1 0 0 0 0 0\nTRACE_EVENT {index} 2 9 {ordinal} 0 8 0 0")
         session = trace("ws_session", 0)["events"][0]["correlation"]
         self.assertEqual(session, {"slot": 2, "generation": 9, "ordinal": 0, "kind": "websocket_session"})
@@ -239,9 +277,9 @@ class ProfileTests(unittest.TestCase):
                 trace(stage, ordinal)
 
     def test_timeline_bounds_correlation_and_distribution(self):
-        header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
-        handler = exercise.CORE_NAMES.index("handler")
-        exchange = exercise.CORE_NAMES.index("exchange")
+        header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.LEGACY_CORE_NAMES))
+        handler = exercise.LEGACY_CORE_NAMES.index("handler")
+        exchange = exercise.LEGACY_CORE_NAMES.index("exchange")
         body = f"TRACE_META 16 4 3 2 1 4 0 0\nTRACE_EVENT {handler} 0 21 1 10 5 0 0\n" \
                f"TRACE_EVENT {exchange} 0 21 1 5 20 0 0\nTRACE_EVENT {handler} 0 22 1 11 7 0 0"
         trace = exercise.parse_timeline(header + "\n" + body)
@@ -340,9 +378,9 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(replacement.count("DEFERRED_CALLBACK"), 1)
 
     def test_deferred_wait_completion_and_pipeline_identity(self):
-        header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
+        header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.LEGACY_CORE_NAMES))
         def stage(name):
-            return exercise.CORE_NAMES.index(name)
+            return exercise.LEGACY_CORE_NAMES.index(name)
         rows = [
             f"TRACE_EVENT {stage('deferred_buffer_copy')} 1 7 1 1 1 64 0",
             f"TRACE_EVENT {stage('deferred_wait')} 1 7 1 3 20 0 1",

@@ -105,6 +105,11 @@ WS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("ws_"))
 WS_SHARED_NAMES = frozenset(("socket_write", "socket_receive", "socket_send", "park", "release", "finish",
                              "epoll_ctl_add", "epoll_ctl_mod", "epoll_ctl_del"))
 H2_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("h2_"))
+# Exact known eight-field vocabularies from the deferred-only and WebSocket
+# releases. Earlier shapes without completion disposition are not this format.
+LEGACY_CORE_NAMES = tuple(name for name in CORE_NAMES if name not in H2_NAMES)
+LEGACY_HTTP_DEFERRED_NAMES = tuple(name for name in LEGACY_CORE_NAMES if name not in WS_NAMES)
+LEGACY_VOCABULARIES = (frozenset(LEGACY_HTTP_DEFERRED_NAMES), frozenset(LEGACY_CORE_NAMES))
 H2_STREAM_ONLY = frozenset(("h2_body_copy", "h2_ready", "h2_work_take", "h2_queue_wait", "h2_worker_run",
                            "h2_completion", "h2_header_output", "h2_data_output", "h2_trailer_output", "h2_zero_allowance",
                            "h2_hpack_push", "h2_hpack_encode",
@@ -145,6 +150,7 @@ def parse_timeline(stdout):
     names = {}
     meta = None
     events = []
+    row_width = None
     for line in stdout.splitlines():
         if line.startswith("TRACE_STAGE "):
             parts = line.split()
@@ -170,8 +176,9 @@ def parse_timeline(stdout):
                 raise RuntimeError("timeline exceeds capacity or lacks metadata")
             fields = line[len("TRACE_EVENT "):]
             count = len(fields.split())
-            if count not in (8, 9):
-                raise RuntimeError("invalid timeline identity shape")
+            if count not in (8, 9) or (row_width is not None and row_width != count):
+                raise RuntimeError("invalid or mixed timeline identity shape")
+            row_width = count
             values = numeric_fields(fields, count)
             stage, slot, generation, ordinal, start, duration, logical_bytes, completion = values[:8]
             # Historical HTTP/WS profiles used an implicit domain. Never infer
@@ -205,19 +212,28 @@ def parse_timeline(stdout):
         if names or events:
             raise RuntimeError("timeline lacks metadata")
         return None
-    if set(names.values()) != set(CORE_NAMES) or len(events) != meta["recorded"]:
-        raise RuntimeError("incomplete timeline")
+    vocabulary = frozenset(names.values())
+    legacy = vocabulary in LEGACY_VOCABULARIES
+    current = vocabulary == frozenset(CORE_NAMES)
+    if (not (legacy or current) or set(names) != set(range(len(names)))
+            or (legacy and row_width not in (None, 8))
+            or (current and row_width not in (None, 9))
+            or len(events) != meta["recorded"]):
+        raise RuntimeError("incomplete or incompatible timeline vocabulary")
     meta["selected_outcomes"] = None if meta["counter_overflow"] else sum(meta[key] for key in
         ("recorded", "capacity_dropped", "missing_clock", "contended_dropped"))
-    groups = {name: [] for name in CORE_NAMES}
+    # Do not synthesize zero observations for stages absent in a historical vocabulary.
+    groups = {name: [] for name in CORE_NAMES if name in vocabulary}
     for event in events:
         groups[event["stage"]].append(event)
-    return {"metadata": meta, "clock": "process-local monotonic ns relative to trace initialization",
-            "events": events, "stages": {name: trace_distribution(group) for name, group in groups.items()},
-            "deferred_wait_outcomes": {outcome: trace_distribution([event for event in groups["deferred_wait"]
-                if event["completion"] == outcome]) for outcome in ("resumed", "terminal")},
-            "h2_queue_outcomes": {outcome: trace_distribution([event for event in groups["h2_queue_wait"]
-                if event["completion"] == outcome]) for outcome in ("dequeued", "terminal")}}
+    result = {"metadata": meta, "clock": "process-local monotonic ns relative to trace initialization",
+              "events": events, "stages": {name: trace_distribution(group) for name, group in groups.items()},
+              "deferred_wait_outcomes": {outcome: trace_distribution([event for event in groups["deferred_wait"]
+                  if event["completion"] == outcome]) for outcome in ("resumed", "terminal")}}
+    if current:
+        result["h2_queue_outcomes"] = {outcome: trace_distribution([event for event in groups["h2_queue_wait"]
+            if event["completion"] == outcome]) for outcome in ("dequeued", "terminal")}
+    return result
 
 
 def validate_fixture_correlation(timeline):

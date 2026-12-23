@@ -554,6 +554,13 @@ def readiness_anchor(text, original):
     return candidates[0]
 
 
+def number_spans(text):
+    # Stage identifiers may contain a protocol number (H2). Always bind
+    # every generated meter call to its fixed numeric vocabulary entry.
+    return re.sub(r"profile_meter::span\(&crate::profile_meter::([A-Z][A-Z0-9_]*), ",
+                  r"profile_meter::span(&crate::profile_meter::\1, crate::profile_meter::ID_\1, ", text)
+
+
 def transform(root, sample_rate=16, capacity=16384):
     trace_config(sample_rate, capacity)
     stages = []
@@ -613,8 +620,7 @@ def transform(root, sample_rate=16, capacity=16384):
                                 "        let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, "
                                 "lease.connection.served.saturating_add(1));")
         # Every span has a fixed numeric vocabulary entry in the isolated copy.
-        text = re.sub(r"profile_meter::span\(&crate::profile_meter::([A-Z_]+), ",
-                      r"profile_meter::span(&crate::profile_meter::\1, crate::profile_meter::ID_\1, ", text)
+        text = number_spans(text)
         source.write_text(text)
 
     # Static meters evaluate Mutex::new from the pinned standard library.
