@@ -74,7 +74,103 @@ def parse_stages(stdout, prefix, names):
 
 CORE_NAMES = ('head_buffer', 'body_read', 'socket_fill', 'socket_write', 'route_lookup', 'dispatch',
               'pre_middleware', 'post_middleware', 'context_pre', 'handler', 'serialize', 'readiness',
-              'socket_receive', 'socket_body_read', 'worker_wait', 'admission', 'slot_claim', 'body_reservation')
+              'socket_receive', 'socket_body_read', 'worker_wait', 'admission', 'slot_claim', 'body_reservation',
+              'park', 'release', 'finish', 'suspend', 'resume', 'exchange',
+              'accept_call', 'watch_join', 'watch_leave')
+
+
+MAX_TRACE = 65536
+MAX_U64 = (1 << 64) - 1
+
+
+def trace_distribution(events):
+    values = sorted(event["duration_ns"] for event in events)
+    count = len(values)
+    result = {"count": count, "total_ns": sum(values),
+              "correlated_count": sum(event["correlation"] is not None for event in events)}
+    for label, per_mille in (("p50_ns", 500), ("p95_ns", 950), ("p99_ns", 990), ("p999_ns", 999)):
+        result[label] = values[(count * per_mille + 999) // 1000 - 1] if count else None
+    return result
+
+
+def numeric_fields(line, count):
+    parts = line.split()
+    if len(parts) != count or any(not part.isascii() or not part.isdecimal() or len(part) > 20 for part in parts):
+        raise RuntimeError("invalid timeline numeric fields")
+    values = [int(part) for part in parts]
+    if any(v > MAX_U64 for v in values):
+        raise RuntimeError("timeline number exceeds u64")
+    return values
+
+
+def parse_timeline(stdout):
+    names = {}
+    meta = None
+    events = []
+    for line in stdout.splitlines():
+        if line.startswith("TRACE_STAGE "):
+            parts = line.split()
+            if len(parts) != 3:
+                raise RuntimeError("invalid timeline vocabulary")
+            stage, = numeric_fields(parts[1], 1)
+            name = parts[2]
+            if stage >= len(CORE_NAMES) or stage in names or name in names.values() or name not in CORE_NAMES:
+                raise RuntimeError("invalid timeline stage")
+            names[stage] = name
+        elif line.startswith("TRACE_META "):
+            if meta is not None:
+                raise RuntimeError("duplicate timeline metadata")
+            values = numeric_fields(line[len("TRACE_META "):], 8)
+            meta = dict(zip(("sample_rate", "capacity", "recorded", "capacity_dropped", "missing_clock",
+                             "contended_dropped", "counter_overflow", "generation_exhausted"), values, strict=True))
+            if not (1 <= meta["sample_rate"] <= MAX_TRACE and 1 <= meta["capacity"] <= MAX_TRACE
+                    and meta["recorded"] <= meta["capacity"] and meta["counter_overflow"] in (0, 1)
+                    and meta["generation_exhausted"] in (0, 1)):
+                raise RuntimeError("invalid timeline bounds")
+        elif line.startswith("TRACE_EVENT "):
+            if meta is None or len(events) >= meta["capacity"]:
+                raise RuntimeError("timeline exceeds capacity or lacks metadata")
+            stage, slot, generation, ordinal, start, duration, logical_bytes = numeric_fields(line[len("TRACE_EVENT "):], 7)
+            if stage not in names or (generation == 0 and (slot != 0 or ordinal != 0)) or (generation != 0 and ordinal == 0):
+                raise RuntimeError("invalid timeline correlation")
+            events.append({"stage": names[stage], "correlation": None if generation == 0 else
+                           {"slot": slot, "generation": generation, "ordinal": ordinal},
+                           "start_ns": start, "duration_ns": duration, "logical_bytes": logical_bytes})
+    if meta is None:
+        if names or events:
+            raise RuntimeError("timeline lacks metadata")
+        return None
+    if set(names.values()) != set(CORE_NAMES) or len(events) != meta["recorded"]:
+        raise RuntimeError("incomplete timeline")
+    meta["selected_outcomes"] = None if meta["counter_overflow"] else sum(meta[key] for key in
+        ("recorded", "capacity_dropped", "missing_clock", "contended_dropped"))
+    groups = {name: [] for name in CORE_NAMES}
+    for event in events:
+        groups[event["stage"]].append(event)
+    return {"metadata": meta, "clock": "process-local monotonic ns relative to trace initialization",
+            "events": events, "stages": {name: trace_distribution(group) for name, group in groups.items()}}
+
+
+def validate_fixture_correlation(timeline):
+    # The fixed synchronous fixture has no deferred/upgrade dispatch. When both
+    # spans were retained, handler work must lie inside its exchange.
+    by_id = {}
+    for event in timeline["events"]:
+        correlation = event["correlation"]
+        if correlation is not None:
+            key = (correlation["slot"], correlation["generation"], correlation["ordinal"])
+            by_id.setdefault(key, []).append(event)
+    compared = 0
+    for events in by_id.values():
+        exchanges = [e for e in events if e["stage"] == "exchange"]
+        handlers = [e for e in events if e["stage"] == "handler"]
+        for handler in handlers:
+            if exchanges:
+                assert any(exchange["start_ns"] <= handler["start_ns"] and
+                           handler["start_ns"] + handler["duration_ns"] <= exchange["start_ns"] + exchange["duration_ns"]
+                           for exchange in exchanges), events
+                compared += 1
+    assert compared > 0, "no retained correlated handler/exchange pairs"
 
 
 def one(binary, workload, instrumented, mode, directory, core=False):
@@ -116,7 +212,12 @@ def one(binary, workload, instrumented, mode, directory, core=False):
                 server.wait()
     stages = parse_stages(stdout, "STAGE", ("wait_handler", "cpu_handler", "response_buffer_handler"))
     core_stages = parse_stages(stdout, "CORE_STAGE", CORE_NAMES)
+    timeline = parse_timeline(stdout)
     if core:
+        assert timeline is not None
+        assert timeline["metadata"]["recorded"] > 0 and not timeline["metadata"]["counter_overflow"]
+        assert not timeline["metadata"]["generation_exhausted"]
+        validate_fixture_correlation(timeline)
         assert set(core_stages) == set(CORE_NAMES), core_stages
         for stage in core_stages.values():
             assert stage["selected"] == (stage["calls"] + 15) // 16, stage
@@ -134,6 +235,7 @@ def one(binary, workload, instrumented, mode, directory, core=False):
             assert core_stages["body_reservation"]["observed_bytes"] > 0
     else:
         assert not core_stages, core_stages
+        assert timeline is None
     if instrumented:
         stage = stages[{"wait": "wait_handler", "cpu": "cpu_handler", "buffer": "response_buffer_handler"}[workload]]
         assert stage["calls"] == CLIENTS * PER_CLIENT, stage
@@ -147,7 +249,7 @@ def one(binary, workload, instrumented, mode, directory, core=False):
     else:
         assert not stages, stages
     result.update(workload=workload, arm="core_instrumented" if core else "instrumented" if instrumented else "baseline",
-                  external_mode=mode, stages=stages, core_stages=core_stages)
+                  external_mode=mode, stages=stages, core_stages=core_stages, timeline=timeline)
     if mode is not None:
         report = json.loads((directory / "process" / "profile.json").read_text())
         assert report["status"] == "complete"
@@ -198,6 +300,27 @@ def comparison_markdown(report):
             mean = f"{totals['total_ns'] / totals['measured'] / 1000:.3f}" if totals["measured"] else "n/a"
             lines.append(f"| {name} | {totals['calls']} | {totals['selected']} | {totals['measured']} | "
                          f"{totals['missing_clock']} | {mean} | {totals['observed_bytes']} |")
+        traces = [row["timeline"] for row in report["samples"]
+                  if row["workload"] == workload and row["timeline"] is not None]
+        if traces:
+            lines += ["", "### Retained timeline distribution", "",
+                      "Nearest-rank percentiles across retained spans, not exclusive CPU. "
+                      "Drops and missing clocks may bias this distribution.", "",
+                      "| Stage | Retained | Correlated | Total (µs) | P50 (µs) | P95 (µs) | P99 (µs) | P99.9 (µs) |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+            grouped = {name: [] for name in CORE_NAMES}
+            for trace in traces:
+                for event in trace["events"]:
+                    grouped[event["stage"]].append(event)
+            for name in CORE_NAMES:
+                distribution = trace_distribution(grouped[name])
+                metrics = [f"{distribution[key] / 1000:.3f}" if distribution[key] is not None else "n/a"
+                           for key in ("total_ns", "p50_ns", "p95_ns", "p99_ns", "p999_ns")]
+                lines.append(f"| {name} | {distribution['count']} | {distribution['correlated_count']} | "
+                             + " | ".join(metrics) + " |")
+            labels = ("recorded", "capacity_dropped", "contended_dropped", "missing_clock")
+            counts = {key: sum(trace["metadata"][key] for trace in traces) for key in labels}
+            lines += ["", "; ".join(f"{key}: {value}" for key, value in counts.items()) + "."]
     return "\n".join(lines) + "\n"
 
 
@@ -227,7 +350,7 @@ def main():
         paranoid = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
     except OSError:
         paranoid = None
-    summary = {"schema_version": 1, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    summary = {"schema_version": 2, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                "toolchain": os.environ.get("RATTLE_COMMIT"), "runner": platform.machine(),
                "cpu_affinity": sorted(os.sched_getaffinity(0)),
                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
