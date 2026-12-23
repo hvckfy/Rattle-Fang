@@ -144,6 +144,58 @@ MAX_TRACE = 65536
 MAX_U64 = (1 << 64) - 1
 
 
+LOGICAL_NAMES = ("budget_acquire", "budget_refuse", "budget_release", "budget_noop",
+                 "unbudgeted_noop", "unbudgeted_grow", "unbudgeted_drop",
+                 "body_initial_resize", "body_grow_resize", "chunk_growth",
+                 "body_buffer_copy", "serialized_output", "serialized_body_copy")
+
+
+def parse_logical(stdout):
+    counters = {}
+    for line in stdout.splitlines():
+        if line.startswith("LOGICAL_COUNTER "):
+            parts = line.split()
+            if len(parts) != 8 or parts[1] not in LOGICAL_NAMES or parts[1] in counters:
+                raise RuntimeError("invalid logical counter vocabulary or width")
+            try:
+                values = [int(value) for value in parts[2:]]
+            except ValueError as error:
+                raise RuntimeError("invalid logical counter number") from error
+            if any(value < 0 or value > 2**64 - 1 for value in values) or values[-1] not in (0, 1):
+                raise RuntimeError("invalid logical counter value")
+            row = dict(zip(("calls", "before_bytes_sum", "after_bytes_sum", "logical_bytes",
+                            "dropped_calls", "overflow"), values, strict=True))
+            if not row["overflow"] and row["calls"] == 0 and any(row[key] for key in
+                    ("before_bytes_sum", "after_bytes_sum", "logical_bytes")):
+                raise RuntimeError("nonzero logical observations without recorded calls")
+            if not row["overflow"]:
+                name = parts[1]
+                before, after, size = row["before_bytes_sum"], row["after_bytes_sum"], row["logical_bytes"]
+                valid = True
+                if name == "budget_acquire":
+                    valid = before - after == size
+                elif name == "budget_refuse":
+                    valid = before == after
+                elif name in ("budget_noop", "unbudgeted_noop"):
+                    valid = before == after and size <= before
+                elif name == "unbudgeted_drop":
+                    valid = before == size and after == 0
+                elif name in ("body_buffer_copy", "serialized_output"):
+                    valid = before == 0 and after == size
+                else:
+                    valid = after - before == size
+                if not valid:
+                    raise RuntimeError("inconsistent logical counter arithmetic")
+            row["complete"] = not row["dropped_calls"] and not row["overflow"]
+            counters[parts[1]] = row
+    if not counters:
+        return None
+    if set(counters) != set(LOGICAL_NAMES):
+        raise RuntimeError("incomplete logical counter vocabulary")
+    return {"scope": "all-event logical operation totals; no heap or physical allocation accounting",
+            "complete": all(row["complete"] for row in counters.values()), "counters": counters}
+
+
 def trace_distribution(events):
     values = sorted(event["duration_ns"] for event in events)
     count = len(values)
@@ -504,7 +556,9 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
     stages = parse_stages(stdout, "STAGE", ("wait_handler", "cpu_handler", "response_buffer_handler", "deferred_initial_handler"))
     core_stages = parse_stages(stdout, "CORE_STAGE", CORE_NAMES)
     timeline = parse_timeline(stdout)
+    logical = parse_logical(stdout)
     if core:
+        assert logical is not None
         assert timeline is not None
         assert timeline["metadata"]["recorded"] > 0 and not timeline["metadata"]["counter_overflow"]
         assert not timeline["metadata"]["generation_exhausted"]
@@ -531,9 +585,19 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
             assert core_stages["socket_body_read"]["measured"] > 0
             assert core_stages["serialize"]["observed_bytes"] > 0
             assert core_stages["body_reservation"]["observed_bytes"] > 0
+            # Known ordinary fixture has no aggregate body budget. Only
+            # compare exact logical stage observations that report no loss.
+            for name, count, size in (("unbudgeted_grow", CLIENTS * PER_CLIENT, 16384 * CLIENTS * PER_CLIENT),
+                                      ("unbudgeted_drop", CLIENTS * PER_CLIENT, 16384 * CLIENTS * PER_CLIENT),
+                                      ("body_initial_resize", CLIENTS * PER_CLIENT, 16384 * CLIENTS * PER_CLIENT),
+                                      ("serialized_body_copy", CLIENTS * PER_CLIENT, 65536 * CLIENTS * PER_CLIENT)):
+                observed = logical["counters"][name]
+                if observed["complete"]:
+                    assert (observed["calls"], observed["logical_bytes"]) == (count, size), (name, observed)
     else:
         assert not core_stages, core_stages
         assert timeline is None
+        assert logical is None
     if instrumented:
         stage = stages[{"wait": "wait_handler", "cpu": "cpu_handler", "buffer": "response_buffer_handler",
                         "defer": "deferred_initial_handler"}[workload]]
@@ -548,7 +612,8 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
     else:
         assert not stages, stages
     result.update(workload=workload, arm="core_instrumented" if core else "instrumented" if instrumented else "baseline",
-                  external_mode=mode, placement=placement_name, cpu_sets=placement, stages=stages, core_stages=core_stages, timeline=timeline)
+                  external_mode=mode, placement=placement_name, cpu_sets=placement, stages=stages, core_stages=core_stages,
+                  timeline=timeline, logical=logical)
     assert result["server_metrics"]["status"] == "measured", result["server_metrics"]
     assert result["server_metrics"]["cpu"]["status"] == "measured", result["server_metrics"]
     if mode is not None:
@@ -795,6 +860,19 @@ def comparison_markdown(report):
                 mean = f"{totals['total_ns'] / totals['measured'] / 1000:.3f}" if totals["measured"] else "n/a"
                 lines.append(f"| {name} | {totals['calls']} | {totals['selected']} | {totals['measured']} | "
                              f"{totals['missing_clock']} | {mean} | {totals['observed_bytes']} |")
+            logical_rows = [row["logical"]["counters"] for row in rows if row.get("logical") is not None]
+            if logical_rows:
+                lines += ["", "#### Logical operation observations", "",
+                          "All-event observed call counts and logical bytes, separate from sampled elapsed spans. "
+                          "Incomplete rows are not totals; categories overlap and do not measure allocations.", "",
+                          "| Operation | Recorded calls | Logical bytes | Dropped calls | Complete repetitions |",
+                          "| --- | ---: | ---: | ---: | ---: |"]
+                for name in LOGICAL_NAMES:
+                    entries = [item[name] for item in logical_rows]
+                    calls, size, dropped = [sum(entry[key] for entry in entries) for key in
+                                              ("calls", "logical_bytes", "dropped_calls")]
+                    complete = sum(entry["complete"] for entry in entries)
+                    lines.append(f"| {name} | {calls} | {size} | {dropped} | {complete}/{len(entries)} |")
             traces = [row["timeline"] for row in rows if row["timeline"] is not None]
             if traces:
                 lines += ["", "#### Retained timeline distribution", "",
@@ -890,7 +968,7 @@ def main():
         paranoid = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
     except OSError:
         paranoid = None
-    summary = {"schema_version": 8, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    summary = {"schema_version": 9, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                "toolchain": os.environ.get("RATTLE_COMMIT"), "runner": platform.machine(), "kernel": platform.release(),
                "cpu_model": cpu_model(), "cpu_affinity": available, "placements": masks,
                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),

@@ -84,6 +84,23 @@ jobs:
           python3 --version | tee "$RUNNER_TEMP/grpc-server-pilot/python.txt"
           timeout 120s python3 -I packages/fang-grpc/server/tests/wire.py packages/fang-grpc/server/bazel-bin/fixture \
             2>&1 | tee "$RUNNER_TEMP/grpc-server-pilot/results.txt"
+      - name: Install the pinned official gRPC client in an isolated CI environment
+        run: |
+          set -o pipefail
+          test "$(uname -m)" = x86_64
+          python3.12 -c 'import sys; assert sys.version_info[:2] == (3, 12)'
+          python3.12 -m venv "$RUNNER_TEMP/grpc-client-venv"
+          "$RUNNER_TEMP/grpc-client-venv/bin/python" -m pip --isolated install \
+            --disable-pip-version-check --no-cache-dir --index-url https://pypi.org/simple \
+            --only-binary=:all: --require-hashes \
+            -r packages/fang-grpc/server/tests/official-client-requirements.txt
+          "$RUNNER_TEMP/grpc-client-venv/bin/python" -m pip --isolated check
+      - name: Verify the independent official gRPC client
+        run: |
+          set -o pipefail
+          timeout 120s "$RUNNER_TEMP/grpc-client-venv/bin/python" -I \
+            packages/fang-grpc/server/tests/official_client.py packages/fang-grpc/server/bazel-bin/fixture \
+            2>&1 | tee "$RUNNER_TEMP/grpc-server-pilot/official-client.txt"
       - name: Retain observed outcomes
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
