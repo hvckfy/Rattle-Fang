@@ -1,0 +1,131 @@
+#![dialect(Rattle)]
+
+use crate::MAX_CONNECTIONS;
+
+// The mutex owns this vector, not a separate count of idle sessions.
+// Connecting and resetting both occupy a slot, even while the lock is free.
+#[derive(Drop)]
+pub(crate) struct Slots<T> {
+    idle: Vec<T>,
+    leased: usize,
+    reserved: usize,
+    capacity: usize,
+    ghost valid: { (0 < capacity) × (capacity ≤ types.pool-MAX_CONNECTIONS) },
+    ghost bounded: { length idle + leased + reserved ≤ capacity },
+}
+
+#[derive(Drop)]
+pub(crate) enum Admission<T> {
+    Wait,
+    Reuse(T),
+    Connect,
+}
+
+impl<T> Slots<T> {
+    #[total]
+    pub(crate) fn new(capacity: usize) -> Option<Self>
+        ensures {
+            elim result [
+                None ↦ (capacity ≡ 0) ⊎ (types.pool-MAX_CONNECTIONS < capacity)
+              | Some s ↦ (s.capacity ≡ capacity) × (0 < capacity) × (capacity ≤ types.pool-MAX_CONNECTIONS)
+                  × (s.idle ≡ []) × (s.leased ≡ 0) × (s.reserved ≡ 0)
+            ]
+        }
+    {
+        if capacity == 0 || capacity > MAX_CONNECTIONS { return None; }
+        Some(Self { idle: Vec::new(), leased: 0, reserved: 0, capacity })
+    }
+
+    #[total]
+    fn live(&self) -> usize
+        ensures { result ≡ length self.now.idle + self.now.leased + self.now.reserved }
+        ensures { result ≤ self.now.capacity }
+    {
+        self.idle.len() + self.leased + self.reserved
+    }
+
+    #[total]
+    pub(crate) fn acquire(&mut self) -> Admission<T>
+        ensures { self.new.capacity ≡ self.old.capacity }
+        ensures {
+            elim result [
+                types.slots-Admission.Wait ↦ (length self.old.idle ≡ 0)
+                  × (self.old.leased + self.old.reserved ≡ self.old.capacity) × (self.new ≡ self.old)
+              | types.slots-Admission.Reuse session ↦ (self.old.idle ≡ self.new.idle ++ [ session ])
+                  × (self.new.leased ≡ self.old.leased + 1) × (self.new.reserved ≡ self.old.reserved)
+              | types.slots-Admission.Connect ↦ (length self.old.idle ≡ 0)
+                  × (self.old.leased + self.old.reserved < self.old.capacity) × (self.new.idle ≡ self.old.idle)
+                  × (self.new.leased ≡ self.old.leased) × (self.new.reserved ≡ self.old.reserved + 1)
+            ]
+        }
+    {
+        if !self.idle.is_empty() {
+            let session = self.idle.pop().unwrap();
+            self.leased += 1;
+            return Admission::Reuse(session);
+        }
+        if self.live() == self.capacity { return Admission::Wait; }
+        self.reserved += 1;
+        Admission::Connect
+    }
+
+    // Rejection leaves the reservation with its owner until the session is gone.
+    #[total]
+    pub(crate) fn publish(&mut self, idle: bool, timely: bool) -> bool
+        ensures { result ≡ (ltb 0 self.old.reserved && idle && timely) }
+        ensures {
+            cond result
+                ((self.new.capacity ≡ self.old.capacity) × (self.new.idle ≡ self.old.idle)
+                 × (self.new.reserved ≡ self.old.reserved - 1) × (self.new.leased ≡ self.old.leased + 1))
+                (self.new ≡ self.old)
+        }
+    {
+        if self.reserved == 0 || !idle || !timely { return false; }
+        self.reserved -= 1;
+        self.leased += 1;
+        true
+    }
+
+    // A rejected session is still leased. Its owner must drop it before retiring the slot.
+    #[total]
+    pub(crate) fn recycle(&mut self, session: T, discarded: bool, idle: bool, timely: bool) -> Option<T>
+        ensures {
+            cond (ltb 0 self.old.leased && discarded && idle && timely)
+                ((result ≡ None) × (self.new.idle ≡ self.old.idle ++ [ session ])
+                 × (self.new.capacity ≡ self.old.capacity) × (self.new.reserved ≡ self.old.reserved)
+                 × (self.new.leased ≡ self.old.leased - 1))
+                ((result ≡ Some session) × (self.new ≡ self.old))
+        }
+    {
+        if self.leased == 0 || !discarded || !idle || !timely { return Some(session); }
+        self.leased -= 1;
+        self.idle.push(session);
+        None
+    }
+
+    #[total]
+    pub(crate) fn refund(&mut self) -> bool
+        ensures { result ≡ ltb 0 self.old.reserved }
+        ensures {
+            (self.new.capacity ≡ self.old.capacity) × (self.new.idle ≡ self.old.idle)
+            × (self.new.leased ≡ self.old.leased) × (self.new.reserved ≡ self.old.reserved - 1)
+        }
+    {
+        if self.reserved == 0 { return false; }
+        self.reserved -= 1;
+        true
+    }
+
+    #[total]
+    pub(crate) fn retire(&mut self) -> bool
+        ensures { result ≡ ltb 0 self.old.leased }
+        ensures {
+            (self.new.capacity ≡ self.old.capacity) × (self.new.idle ≡ self.old.idle)
+            × (self.new.reserved ≡ self.old.reserved) × (self.new.leased ≡ self.old.leased - 1)
+        }
+    {
+        if self.leased == 0 { return false; }
+        self.leased -= 1;
+        true
+    }
+}

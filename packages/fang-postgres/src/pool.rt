@@ -1,21 +1,15 @@
 use crate::{connection::Deadline, wire, Connection, Error, LoopbackTransport, Parameter, QueryResult, Session, TransactionStatus, Transport};
+use crate::slots::{Admission, Slots};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 pub const MAX_CONNECTIONS: usize = 32;
 
-struct State<T: Transport> {
-    // Includes idle sessions, outstanding leases and reserved connection attempts.
-    live: usize,
-    idle: Vec<Session<T>>,
-}
-
 /// A bounded, lazy synchronous pool with an explicit transport connector.
 pub struct SessionPool<T: Transport + Send + 'static> {
     connector: Box<dyn Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static>,
-    capacity: usize,
     operation_timeout: Duration,
-    state: Mutex<State<T>>,
+    state: Mutex<Slots<Session<T>>>,
     room: Condvar,
 }
 
@@ -43,58 +37,50 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
     /// security policy and credential lifetime; the pool never retries a query.
     pub fn with_connector<F>(capacity: usize, operation_timeout: Duration, connector: F) -> Result<Self, Error>
     where F: Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static {
-        if capacity == 0 || capacity > MAX_CONNECTIONS { return Err(Error::InvalidInput); }
+        let state = Slots::new(capacity).ok_or(Error::InvalidInput)?;
         Deadline::new(operation_timeout)?;
         Ok(Self {
-            connector: Box::new(connector), capacity, operation_timeout,
-            state: Mutex::new(State { live: 0, idle: Vec::new() }), room: Condvar::new(),
+            connector: Box::new(connector), operation_timeout,
+            state: Mutex::new(state), room: Condvar::new(),
         })
     }
 
     /// Wait for a slot until the exact monotonic checkout deadline, without
     /// polling or holding the mutex while connecting or executing SQL.
     pub fn checkout(&self, timeout: Duration) -> Result<SessionLease<'_, T>, Error> {
-        let deadline = Deadline::new(timeout)?;
+        self.checkout_until(&Deadline::new(timeout)?)
+    }
+
+    fn checkout_until(&self, deadline: &Deadline) -> Result<SessionLease<'_, T>, Error> {
         let mut state = self.state.lock().map_err(|_| Error::Closed)?;
         loop {
-            let remaining = deadline.remaining()?;
-            if let Some(conn) = state.idle.pop() {
-                return Ok(SessionLease { pool: self, connection: Some(conn) });
-            }
-            if state.live < self.capacity {
-                state.live += 1;
-                drop(state);
-                // The reservation is released on every failure, including a
-                // connector unwind. Drop the new socket before freeing the slot.
-                let mut reservation = Reservation { pool: self, live: true };
-                let connect_timeout = if remaining < self.operation_timeout { remaining } else { self.operation_timeout };
-                let mut conn = (self.connector)(connect_timeout)?;
-                deadline.remaining()?;
-                if conn.transaction_status() != Some(TransactionStatus::Idle) {
-                    return Err(Error::TransactionState);
+            deadline.remaining()?;
+            match state.acquire() {
+                Admission::Reuse(conn) => return Ok(SessionLease { pool: self, connection: Some(conn) }),
+                Admission::Connect => break,
+                Admission::Wait => {
+                    let (guard, _) = self.room.wait_timeout(state, deadline.remaining()?).map_err(|_| Error::Closed)?;
+                    state = guard;
                 }
-                conn.set_default_timeout(self.operation_timeout);
-                reservation.live = false;
-                return Ok(SessionLease { pool: self, connection: Some(conn) });
             }
-            let (guard, _) = self.room.wait_timeout(state, remaining).map_err(|_| Error::Closed)?;
-            state = guard;
         }
-    }
-
-    fn remove_slot(&self) -> Result<(), Error> {
+        drop(state);
+        // Locals drop in reverse order. On failure the mutex guard goes
+        // first, then any new session, then the outstanding reservation.
+        let mut reservation = Reservation { pool: self, live: true };
+        let connect = deadline.for_connect(self.operation_timeout)?;
+        let mut conn = (self.connector)(connect.remaining()?)?;
+        let idle = conn.transaction_status() == Some(TransactionStatus::Idle);
+        conn.set_default_timeout(self.operation_timeout);
         let mut state = self.state.lock().map_err(|_| Error::Closed)?;
-        if state.live == 0 { return Err(Error::Protocol); }
-        state.live -= 1;
-        self.room.notify_one();
-        Ok(())
-    }
-
-    fn return_idle(&self, conn: Session<T>) -> Result<(), Error> {
-        let mut state = self.state.lock().map_err(|_| Error::Closed)?;
-        state.idle.push(conn);
-        self.room.notify_one();
-        Ok(())
+        let timely = connect.remaining().is_ok();
+        if !state.publish(idle, timely) {
+            if !timely { return Err(Error::Timeout); }
+            if !idle { return Err(Error::TransactionState); }
+            return Err(Error::Protocol);
+        }
+        reservation.live = false;
+        Ok(SessionLease { pool: self, connection: Some(conn) })
     }
 }
 
@@ -104,7 +90,10 @@ struct Reservation<'a, T: Transport + Send + 'static> {
 }
 impl<T: Transport + Send + 'static> Drop for Reservation<'_, T> {
     fn drop(&mut self) {
-        if self.live { let _ = self.pool.remove_slot(); }
+        if !self.live { return; }
+        if let Ok(mut state) = self.pool.state.lock() {
+            if state.refund() { self.pool.room.notify_one(); }
+        }
     }
 }
 
@@ -142,11 +131,20 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
     /// caller. If it is not idle or reset fails, close it and release the slot.
     /// No transaction, temporary table or other session state is deliberately reused.
     pub fn release(mut self) -> Result<(), Error> {
+        let deadline = Deadline::new(self.pool.operation_timeout)?;
         if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::TransactionState); }
-        self.connection()?.query("DISCARD ALL", &[])?;
-        if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::Protocol); }
+        let discarded = self.connection()?.discard_all(&deadline)?;
+        let idle = self.transaction_status() == Some(TransactionStatus::Idle);
+        let mut state = self.pool.state.lock().map_err(|_| Error::Closed)?;
         let conn = self.connection.take().ok_or(Error::Closed)?;
-        self.pool.return_idle(conn)
+        let timely = deadline.remaining().is_ok();
+        self.connection = state.recycle(conn, discarded, idle, timely);
+        if self.connection.is_some() {
+            // Drop will close the session and retire its lease after unlock.
+            return Err(if timely { Error::Protocol } else { Error::Timeout });
+        }
+        self.pool.room.notify_one();
+        Ok(())
     }
 }
 
@@ -154,7 +152,9 @@ impl<T: Transport + Send + 'static> Drop for SessionLease<'_, T> {
     fn drop(&mut self) {
         if let Some(conn) = self.connection.take() {
             drop(conn);
-            let _ = self.pool.remove_slot();
+            if let Ok(mut state) = self.pool.state.lock() {
+                if state.retire() { self.pool.room.notify_one(); }
+            }
         }
     }
 }
@@ -164,4 +164,231 @@ fn rejects_invalid_capacity_before_connecting() {
     assert!(Pool::loopback_trust(5432, "u", "d", 0, Duration::from_secs(1)).is_err());
     assert!(Pool::loopback_trust(5432, "u", "d", MAX_CONNECTIONS + 1, Duration::from_secs(1)).is_err());
     assert!(Pool::loopback_trust(0, "u", "d", 1, Duration::from_secs(1)).is_err());
+}
+
+#[test]
+fn full_pool_keeps_rejected_sessions_charged_until_drop() {
+    let mut state = Slots::<usize>::new(MAX_CONNECTIONS).unwrap();
+    for _ in 0..MAX_CONNECTIONS {
+        assert!(matches!(state.acquire(), Admission::Connect));
+    }
+    assert!(matches!(state.acquire(), Admission::Wait));
+    assert!(!state.publish(true, false));
+    assert!(!state.publish(false, true));
+    assert!(matches!(state.acquire(), Admission::Wait));
+    assert!(state.refund());
+    assert!(matches!(state.acquire(), Admission::Connect));
+    for _ in 0..MAX_CONNECTIONS { assert!(state.publish(true, true)); }
+    assert!(!state.refund());
+    assert!(!state.publish(true, true));
+    assert_eq!(state.recycle(0, false, true, true), Some(0));
+    assert_eq!(state.recycle(0, true, false, true), Some(0));
+    assert_eq!(state.recycle(0, true, true, false), Some(0));
+    assert!(matches!(state.acquire(), Admission::Wait));
+    assert!(state.retire());
+    for id in 1..MAX_CONNECTIONS {
+        assert_eq!(state.recycle(id, true, true, true), None);
+    }
+    assert!(!state.retire());
+    for id in (1..MAX_CONNECTIONS).rev() {
+        assert!(matches!(state.acquire(), Admission::Reuse(n) if n == id));
+    }
+    assert!(matches!(state.acquire(), Admission::Connect));
+    assert!(matches!(state.acquire(), Admission::Wait));
+}
+
+#[cfg(test)]
+mod checkout_tests {
+    use super::*;
+    use crate::{AuthResponse, Authenticator};
+    use std::io;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::thread;
+    use std::time::Instant;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const PROBE: Duration = Duration::from_millis(10);
+
+    // Hold a connector or transport destructor at a known point until a
+    // competing checkout has tested the real pool. Bound both sides.
+    struct Pause { entered: AtomicBool, resume: AtomicBool }
+
+    fn wait(flag: &AtomicBool) {
+        let start = Instant::now();
+        while !flag.load(Ordering::Acquire) {
+            assert!(start.elapsed() < TIMEOUT, "checkout test rendezvous timed out");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    impl Pause {
+        fn new() -> Self { Self { entered: AtomicBool::new(false), resume: AtomicBool::new(false) } }
+
+        fn stop(&self) {
+            self.entered.store(true, Ordering::Release);
+            wait(&self.resume);
+        }
+
+        fn check_full(&self, pool: &SessionPool<Peer>) {
+            wait(&self.entered);
+            assert!(pool.state.try_lock().is_ok());
+            assert!(matches!(pool.checkout(PROBE), Err(Error::Timeout)));
+            self.resume.store(true, Ordering::Release);
+        }
+    }
+
+    struct Peer {
+        input: &'static [u8],
+        resetting: Option<Arc<Pause>>,
+        retiring: Option<Arc<Pause>>,
+    }
+
+    impl Transport for Peer {
+        fn read_with_timeout(&mut self, out: &mut [u8], _: Duration) -> io::Result<usize> {
+            let n = self.input.len().min(out.len());
+            out[..n].copy_from_slice(&self.input[..n]);
+            self.input = &self.input[n..];
+            Ok(n)
+        }
+
+        fn write_with_timeout(&mut self, bytes: &[u8], _: Duration) -> io::Result<usize> {
+            // Match each expected write. A query from Drop would fail here.
+            if self.input.starts_with(b"R") {
+                assert_eq!(bytes, wire::startup("u", "d").unwrap().as_slice());
+            } else if let Some(pause) = self.resetting.take() {
+                assert_eq!(bytes, wire::request("DISCARD ALL", &[]).unwrap().as_slice());
+                pause.stop();
+            } else {
+                assert!(self.input.starts_with(b"1"));
+                assert_eq!(bytes, wire::request("BEGIN", &[]).unwrap().as_slice());
+            }
+            Ok(bytes.len())
+        }
+    }
+
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            if let Some(pause) = &self.retiring { pause.stop(); }
+        }
+    }
+
+    struct Auth;
+    impl Authenticator for Auth {
+        fn respond(&mut self, body: &[u8]) -> Result<AuthResponse, Error> {
+            wire::authentication(body)?;
+            Ok(AuthResponse::Complete)
+        }
+    }
+
+    fn session(active: bool, retiring: Option<Arc<Pause>>) -> Result<Session<Peer>, Error> {
+        let input: &'static [u8] = if active {
+            b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T"
+        } else {
+            b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I"
+        };
+        let peer = Peer { input, resetting: None, retiring };
+        let mut conn = Session::authenticate(peer, "u", "d", &mut Auth, TIMEOUT, TIMEOUT)?;
+        if active { conn.begin()?; }
+        Ok(conn)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Outcome { ConnectError, Late, InTransaction, Unreleased }
+
+    fn check_refund(outcome: Outcome) {
+        let connecting = Arc::new(Pause::new());
+        let retiring = Arc::new(Pause::new());
+        let next = Arc::new(AtomicBool::new(false));
+        let on_connect = connecting.clone();
+        let on_drop = retiring.clone();
+        let selected = next.clone();
+        let pool = SessionPool::with_connector(2, TIMEOUT, move |remaining| {
+            if !selected.swap(false, Ordering::SeqCst) { return session(false, None); }
+            on_connect.stop();
+            if outcome == Outcome::ConnectError { return Err(Error::Io); }
+            let conn = session(outcome == Outcome::InTransaction, Some(on_drop.clone()))?;
+            if outcome == Outcome::Late { thread::sleep(remaining); }
+            Ok(conn)
+        }).unwrap();
+
+        let held = pool.checkout(TIMEOUT).unwrap();
+        next.store(true, Ordering::Release);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let budget = if outcome == Outcome::Late { Duration::from_millis(100) } else { TIMEOUT };
+                let result = pool.checkout(budget);
+                match outcome {
+                    Outcome::ConnectError => assert!(matches!(result, Err(Error::Io))),
+                    Outcome::Late => assert!(matches!(result, Err(Error::Timeout))),
+                    Outcome::InTransaction => assert!(matches!(result, Err(Error::TransactionState))),
+                    Outcome::Unreleased => drop(result.unwrap()),
+                }
+            });
+            connecting.check_full(&pool);
+            if outcome != Outcome::ConnectError { retiring.check_full(&pool); }
+            worker.join().unwrap();
+        });
+        // One replacement must fit. A second would spend the other live lease's slot.
+        let replacement = pool.checkout(TIMEOUT).unwrap();
+        assert!(matches!(pool.checkout(PROBE), Err(Error::Timeout)));
+        drop(replacement);
+        drop(held);
+    }
+
+    #[test]
+    fn connector_and_lease_refund_once_after_drop() {
+        check_refund(Outcome::ConnectError);
+        check_refund(Outcome::Late);
+        check_refund(Outcome::InTransaction);
+        check_refund(Outcome::Unreleased);
+    }
+
+    #[test]
+    fn waiting_spends_the_connector_budget() {
+        let first = AtomicBool::new(true);
+        let pool = SessionPool::with_connector(1, TIMEOUT, move |remaining| {
+            if !first.swap(false, Ordering::SeqCst) { assert!(remaining <= TIMEOUT - PROBE); }
+            session(false, None)
+        }).unwrap();
+        let held = pool.checkout(TIMEOUT).unwrap();
+        let deadline = Deadline::new(TIMEOUT).unwrap();
+        thread::scope(|scope| {
+            let release = scope.spawn(move || {
+                thread::sleep(PROBE);
+                drop(held);
+            });
+            drop(pool.checkout_until(&deadline).unwrap());
+            release.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn reset_deadline_includes_return_to_the_locked_pool() {
+        let pause = Arc::new(Pause::new());
+        let on_reset = pause.clone();
+        let first = AtomicBool::new(true);
+        let limit = Duration::from_millis(300);
+        let pool = SessionPool::with_connector(1, limit, move |_| {
+            if !first.swap(false, Ordering::SeqCst) { return Err(Error::Io); }
+            let peer = Peer {
+                input: b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I",
+                resetting: Some(on_reset.clone()),
+                retiring: None,
+            };
+            Session::authenticate(peer, "u", "d", &mut Auth, TIMEOUT, TIMEOUT)
+        }).unwrap();
+        let lease = pool.checkout(TIMEOUT).unwrap();
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || lease.release());
+            wait(&pause.entered);
+            // The reset is doing I/O without the mutex. Hold the mutex until
+            // the reset budget is spent, even if the peer finishes in time.
+            let guard = pool.state.try_lock().unwrap();
+            pause.resume.store(true, Ordering::Release);
+            thread::sleep(limit);
+            drop(guard);
+            assert_eq!(worker.join().unwrap(), Err(Error::Timeout));
+        });
+        assert!(matches!(pool.checkout(TIMEOUT), Err(Error::Io)));
+    }
 }
