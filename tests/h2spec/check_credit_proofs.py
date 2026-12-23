@@ -17,6 +17,7 @@ CASES = [
     ("Receive-data", "return Charge::StreamLimit;", "self.restore(wire_bytes, true); return Charge::StreamLimit;"),
     ("Receive-restore", "!eligible || bytes == 0", "bytes == 0"),
     ("Receive-restore", "self.owed -= bytes as u16;", "self.owed -= 0;"),
+    ("StreamWindow-adjusted", "if next as usize > MAX_WINDOW { return None; }", ""),
     ("StreamWindow-adjusted", "self.balance as i64 + (next as i64 - self.initial as i64)", "next as i64"),
     ("StreamWindow-adjusted", "if balance > MAX_WINDOW", "if balance < 0 || balance > MAX_WINDOW"),
     ("StreamWindow-update", "increment == 0 || increment as usize > MAX_WINDOW {", "increment as usize > MAX_WINDOW {"),

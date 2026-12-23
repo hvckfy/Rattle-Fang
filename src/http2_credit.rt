@@ -106,7 +106,8 @@ impl StreamWindow {
         ensures {
             elim result [
                 None ↦ types.http2_credit-MAX_WINDOW < initial
-              | Some stream ↦ (stream.initial ≡ initial) × (stream.balance ≡ pos initial)
+              | Some stream ↦ (stream.initial ≡ initial) × (initial ≤ types.http2_credit-MAX_WINDOW)
+                    × (stream.balance ≡ pos initial)
             ]
         }
     {
@@ -123,7 +124,7 @@ impl StreamWindow {
                 None ↦ (types.http2_credit-MAX_WINDOW < next)
                     ⊎ (self.now.balance +ℤ pos types.http2_credit-MAX_WINDOW <ℤ pos self.now.initial)
                     ⊎ (pos types.http2_credit-MAX_WINDOW <ℤ self.now.balance +ℤ (pos next -ℤ pos self.now.initial))
-              | Some stream ↦ (stream.initial ≡ next)
+              | Some stream ↦ (stream.initial ≡ next) × (next ≤ types.http2_credit-MAX_WINDOW)
                     × (pos next ≤ℤ stream.balance +ℤ pos types.http2_credit-MAX_WINDOW)
                     × (stream.balance ≡ self.now.balance +ℤ (pos next -ℤ pos self.now.initial))
             ]

@@ -1023,6 +1023,13 @@ fn later_settings_in_the_same_frame_cannot_revive_a_refunded_selection() {
 
 #[test]
 fn refundable_stream_bytes_count_towards_both_overflow_checks() {
+    // A one-byte debit would mask an oversized initial setting in the resulting balance.
+    let mut stream = StreamWindow::new(1).unwrap();
+    let mut send = Outbound::new();
+    assert!(send.select(&stream, 1, 1, MAX_FRAME, false, true));
+    assert!(send.start(&mut stream, 1, true));
+    assert!(stream.adjusted(MAX_WINDOW as u32 + 1).is_none());
+    assert_eq!(stream.adjusted(MAX_WINDOW as u32).unwrap().balance(), MAX_WINDOW as i64 - 1);
     for started in [false, true] {
         let mut session = established();
         session.initial_window(1).unwrap();
