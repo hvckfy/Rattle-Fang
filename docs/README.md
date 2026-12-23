@@ -25,6 +25,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [WebSocket diagnostics](../benchmarks/websocket/README.md) | Matched echo/session measurements and limits. |
 | [Redis/Valkey](../packages/fang-redis/README.md) and [TLS](../packages/fang-redis/tls/README.md) | Bounded RESP2 client, pipeline and pool; optional authenticated TLS. |
 | [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed query and pool; optional TLS and SCRAM. |
+| [MySQL / MariaDB](../packages/fang-mysql/README.md) | Experimental native prepared statements, typed values, transactions and bounded pool over mandatory verified TLS. |
 | [NATS/JetStream](../packages/fang-nats/README.md) and [TLS-first](../packages/fang-nats/tls/README.md) | Bounded messaging, durable pull and acknowledgements; optional authenticated TLS. |
 | [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts and bounded buffered/persistent HTTP/1 HTTPS; separate from core. |
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
@@ -32,6 +33,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [gRPC wire helpers](../packages/fang-grpc/README.md) | Independent native protocol primitives and Protobuf consumer; no listener dependency. |
 | [Unary gRPC server pilot](../packages/fang-grpc/server/README.md) | Separate experimental cleartext unary service router; independent raw-wire, curl and pinned official grpcio unary checks, cooperative callback deadlines and remaining streaming/TLS gates. |
 | [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling, explicit application-stage counters and an isolated bounded HTTP/1 timeline. |
+| [In-memory attachments](ATTACHMENT.md) | Recipe and specification for returning in-memory attachment responses. |
 | [Project standards](../AGENTS.md) | Engineering, review, and CI standards. |
 | [Contributor guide](../CONTRIBUTING.md) | Branch, commit, pull request, and merge workflow. |
 

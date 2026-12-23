@@ -4,6 +4,67 @@ Start with the [README application](../README.md#quick-start). Its `get` handler
 
 For a bounded opt-in deferred response in the fixed concurrent server, see [owned HTTP continuations](ASYNC_HANDLERS.md). The timer or owned readable-socket wait releases its worker; the continuation must execute synchronously when resumed and cannot be arbitrarily preempted. The serial quickstart, adaptive serving and buffered HTTPS use their existing synchronous contracts.
 
+## Serial vs. concurrent App startup
+
+Choose serial serving for a simple application or when only one connection should be processed at a time. Choose fixed concurrent serving when multiple requests can run independently. Both use the same compiled router and configured HTTP limits.
+
+### Serial startup
+
+The [serial App example](../tests/consumer/app_example.rt) serves the health route with the default address:
+
+```rattle
+#![dialect(Rust)]
+
+use fang::{App, Response};
+use std::io;
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/healthz", |_, _| Response::text("ready\n"))?;
+    app.run()
+}
+```
+
+`app.run()` consumes the application, binds IPv4 loopback port 8080, and serves one connection at a time on the calling thread. An idle persistent connection can occupy the server until its idle timeout. To use a custom address and a cooperative stop flag, bind the App first using `app.bind(address)?` and call the bound application's `run(&stop)`. For lower-level serial serving, bind a `Server` and pass the compiled `app.into_router()?` to `run_with_router`, as described in the [server reference](DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed).
+
+### Fixed concurrent startup
+
+The [concurrent App example](../tests/consumer/app_concurrent_example.rt) uses a fixed worker pool and cooperative shutdown:
+
+```rattle
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, Request, RequestValues, Response};
+use std::io;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+fn health(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::text("ready\n")
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/healthz", health)?;
+    let stop = AtomicBool::new(false);
+    app.run_concurrent_on(
+        "127.0.0.1:8081",
+        &stop,
+        ConcurrentConfig { workers: 4, queue_capacity: 64, drain_timeout: Duration::from_secs(5) },
+    )
+}
+```
+
+The call consumes the App and blocks until serving ends. It accepts:
+
+- `address`: the listen address, here IPv4 loopback port 8081.
+- `&stop`: a caller-owned atomic flag. The example initializes it to false and never changes it. In an application that needs cooperative shutdown, another thread must set it to true, for example with `stop.store(true, Ordering::Release)`. Fang does not install a signal handler.
+- `workers`: the fixed number of native worker threads, from 1 to 1,024. Workers handle requests; idle HTTP connections are parked rather than retaining a worker.
+- `queue_capacity`: the additional connection-slot count, from 1 to 1,024. The server admits at most `workers + queue_capacity` slot-owned connections. If all slots are occupied, the acceptor accepts and immediately closes an extra socket without parsing a request or sending a response. The kernel listen backlog is separate.
+- `drain_timeout`: the duration from zero through 24 hours used to set a monotonic cutoff when admission stops. First requests on admitted connections and already-arrived follow-ups may start strictly before the cutoff; zero prevents any waiting request from starting after the drain transition. The listener closes during the stop transition. This is not a deadline for active exchanges or for the call to return: active requests retain their I/O deadlines, synchronous callbacks must return, and workers are joined before return.
+
+See [bounded concurrent serving](DESIGN.md#bounded-concurrent-server) for admission, deadlines, resource limits and drain semantics, and the [SIGTERM recipe](#stop-a-concurrent-application-with-sigterm) for an executable process-level shutdown example.
+
 ## Installation
 
 The published [v0.1.0 release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) provides a source archive and separate SHA-256 manifest, not a compiler or executable. It is also indexed by the [unofficial community Rattle Registry](https://rattle.onle.gs/), independently of the canonical GitHub release. This guide describes the default branch, including features added after the release.
