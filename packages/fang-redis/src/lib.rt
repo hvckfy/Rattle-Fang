@@ -1,0 +1,12 @@
+#![dialect(Rust)]
+
+mod resp;
+pub use crate::resp::{decode, encode_command, Error, Reply, MAX_ARRAY_ITEMS, MAX_COMMAND_ARGS, MAX_FRAME_BYTES,
+    MAX_LINE_BYTES, MAX_NESTING, MAX_PIPELINE, MAX_VALUE_BYTES};
+
+mod client;
+pub use crate::client::{Client, Command, Config, Connection, Connector, Credentials, LocalConnector, LocalTransport, SessionOptions,
+    Transport, MAX_CREDENTIAL_BYTES, MAX_PIPELINE_REPLY_BYTES};
+
+mod pool;
+pub use crate::pool::{ConnectionLease, ConnectionPool, Lease, Pool, MAX_POOL_CONNECTIONS};

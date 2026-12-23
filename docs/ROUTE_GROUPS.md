@@ -6,9 +6,9 @@ Fang executes middleware sequentially from outer global handlers down to nested 
 
 When building a router, middleware callbacks can be attached at four distinct levels:
 
-1. **Global middleware**: Configured during `RouterBuilder::new(&[global_middleware])`. Runs on all requests registered with the router.
-2. **Outer group middleware**: Defined on a `RouteGroup::new(b"/prefix", &[outer_middleware])`. Runs for all routes under that prefix.
-3. **Nested group middleware**: Attached via `group.nested(b"/subpath", &[nested_middleware])`. Runs for routes inside the sub-group after outer group middleware.
+1. **Global middleware**: Configured during `RouterBuilder::new(&[global_middleware])`. Runs on matched routes registered with the router.
+2. **Outer group middleware**: Defined on a `RouteGroup::new(b"/prefix", &[outer_middleware])`. Runs for matched routes registered through that group, not every route sharing the same literal prefix.
+3. **Nested group middleware**: Attached via `group.nested(b"/subpath", &[nested_middleware])`. Runs for matched routes registered through the nested group, after its inherited outer group middleware.
 4. **Route-level middleware**: Passed directly to `builder.add_group_pattern(&group, b"GET", b"/pattern", handler, &[route_middleware])`. Runs after all enclosing group middleware immediately before the route handler.
 
 ## Execution flow table
@@ -25,6 +25,12 @@ The following table traces request execution across middleware layers for both a
 
 ## Early responses and short-circuiting
 
-- **Short-circuiting**: If any middleware layer returns `Ok(Some(response))`, execution short-circuits immediately. Subsequent middleware layers and the final route handler are completely skipped.
-- **Error handling**: Returning `Err(RequestError)` from any middleware halts processing and produces an error response (or 500 internal server error).
-- **Post-processing**: Unhandled requests or Method Not Allowed / Not Found scenarios skip group middleware that does not match the request pattern.
+- **Short-circuiting**: If any middleware layer returns `Ok(Some(response))`, subsequent pre-handlers and the route handler are skipped. The table above describes pre-handlers only.
+- **Error handling**: In this legacy `RequestError` example, returning `Err(RequestError)` from middleware or the handler halts processing and sends the fixed redacted 500 response. Configurable error policies and typed `ApplicationError` callbacks use the separately documented [error contract](DESIGN.md#middleware-and-error-handling-implemented-api-not-stable).
+- **Unmatched requests**: A path miss (404) or method mismatch (405) does not enter any middleware, including global middleware. The legacy example checks both responses; a matching path alone does not enter the chain.
+
+## Contextual post-handlers
+
+The legacy callbacks in `group_example.rt` do not register posts. For matched contextual routes, a `ContextLayer` can have a pre-handler and a post-handler. The scoped fixture uses `RouteGroup::with_layers` and `RouterBuilder::add_group_pattern_with_layers`; within each scope, legacy pre-handlers precede contextual layers. The layer is entered before its pre-handler runs. After a successful handler response or an early response, posts of entered layers run in reverse entry order, including the layer that produced the early response. Later unentered layers do not run posts. For example, with posts on four entered contextual layers, a normal response unwinds route, nested, outer, then global; an early response from the outer layer unwinds outer then global. These examples assume all named layers have posts and their pre-handlers have entered, not that the legacy callbacks in the table have posts.
+
+A pre-handler or handler error skips posts. A post error discards the response draft and skips the remaining posts. The [context loopback example](../tests/consumer/context_loopback.rt) exercises normal reverse post order, early responses, failures and unmatched requests. See [scoped middleware and configurable errors](DESIGN.md#scoped-middleware-and-configurable-errors-implemented-hosted-verification-passed) for the full unstable contract.

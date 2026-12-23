@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, MultipartLimits, Request, RequestValues, Response, Router, Server,
+    ServerConfig, Status};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+/// Both limits are explicit. Every other server keeps the default of 64 KiB.
+const LIMIT: usize = 1048576;
+const PHOTO: MultipartLimits = MultipartLimits { fields: 0, files: 1, field_bytes: 0, file_bytes: LIMIT, total_bytes: LIMIT };
+
+fn echo(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::new(Status::Ok, request.body().to_vec()).ok_or(ApplicationError::Internal)
+}
+
+fn photo(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let mut parts = request.multipart(&PHOTO).map_err(|_| ApplicationError::BadRequest)?;
+    let part = parts.pop().ok_or(ApplicationError::BadRequest)?;
+    Response::new(Status::Ok, part.data).ok_or(ApplicationError::Internal)
+}
+
+fn too_long(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::new(Status::Ok, vec![b'x'; LIMIT + 1]).ok_or(ApplicationError::Internal)
+}
+
+fn router() -> io::Result<Router> {
+    let mut app = App::new();
+    app.post(b"/echo", echo)?;
+    app.post(b"/photo", photo)?;
+    app.get(b"/too-long", too_long)?;
+    app.into_router()
+}
+
+fn pattern(length: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(length);
+    for i in 0..length { bytes.push((i % 251) as u8); }
+    bytes
+}
+
+fn connect(address: &SocketAddr) -> io::Result<TcpStream> {
+    let timeout = Duration::from_secs(10);
+    let client = TcpStream::connect_timeout(address, timeout)?;
+    client.set_read_timeout(Some(timeout))?;
+    client.set_write_timeout(Some(timeout))?;
+    Ok(client)
+}
+
+fn head(path: &str, field: &str, length: usize) -> Vec<u8> {
+    let mut wire = b"POST ".to_vec();
+    wire.extend_from_slice(path.as_bytes());
+    wire.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\n");
+    wire.extend_from_slice(field.as_bytes());
+    wire.extend_from_slice(b"Content-Length: ");
+    wire.extend_from_slice(length.to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire
+}
+
+/// Read one response of a connection that stays open.
+fn expect(client: &mut TcpStream, body: &[u8]) -> io::Result<()> {
+    let mut expected = b"HTTP/1.1 200 OK\r\nContent-Length: ".to_vec();
+    expected.extend_from_slice(body.len().to_string().as_bytes());
+    expected.extend_from_slice(b"\r\n\r\n");
+    expected.extend_from_slice(body);
+    let mut wire = vec![0; expected.len()];
+    client.read_exact(&mut wire)?;
+    assert!(wire == expected);
+    Ok(())
+}
+
+/// Read until the server closes the connection.
+fn last(mut client: TcpStream, request: &[u8]) -> io::Result<Vec<u8>> {
+    client.write_all(request)?;
+    client.shutdown(Shutdown::Write)?;
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire)?;
+    Ok(wire)
+}
+
+fn fixed_length(address: &SocketAddr) -> io::Result<()> {
+    let mut client = connect(address)?;
+    // Lengths around the first allocation, around its double, and at the limit.
+    for length in [65535, 65536, 65537, 131072, 131073, LIMIT] {
+        let body = pattern(length);
+        client.write_all(&head("/echo", "", length))?;
+        client.write_all(&body)?;
+        expect(&mut client, &body)?;
+    }
+    client.write_all(&head("/echo", "", 2))?;
+    client.write_all(b"ok")?;
+    expect(&mut client, b"ok")
+}
+
+fn chunked(address: &SocketAddr) -> io::Result<()> {
+    let mut client = connect(address)?;
+    let body = pattern(LIMIT);
+    let mut wire = b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    let mut start = 0;
+    while start < body.len() {
+        wire.extend_from_slice(b"1000\r\n");
+        wire.extend_from_slice(&body[start..start + 4096]);
+        wire.extend_from_slice(b"\r\n");
+        start += 4096;
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    client.write_all(&wire)?;
+    expect(&mut client, &body)?;
+    client.write_all(&head("/echo", "", 2))?;
+    client.write_all(b"ok")?;
+    expect(&mut client, b"ok")
+}
+
+fn upload(address: &SocketAddr) -> io::Result<()> {
+    let data = pattern(300000);
+    let mut body = b"--b\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"a.jpg\"\r\n\r\n".to_vec();
+    body.extend_from_slice(&data);
+    body.extend_from_slice(b"\r\n--b--\r\n");
+    let mut client = connect(address)?;
+    client.write_all(&head("/photo", "Content-Type: multipart/form-data; boundary=b\r\n", body.len()))?;
+    client.write_all(&body)?;
+    expect(&mut client, &data)
+}
+
+fn refused(address: &SocketAddr) -> io::Result<()> {
+    let wire = last(connect(address)?, &head("/echo", "", LIMIT + 1))?;
+    assert!(wire.starts_with(b"HTTP/1.0 413 Content Too Large\r\n"));
+    let wire = last(connect(address)?,
+        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n100001\r\n")?;
+    assert!(wire.starts_with(b"HTTP/1.0 413 Content Too Large\r\n"));
+
+    // A body that ends early never reaches the handler.
+    let mut request = head("/echo", "", LIMIT);
+    request.extend_from_slice(&pattern(100000));
+    assert!(last(connect(address)?, &request)?.is_empty());
+
+    let wire = last(connect(address)?, b"GET /too-long HTTP/1.0\r\n\r\n")?;
+    assert!(wire.starts_with(b"HTTP/1.0 500 Internal Server Error\r\n"));
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let router = router()?;
+    let config = ServerConfig { request_body_limit: LIMIT, response_body_limit: LIMIT, ..ServerConfig::default() };
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let clients = scope.spawn(|| {
+            let result = (|| {
+                fixed_length(&address)?;
+                chunked(&address)?;
+                upload(&address)?;
+                refused(&address)
+            })();
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = server.run_concurrent(&router, &stop,
+            ConcurrentConfig { workers: 2, queue_capacity: 2, drain_timeout: Duration::ZERO });
+        clients.join().unwrap()?;
+        served
+    })
+}

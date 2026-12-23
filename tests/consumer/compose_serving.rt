@@ -1,0 +1,210 @@
+#![dialect(Rust)]
+
+use fang::{AdaptiveConfig, App, ApplicationError, BodyLimits, BodyReader, BoundApp, ConcurrentConfig, ContextLayer, ErrorClass,
+    Request, RequestValues, Response, Routes, WebSocketEvent, WebSocketMessage};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+const HANDSHAKE: &[u8] = b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+// The first masked frame of RFC 6455, section 5.7: the text "Hello".
+const HELLO: &[u8] = &[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+const ACCEPT: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+const ECHO: &[u8] = b"\x81\x05Hello";
+const TOO_LARGE: &[u8] = b"HTTP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n";
+const MALFORMED: &[u8] = b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n";
+const CHUNKED: &[u8] = b"Transfer-Encoding: chunked\r\n";
+const CLOSE: &[u8] = b"Connection: close\r\n";
+
+fn deny(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    if req.header_values(b"X-Deny").is_empty() { Ok(None) } else { Err(ApplicationError::Forbidden) }
+}
+
+fn mark(_: &Request, _: &mut RequestValues, response: &mut Response) -> Result<(), ApplicationError> {
+    response.add_header(b"X-Module", b"1").map_err(|_| ApplicationError::Internal)
+}
+
+fn module_policy(_: &Request, _: ErrorClass, response: &mut Response) -> Option<()> {
+    response.set_body(b"module policy\n".to_vec()).ok()
+}
+
+fn echo(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::websocket(None, |event, writer| match event {
+        WebSocketEvent::Message(WebSocketMessage::Text(text)) => writer.send_text(text.as_str()),
+        _ => Ok(()),
+    })
+}
+
+fn plain(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> { Response::text("plain") }
+
+// The route reads at most eight bytes. A body of `bad` fails with a typed error after it was read.
+fn limits() -> BodyLimits { BodyLimits { bytes: 8, time: Duration::from_secs(5) } }
+
+fn upload(_: &Request, _: &mut RequestValues, body: &mut BodyReader) -> Result<Response, ApplicationError> {
+    let mut received = Vec::new();
+    let mut buffer = [0; 4];
+    loop {
+        let count = body.read(&mut buffer).map_err(|_| ApplicationError::BadRequest)?;
+        if count == 0 { break; }
+        received.extend_from_slice(&buffer[..count]);
+    }
+    if received.as_slice() == b"bad" { return Err(ApplicationError::UnprocessableContent); }
+    Response::text(&received.len().to_string())
+}
+
+fn module(layered: bool) -> io::Result<Routes> {
+    let mut routes = Routes::new();
+    if layered {
+        routes.layer(ContextLayer { pre: Some(deny), post: Some(mark) });
+        routes.set_error_policy(module_policy);
+    }
+    routes.websocket(b"/ws", echo)?;
+    routes.get(b"/plain", plain)?;
+    routes.route_with_reader(b"POST", b"/upload", limits(), upload)?;
+    Ok(routes)
+}
+
+fn flat() -> io::Result<App> {
+    let mut app = App::new();
+    app.websocket(b"/chat/ws", echo)?;
+    app.get(b"/chat/plain", plain)?;
+    app.route_with_reader(b"POST", b"/chat/upload", limits(), upload)?;
+    Ok(app)
+}
+
+fn mounted(layered: bool) -> io::Result<App> {
+    let mut app = App::new();
+    app.mount(b"/chat", &[], module(layered)?)?;
+    Ok(app)
+}
+
+fn connect(address: &SocketAddr) -> io::Result<TcpStream> {
+    let client = TcpStream::connect(address)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.set_write_timeout(Some(Duration::from_secs(5)))?;
+    Ok(client)
+}
+
+fn request(method: &[u8], path: &[u8], fields: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut wire = method.to_vec();
+    wire.push(b' ');
+    wire.extend_from_slice(path);
+    wire.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\n");
+    wire.extend_from_slice(fields);
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+// Send one request and return everything until the server closes.
+fn until_close(address: &SocketAddr, wire: &[u8]) -> io::Result<Vec<u8>> {
+    let mut client = connect(address)?;
+    client.write_all(wire)?;
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer)?;
+    Ok(answer)
+}
+
+fn post(address: &SocketAddr, fields: &[u8], body: &[u8]) -> io::Result<Vec<u8>> {
+    let mut all = CLOSE.to_vec();
+    all.extend_from_slice(fields);
+    until_close(address, &request(b"POST", b"/chat/upload", &all, body))
+}
+
+fn text(fields: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut wire = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n".to_vec();
+    wire.extend_from_slice(fields);
+    wire.extend_from_slice(b"Content-Length: ");
+    wire.extend_from_slice(body.len().to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+// Every response of one application, in a fixed order, so that two applications can be compared.
+fn exercise(address: &SocketAddr, layered: bool) -> io::Result<Vec<Vec<u8>>> {
+    let module_field: &[u8] = if layered { b"X-Module: 1\r\n" } else { b"" };
+    let mut seen = Vec::new();
+
+    // An upgrade echoes a frame; the module's post layer finalizes the 101 head.
+    let mut accepted = ACCEPT.to_vec();
+    accepted.extend_from_slice(module_field);
+    accepted.extend_from_slice(b"\r\n");
+    let mut client = connect(address)?;
+    let mut upgrade = request(b"GET", b"/chat/ws", HANDSHAKE, b"");
+    upgrade.extend_from_slice(HELLO);
+    client.write_all(&upgrade)?;
+    let mut head = vec![0; accepted.len()];
+    client.read_exact(&mut head)?;
+    assert_eq!(head, accepted);
+    let mut frame = vec![0; ECHO.len()];
+    client.read_exact(&mut frame)?;
+    assert_eq!(frame.as_slice(), ECHO);
+    seen.push(head);
+    drop(client);
+    // A plain request to the upgrade route, an upgrade of a plain route and an upgrade of a missing path.
+    seen.push(until_close(address, &request(b"GET", b"/chat/ws", CLOSE, b""))?);
+    seen.push(until_close(address, &request(b"GET", b"/chat/plain", HANDSHAKE, b""))?);
+    seen.push(until_close(address, &request(b"GET", b"/chat/missing", HANDSHAKE, b""))?);
+    assert_eq!(until_close(address, &request(b"GET", b"/chat/plain", CLOSE, b""))?, text(module_field, b"plain"));
+
+    // The body reader keeps its own limit of eight bytes, below the server's 64 KiB default.
+    assert_eq!(post(address, b"Content-Length: 3\r\n", b"abc")?, text(module_field, b"3"));
+    assert_eq!(post(address, b"Content-Length: 8\r\n", b"12345678")?, text(module_field, b"8"));
+    assert_eq!(post(address, CHUNKED, b"2\r\nab\r\n0\r\n\r\n")?, text(module_field, b"2"));
+    // A declared length above the limit is refused before the handler runs. A chunked body that grows
+    // past the limit, or turns out malformed, after the handler started reading gets the fixed answer,
+    // not the module's error policy.
+    assert_eq!(post(address, b"Content-Length: 9\r\n", b"")?.as_slice(), TOO_LARGE);
+    assert_eq!(post(address, CHUNKED, b"8\r\n12345678\r\n1\r\n9\r\n")?.as_slice(), TOO_LARGE);
+    assert_eq!(post(address, CHUNKED, b"2\r\n12\r\nx\r\n")?.as_slice(), MALFORMED);
+    // A typed error after a complete body goes to the module's error policy when it has one.
+    let failed = post(address, b"Content-Length: 3\r\n", b"bad")?;
+    seen.push(until_close(address, &request(b"GET", b"/chat/upload", CLOSE, b""))?);
+
+    if layered {
+        assert_eq!(failed.as_slice(),
+            b"HTTP/1.1 422 Unprocessable Content\r\nConnection: close\r\nContent-Length: 14\r\n\r\nmodule policy\n");
+        let forbidden: &[u8] = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 14\r\n\r\nmodule policy\n";
+        let mut denied = b"X-Deny: 1\r\n".to_vec();
+        denied.extend_from_slice(HANDSHAKE);
+        assert_eq!(until_close(address, &request(b"GET", b"/chat/ws", &denied, b""))?.as_slice(), forbidden);
+        assert_eq!(post(address, b"X-Deny: 1\r\nContent-Length: 3\r\n", b"abc")?.as_slice(), forbidden);
+    }
+    seen.push(failed);
+    Ok(seen)
+}
+
+fn serve(app: App, layered: bool, adaptive: bool) -> io::Result<Vec<Vec<u8>>> {
+    let bound: BoundApp = app.bind("127.0.0.1:0")?;
+    let address = bound.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<Vec<Vec<u8>>> {
+        let client = scope.spawn(|| {
+            let result = exercise(&address, layered);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = if adaptive {
+            bound.run_adaptive(&stop, AdaptiveConfig { minimum_workers: 2, maximum_workers: 4, queue_capacity: 4,
+                quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO })
+        } else {
+            bound.run_concurrent(&stop, ConcurrentConfig { workers: 2, queue_capacity: 4, drain_timeout: Duration::ZERO })
+        };
+        let seen = client.join().unwrap()?;
+        served?;
+        Ok(seen)
+    })
+}
+
+fn main() -> io::Result<()> {
+    for adaptive in [false, true] {
+        // Mounted upgrade and body-reader routes answer exactly like the same routes registered flat.
+        assert_eq!(serve(flat()?, false, adaptive)?, serve(mounted(false)?, false, adaptive)?);
+        // The module's layers and error policy apply to both kinds of route; its body limits still win.
+        serve(mounted(true)?, true, adaptive)?;
+    }
+    Ok(())
+}

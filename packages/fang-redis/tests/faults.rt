@@ -1,0 +1,104 @@
+#![dialect(Rust)]
+
+use fang_redis::{Client, Command, Config, Error, Reply};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::time::Duration;
+
+const HELLO: &[u8] = b"*2\r\n$5\r\nHELLO\r\n$1\r\n2\r\n";
+const CONFIRM: &[u8] = b"*2\r\n$5\r\nproto\r\n:2\r\n";
+const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+
+fn fault(response: &'static [u8], expected: Error) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut hello = vec![0; HELLO.len()];
+        socket.read_exact(&mut hello).unwrap();
+        assert!(hello.as_slice() == HELLO);
+        socket.write_all(CONFIRM).unwrap();
+        let mut ping = vec![0; PING.len()];
+        socket.read_exact(&mut ping).unwrap();
+        assert!(ping.as_slice() == PING);
+        if !response.is_empty() {
+            socket.write_all(response).unwrap();
+        }
+    });
+    let config = Config::new(address, Duration::from_secs(2)).unwrap();
+    let mut client = Client::connect(&config).unwrap();
+    match client.execute(Command::Ping) {
+        Err(error) => assert_eq!(error, expected),
+        _ => panic!("expected failed reply"),
+    }
+    assert!(!client.is_open());
+    assert!(matches!(client.execute(Command::Ping), Err(Error::Closed)));
+    t.join().unwrap();
+}
+
+fn slow_reply_exhausts_total_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut hello = vec![0; HELLO.len()];
+        socket.read_exact(&mut hello).unwrap();
+        socket.write_all(CONFIRM).unwrap();
+        let mut ping = vec![0; PING.len()];
+        socket.read_exact(&mut ping).unwrap();
+        // Each read can make progress, but the operation's full deadline must
+        // still expire before this complete seven-byte reply arrives.
+        for &b in b"+PONG\r\n" {
+            if socket.write_all(&[b]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(170));
+        }
+    });
+    let config = Config::new(address, Duration::from_millis(500)).unwrap();
+    let mut client = Client::connect(&config).unwrap();
+    assert!(matches!(client.execute(Command::Ping), Err(Error::Timeout)));
+    assert!(!client.is_open());
+    t.join().unwrap();
+}
+
+fn fragmented_success_and_pipeline() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut hello = vec![0; HELLO.len()];
+        socket.read_exact(&mut hello).unwrap();
+        for &b in CONFIRM {
+            socket.write_all(&[b]).unwrap();
+        }
+        let mut ping = vec![0; PING.len() * 2];
+        socket.read_exact(&mut ping).unwrap();
+        assert!(ping[..PING.len()] == *PING);
+        assert!(ping[PING.len()..] == *PING);
+        socket.write_all(b"+PONG\r\n-ERR fixture\r\n").unwrap();
+    });
+    let config = Config::new(address, Duration::from_secs(3)).unwrap();
+    let mut client = Client::connect(&config).unwrap();
+    let replies = client.pipeline(&[Command::Ping, Command::Ping]).unwrap();
+    assert_eq!(replies.len(), 2);
+    assert!(matches!(&replies[0], Reply::Simple(bytes) if bytes.as_slice() == b"PONG"));
+    assert!(matches!(&replies[1], Reply::ServerError));
+    t.join().unwrap();
+}
+
+fn main() {
+    fault(b"?invalid\r\n", Error::Protocol);
+    fault(b"$1000001\r\n", Error::Limit);
+    fault(b"$3\r\nxy", Error::Disconnected);
+    fault(b"", Error::Disconnected);
+    slow_reply_exhausts_total_deadline();
+    fragmented_success_and_pipeline();
+    println!("fault integration passed");
+}

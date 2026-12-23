@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+
+use fang_redis::{Connection, ConnectionPool, Connector, Error, SessionOptions, Transport};
+use fang_tls_openssl::TlsStream;
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+/// An established TLS 1.2/1.3 stream with authenticated peer identity.
+pub struct TlsTransport(TlsStream);
+
+/// The socket endpoint is already resolved. The separate identity is verified
+/// against the peer certificate. An explicit trusted CA file is mandatory.
+pub struct TlsConnector {
+    address: SocketAddr,
+    identity: String,
+    ca_file: String,
+}
+
+impl TlsConnector {
+    pub fn new(address: SocketAddr, identity: &str, ca_file: &str) -> Result<Self, Error> {
+        if address.port() == 0 || identity.is_empty() || ca_file.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self { address, identity: identity.to_string(), ca_file: ca_file.to_string() })
+    }
+
+    pub fn connect(&self, options: &SessionOptions) -> Result<TlsClient, Error> {
+        Connection::connect_via(self, options)
+    }
+
+    pub fn pool(self, options: SessionOptions, capacity: usize) -> Result<TlsPool, Error> {
+        ConnectionPool::with_connector(self, options, capacity)
+    }
+}
+
+pub type TlsClient = Connection<TlsTransport>;
+pub type TlsPool = ConnectionPool<TlsTransport, TlsConnector>;
+
+fn transport_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
+        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof | io::ErrorKind::NotConnected => Error::Disconnected,
+        _ => Error::Transport,
+    }
+}
+
+impl Transport for TlsTransport {
+    fn read_with_timeout(&mut self, out: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+        self.0.read_with_timeout(out, timeout).map_err(transport_error)
+    }
+
+    fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize, Error> {
+        self.0.write_with_timeout(bytes, timeout).map_err(transport_error)
+    }
+}
+
+impl Connector<TlsTransport> for TlsConnector {
+    fn open(&self, timeout: Duration) -> Result<TlsTransport, Error> {
+        TlsStream::connect(&self.address, self.identity.as_str(), self.ca_file.as_str(), timeout)
+            .map(TlsTransport).map_err(transport_error)
+    }
+}

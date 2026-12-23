@@ -3,7 +3,15 @@ mod multipart;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
-use crate::{hex, ApplicationError, JsonError, JsonText, RequestError, BODY_LIMIT};
+use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonObject, JsonRecordError, JsonText, JsonTree,
+    RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
+#[cfg(test)]
+use crate::{BodyReader, MAX_STREAM_LIMIT};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub(super) const LINE_LIMIT: usize = 2048;
 const HEAD_LIMIT: usize = 8192;
@@ -18,6 +26,8 @@ const INVALID_FORM: RequestError = "invalid form";
 const INVALID_COOKIE: RequestError = "invalid cookie";
 const INVALID_METADATA: RequestError = "invalid response metadata";
 const NO_CONTENT: &[u8] = b"204 No Content";
+const RESET_CONTENT: &[u8] = b"205 Reset Content";
+const NOT_MODIFIED: &[u8] = b"304 Not Modified";
 
 /// Query integer failures never include submitted names or values.
 #[derive(Debug)]
@@ -34,18 +44,54 @@ pub enum QueryIntegerError {
     OutOfRange,
 }
 
+/// Why a handler may stop before it finishes. Fang never interrupts a handler; it
+/// only answers `Request::interruption`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interruption {
+    /// A fixed or adaptive concurrent server has ended admission, after an explicit stop
+    /// or a server failure, and admits no more connections.
+    Stopping,
+    /// The server's `handler_timeout` has passed since dispatch.
+    Deadline,
+    /// The connection was reset or failed, so no response can reach the client.
+    ClientGone,
+}
+
+/// What a request can tell its handler about the connection and the server.
+#[derive(Default)]
+pub(super) struct Signal {
+    socket: Option<RawFd>,
+    /// True while the concurrent server admits connections.
+    open: Option<Arc<AtomicBool>>,
+    deadline: Option<Instant>,
+}
+
+impl Signal {
+    pub(super) fn new(socket: Option<RawFd>, open: Option<Arc<AtomicBool>>, deadline: Option<Instant>) -> Self {
+        Self { socket, open, deadline }
+    }
+}
+
 /// Read-only request data borrowed by middleware and route handlers.
 pub struct Request {
+    signal: Signal,
+    peer: Option<SocketAddr>,
+    pub(super) client: Option<IpAddr>,
     method: Vec<u8>,
     target: Vec<u8>,
     path_end: usize,
     pub(super) captures: Vec<(Vec<u8>, usize, usize)>,
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(super) body: Vec<u8>,
+    pub(super) upgrade: bool,
+    pub(super) http2: Option<Box<crate::Http2Context>>,
 }
+
+fn unreadable() -> InputError { InputError::new(InputErrorKind::Document, Vec::new()) }
 
 impl Request {
     pub(super) fn permits_reuse(&self, version: Version) -> bool {
+        if self.upgrade { return false; }
         let mut reuse = matches!(version, Version::V11);
         for (name, value) in &self.headers {
             if !name.eq_ignore_ascii_case(b"Connection") { continue; }
@@ -59,9 +105,92 @@ impl Request {
         reuse
     }
 
+    /// Whether the client announced that it sends nothing after this request.
+    pub(super) fn is_last(&self) -> bool {
+        for (name, value) in &self.headers {
+            if !name.eq_ignore_ascii_case(b"Connection") { continue; }
+            for option in value.split(|b| *b == b',') {
+                if trim_ows(option).eq_ignore_ascii_case(b"close") { return true; }
+            }
+        }
+        false
+    }
+
     fn from_line(method: &[u8], target: &[u8]) -> Self {
         let path_end = target.iter().position(|b| *b == b'?').unwrap_or(target.len());
-        Self { method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(), headers: Vec::new(), body: Vec::new() }
+        Self { signal: Signal::default(), peer: None, client: None, method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(),
+            headers: Vec::new(), body: Vec::new(), upgrade: false, http2: None }
+    }
+
+    /// Internal transport bridge: HTTP/2 validates all field semantics and
+    /// buffered body length before moving them here. No HTTP/1 parsing path
+    /// uses this constructor, and pseudo-fields never enter ordinary headers.
+    pub(super) fn from_http2_parts(method: Vec<u8>, target: Vec<u8>, headers: Vec<(Vec<u8>, Vec<u8>)>,
+        body: Vec<u8>, peer: Option<SocketAddr>) -> Self {
+        let path_end = target.iter().position(|byte| *byte == b'?').unwrap_or(target.len());
+        let mut request = Self { signal: Signal::default(), peer: None, client: None, method, target, path_end,
+            captures: Vec::new(), headers, body, upgrade: false, http2: None };
+        request.set_peer(peer);
+        request
+    }
+
+    /// Record the connection's peer, which is also the client until a trusted-proxy policy decides.
+    pub(super) fn set_peer(&mut self, peer: Option<SocketAddr>) {
+        self.peer = peer;
+        self.client = peer.map(|address| address.ip().to_canonical());
+    }
+
+    pub(super) fn set_signal(&mut self, signal: Signal) { self.signal = signal; }
+
+    /// Return when the handler should have finished, if the server sets a `handler_timeout`.
+    /// The deadline is measured from dispatch. Fang does not enforce it.
+    pub fn deadline(&self) -> Option<Instant> { self.signal.deadline }
+
+    /// Check, without blocking or reading, whether the request has ended for the server or
+    /// the client, in the order `Stopping`, `Deadline`, `ClientGone`. A handler that cares
+    /// calls this between units of work and returns early; Fang never interrupts it and sends
+    /// whatever it returns.
+    ///
+    /// `ClientGone` means that the connection was reset or failed. A client that closes only
+    /// its sending side still waits for the response, and Fang cannot tell a full close from
+    /// that until it writes, so neither counts. The check looks at socket state only; bytes of
+    /// a body or of a pipelined request stay where they are. A serial server never reports
+    /// `Stopping`, and requests from `testing::exchange` are never interrupted. The connection
+    /// check is one nonblocking `poll` system call.
+    pub fn interruption(&self) -> Option<Interruption> {
+        if matches!(&self.signal.open, Some(open) if !open.load(Ordering::Acquire)) {
+            return Some(Interruption::Stopping);
+        }
+        if let Some(deadline) = self.signal.deadline {
+            if matches!(Instant::try_now(), Ok(now) if now >= deadline) { return Some(Interruption::Deadline); }
+        }
+        // With no events requested, poll reports only a hang-up or an error: a reset, or a
+        // failure after both directions closed. A received FIN alone reports nothing.
+        match self.signal.socket {
+            Some(socket) if crate::server::poll_one(socket, 0, 0) > 0 => Some(Interruption::ClientGone),
+            _ => None,
+        }
+    }
+
+    /// Return the address of the client, as far as the router's `TrustedProxies` can establish it.
+    /// Without a policy, or for a peer that is not a trusted proxy, this is the address of the peer.
+    /// `None` means that a trusted proxy sent an unusable `X-Forwarded-For`, or that the request
+    /// comes from `testing::exchange`. IPv6-mapped IPv4 addresses are returned as IPv4.
+    pub fn client_ip(&self) -> Option<IpAddr> { self.client }
+
+    /// Return the address and port of the peer of this connection, as reported by the listener.
+    /// Behind a proxy this is the proxy. Header fields never change it.
+    /// Requests from `testing::exchange` have no peer.
+    pub fn peer_addr(&self) -> Option<SocketAddr> { self.peer }
+
+    /// Read-only cooperative cancellation context for a dispatched HTTP/2
+    /// request. Other transports and synthetic HTTP/1 exchanges return None.
+    pub fn http2_context(&self) -> Option<&crate::Http2Context> { self.http2.as_ref().map(|context| &**context) }
+
+    /// Borrow validated initial HTTP/2 headers (not pseudo-fields or trailers).
+    /// Host and Cookie use the documented normalized HTTP/2 mapping.
+    pub fn http2_headers(&self) -> Option<&[(Vec<u8>, Vec<u8>)]> {
+        if self.http2.is_some() { Some(self.headers.as_slice()) } else { None }
     }
 
     /// Return the original validated method token.
@@ -78,6 +207,19 @@ impl Request {
         None
     }
 
+    /// Percent-decode one captured value once. `+` stays a plus, and a decoded slash is data.
+    /// An unknown name is `Missing`. A decoded C0 control or DEL is `WrongType`.
+    /// The route is already chosen, so decoding never affects it.
+    pub fn param_value(&self, name: &str) -> Result<TextValue, InputError> {
+        let Some(raw) = self.param(name.as_bytes()) else {
+            return Err(InputError::new(InputErrorKind::Missing, name.as_bytes().to_vec()));
+        };
+        match decode(raw, b'+') {
+            Some(value) => Ok(TextValue::new(name, &value)),
+            None => Err(InputError::new(InputErrorKind::WrongType, name.as_bytes().to_vec())),
+        }
+    }
+
     /// Return the original validated origin-form target, including any query.
     pub fn target(&self) -> &[u8] { &self.target }
 
@@ -88,6 +230,18 @@ impl Request {
     pub fn json(&self) -> Result<JsonText<'_>, JsonError> {
         if !self.has_media_type(b"application/json") { return Err(JsonError::MediaType); }
         JsonText::parse(self.body())
+    }
+
+    /// Validate the body like `json`, then read its root object field by field.
+    pub fn json_object(&self) -> Result<JsonObject<'_>, JsonRecordError> {
+        Ok(JsonObject::new(self.json().map_err(|_| JsonRecordError::Document)?))
+    }
+
+    /// Read a JSON document with nested objects and arrays, with the checks of `json`
+    /// and the limits of `JsonTree`. Any failure is `InputErrorKind::Document`.
+    pub fn json_tree(&self) -> Result<JsonTree<'_>, InputError> {
+        if !self.has_media_type(b"application/json") { return Err(unreadable()); }
+        JsonTree::parse(self.body()).map_err(|_| unreadable())
     }
 
     fn has_media_type(&self, expected: &[u8]) -> bool {
@@ -152,6 +306,16 @@ impl Request {
         decode_pairs(self.raw_query().unwrap_or(b"")).ok_or(INVALID_QUERY)
     }
 
+    /// Decode the query once with the rules of `query_pairs`. A failure is `InputErrorKind::Document`.
+    pub fn query_values(&self) -> Result<TextValues, InputError> {
+        self.query_pairs().map(|pairs| TextValues::new(pairs)).map_err(|_| unreadable())
+    }
+
+    /// Decode a form body once with the rules of `form_pairs`. A failure is `InputErrorKind::Document`.
+    pub fn form_values(&self) -> Result<TextValues, InputError> {
+        self.form_pairs().map(|pairs| TextValues::new(pairs)).map_err(|_| unreadable())
+    }
+
     /// Decode the whole query, then convert the only value of one decoded name to `u64`.
     ///
     /// An absent name is `None`. Names compare byte for byte after decoding. A value is
@@ -171,7 +335,7 @@ impl Request {
     }
 }
 
-fn parse_u64(digits: &[u8]) -> Result<u64, QueryIntegerError> {
+pub(crate) fn parse_u64(digits: &[u8]) -> Result<u64, QueryIntegerError> {
     if digits.is_empty() { return Err(QueryIntegerError::Empty); }
     if !digits.iter().all(|b| b.is_ascii_digit()) { return Err(QueryIntegerError::NotInteger); }
     let mut n: u64 = 0;
@@ -189,7 +353,7 @@ fn decode_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         let end = segment.iter().position(|b| *b == b'=').unwrap_or(segment.len());
         if end == 0 || pairs.len() == PAIR_LIMIT { return None; }
         let start = if end == segment.len() { end } else { end + 1 };
-        pairs.push((decode(&segment[..end])?, decode(&segment[start..])?));
+        pairs.push((decode(&segment[..end], b' ')?, decode(&segment[start..], b' ')?));
     }
     Some(pairs)
 }
@@ -199,7 +363,7 @@ fn escaped(raw: &[u8]) -> Option<u8> {
     Some(hex(raw[1])? * 16 + hex(raw[2])?)
 }
 
-fn decode(raw: &[u8]) -> Option<Vec<u8>> {
+fn decode(raw: &[u8], plus: u8) -> Option<Vec<u8>> {
     let mut decoded = Vec::new();
     let mut i = 0;
     while i < raw.len() {
@@ -209,7 +373,7 @@ fn decode(raw: &[u8]) -> Option<Vec<u8>> {
                 i += 2;
                 b
             }
-            b'+' => b' ',
+            b'+' => plus,
             b => b,
         };
         if byte < 32 || byte == 127 { return None; }
@@ -223,7 +387,8 @@ fn decode(raw: &[u8]) -> Option<Vec<u8>> {
 ///
 /// Statuses with framing or metadata obligations that Fang cannot satisfy for an
 /// arbitrary handler, such as 405 with `Allow` or 3xx with `Location`, are produced
-/// only by dedicated constructors or the router.
+/// only by dedicated constructors or the router. `Status::from_code` accepts other
+/// registered 4xx and 5xx codes.
 pub enum Status {
     /// Send `200 OK`.
     Ok,
@@ -233,6 +398,12 @@ pub enum Status {
     Accepted,
     /// Send `204 No Content` without a payload or content length.
     NoContent,
+    /// Send `205 Reset Content` with no payload. A non-HEAD response carries
+    /// `Content-Length: 0`; a HEAD response omits the length.
+    ResetContent,
+    /// Send `304 Not Modified` without a payload or content length. Fang does not
+    /// evaluate conditional request fields; the application decides when to send it.
+    NotModified,
     /// Send `400 Bad Request`.
     BadRequest,
     /// Send `401 Unauthorized`. HTTP requires the application to add a `WWW-Authenticate` challenge.
@@ -241,14 +412,97 @@ pub enum Status {
     Forbidden,
     /// Send `404 Not Found`.
     NotFound,
+    /// Send `406 Not Acceptable`.
+    NotAcceptable,
     /// Send `409 Conflict`.
     Conflict,
+    /// Send `410 Gone`.
+    Gone,
+    /// Send `412 Precondition Failed`.
+    PreconditionFailed,
+    /// Send `415 Unsupported Media Type`.
+    UnsupportedMediaType,
     /// Send `422 Unprocessable Content`.
     UnprocessableContent,
     /// Send `429 Too Many Requests`.
     TooManyRequests,
+    /// Send `500 Internal Server Error` with an application-chosen body.
+    InternalServerError,
+    /// Send `502 Bad Gateway`.
+    BadGateway,
     /// Send `503 Service Unavailable`.
     ServiceUnavailable,
+    /// Send another registered 4xx or 5xx status accepted by `Status::from_code`.
+    Other(StatusCode),
+}
+
+/// A registered 4xx or 5xx status line checked by `Status::from_code`.
+pub struct StatusCode {
+    line: &'static [u8],
+}
+
+impl Status {
+    /// Accept a registered 4xx or 5xx code that Fang does not reserve, or return `None`.
+    ///
+    /// Fang reserves the statuses that describe its own framing and connection
+    /// handling: 405, 407, 408, 411, 413, 414, 417, 426, 431, 501 and 505.
+    /// Unregistered codes, 418, informational, success and redirection codes are
+    /// also rejected, as is 511, which RFC 6585 reserves for intercepting proxies. Named variants remain available for their own codes; this
+    /// constructor always returns `Status::Other`.
+    pub fn from_code(code: u16) -> Option<Self> {
+        let line: &'static [u8] = match code {
+            400 => b"400 Bad Request",
+            401 => b"401 Unauthorized",
+            402 => b"402 Payment Required",
+            403 => b"403 Forbidden",
+            404 => b"404 Not Found",
+            406 => b"406 Not Acceptable",
+            409 => b"409 Conflict",
+            410 => b"410 Gone",
+            412 => b"412 Precondition Failed",
+            415 => b"415 Unsupported Media Type",
+            416 => b"416 Range Not Satisfiable",
+            421 => b"421 Misdirected Request",
+            422 => b"422 Unprocessable Content",
+            423 => b"423 Locked",
+            424 => b"424 Failed Dependency",
+            425 => b"425 Too Early",
+            428 => b"428 Precondition Required",
+            429 => b"429 Too Many Requests",
+            451 => b"451 Unavailable For Legal Reasons",
+            500 => b"500 Internal Server Error",
+            502 => b"502 Bad Gateway",
+            503 => b"503 Service Unavailable",
+            504 => b"504 Gateway Timeout",
+            506 => b"506 Variant Also Negotiates",
+            507 => b"507 Insufficient Storage",
+            508 => b"508 Loop Detected",
+            _ => return None,
+        };
+        Some(Status::Other(StatusCode { line }))
+    }
+
+    fn forbids_content(&self) -> bool {
+        matches!(self, Status::NoContent | Status::ResetContent | Status::NotModified)
+    }
+}
+
+/// The redirect status chosen for `Response::redirect_with`.
+///
+/// A client that follows a 307 or 308 automatically must not change the method or
+/// drop the body. For 301 and 302 it may change POST to GET, or keep the method;
+/// it follows a 303 with GET or HEAD.
+pub enum Redirect {
+    /// Send `301 Moved Permanently`.
+    MovedPermanently,
+    /// Send `302 Found`.
+    Found,
+    /// Send `303 See Other`.
+    SeeOther,
+    /// Send `307 Temporary Redirect`.
+    TemporaryRedirect,
+    /// Send `308 Permanent Redirect`.
+    PermanentRedirect,
 }
 
 pub(super) type Producer = Box<dyn Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static>;
@@ -258,11 +512,60 @@ pub struct Response {
     reason: &'static [u8],
     body: Vec<u8>,
     pub(super) producer: Option<Producer>,
+    pub(super) upgrade: Option<crate::websocket::UpgradeDraft>,
+    pub(super) deferred: Option<Box<crate::suspend::Plan>>,
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     header_bytes: usize,
+    http2_trailers: Option<Box<Http2Trailers>>,
+}
+
+#[derive(Clone)]
+struct Http2Trailers {
+    fields: Vec<crate::hpack::Header>,
+    bytes: usize,
 }
 
 impl Response {
+    /// Accept an opted-in WebSocket route with an exact expected Origin. None
+    /// is for non-browser clients that send no Origin. The callback runs on
+    /// readiness events; an idle upgraded connection retains no worker.
+    pub fn websocket<F>(expected_origin: Option<&[u8]>, handler: F) -> Result<Self, ApplicationError>
+    where F: Fn(crate::WebSocketEvent, &mut crate::WebSocketWriter) -> Result<(), crate::WebSocketError>
+        + Send + Sync + 'static {
+        if matches!(expected_origin, Some(origin) if origin.is_empty() || origin.len() > LINE_LIMIT
+            || !origin.iter().all(|b| *b >= 33 && *b <= 126)) {
+            return Err(ApplicationError::Internal);
+        }
+        let mut response = Self::empty_headers(b"101 Switching Protocols", Vec::new());
+        response.upgrade = Some(crate::websocket::UpgradeDraft {
+            origin: expected_origin.map(|origin| origin.to_vec()), handler: Box::new(handler),
+        });
+        Ok(response)
+    }
+
+    /// Suspend a fixed-concurrent HTTP connection until a relative Linux timer
+    /// reports. The continuation runs once on a worker and supplies the body.
+    /// No worker waits for the timer. Delay must be nonzero and at most 60 s.
+    pub fn defer_after<F>(delay: Duration, resume: F) -> Result<Self, ApplicationError>
+    where F: FnOnce() -> Result<Vec<u8>, ApplicationError> + Send + Sync + 'static {
+        if !crate::suspend::valid_wait(delay) { return Err(ApplicationError::Internal); }
+        let mut response = Self::empty_headers(b"200 OK", Vec::new());
+        response.deferred = Some(Box::new(crate::suspend::Plan::After(delay, Box::new(resume))));
+        Ok(response)
+    }
+
+    /// Suspend until the owned TCP socket reports readability or its deadline
+    /// expires. The continuation receives that nonblocking socket and supplies
+    /// the body; it must handle EOF, WouldBlock, or errors without blocking.
+    /// This does not connect a socket or provide a general asynchronous runtime.
+    pub fn defer_readable<F>(stream: TcpStream, timeout: Duration, resume: F) -> Result<Self, ApplicationError>
+    where F: FnOnce(TcpStream) -> Result<Vec<u8>, ApplicationError> + Send + Sync + 'static {
+        if !crate::suspend::valid_wait(timeout) { return Err(ApplicationError::Internal); }
+        let mut response = Self::empty_headers(b"200 OK", Vec::new());
+        response.deferred = Some(Box::new(crate::suspend::Plan::Readable(stream, timeout, Box::new(resume))));
+        Ok(response)
+    }
+
     /// Create a terminal 200 response. On HTTP/1.1 the worker calls the producer
     /// after writing the final head. HEAD never calls it; other HTTP/1.0 requests
     /// receive a fixed 500 instead. Returning an error closes the connection
@@ -285,7 +588,7 @@ impl Response {
     /// Create a 200 UTF-8 text response. Check the byte cap before copying.
     pub fn text(text: &str) -> Result<Self, ApplicationError> {
         let bytes = text.as_bytes();
-        if bytes.len() > BODY_LIMIT { return Err(ApplicationError::Internal); }
+        if bytes.len() > MAX_BODY_LIMIT { return Err(ApplicationError::Internal); }
         let mut response = Self::new(Status::Ok, bytes.to_vec()).ok_or(ApplicationError::Internal)?;
         response.content_type(b"text/plain; charset=utf-8").map_err(|_| ApplicationError::Internal)?;
         Ok(response)
@@ -312,7 +615,7 @@ impl Response {
     /// Replace the body without changing status or headers. On rejection the draft is unchanged.
     /// Existing metadata, including a JSON content type, is not revalidated.
     pub fn set_body(&mut self, body: Vec<u8>) -> Result<(), RequestError> {
-        if body.len() > BODY_LIMIT || (self.reason == NO_CONTENT && !body.is_empty()) {
+        if self.upgrade.is_some() || self.deferred.is_some() || body.len() > MAX_BODY_LIMIT || (forbids_content(self.reason) && !body.is_empty()) {
             return Err("invalid response body");
         }
         self.body = body;
@@ -320,14 +623,52 @@ impl Response {
         Ok(())
     }
 
+    /// Append one lowercase HTTP/2 response trailer, separate from ordinary
+    /// response headers. A real HTTP/2 callback context is required. HEAD,
+    /// bodyless statuses, producers, upgrades and deferred drafts reject it.
+    /// At most 16 fields and 4096 decoded bytes (32-byte cost per field).
+    /// Invalid or unsupported additions leave the draft unchanged.
+    pub fn add_http2_trailer(&mut self, request: &Request, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
+        if request.http2_context().is_none() || request.method() == b"HEAD"
+            || matches!(&self.reason[..3], b"204" | b"205" | b"304")
+            || self.producer.is_some() || self.upgrade.is_some() || self.deferred.is_some() {
+            return Err("HTTP/2 trailers unavailable");
+        }
+        let cost = name.len().checked_add(value.len()).and_then(|bytes| bytes.checked_add(32)).ok_or(INVALID_METADATA)?;
+        if cost > 4096 || !crate::http2_fields::valid_response_trailer(name, value) { return Err(INVALID_METADATA); }
+        if let Some(trailers) = &self.http2_trailers {
+            if trailers.fields.len() >= 16 || cost > 4096 - trailers.bytes { return Err(INVALID_METADATA); }
+        }
+        let field = crate::hpack::Header { name: name.to_vec(), value: value.to_vec(), sensitive: true };
+        if let Some(trailers) = &mut self.http2_trailers {
+            trailers.bytes += cost;
+            trailers.fields.push(field);
+        } else {
+            self.http2_trailers = Some(Box::new(Http2Trailers { fields: vec![field], bytes: cost }));
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_http2_trailers(&self) -> bool { self.http2_trailers.is_some() }
+
+    /// Internal HTTP/2 buffered bridge. Streaming, upgrade and deferred
+    /// producers are not invoked by this conversion; the caller handles the
+    /// unsupported draft without serializing an HTTP/1 response.
+    pub(super) fn into_http2_parts(self) -> Option<(&'static [u8], Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>, Vec<crate::hpack::Header>)> {
+        if self.producer.is_some() || self.upgrade.is_some() || self.deferred.is_some() { return None; }
+        let trailers = match self.http2_trailers { Some(trailers) => trailers.fields, None => Vec::new() };
+        Some((self.reason, self.headers, self.body, trailers))
+    }
+
     pub(super) fn copy_draft(&self) -> Self {
         let mut copy = Self::empty_headers(self.reason, self.body.as_slice().to_vec());
         for (name, value) in &self.headers { copy.insert(name, value.as_slice().to_vec()); }
+        copy.http2_trailers = self.http2_trailers.clone();
         copy
     }
 
     pub(super) fn valid_policy_draft(&self, stock: &Self, limit: usize) -> bool {
-        self.reason == stock.reason && self.body.len() <= limit && self.allow() == stock.allow()
+        self.upgrade.is_none() && self.deferred.is_none() && self.reason == stock.reason && self.body.len() <= limit && self.allow() == stock.allow()
     }
 
     // All field insertion paths reject duplicate Allow, ignoring case.
@@ -342,9 +683,9 @@ impl Response {
         if self.body.len() <= limit { Ok(self) } else { Err("response body exceeds server limit") }
     }
 
-    /// Validate owned JSON bytes without reformatting; a 204 cannot carry JSON.
+    /// Validate owned JSON bytes without reformatting; a 204, 205 or 304 cannot carry JSON.
     pub fn json(status: Status, body: Vec<u8>) -> Result<Self, JsonError> {
-        if matches!(status, Status::NoContent) { return Err(JsonError::NoContent); }
+        if status.forbids_content() { return Err(JsonError::NoContent); }
         JsonText::parse(&body)?;
         let mut response = Self::new(status, body).ok_or(JsonError::TooLarge)?;
         response.insert(b"Content-Type", b"application/json".to_vec());
@@ -353,35 +694,60 @@ impl Response {
 
     /// Quote UTF-8 bytes as one JSON string. Quotes and escapes count toward the 64 KiB limit.
     pub fn json_string(status: Status, value: &[u8]) -> Result<Self, JsonError> {
-        if matches!(status, Status::NoContent) { return Err(JsonError::NoContent); }
+        if status.forbids_content() { return Err(JsonError::NoContent); }
         Self::json(status, crate::quote_json_string(value)?)
     }
 
-    /// Reject bodies above 64 KiB and nonempty bodies for `NoContent`.
+    /// Reject bodies above 64 MiB and nonempty bodies for 204, 205 and 304. The server applies its own,
+    /// usually lower, `response_body_limit` and answers a longer body with a fixed 500.
     pub fn new(status: Status, body: Vec<u8>) -> Option<Self> {
-        if body.len() > BODY_LIMIT { return None; }
-        let reason: &[u8] = match status {
+        if body.len() > MAX_BODY_LIMIT || (status.forbids_content() && !body.is_empty()) { return None; }
+        let reason: &'static [u8] = match status {
             Status::Ok => b"200 OK",
             Status::Created => b"201 Created",
             Status::Accepted => b"202 Accepted",
-            Status::NoContent => {
-                if !body.is_empty() { return None; }
-                NO_CONTENT
-            }
+            Status::NoContent => NO_CONTENT,
+            Status::ResetContent => RESET_CONTENT,
+            Status::NotModified => NOT_MODIFIED,
             Status::BadRequest => b"400 Bad Request",
             Status::Unauthorized => b"401 Unauthorized",
             Status::Forbidden => b"403 Forbidden",
             Status::NotFound => b"404 Not Found",
+            Status::NotAcceptable => b"406 Not Acceptable",
             Status::Conflict => b"409 Conflict",
+            Status::Gone => b"410 Gone",
+            Status::PreconditionFailed => b"412 Precondition Failed",
+            Status::UnsupportedMediaType => b"415 Unsupported Media Type",
             Status::UnprocessableContent => b"422 Unprocessable Content",
             Status::TooManyRequests => b"429 Too Many Requests",
+            Status::InternalServerError => b"500 Internal Server Error",
+            Status::BadGateway => b"502 Bad Gateway",
             Status::ServiceUnavailable => b"503 Service Unavailable",
+            Status::Other(code) => code.line,
         };
         Some(Self::empty_headers(reason, body))
     }
 
+    /// Send owned UTF-8 bytes as HTML with `text/html; charset=utf-8`. The bytes are
+    /// not escaped or checked as markup. A 204, 205 or 304, invalid UTF-8 or a body
+    /// above 64 MiB returns `ApplicationError::Internal`.
+    pub fn html(status: Status, body: Vec<u8>) -> Result<Self, ApplicationError> {
+        if std::str::from_utf8(&body).is_err() { return Err(ApplicationError::Internal); }
+        Self::binary(status, b"text/html; charset=utf-8", body)
+    }
+
+    /// Send owned bytes with one explicit media type, which uses the `content_type`
+    /// grammar. A 204, 205 or 304, an invalid media type or a body above 64 MiB
+    /// returns `ApplicationError::Internal`.
+    pub fn binary(status: Status, content_type: &[u8], body: Vec<u8>) -> Result<Self, ApplicationError> {
+        if status.forbids_content() { return Err(ApplicationError::Internal); }
+        let mut response = Self::new(status, body).ok_or(ApplicationError::Internal)?;
+        response.content_type(content_type).map_err(|_| ApplicationError::Internal)?;
+        Ok(response)
+    }
+
     fn empty_headers(reason: &'static [u8], body: Vec<u8>) -> Self {
-        Self { reason, body, producer: None, headers: Vec::new(), header_bytes: 0 }
+        Self { reason, body, producer: None, upgrade: None, deferred: None, headers: Vec::new(), header_bytes: 0, http2_trailers: None }
     }
 
     pub(super) fn method_not_allowed(allow: Vec<u8>) -> Self {
@@ -414,7 +780,8 @@ impl Response {
     /// Add one opaque, printable ASCII field. Framing and helper fields are reserved.
     pub fn add_header(&mut self, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
         let reserved: &[&[u8]] = &[b"Content-Type", b"Location", b"Set-Cookie", b"Connection",
-            b"Content-Length", b"Transfer-Encoding", b"Trailer", b"Upgrade", b"TE", b"Keep-Alive", b"Proxy-Connection"];
+            b"Content-Length", b"Transfer-Encoding", b"Trailer", b"Upgrade", b"TE", b"Keep-Alive", b"Proxy-Connection",
+            b"Sec-WebSocket-Accept", b"Sec-WebSocket-Protocol", b"Sec-WebSocket-Extensions", b"Sec-WebSocket-Version"];
         if !self.fits(name, &[value]) || !method_token(name)
             || reserved.iter().any(|field| name.eq_ignore_ascii_case(*field)) || self.contains(name)
             || value.starts_with(b" ") || value.ends_with(b" ")
@@ -460,7 +827,19 @@ impl Response {
 
     /// Create an empty 302 with a validated local Location.
     pub fn redirect(location: &[u8]) -> Option<Self> {
-        let mut response = Self::empty_headers(b"302 Found", Vec::new());
+        Self::redirect_with(Redirect::Found, location)
+    }
+
+    /// Create an empty 301, 302, 303, 307 or 308 with a validated local Location.
+    pub fn redirect_with(status: Redirect, location: &[u8]) -> Option<Self> {
+        let line: &'static [u8] = match status {
+            Redirect::MovedPermanently => b"301 Moved Permanently",
+            Redirect::Found => b"302 Found",
+            Redirect::SeeOther => b"303 See Other",
+            Redirect::TemporaryRedirect => b"307 Temporary Redirect",
+            Redirect::PermanentRedirect => b"308 Permanent Redirect",
+        };
+        let mut response = Self::empty_headers(line, Vec::new());
         if !response.fits(b"Location", &[location]) || !local_location(location) { return None; }
         response.insert(b"Location", location.to_vec());
         Some(response)
@@ -484,6 +863,10 @@ impl Response {
         self.insert(b"Set-Cookie", cookie);
         Ok(())
     }
+}
+
+fn forbids_content(reason: &[u8]) -> bool {
+    reason == NO_CONTENT || reason == RESET_CONTENT || reason == NOT_MODIFIED
 }
 
 fn media_token(raw: &[u8]) -> bool {
@@ -581,6 +964,7 @@ struct Fields {
     host: bool,
     length: Option<usize>,
     transfer: Option<Coding>,
+    upgrade: bool,
 }
 
 enum Coding { Chunked, Unsupported }
@@ -657,6 +1041,8 @@ fn transfer_coding(value: &[u8]) -> Option<Coding> {
 
 const CHUNK_LINE_LIMIT: usize = 1024;
 const CHUNK_OVERHEAD_LIMIT: usize = 65536;
+/// Bodies that are allowed to be large may use one framing byte for this many body bytes.
+const BYTES_PER_OVERHEAD: usize = 16;
 
 pub(super) enum ChunkError { Malformed, TooLarge }
 
@@ -692,21 +1078,23 @@ pub(super) struct Chunks {
     state: ChunkState,
     line: Vec<u8>,
     overhead: usize,
+    overhead_limit: usize,
 }
 
 impl Chunks {
-    pub(super) fn new() -> Self {
-        Self { state: ChunkState::Size, line: Vec::new(), overhead: 0 }
+    pub(super) fn new(body_limit: usize) -> Self {
+        let overhead_limit = CHUNK_OVERHEAD_LIMIT.max(body_limit / BYTES_PER_OVERHEAD);
+        Self { state: ChunkState::Size, line: Vec::new(), overhead: 0, overhead_limit }
     }
 
-    // True consumes the final LF, never a byte of the next message.
+    // `limit` covers `body` and the chunks to come. True consumes the final LF, never a byte of the next message.
     pub(super) fn push(&mut self, b: u8, body: &mut Vec<u8>, limit: usize) -> Result<bool, ChunkError> {
         if let ChunkState::Data(left) = self.state {
             let Some(next) = chunk_data::consume(body, left, b) else { return Err(ChunkError::Malformed); };
             self.state = if next == 0 { ChunkState::DataCr } else { ChunkState::Data(next) };
             return Ok(false);
         }
-        if self.overhead == CHUNK_OVERHEAD_LIMIT { return Err(ChunkError::TooLarge); }
+        if self.overhead == self.overhead_limit { return Err(ChunkError::TooLarge); }
         self.overhead += 1;
         match self.state {
             ChunkState::Size => {
@@ -795,7 +1183,7 @@ pub(super) fn valid_host(value: &[u8]) -> bool {
 }
 
 impl Fields {
-    fn accept(&mut self, line: &[u8], headers: &mut Vec<(Vec<u8>, Vec<u8>)>, routed: bool, version: Version) -> bool {
+    fn accept(&mut self, line: &[u8], headers: &mut Vec<(Vec<u8>, Vec<u8>)>, routed: bool, version: Version, allow_upgrade: bool) -> bool {
         let Some(colon) = line.iter().position(|b| *b == b':') else { return false };
         let name = &line[..colon];
         let value = &line[colon + 1..];
@@ -817,8 +1205,11 @@ impl Fields {
             }
             let Some(coding) = transfer_coding(value) else { return false };
             self.transfer = Some(coding);
-        } else if (routed && name.eq_ignore_ascii_case(b"trailer")) || name.eq_ignore_ascii_case(b"expect")
-            || name.eq_ignore_ascii_case(b"upgrade") {
+        } else if name.eq_ignore_ascii_case(b"upgrade") {
+            if !allow_upgrade || !routed || matches!(version, Version::V10) || self.upgrade
+                || !trim_ows(value).eq_ignore_ascii_case(b"websocket") { return false; }
+            self.upgrade = true;
+        } else if (routed && name.eq_ignore_ascii_case(b"trailer")) || name.eq_ignore_ascii_case(b"expect") {
             return false;
         }
         headers.push((name.to_vec(), trim_ows(value).to_vec()));
@@ -832,6 +1223,8 @@ pub(super) enum Progress {
     Reject(bool),
     TooLarge(bool),
     Unsupported(bool),
+    /// The body does not fit into the budget that all connections share.
+    Busy(bool),
 }
 
 pub(super) struct Head {
@@ -839,8 +1232,8 @@ pub(super) struct Head {
     bytes: usize,
     request: Option<(Version, Request)>,
     routed: bool,
-    body_limit: usize,
     fields: Fields,
+    allow_upgrade: bool,
 }
 
 impl Head {
@@ -848,9 +1241,26 @@ impl Head {
         matches!(self.fields.transfer, Some(Coding::Chunked))
     }
 
-    pub(super) fn new(routed: bool, body_limit: usize) -> Self {
-        Self { line: Vec::new(), bytes: 0, request: None, routed, body_limit, fields: Fields::default() }
+    /// The declared length of a body that is not chunked.
+    pub(super) fn length(&self) -> usize { self.fields.length.unwrap_or(0) }
+
+    pub(super) fn has_body(&self) -> bool { self.chunked() || self.length() != 0 }
+
+    /// Prepare the request for a body that is read completely. False means that its
+    /// declared length exceeds the limit.
+    pub(super) fn reserve(&self, request: &mut Request, limit: usize) -> bool {
+        let length = self.length();
+        if length > limit { return false; }
+        // A declared length costs the client nothing, so a longer body gets its memory as it arrives.
+        request.body.resize(length.min(BODY_LIMIT), 0);
+        true
     }
+
+    pub(super) fn new(routed: bool) -> Self {
+        Self { line: Vec::new(), bytes: 0, request: None, routed, fields: Fields::default(), allow_upgrade: false }
+    }
+
+    pub(super) fn enable_upgrade(&mut self) { self.allow_upgrade = true; }
 
     fn reject(&self) -> Progress {
         let is_head = self.request.as_ref()
@@ -875,17 +1285,20 @@ impl Head {
             if matches!(version, Version::V11) && !self.fields.host {
                 return Progress::Reject(request.method() == b"HEAD");
             }
-            let length = self.fields.length.unwrap_or(0);
+            if self.fields.upgrade {
+                if request.method() != b"GET" || self.has_body() || self.fields.transfer.is_some() {
+                    return Progress::Reject(request.method() == b"HEAD");
+                }
+                request.upgrade = true;
+            }
             if matches!(self.fields.transfer, Some(Coding::Unsupported)) {
                 return Progress::Unsupported(request.method() == b"HEAD");
             }
-            if length > self.body_limit { return Progress::TooLarge(request.method() == b"HEAD"); }
-            request.body.resize(length, 0);
             return Progress::Complete(version, request);
         }
         if let Some((version, request)) = self.request.as_mut() {
             if request.headers.len() == HEADER_LIMIT
-                || !self.fields.accept(&self.line, &mut request.headers, self.routed, *version) {
+                || !self.fields.accept(&self.line, &mut request.headers, self.routed, *version, self.allow_upgrade) {
                 return Progress::Reject(request.method() == b"HEAD");
             }
         } else if let Some(request) = request_line(&self.line) {
@@ -899,6 +1312,24 @@ impl Head {
         self.line.clear();
         Progress::More
     }
+}
+
+pub(super) fn websocket_head(response: &Response, accept: &[u8; 28]) -> Vec<u8> {
+    let mut wire = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ".to_vec();
+    wire.extend_from_slice(accept);
+    wire.extend_from_slice(b"\r\n");
+    for (name, value) in &response.headers {
+        wire.extend_from_slice(name);
+        wire.extend_from_slice(b": ");
+        wire.extend_from_slice(value);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire
+}
+
+pub(super) fn websocket_wrong_version() -> Vec<u8> {
+    b"HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n".to_vec()
 }
 
 fn head_prefix(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], reuse: bool) -> Vec<u8> {
@@ -925,9 +1356,10 @@ pub(super) fn stream_head(version: Version, response: &Response, is_head: bool) 
 }
 
 fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], body: &[u8], is_head: bool, reuse: bool) -> Option<Vec<u8>> {
-    if body.len() > BODY_LIMIT { return None; }
+    if body.len() > MAX_BODY_LIMIT { return None; }
     let mut wire = head_prefix(version, reason, headers, reuse);
-    let payload = !is_head && reason != NO_CONTENT;
+    // A 205 declares its empty content; 204 and 304 end with the head.
+    let payload = !is_head && reason != NO_CONTENT && reason != NOT_MODIFIED;
     if payload {
         wire.extend_from_slice(b"Content-Length: ");
         wire.extend_from_slice(body.len().to_string().as_bytes());
@@ -939,6 +1371,7 @@ fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], bo
 }
 
 pub(super) fn handler_response(version: Version, response: &Response, method: &[u8], reuse: bool) -> Option<Vec<u8>> {
+    if response.has_http2_trailers() { return None; }
     serialize(version, response.reason, &response.headers, &response.body, method == b"HEAD", reuse)
 }
 
@@ -1009,7 +1442,7 @@ fn compiled_dispatch_uses_only_complete_matches_in_precedence_order() {
             (b"/fixed/value", b"value"), (b"/fixed/last", b"last"), (b"//end", b"/end"), (b"/", b"Not Found\n")];
         for &(path, expected) in cases {
             let mut request = Request::from_line(b"GET", path);
-            let crate::routing::Outcome::Normal(response) = router.dispatch(&mut request, BODY_LIMIT).unwrap() else { panic!("terminal match") };
+            let crate::routing::Outcome::Normal(response) = router.dispatch(&mut request, &mut BodyReader::memory(&[]), BODY_LIMIT).unwrap() else { panic!("terminal match") };
             assert_eq!(response.body.as_slice(), expected);
         }
     }
@@ -1023,7 +1456,7 @@ fn compiled_and_exact_method_misses_are_distinct() {
     builder.add_pattern(b"get", b"/*tail", identify, &[]).unwrap();
     builder.add_pattern(b"GET", b"/:id", identify, &[]).unwrap();
     builder.add_pattern(b"GET", b"/path", identify, &[]).unwrap();
-    let crate::routing::Outcome::Normal(result) = builder.build().unwrap().dispatch(&mut request, 1).unwrap() else { panic!("terminal method miss") };
+    let crate::routing::Outcome::Normal(result) = builder.build().unwrap().dispatch(&mut request, &mut BodyReader::memory(&[]), 1).unwrap() else { panic!("terminal method miss") };
     assert_eq!(result.reason, b"405 Method Not Allowed");
     assert_eq!(result.headers.len(), 1);
     assert_eq!(result.headers[0].0.as_slice(), b"Allow");
@@ -1043,8 +1476,8 @@ fn captures_remain_ranges_in_each_requests_path() {
     let router = builder.build().unwrap();
     let mut first = Request::from_line(b"GET", b"/One/%2F//?rest=other");
     let mut second = Request::from_line(b"GET", b"/two//");
-    router.dispatch(&mut first, BODY_LIMIT).unwrap();
-    router.dispatch(&mut second, BODY_LIMIT).unwrap();
+    router.dispatch(&mut first, &mut BodyReader::memory(&[]), BODY_LIMIT).unwrap();
+    router.dispatch(&mut second, &mut BodyReader::memory(&[]), BODY_LIMIT).unwrap();
     assert_eq!(first.param(b"rest").unwrap(), b"%2F//");
     assert_eq!(first.param(b"id").unwrap(), b"One");
     assert_eq!(second.param(b"rest").unwrap(), b"/");
@@ -1059,10 +1492,14 @@ fn parse(input: &[u8]) -> Progress {
 
 #[cfg(test)]
 fn parse_with_limit(input: &[u8], limit: usize) -> Progress {
-    let mut head = Head::new(false, limit);
+    let mut head = Head::new(false);
     for &byte in input {
         match head.push(byte) {
             Progress::More => (),
+            Progress::Complete(version, mut request) => {
+                if !head.reserve(&mut request, limit) { return Progress::TooLarge(request.method() == b"HEAD"); }
+                return Progress::Complete(version, request);
+            }
             decision => return decision,
         }
     }
@@ -1079,10 +1516,23 @@ fn configured_cap_follows_head_validation_and_precedes_body_read() {
         Progress::Complete(_, _)));
 }
 
+#[test]
+fn declared_length_reserves_no_more_than_the_default_cap() {
+    for (length, reserved) in [("65536", BODY_LIMIT), ("65537", BODY_LIMIT), ("67108864", BODY_LIMIT), ("3", 3)] {
+        let mut input = b"GET / HTTP/1.0\r\nContent-Length: ".to_vec();
+        input.extend_from_slice(length.as_bytes());
+        input.extend_from_slice(b"\r\n\r\n");
+        let Progress::Complete(_, request) = parse_with_limit(&input, MAX_BODY_LIMIT) else { panic!("expected a request") };
+        assert_eq!(request.body.len(), reserved);
+    }
+    assert!(matches!(parse_with_limit(b"GET / HTTP/1.0\r\nContent-Length: 67108865\r\n\r\n", MAX_BODY_LIMIT),
+        Progress::TooLarge(false)));
+}
+
 #[cfg(test)]
 fn decode_chunks(wire: &[u8], limit: usize) -> Result<Option<Vec<u8>>, ChunkError> {
     let mut body = Vec::new();
-    let mut chunks = Chunks::new();
+    let mut chunks = Chunks::new(limit);
     for (index, &b) in wire.iter().enumerate() {
         if chunks.push(b, &mut body, limit)? {
             assert_eq!(index + 1, wire.len());
@@ -1157,6 +1607,16 @@ fn chunk_line_and_aggregate_limits_include_wire_delimiters_only() {
             let Ok(Some(body)) = result else { panic!("expected exact overhead limit") };
             assert_eq!(body.len(), 13106);
         } else { assert!(matches!(result, Err(ChunkError::TooLarge))); }
+
+        // A body cap of 2 MiB allows 131,072 framing bytes: 26,213 one-byte chunks
+        // cost 131,065, and a final chunk with three zero digits costs seven more.
+        let mut wire = Vec::new();
+        for _ in 0..26213 { wire.extend_from_slice(b"1\r\nx\r\n"); }
+        if extra != 0 { wire.push(b'0'); }
+        wire.extend_from_slice(b"000\r\n\r\n");
+        let result = decode_chunks(&wire, 2097152);
+        if extra == 0 { assert!(matches!(result, Ok(Some(_)))); }
+        else { assert!(matches!(result, Err(ChunkError::TooLarge))); }
     }
 }
 
@@ -1203,12 +1663,12 @@ fn rejected_fields_and_framing() {
 fn content_length_step_checks_syntax_even_after_the_limit() {
     use crate::content_length::step;
     assert_eq!(step(0, b'0'), Some(0));
-    assert_eq!(step(6553, b'6'), Some(65536));
-    assert_eq!(step(65536, b'9'), Some(655369));
-    assert_eq!(step(65537, b'0'), Some(65537));
+    assert_eq!(step(109951162777, b'6'), Some(MAX_STREAM_LIMIT));
+    assert_eq!(step(MAX_STREAM_LIMIT, b'9'), Some(10995116277769));
+    assert_eq!(step(MAX_STREAM_LIMIT + 1, b'0'), Some(MAX_STREAM_LIMIT + 1));
     assert_eq!(step(usize::MAX, b'9'), Some(usize::MAX));
     assert_eq!(step(0, b'/'), None);
-    assert_eq!(step(65537, b':'), None);
+    assert_eq!(step(MAX_STREAM_LIMIT + 1, b':'), None);
     assert_eq!(step(usize::MAX, 255), None);
 }
 
@@ -1216,13 +1676,15 @@ fn content_length_step_checks_syntax_even_after_the_limit() {
 fn content_length_decode_caps_values_and_checks_every_byte() {
     use crate::content_length::decode;
     let accepted: &[(&[u8], usize)] = &[(b"", 0), (b"0", 0), (b"9", 9), (b"000", 0), (b"00012", 12),
-        (b"65535", 65535), (b"65536", 65536), (b"00000000000000000000000065536", 65536),
-        (b"65537", 65537), (b"65540", 65537), (b"655360", 65537), (b"0099999", 65537),
-        (b"18446744073709551615", 65537), (b"18446744073709551616", 65537),
-        (b"184467440737095516160000000000000000000000", 65537)];
+        (b"65536", 65536), (b"67108865", 67108865), (b"1099511627775", 1099511627775),
+        (b"1099511627776", 1099511627776), (b"00000000000000000001099511627776", 1099511627776),
+        (b"1099511627777", 1099511627777), (b"1099511627780", 1099511627777),
+        (b"10995116277760", 1099511627777), (b"009999999999999", 1099511627777),
+        (b"18446744073709551615", 1099511627777), (b"18446744073709551616", 1099511627777),
+        (b"184467440737095516160000000000000000000000", 1099511627777)];
     for (field, expected) in accepted { assert_eq!(decode(field), Some(*expected)); }
-    let rejected: &[&[u8]] = &[b"/", b":", b"-1", b"+1", b"1 2", b"0x10", b"65536,", b"65537/",
-        b"65537:", b"184467440737095516160x", b"184467440737095516160x0", b"1\xff"];
+    let rejected: &[&[u8]] = &[b"/", b":", b"-1", b"+1", b"1 2", b"0x10", b"1099511627776,", b"1099511627777/",
+        b"1099511627777:", b"184467440737095516160x", b"184467440737095516160x0", b"1\xff"];
     for field in rejected { assert_eq!(decode(field), None); }
 }
 
@@ -1251,7 +1713,7 @@ fn field_value_bytes() {
     for byte in 0u8..=255 {
         let mut fields = Fields::default();
         let line = [b'X', b':', b'a', byte, b'z'];
-        assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10), byte == 9 || (byte >= 32 && byte < 127));
+        assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10, false), byte == 9 || (byte >= 32 && byte < 127));
     }
     assert!(matches!(parse(b"GET / HTTP/1.1\r\nHost: \texample.test\t \r\nContent-Length: \t00 \t\r\n\r\n"),
         Progress::Complete(Version::V11, _)));
@@ -1303,18 +1765,19 @@ fn parser_stops_at_the_first_complete_head() {
 
 #[test]
 fn connection_options_follow_version_and_all_field_lines() {
-    let cases: &[(&[u8], bool)] = &[
-        (b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", true),
-        (b"GET / HTTP/1.0\r\nProxy-Connection: keep-alive\r\n\r\n", false),
-        (b"GET / HTTP/1.0\r\nConnection: xkeep-alive\r\n\r\n", false),
-        (b"GET / HTTP/1.0\r\nconnection: foo, ,\tKeep-ALIVE,\r\n\r\n", true),
-        (b"GET / HTTP/1.0\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n", false),
-        (b"GET / HTTP/1.1\r\nHost: x\r\nConnection: foo, Keep-Alive, CLOSE\r\n\r\n", false),
-        (b"GET / HTTP/1.1\r\nHost: x\r\nConnection: not a token\r\n\r\n", false),
+    let cases: &[(&[u8], bool, bool)] = &[
+        (b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", true, false),
+        (b"GET / HTTP/1.0\r\nProxy-Connection: keep-alive\r\n\r\n", false, false),
+        (b"GET / HTTP/1.0\r\nConnection: xkeep-alive\r\n\r\n", false, false),
+        (b"GET / HTTP/1.0\r\nconnection: foo, ,\tKeep-ALIVE,\r\n\r\n", true, false),
+        (b"GET / HTTP/1.0\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n", false, true),
+        (b"GET / HTTP/1.1\r\nHost: x\r\nConnection: foo, Keep-Alive, CLOSE\r\n\r\n", false, true),
+        (b"GET / HTTP/1.1\r\nHost: x\r\nConnection: not a token\r\n\r\n", false, false),
     ];
-    for &(wire, expected) in cases {
+    for &(wire, reuse, last) in cases {
         let Progress::Complete(version, request) = parse(wire) else { panic!("invalid fixture") };
-        assert_eq!(request.permits_reuse(version), expected);
+        assert_eq!(request.permits_reuse(version), reuse);
+        assert_eq!(request.is_last(), last);
     }
 }
 
@@ -1342,12 +1805,17 @@ fn fixed_response_bytes() {
 
 #[test]
 fn application_statuses_have_exact_status_lines() {
-    let cases: [(Status, &[u8]); 11] = [
+    let cases: [(Status, &[u8]); 17] = [
         (Status::Ok, b"200 OK"), (Status::Created, b"201 Created"), (Status::Accepted, b"202 Accepted"),
         (Status::BadRequest, b"400 Bad Request"), (Status::Unauthorized, b"401 Unauthorized"),
-        (Status::Forbidden, b"403 Forbidden"), (Status::NotFound, b"404 Not Found"), (Status::Conflict, b"409 Conflict"),
+        (Status::Forbidden, b"403 Forbidden"), (Status::NotFound, b"404 Not Found"),
+        (Status::NotAcceptable, b"406 Not Acceptable"), (Status::Conflict, b"409 Conflict"), (Status::Gone, b"410 Gone"),
+        (Status::PreconditionFailed, b"412 Precondition Failed"),
+        (Status::UnsupportedMediaType, b"415 Unsupported Media Type"),
         (Status::UnprocessableContent, b"422 Unprocessable Content"),
-        (Status::TooManyRequests, b"429 Too Many Requests"), (Status::ServiceUnavailable, b"503 Service Unavailable"),
+        (Status::TooManyRequests, b"429 Too Many Requests"),
+        (Status::InternalServerError, b"500 Internal Server Error"), (Status::BadGateway, b"502 Bad Gateway"),
+        (Status::ServiceUnavailable, b"503 Service Unavailable"),
     ];
     for (status, line) in cases {
         let r = Response::new(status, b"x".to_vec()).unwrap();
@@ -1364,11 +1832,145 @@ fn application_statuses_have_exact_status_lines() {
     assert_eq!(handler_response(Version::V10, &created, b"POST", false).unwrap().as_slice(),
         b"HTTP/1.0 201 Created\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\n{\"id\":1}");
     assert!(Response::new(Status::Created, vec![0; BODY_LIMIT]).is_some());
-    assert!(Response::new(Status::Created, vec![0; BODY_LIMIT + 1]).is_none());
+    assert!(Response::new(Status::Created, vec![0; MAX_BODY_LIMIT + 1]).is_none());
     let mut challenge = Response::new(Status::Unauthorized, Vec::new()).unwrap();
     challenge.add_header(b"WWW-Authenticate", b"Bearer").unwrap();
     assert_eq!(handler_response(Version::V11, &challenge, b"GET", false).unwrap().as_slice(),
         b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n");
+}
+
+#[test]
+fn statuses_without_content_frame_get_and_head_exactly() {
+    let cases: [(Status, &[u8], &[u8]); 3] = [
+        (Status::NoContent, b"HTTP/1.1 204 No Content\r\nConnection: close\r\nETag: \"a\"\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\nETag: \"a\"\r\n\r\n"),
+        (Status::ResetContent, b"HTTP/1.1 205 Reset Content\r\nConnection: close\r\nETag: \"a\"\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 205 Reset Content\r\nConnection: close\r\nETag: \"a\"\r\n\r\n"),
+        (Status::NotModified, b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"a\"\r\n\r\n",
+            b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"a\"\r\n\r\n"),
+    ];
+    for (status, get, head) in cases {
+        let mut r = Response::new(status, Vec::new()).unwrap();
+        r.add_header(b"ETag", b"\"a\"").unwrap();
+        assert_eq!(handler_response(Version::V11, &r, b"GET", false).unwrap().as_slice(), get);
+        assert_eq!(handler_response(Version::V11, &r, b"HEAD", false).unwrap().as_slice(), head);
+        assert!(r.set_body(vec![0]).is_err());
+        assert!(r.body.is_empty());
+        r.set_body(Vec::new()).unwrap();
+    }
+    let reused = Response::new(Status::NotModified, Vec::new()).unwrap();
+    assert_eq!(handler_response(Version::V10, &reused, b"GET", true).unwrap().as_slice(),
+        b"HTTP/1.0 304 Not Modified\r\nConnection: keep-alive\r\n\r\n");
+    let reset = Response::new(Status::ResetContent, Vec::new()).unwrap();
+    assert_eq!(handler_response(Version::V11, &reset, b"POST", true).unwrap().as_slice(),
+        b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n");
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(Response::new(status, vec![0]).is_none());
+    }
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(matches!(Response::json(status, b"{}".to_vec()), Err(JsonError::NoContent)));
+    }
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(matches!(Response::json_string(status, b"x"), Err(JsonError::NoContent)));
+    }
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(matches!(Response::html(status, Vec::new()), Err(ApplicationError::Internal)));
+    }
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(matches!(Response::binary(status, b"image/png", Vec::new()), Err(ApplicationError::Internal)));
+    }
+}
+
+#[test]
+fn checked_codes_accept_only_registered_unreserved_errors() {
+    let accepted: [(u16, &[u8]); 26] = [
+        (400, b"400 Bad Request"), (401, b"401 Unauthorized"), (402, b"402 Payment Required"), (403, b"403 Forbidden"),
+        (404, b"404 Not Found"), (406, b"406 Not Acceptable"), (409, b"409 Conflict"), (410, b"410 Gone"),
+        (412, b"412 Precondition Failed"), (415, b"415 Unsupported Media Type"), (416, b"416 Range Not Satisfiable"),
+        (421, b"421 Misdirected Request"), (422, b"422 Unprocessable Content"), (423, b"423 Locked"),
+        (424, b"424 Failed Dependency"), (425, b"425 Too Early"), (428, b"428 Precondition Required"),
+        (429, b"429 Too Many Requests"), (451, b"451 Unavailable For Legal Reasons"),
+        (500, b"500 Internal Server Error"), (502, b"502 Bad Gateway"), (503, b"503 Service Unavailable"),
+        (504, b"504 Gateway Timeout"), (506, b"506 Variant Also Negotiates"), (507, b"507 Insufficient Storage"),
+        (508, b"508 Loop Detected"),
+    ];
+    for (code, line) in accepted {
+        let r = Response::new(Status::from_code(code).unwrap(), b"x".to_vec()).unwrap();
+        let mut expected = b"HTTP/1.0 ".to_vec();
+        expected.extend_from_slice(line);
+        expected.extend_from_slice(b"\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
+        assert_eq!(handler_response(Version::V10, &r, b"GET", false).unwrap(), expected);
+        let mut head = b"HTTP/1.0 ".to_vec();
+        head.extend_from_slice(line);
+        head.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+        assert_eq!(handler_response(Version::V10, &r, b"HEAD", false).unwrap(), head);
+    }
+    let rejected: &[u16] = &[0, 1, 100, 101, 103, 199, 200, 204, 205, 206, 300, 301, 302, 304, 308, 399, 405, 407, 408,
+        411, 413, 414, 417, 418, 419, 420, 426, 427, 430, 431, 450, 499, 501, 505, 509, 510, 511, 512, 599, 600, 999, 65535];
+    for &code in rejected { assert!(Status::from_code(code).is_none()); }
+    let mut accepted_count = 0;
+    for code in 0..=u16::MAX {
+        if Status::from_code(code).is_some() {
+            assert!(code >= 400 && code <= 508);
+            accepted_count += 1;
+        }
+    }
+    assert_eq!(accepted_count, 26);
+}
+
+#[test]
+fn redirects_use_the_chosen_status_and_keep_location_checks() {
+    let cases: [(Redirect, &[u8]); 5] = [
+        (Redirect::MovedPermanently, b"301 Moved Permanently"), (Redirect::Found, b"302 Found"),
+        (Redirect::SeeOther, b"303 See Other"), (Redirect::TemporaryRedirect, b"307 Temporary Redirect"),
+        (Redirect::PermanentRedirect, b"308 Permanent Redirect"),
+    ];
+    for (status, line) in cases {
+        let r = Response::redirect_with(status, b"/a/?b=%2F").unwrap();
+        let mut expected = b"HTTP/1.1 ".to_vec();
+        expected.extend_from_slice(line);
+        expected.extend_from_slice(b"\r\nConnection: close\r\nLocation: /a/?b=%2F\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(handler_response(Version::V11, &r, b"GET", false).unwrap(), expected);
+        let mut head = b"HTTP/1.1 ".to_vec();
+        head.extend_from_slice(line);
+        head.extend_from_slice(b"\r\nConnection: close\r\nLocation: /a/?b=%2F\r\n\r\n");
+        assert_eq!(handler_response(Version::V11, &r, b"HEAD", false).unwrap(), head);
+    }
+    let bad: &[&[u8]] = &[b"", b"https://host/x", b"//host", b"/../x", b"/#frag", b"/?x=%0A", b"/?x=\r\nInjected: y"];
+    for &raw in bad {
+        assert!(Response::redirect_with(Redirect::MovedPermanently, raw).is_none());
+        assert!(Response::redirect_with(Redirect::SeeOther, raw).is_none());
+        assert!(Response::redirect_with(Redirect::TemporaryRedirect, raw).is_none());
+        assert!(Response::redirect_with(Redirect::PermanentRedirect, raw).is_none());
+    }
+    let legacy = Response::redirect(b"/").unwrap();
+    assert_eq!(handler_response(Version::V10, &legacy, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.0 302 Found\r\nConnection: close\r\nLocation: /\r\nContent-Length: 0\r\n\r\n");
+}
+
+#[test]
+fn html_and_binary_helpers_set_one_explicit_media_type() {
+    let mut page = Response::html(Status::Gone, b"<p>caf\xc3\xa9</p>".to_vec()).unwrap();
+    assert!(page.content_type(b"text/plain").is_err());
+    assert_eq!(handler_response(Version::V11, &page, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.1 410 Gone\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 12\r\n\r\n<p>caf\xc3\xa9</p>");
+    assert_eq!(handler_response(Version::V11, &page, b"HEAD", false).unwrap().as_slice(),
+        b"HTTP/1.1 410 Gone\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\n\r\n");
+    assert!(matches!(Response::html(Status::Ok, b"\xff".to_vec()), Err(ApplicationError::Internal)));
+    let image = Response::binary(Status::Ok, b"image/png", vec![0x89, 0, 0xff]).unwrap();
+    assert_eq!(handler_response(Version::V10, &image, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: image/png\r\nContent-Length: 3\r\n\r\n\x89\x00\xff");
+    let empty = Response::binary(Status::Ok, b"application/octet-stream", Vec::new()).unwrap();
+    assert_eq!(handler_response(Version::V10, &empty, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n");
+    let invalid: &[&[u8]] = &[b"", b"png", b"image/", b"*/*", b"image/png; q=1", b"image/png\r\nX: y"];
+    for &media in invalid {
+        assert!(matches!(Response::binary(Status::Ok, media, vec![0]), Err(ApplicationError::Internal)));
+    }
+    assert!(Response::binary(Status::Ok, b"image/png", vec![0; MAX_BODY_LIMIT]).is_ok());
+    assert!(matches!(Response::binary(Status::Ok, b"image/png", vec![0; MAX_BODY_LIMIT + 1]),
+        Err(ApplicationError::Internal)));
+    assert!(matches!(Response::html(Status::Ok, vec![b'x'; MAX_BODY_LIMIT + 1]), Err(ApplicationError::Internal)));
 }
 
 #[test]
@@ -1431,7 +2033,7 @@ fn body_replacement_and_policy_invariants() {
     let stock = Response::method_not_allowed(b"GET, POST".to_vec());
     let mut draft = stock.copy_draft();
     draft.set_body(vec![0; BODY_LIMIT]).unwrap();
-    assert!(draft.set_body(vec![1; BODY_LIMIT + 1]).is_err());
+    assert!(draft.set_body(vec![1; MAX_BODY_LIMIT + 1]).is_err());
     assert_eq!(draft.body.len(), BODY_LIMIT);
     assert_eq!(draft.body[0], 0);
     assert!(draft.valid_policy_draft(&stock, BODY_LIMIT));
@@ -1446,7 +2048,7 @@ fn response_length_boundary() {
     let prefix = b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 65536\r\n\r\n";
     assert!(wire.starts_with(prefix));
     assert_eq!(&wire[prefix.len()..], body.as_slice());
-    assert!(serialize(Version::V10, b"200 OK", &[], &vec![0; BODY_LIMIT + 1], false, false).is_none());
+    assert!(serialize(Version::V10, b"200 OK", &[], &vec![0; MAX_BODY_LIMIT + 1], false, false).is_none());
 }
 
 #[test]
@@ -1630,7 +2232,7 @@ fn nosniff_requires_one_free_field_and_its_full_wire_size() {
     let fits: &[&[u8]] = &[b"/lines", b"/bytes"];
     for &path in fits {
         let mut request = Request::from_line(b"GET", path);
-        let crate::routing::Outcome::Normal(response) = router.dispatch(&mut request, BODY_LIMIT).unwrap() else { panic!("terminal response") };
+        let crate::routing::Outcome::Normal(response) = router.dispatch(&mut request, &mut BodyReader::memory(&[]), BODY_LIMIT).unwrap() else { panic!("terminal response") };
         let (name, value) = &response.headers[response.headers.len() - 1];
         assert_eq!(name.as_slice(), b"X-Content-Type-Options");
         assert_eq!(value.as_slice(), b"nosniff");
@@ -1638,7 +2240,7 @@ fn nosniff_requires_one_free_field_and_its_full_wire_size() {
     let rejects: &[&[u8]] = &[b"/full", b"/overflow", b"/duplicate"];
     for &path in rejects {
         let mut request = Request::from_line(b"GET", path);
-        assert!(matches!(router.dispatch(&mut request, BODY_LIMIT), Err(ApplicationError::Internal)));
+        assert!(matches!(router.dispatch(&mut request, &mut BodyReader::memory(&[]), BODY_LIMIT), Err(ApplicationError::Internal)));
     }
 }
 
@@ -1660,13 +2262,13 @@ fn request_id_metadata_accounts_for_decimal_width() {
     let router = builder.build().unwrap();
     for id in 1usize..10 {
         let mut request = Request::from_line(b"GET", b"/");
-        let crate::routing::Outcome::Normal(response) = router.dispatch(&mut request, BODY_LIMIT).unwrap() else { panic!("terminal response") };
+        let crate::routing::Outcome::Normal(response) = router.dispatch(&mut request, &mut BodyReader::memory(&[]), BODY_LIMIT).unwrap() else { panic!("terminal response") };
         let (name, value) = &response.headers[1];
         assert_eq!(name.as_slice(), b"X-Request-ID");
         assert_eq!(value.as_slice(), id.to_string().as_bytes());
     }
     let mut request = Request::from_line(b"GET", b"/");
-    assert!(matches!(router.dispatch(&mut request, BODY_LIMIT), Err(ApplicationError::Internal)));
+    assert!(matches!(router.dispatch(&mut request, &mut BodyReader::memory(&[]), BODY_LIMIT), Err(ApplicationError::Internal)));
 }
 
 #[test]
@@ -1702,7 +2304,7 @@ fn attachment_filename_and_body_bounds() {
     assert_eq!(handler_response(Version::V11, &empty, b"GET", false).unwrap().as_slice(),
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"0\"\r\nContent-Length: 0\r\n\r\n");
     assert!(Response::attachment(b"Z9.a_B-c", vec![0xff; 65536]).is_ok());
-    assert!(Response::attachment(b"x", vec![0; 65537]).is_err());
+    assert!(Response::attachment(b"x", vec![0; MAX_BODY_LIMIT + 1]).is_err());
     assert!(Response::attachment(&vec![b'x'; 128], Vec::new()).is_ok());
     assert!(Response::attachment(&vec![b'x'; 129], Vec::new()).is_err());
     let invalid: &[&[u8]] = &[b"", b".name", b"_name", b"-name", b"a/b", b"a\\b", b"a b",
@@ -1781,4 +2383,15 @@ fn redirect_validates_path_separately_from_query() {
         b"/.?q", b"/x%2fy", b"/x\\y", b"/x:y", b"/#frag", b"/x?%", b"/?x=%0A", b"/?x=%7f",
         b"/?x=\\y", b"/?x=\r\nInjected: y"];
     for &raw in bad { assert!(Response::redirect(raw).is_none()); }
+}
+
+#[test]
+fn http1_request_cannot_attach_http2_trailers() {
+    let request = Request::from_line(b"GET", b"/");
+    assert!(request.http2_context().is_none());
+    let mut response = Response::new(Status::Ok, b"old".to_vec()).unwrap();
+    assert!(response.add_http2_trailer(&request, b"x-result", b"ok").is_err());
+    assert!(!response.has_http2_trailers());
+    assert_eq!(handler_response(Version::V11, &response, b"GET", false).unwrap(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nold");
 }

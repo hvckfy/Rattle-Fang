@@ -39,9 +39,9 @@ Content-Length: 3
 ## Filename and payload bounds
 
 - **Filename grammar**: Must be 1–128 ASCII bytes, start with an alphanumeric byte (`a-z`, `A-Z`, `0-9`), and contain only ASCII alphanumeric characters, `.`, `_`, or `-`.
-- **Payload size**: Supports 0–65,536 bytes (64 KB).
-- **Invalid input error**: An invalid filename or oversized body returns `ApplicationError::Internal` (resulting in a 500 response).
-- **Server response cap**: If the response exceeds the configured server response body limit (`response_body_limit`), the server truncates the payload and returns a redacted 500 error response.
+- **Constructor payload size**: Accepts 0–67,108,864 bytes (64 MiB). This is an upper bound on the owned response draft, not a promise that a configured server will send it.
+- **Invalid input error**: An invalid filename or oversized body returns `ApplicationError::Internal` (with the default error policy, a fixed 500 response).
+- **Server response cap**: `ServerConfig.response_body_limit` defaults to 65,536 bytes (64 KiB), configurable from 1 byte to 64 MiB. If the body exceeds the configured limit, the server discards the response (including attachment headers) and sends the fixed 500 response instead, without invoking the error policy. See the [response and server limits](DESIGN.md#in-memory-attachments).
 
 ## Advisory filename vs. filesystem paths
 

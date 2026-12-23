@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "cache_example",
+    root = "cache_example.rt",
+    srcs = ["cache_example.rt"],
+    deps = ["@fang//:fang", "@fang_redis//:fang_redis", "@rattle//library/std"],
+)

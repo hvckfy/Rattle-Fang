@@ -1,0 +1,1555 @@
+//! Private, socket-independent HTTP/2 server connection engine.
+//! One I/O owner calls the input and output methods. Workers own only complete
+//! requests and reservations, never the HPACK state, frame cursor or socket.
+
+use crate::body_budget::{BodyBudget, Reservation};
+use crate::http2_fields::{self as fields, EncodedResponse, RequestHead, Scheme};
+use crate::http2_frame::{self as frame, FieldBlock, FrameLimit, Header, Kind, Payload, Peer};
+use crate::http2_state::{self as state, Connection, ControlBudget, DataAdmission, HeaderAdmission};
+use crate::{hpack, protocol, BodyReader, Request, Response, Router};
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const BODY_LIMIT: usize = 65536;
+const STREAM_BYTES: usize = 2 * BODY_LIMIT;
+const STREAM_LIMIT: usize = 16;
+const FRAME_BYTES: usize = frame::HEADER_BYTES + frame::DEFAULT_FRAME_LIMIT;
+const PROTOCOL: u32 = 1;
+const INTERNAL: u32 = 2;
+const FLOW_CONTROL: u32 = 3;
+const FRAME_SIZE: u32 = 6;
+const REFUSED: u32 = 7;
+const COMPRESSION: u32 = 9;
+const ENHANCE: u32 = 11;
+const END_STREAM: u8 = 1;
+const END_HEADERS: u8 = 4;
+const ACK: u8 = 1;
+const CANCEL: u32 = 8;
+const READ_MILLIS: u64 = 5000;
+const WRITE_MILLIS: u64 = 5000;
+const CALLBACK_MILLIS: u64 = 30000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Fatal(pub(super) u32);
+
+struct Pending<'a> {
+    id: u32,
+    disposition: HeaderAdmission,
+    end: bool,
+    reservation: Option<Reservation<'a>>,
+    deadline: u64,
+    admitted_at: u64,
+}
+
+struct Reply<'a> {
+    fields: Vec<u8>,
+    body: Vec<u8>,
+    header_pos: usize,
+    header_done: bool,
+    trailers: Option<Vec<u8>>,
+    trailer_pos: usize,
+    body_pos: usize,
+    reservation: Option<Reservation<'a>>,
+    reset_after: bool,
+    cancelled: bool,
+}
+
+enum Phase<'a> {
+    Collect { head: RequestHead, body: Vec<u8>, reservation: Reservation<'a> },
+    Ready { request: Request, reservation: Reservation<'a> },
+    Running(Option<Arc<Mutex<TaskGate>>>),
+    Reply(Reply<'a>),
+}
+
+struct Slot<'a> {
+    id: u32,
+    phase: Phase<'a>,
+    deadline: u64,
+    admitted_at: u64,
+    header_bytes: usize,
+}
+
+/// Scheduler-owned slot and nonwrapping generation. The scheduler must
+/// allocate a fresh generation for each replacement of a connection slot;
+/// a retired generation is never reused. This identity travels across the
+/// worker handoff separately from stream IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Identity {
+    slot: usize,
+    generation: u64,
+}
+
+impl Identity {
+    pub(super) fn new(slot: usize, generation: u64) -> Self { Self { slot, generation } }
+    pub(super) fn slot(&self) -> usize { self.slot }
+    pub(super) fn generation(&self) -> u64 { self.generation }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskGate { Queued, Started, Cancelled }
+
+/// Borrowed by an application callback on the opt-in HTTP/2 listener.
+/// Cancellation is cooperative; no handler is interrupted by this signal.
+pub struct Http2Context {
+    gate: Arc<Mutex<TaskGate>>,
+    deadline: Instant,
+    admitted_at: Instant,
+    header_bytes: usize,
+}
+
+impl Http2Context {
+    /// Absolute monotonic callback publication deadline, including mailbox wait.
+    pub fn deadline(&self) -> Instant { self.deadline }
+
+    /// Monotonic time when the initial HEADERS stream was admitted; includes
+    /// continuation, body collection, ready wait and callback mailbox wait.
+    pub fn admitted_at(&self) -> Instant { self.admitted_at }
+
+    /// Original validated decoded initial header-list bytes (name + value +
+    /// 32 per field), before Host/Cookie normalization, including pseudo-fields.
+    pub fn initial_header_bytes(&self) -> usize { self.header_bytes }
+
+    /// True after an observed reset, lost connection, drain expiry or deadline.
+    /// Clock failure is treated as cancellation. A synchronous callback must
+    /// check and return itself; a result after cancellation cannot publish.
+    pub fn is_cancelled(&self) -> bool { self.cancelled_at(Instant::try_now().ok()) }
+
+    // Cancellation is monotonic. A transient clock failure or a callback's
+    // observation of its deadline must also prevent later publication.
+    fn cancelled_at(&self, now: Option<Instant>) -> bool {
+        let mut gate = self.gate.lock().unwrap();
+        if *gate == TaskGate::Cancelled { return true; }
+        let expired = match now { Some(now) => now >= self.deadline, None => true };
+        if expired { *gate = TaskGate::Cancelled; }
+        expired
+    }
+}
+
+/// The reservation moves with the request to the application's bounded
+/// mailbox, then with the result back to the owner. Its drop returns the
+/// global budget even if the connection/stream is already gone.
+pub(super) struct Work<'a> {
+    pub(super) identity: Identity,
+    pub(super) id: u32,
+    request: Request,
+    reservation: Reservation<'a>,
+    gate: Arc<Mutex<TaskGate>>,
+    deadline: u64,
+    admitted_at: u64,
+    header_bytes: usize,
+}
+
+enum WorkResult {
+    Cancelled,
+    Draft(Response),
+    Status(&'static [u8]),
+}
+
+pub(super) struct Completion<'a> {
+    pub(super) identity: Identity,
+    pub(super) id: u32,
+    method: Vec<u8>,
+    result: WorkResult,
+    reservation: Reservation<'a>,
+}
+
+impl<'a> Work<'a> {
+    /// Called only on an application worker. The initial HTTP/2 subset
+    /// supports buffered callbacks, not BodyReader-based streaming callbacks.
+    #[cfg(test)]
+    fn run(self, router: &Router) -> Completion<'a> { self.run_at(router, 0, Instant::now()) }
+
+    /// The mailbox may drop a cancelled task only while it still owns the
+    /// waiting Work. A worker-dequeued task remains charged until completion.
+    pub(super) fn cancelled(&self) -> bool { *self.gate.lock().unwrap() == TaskGate::Cancelled }
+
+    pub(super) fn run_at(self, router: &Router, now: u64, origin: Instant) -> Completion<'a> {
+        let Work { identity, id, mut request, reservation, gate, deadline, admitted_at, header_bytes } = self;
+        let absolute = origin.checked_add(Duration::from_millis(deadline));
+        let admitted_absolute = origin.checked_add(Duration::from_millis(admitted_at));
+        let admitted = {
+            let mut gate = gate.lock().unwrap();
+            if *gate == TaskGate::Queued && now < deadline && absolute.is_some() && admitted_absolute.is_some() { *gate = TaskGate::Started; true }
+            else { *gate = TaskGate::Cancelled; false }
+        };
+        if admitted {
+            if let (Some(deadline), Some(admitted_at)) = (absolute, admitted_absolute) {
+                request.http2 = Some(Box::new(Http2Context { gate, deadline, admitted_at, header_bytes }));
+            }
+        }
+        let method = request.method().to_vec();
+        let result = if !admitted { WorkResult::Cancelled }
+        else if router.body_limits(&request).is_some() {
+            WorkResult::Status(b"501")
+        } else {
+            let mut reader = BodyReader::memory(&[]);
+            match router.dispatch(&mut request, &mut reader, BODY_LIMIT) {
+                Ok(crate::routing::Outcome::Normal(draft)) | Ok(crate::routing::Outcome::Terminal(draft)) => {
+                    // Drop arbitrary producer/upgrade/deferred captures on this
+                    // worker; no unsupported callback enters a completion queue.
+                    if draft.producer.is_some() || draft.upgrade.is_some() || draft.deferred.is_some() {
+                        WorkResult::Status(b"501")
+                    } else { WorkResult::Draft(draft) }
+                },
+                Err(error) => WorkResult::Draft(protocol::error_draft(&error)),
+            }
+        };
+        Completion { identity, id, method, result, reservation }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Control {
+    Settings,
+    SettingsAck,
+    Ping([u8; 8]),
+    Window(u32, u32),
+    Reset(u32, u32),
+    Goaway(u32, u32),
+}
+
+impl Control {
+    fn terminal(&self) -> bool { matches!(self, Self::Goaway(_, _)) }
+}
+
+#[derive(Clone, Copy)]
+enum Sent {
+    Control(Control),
+    Header { id: u32, length: usize, last: bool, terminal: bool, trailing: bool },
+    Data { id: u32, length: usize, terminal: bool },
+}
+
+struct Output {
+    bytes: Vec<u8>,
+    offset: usize,
+    sent: Sent,
+}
+
+fn wire(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<Vec<u8>, Fatal> {
+    // At most a single frame is allocated for a selected write. The
+    // private writer checks canonical fields and rejects oversize output.
+    if payload.len() > frame::DEFAULT_FRAME_LIMIT { return Err(Fatal(INTERNAL)); }
+    let mut bytes = vec![0u8; frame::HEADER_BYTES + payload.len()];
+    let count = frame::encode(kind, flags, id, payload, FrameLimit::initial(), Peer::Server, &mut bytes)
+        .map_err(|_| Fatal(INTERNAL))?;
+    if count != bytes.len() { return Err(Fatal(INTERNAL)); }
+    Ok(bytes)
+}
+
+fn control_wire(control: Control) -> Result<Vec<u8>, Fatal> {
+    match control {
+        Control::Settings => {
+            // HEADER_TABLE_SIZE=4096, MAX_CONCURRENT_STREAMS=16,
+            // MAX_HEADER_LIST_SIZE=16384. Initial window/frame size default.
+            wire(Kind::Settings, 0, 0, &[0,1,0,0,16,0, 0,3,0,0,0,16, 0,6,0,0,64,0])
+        }
+        Control::SettingsAck => wire(Kind::Settings, ACK, 0, &[]),
+        Control::Ping(data) => wire(Kind::Ping, ACK, 0, &data),
+        Control::Window(id, bytes) => wire(Kind::WindowUpdate, 0, id, &bytes.to_be_bytes()),
+        Control::Reset(id, code) => wire(Kind::Reset, 0, id, &code.to_be_bytes()),
+        Control::Goaway(last, code) => {
+            let a = last.to_be_bytes();
+            let b = code.to_be_bytes();
+            wire(Kind::Goaway, 0, 0, &[a[0],a[1],a[2],a[3], b[0],b[1],b[2],b[3]])
+        }
+    }
+}
+
+fn fixed(status: &[u8], peer_limit: Option<u32>) -> Result<EncodedResponse, Fatal> {
+    // Fixed errors have no body, and therefore no response producer.
+    // The logical decoded field size is 89 bytes for these two fields.
+    if matches!(peer_limit, Some(limit) if limit < 89) { return Err(Fatal(INTERNAL)); }
+    let fields = vec![
+        hpack::Header { name: b":status".to_vec(), value: status.to_vec(), sensitive: false },
+        hpack::Header { name: b"content-length".to_vec(), value: b"0".to_vec(), sensitive: false },
+    ];
+    let block = hpack::encode(&fields).map_err(|_| Fatal(INTERNAL))?;
+    Ok(EncodedResponse::fixed_internal(block))
+}
+
+pub(super) struct Session<'a> {
+    identity: Identity,
+    budget: &'a BodyBudget,
+    peer: Option<SocketAddr>,
+    state: Connection,
+    field_block: FieldBlock,
+    hpack: hpack::Decoder,
+    pending: Option<Pending<'a>>,
+    slots: Vec<Slot<'a>>,
+    controls: VecDeque<Control>,
+    control_budget: ControlBudget,
+    current: Option<Output>,
+    /// An outgoing HEADERS block remains exclusive until END_HEADERS is
+    /// completely written, even if its stream has since been reset.
+    header_lock: Option<u32>,
+    last_served: u32,
+    preface: bool,
+    settings_sent: bool,
+    draining: bool,
+    fatal: bool,
+}
+
+impl<'a> Session<'a> {
+    pub(super) fn new(identity: Identity, budget: &'a BodyBudget, peer: Option<SocketAddr>, now: u64) -> Result<Self, Fatal> {
+        let mut session = Self { identity, budget, peer, state: Connection::new(now), field_block: FieldBlock::new(),
+            hpack: hpack::Decoder::new(hpack::MAX_TABLE_BYTES).map_err(|_| Fatal(INTERNAL))?,
+            pending: None, slots: Vec::new(), controls: VecDeque::new(),
+            control_budget: ControlBudget::new(), current: None, header_lock: None,
+            last_served: 0, preface: false, settings_sent: false, draining: false, fatal: false };
+        session.queue(Control::Settings)?;
+        Ok(session)
+    }
+
+    pub(super) fn preface(&mut self, input: &[u8]) -> Result<Option<usize>, Fatal> {
+        if self.preface { return Err(Fatal(PROTOCOL)); }
+        let count = frame::preface(input).map_err(|error| Fatal(error.code.wire()))?;
+        if count.is_some() { self.preface = true; }
+        Ok(count)
+    }
+
+    /// The listener reads only this many bytes, never reserving from an
+    /// unvalidated length. An invalid stream-local header within the cap is
+    /// read with bounded scratch so its error can be handled without tearing
+    /// down other streams. An oversized header terminates the connection.
+    pub(super) fn frame_length(&self, input: &[u8]) -> Result<Option<usize>, Fatal> {
+        if !self.preface { return Err(Fatal(PROTOCOL)); }
+        match self.field_block.header(input, FrameLimit::initial(), Peer::Client) {
+            Ok(Some(header)) => Ok(Some(header.wire_length())),
+            Ok(None) => Ok(None),
+            Err(error) => match error.scope {
+                frame::Scope::Connection => Err(Fatal(error.code.wire())),
+                frame::Scope::Stream(_) => {
+                    let Some(header) = frame::raw_header(input) else { return Err(Fatal(INTERNAL)); };
+                    if header.wire_length() > FRAME_BYTES { Err(Fatal(error.code.wire())) }
+                    else { Ok(Some(header.wire_length())) }
+                }
+            },
+        }
+    }
+
+    fn index(&self, id: u32) -> Option<usize> {
+        self.slots.iter().position(|entry| entry.id == id)
+    }
+
+    fn cancel_gate(phase: &Phase<'a>) {
+        if let Phase::Running(Some(gate)) = phase { *gate.lock().unwrap() = TaskGate::Cancelled; }
+    }
+
+    fn remove(&mut self, id: u32) {
+        if let Some(index) = self.index(id) {
+            if let Some(last) = self.slots.pop() {
+                if index < self.slots.len() { self.slots[index] = last; }
+            }
+        }
+    }
+
+    /// Closing a protocol stream invalidates publication immediately. Keep
+    /// an interrupted outgoing field block only until its mandatory
+    /// continuations finish. Its body and reservation can then be released.
+    fn discard(&mut self, id: u32) {
+        self.state.abort_stream(id);
+        if let Some(index) = self.index(id) { Self::cancel_gate(&self.slots[index].phase); }
+        if self.header_lock == Some(id) {
+            if let Some(index) = self.index(id) {
+                if let Phase::Reply(reply) = &mut self.slots[index].phase {
+                    reply.cancelled = true;
+                    reply.body = Vec::new();
+                    reply.body_pos = 0;
+                    return;
+                }
+            }
+        }
+        self.remove(id);
+    }
+
+    fn queue(&mut self, control: Control) -> Result<(), Fatal> {
+        if let Control::Window(id, increment) = control {
+            // Coalesce only queued updates, never a partial wire frame.
+            for queued in &mut self.controls {
+                if let Control::Window(other, count) = queued {
+                    if *other == id {
+                        let Some(next) = count.checked_add(increment) else { return Err(Fatal(FLOW_CONTROL)); };
+                        if next > 0x7fff_ffff { return Err(Fatal(FLOW_CONTROL)); }
+                        *count = next;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if !self.control_budget.reserve(control.terminal()) { return Err(Fatal(ENHANCE)); }
+        self.controls.push_back(control);
+        Ok(())
+    }
+
+    fn reset_local(&mut self, id: u32, code: u32) -> Result<(), Fatal> {
+        self.discard(id);
+        self.queue(Control::Reset(id, code))
+    }
+
+    fn state_error(&mut self, error: state::Error) -> Result<(), Fatal> {
+        match error.scope {
+            state::Scope::Connection => Err(Fatal(error.code.wire())),
+            state::Scope::Stream(id) => self.reset_local(id, error.code.wire()),
+        }
+    }
+
+    fn receive_credit(&mut self, id: u32, bytes: usize, stream: bool) -> Result<(), Fatal> {
+        if bytes == 0 { return Ok(()); }
+        let bytes = bytes as u32;
+        // Credit is restored by wrote(), only after the actual WINDOW_UPDATE
+        // is fully written. A queued update is not peer-visible capacity.
+        self.queue(Control::Window(0, bytes))?;
+        if stream { self.queue(Control::Window(id, bytes))?; }
+        Ok(())
+    }
+
+    fn frame_error(&mut self, error: frame::FrameError, header: Header) -> Result<(), Fatal> {
+        match error.scope {
+            frame::Scope::Connection => Err(Fatal(error.code.wire())),
+            frame::Scope::Stream(id) => {
+                if header.kind() == Kind::WindowUpdate {
+                    // The codec rejected the invalid increment; lifecycle
+                    // classification still determines idle/closed scope.
+                    return match self.state.update_send_credit(id, 0) {
+                        Ok(()) => Ok(()), Err(error) => self.state_error(error),
+                    };
+                }
+                if header.kind() == Kind::Data {
+                    self.state.discard_data(header.length()).map_err(|e| Fatal(e.code.wire()))?;
+                    self.receive_credit(id, header.length(), false)?;
+                }
+                // A stream-scoped malformed frame can occur before any valid
+                // stream existed. Never send RST_STREAM on an idle ID.
+                if self.state.is_idle(id) { return Err(Fatal(if header.kind() == Kind::Priority { error.code.wire() } else { PROTOCOL })); }
+                if self.state.has_stream(id) { self.reset_local(id, error.code.wire()) } else { Ok(()) }
+            }
+        }
+    }
+
+    /// Ingest exactly one complete frame, after the fixed client preface.
+    /// No peer input is retained beyond bounded HPACK state and application
+    /// request bytes charged to a reservation.
+    pub(super) fn receive(&mut self, input: &[u8], now: u64) -> Result<(), Fatal> {
+        if self.fatal || !self.preface { return Err(Fatal(PROTOCOL)); }
+        let Some(header) = frame::raw_header(input) else { return Err(Fatal(FRAME_SIZE)); };
+        if header.wire_length() != input.len() || input.len() > FRAME_BYTES { return Err(Fatal(FRAME_SIZE)); }
+        self.state.require_first(header.kind()).map_err(|error| Fatal(error.code.wire()))?;
+        if header.kind() != Kind::Data || header.length() == 0 {
+            self.state.control(now).map_err(|error| Fatal(error.code.wire()))?;
+        }
+        let decoded = match self.field_block.decode(input, FrameLimit::initial(), Peer::Client) {
+            Ok(Some(decoded)) => decoded,
+            Ok(None) => return Err(Fatal(FRAME_SIZE)),
+            Err(error) => return self.frame_error(error, header),
+        };
+        let id = header.stream();
+        match decoded.payload {
+            Payload::Data(bytes) => self.data(id, header.length(), bytes, header.ends_stream()),
+            Payload::Headers { fragment, .. } => self.headers(id, header.ends_stream(), header.ends_headers(), fragment, now),
+            Payload::Continuation(fragment) => self.continuation(header.ends_headers(), fragment, now),
+            Payload::Settings { ack, entries } => {
+                match self.state.settings(ack, entries) {
+                    Ok(()) => if ack { Ok(()) } else { self.queue(Control::SettingsAck) },
+                    Err(error) => self.state_error(error),
+                }
+            }
+            Payload::Ping { ack, opaque } => if ack { Ok(()) } else { self.queue(Control::Ping(opaque)) },
+            Payload::WindowUpdate(increment) => match self.state.update_send_credit(id, increment) {
+                Ok(()) => Ok(()), Err(error) => self.state_error(error),
+            },
+            Payload::Reset(_) => {
+                match self.state.reset(id, now) {
+                    Ok(()) => { self.discard(id); Ok(()) }
+                    Err(error) => self.state_error(error),
+                }
+            }
+            Payload::Goaway { .. } => self.begin_drain(),
+            Payload::Priority(_) | Payload::Unknown => Ok(()),
+            Payload::PushPromise { .. } => Err(Fatal(PROTOCOL)),
+        }
+    }
+
+    fn headers(&mut self, id: u32, remote_end: bool, end_headers: bool, fragment: &[u8], now: u64) -> Result<(), Fatal> {
+        let mut reservation = Reservation::new(Some(self.budget));
+        let admitted = self.slots.len() < STREAM_LIMIT && reservation.hold(STREAM_BYTES);
+        let disposition = self.state.begin_headers(id, remote_end, admitted, now).map_err(|error| Fatal(error.code.wire()))?;
+        let reservation = if disposition == HeaderAdmission::Opened { Some(reservation) } else { None };
+        self.pending = Some(Pending { id, disposition, end: remote_end, reservation, deadline: now.saturating_add(READ_MILLIS), admitted_at: now });
+        self.continuation(end_headers, fragment, now)
+    }
+
+    fn continuation(&mut self, end: bool, fragment: &[u8], now: u64) -> Result<(), Fatal> {
+        let result = self.hpack.push(fragment, end).map_err(|error| Fatal(if matches!(error, hpack::Error::Limit) { ENHANCE } else { COMPRESSION }))?;
+        let Some(decoded) = result else { return Ok(()); };
+        let Some(pending) = self.pending.take() else { return Err(Fatal(PROTOCOL)); };
+        let id = pending.id;
+        match pending.disposition {
+            HeaderAdmission::Opened => {
+                let head = fields::request(decoded, Scheme::Http, BODY_LIMIT);
+                let valid = !matches!(&head, Err(fields::Error::Malformed));
+                let disposition = match self.state.finish_headers(valid) {
+                    Ok(value) => value, Err(error) => return self.state_error(error),
+                };
+                if disposition == HeaderAdmission::Discard { return Ok(()); }
+                let Some(reservation) = pending.reservation else { return Err(Fatal(INTERNAL)); };
+                match head {
+                    Ok(head) => {
+                        if self.slots.len() >= STREAM_LIMIT { return Err(Fatal(INTERNAL)); }
+                        let header_bytes = head.header_bytes();
+                        self.slots.push(Slot { id, phase: Phase::Collect { head, body: Vec::new(), reservation }, deadline: pending.deadline, admitted_at: pending.admitted_at, header_bytes });
+                        if pending.end { self.ready(id)?; }
+                        Ok(())
+                    }
+                    Err(fields::Error::Malformed) => Err(Fatal(INTERNAL)),
+                    Err(error) => {
+                        let status: &[u8] = match error {
+                            fields::Error::ExpectationFailed => b"417",
+                            fields::Error::Limit => b"413",
+                            _ => b"501",
+                        };
+                        match fixed(status, self.state.peer_header_list()) {
+                            Ok(output) => {
+                                if !self.state.mark_early_processed(id) { return Err(Fatal(INTERNAL)); }
+                                self.reply(id, output, Some(reservation), !pending.end, now)
+                            },
+                            Err(_) => self.reset_local(id, INTERNAL),
+                        }
+                    }
+                }
+            }
+            HeaderAdmission::Trailers => {
+                let valid = fields::trailers(decoded).is_ok();
+                match self.state.finish_headers(valid) {
+                    Ok(HeaderAdmission::Discard) => Ok(()),
+                    Ok(_) => {
+                        if let Some(index) = self.index(id) {
+                            if matches!(&self.slots[index].phase, Phase::Reply(reply) if reply.reset_after) { return Ok(()); }
+                        }
+                        self.ready(id)
+                    },
+                    Err(error) => self.state_error(error),
+                }
+            }
+            _ => {
+                // Refused, closed and raced discarded field blocks still
+                // consume the HPACK representation before taking an action.
+                match self.state.finish_headers(true) {
+                    Ok(HeaderAdmission::Refused) => self.queue(Control::Reset(id, REFUSED)),
+                    Ok(_) => Ok(()),
+                    Err(error) => self.state_error(error),
+                }
+            }
+        }
+    }
+
+    fn data(&mut self, id: u32, wire_bytes: usize, bytes: &[u8], end: bool) -> Result<(), Fatal> {
+        match self.state.receive_data(id, wire_bytes, end) {
+            Err(error) => {
+                if matches!(error.scope, state::Scope::Connection) { return Err(Fatal(error.code.wire())); }
+                self.receive_credit(id, wire_bytes, false)?;
+                return self.state_error(error);
+            }
+            Ok(DataAdmission::Discarded) => return self.receive_credit(id, wire_bytes, false),
+            Ok(DataAdmission::Accepted) => (),
+        }
+        let Some(index) = self.index(id) else { return Err(Fatal(INTERNAL)); };
+        match &mut self.slots[index].phase {
+            Phase::Collect { head, body, .. } => {
+                if head.check_body_progress(body.len(), bytes.len()).is_err() {
+                    self.receive_credit(id, wire_bytes, false)?;
+                    return self.reset_local(id, PROTOCOL);
+                }
+                body.extend_from_slice(bytes);
+            }
+            // An early bounded rejection is already responding. Discard
+            // received DATA, credit the connection only and cancel it after
+            // the response. No extra body is collected.
+            Phase::Reply(reply) if reply.reset_after => return self.receive_credit(id, wire_bytes, false),
+            _ => return Err(Fatal(INTERNAL)),
+        }
+        self.receive_credit(id, wire_bytes, !end)?;
+        if end { self.ready(id)?; }
+        Ok(())
+    }
+
+    fn ready(&mut self, id: u32) -> Result<(), Fatal> {
+        let Some(index) = self.index(id) else { return Err(Fatal(INTERNAL)); };
+        let phase = std::mem::replace(&mut self.slots[index].phase, Phase::Running(None));
+        let Phase::Collect { head, body, reservation } = phase else { return Err(Fatal(INTERNAL)); };
+        match head.finish(body, self.peer) {
+            Ok(request) => { self.slots[index].phase = Phase::Ready { request, reservation }; Ok(()) }
+            Err(_) => self.reset_local(id, PROTOCOL),
+        }
+    }
+
+    /// The scheduler calls this only after reserving bounded task and
+    /// completion positions. No callback runs on the I/O owner.
+    #[cfg(test)]
+    fn take_work(&mut self) -> Option<Work<'a>> { self.take_work_at(0) }
+
+    pub(super) fn take_work_at(&mut self, now: u64) -> Option<Work<'a>> {
+        if self.draining || self.fatal { return None; }
+        let index = self.slots.iter().position(|slot| matches!(&slot.phase, Phase::Ready { .. }))?;
+        let id = self.slots[index].id;
+        if now >= self.slots[index].deadline || !self.state.dispatch(id) { return None; }
+        let gate = Arc::new(Mutex::new(TaskGate::Queued));
+        let phase = std::mem::replace(&mut self.slots[index].phase, Phase::Running(Some(gate.clone())));
+        self.slots[index].deadline = now.saturating_add(CALLBACK_MILLIS);
+        if let Phase::Ready { request, reservation } = phase { Some(Work { identity: self.identity, id, request, reservation, gate, deadline: self.slots[index].deadline, admitted_at: self.slots[index].admitted_at, header_bytes: self.slots[index].header_bytes }) } else { None }
+    }
+
+    pub(super) fn has_work(&self) -> bool {
+        !self.draining && !self.fatal && self.slots.iter().any(|slot| matches!(&slot.phase, Phase::Ready { .. }))
+    }
+
+    /// A completion for a reset or previously closed stream is dropped with
+    /// its own reservation. Never deliver an obsolete callback result.
+    #[cfg(test)]
+    fn complete(&mut self, completion: Completion<'a>) -> Result<(), Fatal> { self.complete_at(completion, 0) }
+
+    pub(super) fn complete_at(&mut self, completion: Completion<'a>, now: u64) -> Result<(), Fatal> {
+        let Completion { identity, id, method, result, reservation } = completion;
+        if identity != self.identity || self.fatal || !self.state.can_publish(id) { return Ok(()); }
+        let Some(index) = self.index(id) else { return Ok(()); };
+        let admitted = match &self.slots[index].phase {
+            Phase::Running(Some(gate)) => *gate.lock().unwrap() == TaskGate::Started,
+            _ => return Ok(()),
+        };
+        // The worker completed before it entered this mailbox. No handler can
+        // change its gate after publication, and only this owner cancels it
+        // from the connection side. Never publish a latched cancellation.
+        if !admitted || now >= self.slots[index].deadline { return self.reset_local(id, CANCEL); }
+        let limit = self.state.peer_header_list();
+        let response = match result {
+            WorkResult::Cancelled => return self.reset_local(id, CANCEL),
+            WorkResult::Draft(draft) => match fields::response(draft, &method, BODY_LIMIT, limit) {
+                Ok(response) => Ok(response),
+                Err(fields::Error::Unsupported) => fixed(b"501", limit),
+                Err(_) => fixed(b"500", limit),
+            },
+            WorkResult::Status(status) => fixed(status, limit),
+        };
+        match response {
+            Ok(response) => self.reply(id, response, Some(reservation), false, now),
+            Err(_) => self.reset_local(id, INTERNAL),
+        }
+    }
+
+    fn reply(&mut self, id: u32, output: EncodedResponse, reservation: Option<Reservation<'a>>, reset_after: bool, now: u64) -> Result<(), Fatal> {
+        // The literal encoder never uses a dynamic table. Send a size update
+        // to zero at the start of every field block, including after a peer
+        // lowers SETTINGS_HEADER_TABLE_SIZE or an earlier block was cancelled.
+        if output.field_block.len() >= hpack::MAX_BLOCK_BYTES { return Err(Fatal(INTERNAL)); }
+        let mut block = Vec::with_capacity(output.field_block.len() + 1);
+        block.push(0x20);
+        block.extend_from_slice(&output.field_block);
+        let trailers = match output.trailers {
+            Some(fields) => {
+                if fields.len() >= hpack::MAX_BLOCK_BYTES { return Err(Fatal(INTERNAL)); }
+                let mut block = Vec::with_capacity(fields.len() + 1);
+                block.push(0x20);
+                block.extend_from_slice(&fields);
+                Some(block)
+            },
+            None => None,
+        };
+        let phase = Phase::Reply(Reply { fields: block, body: output.body, header_pos: 0,
+            header_done: false, trailers, trailer_pos: 0, body_pos: 0, reservation, reset_after, cancelled: false });
+        if let Some(index) = self.index(id) {
+            self.slots[index].phase = phase;
+            self.slots[index].deadline = now.saturating_add(WRITE_MILLIS);
+        } else {
+            if self.slots.len() >= STREAM_LIMIT { return Err(Fatal(INTERNAL)); }
+            self.slots.push(Slot { id, phase, deadline: now.saturating_add(WRITE_MILLIS), admitted_at: now, header_bytes: 0 });
+        }
+        Ok(())
+    }
+
+    fn choose_reply(&self) -> Option<u32> {
+        // Choose from the stream IDs after the last completed frame, wrapping
+        // at the end. A flow-blocked stream does not prevent other candidates.
+        let mut next: Option<u32> = None;
+        let mut first: Option<u32> = None;
+        for slot in &self.slots {
+            if let Phase::Reply(reply) = &slot.phase {
+                if reply.cancelled { continue; }
+                if slot.id > self.last_served && (next.is_none() || slot.id < next.unwrap()) { next = Some(slot.id); }
+                if first.is_none() || slot.id < first.unwrap() { first = Some(slot.id); }
+            }
+        }
+        next.or(first)
+    }
+
+    fn header_output(&mut self, id: u32) -> Result<bool, Fatal> {
+        let Some(index) = self.index(id) else { return Err(Fatal(INTERNAL)); };
+        let Phase::Reply(reply) = &self.slots[index].phase else { return Err(Fatal(INTERNAL)); };
+        let trailing = reply.header_done;
+        let (fields, start, terminal) = if trailing {
+            if reply.body_pos != reply.body.len() { return Ok(false); }
+            let Some(fields) = &reply.trailers else { return Ok(false); };
+            (fields, reply.trailer_pos, true)
+        } else { (&reply.fields, reply.header_pos, reply.body.is_empty() && reply.trailers.is_none()) };
+        let length = (fields.len() - start).min(self.state.max_send_frame());
+        let last = start + length == fields.len();
+        let kind = if start == 0 { Kind::Headers } else { Kind::Continuation };
+        let flags = (if last { END_HEADERS } else { 0 }) | (if start == 0 && terminal { END_STREAM } else { 0 });
+        let bytes = wire(kind, flags, id, &fields[start..start + length])?;
+        self.current = Some(Output { bytes, offset: 0, sent: Sent::Header { id, length, last, terminal, trailing } });
+        Ok(true)
+    }
+
+    fn data_output(&mut self, id: u32) -> Result<bool, Fatal> {
+        let Some(index) = self.index(id) else { return Ok(false); };
+        let Phase::Reply(reply) = &self.slots[index].phase else { return Ok(false); };
+        if reply.cancelled || !reply.header_done || reply.body_pos == reply.body.len() { return Ok(false); }
+        let left = reply.body.len() - reply.body_pos;
+        let length = self.state.send_allowance(id, left.min(self.state.max_send_frame()));
+        if length == 0 { return Ok(false); }
+        let terminal = length == left && reply.trailers.is_none();
+        if !self.state.select_data(id, length, terminal) { return Ok(false); }
+        let bytes = wire(Kind::Data, if terminal { END_STREAM } else { 0 }, id, &reply.body[reply.body_pos..reply.body_pos + length])?;
+        self.current = Some(Output { bytes, offset: 0, sent: Sent::Data { id, length, terminal } });
+        Ok(true)
+    }
+
+    /// The only write bytes the owner may use. A cursor is never reused
+    /// across another selected frame, even when a SETTINGS/reset invalidated
+    /// a reservation for the same stream ID. Recheck before first write.
+    pub(super) fn output(&mut self) -> Result<Option<&[u8]>, Fatal> {
+        if !self.preface { return Ok(None); }
+        if let Some(current) = &self.current {
+            if current.offset == 0 {
+                let discard = match current.sent {
+                    Sent::Data { id, .. } => !self.state.can_start_selected(id),
+                    Sent::Header { id, .. } if self.header_lock.is_none() => self.index(id).is_none(),
+                    Sent::Control(Control::Window(id, _)) if id != 0 => !self.state.has_stream(id),
+                    _ => false,
+                };
+                if discard {
+                    if let Some(Output { sent: Sent::Control(control), .. }) = &self.current {
+                        if !self.control_budget.release(control.terminal()) { return Err(Fatal(INTERNAL)); }
+                    }
+                    self.current = None;
+                }
+            }
+        }
+        if self.current.is_none() {
+            if let Some(id) = self.header_lock {
+                if !self.header_output(id)? { return Err(Fatal(INTERNAL)); }
+            } else {
+                while let Some(control) = self.controls.pop_front() {
+                    if matches!(control, Control::Window(id, _) if id != 0 && !self.state.has_stream(id)) {
+                        if !self.control_budget.release(control.terminal()) { return Err(Fatal(INTERNAL)); }
+                        continue;
+                    }
+                    let bytes = control_wire(control)?;
+                    self.current = Some(Output { bytes, offset: 0, sent: Sent::Control(control) });
+                    break;
+                }
+                if self.current.is_none() && !self.fatal {
+                    for _ in 0..self.slots.len() {
+                        let Some(id) = self.choose_reply() else { break; };
+                        self.last_served = id;
+                        if self.header_output(id)? || self.data_output(id)? { break; }
+                    }
+                }
+            }
+        }
+        Ok(self.current.as_ref().map(|current| &current.bytes[current.offset..]))
+    }
+
+    /// Account exactly the bytes accepted by the socket write. A complete
+    /// control frame makes its advertised credit visible; a complete DATA
+    /// frame advances its source offset. No credit is restored on selection
+    /// or on partial write. A WouldBlock must not call this method.
+    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {
+        let Some(current) = &mut self.current else { return Err(Fatal(INTERNAL)); };
+        if count == 0 || count > current.bytes.len() - current.offset { return Err(Fatal(INTERNAL)); }
+        if current.offset == 0 {
+            match current.sent {
+                Sent::Data { id, .. } => if !self.state.selected_started(id) { return Err(Fatal(INTERNAL)); },
+                Sent::Header { id, .. } => self.header_lock = Some(id),
+                _ => (),
+            }
+        }
+        current.offset += count;
+        if current.offset != current.bytes.len() { return Ok(()); }
+        let Some(current) = self.current.take() else { return Err(Fatal(INTERNAL)); };
+        match current.sent {
+            Sent::Control(control) => {
+                if !self.control_budget.release(control.terminal()) { return Err(Fatal(INTERNAL)); }
+                match control {
+                    Control::Settings => {
+                        if !self.state.settings_written() { return Err(Fatal(INTERNAL)); }
+                        self.settings_sent = true;
+                    }
+                    Control::Window(0, bytes) => if !self.state.credit_connection(bytes as usize) { return Err(Fatal(INTERNAL)); },
+                    Control::Window(id, bytes) => {
+                        // A stream may have ended or reset during a partial
+                        // write. Connection credit is independent of it.
+                        self.state.credit_stream(id, bytes as usize);
+                    }
+                    _ => (),
+                }
+            }
+            Sent::Header { id, length, last, terminal, trailing } => {
+                let Some(index) = self.index(id) else { return Err(Fatal(INTERNAL)); };
+                let Phase::Reply(reply) = &mut self.slots[index].phase else { return Err(Fatal(INTERNAL)); };
+                if trailing { reply.trailer_pos += length; }
+                else { reply.header_pos += length; }
+                if last {
+                    reply.header_done = true;
+                    self.header_lock = None;
+                    if reply.cancelled { self.remove(id); }
+                    else if terminal { self.finish_reply(id)?; }
+                }
+            }
+            Sent::Data { id, length, terminal } => {
+                if !self.state.finish_selected() { return Err(Fatal(INTERNAL)); }
+                if let Some(index) = self.index(id) {
+                    if let Phase::Reply(reply) = &mut self.slots[index].phase { reply.body_pos += length; }
+                    if terminal { self.finish_reply(id)?; }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_reply(&mut self, id: u32) -> Result<(), Fatal> {
+        let reset_after = match self.index(id) {
+            Some(index) => matches!(&self.slots[index].phase, Phase::Reply(reply) if reply.reset_after),
+            None => false,
+        };
+        self.state.finish_local(id);
+        self.remove(id);
+        if reset_after && self.state.has_stream(id) {
+            self.state.abort_stream(id);
+            self.queue(Control::Reset(id, 0))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin_drain(&mut self) -> Result<(), Fatal> {
+        if self.draining { return Ok(()); }
+        self.draining = true;
+        let last = self.state.begin_drain();
+        self.queue(Control::Goaway(last, 0))?;
+        // Never start an undispatched callback after GOAWAY. Preserve the
+        // HPACK continuation contract if its initial header is still pending.
+        let mut reject = Vec::new();
+        for slot in &self.slots {
+            if matches!(&slot.phase, Phase::Collect { .. } | Phase::Ready { .. }) { reject.push(slot.id); }
+        }
+        for id in reject { self.reset_local(id, REFUSED)?; }
+        let mut pending_rejected = None;
+        if let Some(pending) = &mut self.pending {
+            if pending.disposition == HeaderAdmission::Opened {
+                self.state.abort_stream(pending.id);
+                pending.reservation = None;
+                pending_rejected = Some(pending.id);
+            }
+        }
+        if let Some(id) = pending_rejected { self.queue(Control::Reset(id, REFUSED))?; }
+        Ok(())
+    }
+
+    pub(super) fn drained(&self) -> bool {
+        self.draining && self.slots.is_empty() && self.current.is_none() && self.controls.is_empty()
+    }
+
+    /// The scheduler refuses a complete request if it cannot reserve a task
+    /// and matching completion mailbox position. It was never dispatched.
+    pub(super) fn refuse_ready(&mut self) -> Result<(), Fatal> {
+        if let Some(index) = self.slots.iter().position(|slot| matches!(&slot.phase, Phase::Ready { .. })) {
+            self.reset_local(self.slots[index].id, REFUSED)?;
+        }
+        Ok(())
+    }
+
+    /// Enforce absolute deadlines rather than extending them on every byte.
+    /// The transport separately bounds partial wire frames and initial
+    /// preface/SETTINGS. A partial outgoing frame cannot be interrupted.
+    pub(super) fn expire(&mut self, now: u64) -> Result<(), Fatal> {
+        if self.fatal { return Ok(()); }
+        if matches!(&self.pending, Some(pending) if now >= pending.deadline) {
+            return Err(Fatal(CANCEL));
+        }
+        let mut expired = Vec::new();
+        for slot in &self.slots { if now >= slot.deadline { expired.push(slot.id); } }
+        for id in expired {
+            if self.header_lock == Some(id)
+                || matches!(&self.current, Some(current) if current.offset != 0
+                    && matches!(current.sent, Sent::Data { id: current_id, .. } if current_id == id)) {
+                return Err(Fatal(CANCEL));
+            }
+            self.reset_local(id, CANCEL)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn handshake_ready(&self) -> bool {
+        self.preface && self.settings_sent && self.state.settings_ready()
+    }
+
+    pub(super) fn is_idle(&self) -> bool {
+        self.slots.is_empty() && self.pending.is_none() && self.controls.is_empty() && self.current.is_none()
+    }
+
+    pub(super) fn has_current_output(&self) -> bool { self.current.is_some() }
+
+    pub(super) fn can_read(&self) -> bool { !self.fatal }
+
+    /// Connection errors terminate. The owner may send a bounded GOAWAY only
+    /// if no partial frame or exclusive header block would be interrupted and
+    /// the initial server SETTINGS has already been sent; otherwise close.
+    pub(super) fn fail(&mut self, code: u32) -> bool {
+        if !self.preface || !self.settings_sent || self.header_lock.is_some()
+            || matches!(&self.current, Some(current) if current.offset != 0) { return false; }
+        self.fatal = true;
+        self.draining = true;
+        self.state.abandon_unwritten();
+        self.current = None;
+        self.controls.clear();
+        self.control_budget = ControlBudget::new();
+        for slot in &self.slots { Self::cancel_gate(&slot.phase); }
+        self.slots.clear();
+        self.pending = None;
+        let last = self.state.begin_drain();
+        self.queue(Control::Goaway(last, code)).is_ok()
+    }
+}
+
+impl<'a> Drop for Session<'a> {
+    fn drop(&mut self) {
+        for slot in &self.slots { Self::cancel_gate(&slot.phase); }
+    }
+}
+
+#[cfg(test)]
+fn client(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0u8; frame::HEADER_BYTES + payload.len()];
+    let count = frame::encode(kind, flags, id, payload, FrameLimit::initial(), Peer::Client, &mut bytes).unwrap();
+    assert_eq!(count, bytes.len());
+    bytes
+}
+
+#[cfg(test)]
+fn take_wire(session: &mut Session<'_>) -> Option<Vec<u8>> {
+    let bytes = session.output().unwrap()?.to_vec();
+    session.wrote(bytes.len()).unwrap();
+    Some(bytes)
+}
+
+#[cfg(test)]
+fn kind(bytes: &[u8]) -> Kind { frame::raw_header(bytes).unwrap().kind() }
+
+#[cfg(test)]
+fn established(budget: &BodyBudget) -> Session<'_> {
+    established_as(Identity::new(0, 1), budget)
+}
+
+#[cfg(test)]
+pub(super) fn established_as(identity: Identity, budget: &BodyBudget) -> Session<'_> {
+    let mut session = Session::new(identity, budget, None, 0).unwrap();
+    for cut in 0..frame::PREFACE.len() { assert_eq!(session.preface(&frame::PREFACE[..cut]).unwrap(), None); }
+    assert_eq!(session.preface(frame::PREFACE).unwrap(), Some(24));
+    let settings = take_wire(&mut session).unwrap();
+    assert_eq!(settings, &[0,0,18,4,0,0,0,0,0,0,1,0,0,16,0,0,3,0,0,0,16,0,6,0,0,64,0]);
+    session.receive(&client(Kind::Settings, 0, 0, &[]), 0).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,0,4,1,0,0,0,0]);
+    session.receive(&client(Kind::Settings, ACK, 0, &[]), 0).unwrap();
+    assert!(session.output().unwrap().is_none());
+    session
+}
+
+#[cfg(test)]
+fn request_block(method: &[u8], extra: &[hpack::Header]) -> Vec<u8> {
+    let mut fields = vec![
+        hpack::Header { name: b":method".to_vec(), value: method.to_vec(), sensitive: false },
+        hpack::Header { name: b":scheme".to_vec(), value: b"http".to_vec(), sensitive: false },
+        hpack::Header { name: b":path".to_vec(), value: b"/".to_vec(), sensitive: false },
+        hpack::Header { name: b":authority".to_vec(), value: b"localhost".to_vec(), sensitive: false },
+    ];
+    for field in extra {
+        fields.push(hpack::Header { name: field.name.as_slice().to_vec(), value: field.value.as_slice().to_vec(), sensitive: field.sensitive });
+    }
+    hpack::encode(&fields).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn queue_test_work<'a>(session: &mut Session<'a>, id: u32) -> Work<'a> {
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, id, &request_block(b"GET", &[])), 0).unwrap();
+    session.take_work_at(0).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn cancel_test_work(session: &mut Session<'_>, id: u32) {
+    session.receive(&client(Kind::Reset, 0, id, &[0,0,0,8]), 1).unwrap();
+}
+
+#[cfg(test)]
+fn router() -> Router {
+    fn answer(req: &Request) -> Result<Response, crate::RequestError> {
+        let body = if req.body().is_empty() { b"hello".to_vec() } else { req.body().to_vec() };
+        Response::new(crate::Status::Ok, body).ok_or("invalid response")
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"POST", b"/", answer, &[]).unwrap();
+    builder.add_pattern(b"GET", b"/", answer, &[]).unwrap();
+    builder.build().unwrap()
+}
+
+#[cfg(test)]
+fn parsed_status(wire: &[u8]) -> Vec<u8> {
+    let decoded = FieldBlock::new().decode(wire, FrameLimit::initial(), Peer::Server).unwrap().unwrap();
+    let Payload::Headers { fragment, .. } = decoded.payload else { panic!("expected HEADERS"); };
+    let fields = hpack::Decoder::new(hpack::MAX_TABLE_BYTES).unwrap().push(fragment, true).unwrap().unwrap();
+    assert_eq!(fields[0].name, b":status");
+    fields[0].value.as_slice().to_vec()
+}
+
+#[test]
+fn preface_headers_data_router_and_partial_output_are_connected() {
+    let budget = BodyBudget::new(STREAM_BYTES * 2);
+    let mut session = established(&budget);
+    let extra = [hpack::Header { name: b"content-length".to_vec(), value: b"3".to_vec(), sensitive: false }];
+    let block = request_block(b"POST", &extra);
+    let split = block.len() / 2;
+    session.receive(&client(Kind::Headers, 0, 1, &block[..split]), 0).unwrap();
+    session.receive(&client(Kind::Continuation, END_HEADERS, 1, &block[split..]), 0).unwrap();
+    assert!(!session.has_work());
+    session.receive(&client(Kind::Data, END_STREAM, 1, b"abc"), 0).unwrap();
+    assert!(session.has_work());
+    assert_eq!(budget.left(), STREAM_BYTES);
+    let work = session.take_work().unwrap();
+    assert!(!session.has_work());
+    session.complete(work.run(&router())).unwrap();
+
+    let update = session.output().unwrap().unwrap().to_vec();
+    assert_eq!(update, &[0,0,4,8,0,0,0,0,0,0,0,0,3]);
+    assert_eq!(session.state.receive_available(), 65532);
+    session.wrote(1).unwrap();
+    assert_eq!(session.state.receive_available(), 65532);
+    assert_eq!(session.output().unwrap().unwrap(), &update[1..]);
+    session.wrote(update.len() - 1).unwrap();
+    assert_eq!(session.state.receive_available(), 65535);
+
+    let header = take_wire(&mut session).unwrap();
+    assert_eq!(parsed_status(&header), b"200");
+    let data = take_wire(&mut session).unwrap();
+    assert_eq!(data, &[0,0,3,0,1,0,0,0,1,97,98,99]);
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), 2 * STREAM_BYTES);
+}
+
+#[test]
+fn stalled_stream_does_not_prevent_other_stream_data() {
+    let budget = BodyBudget::new(STREAM_BYTES * 2);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Settings, 0, 0, &[0,4,0,0,0,0]), 0).unwrap();
+    assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::Settings);
+    let block = request_block(b"GET", &[]);
+    for id in [1,3] {
+        session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, id, &block), 0).unwrap();
+        let work = session.take_work().unwrap();
+        session.complete(work.run(&router())).unwrap();
+    }
+    let a = take_wire(&mut session).unwrap();
+    let b = take_wire(&mut session).unwrap();
+    assert_eq!(kind(&a), Kind::Headers);
+    assert_eq!(kind(&b), Kind::Headers);
+    assert!(session.output().unwrap().is_none());
+    session.receive(&client(Kind::WindowUpdate, 0, 3, &[0,0,0,5]), 0).unwrap();
+    let data = take_wire(&mut session).unwrap();
+    assert_eq!(data, &[0,0,5,0,1,0,0,0,3,104,101,108,108,111]);
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+    session.receive(&client(Kind::WindowUpdate, 0, 1, &[0,0,0,5]), 0).unwrap();
+    let data = take_wire(&mut session).unwrap();
+    assert_eq!(data, &[0,0,5,0,1,0,0,0,1,104,101,108,108,111]);
+    assert_eq!(budget.left(), 2 * STREAM_BYTES);
+}
+
+#[test]
+fn unstarted_data_is_not_reused_after_setting_reduction() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router())).unwrap();
+    assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::Headers);
+    let selected = session.output().unwrap().unwrap().to_vec();
+    assert_eq!(kind(&selected), Kind::Data);
+    session.receive(&client(Kind::Settings, 0, 0, &[0,4,0,0,0,0]), 0).unwrap();
+    let ack = take_wire(&mut session).unwrap();
+    assert_eq!(kind(&ack), Kind::Settings);
+    assert!(session.output().unwrap().is_none());
+    session.receive(&client(Kind::WindowUpdate, 0, 1, &[0,0,0,2]), 0).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,2,0,0,0,0,0,1,104,101]);
+    session.receive(&client(Kind::WindowUpdate, 0, 1, &[0,0,0,3]), 0).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,3,0,1,0,0,0,1,108,108,111]);
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn reset_after_partial_header_finishes_cursor_but_never_sends_body() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router())).unwrap();
+    let header = session.output().unwrap().unwrap().to_vec();
+    session.wrote(1).unwrap();
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    assert_eq!(session.output().unwrap().unwrap(), &header[1..]);
+    session.wrote(header.len() - 1).unwrap();
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn cancelled_callback_retains_global_budget_until_completion_drops() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let block = request_block(b"GET", &[]);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 1, &block), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    assert_eq!(budget.left(), 0);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 3, &block), 0).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,3,0,0,0,7]);
+    session.complete(work.run(&router())).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+    assert!(session.output().unwrap().is_none());
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 5, &block), 0).unwrap();
+    assert!(session.has_work());
+}
+
+#[test]
+fn expect_is_answered_without_body_and_then_stream_cancelled() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let extra = [
+        hpack::Header { name: b"content-length".to_vec(), value: b"65536".to_vec(), sensitive: false },
+        hpack::Header { name: b"expect".to_vec(), value: b"100-continue".to_vec(), sensitive: false },
+    ];
+    session.receive(&client(Kind::Headers, END_HEADERS, 1, &request_block(b"POST", &extra)), 0).unwrap();
+    assert!(!session.has_work());
+    let response = take_wire(&mut session).unwrap();
+    assert_eq!(parsed_status(&response), b"417");
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,1,0,0,0,0]);
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn goaway_last_dispatched_and_new_headers_are_not_routed() {
+    let budget = BodyBudget::new(2 * STREAM_BYTES);
+    let mut session = established(&budget);
+    let block = request_block(b"GET", &[]);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &block), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &block), 0).unwrap();
+    session.begin_drain().unwrap();
+    assert!(!session.has_work());
+    let goaway = take_wire(&mut session).unwrap();
+    assert_eq!(goaway, &[0,0,8,7,0,0,0,0,0,0,0,0,1,0,0,0,0]);
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,3,0,0,0,7]);
+    session.complete(work.run(&router())).unwrap();
+    assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::Headers);
+    assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::Data);
+    assert!(session.drained());
+}
+
+#[test]
+fn malformed_header_sequence_and_oversize_are_connection_bounded() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let block = request_block(b"GET", &[]);
+    session.receive(&client(Kind::Headers, 0, 1, &block[..1]), 0).unwrap();
+    assert_eq!(session.receive(&client(Kind::Ping, 0, 0, b"12345678"), 0), Err(Fatal(PROTOCOL)));
+    assert!(session.fail(PROTOCOL));
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,8,7,0,0,0,0,0,0,0,0,0,0,0,0,1]);
+    assert!(session.drained());
+    let session2 = established(&budget);
+    assert_eq!(session2.frame_length(&[0,64,1,0,0,0,0,0,1]), Err(Fatal(FRAME_SIZE)));
+}
+
+#[test]
+fn foreign_and_replaced_session_completions_never_publish() {
+    let budget = BodyBudget::new(3 * STREAM_BYTES);
+    let mut a = established_as(Identity::new(0, 1), &budget);
+    let mut b = established_as(Identity::new(1, 1), &budget);
+    let block = request_block(b"GET", &[]);
+    for session in [&mut a, &mut b] {
+        session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &block), 0).unwrap();
+    }
+    let foreign = a.take_work().unwrap().run(&router());
+    let own = b.take_work().unwrap().run(&router());
+    assert_eq!(budget.left(), STREAM_BYTES);
+    b.complete(foreign).unwrap();
+    assert_eq!(budget.left(), 2 * STREAM_BYTES);
+    assert!(b.output().unwrap().is_none());
+    b.complete(own).unwrap();
+    assert_eq!(kind(&take_wire(&mut b).unwrap()), Kind::Headers);
+    assert_eq!(kind(&take_wire(&mut b).unwrap()), Kind::Data);
+    assert_eq!(budget.left(), 3 * STREAM_BYTES);
+
+    let mut old = established_as(Identity::new(2, 1), &budget);
+    old.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &block), 0).unwrap();
+    let stale = old.take_work().unwrap().run(&router());
+    drop(old);
+    let mut replacement = established_as(Identity::new(2, 2), &budget);
+    replacement.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &block), 0).unwrap();
+    let own = replacement.take_work().unwrap().run(&router());
+    replacement.complete(stale).unwrap();
+    assert_eq!(budget.left(), 2 * STREAM_BYTES);
+    assert!(replacement.output().unwrap().is_none());
+    replacement.complete(own).unwrap();
+    take_wire(&mut replacement).unwrap();
+    take_wire(&mut replacement).unwrap();
+    assert_eq!(budget.left(), 3 * STREAM_BYTES);
+}
+
+#[test]
+fn zero_peer_hpack_table_is_updated_at_every_response_block_start() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Settings, 0, 0, &[0,1,0,0,0,0]), 0).unwrap();
+    assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::Settings);
+    let mut independent = hpack::Decoder::new(0).unwrap();
+    let block = request_block(b"GET", &[]);
+    for id in [1,3] {
+        session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, id, &block), 0).unwrap();
+        let work = session.take_work().unwrap();
+        session.complete(work.run(&router())).unwrap();
+        let wire = take_wire(&mut session).unwrap();
+        assert_eq!(wire[frame::HEADER_BYTES], 0x20);
+        let decoded = FieldBlock::new().decode(&wire, FrameLimit::initial(), Peer::Server).unwrap().unwrap();
+        let Payload::Headers { fragment, .. } = decoded.payload else { panic!("HEADERS"); };
+        let fields = independent.push(fragment, true).unwrap().unwrap();
+        assert_eq!(fields[0].name, b":status");
+        assert_eq!(fields[0].value, b"200");
+        take_wire(&mut session).unwrap();
+    }
+}
+
+#[test]
+fn early_response_is_included_in_goaway_before_or_after_first_write() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let extra = [hpack::Header { name: b"expect".to_vec(), value: b"100-continue".to_vec(), sensitive: false }];
+    let block = request_block(b"POST", &extra);
+    let mut a = established(&budget);
+    a.receive(&client(Kind::Headers, END_HEADERS, 5, &block), 0).unwrap();
+    a.begin_drain().unwrap();
+    assert_eq!(take_wire(&mut a).unwrap(), &[0,0,8,7,0,0,0,0,0,0,0,0,5,0,0,0,0]);
+    assert_eq!(parsed_status(&take_wire(&mut a).unwrap()), b"417");
+    take_wire(&mut a).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+
+    let mut b = established(&budget);
+    b.receive(&client(Kind::Headers, END_HEADERS, 5, &block), 0).unwrap();
+    let response = b.output().unwrap().unwrap().to_vec();
+    b.wrote(1).unwrap();
+    b.begin_drain().unwrap();
+    assert_eq!(b.output().unwrap().unwrap(), &response[1..]);
+    b.wrote(response.len() - 1).unwrap();
+    assert_eq!(take_wire(&mut b).unwrap(), &[0,0,8,7,0,0,0,0,0,0,0,0,5,0,0,0,0]);
+}
+
+#[test]
+fn zero_credit_data_abuse_is_rate_bounded() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS, 1, &request_block(b"POST", &[])), 0).unwrap();
+    let empty = client(Kind::Data, 0, 1, &[]);
+    let mut rejected = false;
+    for _ in 0..65 {
+        if let Err(error) = session.receive(&empty, 0) {
+            assert_eq!(error, Fatal(ENHANCE));
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected);
+    assert_eq!(session.state.receive_available(), 65535);
+}
+
+#[test]
+fn refused_stream_still_updates_hpack_context_for_later_admitted_stream() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let block = request_block(b"GET", &[]);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 1, &block), 0).unwrap();
+    let mut indexed = block.as_slice().to_vec();
+    indexed.extend_from_slice(&[0x40,1,b'x',1,b'y']);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 3, &indexed), 0).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,3,0,0,0,7]);
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    let mut reference = block.as_slice().to_vec();
+    reference.push(0xbe); // dynamic index 62, inserted by the refused block.
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 5, &reference), 0).unwrap();
+    let work = session.take_work().unwrap();
+    assert_eq!(work.request.header_values(b"x"), vec![b"y".as_slice()]);
+    assert_eq!(work.id, 5);
+}
+
+#[test]
+fn padded_data_stores_only_content_but_credits_full_wire_length() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let extra = [hpack::Header { name: b"content-length".to_vec(), value: b"3".to_vec(), sensitive: false }];
+    session.receive(&client(Kind::Headers, END_HEADERS, 1, &request_block(b"POST", &extra)), 0).unwrap();
+    session.receive(&client(Kind::Data, 8, 1, &[2,97,98,99,0,0]), 0).unwrap();
+    assert_eq!(session.state.receive_available(), 65529);
+    assert_eq!(session.state.stream_receive_available(1), Some(65529));
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,8,0,0,0,0,0,0,0,0,6]);
+    assert_eq!(session.state.receive_available(), 65535);
+    assert_eq!(session.state.stream_receive_available(1), Some(65529));
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,8,0,0,0,0,1,0,0,0,6]);
+    assert_eq!(session.state.stream_receive_available(1), Some(65535));
+    session.receive(&client(Kind::Data, END_STREAM, 1, &[]), 0).unwrap();
+    let work = session.take_work().unwrap();
+    assert_eq!(work.request.body(), b"abc");
+}
+
+#[test]
+fn pending_abort_consumes_continuation_without_second_reset() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let block = request_block(b"GET", &[]);
+    session.receive(&client(Kind::Headers, END_STREAM, 1, &block[..1]), 0).unwrap();
+    assert_eq!(budget.left(), 0);
+    session.begin_drain().unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+    session.receive(&client(Kind::Continuation, END_HEADERS, 1, &block[1..]), 0).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,8,7,0,0,0,0,0,0,0,0,0,0,0,0,0]);
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,1,0,0,0,7]);
+    assert!(session.output().unwrap().is_none());
+    assert!(session.drained());
+}
+
+#[test]
+fn started_data_reset_finishes_cursor_without_refund() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router())).unwrap();
+    take_wire(&mut session).unwrap();
+    let data = session.output().unwrap().unwrap().to_vec();
+    session.wrote(1).unwrap();
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    assert_eq!(session.output().unwrap().unwrap(), &data[1..]);
+    session.wrote(data.len() - 1).unwrap();
+    assert_eq!(session.state.send_available(), 65530);
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn unsupported_producer_is_discarded_on_worker_before_completion() {
+    fn producer(_: &Request) -> Result<Response, crate::RequestError> {
+        Ok(Response::stream(|_| panic!("must not invoke stream producer")))
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"GET", b"/", producer, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let completion = session.take_work().unwrap().run(&router);
+    assert!(matches!(&completion.result, WorkResult::Status(b"501")));
+    session.complete(completion).unwrap();
+    assert_eq!(parsed_status(&take_wire(&mut session).unwrap()), b"501");
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn queued_work_cancelled_or_expired_before_callback_never_invokes_handler() {
+    fn forbidden(_: &Request) -> Result<Response, crate::RequestError> { panic!("cancelled callback invoked") }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"GET", b"/", forbidden, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work_at(0).unwrap();
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 1).unwrap();
+    let completion = work.run_at(&router, 2, Instant::now());
+    assert!(matches!(&completion.result, WorkResult::Cancelled));
+    session.complete_at(completion, 2).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &request_block(b"GET", &[])), 3).unwrap();
+    let work = session.take_work_at(3).unwrap();
+    let completion = work.run_at(&router, 30003, Instant::now());
+    assert!(matches!(&completion.result, WorkResult::Cancelled));
+    session.complete_at(completion, 30003).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn absolute_stream_deadline_does_not_extend_on_data_progress() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS, 1, &request_block(b"POST", &[])), 1).unwrap();
+    session.receive(&client(Kind::Data, 0, 1, b"x"), 4999).unwrap();
+    session.expire(5000).unwrap();
+    assert_eq!(budget.left(), 0);
+    session.expire(5001).unwrap();
+    assert_eq!(budget.left(), STREAM_BYTES);
+    let mut saw_reset = false;
+    while let Some(wire) = take_wire(&mut session) {
+        if kind(&wire) == Kind::Reset { saw_reset = true; break; }
+    }
+    assert!(saw_reset);
+}
+
+#[test]
+fn response_trailers_follow_body_and_are_not_flow_controlled() {
+    fn answer(req: &Request) -> Result<Response, crate::RequestError> {
+        let context = req.http2_context().unwrap();
+        assert!(!context.is_cancelled());
+        assert!(context.deadline() > Instant::now());
+        let mut response = Response::new(crate::Status::Ok, req.body().to_vec()).unwrap();
+        response.add_http2_trailer(req, b"grpc-status", b"0")?;
+        assert!(response.add_http2_trailer(req, b"Content-Type", b"x").is_err());
+        assert!(response.add_http2_trailer(req, b"content-length", b"0").is_err());
+        assert!(response.add_http2_trailer(req, b"x-bad", b"a\nb").is_err());
+        assert!(response.add_http2_trailer(req, b"x-large", &[b'x'; 4096]).is_err());
+        assert!(response.add_http2_trailer(req, b"location", b"/path").is_err());
+        let mut bounded = Response::no_content();
+        assert!(bounded.add_http2_trailer(req, b"x", b"y").is_err());
+        let mut bounded = Response::new(crate::Status::Ok, Vec::new()).unwrap();
+        for _ in 0..16 { assert!(bounded.add_http2_trailer(req, b"x", b"v").is_ok()); }
+        assert!(bounded.add_http2_trailer(req, b"x", b"v").is_err());
+        let mut bytes = Response::new(crate::Status::Ok, Vec::new()).unwrap();
+        assert!(bytes.add_http2_trailer(req, b"x", &[b'y'; 4063]).is_ok());
+        assert!(bytes.add_http2_trailer(req, b"x", b"v").is_err());
+        assert!(Response::no_content().add_http2_trailer(req, b"x", b"y").is_err());
+        Ok(response)
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"POST", b"/", answer, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES * 2);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Settings, 0, 0, &[0,4,0,0,0,0]), 0).unwrap();
+    take_wire(&mut session).unwrap();
+    let block = request_block(b"POST", &[]);
+    session.receive(&client(Kind::Headers, END_HEADERS, 1, &block), 0).unwrap();
+    session.receive(&client(Kind::Data, END_STREAM, 1, b"abc"), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router)).unwrap();
+    // Connection credit precedes the response. Stream one cannot send DATA.
+    assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::WindowUpdate);
+    let head = take_wire(&mut session).unwrap();
+    assert_eq!(kind(&head), Kind::Headers);
+    assert_eq!(head[4], END_HEADERS);
+    assert!(session.output().unwrap().is_none());
+
+    // A trailers-only (no DATA) response can use another stream despite the
+    // earlier stream's zero send window, and trailers are not flow controlled.
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &block), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router)).unwrap();
+    let second_head = take_wire(&mut session).unwrap();
+    assert_eq!(kind(&second_head), Kind::Headers);
+    assert_eq!(second_head[4], END_HEADERS);
+    let second_end = take_wire(&mut session).unwrap();
+    assert_eq!(kind(&second_end), Kind::Headers);
+    assert_eq!(second_end[4], END_HEADERS | END_STREAM);
+    let fields = hpack::Decoder::new(hpack::MAX_TABLE_BYTES).unwrap().push(&second_end[9..], true).unwrap().unwrap();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].name, b"grpc-status");
+    assert_eq!(fields[0].value, b"0");
+
+    session.receive(&client(Kind::WindowUpdate, 0, 1, &[0,0,0,3]), 0).unwrap();
+    let data = take_wire(&mut session).unwrap();
+    assert_eq!(kind(&data), Kind::Data);
+    assert_eq!(data[4], 0);
+    assert_eq!(&data[9..], b"abc");
+    let end = take_wire(&mut session).unwrap();
+    assert_eq!(end[4], END_HEADERS | END_STREAM);
+    assert_eq!(&end[9..], &second_end[9..]);
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES * 2);
+}
+
+#[test]
+fn reset_after_trailing_header_start_finishes_selected_wire_only() {
+    fn answer(req: &Request) -> Result<Response, crate::RequestError> {
+        let mut response = Response::new(crate::Status::Ok, b"x".to_vec()).unwrap();
+        response.add_http2_trailer(req, b"x-result", b"ok")?;
+        Ok(response)
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"GET", b"/", answer, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router)).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap()[4], END_HEADERS);
+    assert_eq!(take_wire(&mut session).unwrap()[4], 0);
+    let end = session.output().unwrap().unwrap().to_vec();
+    assert_eq!(end[4], END_HEADERS | END_STREAM);
+    session.wrote(1).unwrap();
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    assert_eq!(session.output().unwrap().unwrap(), &end[1..]);
+    session.wrote(end.len() - 1).unwrap();
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+
+    // The selected but not yet started trailing block may be discarded.
+    // No bytes for that reset stream can be published afterwards.
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router)).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap()[4], END_HEADERS);
+    assert_eq!(take_wire(&mut session).unwrap()[4], 0);
+    assert_eq!(session.output().unwrap().unwrap()[4], END_HEADERS | END_STREAM);
+    session.receive(&client(Kind::Reset, 0, 3, &[0,0,0,8]), 0).unwrap();
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn context_observes_cancellation_and_deadline_without_owning_socket() {
+    let gate = Arc::new(Mutex::new(TaskGate::Started));
+    let now = Instant::now();
+    let context = Http2Context { gate: gate.clone(), deadline: now.checked_add(Duration::from_secs(30)).unwrap(), admitted_at: now, header_bytes: 0 };
+    assert!(!context.is_cancelled());
+    *gate.lock().unwrap() = TaskGate::Cancelled;
+    assert!(context.is_cancelled());
+    let deadline = Http2Context { gate: Arc::new(Mutex::new(TaskGate::Started)), deadline: now, admitted_at: now, header_bytes: 0 };
+    assert!(deadline.is_cancelled());
+}
+
+#[test]
+fn observed_clock_failure_latches_and_blocks_even_an_on_time_completion() {
+    fn answer(req: &Request) -> Result<Response, crate::RequestError> {
+        let context = req.http2_context().unwrap();
+        assert!(!context.is_cancelled());
+        assert!(context.cancelled_at(None));
+        // A subsequent successful clock read before the deadline cannot revive.
+        assert!(context.cancelled_at(Some(Instant::now())));
+        Ok(Response::new(crate::Status::Ok, b"must not publish".to_vec()).unwrap())
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"GET", b"/", answer, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    let completion = work.run(&router);
+    assert!(matches!(&completion.result, WorkResult::Draft(_)));
+    session.complete_at(completion, 1).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,1,0,0,0,8]);
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+}

@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "publish_example",
+    root = "publish_example.rt",
+    srcs = ["publish_example.rt"],
+    deps = ["@fang//:fang", "@fang_nats//:fang_nats", "@rattle//library/std"],
+)

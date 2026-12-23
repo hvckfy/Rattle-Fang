@@ -1,0 +1,182 @@
+use crate::protocol::trim_ows;
+use crate::RequestError;
+use std::net::IpAddr;
+
+const NETWORK_LIMIT: usize = 64;
+const INVALID_NETWORK: RequestError = "invalid trusted proxy";
+
+/// One address or CIDR network. The prefix is never zero.
+struct Network {
+    address: IpAddr,
+    prefix: u32,
+}
+
+impl Network {
+    fn parse(text: &[u8]) -> Option<Self> {
+        let slash = text.iter().position(|b| *b == b'/');
+        let address = address(&text[..slash.unwrap_or(text.len())])?;
+        // A mapped address would never match, because peers are compared in their IPv4 form.
+        if address.to_canonical() != address { return None; }
+        let width = if address.is_ipv4() { 32 } else { 128 };
+        let prefix = match slash {
+            Some(at) => prefix_length(&text[at + 1..])?,
+            None => width,
+        };
+        if prefix == 0 || prefix > width { return None; }
+        let has_host_bits = prefix < width && match address {
+            IpAddr::V4(ip) => ip.to_bits() << prefix != 0,
+            IpAddr::V6(ip) => ip.to_bits() << prefix != 0,
+        };
+        if has_host_bits { None } else { Some(Self { address, prefix }) }
+    }
+
+    fn contains(&self, address: IpAddr) -> bool {
+        match (self.address, address) {
+            (IpAddr::V4(network), IpAddr::V4(ip)) => (network.to_bits() ^ ip.to_bits()) >> (32 - self.prefix) == 0,
+            (IpAddr::V6(network), IpAddr::V6(ip)) => (network.to_bits() ^ ip.to_bits()) >> (128 - self.prefix) == 0,
+            _ => false,
+        }
+    }
+}
+
+fn address(text: &[u8]) -> Option<IpAddr> {
+    std::str::from_utf8(text).ok()?.parse::<IpAddr>().ok()
+}
+
+fn prefix_length(digits: &[u8]) -> Option<u32> {
+    if digits.is_empty() || digits.len() > 3 || digits[0] == b'0' { return None; }
+    let mut length = 0;
+    for &digit in digits {
+        if !digit.is_ascii_digit() { return None; }
+        length = length * 10 + u32::from(digit - b'0');
+    }
+    Some(length)
+}
+
+/// The reverse proxies whose `X-Forwarded-For` field a compiled router believes.
+///
+/// `TrustedProxies::new()` trusts nobody. List only proxies that append the address of their own
+/// peer to the field: a trusted proxy that forwards the client's field unchanged lets the client
+/// choose its address.
+pub struct TrustedProxies {
+    networks: Vec<Network>,
+}
+
+impl TrustedProxies {
+    /// Start without a trusted proxy.
+    pub fn new() -> Self { Self { networks: Vec::new() } }
+
+    /// Trust one IPv4 or IPv6 address, or every address of one CIDR network such as `10.0.0.0/8`.
+    ///
+    /// Fails for a zero prefix, for address bits after the prefix, for an IPv4 address in its
+    /// IPv6-mapped form, and beyond 64 entries.
+    pub fn trust(mut self, network: &[u8]) -> Result<Self, RequestError> {
+        if self.networks.len() == NETWORK_LIMIT { return Err(INVALID_NETWORK); }
+        self.networks.push(Network::parse(network).ok_or(INVALID_NETWORK)?);
+        Ok(self)
+    }
+
+    fn contains(&self, address: IpAddr) -> bool {
+        self.networks.iter().any(|network| network.contains(address))
+    }
+
+    /// Walk from the peer towards the client and stop at the first address that is not a trusted
+    /// proxy. Whatever stands before it is that host's own claim and is not read.
+    pub(crate) fn client_ip(&self, peer: IpAddr, fields: &[&[u8]]) -> Option<IpAddr> {
+        let mut nearest = peer.to_canonical();
+        if !self.contains(nearest) { return Some(nearest); }
+        let mut entries = Vec::new();
+        for field in fields {
+            for entry in field.split(|b| *b == b',') { entries.push(entry); }
+        }
+        while let Some(entry) = entries.pop() {
+            nearest = address(trim_ows(entry))?.to_canonical();
+            if !self.contains(nearest) { break; }
+        }
+        Some(nearest)
+    }
+}
+
+#[cfg(test)]
+fn policy(networks: &[&[u8]]) -> TrustedProxies {
+    let mut policy = TrustedProxies::new();
+    for network in networks { policy = policy.trust(network).unwrap(); }
+    policy
+}
+
+#[test]
+fn networks_match_whole_prefixes() {
+    let cases: &[(&[u8], &[u8], bool)] = &[
+        (b"10.1.2.3", b"10.1.2.3", true),
+        (b"10.1.2.3", b"10.1.2.2", false),
+        (b"10.1.2.3/32", b"10.1.2.3", true),
+        (b"10.0.0.0/8", b"10.255.255.255", true),
+        (b"10.0.0.0/8", b"11.0.0.0", false),
+        (b"172.16.0.0/12", b"172.31.255.255", true),
+        (b"172.16.0.0/12", b"172.32.0.0", false),
+        (b"128.0.0.0/1", b"255.255.255.255", true),
+        (b"128.0.0.0/1", b"127.255.255.255", false),
+        (b"2001:db8::1", b"2001:db8::1", true),
+        (b"2001:db8::1", b"2001:db8::2", false),
+        (b"2001:db8::/32", b"2001:db8:ffff::", true),
+        (b"2001:db8::/32", b"2001:db9::", false),
+        (b"8000::/1", b"ffff::1", true),
+        (b"8000::/1", b"7fff::1", false),
+        (b"128.0.0.0/1", b"8000::", false),
+        (b"8000::/1", b"128.0.0.1", false),
+    ];
+    for &(network, ip, expected) in cases {
+        assert_eq!(policy(&[network]).contains(address(ip).unwrap()), expected);
+    }
+    assert!(!TrustedProxies::new().contains(address(b"127.0.0.1").unwrap()));
+}
+
+#[test]
+fn invalid_networks_are_rejected() {
+    let invalid: &[&[u8]] = &[b"", b"/", b"/8", b"localhost", b"10.0.0.0/", b"0.0.0.0/0", b"::/0", b"10.0.0.0/33",
+        b"2001:db8::/129", b"10.0.0.0/08", b"10.0.0.0/+8", b"10.0.0.0/8 ", b"10.0.0.0/8/8", b"10.0.0.0/1000",
+        b"10.0.0.1/8", b"2001:db8::1/32", b" 10.0.0.1", b"10.0.0.1:80", b"010.0.0.1", b"[2001:db8::1]",
+        b"::ffff:10.0.0.1", b"::ffff:10.0.0.0/104", b"\xff"];
+    for &network in invalid { assert!(TrustedProxies::new().trust(network).is_err()); }
+    let mut full = TrustedProxies::new();
+    for _ in 0..NETWORK_LIMIT { full = full.trust(b"10.0.0.1").unwrap(); }
+    assert!(full.trust(b"10.0.0.1").is_err());
+}
+
+#[test]
+fn client_is_the_nearest_untrusted_hop() {
+    let policy = policy(&[b"10.0.0.0/8", b"2001:db8::1"]);
+    let cases: &[(&[u8], &[&[u8]], Option<&[u8]>)] = &[
+        // An untrusted peer is the client, whatever it sends.
+        (b"192.0.2.1", &[], Some(b"192.0.2.1")),
+        (b"192.0.2.1", &[b"203.0.113.7"], Some(b"192.0.2.1")),
+        (b"192.0.2.1", &[b"bad"], Some(b"192.0.2.1")),
+        (b"10.0.0.1", &[], Some(b"10.0.0.1")),
+        (b"10.0.0.1", &[b"203.0.113.7"], Some(b"203.0.113.7")),
+        (b"2001:db8::1", &[b"2001:db8::7"], Some(b"2001:db8::7")),
+        // Entries before the first untrusted hop are not read.
+        (b"10.0.0.1", &[b"198.51.100.1, 203.0.113.7"], Some(b"203.0.113.7")),
+        (b"10.0.0.1", &[b"bad, , 203.0.113.7"], Some(b"203.0.113.7")),
+        (b"10.0.0.1", &[b"10.9.9.9, 203.0.113.7,\t10.0.0.2 , 10.0.0.3"], Some(b"203.0.113.7")),
+        // Repeated fields continue one list.
+        (b"10.0.0.1", &[b"198.51.100.1", b"203.0.113.7, 10.0.0.2"], Some(b"203.0.113.7")),
+        (b"10.0.0.1", &[b"203.0.113.7", b"10.0.0.2"], Some(b"203.0.113.7")),
+        (b"10.0.0.1", &[b"10.0.0.3, 10.0.0.2"], Some(b"10.0.0.3")),
+        // A trusted proxy that names no address leaves the client unknown.
+        (b"10.0.0.1", &[b""], None),
+        (b"10.0.0.1", &[b"203.0.113.7,"], None),
+        (b"10.0.0.1", &[b"203.0.113.7", b""], None),
+        (b"10.0.0.1", &[b"unknown"], None),
+        (b"10.0.0.1", &[b"203.0.113.7:4711"], None),
+        (b"10.0.0.1", &[b"[2001:db8::7]"], None),
+        (b"10.0.0.1", &[b"203.0.113.7, bad, 10.0.0.2"], None),
+        (b"10.0.0.1", &[b"203.0.113.\xff"], None),
+        // Dual-stack listeners report IPv4 peers in their mapped form.
+        (b"::ffff:192.0.2.1", &[b"203.0.113.7"], Some(b"192.0.2.1")),
+        (b"::ffff:10.0.0.1", &[b"::ffff:203.0.113.7, ::ffff:10.0.0.2"], Some(b"203.0.113.7")),
+    ];
+    for &(peer, fields, expected) in cases {
+        let expected = expected.map(|ip| address(ip).unwrap());
+        assert_eq!(policy.client_ip(address(peer).unwrap(), fields), expected);
+    }
+}

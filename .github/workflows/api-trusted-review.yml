@@ -1,0 +1,54 @@
+name: Trusted API inventory
+
+# GitHub blocks pull_request_target by default for affected public repositories.
+# This workflow runs reviewed default-branch code, never candidate scripts.
+on:
+  workflow_run:
+    workflows: [Public API inventory]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open PR number
+        required: true
+        type: string
+      base:
+        description: Exact current master commit (40 lowercase hex)
+        required: true
+        type: string
+      head:
+        description: Exact current PR head commit (40 lowercase hex)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  trusted-base-review:
+    # Non-PR candidate runs (push/manual) are not trust evidence.
+    if: github.repository == 'hvckfy/Rattle-Fang' && github.ref == 'refs/heads/master' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify default-branch provenance and compare exact inert PR blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I tools/api/trusted_review.py --repository "$GITHUB_WORKSPACE" \
+            --output "$RUNNER_TEMP/api-trusted"
+      - name: Retain trusted exact-revision review report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: api-trusted-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/api-trusted
+          if-no-files-found: warn
+          retention-days: 30

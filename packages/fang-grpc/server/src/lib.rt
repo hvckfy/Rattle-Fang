@@ -1,0 +1,223 @@
+#![dialect(Rust)]
+
+//! Optional standalone, buffered unary gRPC routing on Fang's cleartext H2
+//! listener. No gRPC dependency enters the ordinary HTTP framework.
+use fang::{ApplicationError, Http2Context, Request, RequestValues, Response, Router, RouterBuilder};
+use fang_grpc::{
+    decode_unary, encode_unary, is_protobuf_content_type, timeout_ns, valid_method_path,
+    custom_metadata_name, Metadata, MetadataEntry, Status, StatusTrailers, ACCEPT_ENCODING,
+    MAX_HEADER_BYTES,
+};
+use std::str;
+use std::time::{Duration, Instant};
+
+pub const MAX_METHODS: usize = 64;
+const SERVER_CAP_NS: u64 = 30_000_000_000;
+
+/// The transport owns its cancellation signal and publication cutoff. A
+/// shorter RPC deadline is local to this call so it can still return status 4.
+pub struct Call<'a> {
+    transport: &'a Http2Context,
+    deadline: Instant,
+    metadata: Metadata,
+}
+
+impl Call<'_> {
+    pub fn deadline(&self) -> Instant { self.deadline }
+    pub fn metadata(&self) -> &[MetadataEntry] { self.metadata.entries() }
+
+    /// Synchronous callbacks must cooperate; no forced interruption.
+    pub fn is_cancelled(&self) -> bool { self.check().is_err() }
+
+    fn check(&self) -> Result<(), Status> {
+        let now = Instant::try_now().map_err(|_| Status::Internal)?;
+        if now >= self.deadline { return Err(Status::DeadlineExceeded); }
+        if self.transport.is_cancelled() { return Err(Status::Cancelled); }
+        Ok(())
+    }
+}
+
+/// Status-only errors by default. Explicit public messages are bounded and
+/// pre-encoded; Internal and Unknown stay redacted.
+pub struct CallError {
+    trailers: StatusTrailers,
+}
+
+impl CallError {
+    pub fn new(status: Status) -> Self {
+        let status = if status == Status::Ok { Status::Internal } else { status };
+        Self { trailers: StatusTrailers::new(status) }
+    }
+
+    pub fn with_public_message(status: Status, message: &str) -> Result<Self, Status> {
+        let status = if status == Status::Ok { Status::Internal } else { status };
+        Ok(Self { trailers: StatusTrailers::with_public_message(status, message)? })
+    }
+}
+
+impl From<Status> for CallError {
+    fn from(status: Status) -> Self { Self::new(status) }
+}
+
+type Callback = Box<dyn Fn(&Call<'_>, &[u8]) -> Result<Vec<u8>, CallError> + Send + Sync + 'static>;
+
+struct Method {
+    path: String,
+    handler: Callback,
+}
+
+/// Registers only exact protobuf IDL paths. Build creates a dedicated router
+/// with a single POST wildcard; no ordinary application route can be shadowed.
+pub struct GrpcRouter {
+    methods: Vec<Method>,
+}
+
+impl GrpcRouter {
+    pub fn new() -> Self { Self { methods: Vec::new() } }
+
+    pub fn add_unary<F>(&mut self, path: &str, handler: F) -> Result<(), Status>
+    where F: Fn(&Call<'_>, &[u8]) -> Result<Vec<u8>, CallError> + Send + Sync + 'static {
+        if !valid_method_path(path) || self.methods.iter().any(|entry| entry.path == path) {
+            return Err(Status::InvalidArgument);
+        }
+        if self.methods.len() >= MAX_METHODS { return Err(Status::ResourceExhausted); }
+        self.methods.push(Method { path: path.to_string(), handler: Box::new(handler) });
+        Ok(())
+    }
+
+    /// Run this dedicated router on Http2Server, not on ordinary HTTP/1.
+    /// Registration consumes the method table and makes no fallback calls to
+    /// ordinary HTTP handlers.
+    pub fn build(self) -> Result<Router, Status> {
+        let methods = self.methods;
+        let mut builder = RouterBuilder::new(&[]);
+        builder.add_pattern_with_context(b"POST", b"/*rpc",
+            move |request: &Request, _: &mut RequestValues| dispatch(&methods, request), &[])
+            .map_err(|_| Status::Internal)?;
+        builder.build().map_err(|_| Status::Internal)
+    }
+}
+
+fn one_text<'a>(request: &'a Request, name: &[u8]) -> Result<Option<&'a str>, Status> {
+    let values = request.header_values(name);
+    if values.len() > 1 { return Err(Status::InvalidArgument); }
+    match values.as_slice() {
+        [] => Ok(None),
+        [value] => Ok(Some(str::from_utf8(value).map_err(|_| Status::InvalidArgument)?)),
+        _ => Err(Status::InvalidArgument),
+    }
+}
+
+fn metadata(request: &Request, transport: &Http2Context) -> Result<Metadata, Status> {
+    // The full decoded initial list is charged before the transport normalizes
+    // Host and combines Cookie fields. Do not rely on the mapped list alone.
+    let total = transport.initial_header_bytes();
+    if total > MAX_HEADER_BYTES { return Err(Status::ResourceExhausted); }
+    let headers = request.http2_headers().ok_or(Status::Internal)?;
+    let mut custom = 0usize;
+    for (name, value) in headers {
+        let text = str::from_utf8(name).map_err(|_| Status::Internal)?;
+        if custom_metadata_name(text) {
+            custom = custom.checked_add(name.len()).and_then(|n| n.checked_add(value.len()))
+                .and_then(|n| n.checked_add(32)).ok_or(Status::ResourceExhausted)?;
+        }
+    }
+    // Normalization of split cookies can only lower this custom charge, and
+    // synthetic Host is excluded. Treat any inconsistency as internal.
+    if custom > total { return Err(Status::Internal); }
+    let mut result = Metadata::new(MAX_HEADER_BYTES - (total - custom));
+    for (name, value) in headers {
+        let text = str::from_utf8(name).map_err(|_| Status::Internal)?;
+        if custom_metadata_name(text) { result.add(text, value)?; }
+    }
+    Ok(result)
+}
+
+fn grpc_reply(request: &Request, body: Vec<u8>, trailers: &StatusTrailers)
+    -> Result<Response, ApplicationError> {
+    let mut response = Response::new(fang::Status::Ok, body).ok_or(ApplicationError::Internal)?;
+    response.content_type(b"application/grpc+proto").map_err(|_| ApplicationError::Internal)?;
+    response.add_header(b"grpc-accept-encoding", ACCEPT_ENCODING.as_bytes()).map_err(|_| ApplicationError::Internal)?;
+    response.add_http2_trailer(request, b"grpc-status", trailers.status().as_bytes())
+        .map_err(|_| ApplicationError::Internal)?;
+    if let Some(message) = trailers.message() {
+        response.add_http2_trailer(request, b"grpc-message", message.as_bytes())
+            .map_err(|_| ApplicationError::Internal)?;
+    }
+    Ok(response)
+}
+
+fn status_reply(request: &Request, status: Status) -> Result<Response, ApplicationError> {
+    grpc_reply(request, Vec::new(), &StatusTrailers::new(status))
+}
+
+fn unsupported_media() -> Result<Response, ApplicationError> {
+    Response::new(fang::Status::UnsupportedMediaType, Vec::new()).ok_or(ApplicationError::Internal)
+}
+
+fn call<'a>(request: &'a Request, transport: &'a Http2Context) -> Result<Call<'a>, Status> {
+    if transport.initial_header_bytes() > MAX_HEADER_BYTES { return Err(Status::ResourceExhausted); }
+    let te = one_text(request, b"te")?;
+    if !matches!(te, Some(value) if value.as_bytes().eq_ignore_ascii_case(b"trailers")) {
+        return Err(Status::InvalidArgument);
+    }
+    let budget = timeout_ns(one_text(request, b"grpc-timeout")?, SERVER_CAP_NS)?;
+    let origin_deadline = transport.admitted_at().checked_add(Duration::from_nanos(budget))
+        .ok_or(Status::Internal)?;
+    let deadline = origin_deadline.min(transport.deadline());
+    let call = Call { transport, deadline, metadata: metadata(request, transport)? };
+    call.check()?;
+    Ok(call)
+}
+
+fn dispatch(methods: &[Method], request: &Request) -> Result<Response, ApplicationError> {
+    // A mistakenly reused router on HTTP/1 fails closed and never invokes an
+    // RPC callback. The underlying POST wildcard handles only POST requests.
+    let Some(transport) = request.http2_context() else { return unsupported_media(); };
+    match one_text(request, b"content-type") {
+        Ok(Some(content)) if is_protobuf_content_type(content) => (),
+        _ => return unsupported_media(),
+    }
+    let path = match str::from_utf8(request.target()) {
+        Ok(path) if valid_method_path(path) => path,
+        _ => return status_reply(request, Status::Unimplemented),
+    };
+    if transport.initial_header_bytes() > MAX_HEADER_BYTES {
+        return status_reply(request, Status::ResourceExhausted);
+    }
+    let Some(entry) = methods.iter().find(|entry| entry.path == path) else {
+        return status_reply(request, Status::Unimplemented);
+    };
+    let call = match call(request, transport) {
+        Ok(call) => call,
+        Err(status) => return status_reply(request, status),
+    };
+    let encoding = match one_text(request, b"grpc-encoding") {
+        Ok(value) => value,
+        Err(status) => return status_reply(request, status),
+    };
+    let payload = match decode_unary(request.body(), encoding) {
+        Ok(payload) => payload,
+        Err(status) => return status_reply(request, status),
+    };
+    if let Err(status) = call.check() { return status_reply(request, status); }
+    let result = (entry.handler)(&call, payload);
+    // Expiration/reset overrides application success or errors. A reset or
+    // publication cutoff may suppress this draft at the transport owner.
+    if let Err(status) = call.check() { return status_reply(request, status); }
+    match result {
+        Ok(payload) => match encode_unary(&payload) {
+            Ok(body) => {
+                let draft = grpc_reply(request, body, &StatusTrailers::new(Status::Ok))?;
+                if let Err(status) = call.check() { return status_reply(request, status); }
+                Ok(draft)
+            },
+            Err(status) => status_reply(request, status),
+        },
+        Err(error) => {
+            let draft = grpc_reply(request, Vec::new(), &error.trailers)?;
+            if let Err(status) = call.check() { return status_reply(request, status); }
+            Ok(draft)
+        },
+    }
+}

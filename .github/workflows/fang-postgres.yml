@@ -1,0 +1,95 @@
+name: Fang PostgreSQL package
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-postgres/**'
+      - '.github/workflows/fang-postgres.yml'
+      - 'src/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazel*'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-postgres/**'
+      - '.github/workflows/fang-postgres.yml'
+      - 'src/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazel*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  postgres:
+    name: PostgreSQL protocol and real backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build and verify the independent package
+        working-directory: packages/fang-postgres
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_postgres //:backend_test //:peer_test
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:protocol_test
+      - name: Exercise malformed peer and deadline cases
+        working-directory: packages/fang-postgres
+        run: timeout 30 ./bazel-bin/peer_test
+      - name: Start isolated PostgreSQL services
+        env:
+          POSTGRES_IMAGE: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
+        run: |
+          docker pull "$POSTGRES_IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$POSTGRES_IMAGE"
+          docker run --detach --name fang-pg-trust --publish 127.0.0.1:15432:5432 \
+            -e POSTGRES_USER=fang -e POSTGRES_DB=fang -e POSTGRES_HOST_AUTH_METHOD=trust "$POSTGRES_IMAGE"
+          export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+          docker run --detach --name fang-pg-auth --publish 127.0.0.1:15433:5432 \
+            -e POSTGRES_USER=fang -e POSTGRES_DB=fang -e POSTGRES_PASSWORD \
+            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 "$POSTGRES_IMAGE"
+          unset POSTGRES_PASSWORD
+          for name in fang-pg-trust fang-pg-auth; do
+            timeout 90 bash -c 'until docker exec "$1" pg_isready -h 127.0.0.1 -U fang -d fang; do sleep 1; done' bash "$name"
+          done
+      - name: Run real PostgreSQL integration
+        working-directory: packages/fang-postgres
+        run: timeout 60 ./bazel-bin/backend_test
+      - name: Build and exercise an independent Fang application
+        working-directory: packages/fang-postgres/tests/fang-consumer
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example
+          timeout 30 ./bazel-bin/app_example
+      - name: Remove disposable services
+        if: always()
+        run: docker rm -f fang-pg-trust fang-pg-auth || true
+      - name: Verify the core remains independent
+        run: bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang

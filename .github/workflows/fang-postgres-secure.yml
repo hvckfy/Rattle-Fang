@@ -1,0 +1,115 @@
+name: Fang PostgreSQL secure package
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-postgres/**'
+      - 'packages/fang-postgres-secure/**'
+      - 'packages/fang-tls-openssl/**'
+      - '.github/workflows/fang-postgres-secure.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-postgres/**'
+      - 'packages/fang-postgres-secure/**'
+      - 'packages/fang-tls-openssl/**'
+      - '.github/workflows/fang-postgres-secure.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  secure-postgres:
+    name: PostgreSQL verified TLS and SCRAM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Install pinned OpenSSL adapter dependency
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Build and verify the optional secure package
+        working-directory: packages/fang-postgres-secure
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:secure_backend_test
+          test -s bazel-bin/secure_backend_test.verdict.axioms
+          cat bazel-bin/secure_backend_test.verdict.axioms
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:scram_test
+      - name: Start isolated TLS and non-TLS PostgreSQL services
+        env:
+          POSTGRES_IMAGE: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
+        run: |
+          set -euo pipefail
+          umask 077
+          dir="$RUNNER_TEMP/fang-pg-secure"
+          install -d -m 700 "$dir"
+          install -d -m 755 "$dir/certs"
+          printf '%s' "$(openssl rand -hex 32)" > "$dir/password-client"
+          install -m 600 "$dir/password-client" "$dir/password-server"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Fang CI CA' \
+            -keyout "$dir/ca.key" -out "$dir/ca.pem" >/dev/null 2>&1
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Wrong CI CA' \
+            -keyout "$dir/wrong.key" -out "$dir/wrong.pem" >/dev/null 2>&1
+          openssl req -new -newkey rsa:2048 -nodes -subj '/CN=localhost' \
+            -keyout "$dir/certs/server.key" -out "$dir/server.csr" >/dev/null 2>&1
+          printf '%s\n' 'subjectAltName=DNS:localhost' 'extendedKeyUsage=serverAuth' > "$dir/extensions"
+          openssl x509 -req -in "$dir/server.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" \
+            -CAcreateserial -days 1 -extfile "$dir/extensions" -out "$dir/certs/server.crt" >/dev/null 2>&1
+          docker pull "$POSTGRES_IMAGE"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$POSTGRES_IMAGE"
+          pg_uid="$(docker run --rm "$POSTGRES_IMAGE" id -u postgres)"
+          pg_gid="$(docker run --rm "$POSTGRES_IMAGE" id -g postgres)"
+          chmod 644 "$dir/certs/server.crt"
+          sudo chown "$pg_uid:$pg_gid" "$dir/certs/server.key" "$dir/password-server"
+          docker run --detach --name fang-pg-tls --publish 127.0.0.1:15434:5432 \
+            --mount "type=bind,source=$dir/certs,target=/certs,readonly" \
+            --mount "type=bind,source=$dir/password-server,target=/pg-password,readonly" \
+            -e POSTGRES_USER=fang -e POSTGRES_DB=fang -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+            -e POSTGRES_PASSWORD_FILE=/pg-password "$POSTGRES_IMAGE" \
+            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
+          docker run --detach --name fang-pg-no-tls --publish 127.0.0.1:15435:5432 \
+            --mount "type=bind,source=$dir/password-server,target=/pg-password,readonly" \
+            -e POSTGRES_USER=fang -e POSTGRES_DB=fang -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+            -e POSTGRES_PASSWORD_FILE=/pg-password "$POSTGRES_IMAGE" -c ssl=off
+          docker run --detach --name fang-pg-tls-trust --publish 127.0.0.1:15436:5432 \
+            --mount "type=bind,source=$dir/certs,target=/certs,readonly" \
+            -e POSTGRES_USER=fang -e POSTGRES_DB=fang -e POSTGRES_HOST_AUTH_METHOD=trust "$POSTGRES_IMAGE" \
+            -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
+          for name in fang-pg-tls fang-pg-no-tls fang-pg-tls-trust; do
+            timeout 90 bash -c 'until docker exec "$1" pg_isready -h 127.0.0.1 -U fang -d fang; do sleep 1; done' bash "$name"
+          done
+      - name: Exercise verified TLS and SCRAM with PostgreSQL
+        working-directory: packages/fang-postgres-secure
+        run: |
+          dir="$RUNNER_TEMP/fang-pg-secure"
+          timeout 90 ./bazel-bin/secure_backend_test "$dir/password-client" "$dir/ca.pem" "$dir/wrong.pem"
+      - name: Remove disposable services and credentials
+        if: always()
+        run: |
+          docker rm -f fang-pg-tls fang-pg-no-tls fang-pg-tls-trust || true
+          sudo rm -rf "$RUNNER_TEMP/fang-pg-secure"

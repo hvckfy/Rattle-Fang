@@ -1,0 +1,93 @@
+#![dialect(Rust)]
+
+use fang_postgres::{Connection, Error, MAX_FRAME_BYTES};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::Duration;
+
+fn consume_startup(stream: &mut TcpStream) -> io::Result<()> {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length)?;
+    let n = u32::from_be_bytes(length) as usize;
+    assert!(n >= 8 && n <= 512);
+    stream.read_exact(&mut vec![0; n - 4])
+}
+
+fn consume_query(stream: &mut TcpStream) -> io::Result<()> {
+    for tag in [b'P', b'B', b'D', b'E', b'S'] {
+        let mut header = [0; 5];
+        stream.read_exact(&mut header)?;
+        assert_eq!(header[0], tag);
+        let n = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        assert!(n >= 4 && n <= MAX_FRAME_BYTES);
+        stream.read_exact(&mut vec![0; n - 4])?;
+    }
+    Ok(())
+}
+
+fn peer(listener: TcpListener, startup: &[u8]) -> io::Result<TcpStream> {
+    let (mut stream, _) = listener.accept()?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    consume_startup(&mut stream)?;
+    stream.write_all(startup)?;
+    Ok(stream)
+}
+
+fn refuse(startup: &'static [u8], expected: Error) -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let t = thread::spawn(move || -> io::Result<()> {
+        let mut stream = peer(listener, startup)?;
+        let mut byte = [0; 1];
+        // Authentication refusal and malformed startup never cause a password send.
+        assert_eq!(stream.read(&mut byte)?, 0);
+        Ok(())
+    });
+    let outcome = Connection::connect_loopback_trust(port, "fang", "fang", Duration::from_secs(1));
+    assert!(matches!(outcome, Err(error) if error == expected));
+    t.join().unwrap()
+}
+
+fn malformed_query() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let t = thread::spawn(move || -> io::Result<()> {
+        let mut stream = peer(listener, b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")?;
+        consume_query(&mut stream)?;
+        // A data row before ParseComplete/BindComplete/RowDescription.
+        stream.write_all(b"D\0\0\0\x06\0\0")?;
+        let mut byte = [0; 1];
+        assert_eq!(stream.read(&mut byte)?, 0);
+        Ok(())
+    });
+    let mut conn = Connection::connect_loopback_trust(port, "fang", "fang", Duration::from_secs(1)).unwrap();
+    assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Protocol));
+    assert_eq!(conn.transaction_status(), None);
+    assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Closed));
+    t.join().unwrap()
+}
+
+fn partial_header() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let t = thread::spawn(move || -> io::Result<()> {
+        let _stream = peer(listener, b"R\0")?;
+        thread::sleep(Duration::from_millis(250));
+        Ok(())
+    });
+    let outcome = Connection::connect_loopback_trust(port, "fang", "fang", Duration::from_millis(100));
+    assert!(matches!(outcome, Err(Error::Timeout)));
+    t.join().unwrap()
+}
+
+fn main() -> io::Result<()> {
+    refuse(b"R\0\0\0\x08\0\0\0\x03", Error::AuthenticationRequired)?;
+    refuse(b"R\xff\xff\xff\xff", Error::Limit)?;
+    refuse(b"R\0\0\0\x03", Error::Protocol)?;
+    refuse(b"Z\0\0\0\x05I", Error::Protocol)?;
+    malformed_query()?;
+    partial_header()?;
+    println!("Malformed peer and deadline tests passed");
+    Ok(())
+}

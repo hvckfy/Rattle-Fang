@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "keratine_server",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    deps = ["@keratine//keratine-core:keratine", "@rattle//library/std"],
+    o3 = True,
+)

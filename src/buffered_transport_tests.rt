@@ -1,0 +1,229 @@
+use crate::{serve_buffered_http1, serve_buffered_http1_repeated, App, BodyLimits, BodyReader, BufferedHttpTransport,
+    Interruption, Request, RequestValues, Response, ServerConfig, Status};
+use std::io;
+use std::net::SocketAddr;
+use std::thread;
+use std::time::Duration;
+
+struct Fragmented<'a> {
+    input: &'a [u8],
+    offset: usize,
+    output: Vec<u8>,
+}
+
+impl BufferedHttpTransport for Fragmented<'_> {
+    fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        assert!(!timeout.is_zero());
+        let count = data.len().min(7).min(self.input.len() - self.offset);
+        data[..count].copy_from_slice(&self.input[self.offset..self.offset + count]);
+        self.offset += count;
+        Ok(count)
+    }
+
+    fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize> {
+        assert!(!timeout.is_zero());
+        let count = data.len().min(3);
+        self.output.extend_from_slice(&data[..count]);
+        Ok(count)
+    }
+}
+
+fn run(router: &crate::Router, input: &[u8], config: &ServerConfig) -> io::Result<Vec<u8>> {
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    serve_buffered_http1(&mut transport, router, peer, config)?;
+    Ok(transport.output)
+}
+
+#[test]
+fn buffered_transport_preserves_router_body_and_head_semantics() {
+    let mut app = App::new();
+    app.post(b"/echo", |request: &Request, _: &mut RequestValues| {
+        assert_eq!(request.peer_addr(), Some("127.0.0.1:12345".parse::<SocketAddr>().unwrap()));
+        Ok(Response::new(Status::Ok, request.body().to_vec()).unwrap())
+    }).unwrap();
+    app.head(b"/head", |_: &Request, _: &mut RequestValues| Response::text("hello")).unwrap();
+    let router = app.into_router().unwrap();
+    let config = ServerConfig::default();
+    for request in [
+        &b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc"[..],
+        &b"POST /echo HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"[..],
+    ] {
+        let wire = run(&router, request, &config).unwrap();
+        assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc");
+    }
+    let head = run(&router, b"HEAD /head HTTP/1.1\r\nHost:x\r\n\r\n", &config).unwrap();
+    assert!(head.starts_with(b"HTTP/1.1 200 OK\r\n") && head.ends_with(b"\r\n\r\n"));
+    assert_eq!(head.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n");
+    let small = ServerConfig { request_body_limit: 2, ..ServerConfig::default() };
+    assert!(run(&router, b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc", &small).unwrap()
+        .starts_with(b"HTTP/1.0 413"));
+}
+
+#[test]
+fn buffered_transport_does_not_invoke_streaming_callbacks() {
+    let mut app = App::new();
+    app.route_with_reader(b"POST", b"/read", BodyLimits { bytes: 32, time: Duration::from_secs(1) },
+        |_: &Request, _: &mut RequestValues, _: &mut BodyReader| panic!("streaming request handler called")).unwrap();
+    app.get(b"/stream", |_: &Request, _: &mut RequestValues| {
+        Ok(Response::stream(|_| panic!("stream producer called")))
+    }).unwrap();
+    app.get(b"/defer", |_: &Request, _: &mut RequestValues| {
+        Response::defer_after(Duration::from_secs(1), || panic!("deferred continuation called"))
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    for request in [
+        &b"POST /read HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\n\r\na"[..],
+        &b"POST /read HTTP/1.1\r\nHost:x\r\nContent-Length: 0\r\n\r\n"[..],
+        &b"POST /read HTTP/1.1\r\nHost:x\r\n\r\n"[..],
+        &b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n"[..],
+        &b"GET /defer HTTP/1.1\r\nHost:x\r\n\r\n"[..],
+    ] {
+        assert!(run(&router, request, &ServerConfig::default()).unwrap().starts_with(b"HTTP/1.0 501"));
+    }
+    let config = ServerConfig { request_body_budget: Some(65536), ..ServerConfig::default() };
+    assert!(run(&router, b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n", &config).is_err());
+}
+
+
+struct InvalidCounts {
+    read_bad: bool,
+    write_bad: usize,
+    sent: bool,
+}
+
+impl BufferedHttpTransport for InvalidCounts {
+    fn read_with_timeout(&mut self, data: &mut [u8], _: Duration) -> io::Result<usize> {
+        if self.read_bad { return Ok(data.len() + 1); }
+        if self.sent { return Ok(0); }
+        let request = b"GET /health HTTP/1.1\r\nHost:x\r\n\r\n";
+        data[..request.len()].copy_from_slice(request);
+        self.sent = true;
+        Ok(request.len())
+    }
+    fn write_with_timeout(&mut self, data: &[u8], _: Duration) -> io::Result<usize> {
+        if self.write_bad == 0 { Ok(0) } else { Ok(data.len() + 1) }
+    }
+}
+
+#[test]
+fn buffered_transport_rejects_invalid_counts_and_upgrade() {
+    let mut app = App::new();
+    app.get(b"/health", |_: &Request, _: &mut RequestValues| Response::text("hello")).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig::default();
+    for (read_bad, write_bad) in [(true, 0), (false, 0), (false, 1)] {
+        let mut transport = InvalidCounts { read_bad, write_bad, sent: false };
+        assert!(serve_buffered_http1(&mut transport, &router, peer, &config).is_err());
+    }
+    assert!(run(&router, b"GET /health HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", &config)
+        .unwrap().starts_with(b"HTTP/1.0 400"));
+}
+
+
+#[test]
+fn repeated_transport_preserves_pipeline_and_closes_at_limit() {
+    let mut app = App::new();
+    app.post(b"/echo", |request: &Request, _: &mut RequestValues| {
+        Ok(Response::new(Status::Ok, request.body().to_vec()).unwrap())
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig::default();
+    let input = b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabcPOST /echo HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ndef\r\n0\r\n\r\nPOST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nghi";
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2, || true).unwrap();
+    assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\ndef");
+    assert!(serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 0, || true).is_err());
+    assert!(serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 101, || true).is_err());
+}
+
+#[test]
+fn repeated_transport_does_not_dispatch_after_stop() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let stopped = Arc::new(AtomicBool::new(false));
+    let flag = stopped.clone();
+    let mut app = App::new();
+    app.get(b"/stop", move |_: &Request, _: &mut RequestValues| {
+        flag.store(true, Ordering::Release);
+        Response::text("stopping")
+    }).unwrap();
+    app.get(b"/never", |_: &Request, _: &mut RequestValues| panic!("dispatch after stop")).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig::default();
+    let input = b"GET /stop HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n";
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    assert!(matches!(serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2,
+        || !stopped.load(Ordering::Acquire)), Err(error) if error.kind() == io::ErrorKind::Interrupted));
+    assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 8\r\n\r\nstopping");
+}
+
+
+#[test]
+fn repeated_transport_rejects_unsupported_routes_and_pipeline() {
+    let mut app = App::new();
+    app.route_with_reader(b"POST", b"/read", BodyLimits { bytes: 32, time: Duration::from_secs(1) },
+        |_: &Request, _: &mut RequestValues, _: &mut BodyReader| panic!("streaming request handler called")).unwrap();
+    app.get(b"/defer", |_: &Request, _: &mut RequestValues| {
+        Response::defer_after(Duration::from_secs(1), || panic!("deferred continuation called"))
+    }).unwrap();
+    app.get(b"/never", |_: &Request, _: &mut RequestValues| panic!("dispatch after unsupported route")).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig::default();
+    for input in [
+        &b"POST /read HTTP/1.1\r\nHost:x\r\nContent-Length: 0\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n"[..],
+        &b"POST /read HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n"[..],
+        &b"GET /defer HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n"[..],
+    ] {
+        let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+        serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 3, || true).unwrap();
+        assert_eq!(transport.output.as_slice(), b"HTTP/1.0 501 Not Implemented\r\nConnection: close\r\nContent-Length: 16\r\n\r\nNot Implemented\n");
+    }
+}
+
+#[test]
+fn buffered_transport_reports_only_the_handler_deadline() {
+    let mut app = App::new();
+    app.get(b"/check", |request: &Request, _: &mut RequestValues| {
+        thread::sleep(Duration::from_millis(5));
+        let answer = match (request.deadline().is_some(), request.interruption()) {
+            (false, None) => "none",
+            (true, Some(Interruption::Deadline)) => "deadline",
+            _ => "unexpected",
+        };
+        Response::text(answer)
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let request = b"GET /check HTTP/1.1\r\nHost:x\r\n\r\n";
+    let expected = |body: &[u8]| {
+        let mut wire = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ".to_vec();
+        wire.extend_from_slice(body.len().to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(body);
+        wire
+    };
+    assert_eq!(run(&router, request, &ServerConfig::default()).unwrap(), expected(b"none"));
+    let timed = ServerConfig { handler_timeout: Some(Duration::from_millis(1)), ..ServerConfig::default() };
+    assert_eq!(run(&router, request, &timed).unwrap(), expected(b"deadline"));
+}
+
+#[test]
+fn repeated_transport_gives_each_exchange_its_own_deadline() {
+    // Each handler takes 120 ms of a 200 ms timeout, so the second request is
+    // inside its deadline only if the deadline restarts at its own dispatch.
+    let mut app = App::new();
+    app.get(b"/work", |request: &Request, _: &mut RequestValues| {
+        thread::sleep(Duration::from_millis(120));
+        Response::text(if request.interruption().is_none() { "in time" } else { "late" })
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig { handler_timeout: Some(Duration::from_millis(200)), ..ServerConfig::default() };
+    let input = b"GET /work HTTP/1.1\r\nHost:x\r\n\r\nGET /work HTTP/1.1\r\nHost:x\r\n\r\n";
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2, || true).unwrap();
+    assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nin timeHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nin time");
+}

@@ -1,0 +1,39 @@
+--- a/keratine-core/src/server.rs
++++ b/keratine-core/src/server.rs
+@@ -76,6 +76,8 @@
+     /// Four for each processor by default, at least 8 and at most 256, so that handlers that wait on a database leave
+     /// the processors work to do; a control group's CPU quota, as a container's, counts as its processors, rounded up.
+     pub workers: usize,
++    /// Listener accept queue limit; the Rattle standard library binds at 128 by default.
++    pub listen_backlog: u32,
+     /// The request line and header fields together.
+     pub max_head_bytes: usize,
+     pub max_body_bytes: usize,
+@@ -143,6 +145,7 @@
+     fn default() -> ServerConfig {
+         ServerConfig {
+             workers: default_workers(),
++            listen_backlog: 128,
+             max_head_bytes: 16 * 1024,
+             max_body_bytes: 10 * 1024 * 1024,
+             head_timeout: Duration::from_secs(10),
+@@ -937,6 +940,19 @@
+     let mut addresses = Vec::with_capacity(listens.len());
+     for (index, listen) in listens.into_iter().enumerate() {
+         let listener = TcpListener::bind(listen.address.as_str())?;
++        if config.listen_backlog != 128 {
++            let fd = listener.as_raw_fd();
++            if fd < 0 {
++                return Err(io::ErrorKind::InvalidInput.into());
++            }
++            match linux::listen(fd as u32, config.listen_backlog) {
++                0 => (),
++                answer if answer >= -4095 && answer < 0 => {
++                    return Err(io::Error::from_raw_os_error((answer as i32).wrapping_neg()));
++                }
++                _ => return Err(io::ErrorKind::InvalidData.into()),
++            }
++        }
+         addresses.push(listener.local_addr()?);
+         listener.set_nonblocking(true)?;
+         accepting.add(listener.as_raw_fd(), Interest::Always, listener_token(index))?;

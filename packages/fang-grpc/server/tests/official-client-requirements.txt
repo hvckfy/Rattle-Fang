@@ -1,0 +1,5 @@
+# CI-only independent official gRPC client / Protobuf oracle.
+# Linux x86-64 CPython 3.12 wheel; no source builds.
+grpcio==1.84.5 --hash=sha256:aa0d14bd13160e518cb7bdba3be5bafed71aba8407a29d4c3c2c01fa47eac7e0
+typing-extensions==4.15.0 --hash=sha256:f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548
+protobuf==7.37.1 --hash=sha256:4bd055200f6efc2ce1a7bdfc73c9849092b2c12b3a3f6be4d39cc1d1c4a7331d
