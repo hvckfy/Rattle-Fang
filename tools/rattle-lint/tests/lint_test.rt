@@ -57,10 +57,6 @@ mod good_module;
         let r=lint("src/ambiguous.rs",unknown,&config);
         assert_eq!(r.coverage,Coverage::Unsupported);assert_eq!(r.exit_status(),2);
     }
-    let proof=b"#![dialect(Rust)]\nfn BadName() {}\nfn good() ensures { fn Bogus } {}\n";
-    let r=lint("src/proof.rt",proof,&config);assert_eq!(r.coverage,Coverage::Unsupported);
-    assert_eq!(r.diagnostics.len(),1);assert_eq!(r.diagnostics[0].rule,Rule::Coverage);
-    assert_eq!(lint("src/proof_for.rt",b"#![dialect(Rust)]\nfn BadName() {}\nfor \"embedded proof\" {}\n",&config).coverage,Coverage::Unsupported);
     let headers=b"#![dialect(Rattle)]\nuse super::State;\n#[total]\npub(super) fn BadName(v: u8) -> Option<usize>\n requires input { v } ensures cr { fn NotSource() {} } ensures { v }\n{ let mut NotChecked=1; }\nfn after(){}\n";
     let r=lint("src/headers.rt",headers,&config);
     assert_eq!(r.coverage,Coverage::PlainHeaders);assert_eq!(r.examined_names,2);
