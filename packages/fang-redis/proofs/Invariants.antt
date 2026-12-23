@@ -1,0 +1,8 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.fang_redis.crate.given use slots-Slots-is_parametric-goal
+from native.List use length-map
+
+pub slots-Slots-is_parametric {𝓁} : slots-Slots-is_parametric-goal {𝓁}
+slots-Slots-is_parametric = grind length-map
