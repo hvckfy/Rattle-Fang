@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Do not leave a core containing ephemeral credentials if a test aborts.
+ulimit -c 0
 image='rabbitmq:4.4.2@sha256:a09aa27ff42770c7d7750ba37f2f162d2aec38cdd993d4bef91a653a3169f557'
 docker pull "$image"
 test "$(docker image inspect --format='{{.Architecture}}' "$image")" = amd64
 docker image inspect --format='{{.RepoDigests}}' "$image" | grep -F 'sha256:a09aa27ff42770c7d7750ba37f2f162d2aec38cdd993d4bef91a653a3169f557'
 dir="$(mktemp -d "$RUNNER_TEMP/rabbitmq.XXXXXX")"
-trap 'docker rm -fv fang-rabbitmq-fixture >/dev/null 2>&1 || true; rm -rf "$dir"' EXIT
+cleanup() {
+    status=$?
+    if [[ "$status" != 0 ]] && docker inspect fang-rabbitmq-fixture >/dev/null 2>&1; then
+        docker logs --tail 80 fang-rabbitmq-fixture >&2 || true
+    fi
+    docker rm -fv fang-rabbitmq-fixture >/dev/null 2>&1 || true
+    rm -rf "$dir"
+    exit "$status"
+}
+trap cleanup EXIT
 chmod 700 "$dir"
 mkdir "$dir/certs"
 chmod 755 "$dir/certs"
@@ -55,9 +66,6 @@ for attempt in $(seq 1 50); do
 done
 if [[ "$ready" != 1 ]]; then
     docker inspect --format='Broker startup: state={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$broker" >&2
-    # CI's ephemeral password is masked above. No docker inspect of Config,
-    # credentials, or certificates is included in diagnostic output.
-    docker logs --tail 100 "$broker" >&2
     exit 1
 fi
 version="$(diagnostics server_version)"
@@ -67,5 +75,6 @@ diagnostics listeners
 timeout 120s bazel-bin/backend
 timeout 90s tls/bazel-bin/backend_tls "$dir/certs/ca.pem" "$dir/wrong.pem"
 timeout 90s tests/fang-consumer/bazel-bin/app_example
+timeout 30s bazel-bin/backend check-legacy-queue-policy
 # All clients have disconnected; container cleanup is unconditional. No
 # credentials, private keys or broker data are uploaded as artifacts.

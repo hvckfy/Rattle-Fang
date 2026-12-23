@@ -9,7 +9,7 @@ fn options()->Options{
 fn main()->io::Result<()>{
     let address="127.0.0.1:15672".parse::<std::net::SocketAddr>().unwrap();
     let mut setup=Client::connect_loopback(address,&options()).unwrap();
-    setup.declare_queue(b"fang.route",false).unwrap();
+    setup.declare_queue(b"fang.route",true).unwrap();
     setup.close_graceful().unwrap();
     let mut app=App::new();
     app.post(b"/events/:name",move |req,_|{

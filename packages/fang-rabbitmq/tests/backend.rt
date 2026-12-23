@@ -10,12 +10,22 @@ fn connect()->Client{
     Client::connect_loopback("127.0.0.1:15672".parse::<SocketAddr>().unwrap(),&options(&std::env::var("FANG_RABBITMQ_TEST_PASSWORD").unwrap())).unwrap()
 }
 fn main(){
+    if std::env::args().nth(1).as_deref()==Some("check-legacy-queue-policy") {
+        // Fresh connection; this negative witness must not mask ordinary
+        // broker, TLS or application cases. The fixture runs it last.
+        let mut legacy=connect();
+        let reply=legacy.declare_queue(b"legacy.transient.shared",false);
+        assert!(matches!(reply,Err(Error::ChannelClosed(_))|Err(Error::ConnectionClosed(_))));
+        assert!(!legacy.is_open());
+        println!("Default broker policy rejected a transient non-exclusive queue");
+        return;
+    }
     assert!(matches!(Client::connect_loopback("127.0.0.1:15672".parse().unwrap(),&options("wrong")),Err(Error::Authentication)));
     assert!(matches!(Client::connect_loopback("192.0.2.1:5672".parse().unwrap(),&options(&std::env::var("FANG_RABBITMQ_TEST_PASSWORD").unwrap())),Err(Error::UnsupportedEndpoint)));
     let mut publisher=connect();
-    publisher.declare_exchange(b"events",b"direct",false).unwrap();
-    publisher.declare_queue(b"events.one",false).unwrap();
-    publisher.declare_queue(b"events.other",false).unwrap();
+    publisher.declare_exchange(b"events",b"direct",true).unwrap();
+    publisher.declare_queue(b"events.one",true).unwrap();
+    publisher.declare_queue(b"events.other",true).unwrap();
     publisher.bind_queue(b"events.one",b"events",b"one").unwrap();
     publisher.bind_queue(b"events.other",b"events",b"other").unwrap();
     assert_eq!(publisher.publish(b"events",b"missing",b"unroutable",false),Ok(PublishOutcome::Unroutable));
@@ -47,9 +57,9 @@ fn main(){
     recovered.ack(&redelivered).unwrap();
     assert_eq!(recovered.ack(&redelivered),Err(Error::State));
     recovered.stop_consumer().unwrap();recovered.close_graceful().unwrap();
-    assert!(matches!(publisher.declare_exchange(b"events",b"topic",false),Err(Error::ChannelClosed(406))));
+    assert!(matches!(publisher.declare_exchange(b"events",b"topic",true),Err(Error::ChannelClosed(406))));
     assert!(!publisher.is_open());
-    let mut next=connect();next.declare_queue(b"events.one",false).unwrap();
+    let mut next=connect();next.declare_queue(b"events.one",true).unwrap();
     next.close_graceful().unwrap();assert!(!next.is_open());
     println!("RabbitMQ real authentication, routing, confirms, prefetch, nack/redelivery, channel errors and explicit recovery passed");
 }

@@ -16,7 +16,7 @@ fn main(){
     let connector=TlsConnector::new(address,"localhost",&ca).unwrap();
     assert!(matches!(connector.connect(&options("wrong")),Err(Error::Authentication)));
     let mut publisher=connector.connect(&options(&std::env::var("FANG_RABBITMQ_TEST_PASSWORD").unwrap())).unwrap();
-    publisher.declare_queue(b"secure.queue",false).unwrap();
+    publisher.declare_queue(b"secure.queue",true).unwrap();
     assert_eq!(publisher.publish(b"",b"secure.queue",b"authenticated",false),Ok(PublishOutcome::Confirmed));
     let mut consumer=connector.connect(&options(&std::env::var("FANG_RABBITMQ_TEST_PASSWORD").unwrap())).unwrap();
     consumer.consume(b"secure.queue").unwrap();
