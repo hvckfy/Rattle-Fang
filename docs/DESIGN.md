@@ -467,6 +467,8 @@ The request has no connection, so `Request::peer_addr()` and `Request::client_ip
 
 Use socket tests for streaming bodies, peer behavior, timing and deadlines, persistent connections, real segmentation and backpressure, concurrency, admission, and shutdown. The helper never invokes stream producers: it returns the finalized head for HEAD and `None` when the response requires streaming a body.
 
+The [application loopback consumer](../tests/consumer/app_loopback.rt) sends the same raw requests to `testing::exchange` and `serve_one_with_router` on a real loopback socket. It compares each complete response against independent expected wire bytes, including the status line, headers and body. Cases include path captures, a method miss with `Allow`, an early middleware response that skips the handler, and a redacted application error. Both paths use one-shot close framing, so `Connection: close` is compared rather than ignored. These parity cases do not depend on the peer address, transport timing or connection reuse; those require separate socket tests.
+
 ### Examples and guides (Verified)
 
 The [getting-started guide](GETTING_STARTED.md) uses a one-shot loopback example from a separate consumer module. The proof-enabled [consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50560839371/job/156010804541) executes the example and checks the exact response. The guide documents the verified setup and one-shot limitations; the API is not stable.
