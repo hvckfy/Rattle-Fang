@@ -66,9 +66,12 @@ def load(client, port, cpus, clients, batch, total, rate=0, extra=(), env=None):
     latency = sorted(report["latency_ns"])
     seconds, count = report["elapsed_ns"] / 1e9, len(latency)
     # Split each latency into the delay before the send and the exchange itself.
-    pairs = sorted(zip(report["latency_ns"], report["late_ns"]))
+    parts = sorted(zip(report["latency_ns"], report["late_ns"], report["dial_ns"]))
+    slow = parts[int(0.99 * count):]
+    pairs = [(whole, late) for whole, late, _ in parts]
     tail = pairs[int(0.99 * count):]
-    exchange = sorted(whole - late for whole, late in pairs)
+    exchange = sorted(whole - late - dial for whole, late, dial in parts)
+    dials = sorted(dial for _, _, dial in parts if dial > 1000)
     lateness = sorted(report["late_ns"])
 
     def at(q):
@@ -79,6 +82,10 @@ def load(client, port, cpus, clients, batch, total, rate=0, extra=(), env=None):
                             "exchange_p50_ms": exchange[count // 2] / 1e6, "exchange_p99_ms": exchange[int(0.99 * count)] / 1e6,
                             "late_p50_ms": lateness[count // 2] / 1e6, "late_p99_ms": lateness[int(0.99 * count)] / 1e6,
                             "tail_late_share": round(sum(late for _, late in tail) / max(1, sum(whole for whole, _ in tail)), 3),
+                            "connections": report["connections"],
+                            "tail_dialing": round(sum(dial > 1000 for _, _, dial in slow) / len(slow), 3),
+                            "tail_dial_share": round(sum(dial for _, _, dial in slow) / max(1, sum(whole for whole, _, _ in slow)), 3),
+                            "dial_p50_ms": dials[len(dials) // 2] / 1e6 if dials else None,
                             "profile": report.get("profile"), "client_peak_kb": usage.ru_maxrss,
                             "client_cpus": round((usage.ru_utime + usage.ru_stime) / seconds, 2),
                             "client_user_us": round(usage.ru_utime / count * 1e6, 2),
