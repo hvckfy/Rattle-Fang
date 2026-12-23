@@ -12,7 +12,7 @@ The service fixture creates ephemeral CA and server certificates for pinned Redi
 
 ## Consumer setup
 
-Use the pinned toolchain and local module declarations from [MODULE.bazel](MODULE.bazel) for a checkout-based consumer; point local overrides at the three checked-out package roots. Use Bazel 9.3.1, the nightly toolchain setting in [.bazelrc](.bazelrc), and install dependencies with the [shared OpenSSL installer](../../fang-tls-openssl/ci/install-openssl.sh) on supported Ubuntu 24.04 amd64. Depend on `@fang_redis_tls//:fang_redis_tls` and `@fang_redis//:fang_redis` from the consumer target. Keep the native package as the only dependency if TLS is not needed.
+Use the pinned toolchain and local module declarations from [MODULE.bazel](MODULE.bazel) for a checkout-based consumer; point local overrides at the four checked-out package roots including the shared optional provider. Use Bazel 9.3.1, the nightly toolchain setting in [.bazelrc](.bazelrc), and use the [shared provider](../../fang-openssl-backend/README.md) selection (private isolated source by default, explicit system compatibility). Depend on `@fang_redis_tls//:fang_redis_tls` and `@fang_redis//:fang_redis` from the consumer target. Keep the native package as the only dependency if TLS is not needed.
 
 ```rust
 let options = SessionOptions::new(Duration::from_secs(3))?

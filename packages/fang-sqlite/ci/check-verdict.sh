@@ -22,16 +22,9 @@ fang_sqlite::ffi::fang_sqlite_tx
 EOF
 awk '/^axiom / { sub(/,$/, "", $2); print $2 }' "$verdict" | sort > "$dir/actual"
 test -s "$dir/actual"
-if [[ "$mode" == probe ]]; then
-    diff -u "$dir/expected" "$dir/actual"
-elif [[ "$mode" == consumer ]]; then
-    # The linker can retain the complete module or omit unused transaction
-    # imports. Both must include all nine actual non-transaction operations.
-    if ! cmp -s "$dir/expected" "$dir/actual"; then
-        sed '/::fang_sqlite_tx$/d' "$dir/expected" > "$dir/consumer"
-        diff -u "$dir/consumer" "$dir/actual"
-    fi
-else
+if [[ "$mode" != probe && "$mode" != consumer ]]; then
     exit 2
 fi
+# Both exact pinned executables retain all ten reviewed private imports.
+diff -u "$dir/expected" "$dir/actual"
 cat "$verdict"

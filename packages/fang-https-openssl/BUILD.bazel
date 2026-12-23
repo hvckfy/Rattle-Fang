@@ -5,7 +5,8 @@ cc_library(
     name = "https_shim",
     srcs = ["shim.c"],
     copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"],
-    linkopts = ["-lssl", "-lcrypto", "-pthread"],
+    deps = ["@fang_openssl_backend//:openssl"],
+    linkopts = ["-pthread"],
 )
 
 rattle_library(
