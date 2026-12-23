@@ -53,14 +53,15 @@ fn field_cost(name: &[u8], value: &[u8]) -> Result<usize, Error> {
     count.checked_add(32).ok_or(Error::Limit)
 }
 
-fn list_limit(fields: &[Header], ceiling: usize) -> Result<(), Error> {
+fn list_limit(fields: &[Header], ceiling: usize) -> Result<usize, Error> {
     if fields.len() > hpack::MAX_FIELDS { return Err(Error::Limit); }
-    let mut left = ceiling.min(hpack::MAX_LIST_BYTES);
+    let limit = ceiling.min(hpack::MAX_LIST_BYTES);
+    let mut left = limit;
     for field in fields {
         let cost = field_cost(&field.name, &field.value)?;
         left = left.checked_sub(cost).ok_or(Error::Limit)?;
     }
-    Ok(())
+    Ok(limit - left)
 }
 
 #[derive(Clone, Copy)]
@@ -122,9 +123,11 @@ pub(super) struct RequestHead {
     fields: Vec<(Vec<u8>, Vec<u8>)>,
     length: Option<usize>,
     limit: usize,
+    header_bytes: usize,
 }
 
 impl RequestHead {
+    pub(super) fn header_bytes(&self) -> usize { self.header_bytes }
     pub(super) fn expected_length(&self) -> Option<usize> { self.length }
 
     pub(super) fn method(&self) -> &[u8] { &self.method }
@@ -150,7 +153,7 @@ impl RequestHead {
 /// pseudo-fields as ordinary headers. Host is derived from :authority when
 /// present, never from conflicting Host or forwarding metadata.
 pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) -> Result<RequestHead, Error> {
-    list_limit(&fields, hpack::MAX_LIST_BYTES)?;
+    let header_bytes = list_limit(&fields, hpack::MAX_LIST_BYTES)?;
     if body_limit == 0 || body_limit > BODY_LIMIT { return Err(Error::Limit); }
     let mut method: Option<Vec<u8>> = None;
     let mut scheme: Option<Vec<u8>> = None;
@@ -260,7 +263,7 @@ pub(super) fn request(fields: Vec<Header>, expected: Scheme, body_limit: usize) 
     }
     if field_cost(b"host", &host)? > left || headers.len() == hpack::MAX_FIELDS { return Err(Error::Limit); }
     headers.push((b"host".to_vec(), host));
-    Ok(RequestHead { method, path, fields: headers, length, limit: body_limit })
+    Ok(RequestHead { method, path, fields: headers, length, limit: body_limit, header_bytes })
 }
 
 /// Trailers remain a separate field list. Do not copy them into Request

@@ -123,6 +123,12 @@ impl Request {
     /// request. Other transports and synthetic HTTP/1 exchanges return None.
     pub fn http2_context(&self) -> Option<&crate::Http2Context> { self.http2.as_ref().map(|context| &**context) }
 
+    /// Borrow validated initial HTTP/2 headers (not pseudo-fields or trailers).
+    /// Host and Cookie use the documented normalized HTTP/2 mapping.
+    pub fn http2_headers(&self) -> Option<&[(Vec<u8>, Vec<u8>)]> {
+        if self.http2.is_some() { Some(self.headers.as_slice()) } else { None }
+    }
+
     /// Return the original validated method token.
     pub fn method(&self) -> &[u8] { &self.method }
 

@@ -40,6 +40,7 @@ struct Pending<'a> {
     end: bool,
     reservation: Option<Reservation<'a>>,
     deadline: u64,
+    admitted_at: u64,
 }
 
 struct Reply<'a> {
@@ -66,6 +67,8 @@ struct Slot<'a> {
     id: u32,
     phase: Phase<'a>,
     deadline: u64,
+    admitted_at: u64,
+    header_bytes: usize,
 }
 
 /// Scheduler-owned slot and nonwrapping generation. The scheduler must
@@ -92,11 +95,21 @@ enum TaskGate { Queued, Started, Cancelled }
 pub struct Http2Context {
     gate: Arc<Mutex<TaskGate>>,
     deadline: Instant,
+    admitted_at: Instant,
+    header_bytes: usize,
 }
 
 impl Http2Context {
     /// Absolute monotonic callback publication deadline, including mailbox wait.
     pub fn deadline(&self) -> Instant { self.deadline }
+
+    /// Monotonic time when the initial HEADERS stream was admitted; includes
+    /// continuation, body collection, ready wait and callback mailbox wait.
+    pub fn admitted_at(&self) -> Instant { self.admitted_at }
+
+    /// Original validated decoded initial header-list bytes (name + value +
+    /// 32 per field), before Host/Cookie normalization, including pseudo-fields.
+    pub fn initial_header_bytes(&self) -> usize { self.header_bytes }
 
     /// True after an observed reset, lost connection, drain expiry or deadline.
     /// Clock failure is treated as cancellation. A synchronous callback must
@@ -124,6 +137,8 @@ pub(super) struct Work<'a> {
     reservation: Reservation<'a>,
     gate: Arc<Mutex<TaskGate>>,
     deadline: u64,
+    admitted_at: u64,
+    header_bytes: usize,
 }
 
 enum WorkResult {
@@ -151,15 +166,18 @@ impl<'a> Work<'a> {
     pub(super) fn cancelled(&self) -> bool { *self.gate.lock().unwrap() == TaskGate::Cancelled }
 
     pub(super) fn run_at(self, router: &Router, now: u64, origin: Instant) -> Completion<'a> {
-        let Work { identity, id, mut request, reservation, gate, deadline } = self;
+        let Work { identity, id, mut request, reservation, gate, deadline, admitted_at, header_bytes } = self;
         let absolute = origin.checked_add(Duration::from_millis(deadline));
+        let admitted_absolute = origin.checked_add(Duration::from_millis(admitted_at));
         let admitted = {
             let mut gate = gate.lock().unwrap();
-            if *gate == TaskGate::Queued && now < deadline && absolute.is_some() { *gate = TaskGate::Started; true }
+            if *gate == TaskGate::Queued && now < deadline && absolute.is_some() && admitted_absolute.is_some() { *gate = TaskGate::Started; true }
             else { *gate = TaskGate::Cancelled; false }
         };
         if admitted {
-            if let Some(deadline) = absolute { request.http2 = Some(Box::new(Http2Context { gate, deadline })); }
+            if let (Some(deadline), Some(admitted_at)) = (absolute, admitted_absolute) {
+                request.http2 = Some(Box::new(Http2Context { gate, deadline, admitted_at, header_bytes }));
+            }
         }
         let method = request.method().to_vec();
         let result = if !admitted { WorkResult::Cancelled }
@@ -458,7 +476,7 @@ impl<'a> Session<'a> {
         let admitted = self.slots.len() < STREAM_LIMIT && reservation.hold(STREAM_BYTES);
         let disposition = self.state.begin_headers(id, remote_end, admitted, now).map_err(|error| Fatal(error.code.wire()))?;
         let reservation = if disposition == HeaderAdmission::Opened { Some(reservation) } else { None };
-        self.pending = Some(Pending { id, disposition, end: remote_end, reservation, deadline: now.saturating_add(READ_MILLIS) });
+        self.pending = Some(Pending { id, disposition, end: remote_end, reservation, deadline: now.saturating_add(READ_MILLIS), admitted_at: now });
         self.continuation(end_headers, fragment, now)
     }
 
@@ -479,7 +497,8 @@ impl<'a> Session<'a> {
                 match head {
                     Ok(head) => {
                         if self.slots.len() >= STREAM_LIMIT { return Err(Fatal(INTERNAL)); }
-                        self.slots.push(Slot { id, phase: Phase::Collect { head, body: Vec::new(), reservation }, deadline: pending.deadline });
+                        let header_bytes = head.header_bytes();
+                        self.slots.push(Slot { id, phase: Phase::Collect { head, body: Vec::new(), reservation }, deadline: pending.deadline, admitted_at: pending.admitted_at, header_bytes });
                         if pending.end { self.ready(id)?; }
                         Ok(())
                     }
@@ -578,7 +597,7 @@ impl<'a> Session<'a> {
         let gate = Arc::new(Mutex::new(TaskGate::Queued));
         let phase = std::mem::replace(&mut self.slots[index].phase, Phase::Running(Some(gate.clone())));
         self.slots[index].deadline = now.saturating_add(CALLBACK_MILLIS);
-        if let Phase::Ready { request, reservation } = phase { Some(Work { identity: self.identity, id, request, reservation, gate, deadline: self.slots[index].deadline }) } else { None }
+        if let Phase::Ready { request, reservation } = phase { Some(Work { identity: self.identity, id, request, reservation, gate, deadline: self.slots[index].deadline, admitted_at: self.slots[index].admitted_at, header_bytes: self.slots[index].header_bytes }) } else { None }
     }
 
     pub(super) fn has_work(&self) -> bool {
@@ -643,7 +662,7 @@ impl<'a> Session<'a> {
             self.slots[index].deadline = now.saturating_add(WRITE_MILLIS);
         } else {
             if self.slots.len() >= STREAM_LIMIT { return Err(Fatal(INTERNAL)); }
-            self.slots.push(Slot { id, phase, deadline: now.saturating_add(WRITE_MILLIS) });
+            self.slots.push(Slot { id, phase, deadline: now.saturating_add(WRITE_MILLIS), admitted_at: now, header_bytes: 0 });
         }
         Ok(())
     }
@@ -1502,11 +1521,11 @@ fn reset_after_trailing_header_start_finishes_selected_wire_only() {
 fn context_observes_cancellation_and_deadline_without_owning_socket() {
     let gate = Arc::new(Mutex::new(TaskGate::Started));
     let now = Instant::now();
-    let context = Http2Context { gate: gate.clone(), deadline: now.checked_add(Duration::from_secs(30)).unwrap() };
+    let context = Http2Context { gate: gate.clone(), deadline: now.checked_add(Duration::from_secs(30)).unwrap(), admitted_at: now, header_bytes: 0 };
     assert!(!context.is_cancelled());
     *gate.lock().unwrap() = TaskGate::Cancelled;
     assert!(context.is_cancelled());
-    let deadline = Http2Context { gate: Arc::new(Mutex::new(TaskGate::Started)), deadline: now };
+    let deadline = Http2Context { gate: Arc::new(Mutex::new(TaskGate::Started)), deadline: now, admitted_at: now, header_bytes: 0 };
     assert!(deadline.is_cancelled());
 }
 
