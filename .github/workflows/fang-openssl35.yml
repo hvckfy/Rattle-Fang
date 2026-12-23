@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - 'packages/fang-openssl35/**'
+      - 'packages/fang-openssl-backend/provenance/source-pin.txt'
       - '.github/workflows/fang-openssl35.yml'
       - '.bazelversion'
   push:
     branches: [master]
     paths:
       - 'packages/fang-openssl35/**'
+      - 'packages/fang-openssl-backend/provenance/source-pin.txt'
       - '.github/workflows/fang-openssl35.yml'
       - '.bazelversion'
   workflow_dispatch:
