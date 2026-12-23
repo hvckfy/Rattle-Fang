@@ -12,6 +12,38 @@ import exercise_ws
 
 
 class ProfileTests(unittest.TestCase):
+    def test_logical_counter_anchors_observe_actual_mutation(self):
+        self.assertEqual(tuple(name.lower() for name in prepare_core.LOGICAL_NAMES), exercise.LOGICAL_NAMES)
+        take, hold, release = [new for _, new in prepare_core.LOGICAL_COUNTERS["src/body_budget.rt"]]
+        self.assertLess(take.index("*left -= bytes"), take.index("LOGICAL_BUDGET_ACQUIRE.record"))
+        self.assertLess(take.index("LOGICAL_BUDGET_REFUSE.record"), take.index("return false;"))
+        self.assertLess(hold.index("self.bytes = bytes"), hold.index("LOGICAL_UNBUDGETED_GROW.record"))
+        self.assertLess(release.index("*left += self.bytes"), release.index("LOGICAL_BUDGET_RELEASE.record"))
+        append = prepare_core.LOGICAL_COUNTERS["src/protocol.rt"][1][1]
+        self.assertLess(append.index("wire.extend_from_slice(body)"), append.index("LOGICAL_SERIALIZED_BODY_COPY.record"))
+        self.assertLess(append.index("LOGICAL_SERIALIZED_BODY_COPY.record"), append.index("LOGICAL_SERIALIZED_OUTPUT.record"))
+
+    def test_logical_counter_schema_loss_and_bounds(self):
+        rows = ["LOGICAL_COUNTER budget_acquire 2 5 3 2 0 0"] + [
+            f"LOGICAL_COUNTER {name} 0 0 0 0 0 0" for name in exercise.LOGICAL_NAMES[1:]]
+        result = exercise.parse_logical("\n".join(rows))
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["counters"]["budget_acquire"]["logical_bytes"], 2)
+        self.assertIsNone(exercise.parse_logical("READY 1234"))
+        for bad in (rows[:-1], rows + [rows[0]], ["LOGICAL_COUNTER invalid 0 0 0 0 0 0"] + rows,
+                    ["LOGICAL_COUNTER budget_acquire 0 0 1 0 0 0"] + rows[1:],
+                    ["LOGICAL_COUNTER budget_acquire 1 0 0 -1 0 0"] + rows[1:],
+                    ["LOGICAL_COUNTER budget_acquire 1 0 0 0 0 2"] + rows[1:],
+                    ["LOGICAL_COUNTER budget_acquire 2 3 5 2 0 0"] + rows[1:]):
+            with self.assertRaises(RuntimeError):
+                exercise.parse_logical("\n".join(bad))
+        for replacement in ("LOGICAL_COUNTER budget_acquire 2 5 3 2 1 0",
+                            "LOGICAL_COUNTER budget_acquire 2 5 3 2 0 1"):
+            partial = exercise.parse_logical("\n".join([replacement] + rows[1:]))
+            self.assertFalse(partial["complete"])
+            self.assertFalse(partial["counters"]["budget_acquire"]["complete"])
+            self.assertTrue(partial["counters"]["budget_release"]["complete"])
+
     def test_stat_comm_parentheses(self):
         values = ["R"] + ["0"] * 21
         values[11:13] = ["12", "34"]
