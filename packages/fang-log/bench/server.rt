@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, Response, Server, ServerConfig, Status};
+use fang_log::{QueuedLog, Record, Shutdown, json_line};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn write_records(file: &mut File, records: &[Record]) -> io::Result<()> {
+    for record in records { file.write_all(&json_line(record))?; }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let Some(option) = args.next_bytes() else { return Err(io::ErrorKind::InvalidInput.into()); };
+    let inline = option == b"--inline";
+    let queued = option == b"--queued";
+    if !inline && !queued && option != b"--disabled" { return Err(io::ErrorKind::InvalidInput.into()); }
+    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }
+
+    let mut app = App::new();
+    app.get(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
+    app.get(b"/json", |_, _| {
+        Response::json(Status::Ok, b"{\"message\":\"Hello, World!\"}".to_vec()).map_err(|_| ApplicationError::Internal)
+    })?;
+    let count = Arc::new(AtomicU64::new(0));
+    let failed = Arc::new(AtomicU64::new(0));
+    let mut owner = None;
+    if inline {
+        let file = Arc::new(Mutex::new(File::create("/dev/null")?));
+        let c = count.clone();
+        let f = failed.clone();
+        app.set_request_log_sink(move |event| {
+            c.fetch_add(1, Ordering::Relaxed);
+            if let Some(record) = Record::from_event(event) {
+                if write_records(&mut *file.lock(), &[record]).is_err() { f.fetch_add(1, Ordering::Relaxed); }
+            } else { f.fetch_add(1, Ordering::Relaxed); }
+        });
+    } else if queued {
+        let mut file = File::create("/dev/null")?;
+        let log = QueuedLog::start(1024, 64, move |records| write_records(&mut file, records))?;
+        let producer = log.producer();
+        app.set_request_log_sink(move |event| producer.submit(event));
+        owner = Some(log);
+    }
+
+    let router = app.into_router()?;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, ConcurrentConfig {
+            workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO,
+        });
+        control.join().unwrap()?;
+        served
+    })?;
+    if let Some(log) = owner {
+        if log.shutdown(Duration::from_secs(5)) != Shutdown::Drained { return Err(io::ErrorKind::TimedOut.into()); }
+        let c = log.counts();
+        println!("LOG_RECORDS {} {} {} {} {} {} {} {}",
+            c.accepted, c.written, c.contention, c.full, c.oversize, c.closed, c.uncertain, c.discarded);
+    } else {
+        let n = count.load(Ordering::Acquire);
+        let bad = failed.load(Ordering::Acquire);
+        println!("LOG_RECORDS {} {} 0 0 0 0 {} 0", n, n - bad, bad);
+    }
+    Ok(())
+}

@@ -1,0 +1,86 @@
+name: Fang queued log adapter
+
+on:
+  pull_request:
+    paths:
+      - 'src/request_log.rt'
+      - 'packages/fang-log/**'
+      - 'benchmarks/run.py'
+      - 'benchmarks/client/**'
+      - '.github/workflows/queued-log.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'src/request_log.rt'
+      - 'packages/fang-log/**'
+      - 'benchmarks/run.py'
+      - 'benchmarks/client/**'
+      - '.github/workflows/queued-log.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: queued-log-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  overhead:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          mkdir -p "$RUNNER_TEMP/queued-log-output" "$RUNNER_TEMP/queued-log-bin"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: benchmarks/gin/go.mod
+          cache: false
+      - name: Test and build the optional module and O3 diagnostic fixture
+        working-directory: packages/fang-log
+        run: |
+          test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=errors //:queue_test
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:bench_server
+          install -m 755 bazel-bin/bench_server "$RUNNER_TEMP/queued-log-bin/server"
+      - name: Test and build the canonical request generator
+        run: |
+          test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
+          go test benchmarks/client/main.go benchmarks/client/main_test.go
+          go build -trimpath -o "$RUNNER_TEMP/queued-log-bin/client" benchmarks/client/main.go
+      - name: Run rotated disabled, inline and queued log sink samples
+        run: |
+          python3 -I packages/fang-log/bench/run.py --server "$RUNNER_TEMP/queued-log-bin/server" \
+            --client "$RUNNER_TEMP/queued-log-bin/client" --output "$RUNNER_TEMP/queued-log-output"
+      - name: Retain structured comparisons and raw logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-queued-log-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/queued-log-output
+          if-no-files-found: warn
+          retention-days: 30
