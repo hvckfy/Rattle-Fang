@@ -22,7 +22,7 @@ impl Transport for Peer{
         out[..n].copy_from_slice(&self.read[self.pos..self.pos+n]);self.pos+=n;Ok(n)
     }
     fn write_with_timeout(&mut self,data:&[u8],_timeout:Duration)->Result<usize,Error>{
-        let n=data.len().min(3);self.writes.lock().extend_from_slice(&data[..n]);Ok(n)
+        let n=data.len().min(3);self.writes.lock().unwrap().extend_from_slice(&data[..n]);Ok(n)
     }
 }
 struct Connector{reply:Vec<u8>,writes:Arc<Mutex<Vec<u8>>>}
@@ -58,7 +58,7 @@ fn main(){
     // outcome is uncertain and the session is never silently replayed.
     assert_eq!(client.publish(b"",b"key",b"data",false),Err(Error::PublishUncertain));
     assert!(!client.is_open());
-    assert!(connector.writes.lock().starts_with(b"AMQP\0\0\x09\x01"));
+    assert!(connector.writes.lock().unwrap().starts_with(b"AMQP\0\0\x09\x01"));
 
     // Wrong delivery sequence can never acknowledge the pending publish.
     let mut reply=handshake();
