@@ -6,6 +6,8 @@ on:
       - 'tools/fang-prof/**'
       - '.github/workflows/profiler.yml'
       - 'src/**'
+      - 'packages/fang-grpc/**'
+      - 'packages/fang-protobuf/**'
       - 'packages/fang-https-openssl/**'
       - 'packages/fang-tls-openssl/ci/install-openssl.sh'
       - 'tests/http2_wire.py'
@@ -129,6 +131,19 @@ jobs:
           python3 -I exercise_tls.py --binary "$GITHUB_WORKSPACE/packages/fang-https-openssl/bazel-bin/https_fixture" \
             --core-binary "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl/bazel-bin/https_fixture" \
             --output "$RUNNER_TEMP/fang-prof-output/tls"
+      - name: Build canonical proof-enabled unary gRPC fixture and isolated copy
+        run: |
+          cd "$GITHUB_WORKSPACE/packages/fang-grpc/server"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fixture
+          cd "$RUNNER_TEMP/fang-prof-core/packages/fang-grpc/server"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fixture
+      - name: Profile matched unary RPCs and targeted existing raw/curl cases
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise_grpc.py --binary "$GITHUB_WORKSPACE/packages/fang-grpc/server/bazel-bin/fixture" \
+            --core-binary "$RUNNER_TEMP/fang-prof-core/packages/fang-grpc/server/bazel-bin/fixture" \
+            --output "$RUNNER_TEMP/fang-prof-output/grpc"
       - name: Retain structured profiles
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

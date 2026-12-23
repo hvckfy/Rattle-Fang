@@ -487,6 +487,11 @@ H2_SESSION = {
         "    fn discard(&mut self, id: u32) {\n"
         "        let _context = self.profile_context(id);\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_STREAM_DISCARD, 0);",
+    "                if trailing { reply.trailer_pos += length; }\n                else { reply.header_pos += length; }\n                if last {":
+        "                if trailing { reply.trailer_pos += length; }\n                else { reply.header_pos += length; }\n"
+        "                if trailing && last && terminal {\n"
+        "                    drop(crate::profile_meter::span(&crate::profile_meter::H2_TERMINAL_TRAILER_WRITTEN, 0));\n"
+        "                }\n                if last {",
     "    fn finish_reply(&mut self, id: u32) -> Result<(), Fatal> {":
         "    fn finish_reply(&mut self, id: u32) -> Result<(), Fatal> {\n"
         "        let _context = self.profile_context(id);\n"
@@ -513,7 +518,7 @@ H2_SESSION_STAGES = ["H2_CONNECTION", "H2_WORKER_RUN", "H2_PREFACE", "H2_FRAME_L
                      "H2_FRAME_DECODE", "H2_BODY_COPY", "H2_READY", "H2_WORK_TAKE", "H2_HEADER_OUTPUT",
                      "H2_DATA_OUTPUT", "H2_TRAILER_OUTPUT", "H2_ZERO_ALLOWANCE", "H2_WRITE_PROGRESS", "H2_CREDIT_WRITTEN",
                      "H2_RECEIVE_CREDIT", "H2_STREAM_RESET", "H2_STREAM_DISCARD", "H2_STREAM_FINISHED",
-                     "H2_DRAIN", "H2_CONNECTION_FAIL", "H2_WIRE_ENCODE"]
+                     "H2_DRAIN", "H2_CONNECTION_FAIL", "H2_WIRE_ENCODE", "H2_TERMINAL_TRAILER_WRITTEN"]
 
 
 # The optional TLS provider stays in its independent package. Only archived
@@ -698,6 +703,170 @@ TLS_OUTCOMES = (
 )
 
 
+# Preserve independent pure wire/Protobuf packages. The existing optional
+# server and canonical echo bridge alone get generated RPC scopes.
+GRPC_STAGES = [
+    ("Dispatch", "GRPC_DISPATCH"), ("HeaderCheck", "GRPC_HEADER_CHECK"),
+    ("MethodLookup", "GRPC_METHOD_LOOKUP"), ("MethodReject", "GRPC_METHOD_REJECT"),
+    ("MediaReject", "GRPC_MEDIA_REJECT"), ("HeaderBudgetReject", "GRPC_HEADER_BUDGET_REJECT"),
+    ("Admission", "GRPC_ADMISSION"), ("AdmissionError", "GRPC_ADMISSION_ERROR"),
+    ("TimeoutParse", "GRPC_TIMEOUT_PARSE"), ("Metadata", "GRPC_METADATA"),
+    ("MetadataField", "GRPC_METADATA_FIELD"), ("Check", "GRPC_CHECK"),
+    ("DeadlineObserved", "GRPC_DEADLINE_OBSERVED"), ("CancelObserved", "GRPC_CANCEL_OBSERVED"),
+    ("ClockError", "GRPC_CLOCK_ERROR"), ("EnvelopeDecode", "GRPC_ENVELOPE_DECODE"),
+    ("DecodeError", "GRPC_DECODE_ERROR"), ("PayloadBorrow", "GRPC_PAYLOAD_BORROW"),
+    ("Handler", "GRPC_HANDLER"), ("EnvelopeEncode", "GRPC_ENVELOPE_ENCODE"),
+    ("EncodeError", "GRPC_ENCODE_ERROR"), ("EnvelopeCopy", "GRPC_ENVELOPE_COPY"),
+    ("Draft", "GRPC_DRAFT"), ("DraftOk", "GRPC_DRAFT_OK"), ("DraftDeadline", "GRPC_DRAFT_DEADLINE"),
+    ("DraftCancelled", "GRPC_DRAFT_CANCELLED"), ("DraftError", "GRPC_DRAFT_ERROR"),
+    ("ProtoDecode", "GRPC_PROTO_DECODE"), ("ProtoEncode", "GRPC_PROTO_ENCODE"),
+]
+
+GRPC_SERVER = {
+    "use std::str;\n":
+        "use fang::{profile_grpc_enter, profile_grpc_span, GrpcPhase};\n"
+        "use std::str;\n",
+    "    fn check(&self) -> Result<(), Status> {\n"
+    "        let now = Instant::try_now().map_err(|_| Status::Internal)?;\n"
+    "        if now >= self.deadline { return Err(Status::DeadlineExceeded); }\n"
+    "        if self.transport.is_cancelled() { return Err(Status::Cancelled); }":
+        "    fn check(&self) -> Result<(), Status> {\n"
+        "        let _profile = profile_grpc_span(GrpcPhase::Check, 0);\n"
+        "        let now = match Instant::try_now() {\n"
+        "            Ok(now) => now,\n"
+        "            Err(_) => { drop(profile_grpc_span(GrpcPhase::ClockError, 0)); return Err(Status::Internal); }\n"
+        "        };\n"
+        "        if now >= self.deadline { drop(profile_grpc_span(GrpcPhase::DeadlineObserved, 0)); return Err(Status::DeadlineExceeded); }\n"
+        "        if self.transport.is_cancelled() { drop(profile_grpc_span(GrpcPhase::CancelObserved, 0)); return Err(Status::Cancelled); }",
+    "fn one_text<'a>(request: &'a Request, name: &[u8]) -> Result<Option<&'a str>, Status> {":
+        "fn one_text<'a>(request: &'a Request, name: &[u8]) -> Result<Option<&'a str>, Status> {\n"
+        "    let _profile = profile_grpc_span(GrpcPhase::HeaderCheck, 0);",
+    "fn metadata(request: &Request, transport: &Http2Context) -> Result<Metadata, Status> {":
+        "fn metadata(request: &Request, transport: &Http2Context) -> Result<Metadata, Status> {\n"
+        "    let _profile = profile_grpc_span(GrpcPhase::Metadata, 0);",
+    "        if custom_metadata_name(text) { result.add(text, value)?; }":
+        "        if custom_metadata_name(text) {\n"
+        "            let _profile = profile_grpc_span(GrpcPhase::MetadataField, 0);\n"
+        "            result.add(text, value)?;\n"
+        "        }",
+    "fn grpc_reply(request: &Request, body: Vec<u8>, trailers: &StatusTrailers)\n"
+    "    -> Result<Response, ApplicationError> {":
+        "fn grpc_reply(request: &Request, body: Vec<u8>, trailers: &StatusTrailers)\n"
+        "    -> Result<Response, ApplicationError> {\n"
+        "    let _profile = profile_grpc_span(GrpcPhase::Draft, body.len());",
+    "    Ok(response)\n}\n\nfn status_reply":
+        "    let code = trailers.status();\n"
+        "    let phase = if code == \"0\" { GrpcPhase::DraftOk }\n"
+        "        else if code == \"4\" { GrpcPhase::DraftDeadline }\n"
+        "        else if code == \"1\" { GrpcPhase::DraftCancelled }\n"
+        "        else { GrpcPhase::DraftError };\n"
+        "    drop(profile_grpc_span(phase, 0));\n"
+        "    Ok(response)\n}\n\nfn status_reply",
+    "fn unsupported_media() -> Result<Response, ApplicationError> {":
+        "fn unsupported_media() -> Result<Response, ApplicationError> {\n"
+        "    let _profile = profile_grpc_span(GrpcPhase::MediaReject, 0);",
+    "fn call<'a>(request: &'a Request, transport: &'a Http2Context) -> Result<Call<'a>, Status> {":
+        "fn call<'a>(request: &'a Request, transport: &'a Http2Context) -> Result<Call<'a>, Status> {\n"
+        "    let _profile = profile_grpc_span(GrpcPhase::Admission, 0);",
+    "    let budget = timeout_ns(one_text(request, b\"grpc-timeout\")?, SERVER_CAP_NS)?;":
+        "    let timeout = one_text(request, b\"grpc-timeout\")?;\n"
+        "    let budget = {\n"
+        "        let _profile = profile_grpc_span(GrpcPhase::TimeoutParse, 0);\n"
+        "        timeout_ns(timeout, SERVER_CAP_NS)?\n"
+        "    };",
+    "    let Some(transport) = request.http2_context() else { return unsupported_media(); };":
+        "    let Some(transport) = request.http2_context() else { return unsupported_media(); };\n"
+        "    let _grpc_context = profile_grpc_enter();\n"
+        "    let _profile = profile_grpc_span(GrpcPhase::Dispatch, 0);",
+    "        _ => return status_reply(request, Status::Unimplemented),":
+        "        _ => { drop(profile_grpc_span(GrpcPhase::MethodReject, 0)); return status_reply(request, Status::Unimplemented); },",
+    "    if transport.initial_header_bytes() > MAX_HEADER_BYTES {\n        return status_reply(request, Status::ResourceExhausted);\n    }":
+        "    if transport.initial_header_bytes() > MAX_HEADER_BYTES {\n"
+        "        drop(profile_grpc_span(GrpcPhase::HeaderBudgetReject, 0));\n"
+        "        return status_reply(request, Status::ResourceExhausted);\n    }",
+    "    let Some(entry) = methods.iter().find(|entry| entry.path == path) else {\n"
+    "        return status_reply(request, Status::Unimplemented);\n    };":
+        "    let entry = {\n"
+        "        let _profile = profile_grpc_span(GrpcPhase::MethodLookup, 0);\n"
+        "        methods.iter().find(|entry| entry.path == path)\n"
+        "    };\n"
+        "    let Some(entry) = entry else {\n"
+        "        drop(profile_grpc_span(GrpcPhase::MethodReject, 0));\n"
+        "        return status_reply(request, Status::Unimplemented);\n    };",
+    "    let call = match call(request, transport) {\n        Ok(call) => call,\n        Err(status) => return status_reply(request, status),":
+        "    let call = match call(request, transport) {\n        Ok(call) => call,\n"
+        "        Err(status) => { drop(profile_grpc_span(GrpcPhase::AdmissionError, 0)); return status_reply(request, status); },",
+    "    let payload = match decode_unary(request.body(), encoding) {\n        Ok(payload) => payload,\n        Err(status) => return status_reply(request, status),\n    };":
+        "    let decoded = {\n"
+        "        let _profile = profile_grpc_span(GrpcPhase::EnvelopeDecode, request.body().len());\n"
+        "        decode_unary(request.body(), encoding)\n"
+        "    };\n"
+        "    let payload = match decoded {\n"
+        "        Ok(payload) => { drop(profile_grpc_span(GrpcPhase::PayloadBorrow, payload.len())); payload },\n"
+        "        Err(status) => { drop(profile_grpc_span(GrpcPhase::DecodeError, 0)); return status_reply(request, status); },\n"
+        "    };",
+    "    let result = (entry.handler)(&call, payload);":
+        "    let result = {\n"
+        "        let _profile = profile_grpc_span(GrpcPhase::Handler, 0);\n"
+        "        (entry.handler)(&call, payload)\n"
+        "    };",
+    "        Ok(payload) => match encode_unary(&payload) {\n            Ok(body) => {\n":
+        "        Ok(payload) => {\n"
+        "            let encoded = {\n"
+        "                let mut profile = profile_grpc_span(GrpcPhase::EnvelopeEncode, 0);\n"
+        "                let encoded = encode_unary(&payload);\n"
+        "                if let Ok(body) = &encoded { profile.set_bytes(body.len()); }\n"
+        "                encoded\n"
+        "            };\n"
+        "            match encoded {\n"
+        "            Ok(body) => {\n"
+        "                drop(profile_grpc_span(GrpcPhase::EnvelopeCopy, payload.len()));\n",
+    "            Err(status) => status_reply(request, status),\n        },":
+        "            Err(status) => { drop(profile_grpc_span(GrpcPhase::EncodeError, 0)); status_reply(request, status) },\n            }\n        },",
+}
+
+GRPC_FIXTURE = {
+    "use fang::{Http2Config, Http2Server};":
+        "use fang::{Http2Config, Http2Server, profile_grpc_span, GrpcPhase};",
+    "    let mut reader = Reader::new(payload).map_err(|_| Status::Internal)?;\n"
+    "    let mut value = 0u32;\n"
+    "    while let Some(field) = reader.next().map_err(|_| Status::Internal)? {\n"
+    "        if field.number() == 1 { value = field.uint32().map_err(|_| Status::Internal)?; }\n"
+    "    }\n"
+    "    let mut writer = Writer::new();\n"
+    "    writer.uint32(1, value).map_err(|_| Status::Internal)?;\n"
+    "    Ok(writer.finish())":
+        "    let value = {\n"
+        "        let _profile = profile_grpc_span(GrpcPhase::ProtoDecode, payload.len());\n"
+        "        let mut reader = Reader::new(payload).map_err(|_| Status::Internal)?;\n"
+        "        let mut value = 0u32;\n"
+        "        while let Some(field) = reader.next().map_err(|_| Status::Internal)? {\n"
+        "            if field.number() == 1 { value = field.uint32().map_err(|_| Status::Internal)?; }\n"
+        "        }\n        value\n"
+        "    };\n"
+        "    let mut profile = profile_grpc_span(GrpcPhase::ProtoEncode, 0);\n"
+        "    let mut writer = Writer::new();\n"
+        "    writer.uint32(1, value).map_err(|_| Status::Internal)?;\n"
+        "    let encoded = writer.finish();\n"
+        "    profile.set_bytes(encoded.len());\n"
+        "    Ok(encoded)",
+    "fn main() -> io::Result<()> {":
+        "fn main() -> io::Result<()> {\n"
+        "    let mut args = std::env::args();\n"
+        "    let _ = args.next_bytes();\n"
+        "    match args.next_bytes() {\n"
+        "        None => fang::initialize_core_trace(),\n"
+        '        Some(arg) if arg == b"--trace-all" => fang::initialize_core_trace_all(),\n'
+        "        _ => return Err(io::ErrorKind::InvalidInput.into()),\n"
+        "    }\n"
+        "    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }",
+    "        served\n    })\n}\n":
+        "        served\n    })?;\n"
+        "    fang::print_core_profile();\n"
+        "    Ok(())\n}\n",
+}
+
+
 def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError(f"instrumentation anchor must match once: {old}")
@@ -809,6 +978,7 @@ def transform(root, sample_rate=16, capacity=16384):
         source.write_text(text)
 
     stages.extend(name for _, name in TLS_STAGES)
+    stages.extend(name for _, name in GRPC_STAGES)
     provider = root / "packages/fang-https-openssl/src/lib.rt"
     text = provider.read_text()
     for old, new in TLS_PROVIDER.items():
@@ -818,6 +988,17 @@ def transform(root, sample_rate=16, capacity=16384):
             raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
         text = text.replace(old, new)
     provider.write_text(text)
+
+    grpc = root / "packages/fang-grpc/server/src/lib.rt"
+    text = grpc.read_text()
+    for old, new in GRPC_SERVER.items():
+        text = replace_once(text, old, new)
+    grpc.write_text(text)
+    grpc_fixture = root / "packages/fang-grpc/server/tests/fixture.rt"
+    text = grpc_fixture.read_text()
+    for old, new in GRPC_FIXTURE.items():
+        text = replace_once(text, old, new)
+    grpc_fixture.write_text(text)
 
     # Static meters evaluate Mutex::new from the pinned standard library.
     # This requests dependency codegen interfaces for constant evaluation only.
@@ -847,6 +1028,24 @@ pub fn profile_tls_span(phase: TlsPhase, bytes: usize) -> TlsScope {
 """
     meter_source += "\n".join(f"        TlsPhase::{variant} => span(&{name}, ID_{name}, bytes)," for variant, name in TLS_STAGES)
     meter_source += "\n    };\n    TlsScope { scope }\n}\n"
+    meter_source += "\npub enum GrpcPhase {\n" + "\n".join(f"    {variant}," for variant, _ in GRPC_STAGES) + "\n}\n"
+    meter_source += """
+// No RPC measurement is attributed outside a known, generated H2 call context.
+pub struct GrpcScope { scope: Option<Scope> }
+
+impl GrpcScope {
+    pub fn set_bytes(&mut self, bytes: usize) {
+        if let Some(scope) = &mut self.scope { scope.bytes = bytes; }
+    }
+}
+
+pub fn profile_grpc_span(phase: GrpcPhase, bytes: usize) -> GrpcScope {
+    if !in_grpc_context() { return GrpcScope { scope: None }; }
+    let scope = match phase {
+"""
+    meter_source += "\n".join(f"        GrpcPhase::{variant} => span(&{name}, ID_{name}, bytes)," for variant, name in GRPC_STAGES)
+    meter_source += "\n    };\n    GrpcScope { scope: Some(scope) }\n}\n"
+
 
     meter_source += """
 pub(super) struct Scope {
@@ -892,7 +1091,7 @@ pub fn print_core_profile() {
     meter_source += "\n    print_trace();\n}\n"
     (root / "src/profile_meter.rt").write_text(meter_source)
     lib = root / "src/lib.rt"
-    lib.write_text(replace_once(lib.read_text(), "mod pool;\n", "mod pool;\nmod profile_meter;\npub use crate::profile_meter::{initialize_core_trace, initialize_core_trace_all, profile_deferred_publications, print_core_profile, profile_tls_connection_id, profile_tls_enter, profile_tls_span, TlsPhase, TlsScope, TlsContext};\n"))
+    lib.write_text(replace_once(lib.read_text(), "mod pool;\n", "mod pool;\nmod profile_meter;\npub use crate::profile_meter::{initialize_core_trace, initialize_core_trace_all, profile_deferred_publications, print_core_profile, profile_tls_connection_id, profile_tls_enter, profile_tls_span, TlsPhase, TlsScope, TlsContext, profile_grpc_enter, profile_grpc_span, GrpcPhase, GrpcScope, GrpcContext};\n"))
     fixture = root / "tools/fang-prof/fixture.rt"
     fixture_text = replace_once(fixture.read_text(), "    let instrument = match args.next_bytes() {",
                                 "    let mut trace_all = false;\n    let instrument = match args.next_bytes() {")
