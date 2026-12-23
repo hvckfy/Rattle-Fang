@@ -108,6 +108,22 @@ HANDLERS = {
 }
 
 
+# End the old request's span before handing ownership to another protocol or
+# dispatching a buffered later request. The outer serve context may still exist
+# during an upgrade, so explicitly suppress it for the WebSocket handoff.
+TAIL_HANDOFFS = {
+    "                    return self.upgrade(lease, input, head, handler);":
+        "                    drop(_profile);\n"
+        "                    drop(_context);\n"
+        "                    let _uncorrelated = crate::profile_meter::enter(0, None, 0);\n"
+        "                    return self.upgrade(lease, input, head, handler);",
+    "            self.exchange_from(lease, input, true);":
+        "            drop(_profile);\n"
+        "            drop(_context);\n"
+        "            self.exchange_from(lease, input, true);",
+}
+
+
 def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError(f"instrumentation anchor must match once: {old}")
@@ -155,6 +171,8 @@ def transform(root, sample_rate=16, capacity=16384):
                 text = replace_once(text, old, new)
             stages.append("HANDLER")
         if path == "src/pool.rt":
+            for old, new in TAIL_HANDOFFS.items():
+                text = replace_once(text, old, new)
             # A registration turn can change for one live connection. Keep a
             # distinct process-local generation only in this instrumented copy.
             text = replace_once(text, "    served: usize,\n    registered: bool,",

@@ -147,6 +147,13 @@ class ProfileTests(unittest.TestCase):
         self.assertLess(replacement.index("profile_meter::span"), replacement.index("stream.read"))
         self.assertEqual(replacement.count("stream.read"), 1)
 
+    def test_tail_handoffs_end_old_request_context(self):
+        for target, replacement in prepare_core.TAIL_HANDOFFS.items():
+            self.assertLess(replacement.index("drop(_profile)"), replacement.index("drop(_context)"))
+            self.assertLess(replacement.index("drop(_context)"), replacement.index(target))
+            if "upgrade" in target:
+                self.assertLess(replacement.index("enter(0, None, 0)"), replacement.index(target))
+
     def test_trace_config_and_supported_readiness_anchors(self):
         for rate, capacity in ((0, 1), (1, 0), (65537, 1), (1, 65537)):
             with self.assertRaises(ValueError):
