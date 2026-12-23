@@ -212,6 +212,35 @@ Each was compared on three runners and none is in Fang. Runs: [waits](https://gi
 - **2 or 4 workers instead of 64:** P99 for 256 and 1,024 clients changes by -6% to +7%. P99 for keep-alive falls by 3% to 15%, but handlers that wait need more workers.
 - **10, 20 or 40 µs of extra CPU time per request:** P99 rises, so lower throughput alone does not explain the earlier P99.
 
+### Keep-alive with separate CPUs
+
+These runs use the split of two CPUs each for server and client, shared CPUs, and a fixed rate of 80% of the throughput that the slowest server reaches in the split. Each has four hosted runners and six paired repetitions, so 24 pairs per cell. No request failed.
+
+**Where the time goes.** [Run 51183010285](https://github.com/hvckfy/Rattle-Fang/actions/runs/51183010285) measures Fang `30a7522` with the [isolated stage meters](../tools/fang-prof/README.md#isolated-core-instrumentation) and counts system calls with `perf stat` (split, 80% rate, 256 clients, two runners). The mean elapsed times are 6.0 µs for the response write, 1.3 µs for the receive, 0.7 µs for head parsing, 0.6 µs for dispatch with the handler, and 0.26 µs for serialization. They overlap and are not exclusive CPU time. A keep-alive request needs about 1.1 `epoll_wait` calls and one `epoll_ctl` call in Fang, against 0.5 and 0.03 in Axum.
+
+**Lasting registration.** Fang now keeps the `epoll` registration of a connection between requests, which left about 0.02 `epoll_ctl` calls per keep-alive request in run 51183010285. That count comes from `perf stat` on the first experimental version; the next run does not count system calls. [Run 51193594581](https://github.com/hvckfy/Rattle-Fang/actions/runs/51193594581) compares `7c0852c` with its base `ffcce94` and Axum (two Xeon 6975P-C, one Xeon 8573C, one EPYC 9V74). Values are medians of the paired changes against the base; a range covers the cells with 64, 256 and 1,024 clients:
+
+| Keep-alive cells | Value | Lasting registration | Axum |
+| --- | --- | ---: | ---: |
+| Shared, 80% rate | Server CPU per request | -5% to -4% | +14% to +18% |
+| Shared, 80% rate | P50 | -16% to -12% | +92% to +131% |
+| Shared, 80% rate | P99 | -10% to -1% | +13% to +30% |
+| Split, 80% rate | Server CPU per request | -4% | +2% to +4% |
+| Split, 80% rate | P99 | -7% to +11% | -14% to -1% |
+| Split, no fixed rate | Server CPU per request | -6% to -4% | +4% to +9% |
+| Split, no fixed rate | Requests per second | -1% to 0% | +3% to +4% |
+
+- **CPU time falls, tail latency does not clearly change:** server CPU per request is lower in 214 of 216 keep-alive pairs. The +11% for P99 is the cell with 256 clients, in which 11 of 24 pairs are lower; the first run has -5% there.
+- **Other workloads stay the same:** for new TCP connections, CPU time changes by 0% to +1% and P99 by 0% to +6%. When every 16th request computes for about 1 ms, or every request waits for 1 ms, P50 changes by at most 1%, and P99 by -3% to +14% with a wide spread between pairs.
+- **The gap to Axum in the split remains:** its threads go to sleep about half as often per request. Whether that is the cause is not proven.
+
+**Changes that did not help.** None of them is in Fang. The first three come from [run 51148657483](https://github.com/hvckfy/Rattle-Fang/actions/runs/51148657483), the last from run 51183010285.
+
+- **Two workers instead of 64:** nearly no worker is preempted, and the P99 gap stays.
+- **One waiting worker instead of two:** P99 in the split falls by 5% to 9% with 64 and 256 clients, but server CPU per request rises by 7% to 16%.
+- **Take a ready report before waiting:** no effect beyond the variation between pairs.
+- **Take up to eight reports at once:** requests get stuck behind a busy worker while others are free. With 64 clients and handlers that wait for 1 ms, P50 is 5.5 times as high.
+
 ### Axum
 
 Runs [51053833303](https://github.com/hvckfy/Rattle-Fang/actions/runs/51053833303) (Intel Xeon 6973P-C) and [51053838304](https://github.com/hvckfy/Rattle-Fang/actions/runs/51053838304) (AMD EPYC 9V74) compare Fang, Axum and Gin at [`1665f73`](https://github.com/hvckfy/Rattle-Fang/commit/1665f738e874e665c7e8761f53d7349b6db26ea8). All servers use a listen backlog of 4,096. All 576 samples passed with zero errors, and no request took 1 s. Values are medians of six samples, written as Fang / Axum / Gin. Changes are medians of six paired changes from Axum to Fang.

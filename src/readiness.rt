@@ -12,7 +12,11 @@ const CONTROL_MODIFY: u32 = 3;
 const CONTROL_DELETE: u32 = 2;
 const READABLE: u32 = 1;
 const WRITABLE: u32 = 4;
+const FAILED: u32 = 8;
+const HUNG_UP: u32 = 0x10;
+const PEER_CLOSED: u32 = 0x2000;
 const ONE_SHOT: u32 = 0x4000_0000;
+const EVERY_ARRIVAL: u32 = 0x8000_0000;
 const NO_TIMEOUT: u32 = 0xffff_ffff;
 const DONT_WAIT: u32 = 0x40;
 const DONT_WAIT_OR_SIGNAL: u32 = 0x4040;
@@ -21,12 +25,19 @@ const INTERRUPTED: isize = -4;
 
 /// Reported to every current and later waiter after `ring`.
 pub(super) const BELL: u64 = 0xffff_ffff_ffff_fffe;
+/// Added to the token of a lasting registration once the peer has sent its last byte
+/// or the socket has failed.
+pub(super) const ENDED_TOKEN: u64 = 0x4000_0000;
+/// Marks a lasting registration inside `epoll`. `wait` and `look` take it off again.
+const LASTING_TOKEN: u64 = 0x2000_0000;
 
 /// Descriptors that report readability to one waiter at a time.
 ///
-/// A registration reports once and then stays silent until it is armed again, so
-/// whoever takes its token owns the descriptor until then. Closing a descriptor
-/// ends its registration.
+/// A registration for one report stays silent after it until it is armed again, so
+/// whoever takes its token owns the descriptor until then. A lasting registration
+/// reports again after a later arrival, also while somebody owns the descriptor.
+/// Arrivals that come before a report is taken can share it, so nobody may count
+/// reports. Closing a descriptor ends its registration.
 pub(super) struct Readiness {
     events: OwnedFd,
     bell: OwnedFd,
@@ -47,6 +58,12 @@ impl Readiness {
         self.register(fd, READABLE | ONE_SHOT, token)
     }
 
+    /// Register a socket for a report after each new arrival. Several arrivals can
+    /// share one report, and bytes that stay unread are not reported again. The token leaves `LASTING_TOKEN` and `ENDED_TOKEN` clear.
+    pub(super) fn add_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.register(fd, READABLE | PEER_CLOSED | EVERY_ARRIVAL, token | LASTING_TOKEN)
+    }
+
     fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
         let event = encode(interest, token);
         let answer = linux::epoll_ctl_add(self.events.as_raw_fd() as u32, CONTROL_ADD, fd as u32, Some(&event));
@@ -58,8 +75,14 @@ impl Readiness {
         self.arm_socket(fd, token, true, false)
     }
 
-    /// Rearm a registered socket for input, pending output, or both. Normal
-    /// HTTP connections retain their readable-only registration.
+    /// Make a registration lasting. Pending bytes or a pending close report at once.
+    pub(super) fn arm_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        let event = encode(READABLE | PEER_CLOSED | EVERY_ARRIVAL, token | LASTING_TOKEN);
+        let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
+        checked(answer).map(|_| ())
+    }
+
+    /// Rearm a registered socket for input, pending output, or both.
     pub(super) fn arm_socket(&self, fd: RawFd, token: u64, read: bool, write: bool) -> io::Result<()> {
         if !read && !write { return Err(io::ErrorKind::InvalidInput.into()); }
         let interest = (if read { READABLE } else { 0 }) | (if write { WRITABLE } else { 0 });
@@ -82,16 +105,19 @@ impl Readiness {
     }
 
     /// Wait for the oldest report. None means that a signal interrupted the wait.
-    pub(super) fn wait(&self) -> io::Result<Option<u64>> { self.next(NO_TIMEOUT) }
+    pub(super) fn wait(&self) -> io::Result<Option<u64>> { Ok(self.next(NO_TIMEOUT)?.map(mark)) }
 
     /// Wait at most a bounded number of milliseconds; used by the separate
-    /// HTTP/2 owner for monotonic deadline and cooperative stop checks.
-    pub(super) fn wait_for(&self, timeout_ms: u32) -> io::Result<Option<u64>> { self.next(timeout_ms) }
+    /// HTTP/2 owner for monotonic deadline and cooperative stop checks. That owner
+    /// has no lasting registrations and uses every bit of a token.
+    pub(super) fn wait_for(&self, timeout_ms: u32) -> io::Result<Option<u64>> {
+        Ok(self.next(timeout_ms)?.map(|(_, token)| token))
+    }
 
     /// Take the oldest report if there is one now.
-    pub(super) fn look(&self) -> io::Result<Option<u64>> { self.next(0) }
+    pub(super) fn look(&self) -> io::Result<Option<u64>> { Ok(self.next(0)?.map(mark)) }
 
-    fn next(&self, timeout_ms: u32) -> io::Result<Option<u64>> {
+    fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {
         let mut event = [0; 12];
         let answer = linux::epoll_wait(self.events.as_raw_fd() as u32, &mut event, 1, timeout_ms);
         if answer == INTERRUPTED { return Ok(None); }
@@ -166,9 +192,17 @@ fn encode(interest: u32, token: u64) -> [u8; 12] {
     [a, b, c, d, e, f, g, h, i, j, k, l]
 }
 
-fn decode(event: [u8; 12]) -> u64 {
-    let [_, _, _, _, a, b, c, d, e, f, g, h] = event;
-    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+fn decode(event: [u8; 12]) -> (u32, u64) {
+    let [i, j, k, l, a, b, c, d, e, f, g, h] = event;
+    (u32::from_le_bytes([i, j, k, l]), u64::from_le_bytes([a, b, c, d, e, f, g, h]))
+}
+
+/// The token to report. Linux reports a failure and a full close without being asked,
+/// and a lasting registration does not repeat them, so they count as an end as well.
+fn mark((events, token): (u32, u64)) -> u64 {
+    if token == BELL || token & LASTING_TOKEN == 0 { return token; }
+    let token = token & !LASTING_TOKEN;
+    if events & (PEER_CLOSED | HUNG_UP | FAILED) != 0 { token | ENDED_TOKEN } else { token }
 }
 
 pub(super) fn owned(answer: isize) -> io::Result<OwnedFd> {
@@ -246,6 +280,64 @@ fn a_registration_reports_once_until_it_is_armed_again() {
     assert_eq!(readiness.wait().unwrap(), Some(BELL));
     assert_eq!(readiness.wait().unwrap(), Some(BELL));
     assert_eq!(readiness.look().unwrap(), Some(BELL));
+}
+
+#[test]
+fn a_lasting_registration_reports_every_arrival() {
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let readiness = Readiness::new().unwrap();
+    let fd = stream.as_raw_fd();
+    readiness.add_lasting(fd, 1).unwrap();
+    assert_eq!(readiness.look().unwrap(), None);
+    // The first byte stays unread, and the second one still reports.
+    for _ in 0..2 {
+        client.write_all(b"a").unwrap();
+        assert_eq!(readiness.wait().unwrap(), Some(1));
+        assert_eq!(readiness.look().unwrap(), None);
+    }
+    // Arming again reports what is unread.
+    readiness.arm_lasting(fd, 2).unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(2));
+    client.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(2 | ENDED_TOKEN));
+    assert_eq!(readiness.look().unwrap(), None);
+}
+
+#[test]
+fn only_lasting_registrations_report_an_end() {
+    let lasting = 7 | LASTING_TOKEN;
+    for end in [PEER_CLOSED, HUNG_UP, FAILED] {
+        assert_eq!(mark((READABLE | end, lasting)), 7 | ENDED_TOKEN);
+        assert_eq!(mark((end, lasting)), 7 | ENDED_TOKEN);
+        assert_eq!(mark((READABLE | end, 7)), 7);
+        assert_eq!(mark((READABLE | end, BELL)), BELL);
+    }
+    assert_eq!(mark((READABLE, lasting)), 7);
+}
+
+#[test]
+fn a_full_close_keeps_the_tokens_of_other_registrations() {
+    use std::net::{Shutdown, TcpListener};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let readiness = Readiness::new().unwrap();
+    let fd = stream.as_raw_fd();
+    readiness.add(fd, 7).unwrap();
+    stream.shutdown(Shutdown::Both).unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(7));
+    readiness.arm_cancel(fd, 8).unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(8));
+    // The HTTP/2 owner may use the marked bits itself.
+    let token = 9 | LASTING_TOKEN;
+    readiness.arm(fd, token).unwrap();
+    assert_eq!(readiness.wait_for(1000).unwrap(), Some(token));
+    readiness.arm_lasting(fd, 10).unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(10 | ENDED_TOKEN));
 }
 
 #[test]
