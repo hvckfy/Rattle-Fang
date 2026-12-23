@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+
+use rattle_lint::{lint,Config,Coverage,Rule,valid_path,MAX_SOURCE_BYTES,MAX_DEPTH};
+fn main(){
+    let config=Config::empty();
+    let good=br###"#![dialect(Rust)]
+// fn BadComment() {}
+/* nested /* struct bad */ enum bad */
+fn good_name() {
+    let mut good_value = "fn BadLiteral() {}";
+    let x = b"enum bad";
+    let y = r#"fn BadRaw() {}"#;
+    let z = br##"struct bad { }"##;
+    let _a = b'x';
+    let _b = '\'';
+    macro_rules! strange { ($x:expr) => {{ ghost { AnTT } fn BadMacro() {} }} }
+    strange!({ fn BadArgument() {} });
+}
+struct GoodType;
+enum GoodEnum { First, Second(u8), Third { value: u8 } }
+trait GoodTrait { fn good_method(); }
+impl GoodTrait for GoodType { fn ExternalSpelling() {} }
+impl GoodType { fn good_method() {} }
+unsafe extern "C" { fn ExternalABI(); }
+#[unsafe(no_mangle)]
+pub extern "C" fn ExternalSymbol() {}
+const GOOD_LIMIT:u8=1;
+static GOOD_STATIC:u8=2;
+mod good_module;
+"###;
+    let r=lint("src/good.rt",good,&config);
+    assert_eq!(r.coverage,Coverage::Supported);
+    assert!(r.diagnostics.is_empty());assert!(r.opaque_groups>=3);assert!(r.skipped_contexts>=3);
+    let sample=b"#![dialect(Rust)]\nfn BadName() {}\nstruct bad_type;\nconst bad_limit:u8=1;\nfn good(){let mut BadVar=0;}\nenum Good { bad_variant, Okay }\n";
+    let r=lint("src/bad.rt",sample,&config);
+    assert_eq!(r.coverage,Coverage::Supported);assert_eq!(r.diagnostics.len(),5);
+    assert_eq!(r.diagnostics[0].rule,Rule::Snake);assert_eq!(r.diagnostics[0].line,2);assert_eq!(r.diagnostics[0].column,4);
+    assert_eq!(r.diagnostics[1].rule,Rule::Pascal);assert_eq!(r.diagnostics[2].rule,Rule::Upper);
+    assert_eq!(r.diagnostics[3].rule,Rule::Snake);assert_eq!(r.diagnostics[4].rule,Rule::Pascal);
+    let proof=b"#![dialect(Rust)]\nfn BadName() {}\nfn good() ensures { fn Bogus } {}\n";
+    let r=lint("src/proof.rt",proof,&config);assert_eq!(r.coverage,Coverage::Unsupported);
+    assert_eq!(r.diagnostics.len(),1);assert_eq!(r.diagnostics[0].rule,Rule::Coverage);
+    assert_eq!(lint("src/proof_for.rt",b"#![dialect(Rust)]\nfn BadName() {}\nfor \"embedded proof\" {}\n",&config).coverage,Coverage::Unsupported);
+    assert_eq!(lint("src/plain.rt",b"fn BadName() {}\n",&config).coverage,Coverage::Unsupported);
+    assert_eq!(lint("src/other.rt",b"#![dialect(Other)]\nfn BadName() {}\n",&config).coverage,Coverage::Unsupported);
+    assert_eq!(lint("src/malformed.rs",b"fn good(] {}",&config).coverage,Coverage::Unsupported);
+    assert_eq!(lint("src/quote.rs",b"fn good(){ let a = \"unterminated;",&config).coverage,Coverage::Unsupported);
+    assert_eq!(lint("src/bad.rs",&[0xff],&config).coverage,Coverage::Invalid);
+    assert_eq!(lint("src/bad.rs",b"fn x(){}\0",&config).coverage,Coverage::Invalid);
+    assert_eq!(lint("src/big.rs",&vec![b'a';MAX_SOURCE_BYTES+1],&config).coverage,Coverage::Invalid);
+    assert_eq!(lint("src/deep.rs",&vec![b'{';MAX_DEPTH+1],&config).coverage,Coverage::Invalid);
+    assert_eq!(lint("src/no_newline.rs",b"fn good(){}",&config).diagnostics[0].rule,Rule::FinalNewline);
+    // Name suppression only for exact path/rule/symbol, rationale retained.
+    let config=Config::parse(b"src/bad.rt\tRL001\tBadName\tlegacy external spelling issue 1\n").unwrap();
+    let r=lint("src/bad.rt",sample,&config);assert_eq!(r.diagnostics.len(),4);assert_eq!(r.suppressed.len(),1);
+    assert_eq!(r.suppressed[0].reason,"legacy external spelling issue 1");
+    assert_eq!(lint("src/other.rt",sample,&config).diagnostics.len(),5);
+    let config=Config::parse(b"generated.rs\tRL000\t-\tgenerated from pinned schema\n").unwrap();
+    let r=lint("generated.rs",b"fn BadName() {}\n",&config);assert_eq!(r.coverage,Coverage::Excluded);assert_eq!(r.exit_status(),2);
+    assert!(Config::parse(b"../bad.rs\tRL001\tBadName\twhy\n").is_err());
+    assert!(Config::parse(b"src/*.rs\tRL001\tBadName\twhy\n").is_err());
+    assert!(Config::parse(b"src/x.rs\tRL001\tBadName\t\n").is_err());
+    assert!(Config::parse(b"src/x.rs\tRL001\tBadName\twhy\nsrc/x.rs\tRL001\tBadName\tagain\n").is_err());
+    assert!(Config::parse(b"src/x.rs\tRL090\t-\tno hide coverage\n").is_err());
+    assert!(!valid_path("../src/x.rs"));assert!(!valid_path("/src/x.rs"));assert!(!valid_path("src//x.rs"));assert!(!valid_path("src/./x.rs"));assert!(!valid_path("src\\x.rs"));assert!(valid_path("src/x.rs"));
+    println!("rattle-lint lexical coverage, names, deterministic diagnostics, bounds, and exemptions passed");
+}

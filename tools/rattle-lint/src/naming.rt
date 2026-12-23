@@ -1,0 +1,143 @@
+#![dialect(Rust)]
+
+use crate::{Rule,MAX_DIAGNOSTICS};
+use crate::lexer::{Kind,Token};
+
+pub(crate) fn proof_word(s:&[u8])->bool{
+    for word in [b"ghost".as_slice(),b"requires".as_slice(),b"ensures".as_slice(),b"requires_io".as_slice(),
+        b"ensures_io".as_slice(),b"total_if".as_slice(),b"panics_only_if".as_slice(),b"claim".as_slice(),
+        b"claims".as_slice(),b"prove".as_slice(),b"proof".as_slice(),b"spec".as_slice(),b"logic".as_slice(),
+        b"axiom".as_slice(),b"macro".as_slice(),b"cancels".as_slice(),b"canceled".as_slice(),b"always".as_slice(),b"level".as_slice(),b"unfold".as_slice(),b"invariant".as_slice()]{
+        if s==word{return true;}
+    }
+    false
+}
+pub(crate) struct Finding{pub(crate) rule:Rule,pub(crate) start:usize,pub(crate) end:usize}
+pub(crate) struct Scan{pub(crate) findings:Vec<Finding>,pub(crate) examined:usize,pub(crate) skipped:usize}
+fn bare(s:&[u8])->&[u8]{
+    if s.starts_with(b"r#"){&s[2..]}else{s}
+}
+fn valid(rule:Rule,s:&[u8])->bool{
+    let s=bare(s);
+    if s==b"_"{return true;}
+    if s.is_empty(){return false;}
+    if rule==Rule::Pascal{
+        if !s[0].is_ascii_uppercase(){return false;}
+        return s.iter().all(|c|c.is_ascii_alphanumeric());
+    }
+    let mut start=0;
+    while start<s.len()&&s[start]==b'_'{start+=1;}
+    if start==s.len(){return false;}
+    let first=s[start];
+    if (rule==Rule::Snake&&!first.is_ascii_lowercase())||(rule==Rule::Upper&&!first.is_ascii_uppercase()){return false;}
+    let mut underscore=false;
+    for c in &s[start..]{
+        if *c==b'_'{
+            if underscore{return false;}underscore=true;
+        }else{
+            if !c.is_ascii_digit()&&!(rule==Rule::Snake&&c.is_ascii_lowercase())&&!(rule==Rule::Upper&&c.is_ascii_uppercase()){return false;}
+            underscore=false;
+        }
+    }
+    !underscore
+}
+fn t<'a>(src:&'a [u8],tokens:&[Token],i:usize)->&'a [u8]{
+    match tokens.get(i){Some(v)=>v.text(src),None=>b""}
+}
+fn name(tokens:&[Token],i:usize)->bool{matches!(tokens.get(i),Some(v) if v.kind==Kind::Name)}
+fn group(s:&[u8])->bool{s==b"("||s==b"["||s==b"{"}
+fn add(scan:&mut Scan,src:&[u8],token:Token,rule:Rule)->Result<(),usize>{
+    scan.examined+=1;
+    if !valid(rule,token.text(src)){
+        if scan.findings.len()>=MAX_DIAGNOSTICS{return Err(token.start);}
+        scan.findings.push(Finding{rule,start:token.start,end:token.end});
+    }Ok(())
+}
+fn enum_variants(scan:&mut Scan,src:&[u8],tokens:&[Token],open:usize)->Result<(),usize>{
+    let end=tokens[open].mate;let mut i=open+1;
+    let mut variants=Vec::new();
+    while i<end{
+        // Only simple variants with an optional balanced field group. No
+        // discriminants, opaque macro invocation or complex/generic header.
+        if !name(tokens,i){scan.skipped+=1;return Ok(());}
+        let variant=i;i+=1;
+        if t(src,tokens,i)==b"("||t(src,tokens,i)==b"{"{i=tokens[i].mate+1;}
+        if i<end&&t(src,tokens,i)!=b","{scan.skipped+=1;return Ok(());}
+        if i<end{i+=1;}
+        variants.push(variant);
+    }
+    for i in variants{add(scan,src,tokens[i],Rule::Pascal)?;}
+    Ok(())
+}
+pub(crate) fn scan(src:&[u8],tokens:&[Token])->Result<Scan,usize>{
+    let mut scan=Scan{findings:Vec::new(),examined:0,skipped:0};
+    let mut i=0;let mut abi=false;
+    while i<tokens.len(){
+        let text=t(src,tokens,i);
+        if tokens[i].kind==Kind::Abi{abi=true;i+=1;continue;}
+        if text==b"extern"{
+            let mut j=i+1;
+            if matches!(tokens.get(j),Some(v) if v.kind==Kind::Literal){j+=1;}
+            if t(src,tokens,j)==b"{"{scan.skipped+=1;i=tokens[j].mate+1;abi=false;continue;}
+            if t(src,tokens,j)==b"fn"||t(src,tokens,j)==b"safe"||t(src,tokens,j)==b"unsafe"{abi=true;}
+        }
+        if text==b"impl"&&(i==0||t(src,tokens,i-1)==b";"||t(src,tokens,i-1)==b"}"||t(src,tokens,i-1)==b"{"||t(src,tokens,i-1)==b"unsafe"||t(src,tokens,i-1)==b"default"){
+            // A trait implementation owns the method spelling in another
+            // declaration. If we encounter any 'for' in its header, skip the
+            // entire block; higher-ranked or uncertain headers are skipped too.
+            let mut j=i+1;let mut contract=false;let mut angles=0usize;let mut found=false;
+            while j<tokens.len()&&j-i<=MAX_HEADER_TOKENS{
+                let s=t(src,tokens,j);
+                if s==b"for"{contract=true;}
+                if s==b"<"{angles+=1;contract=true;}
+                if s==b">"&&angles>0{angles-=1;}
+                if s==b"{"&&angles==0{
+                    found=true;
+                    if contract{scan.skipped+=1;i=tokens[j].mate;}
+                    break;
+                }
+                if s==b";"||s==b"}"{break;}
+                if group(s){j=tokens[j].mate+1;}else{j+=1;}
+            }
+            if i>=j {i+=1;continue;}
+            if !found{return Err(tokens[i].start);}
+        }
+        // Only explicit named declaration prefixes with a following delimiter
+        // or type/initializer separator. Function-pointer types and anonymous
+        // pattern names are not mistaken for declarations.
+        let mut candidate=i+1;let mut rule=None;
+        if text==b"fn"&&name(tokens,candidate)&&(t(src,tokens,candidate+1)==b"("||t(src,tokens,candidate+1)==b"<"){rule=Some(Rule::Snake);}
+        else if text==b"mod"&&name(tokens,candidate)&&(t(src,tokens,candidate+1)==b"{"||t(src,tokens,candidate+1)==b";"){rule=Some(Rule::Snake);}
+        else if (text==b"struct"||text==b"enum"||text==b"trait")&&name(tokens,candidate){
+            let next=t(src,tokens,candidate+1);
+            if next==b"{"||next==b"("||next==b"<"||next==b";"||next==b":"||next==b"where"{rule=Some(Rule::Pascal);}
+        }else if text==b"type"&&name(tokens,candidate){
+            let next=t(src,tokens,candidate+1);
+            if next==b"<"||next==b"="||next==b":"||next==b";"{rule=Some(Rule::Pascal);}
+        }else if text==b"const"||text==b"static"{
+            if t(src,tokens,candidate)==b"mut"{candidate+=1;}
+            if name(tokens,candidate)&&(t(src,tokens,candidate+1)==b":"||t(src,tokens,candidate+1)==b"="){rule=Some(Rule::Upper);}
+        }else if text==b"let"&&t(src,tokens,candidate)==b"mut"{
+            candidate+=1;
+            if name(tokens,candidate){
+                let next=t(src,tokens,candidate+1);
+                if next==b":"||next==b"="||next==b";"{rule=Some(Rule::Snake);}
+            }
+        }
+        if let Some(rule)=rule{
+            if abi{scan.skipped+=1;abi=false;}else{add(&mut scan,src,tokens[candidate],rule)?;}
+            if text==b"enum"{
+                if t(src,tokens,candidate+1)==b"{"{
+                    enum_variants(&mut scan,src,tokens,candidate+1)?;
+                    // Variant groups are data declarations, not nested source
+                    // items. Skip the entire simple enum body.
+                    i=tokens[candidate+1].mate;
+                }else{scan.skipped+=1;}
+            }
+        }
+        if text==b";"||text==b"}"{abi=false;}
+        i+=1;
+    }
+    Ok(scan)
+}
+const MAX_HEADER_TOKENS:usize=512;
