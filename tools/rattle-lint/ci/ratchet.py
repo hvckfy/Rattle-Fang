@@ -8,8 +8,8 @@ checker, an exemption generator or a statement about unexamined declarations.
 from collections import Counter
 
 DEFINITE = frozenset(("RL001", "RL002", "RL003", "RL004"))
-COMPLETE_SUBSETS = frozenset(("supported-subset", "declaration-headers-only"))
-COVERAGE = COMPLETE_SUBSETS | {"invalid", "excluded", "unsupported"}
+ANALYZED_SUBSETS = frozenset(("supported-subset", "declaration-headers-only"))
+COVERAGE = ANALYZED_SUBSETS | {"invalid", "excluded", "unsupported"}
 
 
 def count_rows(rows, *, suppressed=False):
@@ -44,8 +44,15 @@ def compare_rows(before, after):
         newer = count_rows(new["findings"]) if new else Counter()
         for row in added_counts(older, newer):
             new_findings.append(dict(path=path, **row))
-        if new and new["coverage"] in COMPLETE_SUBSETS:
-            for row in added_counts(newer, older):
+        # A narrower projection can hide names rather than fix them. A new
+        # suppression is not a fix either. Count only an unmasked disappearance
+        # at the same or broader analyzed scope; the label is not a proof.
+        narrower = bool(old and new and old["coverage"] == "supported-subset"
+                        and new["coverage"] == "declaration-headers-only")
+        if new and new["coverage"] in ANALYZED_SUBSETS and not narrower:
+            masked = count_rows(new["suppressions"], suppressed=True)
+            previously_masked = count_rows(old["suppressions"], suppressed=True) if old else Counter()
+            for row in added_counts(newer + (masked - previously_masked), older):
                 resolved.append(dict(path=path, **row))
         if not new:
             continue  # Deleted source is not proof that its findings were fixed.
@@ -59,7 +66,7 @@ def compare_rows(before, after):
         current = new["coverage"]
         if current == "invalid":
             failures.append(dict(path=path, reason="invalid-or-limited-input"))
-        elif current not in COMPLETE_SUBSETS:
+        elif current not in ANALYZED_SUBSETS:
             manual.append(dict(path=path, reason="changed-source-not-fully-covered",
                                before=prior, after=current))
         elif old and prior == "supported-subset" and current == "declaration-headers-only":

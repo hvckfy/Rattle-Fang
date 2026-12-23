@@ -43,8 +43,13 @@ class RatchetTests(unittest.TestCase):
         self.assertFalse(delta["introduced_definite"])
         self.assertEqual(delta["manual_source_reviews"][0]["before"], "supported-subset")
         self.assertEqual(delta["manual_source_reviews"][0]["after"], "unsupported")
-        self.assertTrue(ratchet.compare_rows({"a.rt": old}, {"a.rt": row("b", "declaration-headers-only")})
-                        ["manual_source_reviews"])
+        narrow = ratchet.compare_rows({"a.rt": old}, {"a.rt": row("b", "declaration-headers-only")})
+        self.assertTrue(narrow["manual_source_reviews"])
+        self.assertFalse(narrow["no_longer_reported"])
+        hidden = ratchet.compare_rows({"a.rt": old},
+                                      {"a.rt": row("b", suppressed=[finding(9, severity="suppressed")])})
+        self.assertTrue(hidden["manual_source_reviews"])
+        self.assertFalse(hidden["no_longer_reported"])
 
     def test_new_and_existing_unsupported_source(self):
         for before in ({}, {"a.rt": row("a", "unsupported")}):
