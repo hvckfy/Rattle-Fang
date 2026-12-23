@@ -43,6 +43,7 @@ pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
 pub use crate::cors::Cors;
 pub use crate::html::escape_html_text;
 pub use crate::http2_server::{Http2Config, Http2Server};
+pub use crate::http2_session::Http2Context;
 pub use crate::mime::mime_type_for_name;
 pub use crate::input_error::{InputError, InputErrorKind, InputErrors};
 pub use crate::json::{quote_json_string, JsonError, JsonFieldError, JsonIntegerError, JsonText};
@@ -370,6 +371,10 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
                     let (mut response, normal) = match outcome {
                         Outcome::Normal(r) => (r, true), Outcome::Terminal(r) => (r, false),
                     };
+                    if response.has_http2_trailers() {
+                        return Some(Wire::Buffered(protocol::application_error(version,
+                            ApplicationError::Internal, request.method() == b"HEAD")?, Next::StagedClose));
+                    }
                     if let Some(upgrade) = response.upgrade.take() {
                         if !request.upgrade || !normal {
                             return Some(Wire::Buffered(protocol::application_error(version,

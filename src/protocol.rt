@@ -52,6 +52,7 @@ pub struct Request {
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(super) body: Vec<u8>,
     pub(super) upgrade: bool,
+    pub(super) http2: Option<Box<crate::Http2Context>>,
 }
 
 fn unreadable() -> InputError { InputError::new(InputErrorKind::Document, Vec::new()) }
@@ -86,7 +87,7 @@ impl Request {
     fn from_line(method: &[u8], target: &[u8]) -> Self {
         let path_end = target.iter().position(|b| *b == b'?').unwrap_or(target.len());
         Self { peer: None, client: None, method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(),
-            headers: Vec::new(), body: Vec::new(), upgrade: false }
+            headers: Vec::new(), body: Vec::new(), upgrade: false, http2: None }
     }
 
     /// Internal transport bridge: HTTP/2 validates all field semantics and
@@ -96,7 +97,7 @@ impl Request {
         body: Vec<u8>, peer: Option<SocketAddr>) -> Self {
         let path_end = target.iter().position(|byte| *byte == b'?').unwrap_or(target.len());
         let mut request = Self { peer: None, client: None, method, target, path_end,
-            captures: Vec::new(), headers, body, upgrade: false };
+            captures: Vec::new(), headers, body, upgrade: false, http2: None };
         request.set_peer(peer);
         request
     }
@@ -117,6 +118,10 @@ impl Request {
     /// Behind a proxy this is the proxy. Header fields never change it.
     /// Requests from `testing::exchange` have no peer.
     pub fn peer_addr(&self) -> Option<SocketAddr> { self.peer }
+
+    /// Read-only cooperative cancellation context for a dispatched HTTP/2
+    /// request. Other transports and synthetic HTTP/1 exchanges return None.
+    pub fn http2_context(&self) -> Option<&crate::Http2Context> { self.http2.as_ref().map(|context| &**context) }
 
     /// Return the original validated method token.
     pub fn method(&self) -> &[u8] { &self.method }
@@ -441,6 +446,13 @@ pub struct Response {
     pub(super) deferred: Option<Box<crate::suspend::Plan>>,
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     header_bytes: usize,
+    http2_trailers: Option<Box<Http2Trailers>>,
+}
+
+#[derive(Clone)]
+struct Http2Trailers {
+    fields: Vec<crate::hpack::Header>,
+    bytes: usize,
 }
 
 impl Response {
@@ -541,17 +553,47 @@ impl Response {
         Ok(())
     }
 
+    /// Append one lowercase HTTP/2 response trailer, separate from ordinary
+    /// response headers. A real HTTP/2 callback context is required. HEAD,
+    /// bodyless statuses, producers, upgrades and deferred drafts reject it.
+    /// At most 16 fields and 4096 decoded bytes (32-byte cost per field).
+    /// Invalid or unsupported additions leave the draft unchanged.
+    pub fn add_http2_trailer(&mut self, request: &Request, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
+        if request.http2_context().is_none() || request.method() == b"HEAD"
+            || matches!(&self.reason[..3], b"204" | b"205" | b"304")
+            || self.producer.is_some() || self.upgrade.is_some() || self.deferred.is_some() {
+            return Err("HTTP/2 trailers unavailable");
+        }
+        let cost = name.len().checked_add(value.len()).and_then(|bytes| bytes.checked_add(32)).ok_or(INVALID_METADATA)?;
+        if cost > 4096 || !crate::http2_fields::valid_response_trailer(name, value) { return Err(INVALID_METADATA); }
+        if let Some(trailers) = &self.http2_trailers {
+            if trailers.fields.len() >= 16 || cost > 4096 - trailers.bytes { return Err(INVALID_METADATA); }
+        }
+        let field = crate::hpack::Header { name: name.to_vec(), value: value.to_vec(), sensitive: true };
+        if let Some(trailers) = &mut self.http2_trailers {
+            trailers.bytes += cost;
+            trailers.fields.push(field);
+        } else {
+            self.http2_trailers = Some(Box::new(Http2Trailers { fields: vec![field], bytes: cost }));
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_http2_trailers(&self) -> bool { self.http2_trailers.is_some() }
+
     /// Internal HTTP/2 buffered bridge. Streaming, upgrade and deferred
     /// producers are not invoked by this conversion; the caller handles the
     /// unsupported draft without serializing an HTTP/1 response.
-    pub(super) fn into_http2_parts(self) -> Option<(&'static [u8], Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>)> {
+    pub(super) fn into_http2_parts(self) -> Option<(&'static [u8], Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>, Vec<crate::hpack::Header>)> {
         if self.producer.is_some() || self.upgrade.is_some() || self.deferred.is_some() { return None; }
-        Some((self.reason, self.headers, self.body))
+        let trailers = match self.http2_trailers { Some(trailers) => trailers.fields, None => Vec::new() };
+        Some((self.reason, self.headers, self.body, trailers))
     }
 
     pub(super) fn copy_draft(&self) -> Self {
         let mut copy = Self::empty_headers(self.reason, self.body.as_slice().to_vec());
         for (name, value) in &self.headers { copy.insert(name, value.as_slice().to_vec()); }
+        copy.http2_trailers = self.http2_trailers.clone();
         copy
     }
 
@@ -635,7 +677,7 @@ impl Response {
     }
 
     fn empty_headers(reason: &'static [u8], body: Vec<u8>) -> Self {
-        Self { reason, body, producer: None, upgrade: None, deferred: None, headers: Vec::new(), header_bytes: 0 }
+        Self { reason, body, producer: None, upgrade: None, deferred: None, headers: Vec::new(), header_bytes: 0, http2_trailers: None }
     }
 
     pub(super) fn method_not_allowed(allow: Vec<u8>) -> Self {
@@ -1259,6 +1301,7 @@ fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], bo
 }
 
 pub(super) fn handler_response(version: Version, response: &Response, method: &[u8], reuse: bool) -> Option<Vec<u8>> {
+    if response.has_http2_trailers() { return None; }
     serialize(version, response.reason, &response.headers, &response.body, method == b"HEAD", reuse)
 }
 
@@ -2270,4 +2313,15 @@ fn redirect_validates_path_separately_from_query() {
         b"/.?q", b"/x%2fy", b"/x\\y", b"/x:y", b"/#frag", b"/x?%", b"/?x=%0A", b"/?x=%7f",
         b"/?x=\\y", b"/?x=\r\nInjected: y"];
     for &raw in bad { assert!(Response::redirect(raw).is_none()); }
+}
+
+#[test]
+fn http1_request_cannot_attach_http2_trailers() {
+    let request = Request::from_line(b"GET", b"/");
+    assert!(request.http2_context().is_none());
+    let mut response = Response::new(Status::Ok, b"old".to_vec()).unwrap();
+    assert!(response.add_http2_trailer(&request, b"x-result", b"ok").is_err());
+    assert!(!response.has_http2_trailers());
+    assert_eq!(handler_response(Version::V11, &response, b"GET", false).unwrap(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nold");
 }

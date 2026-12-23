@@ -8,6 +8,9 @@ on:
       - 'specs/**'
       - 'tests/http2_*'
       - 'tests/BUILD.bazel'
+      - 'tests/consumer/http2_fixture.rt'
+      - 'tests/consumer/BUILD.bazel'
+      - 'tests/consumer/MODULE.bazel*'
       - 'BUILD.bazel'
       - 'MODULE.bazel*'
       - '.bazelversion'
@@ -49,17 +52,18 @@ jobs:
       - name: Reuse checked standard library proofs
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Build proof-enabled HTTP/2 listener fixture
+      - name: Build proof-enabled HTTP/2 listener from a separate consumer module
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          cd tests/consumer
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false //tests:http2_fixture
+            --sandbox_default_allow_network=false //:http2_fixture
       - name: Verify actual loopback raw wire and installed curl capability
         run: |
           set -o pipefail
           mkdir -p "$RUNNER_TEMP/http2-pilot"
           python3 --version | tee "$RUNNER_TEMP/http2-pilot/python.txt"
-          timeout 120s python3 -I tests/http2_wire.py bazel-bin/tests/http2_fixture \
+          timeout 120s python3 -I tests/http2_wire.py tests/consumer/bazel-bin/http2_fixture \
             2>&1 | tee "$RUNNER_TEMP/http2-pilot/results.txt"
       - name: Retain observed outcomes
         if: always()
