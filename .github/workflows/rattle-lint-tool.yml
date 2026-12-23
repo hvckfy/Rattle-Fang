@@ -73,6 +73,16 @@ jobs:
           if test "$SOURCE_SHA" != "$TOOL_SHA"; then
             python3 -I tools/rattle-lint/ci/inventory.py --repo . --tool "$tool" --source-sha "$TOOL_SHA" --tool-sha "$TOOL_SHA" --report "$report/head.json"
           fi
+      - name: Measure coverage on the frozen first-census corpus
+        env:
+          TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          reference=842636c2476fdaa7f242b3a47d85b183e95873bf
+          tool="$GITHUB_WORKSPACE/tools/rattle-lint/bazel-bin/rattle_lint_cli"
+          python3 -I tools/rattle-lint/ci/inventory.py --repo . --tool "$tool" \
+            --source-sha "$reference" --tool-sha "$TOOL_SHA" \
+            --report "$RUNNER_TEMP/rattle-lint-inventory/reference-842636c2.json"
       - name: Retain complete source inventory and explicit coverage
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:

@@ -53,3 +53,9 @@ Dedicated hosted Ubuntu 24.04 proof-enabled CLI/library/fixture builds (fallback
 ## Read-only repository inventory
 
 The hosted tool workflow uses the native CLI to report each tracked `.rt` or `.rs` at the named source commit. A Python standard-library CI helper materializes only regular Git blobs into a temporary directory, validates the CLI's exit code against every file's coverage row, and publishes JSON with the source commit, tool commit and binary digest, Git blob IDs, coverage and diagnostics. The report groups definite RL001–RL004 findings separately from RL090–RL092 coverage diagnostics and explicit suppressions, by subsystem, rule and severity. Package and tool subdirectories are separate groups. The report is descriptive, not a grandfathering list or approval of unsupported files. The helper caps raw tree output at 16 MiB, native output at 8 MiB per 64 paths and 64 MiB total, and aggregate findings/suppressions at 100,000. Unrepresentable paths, missing rows, incomplete output and size limits fail the inventory instead of silently omitting sources. The public CLI and Fang consumers do not depend on Python. See [Fang coding and review conventions](../../docs/CODE_STYLE.md).
+
+### Narrow `proof` value context in Rust-style input
+
+A direct, optionally mutable `let proof = <literal>;` in a brace group is an ordinary binding. The same spelling used as a whole positional argument in a directly nested call in that same group is recognized as a value, not as embedded AnTT. This is a conservative lexical exception, not name or type resolution. Expressions, unknown scopes, nonliteral initializers and genuine proof constructs are not declared clean by this exception. No fixture or path is exempted.
+
+The hosted workflow retains `reference-842636c2.json` for direct comparison with the first full tracked-source census. Compare both exact source SHA and per-path blob IDs before attributing a change to tool coverage.
