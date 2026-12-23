@@ -38,6 +38,7 @@ type result struct {
 	ElapsedNS   int64         `json:"elapsed_ns"`
 	Connections int           `json:"connections"`
 	LatencyNS   []int64       `json:"latency_ns"`
+	LateNS      []int64       `json:"late_ns"`
 	Errors      []string      `json:"errors"`
 	Workers     []workerTrace `json:"workers,omitempty"`
 }
@@ -157,6 +158,7 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 				request.ExchangeNS = time.Since(begin).Nanoseconds()
 				tracedConn.firstByteNS = &request.FirstByteNS
 			}
+			late := time.Since(start).Nanoseconds()
 			err = exchange(conn, reader, address, want, data, i == onConn)
 			if tracedConn != nil {
 				tracedConn.firstByteNS = nil
@@ -167,6 +169,7 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 			}
 			latency := time.Since(start).Nanoseconds()
 			out.LatencyNS = append(out.LatencyNS, latency)
+			out.LateNS = append(out.LateNS, late)
 			if trace != nil {
 				request.ValidatedNS = request.StartNS + latency
 				trace.Requests = append(trace.Requests, request)
@@ -247,6 +250,7 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	for _, worker := range results {
 		out.Connections += worker.Connections
 		out.LatencyNS = append(out.LatencyNS, worker.LatencyNS...)
+		out.LateNS = append(out.LateNS, worker.LateNS...)
 		out.Errors = append(out.Errors, worker.Errors...)
 	}
 	return out

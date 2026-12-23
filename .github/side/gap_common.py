@@ -36,6 +36,12 @@ def memory(pid):
     return row
 
 
+def stolen(cpus):
+    wanted = {f"cpu{cpu}" for cpu in cpus.split(",")}
+    with open("/proc/stat") as stat:
+        return sum(int(line.split()[8]) for line in stat if line.split()[0] in wanted) / TICK
+
+
 def switches(pid):
     voluntary = forced = 0
     for task in os.listdir(f"/proc/{pid}/task"):
@@ -58,12 +64,20 @@ def load(client, port, cpus, clients, batch, total, rate=0):
         report = json.load(out)
     latency = sorted(report["latency_ns"])
     seconds, count = report["elapsed_ns"] / 1e9, len(latency)
+    # Split each latency into the delay before the send and the exchange itself.
+    pairs = sorted(zip(report["latency_ns"], report["late_ns"]))
+    tail = pairs[int(0.99 * count):]
+    exchange = sorted(whole - late for whole, late in pairs)
+    lateness = sorted(report["late_ns"])
 
     def at(q):
         return round(latency[min(count - 1, int(q * count))] / 1e6, 3)
 
     return seconds, count, {"errors": len(report["errors"]), "rps": round(count / seconds), "p50_ms": at(0.5),
                             "p95_ms": at(0.95), "p99_ms": at(0.99), "p999_ms": at(0.999),
+                            "exchange_p50_ms": exchange[count // 2] / 1e6, "exchange_p99_ms": exchange[int(0.99 * count)] / 1e6,
+                            "late_p50_ms": lateness[count // 2] / 1e6, "late_p99_ms": lateness[int(0.99 * count)] / 1e6,
+                            "tail_late_share": round(sum(late for _, late in tail) / max(1, sum(whole for whole, _ in tail)), 3),
                             "client_cpus": round((usage.ru_utime + usage.ru_stime) / seconds, 2),
                             "client_user_us": round(usage.ru_utime / count * 1e6, 2),
                             "client_system_us": round(usage.ru_stime / count * 1e6, 2),
@@ -87,15 +101,15 @@ def measure(client, command, layout, clients, batch, rate=0, total=None, keep=Fa
             port = int(line.split()[1])
             load(client, port, client_cpus, clients, batch, clients * batch * 2)
             total = total or (32768 if batch == 1 else 196608)
-            watcher = watch(server.pid) if watch else None
-            if watcher:
-                time.sleep(1)
+            watcher = watch(port) if watch else None
+            steal = stolen(server_cpus), stolen(client_cpus)
             cpu, before = cpu_seconds(server.pid), switches(server.pid)
             seconds, count, row = load(client, port, client_cpus, clients, batch, total, rate)
             if watcher:
-                subprocess.run(["sudo", "pkill", "-INT", "-x", "perf"], check=True)
-                watcher.wait(timeout=30)
+                row["trace"] = watcher()
             row["requests"] = count
+            row["server_steal"], row["client_steal"] = (
+                round((stolen(cpus) - before) / seconds, 4) for cpus, before in zip((server_cpus, client_cpus), steal))
             row.update(memory(server.pid))
             row["server_cpus"] = round((cpu_seconds(server.pid) - cpu) / seconds, 2)
             row["server_us"] = round((cpu_seconds(server.pid) - cpu) / count * 1e6, 2)
