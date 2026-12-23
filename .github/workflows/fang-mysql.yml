@@ -1,0 +1,97 @@
+name: Fang MySQL and MariaDB package
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-mysql/**'
+      - 'packages/fang-tls-openssl/**'
+      - '.github/workflows/fang-mysql.yml'
+      - '.bazelversion'
+      - 'src/**'
+      - 'specs/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-mysql/**'
+      - 'packages/fang-tls-openssl/**'
+      - '.github/workflows/fang-mysql.yml'
+      - '.bazelversion'
+      - 'src/**'
+      - 'specs/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  backend:
+    name: ${{ matrix.backend }} verified TLS integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: MySQL
+            image: mysql:8.4.13.1@sha256:5f6879400661ce93f2d9080c9855cb8b3e2a65b1a509986abb21e78f44268b00
+            version: '8.4.13'
+          - backend: MariaDB
+            image: mariadb:11.8.10-noble@sha256:8ae188b3e7aef0a748fdaa35dbb6274e3c5ebbc0b21a33aca97077f8d52143a5
+            version: '11.8.10'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Install existing reviewed OpenSSL adapter dependency
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Build native client conditional verdict and protocol tests
+        working-directory: packages/fang-mysql
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:backend_test
+          bash ci/check-verdict.sh bazel-bin/backend_test.verdict.axioms
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=errors //:mysql_test
+      - name: Build independent Fang application with same conditional verdict
+        working-directory: packages/fang-mysql/consumer
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fixture
+          bash ../ci/check-verdict.sh bazel-bin/fixture.verdict.axioms
+      - name: Run the same semantic fixture against the pinned backend
+        env:
+          BACKEND: ${{ matrix.backend }}
+          IMAGE: ${{ matrix.image }}
+          VERSION: ${{ matrix.version }}
+        run: bash packages/fang-mysql/ci/backend.sh

@@ -1,0 +1,326 @@
+//! Verified-TLS-only MySQL/MariaDB connection. No plaintext credentials.
+use crate::{wire, Error, Parameter, Reply, ResultSet, Done};
+use fang_tls_openssl::{cleanse, sha256, TlsStream};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+fn max_time() -> Duration { Duration::from_secs(60) }
+const SET_CHARSET: &[u8] = b"\x03SET NAMES utf8mb4 COLLATE utf8mb4_general_ci";
+
+/// Explicit address and expected certificate identity; never formatted or logged.
+pub struct Config {
+    address: SocketAddr,
+    identity: String,
+    ca: String,
+    user: String,
+    database: String,
+    password: Vec<u8>,
+}
+
+impl Config {
+    pub fn new(address: SocketAddr, identity: &str, ca_file: &str, user: &str,
+        database: &str, password: &[u8]) -> Result<Self, Error> {
+        if address.port() == 0 || identity.is_empty() || identity.len() > 253
+            || identity.as_bytes().contains(&0) || ca_file.is_empty() || ca_file.len() > 4095
+            || ca_file.as_bytes().contains(&0) || user.is_empty() || user.len() > 128
+            || user.as_bytes().contains(&0) || database.is_empty() || database.len() > 128
+            || database.as_bytes().contains(&0) || password.is_empty() || password.len() > 1024
+            || password.contains(&0) { return Err(Error::InvalidInput); }
+        Ok(Self { address, identity: String::from(identity), ca: String::from(ca_file),
+            user: String::from(user), database: String::from(database), password: password.to_vec() })
+    }
+}
+impl Drop for Config {
+    fn drop(&mut self) { cleanse(self.password.as_mut_slice()); }
+}
+
+struct Secret32([u8; 32]);
+impl Drop for Secret32 {
+    fn drop(&mut self) { cleanse(&mut self.0); }
+}
+
+struct Secret(Vec<u8>);
+impl Drop for Secret {
+    fn drop(&mut self) { cleanse(self.0.as_mut_slice()); }
+}
+
+fn scramble(password: &[u8], nonce: &[u8; 20]) -> Result<Secret32, Error> {
+    let a = Secret32(sha256(password).map_err(|_| Error::Authentication)?);
+    let b = Secret32(sha256(&a.0).map_err(|_| Error::Authentication)?);
+    let mut challenge = Secret(Vec::with_capacity(52));
+    challenge.0.extend_from_slice(&b.0);
+    challenge.0.extend_from_slice(nonce);
+    let c = Secret32(sha256(&challenge.0).map_err(|_| Error::Authentication)?);
+    let mut response = Secret32([0; 32]);
+    for i in 0..32 { response.0[i] = a.0[i] ^ c.0[i]; }
+    Ok(response)
+}
+
+fn io_error(error: io::Error) -> Error {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
+        _ => Error::Io,
+    }
+}
+
+pub(crate) struct Deadline { start: Instant, timeout: Duration }
+impl Deadline {
+    pub(crate) fn new(timeout: Duration) -> Result<Self, Error> {
+        if timeout == Duration::ZERO || timeout > max_time() { return Err(Error::InvalidInput); }
+        Ok(Self { start: Instant::try_now().map_err(|_| Error::Io)?, timeout })
+    }
+    pub(crate) fn remaining(&self) -> Result<Duration, Error> {
+        let now = Instant::try_now().map_err(|_| Error::Io)?;
+        let spent = now.checked_duration_since(self.start).ok_or(Error::Io)?;
+        if spent >= self.timeout { return Err(Error::Timeout); }
+        Ok(self.timeout - spent)
+    }
+}
+
+trait Timed {
+    fn read_timed(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize>;
+    fn write_timed(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize>;
+}
+
+impl Timed for TcpStream {
+    fn read_timed(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.set_read_timeout(Some(timeout))?; self.read(data)
+    }
+    fn write_timed(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize> {
+        self.set_write_timeout(Some(timeout))?; self.write(data)
+    }
+}
+impl Timed for TlsStream {
+    fn read_timed(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.read_with_timeout(data, timeout)
+    }
+    fn write_timed(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize> {
+        self.write_with_timeout(data, timeout)
+    }
+}
+
+struct Channel<T: Timed> { socket: T, sequence: u8, budget: usize }
+impl<T: Timed> Channel<T> {
+    fn new(socket: T) -> Self { Self { socket, sequence: 0, budget: wire::MAX_RESULT } }
+    fn exact_read(&mut self, mut data: &mut [u8], deadline: &Deadline) -> Result<(), Error> {
+        while !data.is_empty() {
+            let count = self.socket.read_timed(data, deadline.remaining()?).map_err(io_error)?;
+            if count == 0 || count > data.len() { return Err(Error::Io); }
+            data = &mut data[count..];
+        }
+        deadline.remaining()?;
+        Ok(())
+    }
+    fn exact_write(&mut self, mut data: &[u8], deadline: &Deadline) -> Result<(), Error> {
+        while !data.is_empty() {
+            let count = self.socket.write_timed(data, deadline.remaining()?).map_err(io_error)?;
+            if count == 0 || count > data.len() { return Err(Error::Io); }
+            data = &data[count..];
+        }
+        deadline.remaining()?;
+        Ok(())
+    }
+    fn send(&mut self, data: &[u8], deadline: &Deadline) -> Result<(), Error> {
+        let header = wire::packet_header(data.len(), self.sequence)?;
+        self.exact_write(&header, deadline)?;
+        self.exact_write(data, deadline)?;
+        self.sequence = self.sequence.wrapping_add(1);
+        Ok(())
+    }
+    fn receive(&mut self, deadline: &Deadline) -> Result<Vec<u8>, Error> {
+        let mut header = [0; 4];
+        self.exact_read(&mut header, deadline)?;
+        let length = wire::packet_length(header, self.sequence)?;
+        if length > self.budget { return Err(Error::Limit); }
+        self.budget -= length;
+        let mut bytes = vec![0; length];
+        self.exact_read(&mut bytes, deadline)?;
+        self.sequence = self.sequence.wrapping_add(1);
+        Ok(bytes)
+    }
+    fn command(&mut self, data: &[u8], deadline: &Deadline) -> Result<(), Error> {
+        self.sequence = 0;
+        self.send(data, deadline)
+    }
+    fn reply(&mut self, deadline: &Deadline) -> Result<Vec<u8>, Error> {
+        let body = self.receive(deadline)?;
+        if body[0] == 0xff { return Err(wire::server_error(&body)?); }
+        Ok(body)
+    }
+    fn command_ok(&mut self, data: &[u8], deadline: &Deadline) -> Result<Done, Error> {
+        self.command(data, deadline)?;
+        wire::ok(&self.reply(deadline)?)
+    }
+}
+
+/// A single authenticated synchronous session. Any protocol/SQL/transport
+/// failure during an exchange closes it; no implicit retry or reconnect.
+pub struct Connection {
+    channel: Option<Channel<TlsStream>>,
+    active: bool,
+    database: String,
+    timeout: Duration,
+}
+
+impl Connection {
+    pub fn connect(config: &Config, startup_timeout: Duration, operation_timeout: Duration) -> Result<Self, Error> {
+        Deadline::new(operation_timeout)?;
+        let deadline = Deadline::new(startup_timeout)?;
+        let socket = TcpStream::connect_timeout(&config.address, deadline.remaining()?).map_err(io_error)?;
+        socket.set_nodelay(true).map_err(io_error)?;
+        let mut plain = Channel::new(socket);
+        let greeting = wire::greeting(&plain.reply(&deadline)?)?;
+        plain.send(&wire::ssl_request(greeting.capabilities), &deadline)?;
+        let sequence = plain.sequence;
+        // The socket has sent only the protocol SSLRequest; no credentials.
+        let tls = TlsStream::upgrade(plain.socket, config.identity.as_str(), config.ca.as_str(), deadline.remaining()?)
+            .map_err(|e| if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) { Error::Timeout } else { Error::TransportSecurity })?;
+        let mut channel = Channel::new(tls);
+        channel.sequence = sequence;
+        let response = scramble(&config.password, &greeting.nonce)?;
+        let hello = Secret(wire::handshake(greeting.capabilities, config.user.as_str(), config.database.as_str(), &response.0));
+        channel.send(&hello.0, &deadline)?;
+        drop(hello);
+        drop(response);
+        let mut switched = false;
+        let mut confirmed = false;
+        let mut authenticated = false;
+        for _ in 0..4 {
+            let packet = channel.reply(&deadline)?;
+            match packet.as_slice() {
+                [0x01, 0x03] if !confirmed => confirmed = true,
+                [0x01, 0x04] if !confirmed => {
+                    let mut password = Secret(Vec::with_capacity(config.password.len() + 1));
+                    password.0.extend_from_slice(&config.password);
+                    password.0.push(0);
+                    // Only inside the verified TLS stream, never raw TCP.
+                    channel.send(&password.0, &deadline)?;
+                    confirmed = true;
+                }
+                _ if packet[0] == 0xfe && !confirmed && !switched => {
+                    let nonce = wire::auth_switch(&packet)?;
+                    let answer = scramble(&config.password, &nonce)?;
+                    channel.send(&answer.0, &deadline)?;
+                    switched = true;
+                }
+                _ if packet[0] == 0 && confirmed => {
+                    if wire::ok(&packet)?.in_transaction { return Err(Error::Protocol); }
+                    authenticated = true;
+                    break;
+                }
+                _ => return Err(Error::Authentication),
+            }
+        }
+        if !authenticated { return Err(Error::Authentication); }
+        if channel.command_ok(SET_CHARSET, &deadline)?.in_transaction { return Err(Error::Protocol); }
+        Ok(Self { channel: Some(channel), active: false, database: config.database.clone(), timeout: operation_timeout })
+    }
+
+    pub fn is_open(&self) -> bool { self.channel.is_some() }
+    pub fn in_transaction(&self) -> bool { self.active }
+
+    pub fn execute(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<Reply, Error> {
+        let prepare = wire::prepare(sql)?;
+        // Validate parameter count and sizes before touching the network.
+        let mut execute = wire::execute(0, parameters)?;
+        let deadline = Deadline::new(self.timeout)?;
+        let mut channel = self.channel.take().ok_or(Error::Closed)?;
+        channel.budget = wire::MAX_RESULT;
+        let result = execute_statement(&mut channel, &prepare, &mut execute, parameters.len(), &deadline);
+        match result {
+            Ok((reply, active)) => {
+                self.active = active;
+                self.channel = Some(channel);
+                Ok(reply)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn fixed(&mut self, sql: &[u8]) -> Result<(), Error> {
+        let deadline = Deadline::new(self.timeout)?;
+        let mut channel = self.channel.take().ok_or(Error::Closed)?;
+        channel.budget = wire::MAX_RESULT;
+        let done = channel.command_ok(sql, &deadline)?;
+        self.active = done.in_transaction;
+        self.channel = Some(channel);
+        Ok(())
+    }
+
+    pub fn begin(&mut self) -> Result<(), Error> {
+        if self.active { return Err(Error::InvalidInput); }
+        self.fixed(b"\x03START TRANSACTION")?;
+        if !self.active { self.channel = None; return Err(Error::Protocol); }
+        Ok(())
+    }
+    pub fn commit(&mut self) -> Result<(), Error> {
+        if !self.active { return Err(Error::InvalidInput); }
+        self.fixed(b"\x03COMMIT")?;
+        if self.active { self.channel = None; return Err(Error::Protocol); }
+        Ok(())
+    }
+    pub fn rollback(&mut self) -> Result<(), Error> {
+        if !self.active { return Err(Error::InvalidInput); }
+        self.fixed(b"\x03ROLLBACK")?;
+        if self.active { self.channel = None; return Err(Error::Protocol); }
+        Ok(())
+    }
+
+    // Only idle sessions returned explicitly to a pool are eligible for reset.
+    pub(crate) fn reset(&mut self) -> Result<(), Error> {
+        if self.active { return Err(Error::InvalidInput); }
+        let deadline = Deadline::new(self.timeout)?;
+        let mut channel = self.channel.take().ok_or(Error::Closed)?;
+        channel.budget = wire::MAX_RESULT;
+        if channel.command_ok(b"\x1f", &deadline)?.in_transaction { return Err(Error::Protocol); }
+        let mut select = vec![2];
+        select.extend_from_slice(self.database.as_bytes());
+        if channel.command_ok(&select, &deadline)?.in_transaction { return Err(Error::Protocol); }
+        if channel.command_ok(SET_CHARSET, &deadline)?.in_transaction { return Err(Error::Protocol); }
+        self.channel = Some(channel);
+        Ok(())
+    }
+}
+
+fn read_columns(channel: &mut Channel<TlsStream>, count: usize, deadline: &Deadline)
+    -> Result<Vec<wire::Column>, Error> {
+    if count > wire::MAX_COLUMNS { return Err(Error::Limit); }
+    let mut columns = Vec::new();
+    for _ in 0..count { columns.push(wire::column(&channel.reply(deadline)?)?); }
+    if count != 0 { wire::eof(&channel.reply(deadline)?)?; }
+    Ok(columns)
+}
+
+fn execute_statement(channel: &mut Channel<TlsStream>, prepare: &[u8], execute: &mut [u8],
+    parameters: usize, deadline: &Deadline) -> Result<(Reply, bool), Error> {
+    channel.command(prepare, deadline)?;
+    let statement = wire::prepared(&channel.reply(deadline)?)?;
+    read_columns(channel, statement.parameters, deadline)?;
+    read_columns(channel, statement.columns, deadline)?;
+    if statement.parameters != parameters { return Err(Error::InvalidInput); }
+    execute[1..5].copy_from_slice(&statement.id.to_le_bytes());
+    channel.command(execute, deadline)?;
+    let packet = channel.reply(deadline)?;
+    let (result, active) = if packet[0] == 0 {
+        if statement.columns != 0 { return Err(Error::Protocol); }
+        let done = wire::ok(&packet)?;
+        let active = done.in_transaction;
+        (Reply::Done(done), active)
+    } else {
+        let count = wire::result_columns(&packet)?;
+        if count != statement.columns { return Err(Error::Protocol); }
+        let columns = read_columns(channel, count, deadline)?;
+        let mut rows = Vec::new();
+        let active = loop {
+            let row = channel.reply(deadline)?;
+            if row[0] == 0xfe { break wire::eof(&row)?; }
+            if rows.len() == wire::MAX_ROWS { return Err(Error::Limit); }
+            rows.push(wire::binary_row(&row, &columns)?);
+        };
+        (Reply::Rows(ResultSet { columns, rows }), active)
+    };
+    // COM_STMT_CLOSE has no server reply; do not retain statement IDs.
+    channel.command(&wire::close_statement(statement.id), deadline)?;
+    Ok((result, active))
+}
