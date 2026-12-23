@@ -47,6 +47,13 @@ mod good_module;
     assert_eq!(r.exit_status(),1);assert_eq!(r.diagnostics.len(),1);
     assert_eq!(r.diagnostics[0].symbol,"BadName");assert_eq!(r.diagnostics[0].line,4);
     assert_eq!(r.skipped_contexts,2);assert!(r.opaque_groups>=7);
+    // Same named-postcondition boundary as the chunk delimiter in PR #438.
+    // These are inert parser fixtures; the compiler owns the proof verdict.
+    let delimiter_fixture = "#[total]\npub(super) fn delimiter(byte: u8) -> bool\n ensures cr { byte ≡ 13 → result ≡ true }\n ensures lf { byte ≡ 10 → result ≡ true }\n { byte == 13 || byte == 10 }\nfn AfterDelimiter() {}\n";
+    let narrow=lint("src/delimiter.rt",delimiter_fixture.as_bytes(),&config);
+    assert_eq!(narrow.coverage,Coverage::PlainHeaders);assert_eq!(narrow.examined_names,2);
+    assert_eq!(narrow.diagnostics.len(),1);assert_eq!(narrow.diagnostics[0].symbol,"AfterDelimiter");
+    assert_eq!(narrow.diagnostics[0].line,6);
     assert_eq!(lint("src/plain.rt",b"fn good(){}\n",&config).coverage,Coverage::PlainHeaders);
     for unknown in [
         b"fn BadName(){}\nstruct Unsupported;\n".as_slice(),
