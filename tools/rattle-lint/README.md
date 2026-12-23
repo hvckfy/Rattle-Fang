@@ -1,10 +1,12 @@
-# rattle-lint (0.1.0, experimental tool)
+# Fang's native naming and coverage checker (0.1.0, experimental)
 
 Standalone native Rattle executable and reusable lint library. No Fang core or runtime dependency, new external parser, or FFI. Pinned Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1. This is a conservative **lexical subset**, not the compiler, formatter, proof checker, semantic name resolver or production quality gate. It never writes source, expands macros, or offers automatic fixes. Hosted CI only under the repository's build policy.
 
 The pinned upstream [compiler parser](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/syntax) and [formatter](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tools/format) have exact syntax spans; the formatter also documents refusal cases. Both compiler syntax and format targets use `proves_on_build=False`, front compiler logic and eight threads; syntax is marked large. Linking them into this small standalone tool was not selected without new dependency/hosted resource review. The lexer instead conservatively recognizes an explicitly smaller grammar. Upstream [AnTT marker inventory](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/syntax/src/glance.rt) informs whole-file unsupported detection, including the `for` + quoted-literal form.
 
 ## CLI
+
+Use this repository's `//:rattle_lint_cli` Bazel target and `bazel-bin/rattle_lint_cli` executable. [RattleKit v0.2.0](https://github.com/ohernandezdev/rattlekit/tree/v0.2.0) provides a different `rattle-lint` command on `PATH`; do not substitute it for Fang's checker in CI or when reproducing findings.
 
 ```sh
 bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:rattle_lint_cli
@@ -42,13 +44,13 @@ src/legacy.rt	RL001	ExternalABI	external interface spelling, issue #123
 generated/schema.rs	RL000	-	deterministically generated upstream, issue #123
 ```
 
-A matching finding is rendered as suppressed with the exact rationale, never silently discarded. Future CI should use reviewed trusted configuration, not accept candidate exemptions as approvals.
+A matching finding is rendered as suppressed with the exact rationale, never silently discarded. Trusted CI applies the reviewed base configuration to both revisions; a candidate-proposed exemption requires separate review.
 
 ## Evidence and next milestone
 
 The [initial pinned hosted run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51347201233) completed the standalone proof-enabled build (90 Bazel actions), native fixtures and actual CLI exit/output checks at revision `507bec41fbe8020ed7ac665b5dfcc78054238097`. It tested the tool, not the repository-wide quality of Fang sources.
 
-Dedicated hosted Ubuntu 24.04 proof-enabled CLI/library/fixture builds (fallback disabled) and finite unit/CLI negative tests for comments/literals/raw delimiters, opaque macros, unsupported proof/dialect text, invalid or limited inputs, exact suppression, naming diagnostics, duplicate paths/config and special-file/symlink refusal. These checks do not prove full grammar equivalence or semantic correctness. Initial tool only; Fang style guide, proof-policy change warnings, full baseline inventory grouped by exact violations, trusted changed-file policy and ratcheting CI follow after actual hosted evidence and independent review. No source cleanup or public API rename is part of this initial tool.
+Dedicated hosted Ubuntu 24.04 proof-enabled CLI/library/fixture builds (fallback disabled) and finite unit/CLI negative tests for comments/literals/raw delimiters, opaque macros, unsupported proof/dialect text, invalid or limited inputs, exact suppression, naming diagnostics, duplicate paths/config and special-file/symlink refusal. These checks do not prove full grammar equivalence or semantic correctness. The [coding conventions](../../docs/CODE_STYLE.md) and trusted changed-file review cover how to handle findings, literal proof-policy changes and gaps in coverage. No source cleanup or public API rename is part of this initial tool.
 
 ## Read-only repository inventory
 
@@ -59,3 +61,7 @@ The hosted tool workflow uses the native CLI to report each tracked `.rt` or `.r
 A direct, optionally mutable `let proof = <literal>;` in a brace group is an ordinary binding. The same spelling used as a whole positional argument in a directly nested call in that same group is recognized as a value, not as embedded AnTT. This is a conservative lexical exception, not name or type resolution. Expressions, unknown scopes, nonliteral initializers and genuine proof constructs are not declared clean by this exception. No fixture or path is exempted.
 
 The hosted workflow retains `reference-842636c2.json` for direct comparison with the first full tracked-source census. Compare both exact source SHA and per-path blob IDs before attributing a change to tool coverage.
+
+## Trusted changed-source review
+
+See the [reviewer guide](ci/REVIEW.md) for exact base/head provenance, path/rule/symbol multiplicity, coverage regressions, proof-policy limits, CI timing and manual follow-up. Read the [fixed-corpus census and per-file evidence](baselines/README.md); neither the inventory nor a candidate-proposed exemption is an approval.

@@ -29,6 +29,23 @@ class InventoryTest(unittest.TestCase):
         git(self.repo, "commit", "-qm", "fixture")
         return git(self.repo, "rev-parse", "HEAD")
 
+    def test_selected_paths_use_only_supplied_reviewed_exemptions(self):
+        (self.repo / "generated.rt").write_text("fn not_supported_here() {}\n")
+        (self.repo / "bad.rs").write_text("fn BadName() {}\n")
+        (self.repo / "other.rs").write_text("fn OtherBad() {}\n")
+        sha = self.commit()
+        selected = {"generated.rt", "bad.rs", "deleted.rs"}
+        approved = b"generated.rt\tRL000\t-\ttracked generated fixture\n"
+        report = inventory_module.inventory(self.repo, sha, TOOL, TOOL_SHA,
+                                            selected_paths=selected, reviewed_config=approved)
+        self.assertEqual(set(report["files"]), {"generated.rt", "bad.rs"})
+        self.assertEqual(report["files"]["generated.rt"]["coverage"], "excluded")
+        self.assertEqual(report["files"]["bad.rs"]["findings"][0]["symbol"], "BadName")
+        self.assertEqual(report["finding_counts"], {"RL001": 1})
+        empty = inventory_module.inventory(self.repo, sha, TOOL, TOOL_SHA,
+                                           selected_paths={"deleted.rs"}, reviewed_config=b"")
+        self.assertEqual(empty["tracked_files"], 0)
+
     def test_command_output_bound(self):
         code, data = inventory_module.bounded_command([sys.executable, "-c", "print(123)"], None, 4, 5)
         self.assertEqual((code, data), (0, b"123\n"))
