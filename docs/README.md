@@ -11,6 +11,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [README](../README.md) | What Fang is and what this repository currently contains. |
 | [Project plan](../PLAN.md) | MVP, framework feature-parity matrix, tasks, dependencies, and acceptance criteria. |
 | [Status](STATUS.md) | Factual current state of the repository and planned work. |
+| [Guarantee and evidence matrix](GUARANTEES.md) | Current functional contracts, proof-enabled safety checks, tests, assumptions and unproved guarantees. |
 | [Getting started](GETTING_STARTED.md) | Run the checkout-based health endpoint example in hosted CI. |
 | [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
