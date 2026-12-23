@@ -1,4 +1,6 @@
 module(name = "fang_redis_tls", version = "0.1.0")
+bazel_dep(name = "fang_openssl_backend", version = "0.1.0")
+local_path_override(module_name = "fang_openssl_backend", path = "../../fang-openssl-backend")
 
 bazel_dep(name = "fang_redis", version = "0.1.0")
 bazel_dep(name = "fang_tls_openssl", version = "0.1.0")

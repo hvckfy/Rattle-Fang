@@ -159,6 +159,61 @@ class PublicApiTests(unittest.TestCase):
         self.assertTrue(m["fang::Pair|struct"]["details"]["has_private_fields"])
         self.assertNotIn("fang::Pair.1|field", m)
 
+    def test_named_contracts_preserve_entire_signature_and_ignore_private_body(self):
+        source = """#![dialect(Rattle)]
+        mod chunks;
+        struct cr;
+        pub fn check<T>(x: T) -> bool where T: Copy
+            requires input { x ≡ x }
+            ensures cr { result ≡ true }
+            ensures lf { result ≡ true }
+        { true }
+        pub fn after() {}
+        """
+        helper = """#![dialect(Rattle)]
+        #[total]
+        pub(super) fn delimiter(byte: u8) -> bool
+            ensures cr { result ≡ true }
+            ensures lf { result ≡ false }
+        { false }
+        """
+        def generate(src=source, private=helper):
+            return self.manifest(src, {"src/chunks.rt": private})
+
+        base = generate()
+        key = "fang::check|fn"
+        self.assertEqual(set(base["entries"]), {key, "fang::after|fn"})
+        row = base["entries"][key]
+        self.assertIn("requires input { x ≡ x } ensures cr { result ≡ true } "
+                      "ensures lf { result ≡ true }", row["declaration"])
+        self.assertNotIn("cr", row["bindings"])
+        self.assertEqual(base, generate(private=helper.replace("ensures cr", "ensures prior")))
+        self.assertEqual(base, generate(source.replace("{ true }", "{ false }")))
+        for old, new in [("requires input", "requires pre"), ("ensures cr", "ensures checked"),
+                         ("ensures lf { result ≡ true }", "ensures lf { result ≡ false }")]:
+            with self.subTest(old=old):
+                changes = api.difference(base, generate(source.replace(old, new)))
+                self.assertEqual([(c["key"], c["classification"]) for c in changes],
+                                 [(key, "potentially_breaking")])
+
+    def test_contract_boundary_on_trait_method_and_noncontract_nested_type(self):
+        source = "pub trait T { fn read(&self) -> u8 ensures code { result ≡ 1 }; }"
+        row = self.manifest(source)["entries"]["fang::T::read|method"]
+        self.assertFalse(row["details"]["provided"])
+        self.assertIn("ensures code { result ≡ 1 }", row["declaration"])
+        # A generic type argument or parameter is not a function contract.
+        plain = self.manifest("pub fn f(ensures: u8) -> Option<ensures> { None }")
+        self.assertIn("Option < ensures >", plain["entries"]["fang::f|fn"]["declaration"])
+
+    def test_unknown_or_malformed_contract_sequence_fails_closed(self):
+        for tail in ["ensures cr more { true } {}", "ensures cr { true } unknown lf { true } {}",
+                     "unknown cr { true } {}", "requires (bad) { true } {}",
+                     "ensures empty {} {}", "ensures cr { true } fn swallowed() {}",
+                     "ensures cr { true }", "ensures cr { true };", "ensures cr ;",
+                     "decreases named { 1 } {}", "ensures * cr { true } {}"]:
+            with self.subTest(tail=tail), self.assertRaises(api.InventoryError):
+                self.manifest("pub fn f() " + tail)
+
     def test_test_only_and_private_visibility(self):
         source = "pub fn stable() {} #[cfg(test)] pub fn excluded() {} #[test] fn unit() {} " \
                  "pub(crate) fn restricted() {} #[cfg(test)] mod tests;"

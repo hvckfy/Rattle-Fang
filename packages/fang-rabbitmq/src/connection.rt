@@ -1,0 +1,432 @@
+#![dialect(Rust)]
+
+use crate::{Error, Frame, MAX_FRAME_BYTES, MAX_MESSAGE_BYTES};
+use crate::wire::{Cursor, prefix, encode_frame, method, method_id, put16, put32, put64, short, long, body_size, content_header, MAX_CONTENT_FRAMES, MIN_FRAME_BYTES};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+const HEADER: &[u8] = b"AMQP\0\0\x09\x01";
+const MAX_CREDENTIAL_BYTES: usize = 128;
+const MAX_HEARTBEATS: usize = 64;
+const CONSUMER: &[u8] = b"fang";
+fn io_error(error:io::Error)->Error{
+    match error.kind(){
+        io::ErrorKind::TimedOut|io::ErrorKind::WouldBlock=>Error::Timeout,
+        io::ErrorKind::UnexpectedEof|io::ErrorKind::ConnectionReset|io::ErrorKind::BrokenPipe|io::ErrorKind::ConnectionAborted|io::ErrorKind::NotConnected=>Error::Disconnected,
+        _=>Error::Transport,
+    }
+}
+// A caller-provided transport cannot disguise a partial wire failure as
+// local validation/state. Only transport-level categories cross this boundary.
+fn transport_error(error:Error)->Error{
+    match error{
+        Error::Timeout=>Error::Timeout,
+        Error::Disconnected=>Error::Disconnected,
+        _=>Error::Transport,
+    }
+}
+fn until(timeout:Duration)->Result<Instant,Error>{
+    Instant::try_now().map_err(io_error)?.checked_add(timeout).ok_or(Error::InvalidInput)
+}
+fn left(deadline:Instant)->Result<Duration,Error>{
+    let d=deadline.saturating_duration_since(Instant::try_now().map_err(io_error)?);
+    if d.is_zero(){Err(Error::Timeout)}else{Ok(d)}
+}
+fn identity(deadline:Instant)->Result<u64,Error>{
+    let mut n=NEXT_SESSION.load(Ordering::Relaxed);
+    loop{
+        left(deadline)?;
+        let next=n.checked_add(1).ok_or(Error::Limit)?;
+        match NEXT_SESSION.compare_exchange_weak(n,next,Ordering::Relaxed,Ordering::Relaxed){
+            Ok(_)=>return Ok(n),Err(actual)=>n=actual,
+        }
+    }
+}
+fn valid_name(s:&[u8], allow_empty:bool)->bool{
+    (allow_empty || !s.is_empty()) && s.len()<=255 && !s.contains(&0) && std::str::from_utf8(s).is_ok()
+}
+pub struct Credentials { user:Vec<u8>, password:Vec<u8> }
+impl Credentials{
+    pub fn plain(user:&str,password:&str)->Result<Self,Error>{
+        if user.is_empty() || password.is_empty() || user.len()>MAX_CREDENTIAL_BYTES || password.len()>MAX_CREDENTIAL_BYTES ||
+           user.as_bytes().contains(&0) || password.as_bytes().contains(&0){return Err(Error::InvalidInput);}
+        Ok(Self{user:user.as_bytes().to_vec(),password:password.as_bytes().to_vec()})
+    }
+}
+pub struct Options { credentials:Credentials, vhost:Vec<u8>, timeout:Duration }
+impl Options{
+    pub fn new(credentials:Credentials,vhost:&str,timeout:Duration)->Result<Self,Error>{
+        if !valid_name(vhost.as_bytes(),false) || timeout.is_zero() || timeout>Duration::from_secs(10){return Err(Error::InvalidInput);}
+        Ok(Self{credentials,vhost:vhost.as_bytes().to_vec(),timeout})
+    }
+}
+/// Transport must respect remaining deadlines, never replay partial writes,
+/// and close the underlying stream when dropped.
+pub trait Transport: Send {
+    fn read_with_timeout(&mut self, data:&mut [u8], timeout:Duration)->Result<usize,Error>;
+    fn write_with_timeout(&mut self, data:&[u8], timeout:Duration)->Result<usize,Error>;
+}
+/// A connector that authenticates a TLS peer *before* AMQP negotiation.
+/// The native package does not depend on a cryptographic implementation.
+pub trait SecureConnector<T:Transport>{
+    fn open(&self,timeout:Duration)->Result<T,Error>;
+}
+pub struct LocalTransport(TcpStream);
+impl Transport for LocalTransport{
+    fn read_with_timeout(&mut self,data:&mut[u8],timeout:Duration)->Result<usize,Error>{
+        self.0.set_read_timeout(Some(timeout)).map_err(io_error)?;
+        self.0.read(data).map_err(io_error)
+    }
+    fn write_with_timeout(&mut self,data:&[u8],timeout:Duration)->Result<usize,Error>{
+        self.0.set_write_timeout(Some(timeout)).map_err(io_error)?;
+        self.0.write(data).map_err(io_error)
+    }
+}
+struct Wire<T:Transport>{ stream:T, frame_max:usize }
+impl<T:Transport> Wire<T>{
+    fn send(&mut self,data:&[u8],deadline:Instant)->Result<(),Error>{
+        let mut pos=0;
+        while pos<data.len(){
+            let n=self.stream.write_with_timeout(&data[pos..],left(deadline)?).map_err(transport_error)?;
+            if n==0{return Err(Error::Disconnected);}
+            if n>data.len()-pos{return Err(Error::Protocol);}
+            pos+=n;
+        }
+        left(deadline)?;Ok(())
+    }
+    fn take(&mut self,data:&mut[u8],deadline:Instant)->Result<(),Error>{
+        let mut pos=0;
+        while pos<data.len(){
+            let n=self.stream.read_with_timeout(&mut data[pos..],left(deadline)?).map_err(transport_error)?;
+            if n==0{return Err(Error::Disconnected);}
+            if n>data.len()-pos{return Err(Error::Protocol);}
+            pos+=n;
+        }
+        Ok(())
+    }
+    fn write_frame(&mut self,kind:u8,channel:u16,payload:Vec<u8>,deadline:Instant)->Result<(),Error>{
+        let bytes=encode_frame(&Frame{kind,channel,payload},self.frame_max).map_err(|_|Error::Protocol)?;
+        self.send(&bytes,deadline)
+    }
+    fn read_frame(&mut self,deadline:Instant)->Result<Frame,Error>{
+        let mut h=[0u8;7];self.take(&mut h,deadline)?;
+        let (kind,channel,n)=prefix(&h,self.frame_max)?;
+        let mut bytes=vec![0u8;n];self.take(&mut bytes,deadline)?;
+        let mut end=[0u8;1];self.take(&mut end,deadline)?;
+        if end[0]!=0xce{return Err(Error::Protocol);}
+        left(deadline)?;Ok(Frame{kind,channel,payload:bytes})
+    }
+    fn heartbeat(&mut self,deadline:Instant)->Result<(),Error>{
+        self.write_frame(8,0,Vec::new(),deadline)
+    }
+    fn next(&mut self,deadline:Instant)->Result<Frame,Error>{
+        let mut heartbeats=0;
+        loop{
+            let frame=self.read_frame(deadline)?;
+            if frame.kind==8{
+                heartbeats+=1;if heartbeats>MAX_HEARTBEATS{return Err(Error::Backpressure);}continue;
+            }
+            if frame.kind==1{
+                let id=method_id(&frame)?;
+                if (frame.channel==0 && id==(10,50)) || (frame.channel==1 && id==(20,40)){
+                    let mut c=Cursor::new(&frame.payload[4..]);
+                    let code=c.u16()?;c.short()?;c.u16()?;c.u16()?;c.end()?;
+                    let reply=if frame.channel==0{method(10,51)}else{method(20,41)};
+                    let _=self.write_frame(1,frame.channel,reply,deadline);
+                    return Err(if frame.channel==0 {Error::ConnectionClosed(code)}else{Error::ChannelClosed(code)});
+                }
+                if frame.channel==0 && id==(10,60){return Err(Error::Backpressure);}
+            }
+            return Ok(frame);
+        }
+    }
+    fn expect(&mut self,channel:u16,class:u16,id:u16,deadline:Instant)->Result<Frame,Error>{
+        let f=self.next(deadline)?;
+        if f.channel!=channel || method_id(&f)?!=(class,id){return Err(Error::Protocol);}
+        Ok(f)
+    }
+    fn empty(&mut self,channel:u16,class:u16,id:u16,deadline:Instant)->Result<(),Error>{
+        let f=self.expect(channel,class,id,deadline)?;
+        if f.payload.len()!=4{return Err(Error::Protocol);}Ok(())
+    }
+    fn content(&mut self,deadline:Instant)->Result<Vec<u8>,Error>{
+        let header=self.next(deadline)?;
+        let n=body_size(&header)?;
+        let mut data=Vec::with_capacity(n);
+        let mut frames=0;
+        while data.len()<n{
+            let f=self.next(deadline)?;
+            if f.kind!=3 || f.channel!=1 || f.payload.is_empty() || f.payload.len()>n-data.len(){return Err(Error::Protocol);}
+            frames+=1;if frames>MAX_CONTENT_FRAMES{return Err(Error::Limit);}
+            data.extend_from_slice(&f.payload);
+        }
+        Ok(data)
+    }
+}
+fn offered(list:&[u8],name:&[u8])->bool{
+    let mut start=0;
+    for i in 0..list.len(){
+        if list[i]==b' '{
+            if &list[start..i]==name{return true;}
+            start=i+1;
+        }
+    }
+    &list[start..]==name
+}
+fn properties()->Result<Vec<u8>,Error>{
+    let mut capabilities=Vec::new();
+    for key in [b"publisher_confirms".as_slice(),b"consumer_cancel_notify".as_slice(),b"authentication_failure_close".as_slice()]{
+        short(&mut capabilities,key)?;capabilities.push(b't');capabilities.push(1);
+    }
+    let mut table=Vec::new();short(&mut table,b"capabilities")?;table.push(b'F');long(&mut table,&capabilities)?;
+    let mut out=Vec::new();long(&mut out,&table)?;Ok(out)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PublishOutcome{Confirmed,Unroutable,Nack}
+pub struct Delivery{
+    owner:u64, tag:u64,
+    pub redelivered:bool,
+    pub exchange:Vec<u8>,
+    pub routing_key:Vec<u8>,
+    pub body:Vec<u8>,
+}
+struct Session<T:Transport>{
+    wire:Wire<T>,owner:u64,heartbeat:u16,confirms:bool,next_publish:u64,
+    consuming:bool,pending:Option<u64>,last_delivery:u64,
+}
+impl<T:Transport> Session<T>{
+    fn handshake(stream:T,options:&Options,deadline:Instant)->Result<Self,Error>{
+        let mut wire=Wire{stream,frame_max:MAX_FRAME_BYTES};
+        wire.send(HEADER,deadline)?;
+        let start=wire.expect(0,10,10,deadline)?;
+        let mut c=Cursor::new(&start.payload[4..]);
+        if c.byte()?!=0 || c.byte()?!=9{return Err(Error::Protocol);}
+        c.long()?;let mechanisms=c.long()?;let locales=c.long()?;c.end()?;
+        if !offered(mechanisms,b"PLAIN") || !offered(locales,b"en_US"){return Err(Error::UnsupportedEndpoint);}
+        // Allocate once before copying private credentials. This avoids
+        // avoidable reallocation/copying, not a guarantee of zeroization.
+        let properties=properties()?;
+        let response_len=options.credentials.user.len()+options.credentials.password.len()+2;
+        let mut args=Vec::with_capacity(4+properties.len()+6+4+response_len+6);
+        put16(&mut args,10);put16(&mut args,11);args.extend_from_slice(&properties);short(&mut args,b"PLAIN")?;
+        put32(&mut args,response_len as u32);
+        args.push(0);args.extend_from_slice(&options.credentials.user);
+        args.push(0);args.extend_from_slice(&options.credentials.password);
+        short(&mut args,b"en_US")?;
+        wire.write_frame(1,0,args,deadline)?;
+        let tune=match wire.expect(0,10,30,deadline){
+            Err(Error::ConnectionClosed(403))=>return Err(Error::Authentication),
+            result=>result?,
+        };
+        let mut c=Cursor::new(&tune.payload[4..]);c.u16()?;let offered_frame=c.u32()? as usize;let offered_heartbeat=c.u16()?;c.end()?;
+        // A single channel is always within the peer's nonzero maximum; zero
+        // is the AMQP unlimited proposal. Frame maximum includes all overhead.
+        let frame_max=if offered_frame==0{MAX_FRAME_BYTES}else{offered_frame.min(MAX_FRAME_BYTES)};
+        if frame_max<MIN_FRAME_BYTES{return Err(Error::UnsupportedEndpoint);}
+        let heartbeat=if offered_heartbeat==0{60}else{offered_heartbeat.min(60)};
+        if heartbeat<20 || options.timeout>Duration::from_secs((heartbeat/2) as u64){return Err(Error::UnsupportedEndpoint);}
+        wire.frame_max=frame_max;
+        let mut tune_ok=method(10,31);put16(&mut tune_ok,1);put32(&mut tune_ok,frame_max as u32);put16(&mut tune_ok,heartbeat);
+        wire.write_frame(1,0,tune_ok,deadline)?;
+        let mut open=method(10,40);short(&mut open,&options.vhost)?;short(&mut open,b"")?;open.push(0);
+        wire.write_frame(1,0,open,deadline)?;
+        let opened=wire.expect(0,10,41,deadline)?;
+        let mut c=Cursor::new(&opened.payload[4..]);if !c.short()?.is_empty(){return Err(Error::Protocol);}c.end()?;
+        let mut channel_open=method(20,10);short(&mut channel_open,b"")?;
+        wire.write_frame(1,1,channel_open,deadline)?;
+        let opened=wire.expect(1,20,11,deadline)?;
+        let mut c=Cursor::new(&opened.payload[4..]);if !c.long()?.is_empty(){return Err(Error::Protocol);}c.end()?;
+        Ok(Self{wire,owner:identity(deadline)?,heartbeat,confirms:false,next_publish:1,consuming:false,pending:None,last_delivery:0})
+    }
+    fn idle(&self)->Result<(),Error>{if self.consuming{Err(Error::State)}else{Ok(())}}
+    fn exchange(&mut self,name:&[u8],kind:&[u8],durable:bool,deadline:Instant)->Result<(),Error>{
+        self.idle()?;let mut m=method(40,10);put16(&mut m,0);short(&mut m,name)?;short(&mut m,kind)?;m.push(if durable{2}else{0});put32(&mut m,0);
+        self.wire.write_frame(1,1,m,deadline)?;self.wire.empty(1,40,11,deadline)
+    }
+    fn queue(&mut self,name:&[u8],durable:bool,deadline:Instant)->Result<(),Error>{
+        self.idle()?;let mut m=method(50,10);put16(&mut m,0);short(&mut m,name)?;m.push(if durable{2}else{0});put32(&mut m,0);
+        self.wire.write_frame(1,1,m,deadline)?;
+        let f=self.wire.expect(1,50,11,deadline)?;let mut c=Cursor::new(&f.payload[4..]);
+        if c.short()?!=name{return Err(Error::Protocol);}c.u32()?;c.u32()?;c.end()
+    }
+    fn bind(&mut self,queue:&[u8],exchange:&[u8],key:&[u8],deadline:Instant)->Result<(),Error>{
+        self.idle()?;let mut m=method(50,20);put16(&mut m,0);short(&mut m,queue)?;short(&mut m,exchange)?;short(&mut m,key)?;m.push(0);put32(&mut m,0);
+        self.wire.write_frame(1,1,m,deadline)?;self.wire.empty(1,50,21,deadline)
+    }
+    fn graceful(&mut self,deadline:Instant)->Result<(),Error>{
+        self.idle()?;
+        let mut m=method(20,40);put16(&mut m,200);short(&mut m,b"Goodbye")?;put16(&mut m,0);put16(&mut m,0);
+        self.wire.write_frame(1,1,m,deadline)?;self.wire.empty(1,20,41,deadline)?;
+        let mut m=method(10,50);put16(&mut m,200);short(&mut m,b"Goodbye")?;put16(&mut m,0);put16(&mut m,0);
+        self.wire.write_frame(1,0,m,deadline)?;self.wire.empty(0,10,51,deadline)
+    }
+    fn confirm_mode(&mut self,deadline:Instant)->Result<(),Error>{
+        if !self.confirms {
+            let mut m=method(85,10);m.push(0);self.wire.write_frame(1,1,m,deadline)?;
+            self.wire.empty(1,85,11,deadline)?;self.confirms=true;
+        }Ok(())
+    }
+    fn publish(&mut self,exchange:&[u8],key:&[u8],body:&[u8],persistent:bool,deadline:Instant)->Result<PublishOutcome,Error>{
+        self.idle()?;self.confirm_mode(deadline)?;
+        let sequence=self.next_publish;
+        let next=sequence.checked_add(1).ok_or(Error::Limit)?;
+        let mut m=method(60,40);put16(&mut m,0);short(&mut m,exchange)?;short(&mut m,key)?;m.push(1);
+        // Any subsequent failure is conservatively uncertain: some bytes may
+        // already be accepted by the peer. Never replay, even on a timeout.
+        match self.publish_wire(m,exchange,key,body,persistent,sequence,deadline){
+            Ok(outcome)=>{self.next_publish=next;Ok(outcome)}
+            Err(_)=>Err(Error::PublishUncertain),
+        }
+    }
+    fn publish_wire(&mut self,m:Vec<u8>,exchange:&[u8],key:&[u8],body:&[u8],persistent:bool,sequence:u64,deadline:Instant)->Result<PublishOutcome,Error>{
+        self.wire.write_frame(1,1,m,deadline)?;
+        self.wire.write_frame(2,1,content_header(body.len(),persistent),deadline)?;
+        let cap=self.wire.frame_max-8;let mut sent=0;
+        while sent<body.len(){
+            let n=(body.len()-sent).min(cap);self.wire.write_frame(3,1,body[sent..sent+n].to_vec(),deadline)?;sent+=n;
+        }
+        let mut returned=false;
+        loop{
+            let f=self.wire.next(deadline)?;
+            if f.channel!=1{return Err(Error::Protocol);}
+            let id=method_id(&f)?;
+            let mut c=Cursor::new(&f.payload[4..]);
+            if id==(60,50){
+                if returned{return Err(Error::Protocol);}
+                let code=c.u16()?;c.short()?;
+                if code!=312 || c.short()?!=exchange || c.short()?!=key{return Err(Error::Protocol);}c.end()?;
+                if self.wire.content(deadline)?.as_slice()!=body{return Err(Error::Protocol);}
+                returned=true;continue;
+            }
+            if id!=(60,80) && id!=(60,120){return Err(Error::Protocol);}
+            let tag=c.u64()?;let bits=c.byte()?;c.end()?;
+            if (id==(60,80)&&bits&!1!=0)||(id==(60,120)&&bits&!3!=0){return Err(Error::Protocol);}
+            if tag!=sequence && !(tag==0 && bits&1==1){return Err(Error::Protocol);}
+            if id==(60,120){return Ok(PublishOutcome::Nack);}
+            return Ok(if returned{PublishOutcome::Unroutable}else{PublishOutcome::Confirmed});
+        }
+    }
+    fn consume(&mut self,queue:&[u8],deadline:Instant)->Result<(),Error>{
+        self.idle()?;
+        let mut qos=method(60,10);put32(&mut qos,0);put16(&mut qos,1);qos.push(0);
+        self.wire.write_frame(1,1,qos,deadline)?;self.wire.empty(1,60,11,deadline)?;
+        let mut m=method(60,20);put16(&mut m,0);short(&mut m,queue)?;short(&mut m,CONSUMER)?;m.push(0);put32(&mut m,0);
+        self.wire.write_frame(1,1,m,deadline)?;
+        let f=self.wire.expect(1,60,21,deadline)?;
+        let mut c=Cursor::new(&f.payload[4..]);if c.short()?!=CONSUMER{return Err(Error::Protocol);}c.end()?;
+        self.consuming=true;Ok(())
+    }
+    fn stop_consumer(&mut self,deadline:Instant)->Result<(),Error>{
+        if !self.consuming || self.pending.is_some(){return Err(Error::State);}
+        let mut m=method(60,30);short(&mut m,CONSUMER)?;m.push(0);
+        self.wire.write_frame(1,1,m,deadline)?;
+        // A delivery already in flight before cancel-ok cannot be dropped
+        // silently. Unexpected content closes the socket and broker can requeue.
+        let f=self.wire.expect(1,60,31,deadline)?;
+        let mut c=Cursor::new(&f.payload[4..]);
+        if c.short()?!=CONSUMER{return Err(Error::Protocol);}c.end()?;
+        self.consuming=false;Ok(())
+    }
+    fn receive(&mut self,deadline:Instant)->Result<Delivery,Error>{
+        if !self.consuming || self.pending.is_some(){return Err(Error::State);}
+        self.wire.heartbeat(deadline)?;
+        let f=self.wire.next(deadline)?;
+        if f.channel!=1{return Err(Error::Protocol);}
+        let id=method_id(&f)?;let mut c=Cursor::new(&f.payload[4..]);
+        if id==(60,30){
+            if c.short()?!=CONSUMER{return Err(Error::Protocol);}let no_wait=c.byte()?;c.end()?;
+            if no_wait>1{return Err(Error::Protocol);}
+            if no_wait==0{let mut ok=method(60,31);short(&mut ok,CONSUMER)?;let _=self.wire.write_frame(1,1,ok,deadline);}
+            return Err(Error::ConsumerCancelled);
+        }
+        if id!=(60,60) || c.short()?!=CONSUMER{return Err(Error::Protocol);}
+        let tag=c.u64()?;let flag=c.byte()?;
+        if tag==0 || tag<=self.last_delivery || flag>1{return Err(Error::Protocol);}
+        let exchange=c.short()?.to_vec();let routing_key=c.short()?.to_vec();c.end()?;
+        let body=self.wire.content(deadline)?;
+        self.pending=Some(tag);self.last_delivery=tag;
+        Ok(Delivery{owner:self.owner,tag,redelivered:flag==1,exchange,routing_key,body})
+    }
+    fn settle(&mut self,delivery:&Delivery,nack:bool,requeue:bool,deadline:Instant)->Result<(),Error>{
+        if self.pending!=Some(delivery.tag) || delivery.owner!=self.owner{return Err(Error::State);}
+        let mut m=method(60,if nack{120}else{80});put64(&mut m,delivery.tag);
+        m.push(if nack && requeue{2}else{0});
+        self.wire.write_frame(1,1,m,deadline)?;self.pending=None;Ok(())
+    }
+}
+/// Owned synchronous one-channel session; local API misuse is rejected without
+/// sending bytes. Any uncertain wire failure closes the connection.
+pub struct Connection<T:Transport>{ session:Option<Session<T>>, timeout:Duration }
+pub type Client=Connection<LocalTransport>;
+impl Connection<LocalTransport>{
+    /// Explicit isolated loopback plaintext fixture only. Remote addresses
+    /// (even with credentials) are refused. Use authenticated TLS remotely.
+    pub fn connect_loopback(address:SocketAddr,options:&Options)->Result<Self,Error>{
+        if !address.ip().is_loopback() || address.port()==0{return Err(Error::UnsupportedEndpoint);}
+        let deadline=until(options.timeout)?;let stream=TcpStream::connect_timeout(&address,left(deadline)?).map_err(io_error)?;
+        stream.set_nodelay(true).map_err(io_error)?;
+        let session=Session::handshake(LocalTransport(stream),options,deadline)?;
+        Ok(Self{session:Some(session),timeout:options.timeout})
+    }
+}
+impl<T:Transport> Connection<T>{
+    pub fn connect_secure<C:SecureConnector<T>>(connector:&C,options:&Options)->Result<Self,Error>{
+        let deadline=until(options.timeout)?;let stream=connector.open(left(deadline)?)?;
+        let session=Session::handshake(stream,options,deadline)?;
+        Ok(Self{session:Some(session),timeout:options.timeout})
+    }
+    pub fn is_open(&self)->bool{self.session.is_some()}
+    /// Drop socket immediately. Unsettled deliveries can be requeued by broker.
+    pub fn close(&mut self){self.session=None;}
+    /// Observe channel and connection close-ok on an idle non-consumer.
+    pub fn close_graceful(&mut self)->Result<(),Error>{
+        let result=self.call(|s,d|s.graceful(d));
+        if !matches!(&result,Err(Error::State)){self.close();}result
+    }
+    pub fn heartbeat_seconds(&self)->Result<u16,Error>{
+        match &self.session{Some(s)=>Ok(s.heartbeat),None=>Err(Error::State)}
+    }
+    fn call<R,F:FnOnce(&mut Session<T>,Instant)->Result<R,Error>>(&mut self,f:F)->Result<R,Error>{
+        let deadline=until(self.timeout)?;
+        let result=match &mut self.session{Some(s)=>f(s,deadline),None=>return Err(Error::State)};
+        if result.is_err() && !matches!(&result,Err(Error::State)){self.close();}
+        result
+    }
+    /// Explicit keepalive write. Applications must service an idle connection
+    /// or close it; no hidden heartbeat thread. Does not confirm peer liveness.
+    pub fn heartbeat(&mut self)->Result<(),Error>{self.call(|s,d|s.wire.heartbeat(d))}
+    pub fn declare_exchange(&mut self,name:&[u8],kind:&[u8],durable:bool)->Result<(),Error>{
+        if !valid_name(name,false) || !(kind==b"direct"||kind==b"topic"||kind==b"fanout"){return Err(Error::InvalidInput);}
+        self.call(|s,d|s.exchange(name,kind,durable,d))
+    }
+    pub fn declare_queue(&mut self,name:&[u8],durable:bool)->Result<(),Error>{
+        if !valid_name(name,false){return Err(Error::InvalidInput);}self.call(|s,d|s.queue(name,durable,d))
+    }
+    pub fn bind_queue(&mut self,queue:&[u8],exchange:&[u8],key:&[u8])->Result<(),Error>{
+        if !valid_name(queue,false)||!valid_name(exchange,false)||!valid_name(key,true){return Err(Error::InvalidInput);}
+        self.call(|s,d|s.bind(queue,exchange,key,d))
+    }
+    /// Mandatory routing and one observed broker confirm per call. A confirm
+    /// is not consumer delivery/processing; PublishUncertain is never retried.
+    pub fn publish(&mut self,exchange:&[u8],key:&[u8],body:&[u8],persistent:bool)->Result<PublishOutcome,Error>{
+        if !valid_name(exchange,true)||!valid_name(key,true){return Err(Error::InvalidInput);}
+        if body.len()>MAX_MESSAGE_BYTES{return Err(Error::Limit);}
+        self.call(|s,d|s.publish(exchange,key,body,persistent,d))
+    }
+    /// Enter exclusive manual-ack consumer mode; prefetch=1. Use a separate
+    /// connection for publishers/topology changes once consuming begins.
+    pub fn consume(&mut self,queue:&[u8])->Result<(),Error>{
+        if !valid_name(queue,false){return Err(Error::InvalidInput);}self.call(|s,d|s.consume(queue,d))
+    }
+    /// Cancel with a broker witness, only after settling the current delivery.
+    /// In-flight content before cancel-ok closes this connection, rather than
+    /// pretending a delivery was accepted or acknowledged.
+    pub fn stop_consumer(&mut self)->Result<(),Error>{self.call(|s,d|s.stop_consumer(d))}
+    pub fn receive(&mut self)->Result<Delivery,Error>{self.call(|s,d|s.receive(d))}
+    /// Success means the complete ack frame was written, not broker receipt.
+    pub fn ack(&mut self,delivery:&Delivery)->Result<(),Error>{self.call(|s,d|s.settle(delivery,false,false,d))}
+    pub fn nack(&mut self,delivery:&Delivery,requeue:bool)->Result<(),Error>{self.call(|s,d|s.settle(delivery,true,requeue,d))}
+}

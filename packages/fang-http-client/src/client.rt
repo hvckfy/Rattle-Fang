@@ -1,0 +1,462 @@
+//! One in-flight exchange per connection; no pipelining or automatic replay.
+use crate::{wire, BodyKind, Error, Header, Request, ResponseHead, MAX_BODY, MAX_HEAD, MAX_LINE, MAX_TRAILERS};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const BUF: usize = 8192;
+const MAX_CHUNKS: usize = 65536;
+const MAX_CHUNK_META: usize = 1_048_576;
+const MAX_INTERIM: usize = 8;
+const MAX_POOL: usize = 32;
+
+/// Explicit fixed origin: caller resolves and approves its socket address.
+/// No URL userinfo, proxy discovery, automatic DNS or cross-origin redirect.
+pub struct Origin { address: SocketAddr, identity: String, authority: String }
+impl Origin {
+    pub fn new(address: SocketAddr, identity: &str) -> Result<Self,Error> {
+        if address.port()==0 || identity.is_empty() || identity.len()>253 { return Err(Error::Input); }
+        let ip=identity.parse::<IpAddr>();
+        let host=if let Ok(ip)=ip {
+            if ip!=address.ip() { return Err(Error::Input); }
+            match ip { IpAddr::V6(_) => format!("[{}]",ip), IpAddr::V4(_) => ip.to_string() }
+        } else {
+            for label in identity.as_bytes().split(|b| *b==b'.') {
+                if label.is_empty() || label.len()>63 || label[0]==b'-' || label[label.len()-1]==b'-'
+                    || !label.iter().all(|b| b.is_ascii_alphanumeric() || *b==b'-') { return Err(Error::Input); }
+            }
+            String::from(identity)
+        };
+        let authority=format!("{}:{}",host,address.port());
+        Ok(Self { address, identity:String::from(identity), authority })
+    }
+    pub fn address(&self) -> &SocketAddr { &self.address }
+    pub fn identity(&self) -> &str { self.identity.as_str() }
+    pub fn authority(&self) -> &str { self.authority.as_str() }
+}
+
+/// Each call honors its supplied positive timeout and returns only valid
+/// partial progress. Drop must release the socket without blocking, remote
+/// I/O, or callbacks. The connector owns the socket and authentication policy.
+pub trait TimedTransport: Send {
+    fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> Result<usize,Error>;
+    fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<usize,Error>;
+}
+pub trait Connector<T:TimedTransport>: Send + Sync {
+    fn connect(&self, origin: &Origin, timeout: Duration) -> Result<T,Error>;
+}
+pub struct TcpConnector;
+pub struct TcpTransport(TcpStream);
+fn io_error(e:io::Error) -> Error {
+    match e.kind() { io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout, _=>Error::Io }
+}
+impl Connector<TcpTransport> for TcpConnector {
+    fn connect(&self, origin:&Origin, timeout:Duration) -> Result<TcpTransport,Error> {
+        let stream=TcpStream::connect_timeout(origin.address(),timeout).map_err(io_error)?;
+        stream.set_nodelay(true).map_err(io_error)?;
+        Ok(TcpTransport(stream))
+    }
+}
+impl TimedTransport for TcpTransport {
+    fn read_with_timeout(&mut self,data:&mut[u8],timeout:Duration)->Result<usize,Error>{
+        self.0.set_read_timeout(Some(timeout)).map_err(io_error)?;
+        self.0.read(data).map_err(io_error)
+    }
+    fn write_with_timeout(&mut self,data:&[u8],timeout:Duration)->Result<usize,Error>{
+        self.0.set_write_timeout(Some(timeout)).map_err(io_error)?;
+        self.0.write(data).map_err(io_error)
+    }
+}
+
+#[derive(Clone,Copy)]
+pub struct Timeouts { pub total:Duration, pub connect:Duration, pub read:Duration, pub write:Duration }
+impl Timeouts {
+    fn validate(self)->Result<(),Error>{
+        for d in [self.total,self.connect,self.read,self.write] {
+            if d.is_zero() || d>Duration::from_secs(60) { return Err(Error::Input); }
+        }
+        Ok(())
+    }
+}
+#[derive(Clone,Copy)]
+struct Deadline { start:Instant, limit:Duration }
+impl Deadline {
+    fn new(limit:Duration)->Result<Self,Error>{
+        if limit.is_zero() || limit>Duration::from_secs(60) { return Err(Error::Input); }
+        Ok(Self{start:Instant::try_now().map_err(|_|Error::Io)?,limit})
+    }
+    fn remaining(self)->Result<Duration,Error>{
+        let now=Instant::try_now().map_err(|_|Error::Io)?;
+        let elapsed=now.checked_duration_since(self.start).ok_or(Error::Io)?;
+        let left=self.limit.checked_sub(elapsed).ok_or(Error::Timeout)?;
+        if left.is_zero(){Err(Error::Timeout)}else{Ok(left)}
+    }
+}
+#[derive(Clone,Copy)]
+struct Budget<'a>{ deadline:Deadline, timeouts:Timeouts, cancel:Option<&'a AtomicBool> }
+impl Budget<'_>{
+    fn check(&self)->Result<Duration,Error>{
+        if self.cancel.is_some_and(|c|c.load(Ordering::Acquire)){return Err(Error::Cancelled);}
+        self.deadline.remaining()
+    }
+    fn read(&self)->Result<Duration,Error>{Ok(self.check()?.min(self.timeouts.read))}
+    fn write(&self)->Result<Duration,Error>{Ok(self.check()?.min(self.timeouts.write))}
+}
+
+/// An exclusive single-origin transport; only a completely consumed,
+/// unambiguous response may leave this reusable.
+pub struct Connection<T:TimedTransport>{ transport:Option<T>, authority:String, buffer:Vec<u8>, start:usize,end:usize }
+impl<T:TimedTransport> Connection<T>{
+    pub fn connect<C:Connector<T>>(connector:&C,origin:&Origin,timeouts:Timeouts)->Result<Self,Error>{
+        timeouts.validate()?;
+        Self::open(connector,origin,Deadline::new(timeouts.total)?,timeouts.connect)
+    }
+    fn open<C:Connector<T>>(connector:&C,origin:&Origin,deadline:Deadline,limit:Duration)->Result<Self,Error>{
+        let transport=connector.connect(origin,deadline.remaining()?.min(limit))?;
+        deadline.remaining()?;
+        Ok(Self{transport:Some(transport),authority:String::from(origin.authority()),buffer:vec![0;BUF],start:0,end:0})
+    }
+    pub fn is_open(&self)->bool{self.transport.is_some()}
+    fn close(&mut self){ self.transport=None; self.start=0; self.end=0; }
+    fn write_all(&mut self,mut data:&[u8],budget:&Budget<'_>)->Result<(),Error>{
+        while !data.is_empty(){
+            let limit=budget.write()?;
+            let n=self.transport.as_mut().ok_or(Error::Closed)?.write_with_timeout(data,limit)?;
+            if n==0 || n>data.len(){return Err(Error::Io);}
+            data=&data[n..]; budget.check()?;
+        }
+        Ok(())
+    }
+    fn fill(&mut self,budget:&Budget<'_>)->Result<bool,Error>{
+        if self.start<self.end{return Ok(true);}
+        let limit=budget.read()?;
+        let n=self.transport.as_mut().ok_or(Error::Closed)?.read_with_timeout(&mut self.buffer,limit)?;
+        budget.check()?;
+        if n>self.buffer.len(){return Err(Error::Io);}
+        self.start=0;self.end=n;Ok(n>0)
+    }
+    fn byte(&mut self,budget:&Budget<'_>)->Result<u8,Error>{
+        if !self.fill(budget)?{return Err(Error::Protocol);}
+        let b=self.buffer[self.start];self.start+=1;Ok(b)
+    }
+    fn line(&mut self,budget:&Budget<'_>)->Result<Vec<u8>,Error>{
+        let mut line=Vec::new();
+        loop{
+            let b=self.byte(budget)?;
+            if b==b'\r'{
+                if self.byte(budget)?!=b'\n'{return Err(Error::Protocol);}
+                return Ok(line);
+            }
+            if b==b'\n'{return Err(Error::Protocol);}
+            if line.len()>=MAX_LINE{return Err(Error::Limit);}
+            line.push(b);
+        }
+    }
+    fn receive_head(&mut self,budget:&Budget<'_>,method:wire::Method)->Result<ResponseHead,Error>{
+        let mut charged=0usize;
+        for _ in 0..MAX_INTERIM+1{
+            let mut block=Vec::new();
+            loop{
+                let line=self.line(budget)?;
+                let n=line.len()+2;
+                if n>MAX_HEAD-charged{return Err(Error::Limit);}
+                charged+=n;
+                block.extend_from_slice(&line);block.extend_from_slice(b"\r\n");
+                if line.is_empty(){break;}
+            }
+            let head=wire::head(&block,method)?;
+            if head.status()>=200{return Ok(head);}
+            if !head.persistent(){return Err(Error::Protocol);}
+        }
+        Err(Error::Limit)
+    }
+    fn read_some(&mut self,output:&mut[u8],budget:&Budget<'_>)->Result<usize,Error>{
+        if output.is_empty(){return Ok(0);}
+        if !self.fill(budget)?{return Ok(0);}
+        let n=output.len().min(self.end-self.start);
+        output[..n].copy_from_slice(&self.buffer[self.start..self.start+n]);self.start+=n;Ok(n)
+    }
+    /// Stream a known-length request. No caller-supplied framing or arbitrary
+    /// blocking producer. Cancellation checked before and after each I/O.
+    pub fn start<'a>(&'a mut self,request:&Request,length:usize,timeouts:Timeouts,cancel:Option<&'a AtomicBool>)->Result<RequestWriter<'a,T>,Error>{
+        timeouts.validate()?;
+        self.start_budget(request,length,Budget{deadline:Deadline::new(timeouts.total)?,timeouts,cancel})
+    }
+    fn start_budget<'a>(&'a mut self,request:&Request,length:usize,budget:Budget<'a>)->Result<RequestWriter<'a,T>,Error>{
+        if !self.is_open(){return Err(Error::Closed);}
+        let bytes=request.encode(self.authority.as_bytes(),length,false)?;
+        if let Err(e)=self.write_all(&bytes,&budget){self.close();return Err(e);}
+        Ok(RequestWriter{connection:Some(self),left:length,method:request.method(),budget})
+    }
+}
+/// Dropping an unfinished request closes it; no implicit finish/replay.
+pub struct RequestWriter<'a,T:TimedTransport>{connection:Option<&'a mut Connection<T>>,left:usize,method:wire::Method,budget:Budget<'a>}
+impl<'a,T:TimedTransport> RequestWriter<'a,T>{
+    pub fn write(&mut self,data:&[u8])->Result<(),Error>{
+        if data.len()>self.left{return Err(Error::Input);}
+        let conn=self.connection.as_mut().ok_or(Error::Closed)?;
+        match conn.write_all(data,&self.budget){
+            Ok(())=>{self.left-=data.len();Ok(())}
+            Err(e)=>{conn.close();Err(e)}
+        }
+    }
+    pub fn finish(mut self)->Result<Response<'a,T>,Error>{
+        if self.left!=0{return Err(Error::Input);}
+        let conn=self.connection.take().ok_or(Error::Closed)?;
+        let head=match conn.receive_head(&self.budget,self.method){Ok(v)=>v,Err(e)=>{conn.close();return Err(e);}};
+        let left=match head.body_kind(){BodyKind::Fixed(n)=>n,_=>0};
+        let done=matches!(head.body_kind(),BodyKind::None|BodyKind::Fixed(0));
+        let mut response=Response{connection:conn,head,budget:self.budget,left,chunk_end:false,received:0,chunks:0,chunk_meta:0,done:false,trailers:Vec::new()};
+        if done{response.complete()?;}
+        Ok(response)
+    }
+}
+impl<T:TimedTransport> Drop for RequestWriter<'_,T>{
+    fn drop(&mut self){if let Some(conn)=self.connection.take(){conn.close();}}
+}
+/// Bounded streaming response. Trailers never merge into initial fields.
+pub struct Response<'a,T:TimedTransport>{
+    connection:&'a mut Connection<T>,head:ResponseHead,budget:Budget<'a>,left:usize,chunk_end:bool,
+    received:usize,chunks:usize,chunk_meta:usize,done:bool,trailers:Vec<Header>,
+}
+impl<T:TimedTransport> Response<'_,T>{
+    pub fn head(&self)->&ResponseHead{&self.head}
+    pub fn trailers(&self)->&[Header]{&self.trailers}
+    pub fn complete_message(&self)->bool{self.done}
+    fn complete(&mut self)->Result<(),Error>{
+        if self.connection.start!=self.connection.end{self.connection.close();return Err(Error::Protocol);}
+        self.budget.check()?;
+        self.done=true;
+        if !self.head.persistent(){self.connection.close();}
+        Ok(())
+    }
+    fn read_inner(&mut self,output:&mut[u8])->Result<usize,Error>{
+        if self.done || output.is_empty(){return Ok(0);}
+        self.budget.check()?;
+        match self.head.body_kind(){
+            BodyKind::None=>{self.complete()?;Ok(0)}
+            BodyKind::Fixed(_)=>{
+                let cap=self.left.min(output.len());
+                let n=self.connection.read_some(&mut output[..cap],&self.budget)?;
+                if n==0{return Err(Error::Protocol);}
+                self.left-=n;self.received+=n;
+                if self.left==0{self.complete()?;}
+                Ok(n)
+            }
+            BodyKind::Close=>{
+                if self.head.status()==205 {
+                    if self.connection.fill(&self.budget)? { return Err(Error::Protocol); }
+                    self.complete()?; return Ok(0);
+                }
+                if self.received==MAX_BODY{
+                    if self.connection.fill(&self.budget)?{return Err(Error::Limit);}
+                    self.complete()?;return Ok(0);
+                }
+                let cap=(MAX_BODY-self.received).min(output.len());
+                let n=self.connection.read_some(&mut output[..cap],&self.budget)?;
+                self.received+=n;
+                if n==0{self.complete()?;}
+                Ok(n)
+            }
+            BodyKind::Chunked=>{
+                if self.left==0{
+                    if self.chunk_end{
+                        if self.connection.byte(&self.budget)?!=b'\r' || self.connection.byte(&self.budget)?!=b'\n'{return Err(Error::Protocol);}
+                        self.chunk_end=false;
+                    }
+                    let line=self.connection.line(&self.budget)?;
+                    if line.len()+2>MAX_CHUNK_META-self.chunk_meta{return Err(Error::Limit);}
+                    self.chunk_meta+=line.len()+2;
+                    let n=wire::chunk_size(&line)?;
+                    if n==0{
+                        let mut charged=0usize;
+                        loop{
+                            let bytes=self.connection.line(&self.budget)?;
+                            if bytes.len()+2>MAX_TRAILERS-charged{return Err(Error::Limit);}
+                            charged+=bytes.len()+2;
+                            if bytes.is_empty(){break;}
+                            if self.trailers.len()>=32{return Err(Error::Limit);}
+                            self.trailers.push(wire::trailer(&bytes)?);
+                        }
+                        self.complete()?;return Ok(0);
+                    }
+                    if self.head.status()==205{return Err(Error::Protocol);}
+                    if self.chunks>=MAX_CHUNKS || n>MAX_BODY-self.received{return Err(Error::Limit);}
+                    self.chunks+=1;self.left=n;
+                }
+                let cap=output.len().min(self.left);
+                let n=self.connection.read_some(&mut output[..cap],&self.budget)?;
+                if n==0{return Err(Error::Protocol);}
+                self.left-=n;self.received+=n;
+                if self.left==0{self.chunk_end=true;}
+                Ok(n)
+            }
+        }
+    }
+    pub fn read(&mut self,output:&mut[u8])->Result<usize,Error>{
+        match self.read_inner(output){
+            Ok(n)=>Ok(n),
+            Err(e)=>{self.connection.close();Err(e)}
+        }
+    }
+    pub fn cancel(&mut self){self.connection.close();}
+}
+impl<T:TimedTransport> Drop for Response<'_,T>{
+    fn drop(&mut self){if !self.done{self.connection.close();}}
+}
+
+struct Idle<T:TimedTransport>{connection:Connection<T>,since:Instant}
+struct State<T:TimedTransport>{slots:usize,idle:Vec<Idle<T>>}
+/// One configured origin, trust/transport connector and bounded slot count.
+/// Idle entries are evicted on later checkout; no background thread.
+pub struct Pool<C:Connector<T>,T:TimedTransport>{connector:C,origin:Origin,capacity:usize,idle_timeout:Duration,
+    state:Mutex<State<T>>,available:Condvar}
+impl<C:Connector<T>,T:TimedTransport> Pool<C,T>{
+    pub fn new(connector:C,origin:Origin,capacity:usize,idle_timeout:Duration)->Result<Self,Error>{
+        if capacity==0||capacity>MAX_POOL||idle_timeout.is_zero()||idle_timeout>Duration::from_secs(60){return Err(Error::Input);}
+        Ok(Self{connector,origin,capacity,idle_timeout,state:Mutex::new(State{slots:0,idle:Vec::new()}),available:Condvar::new()})
+    }
+    /// Total starts at checkout and includes new connect plus one request.
+    pub fn checkout(&self,timeouts:Timeouts)->Result<Lease<'_,C,T>,Error>{
+        timeouts.validate()?;
+        let deadline=Deadline::new(timeouts.total)?;
+        let mut state=self.state.lock().map_err(|_|Error::Closed)?;
+        loop{
+            let left=deadline.remaining()?;
+            let now=Instant::try_now().map_err(|_|Error::Io)?;
+            if let Some(idle)=state.idle.pop(){
+                let age=now.checked_duration_since(idle.since);
+                if age.is_some_and(|age|age<self.idle_timeout) && idle.connection.is_open(){
+                    return Ok(Lease{pool:self,connection:Some(idle.connection),deadline,timeouts,started:false});
+                }
+                // Keep the reservation counted while dropping the expired
+                // transport, but never run its destructor under the lock.
+                drop(state); drop(idle); self.remove();
+                state=self.state.lock().map_err(|_|Error::Closed)?;
+                continue;
+            }
+            if state.slots<self.capacity{
+                state.slots+=1;drop(state);
+                let mut pending=Reservation{pool:self,held:true};
+                let connection=Connection::open(&self.connector,&self.origin,deadline,timeouts.connect)?;
+                pending.held=false;
+                return Ok(Lease{pool:self,connection:Some(connection),deadline,timeouts,started:false});
+            }
+            let (next,_)=self.available.wait_timeout(state,left).map_err(|_|Error::Closed)?;
+            state=next;
+        }
+    }
+    fn remove(&self){
+        if let Ok(mut state)=self.state.lock(){assert!(state.slots>0);state.slots-=1;self.available.notify_one();}
+    }
+}
+struct Reservation<'a,C:Connector<T>,T:TimedTransport>{pool:&'a Pool<C,T>,held:bool}
+impl<C:Connector<T>,T:TimedTransport> Drop for Reservation<'_,C,T>{fn drop(&mut self){if self.held{self.pool.remove();}}}
+pub struct Lease<'a,C:Connector<T>,T:TimedTransport>{
+    pool:&'a Pool<C,T>,connection:Option<Connection<T>>,deadline:Deadline,timeouts:Timeouts,started:bool,
+}
+impl<C:Connector<T>,T:TimedTransport> Lease<'_,C,T>{
+    pub fn start<'a>(&'a mut self,request:&Request,length:usize,cancel:Option<&'a AtomicBool>)->Result<RequestWriter<'a,T>,Error>{
+        if self.started{return Err(Error::Input);}
+        self.started=true;
+        self.connection.as_mut().ok_or(Error::Closed)?.start_budget(request,length,Budget{deadline:self.deadline,timeouts:self.timeouts,cancel})
+    }
+    /// Drop instead of releasing an unfinished/failed exchange. No remote
+    /// operation is performed by release; malformed responses close earlier.
+    pub fn release(mut self)->Result<(),Error>{
+        let now=Instant::try_now().map_err(|_|Error::Io)?;
+        let mut state=self.pool.state.lock().map_err(|_|Error::Closed)?;
+        if !self.connection.as_ref().is_some_and(|c|c.is_open()){return Err(Error::Closed);}
+        let connection=self.connection.take().ok_or(Error::Closed)?;
+        state.idle.push(Idle{connection,since:now});self.pool.available.notify_one();Ok(())
+    }
+}
+impl<C:Connector<T>,T:TimedTransport> Drop for Lease<'_,C,T>{
+    fn drop(&mut self){if let Some(conn)=self.connection.take(){drop(conn);self.pool.remove();}}
+}
+
+// Deterministic fragmentation (including one octet per read/write), independent
+// of the kernel's coalescing. Responses are not preprocessed for the parser.
+struct Fake{input:Vec<u8>,cursor:usize,fragment:usize,sent:Vec<u8>}
+impl TimedTransport for Fake{
+    fn read_with_timeout(&mut self,out:&mut[u8],_:Duration)->Result<usize,Error>{
+        let n=out.len().min(self.input.len()-self.cursor).min(self.fragment);
+        out[..n].copy_from_slice(&self.input[self.cursor..self.cursor+n]);self.cursor+=n;Ok(n)
+    }
+    fn write_with_timeout(&mut self,data:&[u8],_:Duration)->Result<usize,Error>{
+        let n=data.len().min(self.fragment);self.sent.extend_from_slice(&data[..n]);Ok(n)
+    }
+}
+fn test_timeouts()->Timeouts{
+    Timeouts{total:Duration::from_secs(8),connect:Duration::from_secs(2),read:Duration::from_secs(2),write:Duration::from_secs(2)}
+}
+fn fake(input:&[u8],fragment:usize)->Connection<Fake>{
+    Connection{transport:Some(Fake{input:input.to_vec(),cursor:0,fragment,sent:Vec::new()}),authority:String::from("example.test"),
+    buffer:vec![0;BUF],start:0,end:0}
+}
+#[test]
+fn every_fragment_and_body_kind(){
+    for fragment in 1..64{
+        let mut c=fake(b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;name=value\r\nab\r\n3\r\ncde\r\n0\r\nX-Result: done\r\n\r\n",fragment);
+        let q=Request::new(wire::Method::Post,b"/echo").unwrap();
+        let mut writer=c.start(&q,3,test_timeouts(),None).unwrap();
+        writer.write(b"a").unwrap();writer.write(b"bc").unwrap();
+        let mut r=writer.finish().unwrap();
+        assert_eq!(r.head().status(),200);
+        let mut out=Vec::new();let mut b=[0;2];
+        loop{let n=r.read(&mut b).unwrap();if n==0{break;}out.extend_from_slice(&b[..n]);}
+        assert_eq!(out,b"abcde");assert!(r.complete_message());
+        assert_eq!(r.trailers()[0].value(),b"done");drop(r);
+        assert!(c.is_open());
+        assert!(c.transport.as_ref().unwrap().sent.ends_with(b"\r\n\r\nabc"));
+    }
+    for head in [&b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"[..],&b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc"[..]]{
+        let mut c=fake(head,1);let q=Request::new(wire::Method::Get,b"/").unwrap();
+        let mut r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();
+        let mut data=Vec::new();let mut b=[0;1];loop{let n=r.read(&mut b).unwrap();if n==0{break;}data.extend_from_slice(&b[..n]);}
+        assert_eq!(data,b"abc");
+    }
+}
+#[test]
+fn malformed_and_abandoned_retire(){
+    let q=Request::new(wire::Method::Get,b"/").unwrap();
+    for head in [&b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc"[..],
+        &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nContent-Length: 1\r\n\r\n"[..],
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nab"[..]]{
+        let mut c=fake(head,BUF);
+        let mut r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();
+        let mut b=[0;8];let mut failed=false;
+        for _ in 0..8{match r.read(&mut b){Err(_)=>{failed=true;break;}Ok(0)=>break,Ok(_)=>{}}}
+        assert!(failed);drop(r);assert!(!c.is_open());
+    }
+    let mut c=fake(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",8);
+    let r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();drop(r);assert!(!c.is_open());
+    let mut c=fake(b"",8);let cancel=AtomicBool::new(true);
+    assert!(matches!(c.start(&q,0,test_timeouts(),Some(&cancel)),Err(Error::Cancelled)));
+    assert!(!c.is_open());
+}
+
+#[test]
+fn reset_content_has_no_payload(){
+    let q=Request::new(wire::Method::Get,b"/").unwrap();
+    for (wire, reusable) in [
+        (&b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"[..],true),
+        (&b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],true),
+        (&b"HTTP/1.1 205 Reset Content\r\nConnection: close\r\n\r\n"[..],false),
+    ] {
+        let mut c=fake(wire,1);
+        let mut r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();
+        assert_eq!(r.read(&mut [0;1]),Ok(0));assert!(r.complete_message());drop(r);
+        assert_eq!(c.is_open(),reusable);
+    }
+    for wire in [
+        &b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 205 Reset Content\r\nConnection: close\r\n\r\nx"[..],
+    ] {
+        let mut c=fake(wire,1);
+        let mut r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();
+        assert_eq!(r.read(&mut [0;1]),Err(Error::Protocol));drop(r);assert!(!c.is_open());
+    }
+}

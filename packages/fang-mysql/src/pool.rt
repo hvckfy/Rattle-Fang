@@ -1,0 +1,92 @@
+//! Exclusive bounded synchronous connections. No background task or retry.
+use crate::{Config, Connection, Error, Parameter, Reply, client::Deadline};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+pub const MAX_CONNECTIONS: usize = 32;
+
+struct State { slots: usize, idle: Vec<Connection> }
+
+pub struct Pool {
+    config: Config,
+    capacity: usize,
+    operation_timeout: Duration,
+    state: Mutex<State>,
+    available: Condvar,
+}
+
+impl Pool {
+    pub fn new(config: Config, capacity: usize, operation_timeout: Duration) -> Result<Self, Error> {
+        if capacity == 0 || capacity > MAX_CONNECTIONS { return Err(Error::InvalidInput); }
+        Deadline::new(operation_timeout)?;
+        Ok(Self { config, capacity, operation_timeout,
+            state: Mutex::new(State { slots: 0, idle: Vec::new() }), available: Condvar::new() })
+    }
+
+    /// The checkout time includes admission and new socket authentication.
+    /// No lock is held during remote I/O.
+    pub fn checkout(&self, timeout: Duration) -> Result<Lease<'_>, Error> {
+        let deadline = Deadline::new(timeout)?;
+        let mut state = self.state.lock().map_err(|_| Error::Closed)?;
+        loop {
+            let time = deadline.remaining()?;
+            if let Some(connection) = state.idle.pop() {
+                return Ok(Lease { pool: self, connection: Some(connection) });
+            }
+            if state.slots < self.capacity {
+                state.slots += 1;
+                drop(state);
+                let mut pending = Reservation { pool: self, held: true };
+                let connection = Connection::connect(&self.config, deadline.remaining()?, self.operation_timeout)?;
+                deadline.remaining()?;
+                pending.held = false;
+                return Ok(Lease { pool: self, connection: Some(connection) });
+            }
+            let (next, _) = self.available.wait_timeout(state, time).map_err(|_| Error::Closed)?;
+            state = next;
+        }
+    }
+
+    fn remove(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            assert!(state.slots > 0);
+            state.slots -= 1;
+            self.available.notify_one();
+        }
+    }
+}
+
+struct Reservation<'a> { pool: &'a Pool, held: bool }
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) { if self.held { self.pool.remove(); } }
+}
+
+pub struct Lease<'a> { pool: &'a Pool, connection: Option<Connection> }
+impl Lease<'_> {
+    fn connection(&mut self) -> Result<&mut Connection, Error> { self.connection.as_mut().ok_or(Error::Closed) }
+    pub fn execute(&mut self, sql: &str, values: &[Parameter<'_>]) -> Result<Reply, Error> {
+        self.connection()?.execute(sql, values)
+    }
+    pub fn begin(&mut self) -> Result<(), Error> { self.connection()?.begin() }
+    pub fn commit(&mut self) -> Result<(), Error> { self.connection()?.commit() }
+    pub fn rollback(&mut self) -> Result<(), Error> { self.connection()?.rollback() }
+
+    /// Return an idle connection only after remote reset, database reselect
+    /// and charset restoration all succeed. Dropping instead closes the socket.
+    pub fn release(mut self) -> Result<(), Error> {
+        self.connection()?.reset()?;
+        let mut state = self.pool.state.lock().map_err(|_| Error::Closed)?;
+        let connection = self.connection.take().ok_or(Error::Closed)?;
+        state.idle.push(connection);
+        self.pool.available.notify_one();
+        Ok(())
+    }
+}
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            drop(connection);
+            self.pool.remove();
+        }
+    }
+}

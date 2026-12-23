@@ -56,6 +56,17 @@ The [API inventory workflow](../.github/workflows/api-inventory.yml) reports add
 
 Each Fang version builds with one exact Rattle revision and one Bazel version. The revision is the one the [Rattle baseline](STATUS.md#rattle-baseline) records at the tagged commit, and the Bazel version is in [`.bazelversion`](../.bazelversion). Moving to another Rattle revision needs at least a new minor version before 1.0, even when the Fang API stays the same, because a new toolchain can reject code that compiled before. After 1.0, a toolchain change that breaks supported consumers is a breaking change, as above.
 
+## v0.2.0 service foundations
+
+The v0.2.0 candidate is an experimental, source-only release for Linux with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`. Its [milestone](../PLAN.md#version-gates) covers:
+
+- [Bounded HTTPS](../packages/fang-https-openssl/README.md) outside the core: one buffered HTTP/1 exchange by default, or 2–100 sequential exchanges per TLS connection when configured. Waiting on an idle TLS connection still occupies a caller worker.
+- [Owned continuations](ASYNC_HANDLERS.md) in the fixed concurrent server: a timer or an already-open readable TCP stream can release a worker while a bounded response waits. Arbitrary blocking handlers do not become asynchronous.
+- Optional [PostgreSQL](../packages/fang-postgres/README.md), [Redis/Valkey](../packages/fang-redis/README.md) and [NATS/JetStream](../packages/fang-nats/README.md) modules. The default framework build does not acquire a database, messaging or OpenSSL dependency. Each module keeps its own version and documents its transport limits.
+- Opt-in [profiling](../tools/fang-prof/README.md) and [WebSocket comparison fixtures](../benchmarks/websocket/README.md). Their measurements are workload-specific, not a production performance guarantee.
+
+This is not a stable-API or production-readiness declaration. The [status reference](STATUS.md#verified-current-features-on-master) distinguishes implemented behavior from experimental pilots. Only a protected tag and its published, independently reproduced archive establish a release. A registry entry is separate; the installation example continues to use the published registry version.
+
 ## Release artefacts
 
 The canonical release is the GitHub source release: the protected tag, the source archive and the `SHA256SUMS` manifest that the [source release workflow](../.github/workflows/release.yml) builds and reproduces from the tag. It contains no compiler or executable. Publication is the maintainer's release gate, defined in the [release milestones](../PLAN.md#release-milestones): protected tags (verified in #120), a verified candidate on `master` and a reproduced source archive come first. A project that depends on a release can pin the archive by its SHA-256 digest.

@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+
+//! Optional outbound HTTP/1.1 wire and synchronous transport. No core dependency.
+mod wire;
+mod client;
+
+pub use crate::wire::{BodyKind, Header, Method, Request, ResponseHead,
+    MAX_BODY, MAX_FIELDS, MAX_HEAD, MAX_LINE, MAX_TRAILERS};
+pub use crate::client::{Connection, Connector, Origin, Lease, Pool, RequestWriter, Response, TcpConnector, TcpTransport, TimedTransport, Timeouts};
+
+/// Fixed diagnostics; no request, header, URL or peer bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error { Input, Limit, Protocol, Unsupported, Timeout, Cancelled, Io, Closed }

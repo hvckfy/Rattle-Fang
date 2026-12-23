@@ -8,5 +8,6 @@ mod client;
 pub use crate::client::{Client, Command, Config, Connection, Connector, Credentials, LocalConnector, LocalTransport, SessionOptions,
     Transport, MAX_CREDENTIAL_BYTES, MAX_PIPELINE_REPLY_BYTES};
 
+mod slots;
 mod pool;
 pub use crate::pool::{ConnectionLease, ConnectionPool, Lease, Pool, MAX_POOL_CONNECTIONS};

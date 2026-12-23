@@ -39,6 +39,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -61,9 +62,28 @@ jobs:
           test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_postgres //:backend_test //:peer_test
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:protocol_test
+          # The standalone test binaries must still go through the compiler's verdict.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" --output=text \
+            'mnemonic("RattleVerdict", //:backend_test + //:peer_test)' > "$RUNNER_TEMP/postgres-verdicts.txt"
+          for target in backend_test peer_test; do
+            grep -E "^[[:space:]]*Target: //:${target}$" "$RUNNER_TEMP/postgres-verdicts.txt"
+          done
       - name: Exercise malformed peer and deadline cases
         working-directory: packages/fang-postgres
         run: timeout 30 ./bazel-bin/peer_test
+      - name: Check PostgreSQL pool proof rejection on pool changes or manual runs
+        if: github.event_name != 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
+              packages/fang-postgres/BUILD.bazel packages/fang-postgres/src/{slots,pool,connection}.rt \
+              packages/fang-postgres/proofs packages/fang-postgres/tests/check_pool_proofs.py \
+              .github/workflows/fang-postgres.yml; then
+            echo "No pool proof changes"
+            exit 0
+          fi
+          python3 packages/fang-postgres/tests/check_pool_proofs.py
       - name: Start isolated PostgreSQL services
         env:
           POSTGRES_IMAGE: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
