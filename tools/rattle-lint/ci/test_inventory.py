@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""CI fixtures for the object-snapshot inventory, not semantic lint tests."""
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SPEC = importlib.util.spec_from_file_location("rattle_inventory", Path(__file__).with_name("inventory.py"))
+inventory_module = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(inventory_module)
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL).decode().strip()
+
+class InventoryTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name)
+        git(self.repo, "init", "-q")
+        git(self.repo, "config", "user.name", "Fixture")
+        git(self.repo, "config", "user.email", "fixture@localhost.invalid")
+
+    def commit(self):
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "fixture")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def test_exact_native_source(self):
+        (self.repo / "good.rs").write_text("fn good_name() {}\n")
+        (self.repo / "bad.rt").write_text("#![dialect(Rust)]\nfn BadName() {}\n")
+        (self.repo / "plain.rt").write_text("fn OtherBad() {}\n")
+        (self.repo / "note.md").write_text("not source\n")
+        sha = self.commit()
+        (self.repo / "bad.rt").write_text("fn not_the_blob() {}\n")
+        report = inventory_module.inventory(self.repo, sha, TOOL, TOOL_SHA)
+        self.assertEqual(report["source_sha"], sha)
+        self.assertEqual(report["tool_sha"], TOOL_SHA)
+        self.assertEqual(report["tracked_files"], 3)
+        self.assertEqual(report["coverage"], {"supported-subset": 2, "unsupported": 1})
+        self.assertEqual(report["finding_counts"], {"RL001": 1})
+        rec = report["files"]["bad.rt"]
+        self.assertEqual((rec["findings"][0]["symbol"], rec["findings"][0]["line"]), ("BadName", 2))
+        self.assertEqual(rec["blob"], git(self.repo, "rev-parse", sha + ":bad.rt"))
+        self.assertEqual(report["files"]["plain.rt"]["findings"][0]["rule"], "RL090")
+
+    def test_nonregular_source_rejected_without_following(self):
+        os.symlink("/dev/null", self.repo / "not-source.rs")
+        with self.assertRaisesRegex(ValueError, "nonregular"):
+            inventory_module.tracked_sources(self.repo, self.commit())
+
+    def test_unrepresentable_file_name_is_not_silently_ignored(self):
+        (self.repo / "has space.rs").write_text("fn fine() {}\n")
+        with self.assertRaisesRegex(ValueError, "unrepresentable"):
+            inventory_module.tracked_sources(self.repo, self.commit())
+
+    def test_revision_and_incomplete_output(self):
+        (self.repo / "a.rs").write_text("fn fine() {}\n")
+        sha = self.commit()
+        for revision in ["HEAD", sha[:7], sha.upper()]:
+            with self.assertRaises(ValueError):
+                inventory_module.tracked_sources(self.repo, revision)
+        for out in ["", "a.rs: coverage=invalid", "unexpected"]:
+            with self.assertRaises(ValueError):
+                inventory_module.parse_output(out, {"a.rs": sha}, 0)
+
+if __name__ == "__main__":
+    TOOL = Path(sys.argv.pop(1)).resolve(strict=True)
+    TOOL_SHA = sys.argv.pop(1)
+    unittest.main()
