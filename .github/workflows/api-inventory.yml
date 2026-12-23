@@ -1,0 +1,48 @@
+name: Public API inventory
+
+# Run the ordinary candidate check on every PR. The independent default-branch
+# trusted workflow consumes only GitHub run metadata, never this job's artifact.
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api-inventory-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the exact candidate checkout
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+      - name: Test candidate source inventory and compatibility rules
+        run: python3 -I -m unittest discover -s tools/api -p 'test_*.py'
+      - name: Compare exact source revisions and regenerate candidate manifest
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 -I tools/api/public_api.py --repository "$GITHUB_WORKSPACE" \
+            --base "$BASE_SHA" --head "$HEAD_SHA" --output "$RUNNER_TEMP/api-candidate"
+      - name: Retain candidate API inventory report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: api-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/api-candidate
+          if-no-files-found: warn
+          retention-days: 30
