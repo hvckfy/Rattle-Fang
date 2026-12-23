@@ -11,7 +11,7 @@ fn wait(flag: &AtomicBool) {
         if flag.load(Ordering::Acquire) { return; }
         thread::sleep(POLL);
     }
-    assert!(false, "worker flag deadline");
+    assert!(false);
 }
 fn total(c: Counts) -> u64 { c.accepted + c.contention + c.full + c.oversize + c.closed }
 
@@ -76,6 +76,11 @@ fn blocked_writer_cannot_hold_producers_and_shutdown_is_bounded() {
     });
     submissions += 1;
     assert_eq!(p.counts().oversize, 1);
+    // No queue locker remains while the worker is in the callback. Fill
+    // the four slots, then witness a deterministic full drop.
+    for _ in 0..5 { p.submit(&event()); }
+    submissions += 5;
+    assert_eq!(p.counts().full, 1);
     let mut producers = Vec::new();
     for _ in 0..4 {
         let q = p.clone();

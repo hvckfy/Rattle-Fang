@@ -20,7 +20,7 @@ fn quoted(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'"');
     for b in bytes {
         let v = *b;
-        if (32..127).contains(&v) && v != b'"' && v != b'\\' {
+        if v >= 32 && v < 127 && v != b'"' && v != b'\\' {
             out.push(v);
         } else {
             out.extend_from_slice(b"\\u00");

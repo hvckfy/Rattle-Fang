@@ -42,8 +42,8 @@ impl Record {
                 if method.len() > METHOD_LIMIT || pattern.len() > PATTERN_LIMIT { return None; }
                 r.method_len = method.len();
                 r.pattern_len = pattern.len();
-                r.method[..method.len()].copy_from_slice(method);
-                r.pattern[..pattern.len()].copy_from_slice(pattern);
+                for i in 0..method.len() { r.method[i] = method[i]; }
+                for i in 0..pattern.len() { r.pattern[i] = pattern[i]; }
                 RouteKind::Matched
             }
             RequestLogRoute::NotFound => RouteKind::NotFound,
