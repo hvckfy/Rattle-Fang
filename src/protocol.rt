@@ -1109,8 +1109,9 @@ impl Chunks {
                     self.line.push(b);
                 }
             }
-            ChunkState::DataCr if b == b'\r' => self.state = ChunkState::DataLf,
-            ChunkState::DataLf if b == b'\n' => self.state = ChunkState::Size,
+            ChunkState::DataCr | ChunkState::DataLf => {
+                if !chunk_data::delimiter(&mut self.state, b) { return Err(ChunkError::Malformed); }
+            }
             ChunkState::FinalCr if b == b'\r' => self.state = ChunkState::FinalLf,
             ChunkState::FinalLf if b == b'\n' => return Ok(true),
             _ => return Err(ChunkError::Malformed),
@@ -1551,6 +1552,39 @@ fn chunk_data_byte_updates_body_and_remaining_together() {
         let mut body = b"a".to_vec();
         assert_eq!(chunk_data::consume(&mut body, left, b'x'), Some(next));
         assert_eq!(body.as_slice(), b"ax");
+    }
+}
+
+#[test]
+fn chunk_payload_delimiter_resumes_between_cr_and_lf() {
+    let mut chunks = Chunks::new(2);
+    let mut body = Vec::new();
+    for &byte in b"1\r\na\r" {
+        assert!(matches!(chunks.push(byte, &mut body, 2), Ok(false)));
+    }
+    assert_eq!(body.as_slice(), b"a");
+    // The second input starts at LF and contains another nonempty chunk.
+    for &byte in b"\n1\r\nb\r\n0\r\n\r" {
+        assert!(matches!(chunks.push(byte, &mut body, 2), Ok(false)));
+    }
+    assert!(matches!(chunks.push(b'\n', &mut body, 2), Ok(true)));
+    assert_eq!(body.as_slice(), b"ab");
+}
+
+#[test]
+fn wrong_payload_delimiter_bytes_are_malformed_without_appending() {
+    let prefixes: &[(&[u8], u8)] = &[(b"1\r\na", b'\r'), (b"1\r\na\r", b'\n')];
+    for &(prefix, expected) in prefixes {
+        for byte in 0..=u8::MAX {
+            if byte == expected { continue; }
+            let mut chunks = Chunks::new(1);
+            let mut body = Vec::new();
+            for &b in prefix {
+                assert!(matches!(chunks.push(b, &mut body, 1), Ok(false)));
+            }
+            assert!(matches!(chunks.push(byte, &mut body, 1), Err(ChunkError::Malformed)));
+            assert_eq!(body.as_slice(), b"a");
+        }
     }
 }
 

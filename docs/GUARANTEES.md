@@ -26,6 +26,12 @@ The definitions are in the linked source; [specs/Lib.antt](../specs/Lib.antt), [
 
 The production callers are [protocol](../src/protocol.rt), [read_body](../src/lib.rt), [CORS](../src/cors.rt) and [HPACK](../src/hpack.rt). Their broader properties remain **tested**, not proved by these narrow contracts.
 
+### Chunk payload delimiter
+
+After the last payload byte, [`Chunks::push`](../src/protocol.rt) accounts for framing overhead before calling [`chunk_data::delimiter`](../src/protocol/chunk_data.rt). Its two postconditions concern the actual decoder state for every input byte: CR (13) alone changes `DataCr` to `DataLf`; LF (10) alone changes `DataLf` to `Size`. Each other byte returns false and leaves that state unchanged. The helper borrows only the state, so neither success nor failure can append a payload byte. The caller maps false to `Malformed`; an exhausted framing budget yields `TooLarge` before the helper runs.
+
+The split-input protocol test retains one decoder across CR and LF and finishes a second nonempty chunk; a separate test supplies each incorrect byte in both positions and checks the body on rejection. These tests exercise caller integration, not a proof of socket delivery, complete framing, final-chunk handling or behavior after an error. Verification requires the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate this contract.
+
 ## Root crate: tested behavior and remaining guarantees
 
 The root [Bazel targets](../BUILD.bazel), [loopback test](../tests/exchange.rt) and [consumer targets](../tests/consumer/BUILD.bazel) execute the supported subset under the pinned compiler; see the exact exchange and consumer jobs above and the independent transport checks below.
