@@ -1,0 +1,21 @@
+"""Print the summary and the paired server differences of one rate run."""
+import json, statistics as st, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+report = json.loads((root / "rate-results.json").read_text())
+meta = report["metadata"]
+print(report["status"], meta["fang_commit"], meta["cpu_model"], meta["runner_image"], json.dumps(meta["placements"]))
+print("binaries", json.dumps(meta["binaries"]))
+print("capacities", json.dumps(report["calibration"]["capacities"]))
+print("errors", sum(r["measurement"]["errors"] + r["measurement"]["unattempted"] for r in report["samples"]), "samples", len(report["samples"]))
+print((root / "summary.md").read_text())
+runs = {(r["diagnostic"]["placement"], r["clients"], r["diagnostic"]["offered_share"], r["repetition"], r["framework"]): r["measurement"] for r in report["samples"]}
+print("DIGEST placement clients share server: paired change against Fang of P50, P99, exchange P50; median [min, max]")
+for place, clients, share in dict.fromkeys(k[:3] for k in runs):
+    for server in ("axum", "gin", "keratine"):
+        out = []
+        for value in (lambda m: m["latency_ms"]["p50"], lambda m: m["latency_ms"]["p99"], lambda m: m["load"]["exchange_p50_ms"]):
+            v = [100 * (value(runs[place, clients, share, n, server]) / value(runs[place, clients, share, n, "fang"]) - 1) for n in (1, 2, 3, 4)]
+            out.append(f"{st.median(v):+.0f} [{min(v):+.0f}, {max(v):+.0f}]")
+        print("DIGEST", place, clients, share, server, *out, sep=" | ")
