@@ -46,7 +46,7 @@ fn t<'a>(src:&'a [u8],tokens:&[Token],i:usize)->&'a [u8]{
 }
 fn name(tokens:&[Token],i:usize)->bool{matches!(tokens.get(i),Some(v) if v.kind==Kind::Name)}
 fn group(s:&[u8])->bool{s==b"("||s==b"["||s==b"{"}
-fn add(scan:&mut Scan,src:&[u8],token:Token,rule:Rule)->Result<(),usize>{
+pub(crate) fn add(scan:&mut Scan,src:&[u8],token:Token,rule:Rule)->Result<(),usize>{
     scan.examined+=1;
     if !valid(rule,token.text(src)){
         if scan.findings.len()>=MAX_DIAGNOSTICS{return Err(token.start);}
