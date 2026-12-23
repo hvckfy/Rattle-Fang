@@ -516,6 +516,188 @@ H2_SESSION_STAGES = ["H2_CONNECTION", "H2_WORKER_RUN", "H2_PREFACE", "H2_FRAME_L
                      "H2_DRAIN", "H2_CONNECTION_FAIL", "H2_WIRE_ENCODE"]
 
 
+# The optional TLS provider stays in its independent package. Only archived
+# profiling copies receive this narrow bridge and provider wrapper scopes.
+TLS_STAGES = [
+    ("Reserve", "TLS_RESERVE"), ("ReserveRefused", "TLS_RESERVE_REFUSED"),
+    ("PermitHold", "TLS_PERMIT_HOLD"), ("AcceptWait", "TLS_ACCEPT_WAIT"),
+    ("AcceptCall", "TLS_ACCEPT_CALL"), ("AcceptPoll", "TLS_ACCEPT_POLL"),
+    ("AcceptSleep", "TLS_ACCEPT_SLEEP"), ("Connection", "TLS_CONNECTION"),
+    ("ContextNew", "TLS_CONTEXT_NEW"), ("ContextDispose", "TLS_CONTEXT_DISPOSE"),
+    ("Reload", "TLS_RELOAD"), ("ContextLock", "TLS_CONTEXT_LOCK"),
+    ("SessionCreate", "TLS_SESSION_CREATE"), ("HandshakeCall", "TLS_HANDSHAKE_CALL"),
+    ("HandshakeOk", "TLS_HANDSHAKE_OK"), ("HandshakeError", "TLS_HANDSHAKE_ERROR"),
+    ("ReadCall", "TLS_READ_CALL"), ("ReadEof", "TLS_READ_EOF"), ("ReadError", "TLS_READ_ERROR"),
+    ("WriteCall", "TLS_WRITE_CALL"), ("WriteError", "TLS_WRITE_ERROR"),
+    ("ShutdownCall", "TLS_SHUTDOWN_CALL"), ("ShutdownOk", "TLS_SHUTDOWN_OK"),
+    ("ShutdownError", "TLS_SHUTDOWN_ERROR"), ("CloseFfi", "TLS_CLOSE_FFI"),
+    ("SocketDrop", "TLS_SOCKET_DROP"), ("OutcomeServed", "TLS_OUTCOME_SERVED"),
+    ("OutcomeRejected", "TLS_OUTCOME_REJECTED"), ("OutcomeExchangeFailed", "TLS_OUTCOME_EXCHANGE_FAILED"),
+    ("OutcomeCancelled", "TLS_OUTCOME_CANCELLED"), ("Exchange", "TLS_EXCHANGE"),
+    ("IdleRead", "TLS_IDLE_READ"), ("BodyCopy", "TLS_BODY_COPY"),
+]
+
+TLS_CORE = {
+    "        if index != 0 && input.next == input.end {\n            let idle_start = Instant::try_now()?;\n"
+    "            let got = transport.read_with_timeout(&mut input.bytes, config.idle_timeout)?;":
+        "        if index != 0 && input.next == input.end {\n            let idle_start = Instant::try_now()?;\n"
+        "            let got = {\n"
+        "                let mut span = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::IdleRead, 0);\n"
+        "                let got = transport.read_with_timeout(&mut input.bytes, config.idle_timeout)?;\n"
+        "                if got <= input.bytes.len() {\n"
+        "                    if let Some(span) = &mut span { span.set_bytes(got); }\n"
+        "                }\n"
+        "                got\n"
+        "            };",
+    "        let start = Instant::try_now()?;\n        let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)":
+        "        let start = Instant::try_now()?;\n"
+        "        let _tls_context = crate::profile_meter::enter_tls_request(index + 1);\n"
+        "        let _tls_exchange = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::Exchange, 0);\n"
+        "        let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)",
+    "    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;":
+        "    let mut offset = {\n"
+        "        let mut span = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::BodyCopy, 0);\n"
+        "        let copied = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;\n"
+        "        if let Some(span) = &mut span { span.set_bytes(copied); }\n"
+        "        copied\n"
+        "    };",
+}
+
+TLS_PROVIDER = {
+    "mod ffi;\n":
+        "mod ffi;\n\nuse fang::{profile_tls_connection_id, profile_tls_enter, profile_tls_span, TlsPhase};\n",
+    "    fn new(chain: &[u8], key: &[u8]) -> io::Result<Self> {":
+        "    fn new(chain: &[u8], key: &[u8]) -> io::Result<Self> {\n"
+        "        let _profile = profile_tls_span(TlsPhase::ContextNew, 0);",
+    "    fn drop(&mut self) { ffi::fang_https_context_close(self.handle); }":
+        "    fn drop(&mut self) {\n"
+        "        let _profile = profile_tls_span(TlsPhase::ContextDispose, 0);\n"
+        "        ffi::fang_https_context_close(self.handle);\n"
+        "    }",
+    "    fn new(context: &Context, stream: TcpStream) -> io::Result<Self> {":
+        "    fn new(context: &Context, stream: TcpStream) -> io::Result<Self> {\n"
+        "        let _profile = profile_tls_span(TlsPhase::SessionCreate, 0);",
+    "        let answer = ffi::fang_https_handshake(self.handle, milliseconds(timeout)?);\n"
+    "        if answer != 0 {\n            self.close();\n            return Err(failure(answer));\n        }\n        Ok(())":
+        "        let ms = milliseconds(timeout)?;\n"
+        "        let answer = {\n"
+        "            let _profile = profile_tls_span(TlsPhase::HandshakeCall, 0);\n"
+        "            ffi::fang_https_handshake(self.handle, ms)\n"
+        "        };\n"
+        "        if answer != 0 {\n"
+        "            drop(profile_tls_span(TlsPhase::HandshakeError, 0));\n"
+        "            self.close();\n            return Err(failure(answer));\n        }\n"
+        "        drop(profile_tls_span(TlsPhase::HandshakeOk, 0));\n        Ok(())",
+    "            ffi::fang_https_session_close(self.handle);\n            self.handle = 0;":
+        "            {\n"
+        "                let _profile = profile_tls_span(TlsPhase::CloseFfi, 0);\n"
+        "                ffi::fang_https_session_close(self.handle);\n"
+        "            }\n            self.handle = 0;",
+    "        let _ = self.stream.take();":
+        "        if self.stream.is_some() {\n"
+        "            let _profile = profile_tls_span(TlsPhase::SocketDrop, 0);\n"
+        "            let _ = self.stream.take();\n"
+        "        }",
+    "        let answer = ffi::fang_https_shutdown(self.handle, milliseconds(timeout)?);\n"
+    "        self.close();\n        if answer == 0 { Ok(()) } else { Err(failure(answer)) }":
+        "        let ms = milliseconds(timeout)?;\n"
+        "        let answer = {\n"
+        "            let _profile = profile_tls_span(TlsPhase::ShutdownCall, 0);\n"
+        "            ffi::fang_https_shutdown(self.handle, ms)\n"
+        "        };\n        self.close();\n"
+        "        if answer == 0 { drop(profile_tls_span(TlsPhase::ShutdownOk, 0)); Ok(()) }\n"
+        "        else { drop(profile_tls_span(TlsPhase::ShutdownError, 0)); Err(failure(answer)) }",
+    "        let answer = ffi::fang_https_read(self.handle, &mut data[..count], ms);":
+        "        let answer = {\n"
+        "            let mut span = profile_tls_span(TlsPhase::ReadCall, 0);\n"
+        "            let answer = ffi::fang_https_read(self.handle, &mut data[..count], ms);\n"
+        "            if answer >= 0 && answer as usize <= count { span.set_bytes(answer as usize); }\n"
+        "            answer\n"
+        "        };",
+    "        if answer < 0 {\n            self.close();":
+        "        if answer < 0 {\n            drop(profile_tls_span(TlsPhase::ReadError, 0));\n            self.close();",
+    "        if got > count {\n            self.close();":
+        "        if got > count {\n            drop(profile_tls_span(TlsPhase::ReadError, 0));\n            self.close();",
+    "        if got == 0 { self.eof = true; }":
+        "        if got == 0 { drop(profile_tls_span(TlsPhase::ReadEof, 0)); self.eof = true; }",
+    "        let answer = ffi::fang_https_write(self.handle, &data[..count], ms);":
+        "        let answer = {\n"
+        "            let mut span = profile_tls_span(TlsPhase::WriteCall, 0);\n"
+        "            let answer = ffi::fang_https_write(self.handle, &data[..count], ms);\n"
+        "            if answer > 0 && answer as usize <= count { span.set_bytes(answer as usize); }\n"
+        "            answer\n"
+        "        };",
+    "        if answer <= 0 {\n            self.close();":
+        "        if answer <= 0 {\n            drop(profile_tls_span(TlsPhase::WriteError, 0));\n            self.close();",
+    "        if sent > count {\n            self.close();":
+        "        if sent > count {\n            drop(profile_tls_span(TlsPhase::WriteError, 0));\n            self.close();",
+    "pub enum Outcome { Served, HandshakeRejected, ExchangeFailed, Cancelled }":
+        "pub enum Outcome { Served, HandshakeRejected, ExchangeFailed, Cancelled }\n\n"
+        "fn profile_outcome(outcome: Outcome) -> Outcome {\n"
+        "    let phase = match outcome {\n"
+        "        Outcome::Served => TlsPhase::OutcomeServed,\n"
+        "        Outcome::HandshakeRejected => TlsPhase::OutcomeRejected,\n"
+        "        Outcome::ExchangeFailed => TlsPhase::OutcomeExchangeFailed,\n"
+        "        Outcome::Cancelled => TlsPhase::OutcomeCancelled,\n"
+        "    };\n"
+        "    drop(profile_tls_span(phase, 0));\n"
+        "    outcome\n"
+        "}",
+    "fn reserve_slot(active: &Mutex<usize>, capacity: usize) -> io::Result<Permit<'_>> {":
+        "fn reserve_slot(active: &Mutex<usize>, capacity: usize) -> io::Result<Permit<'_>> {\n"
+        "    let _profile = profile_tls_span(TlsPhase::Reserve, 0);",
+    "    if *held >= capacity { return Err(io::ErrorKind::WouldBlock.into()); }":
+        "    if *held >= capacity {\n"
+        "        drop(profile_tls_span(TlsPhase::ReserveRefused, 0));\n"
+        "        return Err(io::ErrorKind::WouldBlock.into());\n"
+        "    }",
+    "    let answer = linux::poll(&mut entry, 1, wait_ms);":
+        "    let _profile = profile_tls_span(TlsPhase::AcceptPoll, 0);\n"
+        "    let answer = linux::poll(&mut entry, 1, wait_ms);",
+    "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {":
+        "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {\n"
+        "        let _profile = profile_tls_span(TlsPhase::Reload, 0);",
+    "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
+        "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
+        "        let _profile = profile_tls_span(TlsPhase::AcceptWait, 0);",
+    "            match self.listener.accept() {":
+        "            let accepted = {\n"
+        "                let _profile = profile_tls_span(TlsPhase::AcceptCall, 0);\n"
+        "                self.listener.accept()\n"
+        "            };\n            match accepted {",
+    "                thread::try_sleep(Duration::from_millis(ACCEPT_POLL_MILLIS as u64))?;":
+        "                {\n"
+        "                    let _profile = profile_tls_span(TlsPhase::AcceptSleep, 0);\n"
+        "                    thread::try_sleep(Duration::from_millis(ACCEPT_POLL_MILLIS as u64))?;\n"
+        "                }",
+    "        let _permit = self.reserve()?;":
+        "        let _permit = self.reserve()?;\n"
+        "        let _permit_profile = profile_tls_span(TlsPhase::PermitHold, 0);",
+    "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+    "        let start = Instant::try_now()?;":
+        "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+        "        let _tls_context = profile_tls_enter(profile_tls_connection_id());\n"
+        "        let _connection = profile_tls_span(TlsPhase::Connection, 0);\n"
+        "        let start = Instant::try_now()?;",
+    "        let session = {\n            let context = self.context.lock().map_err(|_| io::ErrorKind::Other)?;\n            Session::new(&context, socket)":
+        "        let session = {\n"
+        "            let context = {\n"
+        "                let _profile = profile_tls_span(TlsPhase::ContextLock, 0);\n"
+        "                self.context.lock().map_err(|_| io::ErrorKind::Other)?\n"
+        "            };\n            Session::new(&context, socket)",
+}
+
+TLS_OUTCOMES = (
+    ("Ok(Outcome::Cancelled)", "Ok(profile_outcome(Outcome::Cancelled))", 5),
+    ("Ok(Outcome::HandshakeRejected)", "Ok(profile_outcome(Outcome::HandshakeRejected))", 2),
+    ("Ok(Outcome::ExchangeFailed)", "Ok(profile_outcome(Outcome::ExchangeFailed))", 1),
+    ("Ok(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed })",
+     "Ok(profile_outcome(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed }))", 1),
+    ("Ok(if may_continue() { Outcome::HandshakeRejected } else { Outcome::Cancelled })",
+     "Ok(profile_outcome(if may_continue() { Outcome::HandshakeRejected } else { Outcome::Cancelled }))", 1),
+)
+
+
 def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError(f"instrumentation anchor must match once: {old}")
@@ -579,6 +761,9 @@ def transform(root, sample_rate=16, capacity=16384):
                 replacement = anchor + f"\n{indent}let _profile = crate::profile_meter::span(&crate::profile_meter::{stage}, {size});"
             text = replace_mod_calls(text, anchor, replacement) if stage == "EPOLL_CTL_MOD" else replace_once(text, anchor, replacement)
             stages.append(stage)
+        if path == "src/lib.rt":
+            for old, new in TLS_CORE.items():
+                text = replace_once(text, old, new)
         if path == "src/routing.rt":
             for old, new in HANDLERS.items():
                 text = replace_once(text, old, new)
@@ -623,6 +808,17 @@ def transform(root, sample_rate=16, capacity=16384):
         text = number_spans(text)
         source.write_text(text)
 
+    stages.extend(name for _, name in TLS_STAGES)
+    provider = root / "packages/fang-https-openssl/src/lib.rt"
+    text = provider.read_text()
+    for old, new in TLS_PROVIDER.items():
+        text = replace_once(text, old, new)
+    for old, new, count in TLS_OUTCOMES:
+        if text.count(old) != count:
+            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
+        text = text.replace(old, new)
+    provider.write_text(text)
+
     # Static meters evaluate Mutex::new from the pinned standard library.
     # This requests dependency codegen interfaces for constant evaluation only.
     # The ordinary BUILD and all proof checks stay unchanged.
@@ -637,6 +833,21 @@ def transform(root, sample_rate=16, capacity=16384):
     meter_source += "\n" + "\n".join(f"pub(super) const ID_{name}: usize = {index};" for index, name in enumerate(stages))
     meter_source += f"\nconst TRACE_RATE: usize = {sample_rate};\nconst TRACE_CAPACITY: usize = {capacity};\n"
     meter_source += (root / "tools/fang-prof/core_trace.rt").read_text()
+    meter_source += "\npub enum TlsPhase {\n" + "\n".join(f"    {variant}," for variant, _ in TLS_STAGES) + "\n}\n"
+    meter_source += """
+// Exported only by the generated archive; no production Fang API change.
+pub struct TlsScope { scope: Scope }
+
+impl TlsScope {
+    pub fn set_bytes(&mut self, bytes: usize) { self.scope.bytes = bytes; }
+}
+
+pub fn profile_tls_span(phase: TlsPhase, bytes: usize) -> TlsScope {
+    let scope = match phase {
+"""
+    meter_source += "\n".join(f"        TlsPhase::{variant} => span(&{name}, ID_{name}, bytes)," for variant, name in TLS_STAGES)
+    meter_source += "\n    };\n    TlsScope { scope }\n}\n"
+
     meter_source += """
 pub(super) struct Scope {
     meter: &'static Meter,
@@ -681,7 +892,7 @@ pub fn print_core_profile() {
     meter_source += "\n    print_trace();\n}\n"
     (root / "src/profile_meter.rt").write_text(meter_source)
     lib = root / "src/lib.rt"
-    lib.write_text(replace_once(lib.read_text(), "mod pool;\n", "mod pool;\nmod profile_meter;\npub use crate::profile_meter::{initialize_core_trace, initialize_core_trace_all, profile_deferred_publications, print_core_profile};\n"))
+    lib.write_text(replace_once(lib.read_text(), "mod pool;\n", "mod pool;\nmod profile_meter;\npub use crate::profile_meter::{initialize_core_trace, initialize_core_trace_all, profile_deferred_publications, print_core_profile, profile_tls_connection_id, profile_tls_enter, profile_tls_span, TlsPhase, TlsScope, TlsContext};\n"))
     fixture = root / "tools/fang-prof/fixture.rt"
     fixture_text = replace_once(fixture.read_text(), "    let instrument = match args.next_bytes() {",
                                 "    let mut trace_all = false;\n    let instrument = match args.next_bytes() {")
@@ -708,6 +919,31 @@ pub fn print_core_profile() {
                            "    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }")
     h2.write_text(replace_once(h2_text, "        served\n    })\n}\n",
                                "        served\n    })?;\n    fang::print_core_profile();\n    Ok(())\n}\n"))
+    # The canonical TLS fixture gets only a trace selector/export in the archive.
+    tls = root / "packages/fang-https-openssl/tests/fixture.rt"
+    tls_text = replace_once(tls.read_text(),
+                            "    if count == 0 || count > 100 || args.next_bytes().is_some()",
+                            "    let trace_all = match args.next_bytes() {\n"
+                            "        None => false,\n"
+                            '        Some(arg) if arg == b"--trace-all" => true,\n'
+                            "        _ => return Err(io::ErrorKind::InvalidInput.into()),\n"
+                            "    };\n"
+                            "    if trace_all { fang::initialize_core_trace_all(); } else { fang::initialize_core_trace(); }\n"
+                            "    if count == 0 || count > 100 || args.next_bytes().is_some()")
+    tls_text = replace_once(tls_text, "        return thread::scope(|scope| {",
+                            "        let result = thread::scope(|scope| {")
+    tls_text = replace_once(tls_text, "            Ok(())\n        });\n    }\n    thread::scope(|scope| {",
+                            "            Ok(())\n        });\n"
+                            "        drop(router);\n        drop(server);\n"
+                            "        fang::print_core_profile();\n"
+                            "        return result;\n"
+                            "    }\n    let result = thread::scope(|scope| {")
+    tls.write_text(replace_once(tls_text, "        b.join().unwrap()\n    })\n}\n",
+                                "        b.join().unwrap()\n    });\n"
+                                "    drop(router);\n    drop(server);\n"
+                                "    fang::print_core_profile();\n"
+                                "    result\n}\n"))
+
 
 
 

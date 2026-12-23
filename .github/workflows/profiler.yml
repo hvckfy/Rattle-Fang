@@ -6,6 +6,8 @@ on:
       - 'tools/fang-prof/**'
       - '.github/workflows/profiler.yml'
       - 'src/**'
+      - 'packages/fang-https-openssl/**'
+      - 'packages/fang-tls-openssl/ci/install-openssl.sh'
       - 'tests/http2_wire.py'
       - 'tests/consumer/http2_fixture.rt'
       - 'tests/consumer/BUILD.bazel'
@@ -106,6 +108,27 @@ jobs:
           python3 -I exercise_h2.py --binary "$GITHUB_WORKSPACE/tests/consumer/bazel-bin/http2_fixture" \
             --core-binary "$RUNNER_TEMP/fang-prof-core/tests/consumer/bazel-bin/http2_fixture" \
             --output "$RUNNER_TEMP/fang-prof-output/http2"
+      - name: Install reviewed OpenSSL pin for optional TLS profiling
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Build canonical conditional HTTPS fixture and isolated copy
+        run: |
+          cd "$GITHUB_WORKSPACE/packages/fang-https-openssl"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:https_fixture
+          test -s bazel-bin/https_fixture.verdict.axioms
+          cat bazel-bin/https_fixture.verdict.axioms
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
+          cd "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:https_fixture
+          test -s bazel-bin/https_fixture.verdict.axioms
+          cmp bazel-bin/https_fixture.verdict.axioms "$GITHUB_WORKSPACE/packages/fang-https-openssl/bazel-bin/https_fixture.verdict.axioms"
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
+      - name: Profile matched HTTPS responses and targeted existing TLS cases
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise_tls.py --binary "$GITHUB_WORKSPACE/packages/fang-https-openssl/bazel-bin/https_fixture" \
+            --core-binary "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl/bazel-bin/https_fixture" \
+            --output "$RUNNER_TEMP/fang-prof-output/tls"
       - name: Retain structured profiles
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

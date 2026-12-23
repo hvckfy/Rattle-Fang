@@ -180,6 +180,54 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_core.readiness_anchor(text, old)
 
+    def test_tls_domains_and_exact_prior_h2_vocabulary(self):
+        def header(names):
+            return "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(names))
+        meta = "\nTRACE_META 1 4 1 0 0 0 0 0\n"
+        def trace(stage, ordinal, domain, slot=0, names=exercise.CORE_NAMES):
+            index = names.index(stage)
+            return exercise.parse_timeline(header(names) + meta + f"TRACE_EVENT {index} {slot} 9 {ordinal} 0 8 0 0 {domain}")
+        conn = trace("tls_connection", 0, 5)["events"][0]["correlation"]
+        self.assertEqual(conn, {"slot": 0, "generation": 9, "ordinal": 0, "kind": "tls_connection"})
+        request = trace("tls_exchange", 3, 6)["events"][0]["correlation"]
+        self.assertEqual(request, {"slot": 0, "generation": 9, "ordinal": 3, "kind": "tls_request"})
+        self.assertEqual(trace("handler", 3, 6)["events"][0]["correlation"], request)
+        prior_h2 = ("h2_connection", "h2_owner_read", "h2_owner_write", "h2_owner_submit", "h2_owner_tick",
+                    "h2_owner_arm", "h2_owner_error", "h2_input_copy", "h2_preface", "h2_frame_length",
+                    "h2_frame_receive", "h2_frame_decode", "h2_hpack_push", "h2_hpack_encode", "h2_body_copy",
+                    "h2_ready", "h2_work_take", "h2_queue_wait", "h2_worker_run", "h2_completion", "h2_header_output",
+                    "h2_data_output", "h2_trailer_output", "h2_zero_allowance", "h2_wire_encode", "h2_write_progress",
+                    "h2_receive_credit", "h2_window_update", "h2_credit_written", "h2_stream_reset", "h2_stream_discard",
+                    "h2_stream_finished", "h2_drain", "h2_connection_fail")
+        prior = exercise.LEGACY_CORE_NAMES + prior_h2
+        self.assertEqual(set(prior), exercise.PRE_TLS_VOCABULARY)
+        previous = trace("h2_worker_run", 3, 4, slot=2, names=prior)
+        self.assertEqual(previous["events"][0]["correlation"]["kind"], "http2_stream")
+        self.assertNotIn("tls_connection", previous["stages"])
+        self.assertIn("h2_queue_outcomes", previous)
+        for stage, ordinal, domain, slot in (("tls_exchange", 0, 5, 0), ("tls_connection", 1, 6, 0),
+                                             ("tls_accept_wait", 0, 5, 0), ("tls_exchange", 101, 6, 0),
+                                             ("tls_exchange", 1, 6, 2), ("handler", 0, 5, 0),
+                                             ("tls_exchange", 3, 1, 0), ("h2_worker_run", 3, 6, 0)):
+            with self.assertRaises(RuntimeError):
+                trace(stage, ordinal, domain, slot)
+        with self.assertRaises(RuntimeError):
+            trace("handler", 3, 6, names=prior)
+
+    def test_tls_bridge_stages_and_request_boundary(self):
+        self.assertEqual(set(name.lower() for _, name in prepare_core.TLS_STAGES), exercise.TLS_NAMES)
+        boundary = next(replacement for original, replacement in prepare_core.TLS_CORE.items() if "let start" in original)
+        self.assertLess(boundary.index("enter_tls_request"), boundary.index("TlsPhase::Exchange"))
+        self.assertLess(boundary.index("TlsPhase::Exchange"), boundary.index("read_head"))
+        accepted = next(replacement for original, replacement in prepare_core.TLS_PROVIDER.items()
+                        if "ACCEPT_IDLE_WAIT_MILLIS" in original)
+        self.assertLess(accepted.index("profile_tls_enter"), accepted.index("TlsPhase::Connection"))
+        self.assertLess(accepted.index("TlsPhase::Connection"), accepted.index("Instant::try_now"))
+        for replacement in prepare_core.TLS_PROVIDER.values():
+            if "TlsPhase::ContextNew" in replacement or "TlsPhase::Reload" in replacement:
+                self.assertNotIn("chain.len()", replacement)
+                self.assertNotIn("key.len()", replacement)
+
     def test_http2_explicit_domains_and_queue_dispositions(self):
         header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
         def trace(stage, stream, domain, completion=0, generation=9):

@@ -50,6 +50,28 @@ pub(super) fn enter_ws(slot: usize, generation: Option<u64>) -> Context {
     enter(slot, generation, 0)
 }
 
+// The optional provider has no native readiness slot. A globally unique
+// profile generation is the identity; slot zero is a fixed placeholder.
+pub struct TlsContext { _context: Context }
+
+pub fn profile_tls_connection_id() -> Option<u64> { next_generation() }
+
+pub fn profile_tls_enter(generation: Option<u64>) -> TlsContext {
+    TlsContext { _context: enter_domain(0, generation, 0, Domain::TlsConnection) }
+}
+
+pub(super) fn enter_tls_request(ordinal: usize) -> Option<Context> {
+    let identity = CURRENT.get()?;
+    if identity.domain != Domain::TlsConnection { return None; }
+    Some(enter_domain(0, Some(identity.correlation.generation), ordinal, Domain::TlsRequest))
+}
+
+pub(super) fn tls_span_if_known(phase: TlsPhase, bytes: usize) -> Option<TlsScope> {
+    let identity = CURRENT.get()?;
+    if identity.domain != Domain::TlsConnection && identity.domain != Domain::TlsRequest { return None; }
+    Some(profile_tls_span(phase, bytes))
+}
+
 impl Drop for Context {
     fn drop(&mut self) { CURRENT.set(self.previous); }
 }
@@ -165,6 +187,8 @@ fn print_trace() {
             Domain::WebSocket => 2,
             Domain::Http2Connection => 3,
             Domain::Http2Stream => 4,
+            Domain::TlsConnection => 5,
+            Domain::TlsRequest => 6,
         };
         match event.correlation {
             Some(id) => println!("TRACE_EVENT {} {} {} {} {} {} {} {} {}", event.stage, id.slot,
