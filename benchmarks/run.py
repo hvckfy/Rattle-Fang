@@ -45,6 +45,15 @@ KERATINE_COMMIT = "5d84eab947e4fee822792d3d63e0abb3be192a91"
 KERATINE_REQUESTS = 16384
 KERATINE_REPETITIONS = 4
 KERATINE_CLIENTS = (1, 16, 64)
+RATE_CLIENTS = (64, 256, 1024)
+RATE_SHARES = (50, 65, 80)
+RATE_REQUESTS = 131072
+RATE_BATCH = 64
+RATE_REPETITIONS = 4
+RATE_CALIBRATIONS = 3
+RATE_MET = 0.99
+CLIENT_CPU_LIMIT = 0.9
+LATE_TAIL_LIMIT = 0.5
 TARGETS = {"gin": "Gin", "axum": "Axum"}
 ROUTINE_TARGETS = {**TARGETS, "keratine": "Keratine"}
 TARGET_MATRICES = ("routine", "extended", "latency", "waiting-async")
@@ -428,8 +437,66 @@ def observe_client(command, out, err, env, port, identity, enabled, telemetry):
     return client
 
 
+def placements(cpus, root=Path("/sys/devices/system/cpu")):
+    """Share all CPUs, or give server and client disjoint halves. Threads of one core stay on one side."""
+    cores = {}
+    for cpu in cpus:
+        topology = root / f"cpu{cpu}" / "topology"
+        core = tuple(int((topology / name).read_text()) for name in ("physical_package_id", "core_id"))
+        cores.setdefault(core, []).append(cpu)
+    ordered = [cpu for _, threads in sorted(cores.items()) for cpu in threads]
+    if len(ordered) < 2 or len(ordered) % 2:
+        raise ValueError("the split needs an even number of CPUs")
+    half = len(ordered) // 2
+    server, client = ordered[:half], ordered[half:]
+    return {"shared": {"server": ordered, "client": ordered, "cores": len(cores), "core_shared_by_sides": True},
+            "split": {"server": server, "client": client, "cores": len(cores),
+                      "core_shared_by_sides": any(set(threads) & set(server) and set(threads) & set(client)
+                                                  for threads in cores.values())}}
+
+
+def pinned(command, env, cpus):
+    """Restrict a process before it starts any thread, and size the Go scheduler to its own CPUs."""
+    if cpus is None:
+        return command, env
+    return ["taskset", "-c", ",".join(map(str, cpus)), *command], dict(env, GOMAXPROCS=str(len(cpus)))
+
+
+def rated_connections(clients, per_client, batch):
+    """The first connection of each worker is shorter by a different amount (see the client)."""
+    total = 0
+    for worker in range(clients):
+        first = min(per_client, batch - worker * batch // clients)
+        total += 1 + math.ceil((per_client - first) / batch)
+    return total
+
+
+def rate_metrics(raw, offered, client_cpus):
+    """Split the latency since the due time, and tell whether the request generator limits the sample."""
+    count = len(raw["latency_ns"])
+    parts = [raw["blocked_ns"], raw["late_ns"], raw["dial_ns"]]
+    if any(len(part) != count for part in parts):
+        raise ValueError("incomplete request timings")
+    exchange = [latency - sum(others) for latency, *others in zip(raw["latency_ns"], *parts)]
+    named = dict(zip(("blocked", "late", "connect", "exchange"), (*parts, exchange)))
+
+    def at(values, percent):
+        return sorted(values)[math.ceil(len(values) * percent / 100) - 1] / 1e6
+
+    slowest = sorted(range(count), key=lambda index: raw["latency_ns"][index])[-max(1, count // 100):]
+    whole = sum(raw["latency_ns"][index] for index in slowest)
+    tail = {name: sum(values[index] for index in slowest) / whole for name, values in named.items()}
+    achieved = count * 1e9 / raw["elapsed_ns"] / offered
+    cpu = raw["cpu_ns"] / raw["elapsed_ns"] / client_cpus
+    limits = (["client-cpu"] if cpu >= CLIENT_CPU_LIMIT else []) + (["late-sends"] if tail["late"] >= LATE_TAIL_LIMIT else [])
+    return dict(offered_rps=offered, achieved_ratio=achieved, rate_met=achieved >= RATE_MET, client_cpu_share=cpu,
+                late_p50_ms=at(raw["late_ns"], 50), late_p99_ms=at(raw["late_ns"], 99),
+                exchange_p50_ms=at(exchange, 50), exchange_p99_ms=at(exchange, 99),
+                connects=sum(connect > 0 for connect in raw["dial_ns"]), slowest_percent_share=tail, client_limits=limits)
+
+
 def request_phase(client, port, workload, clients, per_client, batch, logs, phase, env, pid=None, diagnostic=None,
-                  listener=None):
+                  listener=None, cpus=None):
     stdout = logs / f"{phase}.json"
     command = [client, "-port", str(port), "-workload", workload, "-clients", str(clients),
                "-requests", str(per_client), "-batch", str(batch)]
@@ -437,8 +504,11 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         if diagnostic["trace"]:
             command.append("-trace")
         command.extend(["-stagger", f"{diagnostic['stagger_ms']}ms"])
+        if "rate" in diagnostic:
+            command.extend(["-rate", str(diagnostic["rate"])])
         tcp_before = tcp_snapshot()
         switches_before, client_cpu_before = context_switches(pid), children_cpu_seconds()
+    command, env = pinned(command, env, cpus)
     with stdout.open("w") as out, (logs / f"{phase}.stderr.log").open("w") as err:
         before = cpu_snapshot(pid) if pid is not None else None
         try:
@@ -459,7 +529,9 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
     raw = json.loads(stdout.read_text())
     times = sorted(raw["latency_ns"])
     expected = clients * per_client
-    expected_connections = clients * math.ceil(per_client / batch)
+    rated = bool(diagnostic and "rate" in diagnostic)
+    expected_connections = (rated_connections(clients, per_client, batch) if rated
+                            else clients * math.ceil(per_client / batch))
     correct = (
         completed.returncode == 0 and not raw["errors"]
         and len(times) == expected and raw["connections"] == expected_connections
@@ -493,6 +565,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
     }
     if mixed_times is not None:
         result["mixed_latency"] = mixed_times
+    if rated and correct:
+        result["load"] = rate_metrics(raw, diagnostic["rate"], len(cpus))
     if diagnostic:
         result.update(
             max_latency_ms=max(times) / 1e6 if times else None,
@@ -540,7 +614,9 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
     prefix = f"{diagnostic['variant']}-" if diagnostic else ""
     logs = output / f"{prefix}{workload}-{mode}-{clients}-{repetition}-{framework}"
     logs.mkdir()
-    batch = 1 if mode == "new-tcp" else 16
+    batch = 1 if mode == "new-tcp" else (diagnostic or {}).get("batch", 16)
+    cpus = (diagnostic or {}).get("cpus", {})
+    server_cpus, client_cpus = cpus.get("server"), cpus.get("client")
     report = {
         "framework": framework, "workload": workload, "clients": clients, "mode": mode, "repetition": repetition,
         "max_requests_per_connection": batch, "logs": logs.name,
@@ -560,8 +636,8 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
 
     try:
         with stdout.open("w") as out, (logs / "server.stderr.log").open("w") as err:
-            command = server_command(binaries[framework], diagnostic)
-            server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
+            command, server_env = pinned(server_command(binaries[framework], diagnostic), env, server_cpus)
+            server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=server_env)
             if backlog:
                 report["shutdown"] = "started/unknown"
             try:
@@ -569,7 +645,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                 for phase, count in (("readiness", 1), ("warmup", max(4, 1024 // clients))):
                     report[phase], _ = request_phase(
                         binaries["client"], port, workload, 1 if phase == "readiness" else clients,
-                        count, 1 if phase == "readiness" else batch, logs, phase, env,
+                        count, 1 if phase == "readiness" else batch, logs, phase, env, cpus=client_cpus,
                     )
                     if report[phase]["status"] != "passed":
                         raise RuntimeError(f"{phase} workload failed")
@@ -590,7 +666,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                 report["measurement"], report["server_cpu_percent"] = request_phase(
                     binaries["client"], port, workload, clients,
                     (diagnostic["requests"] if diagnostic else REQUESTS) // clients, batch, logs, "measurement", env,
-                    server.pid, diagnostic, report.get("listener"),
+                    server.pid, diagnostic, report.get("listener"), client_cpus,
                 )
                 report["server_peak_rss_bytes"] = peak_rss(server.pid)
                 if diagnostic and diagnostic.get("fang_only"):
@@ -667,6 +743,8 @@ def summary(report):
         return waiting_summary(report)
     if report["matrix"] == "sse":
         return sse_summary(report)
+    if report["matrix"] == "rate":
+        return rate_summary(report)
     if report["matrix"] == "keratine":
         return keratine_summary(report)
     if report["matrix"] == "memory":
@@ -1340,6 +1418,119 @@ def latency_summary(report):
     return "\n".join(lines) + "\n"
 
 
+def rate_options(places, placement, variant, **options):
+    return dict(variant=f"{variant}-{placement}", placement=placement, cpus=places[placement], batch=RATE_BATCH,
+                requests=RATE_REQUESTS, stagger_ms=0, trace=False, extended_tail=True, **options)
+
+
+def rate_calibrations(arms, places):
+    """Without a rate, find the throughput that every server reaches in each placement."""
+    for repetition in range(1, RATE_CALIBRATIONS + 1):
+        first = (repetition - 1) % len(arms)
+        for placement in places:
+            for clients in RATE_CLIENTS:
+                for arm in arms[first:] + arms[:first]:
+                    yield (arm, "plaintext", clients, "keep-alive", repetition,
+                           rate_options(places, placement, "calibration"))
+
+
+def rate_capacities(samples):
+    """The slowest server sets the rate of its cell, so that all servers get the same offered rate."""
+    runs = {}
+    for row in samples:
+        cell = runs.setdefault((row["diagnostic"]["placement"], row["clients"]), {})
+        cell.setdefault(row["framework"], []).append(row["measurement"]["requests_per_second"])
+    return {cell: min(statistics.median(values) for values in arms.values()) for cell, arms in runs.items()}
+
+
+def rate_cases(arms, places, capacities):
+    for repetition in range(1, RATE_REPETITIONS + 1):
+        first = (repetition - 1) % len(arms)
+        for placement in places:
+            for clients in RATE_CLIENTS:
+                for share in RATE_SHARES:
+                    for arm in arms[first:] + arms[:first]:
+                        yield arm, "plaintext", clients, "keep-alive", repetition, rate_options(
+                            places, placement, f"rate-{share}", offered_share=share,
+                            rate=int(capacities[placement, clients] * share / 100))
+
+
+def rate_cells(samples):
+    """Summarize each server at each placement, concurrency and offered rate."""
+    cells = {}
+    for row in samples:
+        options = row["diagnostic"]
+        cells.setdefault((options["placement"], row["clients"], options["offered_share"], row["framework"]), []).append(row)
+    result = []
+    for (placement, clients, share, framework), rows in cells.items():
+        passed = [row for row in rows if row["status"] == "passed"]
+        loads = [row["measurement"]["load"] for row in passed]
+        measured = [row["measurement"] for row in rows if row["measurement"]]
+        resources = [latency_metrics(row) for row in passed]
+        limits = [limit for load in loads for limit in load["client_limits"]]
+        result.append(dict(
+            placement=placement, clients=clients, offered_share=share, framework=framework,
+            offered_rps=rows[0]["diagnostic"]["rate"], samples=len(rows), passed=len(passed),
+            errors=sum(m["errors"] + m["unattempted"] for m in measured),
+            rate_missed=sum(not load["rate_met"] for load in loads),
+            client_limited=sum(bool(load["client_limits"]) for load in loads),
+            client_limits={limit: limits.count(limit) for limit in sorted(set(limits))},
+            values={
+                **{name: spread([row["measurement"]["latency_ms"][name] for row in passed])
+                   for name in ("p50", "p95", "p99", "p99.9")},
+                **{name: spread([load[name] for load in loads])
+                   for name in ("achieved_ratio", "client_cpu_share", "late_p50_ms", "late_p99_ms", "exchange_p50_ms", "exchange_p99_ms")},
+                "late_share_of_slowest_percent": spread([load["slowest_percent_share"]["late"] for load in loads]),
+                **{name: spread([row[name] for row in resources])
+                   for name in ("server_cpu_us_per_request", "client_cpu_us_per_request", "server_peak_rss_mib")},
+            }))
+    return result
+
+
+def rate_summary(report):
+    def show(value, digits, ranged=False):
+        if value is None:
+            return "n/a"
+        text = f"{value['median']:.{digits}f}"
+        return text + (f" ({value['minimum']:.{digits}f} to {value['maximum']:.{digits}f})" if ranged else "")
+
+    def percent(value):
+        return "n/a" if value is None else f"{100 * value['median']:.0f}%"
+
+    lines = [
+        f"## Equal offered rates: {report['status']}", "",
+        f"Fang `{report['metadata']['fang_commit']}` · {report['metadata']['cpu_model']} · keep-alive with up to {RATE_BATCH} "
+        f"requests per connection · {RATE_REQUESTS:,} requests per sample", "",
+        "The rate is a share of the throughput that the slowest server reaches in the same placement. Latency counts from the "
+        "time that a request is due. The exchange counts from the send. Values are medians, with the range in parentheses.", "",
+        f"**Limited** counts the samples in which the request generator is the limit: it uses at least {CLIENT_CPU_LIMIT:.0%} of its "
+        f"CPUs (`client-cpu`), or its own late sends make up at least {LATE_TAIL_LIMIT:.0%} of the latency of the slowest 1% "
+        "(`late-sends`). Do not read these cells as a difference between servers. **Missed** counts the samples below "
+        f"{RATE_MET:.0%} of the offered rate.", "",
+    ]
+    for placement, cpus in report["metadata"].get("placements", {}).items():
+        lines.append(f"- `{placement}`: server CPUs {cpus['server']}, client CPUs {cpus['client']}")
+    lines += [
+        "", "| Placement | Clients | Load | Offered req/s | Server | Passed | P50 ms | P95 ms | P99 ms | P99.9 ms | Exchange P99 ms "
+        "| Late P99 ms | Client CPU | Server CPU µs/req | Peak MiB | Errors | Missed | Limited |",
+        "| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for cell in report["comparisons"]:
+        values = cell["values"]
+        limited = f"{cell['client_limited']}/{cell['passed']}"
+        if cell["client_limits"]:
+            limited = f"**{limited}** " + ", ".join(f"`{name}`" for name in cell["client_limits"])
+        lines.append("| " + " | ".join((
+            cell["placement"], str(cell["clients"]), f"{cell['offered_share']}%", f"{cell['offered_rps']:,}",
+            ROUTINE_TARGETS.get(cell["framework"], "Fang"), f"{cell['passed']}/{cell['samples']}",
+            show(values["p50"], 3), show(values["p95"], 2), show(values["p99"], 2, True), show(values["p99.9"], 2),
+            show(values["exchange_p99_ms"], 2), show(values["late_p99_ms"], 2), percent(values["client_cpu_share"]),
+            show(values["server_cpu_us_per_request"], 1), show(values["server_peak_rss_mib"], 1),
+            str(cell["errors"]), str(cell["rate_missed"]), limited)) + " |")
+    lines += ["", "See `rate-results.json` for the calibration and all values, and the per-sample logs for the time of each request."]
+    return "\n".join(lines) + "\n"
+
+
 def binary_identity(binaries):
     result = {}
     for name, path in binaries.items():
@@ -1358,7 +1549,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
             failed = True
             publish()
             print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
-            if matrix not in ("backlog", "latency", "waiting", "waiting-async", "memory", "keratine", "adaptive", *FANG_ONLY_MATRICES):
+            if matrix not in ("backlog", "latency", "waiting", "waiting-async", "memory", "keratine", "adaptive", "rate", *FANG_ONLY_MATRICES):
                 return 1
             continue
         publish()
@@ -1366,6 +1557,8 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
         report["trace_overhead_pairs"] = trace_overhead(report["samples"])
     if matrix == "latency" or matrix in FANG_ONLY_MATRICES:
         report["comparisons"] = latency_comparisons(report["samples"], report["reference"])
+    if matrix == "rate":
+        report["comparisons"] = rate_cells(report["samples"])
     if not failed:
         report["status"] = "passed"
     publish()
@@ -1375,7 +1568,7 @@ def run_matrix_cases(matrix, cases, report, publish, run_sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--matrix", choices=("routine", "extended", "diagnostic", "listener", "backlog",
-                                             "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive",
+                                             "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive", "rate",
                                              *FANG_ONLY_MATRICES), required=True)
     parser.add_argument("--revision", action="append", default=[], metavar="COMMIT",
                         help="another Fang executable in the bin directory; first is the paired reference")
@@ -1394,7 +1587,7 @@ def main():
             parser.error(str(error))
     else:
         names = ("fang", *args.revision) + (
-            tuple(ROUTINE_TARGETS) if args.matrix in ("routine", "extended") else
+            tuple(ROUTINE_TARGETS) if args.matrix in ("routine", "extended", "rate") else
             tuple(TARGETS) if args.matrix in TARGET_MATRICES else ("gin",)) + ("client",)
     if args.matrix == "keratine":
         names = ("fang", "keratine", "gin", "client")
@@ -1409,7 +1602,7 @@ def main():
 
     def publish():
         filename = (f"{args.matrix}-results.json"
-                    if args.matrix in ("listener", "diagnostic", "backlog", "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive", *FANG_ONLY_MATRICES) else "results.json")
+                    if args.matrix in ("listener", "diagnostic", "backlog", "latency", "waiting", "waiting-async", "sse", "memory", "keratine", "adaptive", "rate", *FANG_ONLY_MATRICES) else "results.json")
         (args.output / filename).write_text(json.dumps(report, indent=2) + "\n")
         (args.output / "summary.md").write_text(summary(report))
 
@@ -1421,6 +1614,29 @@ def main():
             return sample(framework, workload, clients, mode, repetition, binaries, args.output, env,
                           diagnostic, report["send_q_calibration"])
         return run_matrix_cases(args.matrix, keratine_cases(), report, publish, run_keratine_sample)
+
+    if args.matrix == "rate":
+        places = placements(cpus)
+        arms = names[:-1]
+        report["metadata"].update(binaries=binary_identity(binaries), keratine_commit=KERATINE_COMMIT, placements=places)
+
+        def run_rate_sample(framework, workload, clients, mode, repetition, diagnostic):
+            return sample(framework, workload, clients, mode, repetition, binaries, args.output, env, diagnostic)
+
+        report["calibration"] = {"samples": [], "capacities": []}
+        for case in rate_calibrations(arms, places):
+            row = run_rate_sample(*case)
+            report["calibration"]["samples"].append(row)
+            if row["status"] != "passed":
+                report["status"] = "failed"
+                publish()
+                print(f"{row['logs']}: {row['reason']}", file=sys.stderr)
+                return 1
+        capacities = rate_capacities(report["calibration"]["samples"])
+        report["calibration"]["capacities"] = [
+            dict(placement=placement, clients=clients, requests_per_second=value)
+            for (placement, clients), value in capacities.items()]
+        return run_matrix_cases(args.matrix, rate_cases(arms, places, capacities), report, publish, run_rate_sample)
 
     if args.matrix == "sse":
         report["metadata"]["binaries"] = binary_identity(binaries)
