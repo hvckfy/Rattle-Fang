@@ -8,10 +8,20 @@ mkdir -p "$evidence"
 work=$(mktemp -d "${RUNNER_TEMP}/fang-openssl35.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 prefix="$work/prefix"
-version=3.5.10
+# Shared source identity with the independent backend selection pilot.
+mapfile -t pin < "$package/../fang-openssl-backend/provenance/source-pin.txt"
+test "${#pin[@]}" = 3
+version=${pin[0]}
+source_sha=${pin[1]}
+fingerprint=${pin[2]}
 archive="openssl-$version.tar.gz"
-source_sha=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
-fingerprint=B146647E45A7B33947AB226B2A2C87D161692D40
+policy_flags=()
+case "${1:-}" in
+    '') ;;
+    --isolated-policy) policy_flags=(no-dso no-autoload-config) ;;
+    *) echo "Unsupported feasibility policy" >&2; exit 1 ;;
+esac
+test "$#" -le 1
 release="https://github.com/openssl/openssl/releases/download/openssl-$version"
 fetch() {
     curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
@@ -53,7 +63,7 @@ test "$(bazel --version)" = "bazel $(cat "$package/.bazelversion")"
 tar --no-same-owner --no-same-permissions -xzf "$work/$archive" -C "$work"
 (
   cd "$work/openssl-$version"
-  perl Configure linux-x86_64 no-shared no-module no-pinshared no-legacy -fPIC \
+  perl Configure linux-x86_64 no-shared no-module no-pinshared no-legacy "${policy_flags[@]}" -fPIC \
       --prefix="$prefix" --openssldir="$prefix/ssl" --libdir=lib 2>&1 | tee "$evidence/configure.log"
   make -j4 2>&1 | tee "$evidence/build.log"
   # These names are present in the exact signed release; default-provider
