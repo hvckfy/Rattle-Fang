@@ -1,0 +1,30 @@
+#![dialect(Rust)]
+
+use fang_rabbitmq::{Credentials,Options,PublishOutcome,Error};
+use fang_rabbitmq_tls::TlsConnector;
+use std::net::SocketAddr;
+use std::time::Duration;
+fn options(pass:&str)->Options{
+    Options::new(Credentials::plain("fang",pass).unwrap(),"/",Duration::from_secs(5)).unwrap()
+}
+fn main(){
+    let ca=std::env::args().nth(1).unwrap();
+    let wrong=std::env::args().nth(2).unwrap();
+    let address="127.0.0.1:15671".parse::<SocketAddr>().unwrap();
+    assert!(TlsConnector::new(address,"wrong.invalid",&ca).unwrap().connect(&options(&std::env::var("FANG_RABBITMQ_TEST_PASSWORD").unwrap())).is_err());
+    assert!(TlsConnector::new(address,"localhost",&wrong).unwrap().connect(&options(&std::env::var("FANG_RABBITMQ_TEST_PASSWORD").unwrap())).is_err());
+    let connector=TlsConnector::new(address,"localhost",&ca).unwrap();
+    assert!(matches!(connector.connect(&options("wrong")),Err(Error::Authentication)));
+    let mut publisher=connector.connect(&options(&std::env::var("FANG_RABBITMQ_TEST_PASSWORD").unwrap())).unwrap();
+    publisher.declare_queue(b"secure.queue",false).unwrap();
+    assert_eq!(publisher.publish(b"",b"secure.queue",b"authenticated",false),Ok(PublishOutcome::Confirmed));
+    let mut consumer=connector.connect(&options(&std::env::var("FANG_RABBITMQ_TEST_PASSWORD").unwrap())).unwrap();
+    consumer.consume(b"secure.queue").unwrap();
+    let delivery=consumer.receive().unwrap();
+    assert_eq!(delivery.body.as_slice(),b"authenticated");
+    consumer.nack(&delivery,true).unwrap();
+    let again=consumer.receive().unwrap();assert!(again.redelivered);
+    consumer.ack(&again).unwrap();
+    consumer.close();publisher.close_graceful().unwrap();
+    println!("Authenticated RabbitMQ TLS, CA/identity/auth failures, confirm and nack redelivery passed");
+}

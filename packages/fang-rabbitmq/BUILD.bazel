@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary")
+rattle_library(
+    name = "fang_rabbitmq",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+rattle_binary(
+    name = "protocol_test",
+    root = "tests/protocol_test.rt",
+    srcs = ["tests/protocol_test.rt"],
+    deps = [":fang_rabbitmq", "@rattle//library/std"],
+    fallback = False,
+)
+
+rattle_binary(
+    name = "backend",
+    root = "tests/backend.rt",
+    srcs = ["tests/backend.rt"],
+    deps = [":fang_rabbitmq", "@rattle//library/std"],
+    fallback = False,
+)

@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+
+//! A bounded native AMQP 0-9-1 client. No automatic replay, reconnect,
+//! background workers, or implicit remote plaintext authentication.
+mod wire;
+mod connection;
+
+pub use crate::wire::{decode_frame, encode_frame, Frame, MAX_FRAME_BYTES, MAX_MESSAGE_BYTES};
+pub use crate::connection::{Client, Connection, Credentials, Delivery, LocalTransport, Options, PublishOutcome, SecureConnector, Transport};
+
+/// Redacted protocol and transport errors. Server text and credentials are
+/// intentionally never retained. Publish errors after writing can be ambiguous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidInput, Limit, Protocol, Transport, Disconnected, Timeout,
+    Authentication, UnsupportedEndpoint, State, ChannelClosed(u16),
+    ConnectionClosed(u16), Backpressure, ConsumerCancelled, PublishUncertain,
+}

@@ -1,0 +1,38 @@
+# Fang RabbitMQ (optional, 0.1.0)
+
+A standalone bounded synchronous AMQP 0-9-1 client for RabbitMQ. Native package has no new runtime dependency or foreign contracts; core Fang never depends on it. This is intentionally not AMQP 1.0, a general AMQP implementation, a background scheduler, or a full-featured broker administration client.
+
+## Install and use
+
+Use `bazel_dep(name = "fang_rabbitmq", version = "0.1.0")` with local override to this checkout package until a separate registry release exists. Select Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1; the [independent Fang consumer](tests/fang-consumer/MODULE.bazel) also pins local Fang 0.1.0. The optional [TLS adapter](tls/README.md) is a separate module using the previously reviewed OpenSSL adapter. No new FFI is introduced. Use verified peer-authenticated TLS for remote endpoints; `connect_loopback` deliberately refuses non-loopback plaintext and is for isolated local fixtures only.
+
+```rattle
+use fang_rabbitmq::{Credentials, Options, PublishOutcome};
+use fang_rabbitmq_tls::TlsConnector;
+use std::time::Duration;
+
+let options = Options::new(Credentials::plain("application", password)?, "/", Duration::from_secs(5))?;
+let connector = TlsConnector::new(address, "broker.example", "/trusted/ca.pem")?;
+let mut publisher = connector.connect(&options)?;
+publisher.declare_queue(b"events", true)?;
+let result = publisher.publish(b"", b"events", b"event", true)?;
+if result == PublishOutcome::Confirmed {
+    // Broker confirmation, not evidence that a consumer processed the event.
+}
+```
+
+Open a **separate connection** for a consumer, use `consume(queue)`, then `receive`, process the body and `ack(&delivery)` or `nack(&delivery, requeue)`. No hidden worker. One channel owned by one connection, one consumer per channel, manual ack only, broker prefetch=1, and one outstanding delivered message retained by the application. Queue/exchange declarations support explicit names, durable flag, direct/topic/fanout exchanges, empty argument table and queue binding. Publishing always sets mandatory routing and waits for one real confirm; a returned unroutable message is fully read and checked before its confirm. No pipelining, transaction mode, server-generated queues, topology delete/admin surface, arbitrary AMQP field tables, message property builder, multiple channels, multiple settlements or auto-ack. Received Basic property fields are length-checked/skipped, not exposed or semantically interpreted. Consumer cancellation notifications close the session. Channel or connection errors close the owned stream, never reopen/reuse a stale channel.
+
+## Bounds, timeouts, delivery
+
+Frame total ≤64 KiB, negotiated peer frame maximum at least 4096, body ≤1 MiB, at most 1024 body frames per content, bounded metadata tables ≤32 KiB and short strings ≤255 UTF-8 bytes/no NUL; one outstanding publish/consume delivery at a time. Every frame prefix and end marker is checked before accepting data, no body allocation beyond advertised bounds. Credential values ≤128 bytes each, SASL PLAIN only after authenticated TLS (or explicitly isolated loopback fixture). Credentials are not logged or retained in errors; native memory does not promise zeroization of all copies. 
+
+Operations share an absolute monotonic deadline including partial reads/writes. Timeout 0<seconds≤10; negotiate heartbeat 20..60s and reject shorter server proposals/insufficient operation deadline. No background heartbeat thread: this synchronous subset is for actively serviced connections; close/reopen explicitly before long idle periods (never replay prior publishes). Explicit heartbeat writes do not establish peer liveness and unread peer heartbeats are bounded per receive loop; long-idle/dead sessions may be closed. An empty receive times out and invalidates the session; reconnect is an application decision. Do not equate synchronous broker waits with parked asynchronous Fang handlers. `close_graceful` observes close-ok on an idle non-consumer, `close` drops immediately; unsettled deliveries can be redelivered.
+
+`Confirmed` means the broker returned a matching publish ACK and no mandatory return; no guarantee of consumer processing, global durability or exactly-once. `Unroutable` means a matching mandatory return followed by ACK. `Nack` means observed negative confirm. `PublishUncertain` means the outcome cannot be established after publish started (including timeout/disconnect/malformed confirm); never automatically retry it. Delivery settlement is only successful local transmission, not a second broker confirmation. Redeliveries and duplicate processing are possible; application idempotency is required. Private monotonic connection identity and current delivery tag prevent stale/foreign/double settlement. External broker availability, network, OS scheduling and external connector authentication remain assumptions.
+
+## Protocol provenance and testing
+
+Independent implementation from the [AMQP 0-9-1 specification](https://www.rabbitmq.com/amqp-0-9-1-protocol), [RabbitMQ extensions](https://www.rabbitmq.com/docs/extensions), and [publisher-confirm/consumer-ack documentation](https://www.rabbitmq.com/docs/confirms). Reviewed community Rust client APIs (Lapin and amqprs, maintained async client libraries with Rust runtime/dependency requirements, MIT licenses as published in their repositories); they would introduce an unapproved external client/runtime/FFI boundary and no Rattle proof coverage. No compatible native Rattle AMQP dependency identified. No client implementation copied. AMQP 1.0 is a separately recommended protocol for new RabbitMQ applications, not a compatible replacement for this issue's AMQP 0-9-1 scope.
+
+Hosted CI only: pinned official RabbitMQ 4.4.2 linux/amd64 Docker image `rabbitmq:4.4.2@sha256:a09aa27ff42770c7d7750ba37f2f162d2aec38cdd993d4bef91a653a3169f557`, server [MPL-2.0](https://github.com/rabbitmq/rabbitmq-server/blob/main/LICENSE) and separately licensed image components; CI-only, no server source vendored or linked. Ubuntu 24.04 proof-enabled native builds, finite fragmented frame/confirm negative controls, actual isolated broker credentials and AMQPS with independent test CA, stale/foreign deliveries, mandatory returns, prefetch/backpressure, redelivery, channel errors, explicit reconnect, and separate Fang route proof/functional fixture. Native safety proof-enabled checks do not prove AMQP functional equivalence or broker behavior; TLS conditional verdict assumes existing private OpenSSL FFI contracts, not cryptographic or network correctness. No claim of production readiness or universal protocol support.

@@ -1,0 +1,73 @@
+#![dialect(Rust)]
+
+use fang_rabbitmq::{decode_frame,encode_frame,Frame,Error,MAX_FRAME_BYTES,Connection,Credentials,Options,PublishOutcome,SecureConnector,Transport};
+use std::time::Duration;
+use std::sync::{Arc,Mutex};
+
+fn add(out:&mut Vec<u8>,kind:u8,channel:u16,payload:&[u8]){
+    out.extend_from_slice(&encode_frame(&Frame{kind,channel,payload:payload.to_vec()},MAX_FRAME_BYTES).unwrap());
+}
+fn handshake()->Vec<u8>{
+    let mut out=Vec::new();
+    add(&mut out,1,0,b"\0\x0a\0\x0a\0\x09\0\0\0\0\0\0\0\x05PLAIN\0\0\0\x05en_US");
+    add(&mut out,1,0,b"\0\x0a\0\x1e\0\x20\0\x01\0\0\0\x3c");
+    add(&mut out,1,0,b"\0\x0a\0\x29\0");
+    add(&mut out,1,1,b"\0\x14\0\x0b\0\0\0\0");
+    out
+}
+struct Peer{read:Vec<u8>,pos:usize,writes:Arc<Mutex<Vec<u8>>>}
+impl Transport for Peer{
+    fn read_with_timeout(&mut self,out:&mut[u8],_timeout:Duration)->Result<usize,Error>{
+        let n=out.len().min(1).min(self.read.len()-self.pos);
+        out[..n].copy_from_slice(&self.read[self.pos..self.pos+n]);self.pos+=n;Ok(n)
+    }
+    fn write_with_timeout(&mut self,data:&[u8],_timeout:Duration)->Result<usize,Error>{
+        let n=data.len().min(3);self.writes.lock().extend_from_slice(&data[..n]);Ok(n)
+    }
+}
+struct Connector{reply:Vec<u8>,writes:Arc<Mutex<Vec<u8>>>}
+impl SecureConnector<Peer> for Connector{
+    fn open(&self,_timeout:Duration)->Result<Peer,Error>{
+        Ok(Peer{read:self.reply.clone(),pos:0,writes:self.writes.clone()})
+    }
+}
+fn options()->Options{
+    Options::new(Credentials::plain("test","pass").unwrap(),"/",Duration::from_secs(2)).unwrap()
+}
+fn main(){
+    let frame=Frame{kind:3,channel:1,payload:vec![0,255,1,2]};
+    let raw=encode_frame(&frame,4096).unwrap();
+    for split in 0..raw.len(){assert_eq!(decode_frame(&raw[..split],4096).unwrap(),None);}
+    assert_eq!(decode_frame(&raw,4096).unwrap(),Some((frame,raw.len())));
+    let mut broken=raw.clone();let last=broken.len()-1;broken[last]=0;
+    assert_eq!(decode_frame(&broken,4096),Err(Error::Protocol));
+    assert_eq!(decode_frame(&[3,0,1,255,255,255,255],4096),Err(Error::Limit));
+    assert_eq!(decode_frame(&[8,0,1,0,0,0,0],4096),Err(Error::Protocol));
+    assert_eq!(decode_frame(&[3,0,0,0,0,0,1],4096),Err(Error::Protocol));
+
+    // Fragmented mock peer verifies exact server-confirm gating; mock secure
+    // connector is test-only and does not establish real TLS authenticity.
+    let mut reply=handshake();
+    add(&mut reply,1,1,b"\0\x55\0\x0b"); // confirm.select-ok
+    add(&mut reply,8,0,b"");
+    add(&mut reply,1,1,b"\0\x3c\0\x50\0\0\0\0\0\0\0\x01\0"); // basic.ack tag1
+    let connector=Connector{reply,writes:Arc::new(Mutex::new(Vec::new()))};
+    let mut client=Connection::connect_secure(&connector,&options()).unwrap();
+    assert_eq!(client.publish(b"",b"key",b"data",false),Ok(PublishOutcome::Confirmed));
+    // No second confirmation is supplied; once publish bytes start the
+    // outcome is uncertain and the session is never silently replayed.
+    assert_eq!(client.publish(b"",b"key",b"data",false),Err(Error::PublishUncertain));
+    assert!(!client.is_open());
+    assert!(connector.writes.lock().starts_with(b"AMQP\0\0\x09\x01"));
+
+    // Wrong delivery sequence can never acknowledge the pending publish.
+    let mut reply=handshake();
+    add(&mut reply,1,1,b"\0\x55\0\x0b");
+    add(&mut reply,1,1,b"\0\x3c\0\x50\0\0\0\0\0\0\0\x02\0");
+    let connector=Connector{reply,writes:Arc::new(Mutex::new(Vec::new()))};
+    let mut client=Connection::connect_secure(&connector,&options()).unwrap();
+    assert_eq!(client.publish(b"",b"queue",b"",false),Err(Error::PublishUncertain));
+    assert!(!client.is_open());
+    assert!(Credentials::plain("u\0","pass").is_err());
+    println!("AMQP bounded frame and fragmented confirm controls passed");
+}

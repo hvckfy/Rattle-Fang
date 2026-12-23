@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+use fang::{testing::exchange,App,ApplicationError,Response,Status};
+use fang_rabbitmq::{Client,Credentials,Options,PublishOutcome};
+use std::io;
+use std::time::Duration;
+fn options()->Options{
+    Options::new(Credentials::plain("fang",&std::env::var("FANG_RABBITMQ_TEST_PASSWORD").unwrap()).unwrap(),"/",Duration::from_secs(5)).unwrap()
+}
+fn main()->io::Result<()>{
+    let address="127.0.0.1:15672".parse::<std::net::SocketAddr>().unwrap();
+    let mut setup=Client::connect_loopback(address,&options()).unwrap();
+    setup.declare_queue(b"fang.route",false).unwrap();
+    setup.close_graceful().unwrap();
+    let mut app=App::new();
+    app.post(b"/events/:name",move |req,_|{
+        let body=req.param(b"name").ok_or(ApplicationError::BadRequest)?;
+        let mut client=Client::connect_loopback(address,&options()).map_err(|_|ApplicationError::ServiceUnavailable)?;
+        if client.publish(b"",b"fang.route",body,false).map_err(|_|ApplicationError::ServiceUnavailable)?!=PublishOutcome::Confirmed{
+            return Err(ApplicationError::ServiceUnavailable);
+        }
+        Response::new(Status::Ok,b"confirmed".to_vec()).ok_or(ApplicationError::Internal)
+    })?;
+    let router=app.into_router()?;
+    let reply=exchange(&router,b"POST /events/example HTTP/1.1\r\nHost:x\r\nContent-Length: 0\r\n\r\n").unwrap();
+    assert_eq!(reply.as_slice(),b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 9\r\n\r\nconfirmed");
+    let mut consumer=Client::connect_loopback(address,&options()).unwrap();
+    consumer.consume(b"fang.route").unwrap();
+    let delivery=consumer.receive().unwrap();assert_eq!(delivery.body.as_slice(),b"example");
+    consumer.ack(&delivery).unwrap();consumer.close();
+    println!("Fang application route confirmed publish and actual broker delivery passed");
+    Ok(())
+}
