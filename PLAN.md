@@ -201,7 +201,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 #### Redis pool
 
-**FANG-035 [#357](https://github.com/hvckfy/Rattle-Fang/issues/357) — Implemented.** The optional [Redis pool](packages/fang-redis/src/pool.rt) uses [slot contracts](packages/fang-redis/src/slots.rt) for bounded admission, dial completion, lease return and closure. The live count includes the idle list, outstanding leases and reserved dials. See the [evidence matrix](docs/GUARANTEES.md) for the proof boundary and separate fault and backend tests.
+**FANG-035 [#357](https://github.com/hvckfy/Rattle-Fang/issues/357) — Slot transitions CI-verified.** The optional [Redis pool](packages/fang-redis/src/pool.rt) uses [slot contracts](packages/fang-redis/src/slots.rt) for bounded admission, dial completion, lease return and closure. The live count includes the idle list, outstanding leases and reserved dials. [Hosted run 51426146520, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51426146520/attempts/1) checked `//:fang_redis` at `f112e780f2e64fe8ee27834c9303901ec959fd90`. See the [evidence matrix](docs/GUARANTEES.md) for the proof boundary and separate fault and backend tests.
 
 #### First proof increment
 
