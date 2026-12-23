@@ -1,0 +1,71 @@
+name: Fang trace codec
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-otel/**'
+      - 'packages/fang-protobuf/**'
+      - '.bazelversion'
+      - '.github/workflows/trace-codec.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-otel/**'
+      - 'packages/fang-protobuf/**'
+      - '.bazelversion'
+      - '.github/workflows/trace-codec.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trace-codec-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          mkdir -p "$RUNNER_TEMP/trace-codec"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Prove and test trace package and bounded consumer
+        working-directory: packages/fang-otel
+        run: |
+          test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=errors //:codec_test
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:example
+          bazel-bin/example > "$RUNNER_TEMP/trace-codec/request.pb"
+          python3 -I tests/verify.py "$RUNNER_TEMP/trace-codec/request.pb"
+      - name: Retain the checked synthetic OTLP request
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-trace-codec-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/trace-codec/request.pb
+          if-no-files-found: error
+          retention-days: 7

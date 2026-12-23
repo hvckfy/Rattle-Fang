@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+use crate::cap::add_within;
+
+pub const MAX_STATE_BYTES: usize = 512;
+const MAX_PARENT: usize = 256;
+const MAX_MEMBERS: usize = 32;
+const HEX: &[u8] = b"0123456789abcdef";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PropagationError { Missing, Duplicate, Invalid, Limit }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Context { trace: [u8; 16], span: [u8; 8], sampled: bool }
+
+fn nonzero(bytes: &[u8]) -> bool { bytes.iter().any(|b| *b != 0) }
+fn digit(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' { Some(b - b'0') }
+    else if b >= b'a' && b <= b'f' { Some(b - b'a' + 10) }
+    else { None }
+}
+fn decode(bytes: &[u8], target: &mut [u8]) -> Option<()> {
+    if bytes.len() != 2 * target.len() { return None; }
+    for i in 0..target.len() {
+        target[i] = (digit(bytes[2 * i])? << 4) | digit(bytes[2 * i + 1])?;
+    }
+    Some(())
+}
+fn encode(bytes: &[u8], target: &mut [u8]) {
+    for i in 0..bytes.len() {
+        target[2 * i] = HEX[(bytes[i] >> 4) as usize];
+        target[2 * i + 1] = HEX[(bytes[i] & 15) as usize];
+    }
+}
+impl Context {
+    /// IDs come from the application; there is deliberately no clock/counter-derived generator.
+    pub fn new(trace: [u8; 16], span: [u8; 8], sampled: bool) -> Result<Self, PropagationError> {
+        if !nonzero(&trace) || !nonzero(&span) { return Err(PropagationError::Invalid); }
+        Ok(Self { trace, span, sampled })
+    }
+    pub fn trace_id(&self) -> &[u8; 16] { &self.trace }
+    pub fn span_id(&self) -> &[u8; 8] { &self.span }
+    pub fn sampled(&self) -> bool { self.sampled }
+    pub fn child(&self, id: [u8; 8], sampled: bool) -> Result<Self, PropagationError> {
+        if id == self.span { return Err(PropagationError::Invalid); }
+        Self::new(self.trace, id, sampled)
+    }
+    pub fn traceparent(&self) -> [u8; 55] {
+        let mut out = [b'0'; 55]; out[2] = b'-'; out[35] = b'-'; out[52] = b'-';
+        encode(&self.trace, &mut out[3..35]); encode(&self.span, &mut out[36..52]);
+        out[54] = if self.sampled { b'1' } else { b'0' };
+        out
+    }
+}
+/// Parse one already separated field value. Duplicate parent headers are never joined.
+pub fn parse_parent(fields: &[&[u8]]) -> Result<Context, PropagationError> {
+    if fields.is_empty() { return Err(PropagationError::Missing); }
+    if fields.len() != 1 { return Err(PropagationError::Duplicate); }
+    let h = fields[0];
+    if h.len() > MAX_PARENT { return Err(PropagationError::Limit); }
+    if h.len() < 55 || h[2] != b'-' || h[35] != b'-' || h[52] != b'-' {
+        return Err(PropagationError::Invalid);
+    }
+    let mut version = [0u8; 1]; let mut flags = [0u8; 1];
+    let mut trace = [0u8; 16]; let mut span = [0u8; 8];
+    if decode(&h[..2], &mut version).is_none() || version[0] == 255 ||
+        (version[0] == 0 && h.len() != 55) || (h.len() > 55 && h[55] != b'-') ||
+        !h[55..].iter().all(|b| *b >= 0x21 && *b <= 0x7e) ||
+        decode(&h[3..35], &mut trace).is_none() || decode(&h[36..52], &mut span).is_none() ||
+        decode(&h[53..55], &mut flags).is_none() { return Err(PropagationError::Invalid); }
+    Context::new(trace, span, flags[0] & 1 != 0)
+}
+fn lower(b: u8) -> bool { b >= b'a' && b <= b'z' }
+fn decimal(b: u8) -> bool { b >= b'0' && b <= b'9' }
+fn key_chars(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| lower(*b) || decimal(*b) || matches!(*b, b'_' | b'-' | b'*' | b'/'))
+}
+fn key_ok(k: &[u8]) -> bool {
+    if k.is_empty() || k.len() > 256 { return false; }
+    if let Some(at) = k.iter().position(|b| *b == b'@') {
+        return at >= 1 && at <= 241 && at + 1 < k.len() && k.len() - at - 1 <= 14 &&
+            (lower(k[0]) || decimal(k[0])) && lower(k[at + 1]) && key_chars(&k[..at]) && key_chars(&k[at + 1..]);
+    }
+    lower(k[0]) && key_chars(k)
+}
+fn ows(b: u8) -> bool { b == b' ' || b == b'\t' }
+fn trim(mut s: &[u8]) -> &[u8] {
+    while !s.is_empty() && ows(s[0]) { s = &s[1..]; }
+    while !s.is_empty() && ows(s[s.len()-1]) { s = &s[..s.len()-1]; }
+    s
+}
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TraceState { bytes: Vec<u8> }
+impl TraceState {
+    /// Only forward to an explicitly trusted destination; never use as a metric label.
+    pub fn as_bytes(&self) -> &[u8] { &self.bytes }
+}
+/// Ordered list of HTTP field values; caller only uses accepted state with an accepted parent.
+pub fn parse_state(fields: &[&[u8]]) -> Result<TraceState, PropagationError> {
+    if fields.len() > MAX_MEMBERS { return Err(PropagationError::Limit); }
+    let mut used = 0u32;
+    let mut keys: Vec<&[u8]> = Vec::new();
+    let mut result = Vec::new();
+    let mut members = 0;
+    for (index, field) in fields.iter().enumerate() {
+        if field.len() > MAX_STATE_BYTES { return Err(PropagationError::Limit); }
+        used = add_within(used, field.len() as u32 + if index == 0 {0} else {1},
+            MAX_STATE_BYTES as u32).ok_or(PropagationError::Limit)?;
+        for member in field.split(|b| *b == b',') {
+            members += 1;
+            if members > MAX_MEMBERS { return Err(PropagationError::Limit); }
+            let m = trim(member);
+            if m.is_empty() { continue; }
+            let eq = m.iter().position(|b| *b == b'=').ok_or(PropagationError::Invalid)?;
+            let key = &m[..eq]; let value = &m[eq + 1..];
+            if !key_ok(key) || value.is_empty() || value.len() > 256 ||
+                !value.iter().all(|b| *b >= 32 && *b <= 126 && *b != b',' && *b != b'=') ||
+                keys.iter().any(|seen| *seen == key) { return Err(PropagationError::Invalid); }
+            keys.push(key);
+            if !result.is_empty() { result.push(b','); }
+            result.extend_from_slice(m);
+        }
+    }
+    Ok(TraceState { bytes: result })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InboundTrust { Ignore, ParentOnly, ParentAndState }
+pub struct Inbound { pub parent: Context, pub state: Option<TraceState> }
+/// Invalid/absent parent drops both fields. Invalid optional state does not invalidate a valid
+/// parent. Incoming sampled flags never authorize recording; the caller sets its child decision.
+pub fn extract_remote(trust: InboundTrust, parents: &[&[u8]], states: &[&[u8]]) -> Option<Inbound> {
+    if trust == InboundTrust::Ignore { return None; }
+    let parent = parse_parent(parents).ok()?;
+    let state = if trust == InboundTrust::ParentAndState {
+        parse_state(states).ok().filter(|s| !s.bytes.is_empty())
+    } else { None };
+    Some(Inbound { parent, state })
+}

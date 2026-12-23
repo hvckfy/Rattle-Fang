@@ -30,6 +30,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Crypto provider](../packages/fang-crypto/README.md) | Optional bounded HMAC-SHA-256 key ownership, verification and independent consumer; no JWT, asymmetric or post-quantum capability yet. |
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
 | [Native protoc plugin](../tools/fang-protoc/README.md) | Optional deterministic proto3 generator and independent consumer fixture; no runtime generator dependency. |
+| [Distributed tracing](../packages/fang-otel/README.md) | Explicit W3C context, bounded worker handoff, and trace request encoding. No automatic server or network exporter. |
 | [gRPC wire helpers](../packages/fang-grpc/README.md) | Independent native protocol primitives and Protobuf consumer; no listener dependency. |
 | [Unary gRPC server pilot](../packages/fang-grpc/server/README.md) | Separate experimental cleartext unary service router; independent raw-wire, curl and pinned official grpcio unary checks, cooperative callback deadlines and remaining streaming/TLS gates. |
 | [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling, explicit application-stage counters and an isolated bounded HTTP/1 timeline. |

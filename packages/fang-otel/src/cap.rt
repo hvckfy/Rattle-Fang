@@ -1,0 +1,11 @@
+#![dialect(Rattle)]
+
+// One checked size-budget transition. A successful result never exceeds limit.
+#[total]
+pub(crate) fn add_within(used: u32, extra: u32, limit: u32) -> Option<u32>
+    ensures { result ≡ cond (leb (used + extra) limit) (Some (used + extra)) None }
+{
+    let next = used as u64 + extra as u64;
+    if next > limit as u64 { return None; }
+    Some(next as u32)
+}

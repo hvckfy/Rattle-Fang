@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+use crate::Context;
+use fang_protobuf::{Error as WireError, Writer};
+
+pub const MAX_BATCH: usize = 32;
+pub const MAX_NAME_BYTES: usize = 128;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind { Internal, Server, Client, Producer, Consumer }
+impl Kind {
+    fn wire(self) -> u32 {
+        match self { Kind::Internal => 1, Kind::Server => 2, Kind::Client => 3,
+                     Kind::Producer => 4, Kind::Consumer => 5 }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SpanError { Name, Relationship, Time, Status, Unsampled, Batch, Wire }
+
+#[derive(Clone, Copy)]
+pub struct Span {
+    context: Context,
+    parent: Option<Context>,
+    name: &'static str,
+    kind: Kind,
+    start_ns: u64,
+    end_ns: u64,
+    http_status: Option<u16>,
+}
+fn configured(s: &str) -> bool {
+    !s.is_empty() && s.len() <= MAX_NAME_BYTES &&
+        s.as_bytes().iter().all(|b| *b >= 32 && *b <= 126 && *b != b'?' && *b != b'#')
+}
+impl Span {
+    /// Caller supplies a static registered operation/template, its timestamp interval and
+    /// status (if known). This does not discover the route, instrument a router, or generate IDs.
+    pub fn new(context: Context, parent: Option<Context>, name: &'static str, kind: Kind,
+        start_unix_ns: u64, end_unix_ns: u64, http_status: Option<u16>) -> Result<Self, SpanError> {
+        if !context.sampled() { return Err(SpanError::Unsampled); }
+        if !configured(name) { return Err(SpanError::Name); }
+        if let Some(p) = parent {
+            if p.trace_id() != context.trace_id() || p.span_id() == context.span_id() {
+                return Err(SpanError::Relationship);
+            }
+        }
+        if start_unix_ns == 0 || end_unix_ns < start_unix_ns { return Err(SpanError::Time); }
+        if let Some(code) = http_status {
+            if code < 100 || code > 599 || !matches!(kind, Kind::Client | Kind::Server) {
+                return Err(SpanError::Status);
+            }
+        }
+        Ok(Self { context, parent, name, kind, start_ns: start_unix_ns, end_ns: end_unix_ns, http_status })
+    }
+    pub fn context(&self) -> Context { self.context }
+    pub fn name(&self) -> &'static str { self.name }
+}
+fn encode_span(w: &mut Writer, span: &Span) -> Result<(), WireError> {
+    w.bytes(1, span.context.trace_id())?;
+    w.bytes(2, span.context.span_id())?;
+    if let Some(p) = span.parent { w.bytes(4, p.span_id())?; }
+    w.string(5, span.name)?;
+    w.uint32(6, span.kind.wire())?;
+    w.fixed64(7, span.start_ns)?;
+    w.fixed64(8, span.end_ns)?;
+    if let Some(status) = span.http_status {
+        w.message(9, |kv| {
+            kv.string(1, "http.response.status_code")?;
+            kv.message(2, |value| value.uint64(3, u64::from(status)))
+        })?;
+        // HTTP SERVER 4xx is not an exporter-side error; CLIENT 4xx is.
+        if status >= 500 || (span.kind == Kind::Client && status >= 400) {
+            w.message(15, |status| status.uint32(3, 2))?;
+        }
+    }
+    w.fixed32(16, 1)
+}
+/// Binary ExportTraceServiceRequest, not a transport or a delivery acknowledgment.
+pub fn encode_batch(service_name: &'static str, spans: &[Span]) -> Result<Vec<u8>, SpanError> {
+    if !configured(service_name) { return Err(SpanError::Name); }
+    if spans.is_empty() || spans.len() > MAX_BATCH { return Err(SpanError::Batch); }
+    let mut request = Writer::new();
+    request.message(1, |resource_spans| {
+        resource_spans.message(1, |resource| resource.message(1, |kv| {
+            kv.string(1, "service.name")?;
+            kv.message(2, |value| value.string(1, service_name))
+        }))?;
+        resource_spans.message(2, |scope_spans| {
+            scope_spans.message(1, |scope| scope.string(1, "fang-otel"))?;
+            for span in spans {
+                scope_spans.message(2, |w| encode_span(w, span))?;
+            }
+            Ok(())
+        })
+    }).map_err(|_| SpanError::Wire)?;
+    Ok(request.finish())
+}

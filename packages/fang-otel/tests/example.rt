@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+// Deterministic independent-consumer fixture IDs; not a production ID generator.
+use fang_otel::{bounded_queue, encode_batch, extract_remote, Admission, InboundTrust, Kind, Span};
+use std::io::{self, Write};
+
+fn main() -> io::Result<()> {
+    let headers: [&[u8]; 1] = [b"00-01010101010101010101010101010101-0202020202020202-01"];
+    let remote = extract_remote(InboundTrust::ParentOnly, &headers, &[])
+        .ok_or(io::ErrorKind::InvalidData)?.parent;
+    let server = remote.child([3;8], true).map_err(|_| io::ErrorKind::InvalidData)?;
+    let client = server.child([4;8], true).map_err(|_| io::ErrorKind::InvalidData)?;
+    let (sender, mut receiver) = bounded_queue(2).map_err(|_| io::ErrorKind::InvalidData)?;
+    let span = Span::new(server, Some(remote), "GET /items/:id", Kind::Server, 1000, 1300, Some(200))
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    if sender.submit(span) != Admission::Accepted { return Err(io::ErrorKind::InvalidData.into()); }
+    let span = Span::new(client, Some(server), "POST /upstream", Kind::Client, 1100, 1200, Some(503))
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    if sender.submit(span) != Admission::Accepted { return Err(io::ErrorKind::InvalidData.into()); }
+    receiver.close().map_err(|_| io::ErrorKind::InvalidData)?;
+    let batch = receiver.take(2).map_err(|_| io::ErrorKind::InvalidData)?;
+    let body = encode_batch("fixture", &batch).map_err(|_| io::ErrorKind::InvalidData)?;
+    io::stdout().write_all(&body)
+}
