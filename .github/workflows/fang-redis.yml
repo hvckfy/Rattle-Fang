@@ -89,7 +89,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
-              packages/fang-redis/src/{slots,pool}.rt packages/fang-redis/proofs \
+              packages/fang-redis/BUILD.bazel packages/fang-redis/src/{slots,pool}.rt \
+              packages/fang-redis/proofs \
               packages/fang-redis/tests/check_pool_proofs.py .github/workflows/fang-redis.yml; then
             echo "No pool proof changes"
             exit 0
