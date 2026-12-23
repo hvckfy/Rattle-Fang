@@ -1,0 +1,33 @@
+#![dialect(Rattle)]
+
+use crate::{MIN_KEY_BYTES, MAX_KEY_BYTES, MAX_MESSAGE_BYTES, TAG_BYTES};
+
+#[total]
+pub(crate) fn key_size(n: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (ltb n 32) None (cond (leb n 1024) (Some n) None)
+    }
+{
+    if n < MIN_KEY_BYTES || n > MAX_KEY_BYTES { return None; }
+    Some(n)
+}
+
+#[total]
+pub(crate) fn message_size(n: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb n 1048576) (Some n) None
+    }
+{
+    if n > MAX_MESSAGE_BYTES { return None; }
+    Some(n)
+}
+
+#[total]
+pub(crate) fn tag_size(n: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (ltb n 32) None (cond (leb n 32) (Some n) None)
+    }
+{
+    if n < TAG_BYTES || n > TAG_BYTES { return None; }
+    Some(n)
+}

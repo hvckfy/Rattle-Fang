@@ -1,0 +1,22 @@
+#![dialect(Rust)]
+
+use fang_crypto::{Error, HmacSha256Key, MAX_MESSAGE_BYTES, TAG_BYTES};
+
+fn main() {
+    // A public test vector, never an application secret.
+    let key = HmacSha256Key::import(&[0x0b; 32]).unwrap();
+    let expected = [0x19, 0x8a, 0x60, 0x7e, 0xb4, 0x4b, 0xfb, 0xc6, 0x99, 0x03, 0xa0, 0xf1, 0xcf, 0x2b, 0xbd, 0xc5, 0xba, 0x0a, 0xa3, 0xf3, 0xd9, 0xae, 0x3c, 0x1c, 0x7a, 0x3b, 0x16, 0x96, 0xa0, 0xb6, 0x8c, 0xf7];
+    let tag = key.authenticate(b"Hi There").unwrap();
+    assert_eq!(tag.as_bytes(), &expected);
+    assert_eq!(tag.as_bytes().len(), TAG_BYTES);
+    assert_eq!(key.verify(b"Hi There", &expected), Ok(true));
+    assert_eq!(key.verify(b"Hi There!", &expected), Ok(false));
+    assert_eq!(key.verify(b"Hi There", &expected[..31]), Ok(false));
+    assert!(matches!(HmacSha256Key::import(&[0; 31]), Err(Error::InvalidKeyLength)));
+    assert!(matches!(key.authenticate(&vec![0; MAX_MESSAGE_BYTES+1]), Err(Error::MessageTooLong)));
+    let generated = HmacSha256Key::generate().unwrap();
+    let tag = generated.authenticate(b"consumer").unwrap();
+    assert_eq!(generated.verify(b"consumer", tag.as_bytes()), Ok(true));
+    assert_eq!(key.verify(b"consumer", tag.as_bytes()), Ok(false));
+    println!("Independent HMAC-SHA-256 consumer passed bounded provider checks");
+}

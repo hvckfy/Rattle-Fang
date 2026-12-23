@@ -1,0 +1,82 @@
+name: Fang selected OpenSSL consumer integration
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-openssl-backend/**'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-https-openssl/**'
+      - 'packages/fang-crypto/**'
+      - 'packages/fang-redis/**'
+      - 'packages/fang-nats/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazel*'
+      - '.github/workflows/fang-openssl-consumers.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-openssl-backend/**'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-https-openssl/**'
+      - 'packages/fang-crypto/**'
+      - 'packages/fang-redis/**'
+      - 'packages/fang-nats/**'
+      - '.github/workflows/fang-openssl-consumers.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  combined:
+    name: Proved mixed adapter consumer (${{ matrix.provider }})
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - name: Install pinned independent peer and system-mode reference
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Verify measured classical defaults, stricter system policy and the exercised real combined image
+        env:
+          MODE: ${{ matrix.provider }}
+        run: bash packages/fang-openssl-backend/tests/fang-consumer/verify.sh "$MODE"
+      - name: Retain exact link map, conditional axioms and negotiation evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: provider-combined-${{ matrix.provider }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fang-provider-combined-${{ matrix.provider }}
+          if-no-files-found: warn
+          retention-days: 30

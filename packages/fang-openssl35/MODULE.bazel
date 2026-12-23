@@ -1,0 +1,4 @@
+module(name = "fang_openssl35_probe", version = "0.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.18")
+# The verified private build script provides this exact local module.
+bazel_dep(name = "fang_openssl35_binary", version = "3.5.10")

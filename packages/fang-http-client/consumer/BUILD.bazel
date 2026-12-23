@@ -6,4 +6,5 @@ rattle_binary(
     srcs = ["fixture.rt"],
     proofs = [],
     deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+    fallback = False,
 )

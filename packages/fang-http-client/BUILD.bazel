@@ -8,6 +8,7 @@ rattle_library(
 rattle_test(
     name = "http_client_test",
     crate = ":fang_http_client",
+    fallback = False,
 )
 rattle_binary(
     name = "loopback",
@@ -15,4 +16,5 @@ rattle_binary(
     srcs = ["tests/loopback.rt"],
     proofs = [],
     deps = [":fang_http_client", "@rattle//library/std"],
+    fallback = False,
 )

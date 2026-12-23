@@ -4,7 +4,7 @@ An optional independently versioned adapter for `fang_nats` using the separately
 
 The server must enable `tls.handshake_first: true`, so certificate verification succeeds before any protocol metadata or credentials are exchanged. This adapter does not implement legacy plaintext-INFO TLS upgrade, mutual TLS, NKeys/JWT, automatic plaintext fallback or automatic credential-memory zeroization.
 
-Use the [module declarations](MODULE.bazel), Bazel 9.3.1 and the nightly toolchain setting in [.bazelrc](.bazelrc). In a checkout-based consumer, point the local overrides at the three checked-out module roots and depend on `@fang_nats_tls//:fang_nats_tls` and `@fang_nats//:fang_nats`. On supported Ubuntu 24.04 amd64 install the exact package using the [shared OpenSSL installer](../../fang-tls-openssl/ci/install-openssl.sh). The module is not a published registry package.
+Use the [module declarations](MODULE.bazel), Bazel 9.3.1 and the nightly toolchain setting in [.bazelrc](.bazelrc). In a checkout-based consumer, point the local overrides at the four checked-out module roots including the shared provider and depend on `@fang_nats_tls//:fang_nats_tls` and `@fang_nats//:fang_nats`. Use the [shared provider](../../fang-openssl-backend/README.md) selection on supported Ubuntu 24.04 amd64 (private isolated source by default; explicit system compatibility mode). The module is not a published registry package.
 
 ```rust
 let options = Options::new(Duration::from_secs(3))?
