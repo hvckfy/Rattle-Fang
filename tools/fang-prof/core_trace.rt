@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 std::thread_local! {
-    static CURRENT: Cell<Option<Correlation>> = const { Cell::new(None) };
+    static CURRENT: Cell<Option<TraceIdentity>> = const { Cell::new(None) };
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -20,13 +20,29 @@ pub(super) fn next_generation() -> Option<u64> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TraceIdentity {
+    correlation: Correlation,
+    domain: Domain,
+}
+
 pub(super) struct Context {
-    previous: Option<Correlation>,
+    previous: Option<TraceIdentity>,
 }
 
 pub(super) fn enter(slot: usize, generation: Option<u64>, ordinal: usize) -> Context {
-    let identity = generation.map(|generation| Correlation { slot, generation, ordinal });
+    let domain = if ordinal == 0 { Domain::WebSocket } else { Domain::Http1 };
+    enter_domain(slot, generation, ordinal, domain)
+}
+
+fn enter_domain(slot: usize, generation: Option<u64>, ordinal: usize, domain: Domain) -> Context {
+    let identity = generation.map(|generation| TraceIdentity { correlation: Correlation { slot, generation, ordinal }, domain });
     Context { previous: CURRENT.replace(identity) }
+}
+
+pub(super) fn enter_h2(slot: usize, generation: Option<u64>, stream: u32) -> Context {
+    let domain = if stream == 0 { Domain::Http2Connection } else { Domain::Http2Stream };
+    enter_domain(slot, generation, stream as usize, domain)
 }
 
 // Reserved ordinal zero identifies the WebSocket session, never an HTTP request.
@@ -75,20 +91,20 @@ fn initialize_trace(rate: usize) {
 }
 
 struct TraceStart {
-    correlation: Option<Correlation>,
+    identity: Option<TraceIdentity>,
     start: Option<Instant>,
 }
 
 fn begin_trace(ticket: usize) -> Option<TraceStart> {
     if !ENABLED.load(Ordering::Acquire) { return None; }
-    let correlation = CURRENT.get();
+    let identity = CURRENT.get();
     let rate = ACTIVE_TRACE_RATE.load(Ordering::Relaxed);
-    let selected = match correlation {
-        Some(id) => id.selected(rate),
+    let selected = match identity {
+        Some(id) => id.correlation.selected(rate),
         None => ticket % rate == 0,
     };
     if !selected { return None; }
-    Some(TraceStart { correlation, start: Instant::try_now().ok() })
+    Some(TraceStart { identity, start: Instant::try_now().ok() })
 }
 
 fn finish_trace(stage: usize, trace: TraceStart, end: Option<Instant>, bytes: usize, completion: Completion) {
@@ -116,7 +132,11 @@ fn finish_trace(stage: usize, trace: TraceStart, end: Option<Instant>, bytes: us
                 }
                 _ => None,
             };
-            state.timeline.record_with_completion(stage, trace.correlation, timing, bytes, completion);
+            let (correlation, domain) = match trace.identity {
+                Some(identity) => (Some(identity.correlation), identity.domain),
+                None => (None, Domain::Uncorrelated),
+            };
+            state.timeline.record_with_domain(stage, correlation, timing, bytes, completion, domain);
         }
     }
     WRITING.store(false, Ordering::Release);
@@ -139,10 +159,17 @@ fn print_trace() {
             Completion::Resumed => 1,
             Completion::Terminal => 2,
         };
+        let domain = match event.domain {
+            Domain::Uncorrelated => 0,
+            Domain::Http1 => 1,
+            Domain::WebSocket => 2,
+            Domain::Http2Connection => 3,
+            Domain::Http2Stream => 4,
+        };
         match event.correlation {
-            Some(id) => println!("TRACE_EVENT {} {} {} {} {} {} {} {}", event.stage, id.slot,
-                id.generation, id.ordinal, event.start_ns, event.duration_ns, event.logical_bytes, completion),
-            None => println!("TRACE_EVENT {} 0 0 0 {} {} {} {}", event.stage, event.start_ns, event.duration_ns, event.logical_bytes, completion),
+            Some(id) => println!("TRACE_EVENT {} {} {} {} {} {} {} {} {}", event.stage, id.slot,
+                id.generation, id.ordinal, event.start_ns, event.duration_ns, event.logical_bytes, completion, domain),
+            None => println!("TRACE_EVENT {} 0 0 0 {} {} {} {} {}", event.stage, event.start_ns, event.duration_ns, event.logical_bytes, completion, domain),
         }
     }
 }
@@ -150,17 +177,27 @@ fn print_trace() {
 #[test]
 fn nested_context_restores_the_original_identity() {
     let outer = enter(2, Some(99), 1);
-    assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 1 }));
+    assert!(CURRENT.get().map(|identity| identity.correlation) == Some(Correlation { slot: 2, generation: 99, ordinal: 1 }));
     {
         let _inner = enter(2, Some(99), 2);
-        assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 2 }));
+        assert!(CURRENT.get().map(|identity| identity.correlation) == Some(Correlation { slot: 2, generation: 99, ordinal: 2 }));
     }
-    assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 1 }));
+    assert!(CURRENT.get().map(|identity| identity.correlation) == Some(Correlation { slot: 2, generation: 99, ordinal: 1 }));
     {
         let _ws = enter_ws(2, Some(99));
-        assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 0 }));
+        assert!(CURRENT.get().map(|identity| identity.correlation) == Some(Correlation { slot: 2, generation: 99, ordinal: 0 }));
     }
-    assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 1 }));
+    assert!(CURRENT.get().map(|identity| identity.correlation) == Some(Correlation { slot: 2, generation: 99, ordinal: 1 }));
+    {
+        let _h2 = enter_h2(2, Some(99), 1);
+        assert!(CURRENT.get().map(|identity| identity.domain) == Some(Domain::Http2Stream));
+        {
+            let _connection = enter_h2(2, Some(99), 0);
+            assert!(CURRENT.get().map(|identity| identity.domain) == Some(Domain::Http2Connection));
+        }
+        assert!(CURRENT.get().map(|identity| identity.domain) == Some(Domain::Http2Stream));
+    }
+    assert!(CURRENT.get().map(|identity| identity.domain) == Some(Domain::Http1));
     drop(outer);
     assert!(CURRENT.get().is_none());
 }

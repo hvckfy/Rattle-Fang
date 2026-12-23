@@ -101,7 +101,7 @@ impl Correlation {
 pub const MAX_TRACE_EVENTS: usize = 65536;
 pub const MAX_SAMPLE_RATE: usize = 65536;
 
-/// A parked wait ends at entry to resume or terminal disposal. Other spans
+/// A parked or queued wait ends at entry to resume/dequeue or terminal disposal. Other spans
 /// do not claim a completion outcome.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Completion {
@@ -110,12 +110,24 @@ pub enum Completion {
     Terminal,
 }
 
+/// Numeric correlation is interpreted only within its explicit protocol domain.
+/// An HTTP/2 stream identifier denotes an attempted wire stream, not admission.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Domain {
+    Uncorrelated,
+    Http1,
+    WebSocket,
+    Http2Connection,
+    Http2Stream,
+}
+
 /// No request content or dynamic labels are retained by the isolated collector.
 /// Stage numbers identify a fixed, build-time vocabulary.
 #[derive(Clone, Copy)]
 pub struct Event {
     pub stage: usize,
     pub correlation: Option<Correlation>,
+    pub domain: Domain,
     pub start_ns: u64,
     pub duration_ns: u64,
     pub logical_bytes: usize,
@@ -142,6 +154,16 @@ impl Timeline {
 
     pub fn record_with_completion(&mut self, stage: usize, correlation: Option<Correlation>,
         timing: Option<(u64, u64)>, logical_bytes: usize, completion: Completion) {
+        let domain = match correlation {
+            Some(id) if id.ordinal == 0 => Domain::WebSocket,
+            Some(_) => Domain::Http1,
+            None => Domain::Uncorrelated,
+        };
+        self.record_with_domain(stage, correlation, timing, logical_bytes, completion, domain);
+    }
+
+    pub fn record_with_domain(&mut self, stage: usize, correlation: Option<Correlation>,
+        timing: Option<(u64, u64)>, logical_bytes: usize, completion: Completion, domain: Domain) {
         let Some((start_ns, duration_ns)) = timing else {
             self.missing_clock = self.missing_clock.saturating_add(1);
             return;
@@ -150,7 +172,7 @@ impl Timeline {
             self.overflow = self.overflow.saturating_add(1);
             return;
         }
-        self.events.push(Event { stage, correlation, start_ns, duration_ns, logical_bytes, completion });
+        self.events.push(Event { stage, correlation, domain, start_ns, duration_ns, logical_bytes, completion });
     }
 
     pub fn events(&self) -> &[Event] { self.events.as_slice() }
@@ -206,4 +228,14 @@ fn timeline_retains_wait_disposition_with_its_original_identity() {
     assert!(trace.events()[0].completion == Completion::Resumed);
     assert!(trace.events()[1].correlation == Some(reused));
     assert!(trace.events()[1].completion == Completion::Terminal);
+}
+
+#[test]
+fn timeline_keeps_explicit_http2_domain_separate_from_request_ordinal() {
+    let mut trace = Timeline::new(4).unwrap();
+    let stream = Correlation { slot: 1, generation: 7, ordinal: 3 };
+    trace.record(1, Some(stream), Some((1, 2)), 0);
+    trace.record_with_domain(2, Some(stream), Some((3, 4)), 0, Completion::Unspecified, Domain::Http2Stream);
+    assert!(trace.events()[0].domain == Domain::Http1);
+    assert!(trace.events()[1].domain == Domain::Http2Stream);
 }

@@ -6,6 +6,10 @@ on:
       - 'tools/fang-prof/**'
       - '.github/workflows/profiler.yml'
       - 'src/**'
+      - 'tests/http2_wire.py'
+      - 'tests/consumer/http2_fixture.rt'
+      - 'tests/consumer/BUILD.bazel'
+      - 'tests/consumer/MODULE.bazel*'
       - 'proofs/**'
       - 'BUILD.bazel'
       - 'MODULE.bazel*'
@@ -27,7 +31,7 @@ concurrency:
 jobs:
   profiler:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -88,6 +92,20 @@ jobs:
           python3 -I exercise_ws.py --binary bazel-bin/profile_fixture \
             --core-binary "$RUNNER_TEMP/fang-prof-core/tools/fang-prof/bazel-bin/profile_fixture" \
             --output "$RUNNER_TEMP/fang-prof-output/websocket"
+      - name: Build canonical proof-enabled HTTP/2 fixture and isolated copy
+        run: |
+          cd "$GITHUB_WORKSPACE/tests/consumer"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:http2_fixture
+          cd "$RUNNER_TEMP/fang-prof-core/tests/consumer"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:http2_fixture
+      - name: Profile matched HTTP/2 streams and targeted raw/curl scenarios
+        working-directory: tools/fang-prof
+        run: |
+          python3 -I exercise_h2.py --binary "$GITHUB_WORKSPACE/tests/consumer/bazel-bin/http2_fixture" \
+            --core-binary "$RUNNER_TEMP/fang-prof-core/tests/consumer/bazel-bin/http2_fixture" \
+            --output "$RUNNER_TEMP/fang-prof-output/http2"
       - name: Retain structured profiles
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
