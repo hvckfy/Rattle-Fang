@@ -1,6 +1,6 @@
 # OpenSSL 3.5 isolated build feasibility
 
-This directory is an **optional build and verification pilot**, not a runtime dependency, Rattle FFI or a published package. It evaluates a possible single future provider for [ML-DSA JOSE signatures (#378)](https://github.com/hvckfy/Rattle-Fang/issues/378) and [hybrid TLS key establishment (#380)](https://github.com/hvckfy/Rattle-Fang/issues/380). Neither issue is closed by this pilot. [#433](https://github.com/hvckfy/Rattle-Fang/issues/433) depends on actual feasibility and tracks the separately reviewed single-provider migration. Existing [Ubuntu OpenSSL 3.0 adapter](../fang-tls-openssl/README.md), secure drivers, Fang core and normal runtime remain unchanged.
+This directory is an **optional build and verification pilot**, not a runtime dependency, Rattle FFI or a published package. It evaluates a possible single future provider for [ML-DSA JOSE signatures (#378)](https://github.com/hvckfy/Rattle-Fang/issues/378) and [hybrid TLS key establishment (#380)](https://github.com/hvckfy/Rattle-Fang/issues/380). Neither issue is closed by this pilot. [#433](https://github.com/hvckfy/Rattle-Fang/issues/433) depends on actual feasibility and tracks the separately reviewed single-provider migration. The separate [shared backend](../fang-openssl-backend/README.md) uses the source pin and the approved isolation-policy replay. The feasibility directory is not a second runtime provider or a replacement for system libraries.
 
 ## Exact provenance and maintenance
 

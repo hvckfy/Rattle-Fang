@@ -200,7 +200,10 @@ config_setting(
 )
 cc_library(
     name = "selection_header",
-    hdrs = ["include/fang_openssl_backend/selection.h"],
+    hdrs = [
+        "include/fang_openssl_backend/selection.h",
+        "include/fang_openssl_backend/tls_profile.h",
+    ],
     includes = ["include"],
     visibility = ["//visibility:private"],
 )
