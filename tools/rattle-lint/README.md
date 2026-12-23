@@ -59,3 +59,7 @@ The hosted tool workflow uses the native CLI to report each tracked `.rt` or `.r
 A direct, optionally mutable `let proof = <literal>;` in a brace group is an ordinary binding. The same spelling used as a whole positional argument in a directly nested call in that same group is recognized as a value, not as embedded AnTT. This is a conservative lexical exception, not name or type resolution. Expressions, unknown scopes, nonliteral initializers and genuine proof constructs are not declared clean by this exception. No fixture or path is exempted.
 
 The hosted workflow retains `reference-842636c2.json` for direct comparison with the first full tracked-source census. Compare both exact source SHA and per-path blob IDs before attributing a change to tool coverage.
+
+## Trusted changed-source review
+
+See the [reviewer guide](ci/REVIEW.md) for exact base/head provenance, path/rule/symbol multiplicity, coverage regressions, proof-policy limits, CI timing and manual follow-up. Read the [fixed-corpus census and per-file evidence](baselines/README.md); neither the inventory nor a candidate-proposed exemption is an approval.
