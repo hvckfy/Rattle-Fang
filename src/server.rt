@@ -55,13 +55,17 @@ pub struct ServerConfig {
     pub read_timeout: Duration,
     /// Separate total budget for writing the prepared response.
     pub write_timeout: Duration,
+    /// Time a handler has from dispatch, reported by `Request::deadline` and
+    /// `Request::interruption`. Fang never interrupts a handler. None, the default, sets no deadline.
+    pub handler_timeout: Option<Duration>,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         let timeout = Duration::from_secs(5);
         Self { listen_backlog: DEFAULT_LISTEN_BACKLOG, request_body_limit: BODY_LIMIT,
-            request_body_budget: None, response_body_limit: BODY_LIMIT, idle_timeout: timeout, read_timeout: timeout, write_timeout: timeout }
+            request_body_budget: None, response_body_limit: BODY_LIMIT, idle_timeout: timeout, read_timeout: timeout, write_timeout: timeout,
+            handler_timeout: None }
     }
 }
 
@@ -78,7 +82,8 @@ impl ServerConfig {
         if matches!(self.request_body_budget, Some(budget) if budget < self.request_body_limit) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        for timeout in [self.idle_timeout, self.read_timeout, self.write_timeout] {
+        let handler_timeout = self.handler_timeout.unwrap_or(self.write_timeout);
+        for timeout in [self.idle_timeout, self.read_timeout, self.write_timeout, handler_timeout] {
             if timeout.is_zero() || timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
@@ -791,7 +796,15 @@ fn configuration_rejects_out_of_range_limits() {
         config.write_timeout = bad;
         assert!(config.validate().is_err());
         config.write_timeout = Duration::from_millis(1);
+        config.handler_timeout = Some(bad);
+        assert!(config.validate().is_err());
+        config.handler_timeout = None;
     }
+    for good in [Duration::from_nanos(1), Duration::from_secs(MAX_TIMEOUT_SECONDS)] {
+        config.handler_timeout = Some(good);
+        assert!(config.validate().is_ok());
+    }
+    config.handler_timeout = None;
     assert!(config.validate().is_ok());
 }
 

@@ -37,7 +37,10 @@ scheduling grace of at most the configured read timeout and 60 seconds. Socket
 waits expire at their supplied deadline. Stop, timeout and HUP/error on the client connection cancel pending continuations by dropping their owned state. HUP/error on the owned readable TCP source resumes its continuation; the callback handles EOF or error without blocking. An orderly peer
 half-close is not treated as cancellation; a peer FIN alone can be ambiguous,
 so a disconnected peer may retain a slot until readiness or deadline.
-A continuation already running is not preempted. Generation-tagged one-shot
+A continuation already running is not preempted. `ServerConfig::handler_timeout` and
+`Request::interruption()` apply to the initial synchronous dispatch only; the
+resumed continuation does not receive the request, so it gets no deadline or
+interruption report and must bound its own work. Generation-tagged one-shot
 reports prevent stale wakeups from claiming a later parked connection.
 
 ## Pinned toolchain inventory

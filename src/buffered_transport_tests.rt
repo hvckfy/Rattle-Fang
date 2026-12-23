@@ -1,7 +1,8 @@
-use crate::{serve_buffered_http1, serve_buffered_http1_repeated, App, BodyLimits, BodyReader, BufferedHttpTransport, Request, RequestValues, Response,
-    ServerConfig, Status};
+use crate::{serve_buffered_http1, serve_buffered_http1_repeated, App, BodyLimits, BodyReader, BufferedHttpTransport,
+    Interruption, Request, RequestValues, Response, ServerConfig, Status};
 use std::io;
 use std::net::SocketAddr;
+use std::thread;
 use std::time::Duration;
 
 struct Fragmented<'a> {
@@ -181,4 +182,48 @@ fn repeated_transport_rejects_unsupported_routes_and_pipeline() {
         serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 3, || true).unwrap();
         assert_eq!(transport.output.as_slice(), b"HTTP/1.0 501 Not Implemented\r\nConnection: close\r\nContent-Length: 16\r\n\r\nNot Implemented\n");
     }
+}
+
+#[test]
+fn buffered_transport_reports_only_the_handler_deadline() {
+    let mut app = App::new();
+    app.get(b"/check", |request: &Request, _: &mut RequestValues| {
+        thread::sleep(Duration::from_millis(5));
+        let answer = match (request.deadline().is_some(), request.interruption()) {
+            (false, None) => "none",
+            (true, Some(Interruption::Deadline)) => "deadline",
+            _ => "unexpected",
+        };
+        Response::text(answer)
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let request = b"GET /check HTTP/1.1\r\nHost:x\r\n\r\n";
+    let expected = |body: &[u8]| {
+        let mut wire = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ".to_vec();
+        wire.extend_from_slice(body.len().to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(body);
+        wire
+    };
+    assert_eq!(run(&router, request, &ServerConfig::default()).unwrap(), expected(b"none"));
+    let timed = ServerConfig { handler_timeout: Some(Duration::from_millis(1)), ..ServerConfig::default() };
+    assert_eq!(run(&router, request, &timed).unwrap(), expected(b"deadline"));
+}
+
+#[test]
+fn repeated_transport_gives_each_exchange_its_own_deadline() {
+    // Each handler takes 120 ms of a 200 ms timeout, so the second request is
+    // inside its deadline only if the deadline restarts at its own dispatch.
+    let mut app = App::new();
+    app.get(b"/work", |request: &Request, _: &mut RequestValues| {
+        thread::sleep(Duration::from_millis(120));
+        Response::text(if request.interruption().is_none() { "in time" } else { "late" })
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let config = ServerConfig { handler_timeout: Some(Duration::from_millis(200)), ..ServerConfig::default() };
+    let input = b"GET /work HTTP/1.1\r\nHost:x\r\n\r\nGET /work HTTP/1.1\r\nHost:x\r\n\r\n";
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2, || true).unwrap();
+    assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nin timeHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nin time");
 }
