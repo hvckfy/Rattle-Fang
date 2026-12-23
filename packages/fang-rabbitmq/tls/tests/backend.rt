@@ -25,6 +25,6 @@ fn main(){
     consumer.nack(&delivery,true).unwrap();
     let again=consumer.receive().unwrap();assert!(again.redelivered);
     consumer.ack(&again).unwrap();
-    consumer.close();publisher.close_graceful().unwrap();
+    consumer.stop_consumer().unwrap();consumer.close_graceful().unwrap();publisher.close_graceful().unwrap();
     println!("Authenticated RabbitMQ TLS, CA/identity/auth failures, confirm and nack redelivery passed");
 }

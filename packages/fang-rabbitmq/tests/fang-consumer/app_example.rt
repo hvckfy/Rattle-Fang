@@ -26,7 +26,7 @@ fn main()->io::Result<()>{
     let mut consumer=Client::connect_loopback(address,&options()).unwrap();
     consumer.consume(b"fang.route").unwrap();
     let delivery=consumer.receive().unwrap();assert_eq!(delivery.body.as_slice(),b"example");
-    consumer.ack(&delivery).unwrap();consumer.close();
+    consumer.ack(&delivery).unwrap();consumer.stop_consumer().unwrap();consumer.close_graceful().unwrap();
     println!("Fang application route confirmed publish and actual broker delivery passed");
     Ok(())
 }

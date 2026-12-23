@@ -303,6 +303,17 @@ impl<T:Transport> Session<T>{
         let mut c=Cursor::new(&f.payload[4..]);if c.short()?!=CONSUMER{return Err(Error::Protocol);}c.end()?;
         self.consuming=true;Ok(())
     }
+    fn stop_consumer(&mut self,deadline:Instant)->Result<(),Error>{
+        if !self.consuming || self.pending.is_some(){return Err(Error::State);}
+        let mut m=method(60,30);short(&mut m,CONSUMER)?;m.push(0);
+        self.wire.write_frame(1,1,m,deadline)?;
+        // A delivery already in flight before cancel-ok cannot be dropped
+        // silently. Unexpected content closes the socket and broker can requeue.
+        let f=self.wire.expect(1,60,31,deadline)?;
+        let mut c=Cursor::new(&f.payload[4..]);
+        if c.short()?!=CONSUMER{return Err(Error::Protocol);}c.end()?;
+        self.consuming=false;Ok(())
+    }
     fn receive(&mut self,deadline:Instant)->Result<Delivery,Error>{
         if !self.consuming || self.pending.is_some(){return Err(Error::State);}
         self.wire.heartbeat(deadline)?;
@@ -394,6 +405,10 @@ impl<T:Transport> Connection<T>{
     pub fn consume(&mut self,queue:&[u8])->Result<(),Error>{
         if !valid_name(queue,false){return Err(Error::InvalidInput);}self.call(|s,d|s.consume(queue,d))
     }
+    /// Cancel with a broker witness, only after settling the current delivery.
+    /// In-flight content before cancel-ok closes this connection, rather than
+    /// pretending a delivery was accepted or acknowledged.
+    pub fn stop_consumer(&mut self)->Result<(),Error>{self.call(|s,d|s.stop_consumer(d))}
     pub fn receive(&mut self)->Result<Delivery,Error>{self.call(|s,d|s.receive(d))}
     /// Success means the complete ack frame was written, not broker receipt.
     pub fn ack(&mut self,delivery:&Delivery)->Result<(),Error>{self.call(|s,d|s.settle(delivery,false,false,d))}

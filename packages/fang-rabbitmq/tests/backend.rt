@@ -36,7 +36,8 @@ fn main(){
     assert_eq!(other.ack(&a),Err(Error::State)); // matching wire tag, wrong owner
     other.ack(&c).unwrap();
     second.ack(&b).unwrap();
-    second.close();other.close();
+    second.stop_consumer().unwrap();second.close_graceful().unwrap();
+    other.stop_consumer().unwrap();other.close_graceful().unwrap();
     first.nack(&a,true).unwrap();
     let again=first.receive().unwrap();assert!(again.redelivered);assert_eq!(again.body.as_slice(),large.as_slice());
     assert_eq!(first.ack(&a),Err(Error::State)); // old delivery cannot settle new
@@ -45,7 +46,7 @@ fn main(){
     let redelivered=recovered.receive().unwrap();assert!(redelivered.redelivered);assert_eq!(redelivered.body.as_slice(),large.as_slice());
     recovered.ack(&redelivered).unwrap();
     assert_eq!(recovered.ack(&redelivered),Err(Error::State));
-    recovered.close();
+    recovered.stop_consumer().unwrap();recovered.close_graceful().unwrap();
     assert!(matches!(publisher.declare_exchange(b"events",b"topic",false),Err(Error::ChannelClosed(406))));
     assert!(!publisher.is_open());
     let mut next=connect();next.declare_queue(b"events.one",false).unwrap();
