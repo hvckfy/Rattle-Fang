@@ -1,0 +1,37 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, Http2Config, Http2Server, Response, Status};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn response(_: &fang::Request, _: &mut fang::RequestValues) -> Result<Response, ApplicationError> {
+    // The pinned suite requires a nonempty representation. A bounded body
+    // also exercises stream-window tests without changing server limits.
+    Response::new(Status::Ok, vec![b'x'; 32768]).ok_or(ApplicationError::Internal)
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/", response)?;
+    app.head(b"/", response)?;
+    app.post(b"/", response)?;
+    let router = app.into_router()?;
+    let server = Http2Server::bind("127.0.0.1:0", Http2Config {
+        connections: 64, workers: 4, drain_timeout: Duration::from_secs(2),
+    })?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run(&router, &stop);
+        control.join().unwrap()?;
+        served
+    })
+}

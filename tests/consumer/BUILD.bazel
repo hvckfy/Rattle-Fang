@@ -349,3 +349,11 @@ rattle_binary(
     deps = ["@fang//:fang", "@rattle//library/std"],
     const_eval = True,
 )
+
+rattle_binary(
+    name = "h2spec_fixture",
+    root = "h2spec_fixture.rt",
+    srcs = ["h2spec_fixture.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+)
