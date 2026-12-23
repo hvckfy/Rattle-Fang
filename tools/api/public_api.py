@@ -1115,10 +1115,8 @@ def compare_readers(base, head):
 
 def readable(base, head, changes, intention, errors):
     def safe(value):
-        escaped = html.escape(str(value)).replace("\n", " ")
-        for char in ("|", chr(96), "[", "]", "*", "_", "!", "#"):
-            escaped = escaped.replace(char, "&#" + str(ord(char)) + ";")
-        return escaped
+        return "".join("&#" + str(ord(char)) + ";" if char in "|[]*_!#" + chr(96)
+                       else html.escape(char) for char in str(value).replace("\n", " "))
     lines = ["# Fang experimental API declaration comparison", "",
              "Exact base: " + safe(base), "Exact candidate: " + safe(head), "",
              "Source-only conservative comparison; not 1.0 support, semantic compatibility or proof.", "",
