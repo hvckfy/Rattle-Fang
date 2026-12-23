@@ -25,6 +25,8 @@ These rules apply to everyone and every tool working in this repository.
 
 ## 4. Code quality
 
+- Apply the [Fang coding and review conventions](docs/CODE_STYLE.md). Review unsupported lexical contexts manually and distinguish compiler or proof evidence from style checks.
+
 - Write code, names, and comments in English. Use clear names, direct control flow, focused modules, and explicit error handling.
 - Remove unused, dead, and placeholder code. Use named constants for non-obvious values. Avoid global mutable state and unnecessary wrappers. Do not impose arbitrary file or function length limits.
 - Comment to explain non-obvious intent, invariants, or constraints, not to restate code. Omit decorative, AI-generated, personal, or history comments.
