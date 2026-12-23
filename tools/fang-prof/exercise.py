@@ -2,10 +2,13 @@
 """Exercise the optional profiler on a proof-enabled Fang fixture in hosted Linux CI."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import http.client
+import importlib.util
 import hashlib
 import os
 import platform
+import resource
 import json
 from pathlib import Path
 import selectors
@@ -13,6 +16,14 @@ import statistics
 import subprocess
 import sys
 import time
+
+# Isolated Python mode does not put the script directory on sys.path.
+# Load only the exact sibling observer, not ambient/user module search paths.
+_OBSERVER_SPEC = importlib.util.spec_from_file_location("fang_prof", Path(__file__).resolve().with_name("fang_prof.py"))
+if _OBSERVER_SPEC is None or _OBSERVER_SPEC.loader is None:
+    raise RuntimeError("profiling observer source unavailable")
+prof = importlib.util.module_from_spec(_OBSERVER_SPEC)
+_OBSERVER_SPEC.loader.exec_module(prof)
 
 CLIENTS = 4
 PER_CLIENT = 256
@@ -32,9 +43,11 @@ def expected(workload):
     return value.to_bytes(8, "little")
 
 
-def load(port, workload):
+def load(port, workload, client_cpus):
     payload = expected(workload)
     def client():
+        if set(os.sched_getaffinity(0)) != set(client_cpus):
+            raise RuntimeError("load client affinity differs from selected placement")
         durations = []
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
@@ -76,7 +89,8 @@ CORE_NAMES = ('head_buffer', 'body_read', 'socket_fill', 'socket_write', 'route_
               'pre_middleware', 'post_middleware', 'context_pre', 'handler', 'serialize', 'readiness',
               'socket_receive', 'socket_body_read', 'worker_wait', 'admission', 'slot_claim', 'body_reservation',
               'park', 'release', 'finish', 'suspend', 'resume', 'exchange',
-              'accept_call', 'watch_join', 'watch_leave')
+              'accept_call', 'watch_join', 'watch_leave', 'epoll_ctl_add', 'epoll_ctl_mod',
+              'epoll_ctl_del', 'socket_peek', 'socket_send')
 
 
 MAX_TRACE = 65536
@@ -173,13 +187,113 @@ def validate_fixture_correlation(timeline):
     assert compared > 0, "no retained correlated handler/exchange pairs"
 
 
-def one(binary, workload, instrumented, mode, directory, core=False):
+def placements(available, selected):
+    cpus = sorted(set(available))
+    if not cpus:
+        raise ValueError("no available CPUs")
+    if selected in ("both", "split") and len(cpus) < 4:
+        raise ValueError("split placement requires at least four available CPUs")
+    # Use the same four CPU budget for shared and split comparisons.
+    cpus = cpus[:4]
+    candidates = {"shared": {"server": cpus, "client": cpus}}
+    if len(cpus) == 4:
+        candidates["split"] = {"server": cpus[:2], "client": cpus[2:]}
+    return candidates if selected == "both" else {selected: candidates[selected]}
+
+
+@contextmanager
+def affinity(cpus):
+    previous = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, cpus)
+    try:
+        if set(os.sched_getaffinity(0)) != set(cpus):
+            raise RuntimeError("CPU affinity was not applied exactly")
+        yield
+    finally:
+        os.sched_setaffinity(0, previous)
+
+
+def verify_server_affinity(pid, cpus):
+    expected = set(cpus)
+    if os.sched_getaffinity(pid) != expected:
+        raise RuntimeError("server process affinity differs from selected placement")
+    checked = 0
+    disappeared = 0
+    for task in (Path("/proc") / str(pid) / "task").iterdir():
+        if not task.name.isascii() or not task.name.isdecimal():
+            continue
+        if checked + disappeared >= prof.MAX_THREADS:
+            raise RuntimeError("server affinity thread bound exceeded")
+        try:
+            actual = os.sched_getaffinity(int(task.name))
+        except ProcessLookupError:
+            disappeared += 1
+            continue
+        if actual != expected:
+            raise RuntimeError("server thread affinity differs from selected placement")
+        checked += 1
+    if not checked:
+        raise RuntimeError("no observed server threads")
+    return {"observed_threads": checked, "disappeared_threads": disappeared}
+
+
+def process_endpoint(pid, start_ticks, schedstats):
+    try:
+        return prof.snapshot(pid, start_ticks, schedstats=schedstats)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def process_metrics(before, after, schedstats, requests):
+    if before is None or after is None:
+        return {"status": "unavailable", "reason": "process endpoint snapshot unavailable"}
+    first, first_threads = before
+    last, last_threads = after
+    ticks = os.sysconf("SC_CLK_TCK")
+    cpu = prof.cpu_delta(first, last, ticks)
+    if cpu["value"] is not None:
+        value = cpu["value"]
+        value["cpu_ns_per_request"] = (value["user_seconds"] + value["system_seconds"]) * 1e9 / requests
+    return {"status": "measured" if cpu["status"] == "measured" else "partial",
+            "scope": "server process snapshots bordering workload; not exact client timer",
+            "cpu": cpu, "threads": prof.thread_cpu_delta(first_threads, last_threads, ticks, schedstats),
+            "context_switches": prof.switch_delta(first_threads, last_threads),
+            "first_memory": {"status": first["status_memory_bytes"], "rollup": first["smaps_rollup_bytes"]},
+            "last_memory": {"status": last["status_memory_bytes"], "rollup": last["smaps_rollup_bytes"]}}
+
+
+def client_usage():
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    return usage.ru_utime, usage.ru_stime
+
+
+def cpu_model():
+    try:
+        for line in prof.bounded_text(Path("/proc/cpuinfo"), 1048576).splitlines():
+            key, _, value = line.partition(":")
+            if key.strip() == "model name":
+                return value.strip()[:240]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def one(binary, workload, instrumented, mode, directory, placement_name, placement, core=False):
+    with affinity(placement["client"]):
+        return run_one(binary, workload, instrumented, mode, directory, placement_name, placement, core)
+
+
+def run_one(binary, workload, instrumented, mode, directory, placement_name, placement, core):
     directory.mkdir()
     with (directory / "stderr.log").open("w") as err:
-        server = subprocess.Popen([str(binary)] + (["--instrument"] if instrumented else []),
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
+        # The child inherits the server CPU mask; restore the client mask before
+        # starting any load-generating threads or the external observer.
+        server = None
         observer = None
         try:
+            with affinity(placement["server"]):
+                server = subprocess.Popen([str(binary)] + (["--instrument"] if instrumented else []),
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
             with selectors.DefaultSelector() as selector:
                 selector.register(server.stdout, selectors.EVENT_READ)
                 if not selector.select(timeout=10):
@@ -188,6 +302,9 @@ def one(binary, workload, instrumented, mode, directory, core=False):
             if len(ready) != 2 or ready[0] != "READY":
                 raise RuntimeError("invalid readiness line")
             port = int(ready[1])
+            initial_affinity = verify_server_affinity(server.pid, placement["server"])
+            start_ticks = prof.stat_fields(prof.bounded_text(Path("/proc") / str(server.pid) / "stat", 65536))["start_ticks"]
+            schedstats_initial = prof.schedstats_state(Path("/proc"))
             if mode is not None:
                 observer = subprocess.Popen([sys.executable, str(Path(__file__).with_name("fang_prof.py")),
                                              "--pid", str(server.pid), "--seconds", "0.5",
@@ -195,7 +312,20 @@ def one(binary, workload, instrumented, mode, directory, core=False):
                                              "--output", str(directory / "process")])
                 # The observer also sees startup and idle; not a pure workload-only interval.
                 time.sleep(0.1)
-            result = load(port, workload)
+            first = process_endpoint(server.pid, start_ticks, schedstats_initial["value"] is True)
+            client_first = client_usage()
+            result = load(port, workload, placement["client"])
+            client_last = client_usage()
+            last = process_endpoint(server.pid, start_ticks, schedstats_initial["value"] is True)
+            schedstats_final = prof.schedstats_state(Path("/proc"))
+            final_affinity = verify_server_affinity(server.pid, placement["server"])
+            result["server_metrics"] = process_metrics(first, last,
+                schedstats_initial["value"] is True and schedstats_final["value"] is True, result["requests"])
+            result["scheduler_control"] = {"first": schedstats_initial, "last": schedstats_final}
+            result["server_affinity_observed"] = {"first": initial_affinity, "last": final_affinity}
+            user, system = (b - a for a, b in zip(client_first, client_last, strict=True))
+            result["client_cpu"] = {"status": "measured", "user_seconds": user, "system_seconds": system,
+                                    "cpu_ns_per_request": (user + system) * 1e9 / result["requests"]}
             if observer is not None and observer.wait(timeout=10):
                 raise RuntimeError("external profiler failed")
             server.stdin.close()
@@ -207,7 +337,7 @@ def one(binary, workload, instrumented, mode, directory, core=False):
             if observer is not None and observer.poll() is None:
                 observer.kill()
                 observer.wait()
-            if server.poll() is None:
+            if server is not None and server.poll() is None:
                 server.kill()
                 server.wait()
     stages = parse_stages(stdout, "STAGE", ("wait_handler", "cpu_handler", "response_buffer_handler"))
@@ -249,7 +379,9 @@ def one(binary, workload, instrumented, mode, directory, core=False):
     else:
         assert not stages, stages
     result.update(workload=workload, arm="core_instrumented" if core else "instrumented" if instrumented else "baseline",
-                  external_mode=mode, stages=stages, core_stages=core_stages, timeline=timeline)
+                  external_mode=mode, placement=placement_name, cpu_sets=placement, stages=stages, core_stages=core_stages, timeline=timeline)
+    assert result["server_metrics"]["status"] == "measured", result["server_metrics"]
+    assert result["server_metrics"]["cpu"]["status"] == "measured", result["server_metrics"]
     if mode is not None:
         report = json.loads((directory / "process" / "profile.json").read_text())
         assert report["status"] == "complete"
@@ -275,52 +407,119 @@ def elf_capabilities(binary):
             "source_line_or_inlining_fidelity": "not established; no source-level attribution"}
 
 
+def memory_value(row, source, name):
+    entry = row["server_metrics"]["last_memory"][source]["value"]
+    return entry[name]["value"] if entry and name in entry and entry[name]["status"] == "measured" else None
+
+
+def metrics(row):
+    return {"rps": row["requests_per_second"], "p99_ns": row["p99_ns"],
+            "server_cpu_ns_per_request": row["server_metrics"]["cpu"]["value"]["cpu_ns_per_request"],
+            "client_cpu_ns_per_request": row["client_cpu"]["cpu_ns_per_request"],
+            "rss_bytes": memory_value(row, "status", "VmRSS"),
+            "pss_bytes": memory_value(row, "rollup", "Pss")}
+
+
+def median_metrics(group):
+    observations = [metrics(row) for row in group]
+    return {key: statistics.median(values) if (values := [entry[key] for entry in observations if entry[key] is not None]) else None
+            for key in observations[0]}
+
+
+def paired_changes(baseline, candidate):
+    old = {row["repetition"]: metrics(row) for row in baseline}
+    new = {row["repetition"]: metrics(row) for row in candidate}
+    if len(old) != len(baseline) or len(new) != len(candidate) or old.keys() != new.keys() or not old:
+        raise ValueError("paired comparison requires unique matching repetitions")
+    keys = old.keys()
+    result = {}
+    for metric in next(iter(old.values())):
+        values = [100 * (new[k][metric] - old[k][metric]) / old[k][metric]
+                  for k in keys if old[k][metric] is not None and old[k][metric] > 0 and new[k][metric] is not None]
+        result[metric] = {"pairs": len(values),
+                          "median_percent": statistics.median(values) if values else None,
+                          "min_percent": min(values) if values else None,
+                          "max_percent": max(values) if values else None}
+    return result
+
+
+def display(value, divisor=1, digits=2):
+    return f"{value / divisor:.{digits}f}" if value is not None else "n/a"
+
+
 def comparison_markdown(report):
     lines = ["# Matched Fang profiling workloads", "",
              f"Revision: {report['revision']}", "",
              "Elapsed spans overlap and are not exclusive CPU. Offered bytes are logical sizes, "
-             "not allocation or resident memory.", "",
-             "| Workload | Arm | Median req/s | Median P99 (ms) |",
-             "| --- | --- | ---: | ---: |"]
-    for workload, arms in report["comparison"].items():
-        for arm, metrics in arms.items():
-            lines.append(f"| {workload} | {arm} | {metrics['rps']:.2f} | {metrics['p99_ns']/1e6:.3f} |")
-    for workload in WORKLOADS:
-        core = [row["core_stages"] for row in report["samples"]
-                if row["workload"] == workload and row["core_stages"]]
-        if not core:
-            continue
-        lines += ["", f"## {workload}: isolated core spans", "",
-                  "Totals over the matched repetitions; mean uses measured spans only.", "",
-                  "| Stage | Calls | Selected | Measured | Missing clock | Mean elapsed (µs) | Offered bytes |",
-                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
-        for name in CORE_NAMES:
-            totals = {key: sum(row[name][key] for row in core)
-                      for key in ("calls", "selected", "measured", "missing_clock", "total_ns", "observed_bytes")}
-            mean = f"{totals['total_ns'] / totals['measured'] / 1000:.3f}" if totals["measured"] else "n/a"
-            lines.append(f"| {name} | {totals['calls']} | {totals['selected']} | {totals['measured']} | "
-                         f"{totals['missing_clock']} | {mean} | {totals['observed_bytes']} |")
-        traces = [row["timeline"] for row in report["samples"]
-                  if row["workload"] == workload and row["timeline"] is not None]
-        if traces:
-            lines += ["", "### Retained timeline distribution", "",
-                      "Nearest-rank percentiles across retained spans, not exclusive CPU. "
-                      "Drops and missing clocks may bias this distribution.", "",
-                      "| Stage | Retained | Correlated | Total (µs) | P50 (µs) | P95 (µs) | P99 (µs) | P99.9 (µs) |",
-                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
-            grouped = {name: [] for name in CORE_NAMES}
-            for trace in traces:
-                for event in trace["events"]:
-                    grouped[event["stage"]].append(event)
+             "not allocation or resident memory. CPU process snapshots border workloads; RSS/PSS are endpoint "
+             "observations, not peak allocator usage. Shared and split CPU placements are not pooled.", ""]
+    for placement, comparison in report["comparison_by_placement"].items():
+        masks = report["placements"][placement]
+        lines += [f"## {placement} CPU placement", "",
+                  f"Server CPUs: {masks['server']}; client CPUs: {masks['client']}.", "",
+                  "| Workload | Arm | Median req/s | P99 (ms) | Server CPU (µs/req) | Client CPU (µs/req) | RSS (MiB) | PSS (MiB) |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for workload, arms in comparison.items():
+            for arm, m in arms.items():
+                values = [display(m["rps"]), display(m["p99_ns"], 1e6, 3),
+                          display(m["server_cpu_ns_per_request"], 1000, 3),
+                          display(m["client_cpu_ns_per_request"], 1000, 3),
+                          display(m["rss_bytes"], 1048576), display(m["pss_bytes"], 1048576)]
+                lines.append(f"| {workload} | {arm} | " + " | ".join(values) + " |")
+        lines += ["", "Paired changes versus the baseline, median percent over matching repetitions:", "",
+                  "| Workload | Arm | RPS | P99 | Server CPU/req | Client CPU/req | RSS | PSS |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for workload, arms in report["paired_by_placement"][placement].items():
+            for arm, m in arms.items():
+                values = [display(m[key]["median_percent"]) for key in
+                          ("rps", "p99_ns", "server_cpu_ns_per_request", "client_cpu_ns_per_request", "rss_bytes", "pss_bytes")]
+                lines.append(f"| {workload} | {arm} | " + " | ".join(values) + " |")
+        for workload in WORKLOADS:
+            rows = [row for row in report["samples"] if row["placement"] == placement and row["workload"] == workload
+                    and row["core_stages"]]
+            if not rows:
+                continue
+            core = [row["core_stages"] for row in rows]
+            lines += ["", f"### {workload}: isolated core spans ({placement})", "",
+                      "Totals over the matched repetitions; mean uses measured spans only.", "",
+                      "| Stage | Calls | Selected | Measured | Missing clock | Mean elapsed (µs) | Offered bytes |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
             for name in CORE_NAMES:
-                distribution = trace_distribution(grouped[name])
-                metrics = [f"{distribution[key] / 1000:.3f}" if distribution[key] is not None else "n/a"
-                           for key in ("total_ns", "p50_ns", "p95_ns", "p99_ns", "p999_ns")]
-                lines.append(f"| {name} | {distribution['count']} | {distribution['correlated_count']} | "
-                             + " | ".join(metrics) + " |")
-            labels = ("recorded", "capacity_dropped", "contended_dropped", "missing_clock")
-            counts = {key: sum(trace["metadata"][key] for trace in traces) for key in labels}
-            lines += ["", "; ".join(f"{key}: {value}" for key, value in counts.items()) + "."]
+                totals = {key: sum(row[name][key] for row in core)
+                          for key in ("calls", "selected", "measured", "missing_clock", "total_ns", "observed_bytes")}
+                mean = f"{totals['total_ns'] / totals['measured'] / 1000:.3f}" if totals["measured"] else "n/a"
+                lines.append(f"| {name} | {totals['calls']} | {totals['selected']} | {totals['measured']} | "
+                             f"{totals['missing_clock']} | {mean} | {totals['observed_bytes']} |")
+            traces = [row["timeline"] for row in rows if row["timeline"] is not None]
+            if traces:
+                lines += ["", "#### Retained timeline distribution", "",
+                          "Nearest-rank percentiles across retained spans, not exclusive CPU. "
+                          "Drops and missing clocks may bias this distribution.", "",
+                          "| Stage | Retained | Correlated | Total (µs) | P50 (µs) | P95 (µs) | P99 (µs) | P99.9 (µs) |",
+                          "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+                grouped = {name: [] for name in CORE_NAMES}
+                for trace in traces:
+                    for event in trace["events"]:
+                        grouped[event["stage"]].append(event)
+                for name in CORE_NAMES:
+                    distribution = trace_distribution(grouped[name])
+                    measures = [display(distribution[key], 1000, 3) for key in
+                                ("total_ns", "p50_ns", "p95_ns", "p99_ns", "p999_ns")]
+                    lines.append(f"| {name} | {distribution['count']} | {distribution['correlated_count']} | "
+                                 + " | ".join(measures) + " |")
+                labels = ("recorded", "capacity_dropped", "contended_dropped", "missing_clock")
+                counts = {key: sum(trace["metadata"][key] for trace in traces) for key in labels}
+                lines += ["", "; ".join(f"{key}: {value}" for key, value in counts.items()) + "."]
+    if report["split_vs_shared"]:
+        lines += ["", "## Split versus shared (paired placement comparison)", "",
+                  "The split placement also reduces CPUs available to each process; differences are not pure contention cost.", "",
+                  "| Workload | Arm | RPS | P99 | Server CPU/req | Client CPU/req | RSS | PSS |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for workload, arms in report["split_vs_shared"].items():
+            for arm, m in arms.items():
+                values = [display(m[key]["median_percent"]) for key in
+                          ("rps", "p99_ns", "server_cpu_ns_per_request", "client_cpu_ns_per_request", "rss_bytes", "pss_bytes")]
+                lines.append(f"| {workload} | {arm} | " + " | ".join(values) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -329,45 +528,77 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--core-binary", type=Path)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--placement", choices=("shared", "split", "both"), default="shared")
     args = parser.parse_args()
-    args.output.mkdir()
     binary = args.binary.resolve()
     core_binary = args.core_binary.resolve() if args.core_binary else None
+    available = sorted(os.sched_getaffinity(0))
+    try:
+        masks = placements(available, args.placement)
+    except ValueError as error:
+        parser.error(str(error))
+    args.output.mkdir()
+    arms = ["baseline", "instrumented", "core_instrumented"] if core_binary else ["baseline", "instrumented"]
     rows = []
+    placement_names = list(masks)
     for workload in WORKLOADS:
         for rep in range(REPS):
-            arms = ["baseline", "instrumented", "core_instrumented"] if core_binary else ["baseline", "instrumented"]
-            # Each arm occupies each position once over three repetitions.
+            # Keep matching repetitions close together and rotate both placement
+            # and arm order instead of running all of one placement first.
+            offset = rep % len(placement_names)
+            placement_order = placement_names[offset:] + placement_names[:offset]
             order = arms[rep % len(arms):] + arms[:rep % len(arms)]
-            for arm in order:
-                core = arm == "core_instrumented"
-                rows.append(one(core_binary if core else binary, workload, arm == "instrumented", None,
-                                args.output / f"{workload}-{rep}-{arm}", core=core))
-        rows.append(one(binary, workload, False, "none", args.output / f"{workload}-external"))
-    for mode in ("stat", "flat"):
-        rows.append(one(binary, "cpu", False, mode, args.output / f"cpu-{mode}"))
+            for placement_name in placement_order:
+                placement = masks[placement_name]
+                for arm in order:
+                    core = arm == "core_instrumented"
+                    row = one(core_binary if core else binary, workload, arm == "instrumented", None,
+                              args.output / f"{placement_name}-{workload}-{rep}-{arm}", placement_name, placement, core=core)
+                    row["repetition"] = rep
+                    rows.append(row)
+        for placement_name, placement in masks.items():
+            rows.append(one(binary, workload, False, "none", args.output / f"{placement_name}-{workload}-external",
+                            placement_name, placement))
+    # Perf arms are separate observer workloads, not a paired benchmark. Keep
+    # their placement explicit and do not mix their counter windows with load.
+    observer_placement = "shared" if "shared" in masks else "split"
+    for mode in ("stat", "flat", "syscalls"):
+        rows.append(one(binary, "cpu", False, mode, args.output / f"{observer_placement}-cpu-{mode}",
+                        observer_placement, masks[observer_placement]))
     try:
         paranoid = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
     except OSError:
         paranoid = None
-    summary = {"schema_version": 2, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-               "toolchain": os.environ.get("RATTLE_COMMIT"), "runner": platform.machine(),
-               "cpu_affinity": sorted(os.sched_getaffinity(0)),
+    summary = {"schema_version": 3, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+               "toolchain": os.environ.get("RATTLE_COMMIT"), "runner": platform.machine(), "kernel": platform.release(),
+               "cpu_model": cpu_model(), "cpu_affinity": available, "placements": masks,
                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                "core_binary_sha256": hashlib.sha256(core_binary.read_bytes()).hexdigest() if core_binary else None,
                "clients": CLIENTS, "requests_per_client": PER_CLIENT,
                "repetitions": REPS, "perf_event_paranoid": paranoid, "elf": elf_capabilities(binary),
-               "samples": rows, "comparison": {}}
-    for workload in WORKLOADS:
-        med = {}
-        for arm in (("baseline", "instrumented", "core_instrumented") if core_binary else ("baseline", "instrumented")):
-            group = [r for r in rows if r["workload"] == workload and r["arm"] == arm and r["external_mode"] is None]
-            med[arm] = {"rps": statistics.median(r["requests_per_second"] for r in group),
-                        "p99_ns": statistics.median(r["p99_ns"] for r in group)}
-        summary["comparison"][workload] = med
+               "samples": rows, "comparison_by_placement": {}, "paired_by_placement": {}, "split_vs_shared": {}}
+    for placement_name in masks:
+        summary["comparison_by_placement"][placement_name] = {}
+        summary["paired_by_placement"][placement_name] = {}
+        for workload in WORKLOADS:
+            groups = {arm: [r for r in rows if r["placement"] == placement_name and r["workload"] == workload
+                           and r["arm"] == arm and r["external_mode"] is None] for arm in arms}
+            summary["comparison_by_placement"][placement_name][workload] = {arm: median_metrics(group)
+                                                                             for arm, group in groups.items()}
+            summary["paired_by_placement"][placement_name][workload] = {arm: paired_changes(groups["baseline"], group)
+                                                                         for arm, group in groups.items() if arm != "baseline"}
+    if "shared" in masks and "split" in masks:
+        for workload in WORKLOADS:
+            summary["split_vs_shared"][workload] = {}
+            for arm in arms:
+                groups = {placement: [row for row in rows if row["placement"] == placement and row["workload"] == workload
+                                      and row["arm"] == arm and row["external_mode"] is None] for placement in ("shared", "split")}
+                summary["split_vs_shared"][workload][arm] = paired_changes(groups["shared"], groups["split"])
+    # Preserve the shared comparison field for existing artifact readers.
+    summary["comparison"] = summary["comparison_by_placement"][observer_placement]
     (args.output / "comparison.json").write_text(json.dumps(summary, indent=2) + "\n")
     (args.output / "comparison.md").write_text(comparison_markdown(summary))
-    print(json.dumps({"comparison": summary["comparison"], "elf": summary["elf"],
+    print(json.dumps({"comparison_by_placement": summary["comparison_by_placement"], "elf": summary["elf"],
                       "perf_event_paranoid": paranoid}, indent=2))
 
 

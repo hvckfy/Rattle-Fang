@@ -40,6 +40,14 @@ INJECTIONS = {
         ("fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {", "READINESS", "0"),
         ("pub(super) fn receive(stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {",
          "SOCKET_RECEIVE", "0"),
+        ("        let answer = linux::epoll_ctl_add(self.events.as_raw_fd() as u32, CONTROL_ADD, fd as u32, Some(&event));",
+         "EPOLL_CTL_ADD", "0"),
+        ("        let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));",
+         "EPOLL_CTL_MOD", "0"),
+        ("        checked(linux::epoll_ctl_del(self.events.as_raw_fd() as u32, CONTROL_DELETE, fd as u32)).map(|_| ())",
+         "EPOLL_CTL_DEL", "0"),
+        ("fn peek(stream: &TcpStream) -> io::Result<usize> {", "SOCKET_PEEK", "1"),
+        ("pub(super) fn send(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {", "SOCKET_SEND", "bytes.len()"),
     ],
     "src/server.rt": [
         ("        let accepted = accept();", "ACCEPT_CALL", "0"),
@@ -65,6 +73,22 @@ INJECTIONS = {
 
 # A scope around the parsed-buffer loop, not around every parsed byte.
 SPECIAL = {
+    "EPOLL_CTL_ADD": (
+        "        let answer = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EPOLL_CTL_ADD, 0);\n"
+        "            linux::epoll_ctl_add(self.events.as_raw_fd() as u32, CONTROL_ADD, fd as u32, Some(&event))\n"
+        "        };"
+    ),
+    "EPOLL_CTL_MOD": (
+        "        let answer = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EPOLL_CTL_MOD, 0);\n"
+        "            linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event))\n"
+        "        };"
+    ),
+    "EPOLL_CTL_DEL": (
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::EPOLL_CTL_DEL, 0);\n"
+        "        checked(linux::epoll_ctl_del(self.events.as_raw_fd() as u32, CONTROL_DELETE, fd as u32)).map(|_| ())"
+    ),
     "ACCEPT_CALL": (
         "        let accepted = {\n"
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
@@ -139,6 +163,17 @@ def trace_config(sample_rate, capacity):
         raise ValueError("trace rate and capacity must be in 1..65536")
 
 
+def replace_mod_calls(text, original, replacement):
+    # The reviewed lasting-registration variant adds exactly one additional MOD
+    # callsite. Unexpected wrappers/anchors fail preparation instead of silently
+    # creating incomplete call counters.
+    lasting = "fn arm_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {" in text
+    expected = 3 if lasting else 2
+    if text.count(original) != expected:
+        raise ValueError(f"expected {expected} exact epoll MOD callsites")
+    return text.replace(original, replacement)
+
+
 def readiness_anchor(text, original):
     # The lasting-registration implementation changes only the return type.
     legacy = "fn next(&self, timeout_ms: u32) -> io::Result<Option<u64>> {"
@@ -167,7 +202,7 @@ def transform(root, sample_rate=16, capacity=16384):
                           ("src/readiness.rt", "src/pool.rt", "src/body_budget.rt") or stage in
                           ("ROUTE_LOOKUP", "DISPATCH", "SOCKET_FILL") else "    ")
                 replacement = anchor + f"\n{indent}let _profile = crate::profile_meter::span(&crate::profile_meter::{stage}, {size});"
-            text = replace_once(text, anchor, replacement)
+            text = replace_mod_calls(text, anchor, replacement) if stage == "EPOLL_CTL_MOD" else replace_once(text, anchor, replacement)
             stages.append(stage)
         if path == "src/routing.rt":
             for old, new in HANDLERS.items():
