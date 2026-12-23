@@ -67,7 +67,7 @@ class GitHub:
     def __init__(self, token):
         require(bool(token), "read-only GitHub token unavailable")
         self.token = token
-        self.opener = urllib.request.build_opener(NoRedirect())
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
     def get(self, path, query=None):
         require(path.startswith(ROOT + "/") or path == ROOT, "unexpected API path")

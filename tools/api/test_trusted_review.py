@@ -1,5 +1,7 @@
 import copy
+import os
 import unittest
+from unittest.mock import patch
 
 import trusted_review as review
 
@@ -142,6 +144,12 @@ class TrustedReviewTests(unittest.TestCase):
         api.event["workflow_run"]["head_branch"] = api.run["head_branch"]
         with self.assertRaises(review.ReviewError):
             api.resolve()
+
+    def test_ambient_proxy_is_disabled(self):
+        with patch.dict(os.environ, {"https_proxy": "http://user:password@proxy.invalid:8080"}):
+            api = review.GitHub("fixture-read-token")
+        self.assertFalse(any(isinstance(handler, review.urllib.request.ProxyHandler) and handler.proxies
+                             for handler in api.opener.handlers))
 
     def test_redirect_is_never_followed(self):
         with self.assertRaises(review.ReviewError):
