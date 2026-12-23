@@ -1,0 +1,47 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, Request, RequestValues, Response, Server, ServerConfig};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+const BODY: usize = 4194304;
+/// Room for two complete bodies.
+const BUDGET: usize = 2 * BODY;
+
+fn size(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::text(&request.body().len().to_string())
+}
+
+/// Serve until stdin closes. The argument `budget` turns the budget on.
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.post(b"/upload", size)?;
+    app.get(b"/ready", |_: &Request, _: &mut RequestValues| Response::text("ready"))?;
+    let router = app.into_router()?;
+    let patience = Duration::from_secs(60);
+    let mut config = ServerConfig { request_body_limit: BODY, idle_timeout: patience, read_timeout: patience,
+        ..ServerConfig::default() };
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    if let Some(option) = args.next_bytes() {
+        if option != b"budget" { return Err(io::ErrorKind::InvalidInput.into()); }
+        config.request_body_budget = Some(BUDGET);
+    }
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop,
+            ConcurrentConfig { workers: 16, queue_capacity: 64, drain_timeout: Duration::ZERO });
+        control.join().unwrap()?;
+        served
+    })
+}

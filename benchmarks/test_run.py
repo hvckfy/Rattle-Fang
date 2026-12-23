@@ -6,11 +6,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
-from run import (SERVER_TIMEOUT, accept_cases, accept_measurement_covered, accept_overhead, accept_samples_passed,
-                 accept_trace, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
-                 diagnostic_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main,
+from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
+                 diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
                  observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
-                 trace_overhead, unavailable, verify_backlog)
+                 memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
+                 verify_backlog, waiting_cases, waiting_async_cases)
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -142,6 +142,18 @@ class DiagnosticTests(unittest.TestCase):
                                 {"fang": binary, "client": binary}, output, {}, diagnostic)
                 return report, server
 
+    def test_only_the_128_arm_overrides_the_default_backlog(self):
+        for requested, options in ((128, ["--backlog=128"]), (4096, [])):
+            with self.subTest(requested=requested):
+                diagnostic = {"variant": "backlog", "requested_backlog": requested, "requests": 4096}
+                with patch("run.subprocess.Popen", side_effect=OSError("not started")) as popen, \
+                        tempfile.TemporaryDirectory() as temp:
+                    binary = Path(temp) / "fang"
+                    binary.write_bytes(b"x")
+                    sample("fang", "json", 1, "new-tcp", 1, {"fang": binary, "client": binary}, Path(temp), {},
+                           diagnostic)
+                self.assertEqual(popen.call_args.args[0], [binary, *options])
+
     def test_sample_backlog_shutdown_paths_and_schema_gate(self):
         backlog = {"variant": "backlog-128-4096-0ms", "requested_backlog": 128, "requests": 4096}
         for waits, status, exit_code, shutdown, reason in (
@@ -222,188 +234,6 @@ class DiagnosticTests(unittest.TestCase):
         server.kill.assert_not_called()
 
 
-class AcceptTests(unittest.TestCase):
-    def test_pairs_and_process_logs(self):
-        cases = list(accept_cases())
-        self.assertEqual(len(cases), 24)
-        pairs, logs, first_arms = set(), set(), {}
-        for first, second in zip(cases[::2], cases[1::2], strict=True):
-            arm, payload, clients, mode, rep, d = first
-            self.assertEqual(first[1:5], second[1:5])
-            self.assertEqual({arm, second[0]}, {"stock", "probe"})
-            self.assertEqual(d["order"], 1)
-            self.assertEqual(second[-1], dict(d, order=2))
-            pairs.add(d["pair"])
-            first_arms.setdefault((payload, clients, mode, d["variant"]), set()).add(arm)
-            for name in (arm, second[0]):
-                logs.add(f"{d['variant']}-{payload}-{mode}-{clients}-{rep}-{name}")
-        self.assertEqual(len(pairs), 12)
-        self.assertEqual(len(logs), 24)
-        self.assertTrue(all(arms == {"stock", "probe"} for arms in first_arms.values()))
-
-    def test_trace_caps_windows_and_missing(self):
-        with tempfile.TemporaryDirectory() as temp, patch("run.TRACE_CAPS", (3, 1)):
-            path = Path(temp) / "server.stdout.log"
-            prefix = ("READY 42\nFANG_EVENT 2 0 2 accepted 4 0 1 -1\nFANG_EVENT 2 0 10 accepted 4 0 2 -1\n"
-                      "FANG_EVENT 2 0 25 accepted 4 0 3 -1\n")
-            suffix = "FANG_END 1 0 3 3 2 0\nFANG_EVENT 2 1 -1 dequeue 5 0 3 -1\nFANG_END 1 1 1 1 0 1\n"
-            path.write_text(prefix + suffix)
-            trace = accept_trace(path, [5, 28], [dict(start_ns=12, end_ns=20, recv_q=1)])["value"]
-            self.assertEqual((trace["overflow"], trace["missing_clock"]), (2, 1))
-            self.assertEqual(trace["measurement_events"], {"accepted": 2})
-            self.assertEqual(trace["measurement_coverage"]["value"],
-                             dict(timestamped_events=2, accepted_events=2))
-            stats = trace["measurement_intervals_ns"]
-            self.assertEqual(stats["accept_gap_with_positive_queue_observation"]["value"]["maximum"], 15)
-            self.assertIsNone(stats["dequeue_to_exchange"]["value"])
-            for bad in (prefix, prefix + "FANG_EVENT 2 0 26 accepted 4 0 4 -1\n" + suffix,
-                        prefix + suffix.replace("-1 dequeue", "-1 accepted"),
-                        prefix + suffix.replace("1 1 0 1\n", "1 1 0 0\n"),
-                        prefix.replace("2 0 10", "2 0 1") + suffix,
-                        prefix.replace("0 3 -1", "0 2 -1") + suffix,
-                        prefix + suffix.replace("3 3 2 0\n", "3 3 2 0 0\n"),
-                        prefix + suffix.replace("FANG_END 1 1", "FANG_END 2 1")):
-                path.write_text(bad)
-                self.assertIsNone(accept_trace(path, [5, 28])["value"])
-
-    def test_trace_requires_accept_in_host_clock_window(self):
-        start = 80_000_000_000_000
-        with tempfile.TemporaryDirectory() as temp, patch("run.TRACE_CAPS", (2,)):
-            path = Path(temp) / "trace"
-            for timestamp in (start + 10, 10):
-                path.write_text(f"FANG_EVENT 2 0 {timestamp} accepted 4 0 1 -1\n"
-                                f"FANG_EVENT 2 0 {start + 20} would_block -1 0 0 -1\nFANG_END 1 0 2 2 0 0\n")
-                trace = accept_trace(path, [start, start + 30])
-                if timestamp < start:
-                    self.assertEqual(trace["value"]["measurement_events"], {"would_block": 1})
-                    self.assertEqual(trace["value"]["measurement_coverage"]["reason"],
-                                     "no timestamped accepted event in measurement window")
-                    self.assertFalse(accept_measurement_covered(trace))
-                else:
-                    self.assertEqual(trace["value"]["measurement_events"], {"accepted": 1, "would_block": 1})
-                    self.assertTrue(accept_measurement_covered(trace))
-
-    def test_empty_measurement_coverage_preserves_recorder_health(self):
-        start = 80_000_000_000_000
-        with tempfile.TemporaryDirectory() as temp, patch("run.TRACE_CAPS", (1,)):
-            path = Path(temp) / "trace"
-            path.write_text(f"FANG_EVENT 2 0 {start - 10} accepted 4 0 1 -1\n"
-                            "FANG_END 1 0 1 1 0 0\n")
-            trace = accept_trace(path, [start, start + 100])
-        self.assertEqual(trace["status"], "measured")
-        self.assertEqual(trace["value"]["measurement_events"], {})
-        self.assertEqual(trace["value"]["overflow"], 0)
-        coverage = trace["value"]["measurement_coverage"]
-        self.assertEqual(coverage["status"], "unavailable")
-        self.assertEqual(coverage["reason"], "no timestamped events in measurement window")
-        self.assertFalse(accept_measurement_covered(trace))
-        probe = dict(status="passed", framework="probe", server_trace=trace)
-        stock = dict(status="passed", framework="stock")
-        self.assertFalse(accept_samples_passed([stock, probe]))
-        self.assertTrue(accept_samples_passed([stock]))
-
-    def test_admission_outcome_survives_phase_cutoff(self):
-        prefix = "FANG_EVENT 2 0 5 accepted 4 0 1 -1\n"
-        for kind, fd, seq, errno in (("normal_stop", -1, 0, -1), ("accepted_stop", 4, 1, -1),
-                                     ("accept_fatal", -1, 0, 24), ("wait_fatal", -1, 0, 9),
-                                     ("accepted_time_failure", 4, 2, -1)):
-            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp, patch("run.TRACE_CAPS", (3,)):
-                path = Path(temp) / "trace"
-                path.write_text(prefix + f"FANG_EVENT 2 0 30 {kind} {fd} 0 {seq} {errno}\n"
-                                + "FANG_END 1 0 3 2 0 0\n")
-                trace = accept_trace(path, [5, 10])["value"]
-                self.assertNotIn(kind, trace["measurement_events"])
-                self.assertEqual(trace["admission_outcome"]["value"], dict(
-                    kind=kind, accept_id=seq or None, monotonic_ns=30, errno=None if errno == -1 else errno))
-
-    def test_clock_failure_does_not_close_an_accept_gap(self):
-        with tempfile.TemporaryDirectory() as temp, patch("run.TRACE_CAPS", (3,)):
-            path = Path(temp) / "trace"
-            path.write_text(
-                "FANG_EVENT 2 0 5 accepted 4 0 1 -1\n"
-                "FANG_EVENT 2 0 7 accepted_time_failure 5 0 2 -1\n"
-                "FANG_END 1 0 3 2 0 0\n"
-            )
-            trace = accept_trace(path, [1, 10])["value"]
-        self.assertEqual(trace["measurement_events"]["accepted"], 1)
-        self.assertEqual(trace["measurement_events"]["accepted_time_failure"], 1)
-        self.assertIsNone(trace["measurement_intervals_ns"]["consecutive_accept_gap"]["value"])
-
-    def test_empty_probe_coverage_fails_and_publishes_the_matrix(self):
-        pair = "empty-coverage"
-        cases = [
-            ("stock", "json", 64, "new-tcp", 1, dict(pair=pair, requests=4096)),
-            ("probe", "json", 64, "new-tcp", 1, dict(pair=pair, requests=4096)),
-        ]
-        empty_trace = observed(dict(
-            lanes=[dict(lane=0, retained=1, overflow=0, missing_clock=0)],
-            overflow=0,
-            measurement_events={},
-            measurement_coverage=unavailable("no timestamped events in measurement window"),
-        ))
-        rows = [
-            dict(framework="stock", status="passed", diagnostic=cases[0][-1],
-                 measurement=dict(elapsed_seconds=2.0)),
-            dict(framework="probe", status="passed", diagnostic=cases[1][-1],
-                 measurement=dict(elapsed_seconds=2.1), server_trace=empty_trace),
-        ]
-        with tempfile.TemporaryDirectory() as temp, \
-                patch.object(sys, "argv", ["run.py", "--matrix", "accept", "--bin-dir", temp, "--output", temp]), \
-                patch("run.os.sched_getaffinity", return_value={0}), \
-                patch("run.metadata", return_value={}), \
-                patch("run.binary_identity", return_value={}), \
-                patch("run.calibrate_send_q", return_value={"status": "passed"}), \
-                patch("run.accept_cases", return_value=iter(cases)), \
-                patch("run.sample", side_effect=rows):
-            status = main()
-            report = json.loads((Path(temp) / "accept-results.json").read_text())
-
-        self.assertEqual(status, 1)
-        self.assertEqual(report["status"], "failed")
-        probe = report["samples"][1]
-        self.assertEqual(probe["server_trace"]["value"]["measurement_events"], {})
-        self.assertEqual(probe["server_trace"]["value"]["overflow"], 0)
-        self.assertEqual(probe["server_trace"]["value"]["measurement_coverage"]["reason"],
-                         "no timestamped events in measurement window")
-
-    def test_queue_handoff_uses_id_not_recycled_descriptor(self):
-        with tempfile.TemporaryDirectory() as temp, patch("run.TRACE_CAPS", (4, 1, 1)):
-            path = Path(temp) / "trace"
-            path.write_text("FANG_EVENT 2 0 3 accepted 9 0 1 -1\nFANG_EVENT 2 0 4 enqueued 9 1 1 -1\n"
-                            "FANG_EVENT 2 0 30 accepted 9 0 2 -1\nFANG_EVENT 2 0 36 enqueued 9 1 2 -1\n"
-                            "FANG_END 1 0 4 4 0 0\nFANG_EVENT 2 1 50 dequeue 9 0 2 -1\nFANG_END 1 1 1 1 0 0\n"
-                            "FANG_EVENT 2 2 12 dequeue 9 0 1 -1\nFANG_END 1 2 1 1 0 0\n")
-            stats = accept_trace(path, [1, 50])["value"]["measurement_intervals_ns"]
-            self.assertEqual(stats["enqueue_to_dequeue"]["value"], dict(count=2, p50=8, p99=14, maximum=14))
-            stats = accept_trace(path, [12, 30])["value"]["measurement_intervals_ns"]
-            self.assertIsNone(stats["enqueue_to_dequeue"]["value"])
-
-    def test_failed_or_absent_pair_is_not_overhead(self):
-        stock = dict(framework="stock", diagnostic={"pair": "x"}, status="passed",
-                     measurement={"elapsed_seconds": 2})
-        probe = dict(stock, framework="probe", status="failed", measurement={"elapsed_seconds": 1})
-        self.assertIsNone(accept_overhead([stock])["x"]["value"])
-        self.assertIsNone(accept_overhead([stock, probe])["x"]["value"])
-        probe["status"] = "passed"
-        self.assertEqual(accept_overhead([probe, stock])["x"]["value"]["elapsed_delta_percent"], -50)
-
-    def test_missing_trace_preserves_server_failure_and_identity(self):
-        with tempfile.TemporaryDirectory() as temp, patch("run.subprocess.Popen") as popen, \
-                patch("run.await_port", side_effect=RuntimeError("server exited before readiness")):
-            root = Path(temp)
-            executable = root / "probe"
-            executable.touch()
-            popen.return_value.pid = 42
-            popen.return_value.wait.return_value = 7
-            row = sample("probe", "json", 64, "new-tcp", 1, {"probe": executable}, root, {},
-                         {"variant": "test", "pair": "matched", "order": 2})
-            self.assertEqual((row["pid"], row["server_exit_code"], row["status"]), (42, 7, "failed"))
-            self.assertIn("before readiness", row["reason"])
-            self.assertIsNone(row["server_trace"]["value"])
-            self.assertIsNone(row["measurement"])
-            self.assertEqual(row["phase_windows_monotonic_ns"], {})
-
-
 def latency_row(arm, repetition, rps=1000.0, p99=1.0, status="passed", clients=16, cpu_ticks=50):
     failed = status != "passed"
     return dict(
@@ -417,6 +247,292 @@ def latency_row(arm, repetition, rps=1000.0, p99=1.0, status="passed", clients=1
             server_cpu_window=dict(delta_ticks=cpu_ticks, ticks_per_second=100),
             server_context_switches=dict(before=observed(500), after=observed(2500)),
             client_cpu=dict(seconds=0.25)))
+
+
+class WaitingTests(unittest.TestCase):
+    def test_memory_matrix_rotates_worker_counts(self):
+        cases = list(memory_cases())
+        self.assertEqual(len(cases), 75)
+        positions = {}
+        for start in range(0, 75, 5):
+            block = cases[start:start + 5]
+            self.assertEqual({case[5]["workers"] for case in block}, {64, 256, 512, 768, 1024})
+            self.assertEqual(len({(case[2], case[4], case[5]["wait_ms"]) for case in block}), 1)
+            for position, case in enumerate(block):
+                self.assertTrue(case[5]["memory_profile"])
+                positions.setdefault((case[2], case[5]["wait_ms"], case[5]["workers"]), []).append(position)
+        self.assertEqual(len(positions), 15)
+        self.assertTrue(all(sorted(seen) == list(range(5)) for seen in positions.values()))
+
+    def test_memory_snapshot_reports_bytes_and_thread_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "42").mkdir()
+            (root / "42/status").write_text("VmRSS:\t128 kB\nVmSize:\t1024 kB\nThreads:\t66\n")
+            (root / "42/smaps_rollup").write_text("Rss: 128 kB\nPrivate_Dirty: 64 kB\n")
+            (root / "42/smaps").write_text("example mapping\n")
+            result = process_memory(42, root, "ready", keep_maps=True, proc=root)
+            self.assertEqual(result["status"]["value"], dict(VmRSS=131072, VmSize=1048576, Threads=66))
+            self.assertEqual(result["smaps_rollup"]["value"]["Private_Dirty"], 65536)
+            self.assertEqual((root / "ready.smaps").read_text(), "example mapping\n")
+            self.assertEqual(process_memory(43, root, "missing", proc=root)["status"]["status"], "unavailable")
+
+    def test_stack_mapping_attribution_deduplicates_and_reports_coverage(self):
+        maps = (
+            "1000-3000 rw-p 00000000 00:00 0\nRss: 8 kB\nPss: 6 kB\nPrivate_Dirty: 4 kB\n"
+            "4000-8000 rw-p 00000000 00:00 0 [stack]\nRss: 4 kB\nPss: 4 kB\nPrivate_Dirty: 4 kB\n"
+            "9000-a000 rw-p 00000000 08:02 2 /file\nRss: 4 kB\n"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tasks = root / "42/task"
+            for tid, line in enumerate(("0 0x0 0x0 0x0 0x0 0x0 0x0 0x2000 0x10",
+                                        "-1 0x2100 0x10", "-1 0x7000 0x10",
+                                        "running", "-1 0x9500 0x10", "bad record", None)):
+                task = tasks / str(tid)
+                task.mkdir(parents=True)
+                if line is not None:
+                    (task / "syscall").write_text(line)
+            result = stack_mapping_residency(42, maps, root)
+            self.assertEqual(result["status"], "measured")
+            value = result["value"]
+            self.assertEqual(value["coverage"], dict(threads=7, sampled=7, matched=3, running=1,
+                                                     inaccessible=1, malformed=1, outside_candidate=1, capped=0))
+            self.assertEqual(value["unique_mappings"], 2)
+            self.assertEqual(value["size_bytes"], 24576)
+            self.assertEqual(value["rss_bytes"], 12288)
+            self.assertEqual(value["pss_bytes"], 10240)
+            self.assertEqual(value["private_dirty_bytes"], 8192)
+            empty = stack_mapping_residency(42, "1000-3000 r--p 00000000 00:00 0", root)
+            self.assertEqual(empty["status"], "unavailable")
+            self.assertEqual(empty["coverage"]["matched"], 0)
+
+    def test_sse_matrix_rotates_all_four_arms(self):
+        cases = list(sse_cases())
+        self.assertEqual(len(cases), 16)
+        for start in range(0, 16, 4):
+            block = cases[start:start + 4]
+            self.assertEqual({case[:2] for case in block}, {('fang', 64), ('fang', 256), ('fang', 1024), ('gin', None)})
+            self.assertEqual(len({case[2] for case in block}), 1)
+        for arm in {case[:2] for case in cases}:
+            self.assertEqual(sorted(i % 4 for i, case in enumerate(cases) if case[:2] == arm), [0, 1, 2, 3])
+
+    def test_waiting_matrix_covers_worker_counts_delays_and_rotates(self):
+        cases = list(waiting_cases())
+        self.assertEqual(len(cases), 400)
+        positions = {}
+        for start in range(0, len(cases), 4):
+            block = cases[start:start + 4]
+            self.assertEqual(len({(case[1:5], case[5]["wait_ms"], case[5]["requests"])
+                                  for case in block}), 1)
+            arms = {(case[0], case[5].get("workers")) for case in block}
+            self.assertEqual(arms, {("fang", 64), ("fang", 256), ("fang", 1024), ("gin", None)})
+            for position, (framework, workload, clients, mode, _, options) in enumerate(block):
+                self.assertEqual(options["requests"] % clients, 0)
+                self.assertFalse(options["trace"])
+                key = (framework, options.get("workers"), workload, mode, clients, options["wait_ms"])
+                positions.setdefault(key, []).append(position)
+        self.assertEqual(len(positions), 100)
+        self.assertTrue(all(sorted(seen) == [0, 1, 2, 3] for seen in positions.values()))
+        self.assertEqual({(case[5]["wait_ms"], case[2]) for case in cases if case[5]["wait_ms"]},
+                         {(delay, clients) for delay in (1, 20, 100) for clients in (64, 256, 1024)})
+
+    def test_adaptive_matrix_rotates_arms_and_preserves_burst_load(self):
+        cases = list(adaptive_cases())
+        self.assertEqual(len(cases), 36)
+        self.assertEqual(len({(row[1:5], row[-1]["variant"]) for row in cases}), len(cases))
+        order = ["fixed-64", "fixed-1024", "adaptive"]
+        for start in range(0, len(cases), 3):
+            group = cases[start:start + 3]
+            first = group[0][4] - 1
+            self.assertEqual([row[-1]["arm"] for row in group], order[first:] + order[:first])
+            self.assertEqual(len({(row[1:5], row[-1]["requests"], row[-1]["wait_ms"]) for row in group}), 1)
+            self.assertTrue(all(row[-1]["adaptive_profile"] for row in group))
+        self.assertEqual(server_command("fang", {"adaptive": True, "wait_ms": 20}),
+                         ["fang", "--adaptive", "--wait-ms=20"])
+
+    def test_async_waiting_arms_and_equal_request_counts(self):
+        cases = list(waiting_async_cases())
+        self.assertEqual(len(cases), 300)
+        order = [("fang", 64, False), ("fang", 256, False), ("fang", 1024, False), ("gin", None, False), ("axum", None, False), ("fang", 64, True)]
+        for i in range(0, len(cases), 6):
+            group = cases[i:i + 6]
+            rep = group[0][4]
+            first = (rep - 1) % len(order)
+            self.assertEqual([(row[0], row[-1].get("workers"), row[-1].get("deferred", False)) for row in group], order[first:] + order[:first])
+            self.assertEqual(len({(row[1:5], row[-1]["wait_ms"], row[-1]["requests"]) for row in group}), 1)
+            self.assertEqual(group[0][-1]["requests"], 16384)
+            self.assertTrue(all(row[-1]["extended_tail"] for row in group))
+            self.assertTrue(all(row[-1].get("mixed", False) == (row[1] == "mixed") for row in group))
+
+    def test_keratine_matrix_matches_backlog_workers_and_rotates(self):
+        cases = list(keratine_cases())
+        self.assertEqual(len(cases), 96)
+        for start in range(0, len(cases), 2):
+            a, b = cases[start:start + 2]
+            self.assertEqual(a[1:], b[1:])
+            self.assertEqual((a[0], b[0]), ("fang", "keratine") if a[4] % 2 else ("keratine", "fang"))
+            self.assertEqual(a[-1]["workers"], 64)
+            self.assertEqual(a[-1]["requested_backlog"], 128)
+            self.assertFalse(a[-1]["sampling"])
+            self.assertEqual(a[-1]["requests"], min(16384, a[2] * 4096))
+            self.assertLessEqual(a[-1]["requests"] // a[2], 4096)
+
+    def test_waiting_server_options_do_not_change_stock_command(self):
+        self.assertEqual(server_command("server", None), ["server"])
+        self.assertEqual(server_command("server", {"requested_backlog": 128}), ["server", "--backlog=128"])
+        self.assertEqual(server_command("fang", {"wait_ms": 20, "workers": 256}),
+                         ["fang", "--workers=256", "--wait-ms=20"])
+        self.assertEqual(server_command("gin", {"wait_ms": 20}), ["gin", "--wait-ms=20"])
+        self.assertEqual(server_command("fang", {"wait_ms": 20, "workers": 64, "deferred": True}),
+                         ["fang", "--workers=64", "--deferred", "--wait-ms=20"])
+        self.assertEqual(server_command("axum", {"wait_ms": 20, "mixed": True}), ["axum", "--wait-ms=20", "--mixed"])
+
+
+class FangOnlyTests(unittest.TestCase):
+    def test_workflow_uses_one_revision_source_for_selection_build_and_runner(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/benchmarks.yml").read_text()
+        source = [line.strip() for line in workflow.splitlines()
+                  if line.strip().startswith("BENCHMARK_REVISIONS:")]
+        self.assertEqual(len(source), 1)
+        self.assertIn("inputs.revisions", source[0])
+        self.assertIn("needs.changes.outputs.regression", source[0])
+        self.assertIn("needs.changes.outputs.fang_regression", source[0])
+        self.assertIn("github.event.pull_request.base.sha", source[0])
+        self.assertNotIn("\n          REVISIONS:", workflow)
+        for step in ("Validate Fang-only revision selection before building",
+                     "Build the same proof-enabled O3 target from every compared commit",
+                     "Run alternating loopback samples"):
+            body = workflow.split(f"- name: {step}\n", 1)[1].split("\n      - ", 1)[0]
+            self.assertIn('read -ra revisions <<< "$BENCHMARK_REVISIONS"', body)
+        runner = workflow.split("- name: Run alternating loopback samples\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn('arguments+=(--revision "$revision")', runner)
+
+    def test_revision_validation_and_rotated_matrix_sizes(self):
+        head, first, second = "a" * 40, "b" * 40, "c" * 40
+        self.assertEqual(fang_only_arms([], head), ("fang",))
+        arms = fang_only_arms([first, second], head)
+        self.assertEqual(arms, ("fang", first, second))
+        for bad in ([head], [first, first], ["gin"], ["../other"], ["A" * 40], ["a" * 39],
+                    [str(n) * 40 for n in range(6)]):
+            with self.assertRaises(ValueError):
+                fang_only_arms(bad, head)
+        for matrix, levels, requests, repetitions in (
+            ("fang-routine", (1, 16), 4096, 3),
+            ("fang-extended", (1, 16, 64, 256, 1024), 4096, 3),
+            ("fang-latency", (16, 64, 256, 1024), 65536, 6),
+        ):
+            cases = list(fang_only_cases(matrix, arms))
+            self.assertEqual(len(cases), 4 * len(levels) * repetitions * len(arms))
+            self.assertEqual({row[2] for row in cases}, set(levels))
+            self.assertEqual({row[4] for row in cases}, set(range(1, repetitions + 1)))
+            for start in range(0, len(cases), len(arms)):
+                group = cases[start:start + len(arms)]
+                first_position = (group[0][4] - 1) % len(arms)
+                self.assertEqual(tuple(row[0] for row in group), arms[first_position:] + arms[:first_position])
+                self.assertEqual(len({row[1:5] for row in group}), 1)
+                self.assertTrue(all(row[-1]["requests"] == requests and row[-1]["variant"] == matrix
+                                    and row[-1]["requests"] % row[2] == 0 for row in group))
+        self.assertEqual(len(list(fang_only_cases("fang-routine", ("fang",)))), 16)
+
+    def test_main_single_and_paired_only_select_fang_and_client(self):
+        head, ref = "a" * 40, "b" * 40
+        for revisions in ([], [ref]):
+            with self.subTest(revisions=revisions):
+                seen = []
+
+                def fake_sample(framework, workload, clients, mode, repetition, binaries, output, env, diagnostic, calibration):
+                    self.assertEqual(set(binaries), {"fang", "client", *revisions})
+                    self.assertTrue(diagnostic["extended_tail"] and diagnostic["fang_only"])
+                    self.assertEqual(diagnostic["requested_backlog"], 4096)
+                    seen.append(framework)
+                    row = dict(latency_row(framework, repetition, rps=1100 if framework == "fang" else 1000,
+                                           clients=clients), workload=workload, mode=mode, diagnostic=diagnostic)
+                    row["measurement"]["latency_ms"]["p99.9"] = 2.0
+                    row["memory_after"] = {"smaps_rollup": observed({"Pss": 3 * 2**20})}
+                    return row
+
+                with tempfile.TemporaryDirectory() as temp, \
+                        patch("run.subprocess.check_output", return_value=head + "\n"), \
+                        patch("run.metadata", return_value={"fang_commit": head, "cpu_model": "test"}), \
+                        patch("run.binary_identity", return_value={}), \
+                        patch("run.calibrate_send_q", return_value={"status": "passed"}), \
+                        patch("run.sample", side_effect=fake_sample), \
+                        patch.object(sys, "argv", ["run.py", "--matrix", "fang-routine",
+                                                   *[arg for revision in revisions for arg in ("--revision", revision)],
+                                                   "--bin-dir", temp, "--output", temp]):
+                    self.assertEqual(main(), 0)
+                    result = json.loads((Path(temp) / "fang-routine-results.json").read_text())
+                    text = (Path(temp) / "summary.md").read_text()
+                self.assertEqual(result["status"], "passed")
+                self.assertEqual(set(seen), {"fang", *revisions})
+                self.assertEqual(len(seen), 16 * (1 + len(revisions)))
+                self.assertEqual(result["reference"], ref if revisions else None)
+                self.assertEqual(result["metadata"]["revision_by_arm"], {"fang": head, **{r: r for r in revisions}})
+                self.assertIn("Fang-only routine benchmark", text)
+                self.assertIn("samples of 4,096 requests", text)
+                self.assertIn("P99.9 ms", text)
+                self.assertIn("PSS after MiB", text)
+                self.assertTrue(all(row["values"]["p99.9_ms"]["median"] == 2.0 and
+                                    row["values"]["server_pss_after_mib"]["median"] == 3.0
+                                    for row in result["comparisons"]))
+                self.assertNotIn("| gin |", text)
+                self.assertNotIn("| axum |", text)
+                self.assertNotIn("| keratine |", text)
+                if revisions:
+                    self.assertIn("Percent change relative to", text)
+                    compared = [row for row in result["comparisons"] if row["framework"] == "fang"]
+                    self.assertTrue(all(abs(row["change_percent"]["requests_per_second"]["median"] - 10) < 1e-8
+                                        for row in compared))
+                else:
+                    self.assertNotIn("Percent change relative to", text)
+                    self.assertTrue(all(row["change_percent"] is None for row in result["comparisons"]))
+
+    def test_fang_only_backlog_is_checked_before_measurement_without_sampling(self):
+        diagnostic = next(fang_only_cases("fang-routine", ("fang",)))[-1]
+        for backlog in (4096, 128):
+            with self.subTest(backlog=backlog), tempfile.TemporaryDirectory() as temp:
+                output = Path(temp)
+                binary = output / "fang"
+                binary.write_bytes(b"x")
+                listener = {"identity": observed({"send_q": backlog}),
+                            "sysctls": {"net/core/somaxconn": observed(4096)}}
+                with patch("run.subprocess.Popen") as popen, \
+                        patch("run.await_port", return_value=4096), \
+                        patch("run.request_phase", return_value=({"status": "passed"}, None)) as phase, \
+                        patch("run.peak_rss", return_value=observed(4)), \
+                        patch("run.listener_context", return_value=listener), \
+                        patch("run.process_memory", return_value={"smaps_rollup": observed({"Pss": 3})}):
+                    popen.return_value.wait.return_value = 0
+                    row = sample("fang", "json", 1, "new-tcp", 1,
+                                 {"fang": binary, "client": binary}, output, {}, diagnostic, {})
+                self.assertEqual(row["fang_only_listener"], listener)
+                if backlog == 4096:
+                    self.assertEqual(row["status"], "passed")
+                    self.assertEqual(phase.call_count, 3)
+                    self.assertIsNone(phase.call_args.args[-1])  # no ss sampling during timing
+                    self.assertIn("memory_after", row)
+                else:
+                    self.assertEqual(row["status"], "failed")
+                    self.assertEqual(phase.call_count, 2)
+                    self.assertIn("Send-Q differs", row["reason"])
+
+    def test_fang_only_metadata_never_queries_foreign_binaries_or_rustc(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("run.subprocess.run") as run, \
+                patch("run.subprocess.check_output", return_value="test\n") as output, \
+                patch("run.platform.uname") as uname, \
+                patch.dict("run.os.environ", {"RATTLE_COMMIT": "test"}):
+            uname.return_value._asdict.return_value = {"system": "Linux"}
+            binaries = {"fang": Path(temp) / "fang", "client": Path(temp) / "client"}
+            result = metadata([0, 1], binaries, Path(temp))
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["go", "version", "-m", binaries["client"]])
+        self.assertEqual([call.args[0] for call in output.call_args_list],
+                         [["git", "rev-parse", "HEAD"], ["bazel", "--version"], ["go", "version"]])
+        self.assertNotIn("rustc_version", result)
+        self.assertNotIn("axum_version", result)
+        self.assertNotIn("gin_version", result)
 
 
 class LatencyTests(unittest.TestCase):
@@ -501,12 +617,38 @@ class LatencyTests(unittest.TestCase):
             text = (Path(temp) / "summary.md").read_text()
         self.assertEqual((status, result["status"], result["reference"]), (1, "failed", revision))
         self.assertEqual(set(result["metadata"]["connection_tracking"]), {"before", "after"})
-        self.assertEqual(seen[:3], ["fang", revision, "gin"])
-        self.assertEqual(len(result["samples"]), 288)
-        self.assertEqual(len(result["comparisons"]), 48)
+        self.assertEqual(seen[:4], ["fang", revision, "gin", "axum"])
+        self.assertEqual(len(result["samples"]), 384)
+        self.assertEqual(len(result["comparisons"]), 64)
         self.assertIn("| plaintext | keep-alive | 16 | fang | 5/6 | 1,000 | 0.500 | 0.80 | 1.00 (1.00 to 1.00) "
                       "| 6 | 0 | 5 | 500.0 | 2.00 | 4.0 |", text)
-        self.assertIn("| json | new-tcp | 1024 | gin | +0.0 (+0.0 to +0.0) |", text)
+        for target in ("gin", "axum"):
+            self.assertIn(f"| json | new-tcp | 1024 | {target} | +0.0 (+0.0 to +0.0) |", text)
+
+    def test_routine_matrix_compares_fang_with_each_target(self):
+        seen = []
+
+        def fake_sample(framework, workload, clients, mode, repetition, *args):
+            seen.append(framework)
+            self.assertEqual(args[-2]["requested_backlog"], 4096)
+            self.assertFalse(args[-2]["sampling"])
+            row = latency_row(framework, repetition, rps={"fang": 1000.0, "gin": 500.0, "axum": 2000.0, "keratine": 800.0}[framework],
+                              clients=clients)
+            return dict(row, workload=workload, mode=mode, executable_bytes=1, server_cpu_percent=observed(100))
+
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("run.metadata", return_value={"fang_commit": "test"}), \
+                patch("run.calibrate_send_q", return_value={}), \
+                patch("run.sample", side_effect=fake_sample), \
+                patch.object(sys, "argv", ["run.py", "--matrix", "routine", "--bin-dir", temp, "--output", temp]):
+            self.assertEqual(main(), 0)
+            result = json.loads((Path(temp) / "results.json").read_text())
+            text = (Path(temp) / "summary.md").read_text()
+        self.assertEqual(seen[:8], ["fang", "gin", "axum", "keratine", "keratine", "axum", "gin", "fang"])
+        self.assertEqual((len(result["samples"]), len(result["comparisons"])), (64, 24))
+        self.assertIn("| plaintext | keep-alive | 1 | Gin | 1000.00 | 500.00 | +100.00% | +0.00% |", text)
+        self.assertIn("| plaintext | keep-alive | 1 | Axum | 1000.00 | 2000.00 | -50.00% | +0.00% |", text)
+        self.assertIn("| plaintext | keep-alive | 1 | Keratine | 1000.00 | 800.00 | +25.00% | +0.00% |", text)
 
     def test_revision_requires_the_latency_matrix(self):
         with patch.object(sys, "argv", ["run.py", "--matrix", "routine", "--revision", "c" * 40,

@@ -1,0 +1,3 @@
+/upstream/
+/bazel-*
+/MODULE.bazel.lock

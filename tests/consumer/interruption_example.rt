@@ -1,0 +1,213 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, AdaptiveConfig, App, ApplicationError, ConcurrentConfig, Interruption, Request, RequestValues, Response,
+    ServerConfig};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const NOT_SEEN: usize = 0;
+const STOPPING: usize = 1;
+const DEADLINE: usize = 2;
+const CLIENT_GONE: usize = 3;
+const UNINTERRUPTED: usize = 4;
+
+// Function handlers report to the client thread through these one-way signals.
+static ENTERED: AtomicBool = AtomicBool::new(false);
+static SEEN: AtomicUsize = AtomicUsize::new(NOT_SEEN);
+static HAD_DEADLINE: AtomicBool = AtomicBool::new(false);
+
+fn reset_signals() {
+    ENTERED.store(false, Ordering::Release);
+    HAD_DEADLINE.store(false, Ordering::Release);
+    SEEN.store(NOT_SEEN, Ordering::Release);
+}
+
+fn code(interruption: Interruption) -> usize {
+    match interruption {
+        Interruption::Stopping => STOPPING,
+        Interruption::Deadline => DEADLINE,
+        Interruption::ClientGone => CLIENT_GONE,
+    }
+}
+
+// Expensive work that checks the request between steps and stops early when it has ended.
+fn watch(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    HAD_DEADLINE.store(req.deadline().is_some(), Ordering::Release);
+    ENTERED.store(true, Ordering::Release);
+    for _ in 0..1000 {
+        if let Some(interruption) = req.interruption() {
+            SEEN.store(code(interruption), Ordering::Release);
+            return Err(ApplicationError::ServiceUnavailable);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    SEEN.store(UNINTERRUPTED, Ordering::Release);
+    Response::text("done")
+}
+
+// Checks repeatedly for about 100 ms and answers whether anything was reported.
+fn patient(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    assert!(req.deadline().is_none());
+    for _ in 0..20 {
+        if req.interruption().is_some() { return Response::text("interrupted"); }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Response::text("patient")
+}
+
+fn fast(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> { Response::text("fast") }
+
+fn application(config: ServerConfig) -> io::Result<App> {
+    let mut app = App::new();
+    app.get(b"/watch", watch)?;
+    app.get(b"/patient", patient)?;
+    app.get(b"/fast", fast)?;
+    app.configure(config);
+    app.set_requests_per_connection(3);
+    Ok(app)
+}
+
+fn connect(address: &SocketAddr) -> io::Result<TcpStream> {
+    let client = TcpStream::connect(address)?;
+    client.set_read_timeout(Some(Duration::from_secs(10)))?;
+    client.set_write_timeout(Some(Duration::from_secs(10)))?;
+    Ok(client)
+}
+
+fn read_all(client: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut received = Vec::new();
+    client.read_to_end(&mut received)?;
+    Ok(received)
+}
+
+fn wait_for_entry() -> io::Result<()> {
+    for _ in 0..2000 {
+        if ENTERED.load(Ordering::Acquire) { return Ok(()); }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+fn wait_for_result() -> io::Result<usize> {
+    for _ in 0..2000 {
+        let seen = SEEN.load(Ordering::Acquire);
+        if seen != NOT_SEEN { return Ok(seen); }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
+fn text(fields: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut wire = b"HTTP/1.1 200 OK\r\n".to_vec();
+    wire.extend_from_slice(fields);
+    wire.extend_from_slice(b"Content-Type: text/plain; charset=utf-8\r\nContent-Length: ");
+    wire.extend_from_slice(body.len().to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+const UNAVAILABLE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 20\r\n\r\nService Unavailable\n";
+
+// A client that closes its sending side still gets its response, and a pipelined
+// request behind a checked one is answered intact.
+fn half_close_and_pipelining(address: &SocketAddr) -> io::Result<()> {
+    let mut client = connect(address)?;
+    client.write_all(b"GET /patient HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n")?;
+    client.shutdown(Shutdown::Write)?;
+    assert_eq!(read_all(&mut client)?, text(b"Connection: close\r\n", b"patient"));
+
+    let mut client = connect(address)?;
+    client.write_all(b"GET /patient HTTP/1.1\r\nHost:x\r\n\r\nGET /fast HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n")?;
+    let mut expected = text(b"", b"patient");
+    expected.extend_from_slice(&text(b"Connection: close\r\n", b"fast"));
+    assert_eq!(read_all(&mut client)?, expected);
+
+    let mut client = connect(address)?;
+    client.write_all(b"GET /patient HTTP/1.1\r\nHost:x\r\n\r\nGET /fast HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n")?;
+    client.shutdown(Shutdown::Write)?;
+    assert_eq!(read_all(&mut client)?, expected);
+    Ok(())
+}
+
+// Closing with an unread response in the receive buffer makes the client's kernel send a reset.
+fn reset(address: &SocketAddr) -> io::Result<()> {
+    reset_signals();
+    let mut client = connect(address)?;
+    client.write_all(b"GET /fast HTTP/1.1\r\nHost:x\r\n\r\nGET /watch HTTP/1.1\r\nHost:x\r\n\r\n")?;
+    wait_for_entry()?;
+    drop(client);
+    assert_eq!(wait_for_result()?, CLIENT_GONE);
+    assert!(!HAD_DEADLINE.load(Ordering::Acquire));
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode { Serial, Fixed, Adaptive }
+
+// Serve the application in one mode while `client` runs, then stop the server.
+fn serve<F: Fn(&SocketAddr, &AtomicBool) -> io::Result<()> + Sync>(config: ServerConfig, mode: Mode, client: F)
+    -> io::Result<()> {
+    let bound = application(config)?.bind("127.0.0.1:0")?;
+    let address = bound.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let running = scope.spawn(|| {
+            let result = client(&address, &stop);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = match mode {
+            Mode::Serial => bound.run(&stop),
+            Mode::Fixed => bound.run_concurrent(&stop,
+                ConcurrentConfig { workers: 2, queue_capacity: 2, drain_timeout: Duration::from_secs(1) }),
+            Mode::Adaptive => bound.run_adaptive(&stop, AdaptiveConfig { minimum_workers: 2, maximum_workers: 4,
+                queue_capacity: 2, quiet_for: Duration::from_secs(1), drain_timeout: Duration::from_secs(1) }),
+        };
+        running.join().unwrap()?;
+        served
+    })
+}
+
+fn deadline(address: &SocketAddr, timeout: Duration) -> io::Result<()> {
+    reset_signals();
+    let start = Instant::now();
+    let mut client = connect(address)?;
+    client.write_all(b"GET /watch HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n")?;
+    assert_eq!(read_all(&mut client)?.as_slice(), UNAVAILABLE);
+    assert!(start.elapsed() >= timeout);
+    assert_eq!(SEEN.load(Ordering::Acquire), DEADLINE);
+    assert!(HAD_DEADLINE.load(Ordering::Acquire));
+    Ok(())
+}
+
+// A stop reaches a handler that a fixed or adaptive server is running; it answers and the connection closes.
+fn stop_while_running(address: &SocketAddr, stop: &AtomicBool) -> io::Result<()> {
+    reset_signals();
+    let mut client = connect(address)?;
+    client.write_all(b"GET /watch HTTP/1.1\r\nHost:x\r\n\r\n")?;
+    let entered = wait_for_entry();
+    stop.store(true, Ordering::Release);
+    entered?;
+    assert_eq!(read_all(&mut client)?.as_slice(), UNAVAILABLE);
+    assert_eq!(SEEN.load(Ordering::Acquire), STOPPING);
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let router = application(ServerConfig::default())?.into_router()?;
+    assert_eq!(exchange(&router, b"GET /patient HTTP/1.1\r\nHost:x\r\n\r\n").unwrap(),
+        text(b"Connection: close\r\n", b"patient"));
+    let timeout = Duration::from_millis(150);
+    for mode in [Mode::Serial, Mode::Fixed, Mode::Adaptive] {
+        serve(ServerConfig::default(), mode, |address, _| half_close_and_pipelining(address).and_then(|_| reset(address)))?;
+        serve(ServerConfig { handler_timeout: Some(timeout), ..ServerConfig::default() }, mode,
+            |address, _| deadline(address, timeout))?;
+        if mode != Mode::Serial { serve(ServerConfig::default(), mode, stop_while_running)?; }
+    }
+    Ok(())
+}

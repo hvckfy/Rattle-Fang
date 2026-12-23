@@ -1,0 +1,395 @@
+#![dialect(Rust)]
+
+use fang::{testing::exchange, App, ApplicationError, BodyLimits, BodyReader, ContextLayer, ErrorClass, ErrorHandlers, Request,
+    RequestValues, Response, RouteGroup, Router, Routes, Status};
+use std::io;
+use std::time::Duration;
+
+// The order in which pre-handlers ran, returned in the body by every handler.
+struct Trace(Vec<u8>);
+
+fn mark(values: &mut RequestValues, stage: u8) -> Result<Option<Response>, ApplicationError> {
+    if values.get::<Trace>().is_none() { values.insert(Trace(Vec::new())).map_err(|_| ApplicationError::Internal)?; }
+    values.get_mut::<Trace>().ok_or(ApplicationError::Internal)?.0.push(stage);
+    Ok(None)
+}
+
+fn app_pre(_: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> { mark(values, b'a') }
+fn mount_pre(_: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> { mark(values, b'm') }
+fn module_pre(_: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> { mark(values, b'r') }
+fn inner_pre(_: &Request, values: &mut RequestValues) -> Result<Option<Response>, ApplicationError> { mark(values, b'i') }
+
+fn field(response: &mut Response, name: &[u8]) -> Result<(), ApplicationError> {
+    response.add_header(name, b"1").map_err(|_| ApplicationError::Internal)
+}
+
+fn app_post(_: &Request, _: &mut RequestValues, r: &mut Response) -> Result<(), ApplicationError> { field(r, b"X-App") }
+fn mount_post(_: &Request, _: &mut RequestValues, r: &mut Response) -> Result<(), ApplicationError> { field(r, b"X-Mount") }
+fn module_post(_: &Request, _: &mut RequestValues, r: &mut Response) -> Result<(), ApplicationError> { field(r, b"X-Module") }
+
+fn app_layer() -> ContextLayer { ContextLayer { pre: Some(app_pre), post: Some(app_post) } }
+fn mount_layer() -> ContextLayer { ContextLayer { pre: Some(mount_pre), post: Some(mount_post) } }
+fn module_layer() -> ContextLayer { ContextLayer { pre: Some(module_pre), post: Some(module_post) } }
+fn inner_layer() -> ContextLayer { ContextLayer { pre: Some(inner_pre), post: None } }
+
+fn replace_body(response: &mut Response, body: &[u8]) -> Option<()> { response.set_body(body.to_vec()).ok() }
+fn app_policy(_: &Request, _: ErrorClass, r: &mut Response) -> Option<()> { replace_body(r, b"app policy\n") }
+fn module_policy(_: &Request, _: ErrorClass, r: &mut Response) -> Option<()> { replace_body(r, b"module policy\n") }
+
+// Patterns covering literal, parameter and wildcard precedence, empty segments and several methods.
+fn patterns() -> [(&'static [u8], &'static [u8]); 14] {
+    [
+        (b"GET", b"/"), (b"POST", b"/"), (b"GET", b"/:id"), (b"PUT", b"/:id"), (b"DELETE", b"/:id"),
+        (b"GET", b"/:id/"), (b"GET", b"/static"), (b"GET", b"/static/:part"), (b"GET", b"/:id/tags/*rest"),
+        (b"GET", b"/:id/tags"), (b"GET", b"/a/:b/c"), (b"GET", b"/a/b/:c"), (b"HEAD", b"/*all"), (b"Search", b"/:id"),
+    ]
+}
+
+fn capture_names(pattern: &[u8]) -> Vec<Vec<u8>> {
+    let mut names = Vec::new();
+    for part in pattern.split(|b| *b == b'/') {
+        if part.starts_with(b":") || part.starts_with(b"*") { names.push(part[1..].to_vec()); }
+    }
+    names
+}
+
+// Answer with the route index, the pre-handler trace and every capture.
+fn echo(index: usize, names: &[Vec<u8>], req: &Request, values: &RequestValues) -> Result<Response, ApplicationError> {
+    let mut body = index.to_string().as_bytes().to_vec();
+    body.push(b' ');
+    if let Some(trace) = values.get::<Trace>() { body.extend_from_slice(&trace.0); }
+    for name in names {
+        body.push(b' ');
+        body.extend_from_slice(name);
+        body.push(b'=');
+        body.extend_from_slice(req.param(name.as_slice()).ok_or(ApplicationError::Internal)?);
+    }
+    Response::new(Status::Ok, body).ok_or(ApplicationError::Internal)
+}
+
+fn group(group: Result<RouteGroup, &'static str>) -> io::Result<RouteGroup> {
+    group.map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))
+}
+
+fn failing(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> { Err(ApplicationError::Conflict) }
+
+// A body-reader route with a limit of eight bytes. The body `bad` fails with a typed error.
+fn limits() -> BodyLimits { BodyLimits { bytes: 8, time: Duration::from_secs(5) } }
+
+fn upload(req: &Request, values: &mut RequestValues, body: &mut BodyReader) -> Result<Response, ApplicationError> {
+    let mut received = Vec::new();
+    let mut buffer = [0; 4];
+    loop {
+        let count = body.read(&mut buffer).map_err(|_| ApplicationError::BadRequest)?;
+        if count == 0 { break; }
+        received.extend_from_slice(&buffer[..count]);
+    }
+    if received.as_slice() == b"bad" { return Err(ApplicationError::UnprocessableContent); }
+    let mut response = echo(300, &[b"id".to_vec()], req, values)?;
+    let mut text = b"len=".to_vec();
+    text.extend_from_slice(received.len().to_string().as_bytes());
+    response.add_header(b"X-Received", &text).map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
+/// A module as an application would write it: it knows nothing about its prefix.
+fn items(with_layer: bool) -> io::Result<Routes> {
+    let mut routes = Routes::new();
+    if with_layer { routes.layer(module_layer()); }
+    let table = patterns();
+    for index in 0..table.len() {
+        let (method, pattern) = table[index];
+        let names = capture_names(pattern);
+        routes.route(method, pattern, move |req, values| echo(index, &names, req, values))?;
+    }
+    let tags = group(RouteGroup::new(b"/tags", &[]))?.with_layers(&[inner_layer()]);
+    routes.route_in(&tags, b"GET", b"/:tag", |req, values| echo(100, &[b"tag".to_vec()], req, values))?;
+    routes.get(b"/fail", failing)?;
+    routes.route_with_reader(b"POST", b"/upload/:id", limits(), upload)?;
+    Ok(routes)
+}
+
+fn health(app: &mut App) -> io::Result<()> {
+    app.layer(app_layer());
+    app.get(b"/health", |req, values| echo(200, &[], req, values))
+}
+
+// The same routes registered flat at their full paths, with mount and module layers as group layers.
+// An empty prefix has no group, so it is compared without mount or module layers.
+fn flat(prefix: &[u8], layers: &[ContextLayer]) -> io::Result<App> {
+    let mut app = App::new();
+    health(&mut app)?;
+    if prefix.is_empty() {
+        assert!(layers.is_empty());
+        let table = patterns();
+        for index in 0..table.len() {
+            let (method, pattern) = table[index];
+            let names = capture_names(pattern);
+            app.route(method, pattern, move |req, values| echo(index, &names, req, values))?;
+        }
+        let tags = group(RouteGroup::new(b"/tags", &[]))?.with_layers(&[inner_layer()]);
+        app.route_in(&tags, b"GET", b"/:tag", |req, values| echo(100, &[b"tag".to_vec()], req, values))?;
+        app.get(b"/fail", failing)?;
+        app.route_with_reader(b"POST", b"/upload/:id", limits(), upload)?;
+        return Ok(app);
+    }
+    let base = group(RouteGroup::new(prefix, &[]))?.with_layers(layers);
+    let table = patterns();
+    for index in 0..table.len() {
+        let (method, pattern) = table[index];
+        let names = capture_names(pattern);
+        app.route_in(&base, method, pattern, move |req, values| echo(index, &names, req, values))?;
+    }
+    let tags = group(base.nested(b"/tags", &[]))?.with_layers(&[inner_layer()]);
+    app.route_in(&tags, b"GET", b"/:tag", |req, values| echo(100, &[b"tag".to_vec()], req, values))?;
+    app.route_in(&base, b"GET", b"/fail", failing)?;
+    app.route_with_reader_in(&base, b"POST", b"/upload/:id", limits(), upload)?;
+    Ok(app)
+}
+
+fn mounted(prefix: &[u8], layers: &[ContextLayer], with_layer: bool) -> io::Result<App> {
+    let mut app = App::new();
+    health(&mut app)?;
+    app.mount(prefix, layers, items(with_layer)?)?;
+    Ok(app)
+}
+
+fn send(router: &Router, method: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut input = method.to_vec();
+    input.push(b' ');
+    input.extend_from_slice(path);
+    input.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\n\r\n");
+    exchange(router, &input).unwrap()
+}
+
+fn check(router: &Router, method: &[u8], path: &[u8], expected: &[u8]) {
+    assert_eq!(send(router, method, path).as_slice(), expected);
+}
+
+fn ok(body: &[u8]) -> Vec<u8> { ok_with(b"", body) }
+
+fn ok_with(fields: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut wire = b"HTTP/1.1 200 OK\r\nConnection: close\r\n".to_vec();
+    wire.extend_from_slice(fields);
+    wire.extend_from_slice(b"Content-Length: ");
+    wire.extend_from_slice(body.len().to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+// Mounting must give byte-identical responses to the flat registration for every request.
+fn compare(prefix: &[u8], layers: &[ContextLayer], with_layer: bool) -> io::Result<()> {
+    let methods: [&[u8]; 7] = [b"GET", b"HEAD", b"POST", b"PUT", b"DELETE", b"Search", b"PATCH"];
+    let suffixes: [&[u8]; 20] = [
+        b"", b"/", b"//", b"/7", b"/7/", b"/static", b"/static/", b"/static/x", b"/static/x/", b"/7/tags", b"/7/tags/",
+        b"/7/tags/a/b", b"/tags/red", b"/a/b/c", b"/a/x/c", b"/a/b/x", b"/%2F", b"/fail", b"/x/y/z", b"/7?q=1",
+    ];
+    let mut flat_layers = layers.to_vec();
+    if with_layer { flat_layers.push(module_layer()); }
+    let flat = flat(prefix, &flat_layers)?.into_router()?;
+    let mounted = mounted(prefix, layers, with_layer)?.into_router()?;
+    let outside: [&[u8]; 4] = [b"/", b"/health", b"/other", b"/healthy"];
+    for method in methods {
+        for suffix in suffixes {
+            let mut path = prefix.to_vec();
+            path.extend_from_slice(suffix);
+            if path.is_empty() || path[0] != b'/' { continue; }
+            assert_eq!(send(&flat, method, &path), send(&mounted, method, &path));
+        }
+        for path in outside { assert_eq!(send(&flat, method, path), send(&mounted, method, path)); }
+    }
+    // Body-reader routes: within the limit, at it, above it, chunked, a typed error and a wrong method.
+    let bodies: [&[u8]; 6] = [b"Content-Length: 3\r\n\r\nabc", b"Content-Length: 8\r\n\r\n12345678",
+        b"Content-Length: 9\r\n\r\n123456789", b"Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n",
+        b"Content-Length: 3\r\n\r\nbad", b"Content-Length: 0\r\n\r\n"];
+    let mut target = prefix.to_vec();
+    target.extend_from_slice(b"/upload/7");
+    let upload_methods: [&[u8]; 2] = [b"POST", b"PUT"];
+    for method in upload_methods {
+        for body in bodies {
+            let mut input = method.to_vec();
+            input.push(b' ');
+            input.extend_from_slice(&target);
+            input.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\n");
+            input.extend_from_slice(body);
+            assert_eq!(exchange(&flat, &input), exchange(&mounted, &input));
+        }
+    }
+    Ok(())
+}
+
+// Fail when the request carries the named field, so one application can fail at each stage.
+fn fail_on(req: &Request, name: &[u8]) -> Result<(), ApplicationError> {
+    if req.header_values(name).is_empty() { Ok(()) } else { Err(ApplicationError::Conflict) }
+}
+
+fn app_fail_pre(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    fail_on(req, b"X-Fail-App-Pre").map(|_| None)
+}
+fn app_fail_post(req: &Request, _: &mut RequestValues, _: &mut Response) -> Result<(), ApplicationError> {
+    fail_on(req, b"X-Fail-App-Post")
+}
+fn mount_fail_pre(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    fail_on(req, b"X-Fail-Mount-Pre").map(|_| None)
+}
+fn app_miss(_: &Request, r: &mut Response) -> Option<()> { replace_body(r, b"app miss\n") }
+
+fn send_with(router: &Router, method: &[u8], path: &[u8], field: &[u8]) -> Vec<u8> {
+    let mut input = method.to_vec();
+    input.push(b' ');
+    input.extend_from_slice(path);
+    input.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\n");
+    input.extend_from_slice(field);
+    input.extend_from_slice(b"\r\n");
+    exchange(router, &input).unwrap()
+}
+
+fn with_body(head: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut wire = head.to_vec();
+    wire.extend_from_slice(b"Content-Length: ");
+    wire.extend_from_slice(body.len().to_string().as_bytes());
+    wire.extend_from_slice(b"\r\n\r\n");
+    wire.extend_from_slice(body);
+    wire
+}
+
+// A module's error policy covers every callback failure on a matched route of that module, including
+// the application's router-wide pre and post layers and the mount layers. Misses and 405 stay with
+// the application's policies.
+fn policy_scope() -> io::Result<()> {
+    let mut app = App::new();
+    app.set_error_handlers(ErrorHandlers { not_found: Some(app_miss), method_not_allowed: Some(app_miss),
+        on_error: Some(app_policy) });
+    app.layer(ContextLayer { pre: Some(app_fail_pre), post: Some(app_fail_post) });
+    app.get(b"/plain", |req, values| echo(400, &[], req, values))?;
+    let mut module = items(false)?;
+    module.set_error_policy(module_policy);
+    app.mount(b"/own", &[ContextLayer { pre: Some(mount_fail_pre), post: None }], module)?;
+    let router = app.into_router()?;
+    let conflict: &[u8] = b"HTTP/1.1 409 Conflict\r\nConnection: close\r\n";
+    let fields: [&[u8]; 3] = [b"X-Fail-App-Pre: 1\r\n", b"X-Fail-App-Post: 1\r\n", b"X-Fail-Mount-Pre: 1\r\n"];
+    for field in fields {
+        assert_eq!(send_with(&router, b"GET", b"/own/7", field), with_body(conflict, b"module policy\n"));
+    }
+    for field in [fields[0], fields[1]] {
+        assert_eq!(send_with(&router, b"GET", b"/plain", field), with_body(conflict, b"app policy\n"));
+    }
+    // The mount layer belongs to the mounted routes only.
+    assert_eq!(send_with(&router, b"GET", b"/plain", fields[2]), ok(b"400 "));
+    assert_eq!(send_with(&router, b"GET", b"/other", fields[0]),
+        with_body(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n", b"app miss\n"));
+    let not_allowed = send_with(&router, b"PATCH", b"/own/7", fields[0]);
+    assert!(not_allowed.starts_with(b"HTTP/1.1 405 Method Not Allowed\r\n"));
+    assert!(not_allowed.ends_with(b"\r\n\r\napp miss\n"));
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    // The module works and is tested on its own, without an application.
+    let alone = items(true)?.into_router()?;
+    check(&alone, b"GET", b"/7", &ok_with(b"X-Module: 1\r\n", b"2 r id=7"));
+    check(&alone, b"GET", b"/7/tags/a/b", &ok_with(b"X-Module: 1\r\n", b"8 r id=7 rest=a/b"));
+    check(&alone, b"GET", b"/tags/red", &ok_with(b"X-Module: 1\r\n", b"100 ri tag=red"));
+    check(&alone, b"GET", b"/static/x", &ok_with(b"X-Module: 1\r\n", b"7 r part=x"));
+    check(&alone, b"GET", b"/fail", b"HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: 9\r\n\r\nConflict\n");
+    check(&alone, b"PATCH", b"/7", b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nAllow: DELETE, GET, HEAD, PUT, Search\r\nContent-Length: 19\r\n\r\nMethod Not Allowed\n");
+
+    // Precedence, captures, 404, 405 and Allow match flat registration, with and without a prefix and layers.
+    compare(b"/api/items", &[mount_layer()], true)?;
+    compare(b"/api/items", &[], false)?;
+    compare(b"/v1/", &[mount_layer()], false)?;
+    compare(b"/:literal", &[], true)?;
+    compare(b"", &[], false)?;
+
+    // Layers run in application, mount, module, group order and finalize in reverse.
+    let app = mounted(b"/api/items", &[mount_layer()], true)?.into_router()?;
+    check(&app, b"GET", b"/api/items/tags/red", b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-Module: 1\r\nX-Mount: 1\r\nX-App: 1\r\nContent-Length: 16\r\n\r\n100 amri tag=red");
+    check(&app, b"GET", b"/health", b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-App: 1\r\nContent-Length: 5\r\n\r\n200 a");
+    check(&app, b"GET", b"/api", b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n");
+
+    // A module's error policy applies to its own routes; the application's applies elsewhere.
+    let mut app = App::new();
+    app.set_error_handlers(ErrorHandlers { not_found: None, method_not_allowed: None, on_error: Some(app_policy) });
+    app.get(b"/fail", failing)?;
+    let mut with_policy = items(false)?;
+    with_policy.set_error_policy(module_policy);
+    app.mount(b"/own", &[], with_policy)?;
+    app.mount(b"/inherited", &[], items(false)?)?;
+    let mut outer = Routes::new();
+    outer.set_error_policy(module_policy);
+    outer.mount(b"/inner", &[], items(false)?)?;
+    app.mount(b"/outer", &[], outer)?;
+    let router = app.into_router()?;
+    let conflict = |body: &[u8]| {
+        let mut wire = b"HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: ".to_vec();
+        wire.extend_from_slice(body.len().to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(body);
+        wire
+    };
+    check(&router, b"GET", b"/fail", &conflict(b"app policy\n"));
+    check(&router, b"GET", b"/own/fail", &conflict(b"module policy\n"));
+    check(&router, b"GET", b"/inherited/fail", &conflict(b"app policy\n"));
+    check(&router, b"GET", b"/outer/inner/fail", &conflict(b"module policy\n"));
+    // Body-reader routes keep their limits and use the error policy of their module.
+    let post = |path: &[u8], body: &[u8]| {
+        let mut input = b"POST ".to_vec();
+        input.extend_from_slice(path);
+        input.extend_from_slice(b" HTTP/1.1\r\nHost:x\r\nContent-Length: ");
+        input.extend_from_slice(body.len().to_string().as_bytes());
+        input.extend_from_slice(b"\r\n\r\n");
+        input.extend_from_slice(body);
+        exchange(&router, &input).unwrap()
+    };
+    let unprocessable = |body: &[u8]| {
+        let mut wire = b"HTTP/1.1 422 Unprocessable Content\r\nConnection: close\r\nContent-Length: ".to_vec();
+        wire.extend_from_slice(body.len().to_string().as_bytes());
+        wire.extend_from_slice(b"\r\n\r\n");
+        wire.extend_from_slice(body);
+        wire
+    };
+    assert_eq!(post(b"/own/upload/1", b"bad"), unprocessable(b"module policy\n"));
+    assert_eq!(post(b"/outer/inner/upload/1", b"bad"), unprocessable(b"module policy\n"));
+    assert_eq!(post(b"/inherited/upload/1", b"bad"), unprocessable(b"app policy\n"));
+    assert_eq!(post(b"/own/upload/1", b"12345678"),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-Received: len=8\r\nContent-Length: 9\r\n\r\n300  id=1".to_vec());
+    let too_large = b"HTTP/1.0 413 Content Too Large\r\nConnection: close\r\nContent-Length: 18\r\n\r\nContent Too Large\n";
+    assert_eq!(post(b"/own/upload/1", b"123456789"), too_large.to_vec());
+    assert_eq!(post(b"/inherited/upload/1", b"123456789"), too_large.to_vec());
+
+    policy_scope()?;
+
+    // Nested modules keep the order: outer module, mount, inner module.
+    let mut outer = Routes::new();
+    outer.layer(app_layer());
+    outer.mount(b"/items", &[mount_layer()], items(true)?)?;
+    let mut app = App::new();
+    app.mount(b"/api", &[], outer)?;
+    let router = app.into_router()?;
+    check(&router, b"GET", b"/api/items/tags/red", b"HTTP/1.1 200 OK\r\nConnection: close\r\nX-Module: 1\r\nX-Mount: 1\r\nX-App: 1\r\nContent-Length: 16\r\n\r\n100 amri tag=red");
+
+    // Conflicts follow the registration rules and reject the whole module without changing the application.
+    let mut app = App::new();
+    app.get(b"/api/items/:other", |req, values| echo(300, &[b"other".to_vec()], req, values))?;
+    assert!(app.mount(b"/api/items", &[], items(false)?).is_err());
+    app.mount(b"/api/things", &[], items(false)?)?;
+    assert!(app.get(b"/api/things/:name", |req, values| echo(301, &[], req, values)).is_err());
+    assert!(app.mount(b"/api/things", &[], items(false)?).is_err());
+    let mut twice = Routes::new();
+    twice.mount(b"/x", &[], items(false)?)?;
+    assert!(twice.mount(b"/x", &[], items(false)?).is_err());
+    assert!(app.mount(b"api", &[], items(false)?).is_err());
+    assert!(app.mount(b"/api?x", &[], items(false)?).is_err());
+    let mut long = b"/".to_vec();
+    long.resize(3000, b'a');
+    assert!(app.mount(&long, &[], items(false)?).is_err());
+    let mut near = b"/".to_vec();
+    near.resize(2030, b'a');
+    assert!(app.mount(&near, &[], items(false)?).is_err());
+    let router = app.into_router()?;
+    check(&router, b"GET", b"/api/items/7", &ok(b"300  other=7"));
+    check(&router, b"GET", b"/api/items/static", &ok(b"300  other=static"));
+    check(&router, b"GET", b"/api/things/static", &ok(b"6 "));
+    Ok(())
+}

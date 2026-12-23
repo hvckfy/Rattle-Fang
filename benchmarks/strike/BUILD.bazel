@@ -1,0 +1,51 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+# The separate pinned checkout is unmodified. The maintainer approved an
+# explicitly UNPROVED external Strike-only comparison after the proof check
+# failed. No Fang target is present in this module.
+rattle_library(
+    proved = False,
+    const_eval = True,
+    name = "strike_crypto",
+    root = "upstream/crypto/src/lib.rt",
+    srcs = glob(["upstream/crypto/src/**"]),
+    deps = ["@rattle//library/std"],
+)
+
+rattle_library(
+    proved = False,
+    const_eval = True,
+    name = "strike_json",
+    root = "upstream/json/src/lib.rt",
+    srcs = glob(["upstream/json/src/**"]),
+    deps = ["@rattle//library/std"],
+)
+
+rattle_library(
+    proved = False,
+    const_eval = True,
+    name = "strike_pg",
+    root = "upstream/postgres/src/lib.rt",
+    srcs = glob(["upstream/postgres/src/**"]),
+    deps = [":strike_crypto", ":strike_json", "@rattle//library/std"],
+)
+
+rattle_library(
+    proved = False,
+    const_eval = True,
+    name = "strike",
+    root = "upstream/strike/src/lib.rt",
+    srcs = glob(["upstream/strike/src/**"]),
+    deps = [":strike_crypto", ":strike_json", ":strike_pg", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "strike_server_unproved",
+    proved = False,
+    table_space = 33554432,
+    root = "main.rt",
+    srcs = ["main.rt"],
+    deps = [":strike", "@rattle//library/std"],
+    o3 = True,
+    fallback = False,
+)

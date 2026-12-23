@@ -1,0 +1,38 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_nats",
+    const_eval = True,
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(name = "protocol_test", crate = ":fang_nats")
+
+rattle_binary(
+    name = "backend_integration",
+    root = "tests/backend.rt",
+    srcs = ["tests/backend.rt"],
+    deps = [":fang_nats", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "fault_integration",
+    root = "tests/faults.rt",
+    srcs = ["tests/faults.rt"],
+    deps = [":fang_nats", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "token_integration",
+    root = "tests/token.rt",
+    srcs = ["tests/token.rt"],
+    deps = [":fang_nats", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "jetstream_integration",
+    root = "tests/jetstream.rt",
+    srcs = ["tests/jetstream.rt"],
+    deps = [":fang_nats", "@rattle//library/std"],
+)

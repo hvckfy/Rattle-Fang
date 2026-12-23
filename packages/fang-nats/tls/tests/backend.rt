@@ -1,0 +1,59 @@
+#![dialect(Rust)]
+
+use fang_nats::{Client, Credentials, DurablePull, Error, Options};
+use fang_nats_tls::TlsConnector;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+fn options(password: &[u8], duration: Duration) -> Options {
+    Options::new(duration).unwrap().with_credentials(Credentials::token(password).unwrap())
+}
+
+fn main() {
+    let password = std::env::var_bytes(b"FANG_NATS_TEST_PASSWORD").expect("missing TLS fixture password");
+    let ca = std::env::var("FANG_NATS_TEST_CA").expect("missing CA");
+    let wrong = std::env::var("FANG_NATS_TEST_WRONG_CA").expect("missing wrong CA");
+    let address: SocketAddr = "127.0.0.1:14223".parse().unwrap();
+    let opts = options(password, Duration::from_secs(3));
+    assert!(matches!(TlsConnector::new(address, "nats.integration", wrong.as_str()).unwrap().connect(&opts), Err(Error::Transport)));
+    assert!(matches!(TlsConnector::new(address, "wrong.integration", ca.as_str()).unwrap().connect(&opts), Err(Error::Transport)));
+    assert!(matches!(TlsConnector::new(address, "127.0.0.2", ca.as_str()).unwrap().connect(&opts), Err(Error::Transport)));
+    let dns = TlsConnector::new(address, "nats.integration", ca.as_str()).unwrap();
+    assert!(matches!(dns.connect(&options(b"wrong-fixture-password", Duration::from_secs(3))), Err(Error::Authentication)));
+    assert!(Client::connect(address, &options(password, Duration::from_millis(300))).is_err());
+    let mut publisher = dns.connect(&opts).unwrap();
+    let ip = TlsConnector::new(address, "127.0.0.1", ca.as_str()).unwrap();
+    let mut subscriber = ip.connect(&opts).unwrap();
+    let token = subscriber.subscribe(b"tls.sample", None).unwrap();
+    publisher.publish(b"tls.sample", None, b"\x00\xff").unwrap();
+    publisher.flush().unwrap();
+    let message = subscriber.receive(token).unwrap();
+    assert_eq!(message.payload.as_slice(), b"\x00\xff");
+    subscriber.unsubscribe(token).unwrap();
+    assert!(matches!(publisher.request(b"no.responder", b"_INBOX.fang.tls.1", b"sample"), Err(Error::NoResponders)));
+    let idle = subscriber.subscribe(b"not.sent", None).unwrap();
+    assert!(matches!(subscriber.receive(idle), Err(Error::Timeout)));
+    assert!(!subscriber.is_open());
+    publisher.close();
+    assert!(matches!(publisher.flush(), Err(Error::Closed)));
+    let mut replacement = dns.connect(&opts).unwrap();
+    replacement.flush().unwrap();
+    println!("authenticated TLS-first Core NATS integration passed");
+
+    // A real durable pull through the same authenticated transport verifies
+    // both optional integration slices together, not just the compiled types.
+    let created = replacement.request(b"$JS.API.STREAM.CREATE.TLS_EVENTS", b"_INBOX.fang.tls.js.1",
+        b"{\"name\":\"TLS_EVENTS\",\"subjects\":[\"tls.events.fixture\"],\"storage\":\"memory\",\"max_msgs\":8}").unwrap();
+    assert!(created.status.is_none() && !created.payload.is_empty());
+    let created = replacement.request(b"$JS.API.CONSUMER.CREATE.TLS_EVENTS.worker", b"_INBOX.fang.tls.js.2",
+        b"{\"stream_name\":\"TLS_EVENTS\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}").unwrap();
+    assert!(created.status.is_none() && !created.payload.is_empty());
+    let durable = DurablePull::bind(&mut replacement, b"TLS_EVENTS", b"worker", b"_INBOX.fang.tls.js.3").unwrap();
+    let published = replacement.request(b"tls.events.fixture", b"_INBOX.fang.tls.js.4", b"secure-event").unwrap();
+    assert!(published.status.is_none() && !published.payload.is_empty());
+    let delivery = durable.fetch(&mut replacement, b"_INBOX.fang.tls.js.5").unwrap().unwrap();
+    assert_eq!(delivery.payload.as_slice(), b"secure-event");
+    delivery.ack(&mut replacement, b"_INBOX.fang.tls.js.6").unwrap();
+    assert!(durable.fetch(&mut replacement, b"_INBOX.fang.tls.js.7").unwrap().is_none());
+    println!("authenticated TLS-first JetStream pull and ACK passed");
+}

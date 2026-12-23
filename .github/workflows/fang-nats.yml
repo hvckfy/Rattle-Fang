@@ -1,0 +1,121 @@
+name: Fang NATS package
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-nats/**'
+      - '.github/workflows/fang-nats.yml'
+      - 'src/**'
+      - 'proofs/**'
+      - 'MODULE.bazel*'
+      - 'BUILD.bazel'
+      - '.bazel*'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-nats/**'
+      - '.github/workflows/fang-nats.yml'
+      - 'src/**'
+      - 'proofs/**'
+      - 'MODULE.bazel*'
+      - 'BUILD.bazel'
+      - '.bazel*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: NATS protocol and real backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build and verify independent package
+        working-directory: packages/fang-nats
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_nats
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:protocol_test
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fault_integration //:backend_integration //:token_integration //:jetstream_integration
+          timeout 45s bazel-bin/fault_integration
+      - name: Build independent Fang application consumer
+        working-directory: packages/fang-nats/examples/consumer
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:publish_example
+      - name: Exercise Core NATS against pinned service
+        working-directory: packages/fang-nats
+        env:
+          IMAGE: nats:2.14.11-alpine@sha256:d5498d881ee6b4c7d4189bbb7df19f0ad21ae4708b67f8be6601ceb5f8ca4001
+        run: |
+          docker pull "$IMAGE"
+          test "$(docker image inspect --format='{{.Architecture}}' "$IMAGE")" = amd64
+          docker image inspect --format='{{.RepoDigests}}' "$IMAGE"
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          export FANG_NATS_TEST_PASSWORD="$password"
+          config=$(mktemp "$RUNNER_TEMP/nats.XXXXXX")
+          trap 'docker rm -f fang-nats-fixture >/dev/null 2>&1 || true; rm -f "$config"' EXIT
+          printf 'max_payload: 65536\n' > "$config"
+          chmod 644 "$config"
+          docker run --detach --rm --name fang-nats-fixture --memory=256m --pids-limit=64 \
+            --volume "$config:/fixture.conf:ro" --publish 127.0.0.1:14222:4222 "$IMAGE" \
+            --config /fixture.conf --jetstream --user fang_fixture --pass "$password"
+          for attempt in $(seq 1 30); do
+            if timeout 1s bash -c '</dev/tcp/127.0.0.1/14222' 2>/dev/null; then break; fi
+            sleep 1
+          done
+          timeout 1s bash -c '</dev/tcp/127.0.0.1/14222'
+          docker exec fang-nats-fixture nats-server --version | tee backend-version.log
+          grep -Fx 'nats-server: v2.14.11' backend-version.log
+          python3 - <<'PY'
+          import json, socket
+          with socket.create_connection(("127.0.0.1", 14222), timeout=3) as sock:
+              sock.settimeout(3)
+              line = sock.makefile("rb").readline(16385)
+              assert line.startswith(b"INFO ") and line.endswith(b"\r\n")
+              info = json.loads(line[5:])
+              assert info["max_payload"] == 65536 and info.get("auth_required")
+              print("Independent fixture INFO verified, trailing spaces:", len(line[:-2])-len(line[:-2].rstrip()))
+          PY
+          timeout 60s bazel-bin/backend_integration
+          timeout 45s bazel-bin/jetstream_integration
+          timeout 45s examples/consumer/bazel-bin/publish_example
+          docker rm -f fang-nats-fixture
+          token=$(printf '%s%s' "$password" '\\"')
+          echo "::add-mask::$token"
+          export FANG_NATS_TEST_TOKEN="$token"
+          docker run --detach --rm --name fang-nats-fixture --memory=256m --pids-limit=64 \
+            --volume "$config:/fixture.conf:ro" --publish 127.0.0.1:14222:4222 "$IMAGE" \
+            --config /fixture.conf --jetstream --auth "$token"
+          for attempt in $(seq 1 30); do
+            if timeout 1s bash -c '</dev/tcp/127.0.0.1/14222' 2>/dev/null; then break; fi
+            sleep 1
+          done
+          timeout 1s bash -c '</dev/tcp/127.0.0.1/14222'
+          timeout 45s bazel-bin/token_integration

@@ -101,3 +101,29 @@ func TestMeasureRejectsWrongBody(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", got)
 	}
 }
+
+func TestMixedMeasureAlternatesAndSeparatesLatency(t *testing.T) {
+	fast, _ := lookup("plaintext")
+	waiting, _ := lookup("json")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		want := fast
+		if r.URL.Path == waiting.path {
+			want = waiting
+		} else if r.URL.Path != fast.path {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", want.contentType)
+		io.WriteString(w, want.body)
+	}))
+	defer server.Close()
+	want, ok := lookup("mixed")
+	if !ok {
+		t.Fatal("invalid mixed workload")
+	}
+	got := measure(server.Listener.Addr().String(), want, 2, 5, 4, false, 0)
+	if len(got.Errors) != 0 || got.Connections != 4 || len(got.LatencyNS) != 10 ||
+		len(got.FastLatencyNS) != 5 || len(got.WaitLatencyNS) != 5 {
+		t.Fatalf("unexpected mixed result: %+v", got)
+	}
+}

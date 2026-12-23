@@ -4,6 +4,8 @@ Static Astro + Starlight site for the official Fang documentation. The repositor
 `docs-site` workflow builds it on GitHub-hosted `ubuntu-24.04` and publishes successful
 `master` builds to GitHub Pages at `https://hvckfy.github.io/Rattle-Fang/`.
 
+The site presents the current default branch; it is not a frozen copy of the published v0.1.0 source release. Optional package and evaluation documents are linked from the canonical documentation index.
+
 ## Single source of truth
 
 The site keeps no hand-maintained copy of the documentation. `scripts/stage-docs.mjs`

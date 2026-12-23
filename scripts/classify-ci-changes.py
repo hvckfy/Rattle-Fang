@@ -16,7 +16,7 @@ JOBS = {
 }
 SCAN_LIMIT = 8
 # Other pull requests run the workload only with the `benchmark` label.
-SERVER_IO = {"src/server.rt", "src/stream.rt", "src/buffered_body.rt"}
+SERVER_IO = {"src/server.rt", "src/pool.rt", "src/readiness.rt", "src/stream.rt", "src/buffered_body.rt"}
 
 
 def policy_path(path):

@@ -1,0 +1,10 @@
+syntax = "proto3";
+package demo;
+message Child {
+  int32 a = 1;
+  bytes b = 2;
+}
+enum Choice {
+  CHOICE_UNSPECIFIED = 0;
+  CHOICE_READY = 1;
+}

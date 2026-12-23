@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues, Response, RouteGroup, Router, Server, ServerConfig,
-    Status};
+use fang::{AdaptiveConfig, App, ApplicationError, ConcurrentConfig, ContextLayer, Request, RequestValues, Response, RouteGroup, Router, Server, ServerConfig,
+    Status, WebSocketEvent, WebSocketMessage};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,6 +60,9 @@ fn handler(req: &Request, values: &mut RequestValues) -> Result<Response, Applic
 }
 
 fn check(router: &Router, input: &[u8], expected: &[u8]) -> io::Result<()> {
+    // Use the same raw request and independent expected wire bytes for both paths.
+    let in_process = fang::testing::exchange(router, input).unwrap();
+    assert_eq!(in_process.as_slice(), expected);
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let mut client = TcpStream::connect(listener.local_addr()?)?;
     client.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -69,6 +72,7 @@ fn check(router: &Router, input: &[u8], expected: &[u8]) -> io::Result<()> {
     let mut wire = Vec::new();
     client.read_to_end(&mut wire)?;
     assert_eq!(wire.as_slice(), expected);
+    assert_eq!(wire, in_process);
     Ok(())
 }
 
@@ -115,9 +119,15 @@ fn health_post(_: &Request, values: &mut RequestValues, response: &mut Response)
     response.add_header(b"X-App-Layer", b"yes").map_err(|_| ApplicationError::Internal)
 }
 
+fn peer_handler(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    assert_eq!(req.header_values(b"X-Forwarded-For").len(), 1);
+    Response::text(&req.peer_addr().unwrap().to_string())
+}
+
 fn health_app() -> io::Result<App> {
     let mut app = App::new();
     app.get(b"/health", health_handler)?;
+    app.get(b"/peer", peer_handler)?;
     app.use_middleware(health_pre);
     app.layer(ContextLayer { pre: None, post: Some(health_post) });
     Ok(app)
@@ -131,6 +141,37 @@ fn request_health(client: &mut TcpStream) -> io::Result<()> {
     let mut bytes = vec![0; expected.len()];
     client.read_exact(&mut bytes)?;
     assert_eq!(bytes.as_slice(), expected);
+    Ok(())
+}
+
+/// Forwarded fields must not change the address that the handler sees.
+fn request_peer(client: &mut TcpStream) -> io::Result<()> {
+    client.write_all(b"GET /peer HTTP/1.1\r\nHost:x\r\nX-Forwarded-For: 203.0.113.7\r\nForwarded: for=203.0.113.7\r\n\r\n")?;
+    let address = client.local_addr()?.to_string();
+    let mut expected = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-App-Layer: yes\r\nContent-Length: ".to_vec();
+    expected.extend_from_slice(address.len().to_string().as_bytes());
+    expected.extend_from_slice(b"\r\n\r\n");
+    expected.extend_from_slice(address.as_bytes());
+    let mut bytes = vec![0; expected.len()];
+    client.read_exact(&mut bytes)?;
+    assert_eq!(bytes, expected);
+    Ok(())
+}
+
+fn one_shot_peer() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/peer", peer_handler)?;
+    let router = app.into_router()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.write_all(b"GET /peer HTTP/1.0\r\nX-Forwarded-For: 203.0.113.7\r\n\r\n")?;
+    fang::serve_one_with_router(&listener, &router)?;
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire)?;
+    let mut expected = b"\r\n\r\n".to_vec();
+    expected.extend_from_slice(client.local_addr()?.to_string().as_bytes());
+    assert!(wire.ends_with(&expected));
     Ok(())
 }
 
@@ -153,7 +194,8 @@ fn serial_health() -> io::Result<()> {
                         Err(error) => return Err(error),
                     }
                 };
-                request_health(&mut stream)
+                request_health(&mut stream)?;
+                request_peer(&mut stream)
             })();
             stop.store(true, Ordering::Release);
             result
@@ -179,8 +221,38 @@ fn concurrent_clients(address: &SocketAddr) -> io::Result<()> {
     request_health(&mut first)?;
     let mut second = TcpStream::connect_timeout(address, timeout)?;
     request_health(&mut second)?;
-    // The second connection was served while the first still held a worker.
-    request_health(&mut first)
+    // The second connection was served while the first one stayed open.
+    request_health(&mut first)?;
+    // Interleaved connections keep their own addresses.
+    request_peer(&mut first)?;
+    request_peer(&mut second)?;
+    request_peer(&mut first)
+}
+
+
+fn adaptive_app() -> io::Result<()> {
+    let app = health_app()?;
+    let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let clients = scope.spawn(|| {
+            let result = concurrent_clients(&address);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = app.run_adaptive_on(address, &stop, AdaptiveConfig {
+            minimum_workers: 2, maximum_workers: 4, queue_capacity: 2,
+            quiet_for: Duration::from_secs(1), drain_timeout: Duration::from_secs(5),
+        });
+        let requests = clients.join().unwrap();
+        served?;
+        requests
+    })?;
+    let invalid = AdaptiveConfig { minimum_workers: 1, maximum_workers: 4, queue_capacity: 1,
+        quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO };
+    assert_eq!(App::new().run_adaptive_on("127.0.0.1:0", &stop, invalid).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput);
+    Ok(())
 }
 
 fn concurrent_app() -> io::Result<()> {
@@ -203,7 +275,7 @@ fn concurrent_app() -> io::Result<()> {
     invalid.workers = 0;
     assert_eq!(App::new().run_concurrent_on("127.0.0.1:0", &stop, invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     let mut invalid = limits();
-    invalid.workers = 65;
+    invalid.workers = 1025;
     assert_eq!(App::new().run_concurrent_on("127.0.0.1:0", &stop, invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     let mut invalid = limits();
     invalid.queue_capacity = 0;
@@ -217,11 +289,12 @@ fn concurrent_app() -> io::Result<()> {
     let mut minimum = limits();
     minimum.workers = 1;
     App::new().run_concurrent_on("127.0.0.1:0", &stop, minimum)?;
-    let mut maximum = limits();
-    maximum.workers = 64;
-    maximum.queue_capacity = 1024;
-    maximum.drain_timeout = Duration::from_secs(86400);
-    App::new().run_concurrent_on("127.0.0.1:0", &stop, maximum)?;
+    let mut expanded = limits();
+    // Exercise a worker count above the old cap without requiring 1,024 OS threads in CI.
+    expanded.workers = 65;
+    expanded.queue_capacity = 1024;
+    expanded.drain_timeout = Duration::from_secs(86400);
+    App::new().run_concurrent_on("127.0.0.1:0", &stop, expanded)?;
     assert!(App::new().run_concurrent_on("127.0.0.1:not-a-port", &stop, limits()).is_err());
     let occupied = TcpListener::bind("127.0.0.1:0")?;
     assert_eq!(App::new().run_concurrent_on(occupied.local_addr()?, &stop, limits()).unwrap_err().kind(), io::ErrorKind::AddrInUse);
@@ -289,9 +362,53 @@ fn status_cases() -> io::Result<()> {
     Ok(())
 }
 
+
+fn websocket_api() -> io::Result<()> {
+    let mut app = App::new();
+    app.websocket(b"/ws", |_, _| Response::websocket(None, |event, writer| match event {
+        WebSocketEvent::Message(WebSocketMessage::Text(text)) => writer.send_text(text.as_str()),
+        _ => Ok(()),
+    }))?;
+    let router = app.into_router()?;
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default())?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let client = scope.spawn(|| -> io::Result<()> {
+            let result = (|| -> io::Result<()> {
+                let mut client = TcpStream::connect(address)?;
+                client.set_read_timeout(Some(Duration::from_secs(5)))?;
+                client.write_all(b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?;
+                let expected = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+                let mut head = vec![0; expected.len()];
+                client.read_exact(&mut head)?;
+                assert_eq!(head.as_slice(), expected);
+                client.write_all(&[0x81, 0x82, 0, 0, 0, 0, b'h', b'i'])?;
+                let mut echo = [0; 4];
+                client.read_exact(&mut echo)?;
+                assert_eq!(echo, [0x81, 2, b'h', b'i']);
+                client.write_all(&[0x88, 0x82, 0, 0, 0, 0, 3, 232])?;
+                client.read_exact(&mut echo)?;
+                assert_eq!(echo, [0x88, 2, 3, 232]);
+                Ok(())
+            })();
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let served = server.run_concurrent(&router, &stop,
+            ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO });
+        let checked = client.join().unwrap();
+        served?;
+        checked
+    })
+}
+
 fn main() -> io::Result<()> {
+    websocket_api()?;
     concurrent_app()?;
+    adaptive_app()?;
     serial_health()?;
+    one_shot_peer()?;
     status_cases()?;
     let mut app = App::new();
     app.get(b"/get", handler)?;
@@ -324,7 +441,7 @@ fn main() -> io::Result<()> {
         b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nX-Final: yes\r\n\r\n")?;
     check(&router, b"GET /get?early HTTP/1.0\r\n\r\n",
         b"HTTP/1.0 204 No Content\r\nConnection: close\r\nX-Final: yes\r\n\r\n")?;
-    check(&router, b"GET /get?error HTTP/1.0\r\n\r\n",
+    check(&router, b"GET /get?error HTTP/1.0\r\nX-Secret: private\r\n\r\n",
         b"HTTP/1.0 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n")?;
     check(&router, b"TRACE /get HTTP/1.0\r\n\r\n",
         b"HTTP/1.0 405 Method Not Allowed\r\nConnection: close\r\nAllow: GET\r\nContent-Length: 19\r\n\r\nMethod Not Allowed\n")?;
@@ -333,8 +450,12 @@ fn main() -> io::Result<()> {
     check(&router, b"GET /get HTTP/1.1\r\n\r\n",
         b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n")?;
 
-    let mut large = String::new();
-    for _ in 0..32768 { large.push_str("é"); }
+    // Double two bytes up to exactly 64 MiB.
+    let mut large = String::from("é");
+    for _ in 0..25 {
+        let half = large.clone();
+        large.push_str(&half);
+    }
     assert!(Response::text(&large).is_ok());
     large.push_str("x");
     assert!(matches!(Response::text(&large), Err(ApplicationError::Internal)));

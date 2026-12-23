@@ -1,0 +1,115 @@
+name: Fang native protoc plugin
+
+on:
+  pull_request:
+    paths:
+      - 'tools/fang-protoc/**'
+      - 'packages/fang-protobuf/**'
+      - '.github/workflows/fang-protoc.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'tools/fang-protoc/**'
+      - 'packages/fang-protobuf/**'
+      - '.github/workflows/fang-protoc.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Native protoc plugin and generated proof-enabled consumer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Install pinned official protoc
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error https://github.com/protocolbuffers/protobuf/releases/download/v37.1/protoc-37.1-linux-x86_64.zip -o "$RUNNER_TEMP/protoc.zip"
+          echo "46f17ec11a31c78aee697c1e588924b8a3c85d72ffbd10690f6b617a331e4bd8  $RUNNER_TEMP/protoc.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          test "$("$RUNNER_TEMP/protoc/bin/protoc" --version)" = "libprotoc 37.1"
+      - name: Build and verify native plugin
+        working-directory: tools/fang-protoc
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:protoc_gen_rattle
+      - name: Generate twice and reject unsupported schemas
+        working-directory: tools/fang-protoc/example
+        run: |
+          set -euo pipefail
+          protoc="$RUNNER_TEMP/protoc/bin/protoc"
+          plugin="$PWD/../bazel-bin/protoc_gen_rattle"
+          mkdir -p generated "$RUNNER_TEMP/proto-repeat"
+          "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out=generated -I . common.proto sample.proto
+          "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/proto-repeat" -I . common.proto sample.proto
+          cmp generated/fang_proto.rt "$RUNNER_TEMP/proto-repeat/fang_proto.rt"
+          "$protoc" --descriptor_set_out=schema.bin --include_imports -I . common.proto sample.proto
+          mkdir -p "$RUNNER_TEMP/unsupported"
+          printf 'syntax = "proto3"; message M { oneof pick { int32 a = 1; } }\n' > "$RUNNER_TEMP/unsupported/oneof.proto"
+          if "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/unsupported" -I "$RUNNER_TEMP/unsupported" "$RUNNER_TEMP/unsupported/oneof.proto" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+          grep -F 'oneof is unsupported' "$RUNNER_TEMP/unsupported/error"
+          test ! -f "$RUNNER_TEMP/unsupported/fang_proto.rt"
+          { echo 'syntax = "proto3";'; for i in $(seq 1 65); do echo "message M$i {}"; done; } > "$RUNNER_TEMP/unsupported/many.proto"
+          if timeout 10s "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/unsupported" -I "$RUNNER_TEMP/unsupported" "$RUNNER_TEMP/unsupported/many.proto" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+          grep -F 'message type count exceeds schema limit' "$RUNNER_TEMP/unsupported/error"
+          test ! -f "$RUNNER_TEMP/unsupported/fang_proto.rt"
+          expect_error() {
+            local name="$1" reason="$2"
+            if timeout 10s "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/unsupported" -I "$RUNNER_TEMP/unsupported" "$RUNNER_TEMP/unsupported/$name.proto" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+            grep -F "$reason" "$RUNNER_TEMP/unsupported/error"
+            test ! -f "$RUNNER_TEMP/unsupported/fang_proto.rt"
+          }
+          echo 'syntax = "proto3"; message M { map<string, int32> items = 1; }' > "$RUNNER_TEMP/unsupported/map.proto"
+          expect_error map 'map fields are unsupported'
+          echo 'syntax = "proto3"; message M { M child = 1; }' > "$RUNNER_TEMP/unsupported/recursive.proto"
+          expect_error recursive 'recursive messages are unsupported'
+          echo 'syntax = "proto2"; message M { optional int32 a = 1; }' > "$RUNNER_TEMP/unsupported/proto2.proto"
+          expect_error proto2 'only proto3 syntax is supported'
+          if "$protoc" --plugin=protoc-gen-rattle="$plugin" --rattle_out="$RUNNER_TEMP/unsupported" -I . sample.proto 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+          grep -F 'select all imported files' "$RUNNER_TEMP/unsupported/error"
+          test ! -f "$RUNNER_TEMP/unsupported/fang_proto.rt"
+          if printf '\x80' | "$plugin" > "$RUNNER_TEMP/unsupported/output" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+          grep -F 'malformed or over-limit' "$RUNNER_TEMP/unsupported/error"
+          test ! -s "$RUNNER_TEMP/unsupported/output"
+          if head -c 65532 /dev/zero | "$plugin" > "$RUNNER_TEMP/unsupported/output" 2> "$RUNNER_TEMP/unsupported/error"; then exit 1; fi
+          grep -F 'exceeds the bounded message limit' "$RUNNER_TEMP/unsupported/error"
+          test ! -s "$RUNNER_TEMP/unsupported/output"
+      - name: Build generated source in independent proof-enabled consumer
+        working-directory: tools/fang-protoc/example
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:consumer
+      - name: Official Protobuf interoperability oracle (test only)
+        working-directory: tools/fang-protoc/example
+        run: |
+          python3 -m venv "$RUNNER_TEMP/protobuf-venv"
+          "$RUNNER_TEMP/protobuf-venv/bin/python" -m pip install --no-deps --require-hashes -r ../../../packages/fang-protobuf/tests/requirements.txt
+          "$RUNNER_TEMP/protobuf-venv/bin/python" oracle.py bazel-bin/consumer
