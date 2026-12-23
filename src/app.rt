@@ -1,5 +1,6 @@
-use crate::{AdaptiveConfig, ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors, ErrorHandlers, ReferrerPolicy, Request, RequestError,
-    RequestValues, Response, RouteGroup, Router, RouterBuilder, Server, ServerConfig, TrustedProxies};
+use crate::{AdaptiveConfig, ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors,
+    ErrorHandlers, ErrorPolicy, ReferrerPolicy, Request, RequestError, RequestValues, Response, RouteGroup, Router, RouterBuilder,
+    Server, ServerConfig, TrustedProxies};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::AtomicBool;
@@ -120,6 +121,12 @@ impl App {
     /// Replace the policies for route misses and callback errors; see `RouterBuilder::set_error_handlers`.
     pub fn set_error_handlers(&mut self, policies: ErrorHandlers) { self.builder.set_error_handlers(policies); }
 
+    /// Add the routes of a module below a literal prefix; see `Routes::mount`. A conflict with
+    /// a registered route rejects the whole module and leaves the application unchanged.
+    pub fn mount(&mut self, prefix: &[u8], layers: &[ContextLayer], routes: Routes) -> io::Result<()> {
+        self.builder.mount(prefix, layers, routes.builder).map_err(invalid_route)
+    }
+
     /// Replace the limits and timeouts of the server. `bind` and the run methods validate them.
     pub fn configure(&mut self, config: ServerConfig) { self.config = config; }
 
@@ -175,4 +182,115 @@ impl BoundApp {
     pub fn run_adaptive(self, stop: &AtomicBool, limits: AdaptiveConfig) -> io::Result<()> {
         self.server.run_adaptive(&self.router, stop, limits)
     }
+}
+
+/// Routes that a function or module defines apart from an application, to be mounted
+/// with `App::mount` or `Routes::mount`, or compiled and tested alone with `into_router`.
+///
+/// Registration uses the same patterns, groups and conflict rules as `App`. A module
+/// has no server options, miss policies or router-wide response fields; the
+/// application that mounts it supplies them.
+pub struct Routes {
+    builder: RouterBuilder,
+}
+
+impl Routes {
+    /// Start with no routes, layers or error policy.
+    pub fn new() -> Self { Self { builder: RouterBuilder::new(&[]) } }
+
+    /// Register an explicit, case-sensitive method and compiled path pattern.
+    pub fn route<F>(&mut self, method: &[u8], pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.builder.add_pattern_with_context(method, pattern, handler, &[]).map_err(invalid_route)
+    }
+
+    /// Register beneath a group of this module, including its inherited middleware.
+    pub fn route_in<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.builder.add_group_pattern_with_context(group, method, pattern, handler, &[]).map_err(invalid_route)
+    }
+
+    /// Register a handler that reads the request body in parts; see `App::route_with_reader`.
+    pub fn route_with_reader<F>(&mut self, method: &[u8], pattern: &[u8], limits: BodyLimits, handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.builder.add_pattern_with_reader(method, pattern, limits, handler).map_err(invalid_route)
+    }
+
+    /// Register such a handler beneath a group of this module.
+    pub fn route_with_reader_in<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8], limits: BodyLimits,
+        handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.builder.add_group_pattern_with_reader(group, method, pattern, limits, handler).map_err(invalid_route)
+    }
+
+    pub fn get<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"GET", pattern, handler)
+    }
+
+    pub fn post<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"POST", pattern, handler)
+    }
+
+    pub fn put<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"PUT", pattern, handler)
+    }
+
+    pub fn patch<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"PATCH", pattern, handler)
+    }
+
+    pub fn delete<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"DELETE", pattern, handler)
+    }
+
+    pub fn head<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"HEAD", pattern, handler)
+    }
+
+    pub fn options<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.route(b"OPTIONS", pattern, handler)
+    }
+
+    /// Register an explicit GET WebSocket upgrade route.
+    pub fn websocket<F>(&mut self, pattern: &[u8], handler: F) -> io::Result<()>
+    where F: Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static {
+        self.builder.add_websocket_with_context(pattern, handler, &[]).map_err(invalid_route)
+    }
+
+    /// Append a pre-handler for every route of this module, including ones already registered.
+    pub fn use_middleware(&mut self, pre: ContextMiddleware) {
+        self.layer(ContextLayer { pre: Some(pre), post: None });
+    }
+
+    /// Append a layer for every route of this module. It runs after the layers of the
+    /// application and of the mount, and before the module's groups and routes.
+    pub fn layer(&mut self, layer: ContextLayer) { self.builder.push_global_layer(layer); }
+
+    /// Replace the policy for callback errors of this module's routes. Without one, the
+    /// policy of the enclosing module or application applies.
+    pub fn set_error_policy(&mut self, policy: ErrorPolicy) {
+        self.builder.set_error_handlers(ErrorHandlers { not_found: None, method_not_allowed: None, on_error: Some(policy) });
+    }
+
+    /// Add the routes of another module below a literal prefix, or at the root for an empty
+    /// prefix. The prefix follows the `RouteGroup` rules and keeps every slash.
+    ///
+    /// A mounted route enters the layers of this module, then `layers`, then the inner
+    /// module's layers, groups and route callbacks. The inner module's error policy wins
+    /// over this one. A conflict rejects the whole inner module and leaves this one unchanged.
+    pub fn mount(&mut self, prefix: &[u8], layers: &[ContextLayer], routes: Routes) -> io::Result<()> {
+        self.builder.mount(prefix, layers, routes.builder).map_err(invalid_route)
+    }
+
+    /// Compile this module alone, for example to test it with `testing::exchange`. Its
+    /// layers become router-wide layers, its error policy the router's callback-error
+    /// policy, and misses get the fixed 404 and 405.
+    pub fn into_router(self) -> io::Result<Router> { self.builder.build().map_err(invalid_route) }
 }
