@@ -60,6 +60,9 @@ fn handler(req: &Request, values: &mut RequestValues) -> Result<Response, Applic
 }
 
 fn check(router: &Router, input: &[u8], expected: &[u8]) -> io::Result<()> {
+    // Use the same raw request and independent expected wire bytes for both paths.
+    let in_process = fang::testing::exchange(router, input).unwrap();
+    assert_eq!(in_process.as_slice(), expected);
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let mut client = TcpStream::connect(listener.local_addr()?)?;
     client.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -69,6 +72,7 @@ fn check(router: &Router, input: &[u8], expected: &[u8]) -> io::Result<()> {
     let mut wire = Vec::new();
     client.read_to_end(&mut wire)?;
     assert_eq!(wire.as_slice(), expected);
+    assert_eq!(wire, in_process);
     Ok(())
 }
 
@@ -437,7 +441,7 @@ fn main() -> io::Result<()> {
         b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nX-Final: yes\r\n\r\n")?;
     check(&router, b"GET /get?early HTTP/1.0\r\n\r\n",
         b"HTTP/1.0 204 No Content\r\nConnection: close\r\nX-Final: yes\r\n\r\n")?;
-    check(&router, b"GET /get?error HTTP/1.0\r\n\r\n",
+    check(&router, b"GET /get?error HTTP/1.0\r\nX-Secret: private\r\n\r\n",
         b"HTTP/1.0 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n")?;
     check(&router, b"TRACE /get HTTP/1.0\r\n\r\n",
         b"HTTP/1.0 405 Method Not Allowed\r\nConnection: close\r\nAllow: GET\r\nContent-Length: 19\r\n\r\nMethod Not Allowed\n")?;
