@@ -241,7 +241,7 @@ These runs use the split of two CPUs each for server and client, shared CPUs, an
 - **Take a ready report before waiting:** no effect beyond the variation between pairs.
 - **Take up to eight reports at once:** requests get stuck behind a busy worker while others are free. With 64 clients and handlers that wait for 1 ms, P50 is 5.5 times as high.
 
-**The expiration sweep is not the cause.** Fang visits every connection slot about every 10 ms to find expired connections. [Run 51205308330](https://github.com/hvckfy/Rattle-Fang/actions/runs/51205308330) changes only that sweep (split, 80% rate, eight runners, 48 pairs per cell). Values are paired medians for P99 with 95% intervals:
+**The expiration sweep is not the dominant cause.** Fang visits every connection slot about every 10 ms to find expired connections. [Run 51205308330](https://github.com/hvckfy/Rattle-Fang/actions/runs/51205308330) changes only that sweep (split, 80% rate, eight runners, 48 pairs per cell). Values are paired medians for P99 with 95% intervals:
 
 | Variant | 64 clients | 256 clients |
 | --- | ---: | ---: |
@@ -250,20 +250,34 @@ These runs use the split of two CPUs each for server and client, shared CPUs, an
 | Smaller queue, so fewer slots | -6% (-19 to +3) | +2% (-6 to +12) |
 | Axum | -15% (-31 to -9) | -12% (-19 to -5) |
 
-A sweep takes 15 µs at the median and is active for less than 0.2% of the time. An effect of a few percent stays possible.
+P99 does not follow the frequency of the sweep, so the experiment does not support it as a dominant cause. The intervals still allow an effect of a few percent. A sweep takes 15 µs at the median and is active for less than 0.2% of the time.
 
-**Memory and Keratine at the same rate.** The same run compares the servers with keep-alive at 80% rate on four runners. The memory columns show RSS after the measured requests in the split, with 64, 256 and 1,024 clients. The P99 columns show medians of 24 samples in the same order:
+**Memory and Keratine at the same rate.** The same run compares the servers with keep-alive at 80% rate on four runners. RSS and PSS are medians after the measured requests in the split, and P99 values are medians of 24 samples. Each cell lists 64, 256 and 1,024 clients:
 
-| Server | RSS, MiB | P99 shared, ms | P99 split, ms |
-| --- | ---: | ---: | ---: |
-| Fang | 3.8 / 3.8 / 3.8 | 1.5 / 5.8 / 32 | 2.8 / 14 / 59 |
-| Axum | 5.2 / 9.1 / 23 | 2.1 / 8.2 / 37 | 2.1 / 13 / 52 |
-| Gin | 16 / 20 / 43 | 4.8 / 17 / 48 | 3.2 / 16 / 56 |
-| Keratine | 5.9 / 6.0 / 6.8 | 3.6 / 13 / 41 | 9.7 / 16 / 59 |
+| Server | RSS, MiB | PSS, MiB | P99 shared, ms | P99 split, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fang | 3.8 / 3.8 / 3.8 | 3.8 / 3.8 / 3.8 | 1.5 / 5.8 / 32 | 2.8 / 14 / 59 |
+| Axum | 5.2 / 9.1 / 22.7 | 3.0 / 6.9 / 20.4 | 2.1 / 8.2 / 37 | 2.1 / 13 / 52 |
+| Gin | 15.7 / 19.9 / 43.1 | 15.7 / 19.9 / 43.1 | 4.8 / 17 / 48 | 3.2 / 16 / 56 |
+| Keratine | 5.9 / 6.0 / 6.8 | 5.8 / 6.0 / 6.8 | 3.6 / 13 / 41 | 9.7 / 16 / 59 |
 
-The Fang row is the base without the lasting registration, which uses the same memory.
+With 64 clients, Axum has the lowest PSS. The Fang row is the base `c5c7d62`. The lasting registration in this run is `fa17ccb`, an experiment from before the handling of terminal events was fixed, and it uses the same memory. Neither is the merged version of that change.
 
-**Where the slowest requests wait.** [Run 51212970238](https://github.com/hvckfy/Rattle-Fang/actions/runs/51212970238) follows one request in 16 with kernel probes on both sides of the connection (three Xeon, one EPYC). For the slowest 1% of these exchanges in the split at 80% rate, Fang needs 0.03 to 0.05 ms from the arrival of the request to its first receive. The response then waits 1.1 to 11.6 ms in the client's socket until the client reads it. The client also sends late, and that delay is about 90% of the latency of the slowest requests. The P99 in the split therefore describes mostly the load generator. Why Axum still has a lower P99 in most cells is not proven. The probes raise P99 on the EPYC runner by up to four times, so its stage times are only qualitative. [Issue #370](https://github.com/hvckfy/Rattle-Fang/issues/370) has the full results and stays open.
+**Where the slowest requests wait.** [Run 51212970238](https://github.com/hvckfy/Rattle-Fang/actions/runs/51212970238) compares the same Fang revisions with Axum on three Xeon runners and one EPYC runner, with 16 pairs per cell. It measures two different tails in the split at 80% rate:
+
+- **Slowest 1% of the sampled exchanges:** kernel probes follow one request in 16. The time from the arrival at the server socket (`sock_def_readable`) to the first receive (`tcp_recvmsg`) is 0.03 to 0.05 ms in Fang and 0.06 to 0.40 ms in Axum. The time from the arrival of the response at the client socket to the receive of the client dominates, with 1.1 to 11.6 ms for both.
+- **Slowest 1% against the schedule:** in separate samples without probes, 87% to 92% of this latency is the delay before the client sends the request.
+
+In the samples without probes, the P99 of Axum differs from Fang by -21% (-29 to 0) with 64 clients, +8% (-4 to +30) with 256 and -6% (-15 to -1) with 1,024. The difference with 256 clients has the opposite sign in the earlier runs.
+
+These results have limits:
+
+- **Scope:** they describe this load generator at these fixed rates, not P99 in general. They show where the time passes, not why it differs between the servers.
+- **Probes:** they raise P99 by up to four times on the EPYC runner, so its stage times are only qualitative.
+- **Saturated client:** on the EPYC runner, the client does not always reach the 80% rate with 1,024 clients.
+- **Combined stage:** the time before the first receive includes the watcher, the wake-up, the claim of the slot and the wait for a CPU.
+
+[Issue #370](https://github.com/hvckfy/Rattle-Fang/issues/370) has the full results and stays open. [Issue #396](https://github.com/hvckfy/Rattle-Fang/issues/396) tracks the load generator.
 
 ### Axum
 
