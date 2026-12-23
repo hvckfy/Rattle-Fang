@@ -1,0 +1,21 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_crypto",
+    deps = ["@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "crypto_test",
+    crate = ":fang_crypto",
+    cc_deps = [],
+    axioms = [
+        "fang_tls_openssl::ffi::fang_crypto_hmac_sha256",
+        "fang_tls_openssl::ffi::fang_crypto_random_fill",
+        "fang_tls_openssl::ffi::fang_crypto_constant_time_eq",
+        "fang_tls_openssl::ffi::fang_crypto_cleanse",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)

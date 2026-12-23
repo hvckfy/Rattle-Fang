@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "consumer",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    deps = ["@fang_crypto//:fang_crypto", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = [
+        "fang_tls_openssl::ffi::fang_crypto_hmac_sha256",
+        "fang_tls_openssl::ffi::fang_crypto_random_fill",
+        "fang_tls_openssl::ffi::fang_crypto_constant_time_eq",
+        "fang_tls_openssl::ffi::fang_crypto_cleanse",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)
