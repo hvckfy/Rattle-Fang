@@ -1,8 +1,8 @@
 #![dialect(Rattle)]
 
 // A DATA frame spends its complete wire payload, including padding. A
-// discarded frame spends only connection credit. The two ledgers do not
-// share debt, and removing a stream never changes the connection ledger.
+// frame discarded at flow-control admission spends only connection credit.
+// Removing a stream never changes the connection ledger.
 pub(crate) const INITIAL_WINDOW: usize = 65535;
 pub(crate) const MAX_WINDOW: usize = 0x7fff_ffff;
 pub(crate) const MAX_FRAME: usize = 16384;

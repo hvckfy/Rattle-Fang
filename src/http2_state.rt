@@ -406,8 +406,8 @@ impl Connection {
         Ok(())
     }
 
-    /// Positive increments can be emitted as WINDOW_UPDATE immediately after
-    /// a reservation-backed credit return. No double return is permitted.
+    /// Restore reserved capacity only after the complete WINDOW_UPDATE
+    /// reaches the wire. Each positive return reduces the outstanding debt.
     pub(super) fn credit_connection(&mut self, bytes: usize) -> bool {
         self.receive.restore(bytes, true)
     }
