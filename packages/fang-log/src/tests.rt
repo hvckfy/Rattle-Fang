@@ -49,18 +49,13 @@ fn blocked_writer_cannot_hold_producers_and_shutdown_is_bounded() {
         Ok(())
     }).unwrap();
     let p = owner.producer();
-    // Acquire the same admission gate deliberately to deterministically
-    // verify no waiting on gate contention.
-    let mut held = false;
-    for _ in 0..5000 {
-        if p.state.enter() { held = true; break; }
-        thread::sleep(POLL);
+    // Hold the queue guard deliberately to witness a nonblocking drop.
+    {
+        let _held = p.state.queue.lock().unwrap();
+        p.submit(&event());
     }
-    assert!(held);
-    p.submit(&event());
-    p.state.leave();
     assert_eq!(p.counts().contention, 1);
-    // Initial acceptance while the polling worker may briefly hold the gate.
+    // Initial acceptance while the polling worker may briefly hold the queue guard.
     let mut submissions = 1u64;
     while p.counts().accepted == 0 {
         p.submit(&event());
