@@ -1,0 +1,60 @@
+#![dialect(Rust)]
+
+use fang::{App, Http2Config, Http2Server, Response, Status};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/health", |_, _| Response::text("ok"))?;
+    app.get(b"/large", |_, _| Response::new(Status::Ok, vec![b'x'; 32768]).ok_or(fang::ApplicationError::Internal))?;
+    app.post(b"/echo", |request, _| Response::new(Status::Ok, request.body().to_vec()).ok_or(fang::ApplicationError::Internal))?;
+    app.get(b"/trailer", |request: &fang::Request, _: &mut fang::RequestValues| {
+        let mut response = Response::text("answer")?;
+        response.add_http2_trailer(request, b"x-result", b"ok").map_err(|_| fang::ApplicationError::Internal)?;
+        Ok(response)
+    })?;
+    app.get(b"/empty-trailer", |request: &fang::Request, _: &mut fang::RequestValues| {
+        let mut response = Response::new(Status::Ok, Vec::new()).ok_or(fang::ApplicationError::Internal)?;
+        response.add_http2_trailer(request, b"grpc-status", b"7").map_err(|_| fang::ApplicationError::Internal)?;
+        Ok(response)
+    })?;
+    app.head(b"/head-trailer", |request: &fang::Request, _: &mut fang::RequestValues| {
+        let mut response = Response::text("answer")?;
+        assert!(response.add_http2_trailer(request, b"x-result", b"no").is_err());
+        Ok(response)
+    })?;
+    let started = Arc::new(AtomicUsize::new(0));
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let observed_start = started.clone();
+    let observed_cancel = cancelled.clone();
+    app.get(b"/cancel", move |request: &fang::Request, _: &mut fang::RequestValues| {
+        let context = request.http2_context().ok_or(fang::ApplicationError::Internal)?;
+        assert!(context.deadline() > std::time::Instant::now());
+        started.fetch_add(1, Ordering::Release);
+        while !context.is_cancelled() { thread::sleep(Duration::from_millis(1)); }
+        cancelled.fetch_add(1, Ordering::Release);
+        Ok(Response::no_content())
+    })?;
+    app.get(b"/observe", move |_: &fang::Request, _: &mut fang::RequestValues| {
+        Response::text(&format!("{}:{}", observed_start.load(Ordering::Acquire), observed_cancel.load(Ordering::Acquire)))
+    })?;
+    let router = app.into_router()?;
+    let server = Http2Server::bind("127.0.0.1:0", Http2Config { connections: 64, workers: 4, drain_timeout: Duration::from_secs(2) })?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run(&router, &stop);
+        control.join().unwrap()?;
+        served
+    })
+}

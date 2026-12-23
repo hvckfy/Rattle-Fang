@@ -298,3 +298,11 @@ program_test(
     deps = ["@fang//:fang", "@rattle//library/std"],
     interpret = False,
 )
+
+rattle_binary(
+    name = "http2_fixture",
+    root = "http2_fixture.rt",
+    srcs = ["http2_fixture.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+)
