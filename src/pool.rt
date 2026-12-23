@@ -15,7 +15,7 @@ use std::mem;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -110,8 +110,8 @@ pub(super) struct Pool<'a> {
     call: Condvar,
     /// Held while the listener is released. Then the end of the drain, or None after a failure.
     gate: Mutex<Option<Instant>>,
-    /// False once admission ends.
-    open: AtomicBool,
+    /// False once admission ends. Requests share it to report that the server is stopping.
+    open: Arc<AtomicBool>,
     /// True once parked connections are closed for good.
     closed: AtomicBool,
     slots: Vec<Mutex<Slot>>,
@@ -142,7 +142,7 @@ impl<'a> Pool<'a> {
             watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
             call: Condvar::new(),
             gate: Mutex::new(None),
-            open: AtomicBool::new(true),
+            open: Arc::new(AtomicBool::new(true)),
             closed: AtomicBool::new(false),
             slots,
             room: Mutex::new(Room { upgrades: 0, deferred: 0, free, lingering: VecDeque::new() }),
@@ -457,7 +457,8 @@ impl<'a> Pool<'a> {
             let peer = lease.connection.peer;
             let next = exchange_message_mode(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
                 self.budget.as_ref(), followup, served + 1 < self.max_requests, &|| self.may_continue(),
-                &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0, self.defer_limit != 0);
+                &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0,
+                self.defer_limit != 0, Some(&self.open));
             let Some(next) = next else { return self.finish(lease) };
             match next {
                 Next::Request => { lease.connection.served = served + 1; followup = true; }

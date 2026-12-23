@@ -249,6 +249,16 @@ program_test(
 )
 
 program_test(
+    name = "interruption_example",
+    root = "interruption_example.rt",
+    srcs = ["interruption_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    interpret = False,
+    loopback = True,
+)
+
+program_test(
     name = "trusted_proxy_example",
     root = "trusted_proxy_example.rt",
     srcs = ["trusted_proxy_example.rt"],
