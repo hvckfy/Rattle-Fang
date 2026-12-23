@@ -101,9 +101,16 @@ impl Http2Context {
     /// True after an observed reset, lost connection, drain expiry or deadline.
     /// Clock failure is treated as cancellation. A synchronous callback must
     /// check and return itself; a result after cancellation cannot publish.
-    pub fn is_cancelled(&self) -> bool {
-        if *self.gate.lock().unwrap() == TaskGate::Cancelled { return true; }
-        match Instant::try_now() { Ok(now) => now >= self.deadline, Err(_) => true }
+    pub fn is_cancelled(&self) -> bool { self.cancelled_at(Instant::try_now().ok()) }
+
+    // Cancellation is monotonic. A transient clock failure or a callback's
+    // observation of its deadline must also prevent later publication.
+    fn cancelled_at(&self, now: Option<Instant>) -> bool {
+        let mut gate = self.gate.lock().unwrap();
+        if *gate == TaskGate::Cancelled { return true; }
+        let expired = match now { Some(now) => now >= self.deadline, None => true };
+        if expired { *gate = TaskGate::Cancelled; }
+        expired
     }
 }
 
@@ -587,8 +594,14 @@ impl<'a> Session<'a> {
         let Completion { identity, id, method, result, reservation } = completion;
         if identity != self.identity || self.fatal || !self.state.can_publish(id) { return Ok(()); }
         let Some(index) = self.index(id) else { return Ok(()); };
-        if !matches!(&self.slots[index].phase, Phase::Running(Some(_))) { return Ok(()); }
-        if now >= self.slots[index].deadline { return self.reset_local(id, CANCEL); }
+        let admitted = match &self.slots[index].phase {
+            Phase::Running(Some(gate)) => *gate.lock().unwrap() == TaskGate::Started,
+            _ => return Ok(()),
+        };
+        // The worker completed before it entered this mailbox. No handler can
+        // change its gate after publication, and only this owner cancels it
+        // from the connection side. Never publish a latched cancellation.
+        if !admitted || now >= self.slots[index].deadline { return self.reset_local(id, CANCEL); }
         let limit = self.state.peer_header_list();
         let response = match result {
             WorkResult::Cancelled => return self.reset_local(id, CANCEL),
@@ -1471,6 +1484,18 @@ fn reset_after_trailing_header_start_finishes_selected_wire_only() {
     session.wrote(end.len() - 1).unwrap();
     assert!(session.output().unwrap().is_none());
     assert_eq!(budget.left(), STREAM_BYTES);
+
+    // The selected but not yet started trailing block may be discarded.
+    // No bytes for that reset stream can be published afterwards.
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router)).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap()[4], END_HEADERS);
+    assert_eq!(take_wire(&mut session).unwrap()[4], 0);
+    assert_eq!(session.output().unwrap().unwrap()[4], END_HEADERS | END_STREAM);
+    session.receive(&client(Kind::Reset, 0, 3, &[0,0,0,8]), 0).unwrap();
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
 }
 
 #[test]
@@ -1483,4 +1508,29 @@ fn context_observes_cancellation_and_deadline_without_owning_socket() {
     assert!(context.is_cancelled());
     let deadline = Http2Context { gate: Arc::new(Mutex::new(TaskGate::Started)), deadline: now };
     assert!(deadline.is_cancelled());
+}
+
+#[test]
+fn observed_clock_failure_latches_and_blocks_even_an_on_time_completion() {
+    fn answer(req: &Request) -> Result<Response, crate::RequestError> {
+        let context = req.http2_context().unwrap();
+        assert!(!context.is_cancelled());
+        assert!(context.cancelled_at(None));
+        // A subsequent successful clock read before the deadline cannot revive.
+        assert!(context.cancelled_at(Some(Instant::now())));
+        Ok(Response::new(crate::Status::Ok, b"must not publish".to_vec()).unwrap())
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"GET", b"/", answer, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    let completion = work.run(&router);
+    assert!(matches!(&completion.result, WorkResult::Draft(_)));
+    session.complete_at(completion, 1).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,1,0,0,0,8]);
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
 }
