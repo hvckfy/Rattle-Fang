@@ -12,7 +12,9 @@ const CONTROL_MODIFY: u32 = 3;
 const CONTROL_DELETE: u32 = 2;
 const READABLE: u32 = 1;
 const WRITABLE: u32 = 4;
+const PEER_CLOSED: u32 = 0x2000;
 const ONE_SHOT: u32 = 0x4000_0000;
+const EVERY_ARRIVAL: u32 = 0x8000_0000;
 const NO_TIMEOUT: u32 = 0xffff_ffff;
 const DONT_WAIT: u32 = 0x40;
 const DONT_WAIT_OR_SIGNAL: u32 = 0x4040;
@@ -21,12 +23,15 @@ const INTERRUPTED: isize = -4;
 
 /// Reported to every current and later waiter after `ring`.
 pub(super) const BELL: u64 = 0xffff_ffff_ffff_fffe;
+/// Added to the token of a lasting registration once the peer has sent its last byte.
+pub(super) const ENDED_TOKEN: u64 = 0x4000_0000;
 
 /// Descriptors that report readability to one waiter at a time.
 ///
-/// A registration reports once and then stays silent until it is armed again, so
-/// whoever takes its token owns the descriptor until then. Closing a descriptor
-/// ends its registration.
+/// A registration for one report stays silent after it until it is armed again, so
+/// whoever takes its token owns the descriptor until then. A lasting registration
+/// reports every arrival, also while somebody owns the descriptor. Closing a
+/// descriptor ends its registration.
 pub(super) struct Readiness {
     events: OwnedFd,
     bell: OwnedFd,
@@ -47,6 +52,12 @@ impl Readiness {
         self.register(fd, READABLE | ONE_SHOT, token)
     }
 
+    /// Register a socket for a report of every arrival. Bytes that stay unread are
+    /// not reported again.
+    pub(super) fn add_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.register(fd, READABLE | PEER_CLOSED | EVERY_ARRIVAL, token)
+    }
+
     fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
         let event = encode(interest, token);
         let answer = linux::epoll_ctl_add(self.events.as_raw_fd() as u32, CONTROL_ADD, fd as u32, Some(&event));
@@ -58,8 +69,14 @@ impl Readiness {
         self.arm_socket(fd, token, true, false)
     }
 
-    /// Rearm a registered socket for input, pending output, or both. Normal
-    /// HTTP connections retain their readable-only registration.
+    /// Make a registration lasting. Pending bytes or a pending close report at once.
+    pub(super) fn arm_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        let event = encode(READABLE | PEER_CLOSED | EVERY_ARRIVAL, token);
+        let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
+        checked(answer).map(|_| ())
+    }
+
+    /// Rearm a registered socket for input, pending output, or both.
     pub(super) fn arm_socket(&self, fd: RawFd, token: u64, read: bool, write: bool) -> io::Result<()> {
         if !read && !write { return Err(io::ErrorKind::InvalidInput.into()); }
         let interest = (if read { READABLE } else { 0 }) | (if write { WRITABLE } else { 0 });
@@ -167,8 +184,9 @@ fn encode(interest: u32, token: u64) -> [u8; 12] {
 }
 
 fn decode(event: [u8; 12]) -> u64 {
-    let [_, _, _, _, a, b, c, d, e, f, g, h] = event;
-    u64::from_le_bytes([a, b, c, d, e, f, g, h])
+    let [i, j, k, l, a, b, c, d, e, f, g, h] = event;
+    let token = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+    if u32::from_le_bytes([i, j, k, l]) & PEER_CLOSED != 0 { token | ENDED_TOKEN } else { token }
 }
 
 pub(super) fn owned(answer: isize) -> io::Result<OwnedFd> {
@@ -246,6 +264,31 @@ fn a_registration_reports_once_until_it_is_armed_again() {
     assert_eq!(readiness.wait().unwrap(), Some(BELL));
     assert_eq!(readiness.wait().unwrap(), Some(BELL));
     assert_eq!(readiness.look().unwrap(), Some(BELL));
+}
+
+#[test]
+fn a_lasting_registration_reports_every_arrival() {
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let readiness = Readiness::new().unwrap();
+    let fd = stream.as_raw_fd();
+    readiness.add_lasting(fd, 1).unwrap();
+    assert_eq!(readiness.look().unwrap(), None);
+    // The first byte stays unread, and the second one still reports.
+    for _ in 0..2 {
+        client.write_all(b"a").unwrap();
+        assert_eq!(readiness.wait().unwrap(), Some(1));
+        assert_eq!(readiness.look().unwrap(), None);
+    }
+    // Arming again reports what is unread.
+    readiness.arm_lasting(fd, 2).unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(2));
+    client.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(readiness.wait().unwrap(), Some(2 | ENDED_TOKEN));
+    assert_eq!(readiness.look().unwrap(), None);
 }
 
 #[test]
