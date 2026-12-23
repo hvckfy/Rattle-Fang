@@ -81,7 +81,7 @@ jobs:
         run: |
           python3 -I exercise.py --binary bazel-bin/profile_fixture \
             --core-binary "$RUNNER_TEMP/fang-prof-core/tools/fang-prof/bazel-bin/profile_fixture" \
-            --output "$RUNNER_TEMP/fang-prof-output"
+            --output "$RUNNER_TEMP/fang-prof-output" --placement both
       - name: Retain structured profiles
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

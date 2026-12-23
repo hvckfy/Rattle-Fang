@@ -21,6 +21,9 @@ ROLLUP = ("Rss", "Pss", "Pss_Anon", "Pss_File", "Pss_Shmem", "Anonymous",
           "Shared_Clean", "Shared_Dirty", "Private_Clean", "Private_Dirty", "Swap")
 STATUS = ("VmRSS", "VmHWM", "RssAnon", "RssFile", "RssShmem")
 EVENTS = ("task-clock", "context-switches", "cycles", "instructions")
+SYSCALL_EVENTS = ("raw_syscalls:sys_enter", "syscalls:sys_enter_epoll_wait", "syscalls:sys_enter_epoll_ctl",
+                  "syscalls:sys_enter_accept4", "syscalls:sys_enter_recvfrom", "syscalls:sys_enter_sendto",
+                  "syscalls:sys_enter_read", "syscalls:sys_enter_write", "syscalls:sys_enter_close")
 MAP_HEADER = re.compile(r"^([0-9a-f]+)-([0-9a-f]+)\s+\S+\s+\S+\s+\S+\s+\d+\s*(.*)$")
 
 
@@ -95,7 +98,27 @@ def mapping_summary(text):
     return groups
 
 
-def thread_snapshot(directory):
+def schedstats_state(proc):
+    try:
+        value = bounded_text(proc / "sys/kernel/sched_schedstats", 128).strip()
+    except (OSError, ValueError):
+        return unavailable("kernel schedstats control unreadable")
+    if value not in ("0", "1"):
+        return unavailable("unexpected kernel schedstats state")
+    return measured(value == "1")
+
+
+def schedstat_fields(text):
+    fields = text.split()
+    if len(fields) != 3 or any(not part.isascii() or not part.isdecimal() or len(part) > 20 for part in fields):
+        raise ValueError("unexpected schedstat fields")
+    values = tuple(map(int, fields))
+    if any(v > (1 << 64) - 1 for v in values):
+        raise ValueError("schedstat exceeds u64")
+    return values
+
+
+def thread_snapshot(directory, schedstats=False):
     threads = {}
     skipped = 0
     for path in (directory / "task").iterdir():
@@ -104,17 +127,25 @@ def thread_snapshot(directory):
         if len(threads) + skipped >= MAX_THREADS:
             raise ValueError("thread count exceeds collection bound")
         try:
-            before = stat_fields(bounded_text(path / "stat", 65536))["start_ticks"]
+            before = stat_fields(bounded_text(path / "stat", 65536))
             fields = numeric_fields(bounded_text(path / "status", 65536),
                                     ("voluntary_ctxt_switches", "nonvoluntary_ctxt_switches"))
-            after = stat_fields(bounded_text(path / "stat", 65536))["start_ticks"]
+            scheduler = None
+            if schedstats:
+                try:
+                    scheduler = schedstat_fields(bounded_text(path / "schedstat", 256))
+                except (OSError, ValueError):
+                    pass
+            after = stat_fields(bounded_text(path / "stat", 65536))
         except (OSError, ValueError, IndexError):
             skipped += 1
             continue
-        if before != after or any(item["status"] != "measured" for item in fields.values()):
+        if before["start_ticks"] != after["start_ticks"] or after["state"] in ("Z", "X", "x") or any(
+                item["status"] != "measured" for item in fields.values()):
             skipped += 1
             continue
-        threads[(path.name, before)] = tuple(item["value"] for item in fields.values())
+        threads[(path.name, before["start_ticks"])] = (*[item["value"] for item in fields.values()],
+                                                        after["user_ticks"], after["system_ticks"], scheduler)
     return threads, skipped
 
 
@@ -125,21 +156,21 @@ def read_optional(function):
         return unavailable("procfs unreadable, malformed or collection bound reached")
 
 
-def snapshot(pid, start_ticks, proc=Path("/proc")):
+def snapshot(pid, start_ticks, proc=Path("/proc"), schedstats=False):
     directory = proc / str(pid)
     before = stat_fields(bounded_text(directory / "stat", 65536))
-    if before["start_ticks"] != start_ticks:
-        raise ValueError("process identity changed")
+    if before["start_ticks"] != start_ticks or before["state"] in ("Z", "X", "x"):
+        raise ValueError("process identity changed or ended")
     memory = read_optional(lambda: numeric_fields(bounded_text(directory / "status", 65536), STATUS, True))
     rollup = read_optional(lambda: numeric_fields(bounded_text(directory / "smaps_rollup"), ROLLUP, True))
     maps = read_optional(lambda: mapping_summary(bounded_text(directory / "maps")))
     try:
-        threads = thread_snapshot(directory)
+        threads = thread_snapshot(directory, schedstats)
     except (OSError, ValueError):
         threads = None
     after = stat_fields(bounded_text(directory / "stat", 65536))
-    if after["start_ticks"] != start_ticks:
-        raise ValueError("process identity changed")
+    if after["start_ticks"] != start_ticks or after["state"] in ("Z", "X", "x"):
+        raise ValueError("process identity changed or ended")
     data = {"monotonic_ns": time.monotonic_ns(), "user_ticks": after["user_ticks"],
             "system_ticks": after["system_ticks"], "threads": after["threads"],
             "status_memory_bytes": memory, "smaps_rollup_bytes": rollup,
@@ -171,6 +202,59 @@ def switch_delta(before, after):
     return measured(result)
 
 
+def thread_cpu_delta(before, after, ticks, scheduler_available):
+    if before is None or after is None:
+        return unavailable("thread status unavailable")
+    left, skipped_left = before
+    right, skipped_right = after
+    common = sorted(left.keys() & right.keys())
+    if not common:
+        return unavailable("no surviving observed threads")
+    rows = []
+    scheduler_rows = []
+    for key in common:
+        a, b = left[key], right[key]
+        if len(a) < 5 or len(b) < 5:
+            return unavailable("thread CPU fields unavailable")
+        user, system = b[2] - a[2], b[3] - a[3]
+        if user < 0 or system < 0:
+            return unavailable("thread CPU counter decreased")
+        sched = unavailable("kernel schedstats disabled, changed or unreadable") if not scheduler_available else \
+            unavailable("thread schedstat unreadable")
+        if scheduler_available and a[4] is not None and b[4] is not None:
+            runtime, wait, slices = (end - start for start, end in zip(a[4], b[4], strict=True))
+            if min(runtime, wait, slices) >= 0:
+                values = {"runtime_ns": runtime, "runnable_wait_ns": wait, "timeslices": slices}
+                sched = measured(values)
+                scheduler_rows.append(values)
+            else:
+                sched = unavailable("thread schedstat counter decreased")
+        rows.append({"thread_index": len(rows), "user_seconds": user / ticks, "system_seconds": system / ticks,
+                     "scheduler": sched})
+    thread_partial = bool(skipped_left or skipped_right or left.keys() != right.keys())
+    scheduler = unavailable("kernel schedstats disabled, changed or unreadable")
+    if scheduler_available:
+        if scheduler_rows:
+            totals = {key: sum(row[key] for row in scheduler_rows) for key in scheduler_rows[0]}
+            totals["observed_threads"] = len(scheduler_rows)
+            scheduler = measured(totals)
+            if thread_partial or len(scheduler_rows) != len(rows):
+                scheduler = {"status": "partial", "reason": "surviving readable threads only", "value": totals}
+        else:
+            scheduler = unavailable("no surviving threads with readable nondecreasing schedstat")
+    result = {"scope": "threads with complete observations at both endpoints; indices local to this report",
+              "user_seconds": sum(row["user_seconds"] for row in rows),
+              "system_seconds": sum(row["system_seconds"] for row in rows),
+              "tick_seconds": 1 / ticks, "observed_surviving_threads": len(rows),
+              "new_observed_threads": len(right.keys() - left.keys()),
+              "retired_observed_threads": len(left.keys() - right.keys()),
+              "unreadable_thread_snapshots": skipped_left + skipped_right,
+              "threads": rows, "scheduler": scheduler}
+    if thread_partial:
+        return {"status": "partial", "reason": "surviving threads only; churn may omit CPU", "value": result}
+    return measured(result)
+
+
 def cpu_delta(before, after, ticks):
     user = after["user_ticks"] - before["user_ticks"]
     system = after["system_ticks"] - before["system_ticks"]
@@ -182,8 +266,8 @@ def cpu_delta(before, after, ticks):
                      "tick_seconds": 1 / ticks})
 
 
-def parse_stat(text):
-    counters = {event: unavailable("not reported") for event in EVENTS}
+def parse_stat(text, events=EVENTS):
+    counters = {event: unavailable("not reported") for event in events}
     for line in text.splitlines():
         fields = line.split(";")
         if len(fields) < 3 or fields[2].strip() not in counters:
@@ -201,8 +285,8 @@ def parse_stat(text):
     return counters
 
 
-def stat_report(text):
-    counters = parse_stat(text)
+def stat_report(text, events=EVENTS):
+    counters = parse_stat(text, events)
     count = sum(item["status"] == "measured" for item in counters.values())
     if not count:
         return unavailable("no perf counters measured")
@@ -266,8 +350,9 @@ class Perf:
         if shutil.which("perf") is None:
             self.reason = "perf executable not installed"
             return
-        command = (["perf", "stat", "--no-big-num", "-x", ";", "-e", ",".join(EVENTS),
-                    "-p", str(pid), "--no-inherit", "--", "sleep", str(duration)] if mode == "stat" else
+        self.events = SYSCALL_EVENTS if mode == "syscalls" else EVENTS
+        command = (["perf", "stat", "--no-big-num", "-x", ";", "-e", ",".join(self.events),
+                    "-p", str(pid), "--no-inherit", "--", "sleep", str(duration)] if mode in ("stat", "syscalls") else
                    ["perf", "record", "-e", "cpu-clock", "-F", "49", "-p", str(pid),
                     "--no-inherit", "-o", str(self.data), "--", "sleep", str(duration)])
         try:
@@ -306,14 +391,15 @@ class Perf:
                 message = bounded_text(self.output).lower()
                 if "permission" in message or "access to performance" in message or "perf_event_paranoid" in message:
                     return unavailable("perf denied by kernel or runner permissions; no permissions changed")
-                if "not supported" in message or "unknown event" in message:
+                if ("not supported" in message or "unknown event" in message or "event syntax error" in message
+                        or ("tracepoint" in message and "not found" in message)):
                     return unavailable("requested perf event or recording mode unsupported")
             except (OSError, ValueError):
                 pass
             return unavailable("perf failed; no permissions changed")
         try:
-            if self.mode == "stat":
-                result = stat_report(bounded_text(self.output))
+            if self.mode in ("stat", "syscalls"):
+                result = stat_report(bounded_text(self.output), self.events)
                 return result if self.same_target() else unavailable(PERF_IDENTITY)
             report_path = self.directory / "perf-report"
             with report_path.open("wb") as stream:
@@ -337,7 +423,9 @@ class Perf:
 def profile(pid, duration, interval, perf_mode, proc=Path("/proc")):
     first_stat = stat_fields(bounded_text(proc / str(pid) / "stat", 65536))
     ticks = os.sysconf("SC_CLK_TCK")
-    first, first_threads = snapshot(pid, first_stat["start_ticks"], proc)
+    schedstats_before = schedstats_state(proc)
+    schedstats_enabled = schedstats_before["value"] is True
+    first, first_threads = snapshot(pid, first_stat["start_ticks"], proc, schedstats_enabled)
     rows = [first]
     last_threads = first_threads
     with tempfile.TemporaryDirectory(prefix="fang-prof-") as temporary:
@@ -348,7 +436,7 @@ def profile(pid, duration, interval, perf_mode, proc=Path("/proc")):
             deadline = min(start + index * interval, start + duration)
             time.sleep(max(0, deadline - time.monotonic()))
             try:
-                row, last_threads = snapshot(pid, first_stat["start_ticks"], proc)
+                row, last_threads = snapshot(pid, first_stat["start_ticks"], proc, schedstats_enabled)
             except (OSError, ValueError, IndexError):
                 ended = "process ended, identity changed or procfs became unreadable"
                 break
@@ -356,13 +444,18 @@ def profile(pid, duration, interval, perf_mode, proc=Path("/proc")):
             if deadline >= start + duration or time.monotonic() >= start + duration:
                 break
         result = perf.finish(identity_lost=ended is not None)
-    return {"schema_version": 1, "scope": "one Linux process, no descendants", "pid": pid,
+    schedstats_after = schedstats_state(proc)
+    scheduler_available = schedstats_enabled and schedstats_after["value"] is True
+    return {"schema_version": 2, "scope": "one Linux process, no descendants", "pid": pid,
             "process_start_ticks": first_stat["start_ticks"], "requested_seconds": duration,
             "requested_interval_seconds": interval, "samples": rows, "status": "partial" if ended else "complete",
             "reason": ended, "cpu": cpu_delta(rows[0], rows[-1], ticks) if len(rows) > 1 else unavailable("only one sample"),
             "context_switches": switch_delta(first_threads, last_threads) if len(rows) > 1 else unavailable("only one sample"),
+            "thread_cpu": thread_cpu_delta(first_threads, last_threads, ticks, scheduler_available) if len(rows) > 1 else unavailable("only one sample"),
+            "schedstats_state": {"first": schedstats_before, "last": schedstats_after},
             "perf": {"mode": perf_mode, "result": result,
-                     "call_stacks": unavailable("not captured; unwind and inlining fidelity not established")},
+                     "call_stacks": unavailable("not captured; unwind and inlining fidelity not established"),
+                     "syscall_durations": unavailable("counts only; no entry/exit event correlation")},
             "limits": {"samples": MAX_SAMPLES, "threads": MAX_THREADS, "proc_file_bytes": MAX_PROC_BYTES,
                        "perf_file_bytes": MAX_PERF_BYTES, "symbols": MAX_SYMBOLS}}
 
@@ -393,6 +486,21 @@ def summary(report):
                   f"{c['new_observed_threads']}/{c['retired_observed_threads']}"]
     else:
         lines.append("- Context switches: " + value(switches))
+    thread_cpu = report["thread_cpu"]
+    if thread_cpu["value"] is not None:
+        record = thread_cpu["value"]
+        lines += [f"- Surviving thread CPU ({thread_cpu['status']}): {record['user_seconds']:.4f} s user; "
+                  f"{record['system_seconds']:.4f} s system across {record['observed_surviving_threads']} threads"]
+        scheduler = record["scheduler"]
+        if scheduler["value"] is not None:
+            counts = scheduler["value"]
+            lines += [f"- Scheduler ({scheduler['status']}): {counts['runtime_ns']} ns running, "
+                      f"{counts['runnable_wait_ns']} ns on runqueues; {counts['timeslices']} timeslices "
+                      f"across {counts['observed_threads']} observed threads"]
+        else:
+            lines.append("- Scheduler: " + value(scheduler))
+    else:
+        lines.append("- Thread CPU: " + value(thread_cpu))
     memory = report["samples"][-1]
     lines += ["", "## Final memory snapshot", "", f"Threads: {memory['threads']}", "",
               "| Metric | Bytes |", "| --- | ---: |"]
@@ -415,7 +523,7 @@ def summary(report):
     perf = report["perf"]["result"]
     if perf["value"] is None:
         lines.append(value(perf))
-    elif report["perf"]["mode"] == "stat":
+    elif report["perf"]["mode"] in ("stat", "syscalls"):
         for name, entry in perf["value"].items():
             if entry["value"] is not None:
                 c = entry["value"]
@@ -427,6 +535,8 @@ def summary(report):
         for row in perf["value"]["symbols"]:
             lines.append(f"| {row['symbol']} | {row['sample_percent']:.2f}% |")
     lines += ["", "Call stacks: " + value(report["perf"]["call_stacks"]),
+              "Syscall durations: " + value(report["perf"]["syscall_durations"]),
+              "Runnable wait is scheduler queue time, not all blocked/off-CPU time.",
               "", "Virtual mapping totals are not resident bytes. Context switches may omit transient threads.",
               "The observer itself consumes CPU and does not establish internal request-stage attribution.", ""]
     return "\n".join(lines)
@@ -437,7 +547,7 @@ def main():
     parser.add_argument("--pid", required=True, type=int)
     parser.add_argument("--seconds", type=float, default=3)
     parser.add_argument("--interval", type=float, default=0.25)
-    parser.add_argument("--perf", choices=("none", "stat", "flat"), default="none")
+    parser.add_argument("--perf", choices=("none", "stat", "flat", "syscalls"), default="none")
     parser.add_argument("--output", required=True, type=Path, help="new report directory")
     args = parser.parse_args()
     if args.pid <= 0 or not 0.1 <= args.seconds <= 30 or not 0.1 <= args.interval <= args.seconds:

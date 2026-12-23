@@ -190,6 +190,73 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 exercise.parse_timeline(header + "\n" + malformed)
 
+    def test_schedstat_and_cpu_identity(self):
+        self.assertEqual(prof.schedstat_fields("12 34 56\n"), (12, 34, 56))
+        for malformed in ("1 2", "1 2 -3", "1 2 3 4", "1 2 18446744073709551616"):
+            with self.assertRaises(ValueError):
+                prof.schedstat_fields(malformed)
+        left = ({("1", 10): (5, 6, 10, 4, (100, 20, 1)),
+                 ("2", 7): (3, 5, 9, 2, (30, 2, 1))}, 0)
+        right = ({("1", 10): (6, 9, 20, 6, (300, 55, 3)),
+                  ("2", 8): (5, 9, 50, 20, (500, 60, 9))}, 0)
+        delta = prof.thread_cpu_delta(left, right, 100, True)
+        self.assertEqual(delta["status"], "partial")
+        result = delta["value"]
+        self.assertEqual(result["observed_surviving_threads"], 1)
+        self.assertEqual(result["user_seconds"], 0.1)
+        self.assertEqual(result["system_seconds"], 0.02)
+        self.assertEqual(result["scheduler"]["value"]["runnable_wait_ns"], 35)
+        self.assertEqual(result["scheduler"]["status"], "partial")
+        self.assertNotIn("tid", result["threads"][0])
+        self.assertIsNone(prof.thread_cpu_delta(left, right, 100, False)["value"]["scheduler"]["value"])
+        decreasing = ({("1", 10): (6, 9, 9, 6, (300, 55, 3))}, 0)
+        self.assertEqual(prof.thread_cpu_delta(left, decreasing, 100, True)["status"], "unavailable")
+
+    def test_schedstats_control_unavailable_is_not_zero_wait(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            proc = Path(temporary)
+            self.assertEqual(prof.schedstats_state(proc)["status"], "unavailable")
+            setting = proc / "sys/kernel/sched_schedstats"
+            setting.parent.mkdir(parents=True)
+            setting.write_text("0\n")
+            self.assertIs(prof.schedstats_state(proc)["value"], False)
+            setting.write_text("1\n")
+            self.assertIs(prof.schedstats_state(proc)["value"], True)
+
+    def test_perf_syscall_counter_vocabulary(self):
+        parsed = prof.stat_report("12;;syscalls:sys_enter_epoll_ctl;1000;100.00\n", prof.SYSCALL_EVENTS)
+        self.assertEqual(parsed["status"], "partial")
+        self.assertEqual(parsed["value"]["syscalls:sys_enter_epoll_ctl"]["value"]["count"], 12)
+        self.assertIsNone(parsed["value"]["raw_syscalls:sys_enter"]["value"])
+
+    def test_shared_and_split_cpu_selection(self):
+        masks = exercise.placements({9, 2, 4, 7, 11}, "both")
+        self.assertEqual(masks["shared"], {"server": [2, 4, 7, 9], "client": [2, 4, 7, 9]})
+        self.assertEqual(masks["split"], {"server": [2, 4], "client": [7, 9]})
+        with self.assertRaises(ValueError):
+            exercise.placements({1, 2, 3}, "split")
+
+    def test_paired_statistics_not_ratio_of_unpaired_medians(self):
+        baseline = [{"repetition": n, "v": v} for n, v in enumerate([10, 20, 100])]
+        candidate = [{"repetition": n, "v": v} for n, v in enumerate([20, 10, 100])]
+        with patch("exercise.metrics", side_effect=lambda row: {"rps": row["v"], "pss_bytes": None}):
+            result = exercise.paired_changes(baseline, candidate)
+        self.assertEqual(result["rps"], {"pairs": 3, "median_percent": 0.0, "min_percent": -50.0, "max_percent": 100.0})
+        self.assertIsNone(result["pss_bytes"]["median_percent"])
+        with self.assertRaises(ValueError):
+            exercise.paired_changes(baseline, candidate[:-1])
+
+    def test_mod_anchors_require_expected_legacy_and_lasting_counts(self):
+        old = "MOD"
+        new = "SPAN"
+        lasting = "fn arm_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {"
+        self.assertEqual(prepare_core.replace_mod_calls("MOD MOD", old, new), "SPAN SPAN")
+        self.assertEqual(prepare_core.replace_mod_calls(lasting + " MOD MOD MOD", old, new),
+                         lasting + " SPAN SPAN SPAN")
+        for sample in ("MOD", "MOD MOD MOD", lasting + " MOD MOD"):
+            with self.assertRaises(ValueError):
+                prepare_core.replace_mod_calls(sample, old, new)
+
     def test_collection_bound(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "proc"
