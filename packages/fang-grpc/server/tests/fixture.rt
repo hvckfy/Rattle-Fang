@@ -67,6 +67,8 @@ fn main() -> io::Result<()> {
     let deadline_started = Arc::new(AtomicUsize::new(0));
     let deadline_observed = Arc::new(AtomicUsize::new(0));
     let drain_started = Arc::new(AtomicUsize::new(0));
+    let drain_observed = Arc::new(AtomicUsize::new(0));
+    let stop_requested = Arc::new(AtomicBool::new(false));
     let ds = deadline_started.clone();
     let observed = deadline_observed.clone();
     app.add_unary("/demo.Greeter/DeadlineWitness", move |call: &Call<'_>, _| {
@@ -81,10 +83,20 @@ fn main() -> io::Result<()> {
         Ok(Vec::new())
     }).unwrap();
     let drain_entered = drain_started.clone();
+    let drain_expected = drain_started.clone();
+    let after_stop = drain_observed.clone();
+    let stop_latch = stop_requested.clone();
     app.add_unary("/demo.Greeter/DrainWitness", move |_: &Call<'_>, payload| {
         drain_entered.fetch_add(1, Ordering::Release);
-        thread::sleep(Duration::from_millis(900));
-        Ok(payload.to_vec())
+        // A successful reply must follow actual publication of the stop flag.
+        for _ in 0..5000 {
+            if stop_latch.load(Ordering::Acquire) {
+                after_stop.fetch_add(1, Ordering::Release);
+                return Ok(payload.to_vec());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Err(Status::Internal.into())
     }).unwrap();
     app.add_unary("/demo.Greeter/Witness", move |_: &Call<'_>, _| {
         Ok(vec![deadline_started.load(Ordering::Acquire) as u8,
@@ -93,16 +105,24 @@ fn main() -> io::Result<()> {
     }).unwrap();
     let started = Arc::new(AtomicUsize::new(0));
     let cancelled = Arc::new(AtomicUsize::new(0));
+    let cancelled_early = Arc::new(AtomicUsize::new(0));
+    let observe_early = cancelled_early.clone();
     let observe_started = started.clone();
     let observe_cancelled = cancelled.clone();
     app.add_unary("/demo.Greeter/Cooperative", move |call: &Call<'_>, _| {
         started.fetch_add(1, Ordering::Release);
         while !call.is_cancelled() { thread::sleep(Duration::from_millis(1)); }
+        if Instant::try_now().map_err(|_| Status::Internal)? < call.deadline() {
+            cancelled_early.fetch_add(1, Ordering::Release);
+        }
         cancelled.fetch_add(1, Ordering::Release);
         Ok(Vec::new())
     }).unwrap();
     app.add_unary("/demo.Greeter/Observe", move |_: &Call<'_>, _| {
         Ok(vec![observe_started.load(Ordering::Acquire) as u8, observe_cancelled.load(Ordering::Acquire) as u8])
+    }).unwrap();
+    app.add_unary("/demo.Greeter/ObserveEarlyCancel", move |_: &Call<'_>, _| {
+        Ok(vec![observe_early.load(Ordering::Acquire) as u8])
     }).unwrap();
     let router = app.build().unwrap();
     let server = Http2Server::bind("127.0.0.1:0", Http2Config {
@@ -114,11 +134,13 @@ fn main() -> io::Result<()> {
         let control = scope.spawn(|| {
             let result = io::stdin().read(&mut [0u8; 1]);
             stop.store(true, Ordering::Release);
+            stop_requested.store(true, Ordering::Release);
             result
         });
         println!("READY {}", port);
         let served = server.run(&router, &stop);
         control.join().unwrap()?;
+        assert_eq!(drain_expected.load(Ordering::Acquire), drain_observed.load(Ordering::Acquire));
         served
     })
 }

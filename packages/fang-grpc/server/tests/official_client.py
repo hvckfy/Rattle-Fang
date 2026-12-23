@@ -101,7 +101,8 @@ def deadlines_and_cancellation(channel, observer):
     await_bytes(observer, "Witness", b"\x01\x01\x00")
 
     await_bytes(observer, "Observe", b"\x00\x00")
-    future = unary(channel, "Cooperative").future(b"", timeout=TIMEOUT)
+    await_bytes(observer, "ObserveEarlyCancel", b"\x00")
+    future = unary(channel, "Cooperative").future(b"", timeout=30)
     await_bytes(observer, "Observe", b"\x01\x00")
     assert future.cancel()
     try:
@@ -113,6 +114,8 @@ def deadlines_and_cancellation(channel, observer):
     # The callback observed cancellation and returned; not just a local
     # FutureCancelledError. Raw wire test also independently observes RST.
     await_bytes(observer, "Observe", b"\x01\x01")
+    # The server clock was still before its call deadline when cancellation was observed.
+    await_bytes(observer, "ObserveEarlyCancel", b"\x01")
     assert typed_echo(channel)(UInt32Value(value=9), timeout=TIMEOUT).value == 9
 
 
@@ -122,6 +125,7 @@ def drain(channel, observer, process):
     assert not pending.done(), "admitted call completed before stop"
     process.stdin.write(b"\n")
     process.stdin.flush()
+    # The fixture returns this success only after observing the published stop flag.
     assert pending.result(timeout=TIMEOUT) == b"admitted"
     assert pending.code() == grpc.StatusCode.OK
     assert process.wait(timeout=10) == 0
