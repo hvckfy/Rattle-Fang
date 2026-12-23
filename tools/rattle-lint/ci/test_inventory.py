@@ -48,6 +48,14 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(report["tracked_files"], 3)
         self.assertEqual(report["coverage"], {"supported-subset": 2, "unsupported": 1})
         self.assertEqual(report["finding_counts"], {"RL001": 1})
+        group = report["subsystems"]["(root)"]
+        self.assertEqual(group["definite_findings"], {"RL001": {"error": 1}})
+        self.assertEqual(group["coverage_diagnostics"], {"RL090": {"warning": 1}})
+        self.assertEqual(group["suppressions"], {})
+        self.assertEqual(group["files"], 3)
+        self.assertEqual(inventory_module.subsystem("packages/demo/src/a.rt"), "packages/demo")
+        self.assertEqual(inventory_module.subsystem("tools/lint/cli/a.rt"), "tools/lint")
+        self.assertEqual(inventory_module.subsystem("src/protocol/a.rt"), "src")
         rec = report["files"]["bad.rt"]
         self.assertEqual((rec["findings"][0]["symbol"], rec["findings"][0]["line"]), ("BadName", 2))
         self.assertEqual(rec["blob"], git(self.repo, "rev-parse", sha + ":bad.rt"))

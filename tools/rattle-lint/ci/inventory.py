@@ -141,6 +141,43 @@ def parse_output(output, files, result_code):
         raise ValueError("native exit status and coverage disagree")
     return reports
 
+DEFINITE_RULES = {"RL001", "RL002", "RL003", "RL004"}
+COVERAGE_RULES = {"RL090", "RL091", "RL092"}
+
+def subsystem(path):
+    parts = path.split("/")
+    if len(parts) == 1:
+        return "(root)"
+    if parts[0] in ("packages", "tools") and len(parts) >= 3:
+        return "/".join(parts[:2])
+    return parts[0]
+
+def summarize(reports):
+    groups = {}
+    totals = collections.Counter()
+    for path, rec in reports.items():
+        group = groups.setdefault(subsystem(path), {
+            "files": 0, "coverage": {}, "definite_findings": {},
+            "coverage_diagnostics": {}, "suppressions": {},
+        })
+        group["files"] += 1
+        coverage = group["coverage"]
+        coverage[rec["coverage"]] = coverage.get(rec["coverage"], 0) + 1
+        for d in rec["findings"] + rec["suppressions"]:
+            rule, severity = d["rule"], d["severity"]
+            if rule not in DEFINITE_RULES | COVERAGE_RULES:
+                raise ValueError("unrecognized native rule: " + rule)
+            if severity == "suppressed":
+                category = "suppressions"
+            elif rule in COVERAGE_RULES:
+                category = "coverage_diagnostics"
+            else:
+                category = "definite_findings"
+                totals[rule] += 1
+            by_severity = group[category].setdefault(rule, {})
+            by_severity[severity] = by_severity.get(severity, 0) + 1
+    return dict(sorted(totals.items())), groups
+
 def binary_digest(tool):
     digest = hashlib.sha256()
     with tool.open("rb") as binary:
@@ -176,13 +213,12 @@ def inventory(repo, revision, tool, tool_sha):
                 raise ValueError("total native diagnostic limit")
             reports.update(parsed)
     counts = collections.Counter(r["coverage"] for r in reports.values())
-    rules = collections.Counter(d["rule"] for r in reports.values() for d in r["findings"]
-                                if d["rule"] not in ("RL090", "RL091", "RL092"))
+    rules, groups = summarize(reports)
     return {"schema_version": 1, "source_sha": revision, "tool_sha": tool_sha,
             "tool_binary_sha256": binary_digest(tool),
             "tracked_files": len(files), "tracked_bytes": total,
-            "coverage": dict(sorted(counts.items())), "finding_counts": dict(sorted(rules.items())),
-            "files": reports}
+            "coverage": dict(sorted(counts.items())), "finding_counts": rules,
+            "subsystems": groups, "files": reports}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
