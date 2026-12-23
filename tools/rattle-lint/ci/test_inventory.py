@@ -38,7 +38,7 @@ class InventoryTest(unittest.TestCase):
     def test_exact_native_source(self):
         (self.repo / "good.rs").write_text("fn good_name() {}\n")
         (self.repo / "bad.rt").write_text("#![dialect(Rust)]\nfn BadName() {}\n")
-        (self.repo / "plain.rt").write_text("struct Unhandled;\n")
+        (self.repo / "plain.rt").write_text("trait Unhandled {}\n")
         (self.repo / "headers.rt").write_text("fn good() {}\n")
         (self.repo / "note.md").write_text("not source\n")
         sha = self.commit()

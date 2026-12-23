@@ -62,7 +62,7 @@ mod good_module;
     assert_eq!(r.coverage,Coverage::PlainHeaders);assert_eq!(r.examined_names,2);
     assert_eq!(r.exit_status(),1);assert_eq!(r.diagnostics.len(),1);
     assert_eq!(r.diagnostics[0].symbol,"BadName");assert_eq!(r.diagnostics[0].line,4);
-    assert_eq!(r.skipped_contexts,2);assert!(r.opaque_groups>=7);
+    assert_eq!(r.skipped_contexts,3);assert!(r.opaque_groups>=7);
     // Same named-postcondition boundary as the chunk delimiter in PR #438.
     // These are inert parser fixtures; the compiler owns the proof verdict.
     let delimiter_fixture = "#[total]\npub(super) fn delimiter(byte: u8) -> bool\n ensures cr { byte ≡ 13 → result ≡ true }\n ensures lf { byte ≡ 10 → result ≡ true }\n { byte == 13 || byte == 10 }\nfn AfterDelimiter() {}\n";
@@ -71,14 +71,37 @@ mod good_module;
     assert_eq!(narrow.diagnostics.len(),1);assert_eq!(narrow.diagnostics[0].symbol,"AfterDelimiter");
     assert_eq!(narrow.diagnostics[0].line,6);
     assert_eq!(lint("src/plain.rt",b"fn good(){}\n",&config).coverage,Coverage::PlainHeaders);
+    let items = "use crate::{Alpha, Beta,};\npub use super::group::{self, Other};\nmod BadModule;\n#[derive(Clone, Debug)]\nstruct bad_type { fn NotSource() {} }\nenum bad_enum { Bad_VARIANT }\n#[cfg(test)]\nimpl Alpha { fn IgnoredMethod() {} }\nconst bad_limit: usize = 0xff;\n#[test] fn BadTest() -> Result<Vec<u8>, Error> { let Ignored=0; }\nfn borrowed(a: &[u8]) -> &'static [u8] {}\n";
+    let projected=lint("src/items.rt",items.as_bytes(),&config);
+    assert_eq!(projected.coverage,Coverage::PlainHeaders);assert_eq!(projected.examined_names,6);
+    assert_eq!(projected.diagnostics.len(),5);
+    assert_eq!(projected.diagnostics[0].symbol,"BadModule");assert_eq!(projected.diagnostics[0].rule,Rule::Snake);
+    assert_eq!(projected.diagnostics[1].symbol,"bad_type");assert_eq!(projected.diagnostics[1].rule,Rule::Pascal);
+    assert_eq!(projected.diagnostics[2].symbol,"bad_enum");assert_eq!(projected.diagnostics[2].rule,Rule::Pascal);
+    assert_eq!(projected.diagnostics[3].rule,Rule::Upper);assert_eq!(projected.diagnostics[4].symbol,"BadTest");
+    let depth_bad=format!("fn earlier() {{}}\nfn deep() -> {}u8{} {{}}\n","T<".repeat(17),">".repeat(17));
+    assert_eq!(lint("depth.rt",depth_bad.as_bytes(),&config).coverage,Coverage::Unsupported);
+    for residue in [
+        "use crate::{a as b};", "use crate::{nested::{a,b}};", "use crate::{a, *};",
+        "#[derive(CustomProcMacro)] struct Bad;", "#[cfg(feature = \"X\")] fn f() {}",
+        "struct S<T> {}", "impl Trait for T {}", "impl<T> Foo<T> {}",
+        "const X:u8 = compute();", "const X:u8=4 fn swallowed(){}", "mod nested() {}",
+        "fn borrowed() -> &dyn Trait {}", "fn malformed() -> Vec<A B> {}",
+        "use crate::{a,b} fn missing_separator(){}", "extern \"C\" fn foreign(){}",
+    ]{
+        let src=format!("fn EarlierBad() {{}}\n{}\n",residue);
+        let r=lint("src/still_unsupported.rt",src.as_bytes(),&config);
+        assert_eq!(r.coverage,Coverage::Unsupported);assert_eq!(r.examined_names,0);
+        assert_eq!(r.diagnostics.len(),1);assert_eq!(r.diagnostics[0].rule,Rule::Coverage);
+    }
     for unknown in [
-        b"fn BadName(){}\nstruct Unsupported;\n".as_slice(),
+        b"fn BadName(){}\ntrait Unsupported {}\n".as_slice(),
         b"fn bad() ensures cr extra { x } {}\n".as_slice(),
         b"fn bad() requires cr { x }\nfn after(){}\n".as_slice(),
         b"fn bad() ensures {} {}\n".as_slice(),
         b"#[unknown] fn bad(){}\n".as_slice(),
         b"fn bad<T>(){}\n".as_slice(),
-        b"fn bad() -> Vec<Vec<X>> {}\n".as_slice(),
+        b"fn bad() -> Vec<dyn X> {}\n".as_slice(),
         b"fn bad(){}\n#![dialect(Rattle)]\n".as_slice(),
         b"use super::Thing;\n".as_slice(),
     ]{
