@@ -38,7 +38,8 @@ impl Origin {
 }
 
 /// Each call honors its supplied positive timeout and returns only valid
-/// partial progress. The connector owns the socket and authentication policy.
+/// partial progress. Drop must release the socket without blocking, remote
+/// I/O, or callbacks. The connector owns the socket and authentication policy.
 pub trait TimedTransport: Send {
     fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> Result<usize,Error>;
     fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> Result<usize,Error>;
@@ -245,6 +246,10 @@ impl<T:TimedTransport> Response<'_,T>{
                 Ok(n)
             }
             BodyKind::Close=>{
+                if self.head.status()==205 {
+                    if self.connection.fill(&self.budget)? { return Err(Error::Protocol); }
+                    self.complete()?; return Ok(0);
+                }
                 if self.received==MAX_BODY{
                     if self.connection.fill(&self.budget)?{return Err(Error::Limit);}
                     self.complete()?;return Ok(0);
@@ -277,6 +282,7 @@ impl<T:TimedTransport> Response<'_,T>{
                         }
                         self.complete()?;return Ok(0);
                     }
+                    if self.head.status()==205{return Err(Error::Protocol);}
                     if self.chunks>=MAX_CHUNKS || n>MAX_BODY-self.received{return Err(Error::Limit);}
                     self.chunks+=1;self.left=n;
                 }
@@ -320,12 +326,16 @@ impl<C:Connector<T>,T:TimedTransport> Pool<C,T>{
         loop{
             let left=deadline.remaining()?;
             let now=Instant::try_now().map_err(|_|Error::Io)?;
-            while let Some(idle)=state.idle.pop(){
+            if let Some(idle)=state.idle.pop(){
                 let age=now.checked_duration_since(idle.since);
                 if age.is_some_and(|age|age<self.idle_timeout) && idle.connection.is_open(){
                     return Ok(Lease{pool:self,connection:Some(idle.connection),deadline,timeouts,started:false});
                 }
-                state.slots-=1;
+                // Keep the reservation counted while dropping the expired
+                // transport, but never run its destructor under the lock.
+                drop(state); drop(idle); self.remove();
+                state=self.state.lock().map_err(|_|Error::Closed)?;
+                continue;
             }
             if state.slots<self.capacity{
                 state.slots+=1;drop(state);
@@ -426,4 +436,27 @@ fn malformed_and_abandoned_retire(){
     let mut c=fake(b"",8);let cancel=AtomicBool::new(true);
     assert!(matches!(c.start(&q,0,test_timeouts(),Some(&cancel)),Err(Error::Cancelled)));
     assert!(!c.is_open());
+}
+
+#[test]
+fn reset_content_has_no_payload(){
+    let q=Request::new(wire::Method::Get,b"/").unwrap();
+    for (wire, reusable) in [
+        (&b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n"[..],true),
+        (&b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"[..],true),
+        (&b"HTTP/1.1 205 Reset Content\r\nConnection: close\r\n\r\n"[..],false),
+    ] {
+        let mut c=fake(wire,1);
+        let mut r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();
+        assert_eq!(r.read(&mut [0;1]),Ok(0));assert!(r.complete_message());drop(r);
+        assert_eq!(c.is_open(),reusable);
+    }
+    for wire in [
+        &b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"[..],
+        &b"HTTP/1.1 205 Reset Content\r\nConnection: close\r\n\r\nx"[..],
+    ] {
+        let mut c=fake(wire,1);
+        let mut r=c.start(&q,0,test_timeouts(),None).unwrap().finish().unwrap();
+        assert_eq!(r.read(&mut [0;1]),Err(Error::Protocol));drop(r);assert!(!c.is_open());
+    }
 }

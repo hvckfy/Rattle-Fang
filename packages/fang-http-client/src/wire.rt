@@ -168,6 +168,9 @@ pub(crate) fn head(mut input: &[u8], method: Method) -> Result<ResponseHead,Erro
     }
     if !input.is_empty() || (chunked && length.is_some()) { return Err(Error::Protocol); }
     if (status<200 || status==204) && (chunked || length.is_some()) { return Err(Error::Protocol); }
+    // RFC 9110 §15.3.6: Reset Content must not contain content. The
+    // streaming decoder enforces zero content for chunked/close framing.
+    if status==205 && length.is_some_and(|n| n!=0) { return Err(Error::Protocol); }
     let body=if method==Method::Head || status<200 || status==204 || status==304 { BodyKind::None }
         else if chunked { BodyKind::Chunked }
         else if let Some(n)=length { if n>MAX_BODY { return Err(Error::Limit); } BodyKind::Fixed(n) }
@@ -247,6 +250,8 @@ fn syntax_and_ambiguity() {
     assert_eq!(head(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::None);
     assert_eq!(head(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",Method::Head).unwrap().body_kind(),BodyKind::None);
     assert_eq!(head(b"HTTP/1.1 200 OK\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::Close);
+    assert_eq!(head(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::Fixed(0));
+    assert!(head(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\n",Method::Get).is_err());
     for bytes in [
         &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n"[..],
         &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"[..],

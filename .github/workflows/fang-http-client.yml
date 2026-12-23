@@ -71,3 +71,10 @@ jobs:
             --sandbox_default_allow_network=false --test_output=all //:http_client_test
       - name: Verify native real peer and measure process resources
         run: timeout 60s /usr/bin/time -v packages/fang-http-client/bazel-bin/loopback
+      - name: Build independent Fang application consumer with proofs
+        working-directory: packages/fang-http-client/consumer
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fixture
+      - name: Run actual independent Fang application route
+        run: timeout 60s packages/fang-http-client/consumer/bazel-bin/fixture

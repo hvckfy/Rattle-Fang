@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "fixture",
+    root = "fixture.rt",
+    srcs = ["fixture.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@fang_http_client//:fang_http_client", "@rattle//library/std"],
+)
