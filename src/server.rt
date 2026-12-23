@@ -409,7 +409,7 @@ fn admit_with_tick<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
         }
         // Constant arrivals must not postpone the deadlines of waiting connections.
         let is_due = match swept {
-            Some(last) => now.duration_since(last) >= Duration::from_millis(POLL_MILLIS),
+            Some(last) => now.duration_since(last) >= Duration::from_millis(POLL_MILLIS * 10),
             None => true,
         };
         if is_due {
