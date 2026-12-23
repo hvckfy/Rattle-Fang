@@ -19,15 +19,13 @@ pub(super) fn consume(body: &mut Vec<u8>, left: usize, byte: u8) -> Option<usize
 
 #[total]
 pub(super) fn delimiter(state: &mut ChunkState, byte: u8) -> bool
-    ensures cr {
-        state.old ≡ types.DataCr → cond (eqb byte 13)
+    ensures {
+        (state.old ≡ types.DataCr → cond (eqb byte 13)
             ((result ≡ true) × (state.new ≡ types.DataLf))
-            ((result ≡ false) × (state.new ≡ state.old))
-    }
-    ensures lf {
-        state.old ≡ types.DataLf → cond (eqb byte 10)
+            ((result ≡ false) × (state.new ≡ state.old))) ×
+        (state.old ≡ types.DataLf → cond (eqb byte 10)
             ((result ≡ true) × (state.new ≡ types.Size))
-            ((result ≡ false) × (state.new ≡ state.old))
+            ((result ≡ false) × (state.new ≡ state.old)))
     }
 {
     match *state {
