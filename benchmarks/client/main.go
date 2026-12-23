@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -122,6 +123,10 @@ func exchange(conn net.Conn, reader *bufio.Reader, address string, want workload
 	return nil
 }
 
+func off(change string) bool {
+	return strings.Contains(os.Getenv("CLIENT_OFF"), change)
+}
+
 // schedule offers requests at a constant rate, whatever the server does. The workers take turns.
 type schedule struct {
 	begin          time.Time
@@ -136,6 +141,9 @@ func (s *schedule) due(worker, request int) time.Duration {
 // firstBatch shortens the first connection of each worker by a different amount. Otherwise all
 // workers reach the connection limit together, and their reconnects delay every other request.
 func (s *schedule) firstBatch(worker int) int {
+	if off("spread") {
+		return s.batch
+	}
 	return s.batch - worker*s.batch/s.clients
 }
 
@@ -310,7 +318,7 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 			// connection, every request includes its connect.
 			var opened net.Conn
 			var err error
-			if plan != nil && batch > 1 {
+			if plan != nil && batch > 1 && !off("open") {
 				opened, err = net.DialTimeout("tcp4", address, timeout)
 			}
 			ready.Done()
@@ -379,7 +387,7 @@ func main() {
 		log.Fatal("invalid loopback benchmark workload")
 	}
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
-	if *rate > 0 {
+	if *rate > 0 && !off("gc") {
 		// Collect garbage less often, because a collection delays the sends that are due.
 		debug.SetGCPercent(400)
 	}
