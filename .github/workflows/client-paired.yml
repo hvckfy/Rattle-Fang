@@ -38,7 +38,7 @@ jobs:
           cache: false
       - name: Build the client
         run: |
-          test -z "$(gofmt -l benchmarks/client | tee /dev/stderr)"
+          test -z "$(gofmt -d benchmarks/client | tee /dev/stderr)"
           go vet benchmarks/client/main.go benchmarks/client/main_test.go
           go test -count=20 benchmarks/client/main.go benchmarks/client/main_test.go
           python3 -I -m unittest discover -s benchmarks -p test_run.py
