@@ -26,6 +26,20 @@ fn publications(_: &Request, _: &mut RequestValues) -> Result<Response, Applicat
     Response::new(Status::Ok, 0usize.to_le_bytes().to_vec()).ok_or(ApplicationError::Internal)
 }
 
+// Fixture-only deterministic proof/logic probe. The generated copy substitutes
+// its post-mutation publication witness; ordinary fixture returns zeroes.
+fn budget_totals(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    let (acquired, released) = (0usize, 0usize);
+    let mut bytes = acquired.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&released.to_le_bytes());
+    Response::new(Status::Ok, bytes).ok_or(ApplicationError::Internal)
+}
+
+fn logical_body(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    if !req.body().iter().all(|byte| *byte == b'x') { return Err(ApplicationError::BadRequest); }
+    Response::new(Status::Ok, req.body().len().to_le_bytes().to_vec()).ok_or(ApplicationError::Internal)
+}
+
 fn fast(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
     Response::text("fast")
 }
@@ -59,9 +73,11 @@ fn report(name: &str, meter: &Meter) {
 fn main() -> io::Result<()> {
     let mut args = std::env::args();
     let _ = args.next_bytes();
+    let mut logical_budget = false;
     let instrument = match args.next_bytes() {
         None => false,
         Some(arg) if arg == b"--instrument" => true,
+        Some(arg) if arg == b"--logical-budget" => { logical_budget = true; false },
         _ => return Err(io::ErrorKind::InvalidInput.into()),
     };
     if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }
@@ -128,8 +144,14 @@ fn main() -> io::Result<()> {
         app.get(b"/defer", deferred)?;
         None
     };
+    if logical_budget {
+        app.post(b"/logical", logical_body)?;
+        app.get(b"/logical-pending", budget_totals)?;
+    }
     let router = app.into_router()?;
-    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let config = if logical_budget { ServerConfig { request_body_limit: 131072, request_body_budget: Some(131072),
+        read_timeout: Duration::from_secs(10), ..ServerConfig::default() } } else { ServerConfig::default() };
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
     let port = server.local_addr()?.port();
     let limits = ConcurrentConfig { workers: 4, queue_capacity: 64, drain_timeout: Duration::ZERO };
     let stop = AtomicBool::new(false);
