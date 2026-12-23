@@ -46,13 +46,14 @@ type result struct {
 	Errors        []string      `json:"errors"`
 	FastLatencyNS []int64       `json:"fast_latency_ns,omitempty"`
 	WaitLatencyNS []int64       `json:"wait_latency_ns,omitempty"`
+	Workers       []workerTrace `json:"workers,omitempty"`
+
 	// With an offered rate, each latency starts at the due time and has these parts, in the same
 	// order. The rest of the latency is the exchange itself.
 	BlockedNS []int64 `json:"blocked_ns,omitempty"` // The worker still had its previous request.
 	LateNS    []int64 `json:"late_ns,omitempty"`    // The worker was free, but woke up late.
 	DialNS    []int64 `json:"dial_ns,omitempty"`    // The worker opened a new connection.
 	CPUNS     int64   `json:"cpu_ns,omitempty"`     // CPU time of this process while the schedule ran.
-	Workers       []workerTrace `json:"workers,omitempty"`
 }
 
 // All offsets use the same monotonic clock origin: batch barrier release.
