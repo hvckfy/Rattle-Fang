@@ -23,6 +23,8 @@ const INVALID_FORM: RequestError = "invalid form";
 const INVALID_COOKIE: RequestError = "invalid cookie";
 const INVALID_METADATA: RequestError = "invalid response metadata";
 const NO_CONTENT: &[u8] = b"204 No Content";
+const RESET_CONTENT: &[u8] = b"205 Reset Content";
+const NOT_MODIFIED: &[u8] = b"304 Not Modified";
 
 /// Query integer failures never include submitted names or values.
 #[derive(Debug)]
@@ -310,7 +312,8 @@ fn decode(raw: &[u8], plus: u8) -> Option<Vec<u8>> {
 ///
 /// Statuses with framing or metadata obligations that Fang cannot satisfy for an
 /// arbitrary handler, such as 405 with `Allow` or 3xx with `Location`, are produced
-/// only by dedicated constructors or the router.
+/// only by dedicated constructors or the router. `Status::from_code` accepts other
+/// registered 4xx and 5xx codes.
 pub enum Status {
     /// Send `200 OK`.
     Ok,
@@ -320,6 +323,12 @@ pub enum Status {
     Accepted,
     /// Send `204 No Content` without a payload or content length.
     NoContent,
+    /// Send `205 Reset Content` with no payload. A non-HEAD response carries
+    /// `Content-Length: 0`; a HEAD response omits the length.
+    ResetContent,
+    /// Send `304 Not Modified` without a payload or content length. Fang does not
+    /// evaluate conditional request fields; the application decides when to send it.
+    NotModified,
     /// Send `400 Bad Request`.
     BadRequest,
     /// Send `401 Unauthorized`. HTTP requires the application to add a `WWW-Authenticate` challenge.
@@ -328,14 +337,97 @@ pub enum Status {
     Forbidden,
     /// Send `404 Not Found`.
     NotFound,
+    /// Send `406 Not Acceptable`.
+    NotAcceptable,
     /// Send `409 Conflict`.
     Conflict,
+    /// Send `410 Gone`.
+    Gone,
+    /// Send `412 Precondition Failed`.
+    PreconditionFailed,
+    /// Send `415 Unsupported Media Type`.
+    UnsupportedMediaType,
     /// Send `422 Unprocessable Content`.
     UnprocessableContent,
     /// Send `429 Too Many Requests`.
     TooManyRequests,
+    /// Send `500 Internal Server Error` with an application-chosen body.
+    InternalServerError,
+    /// Send `502 Bad Gateway`.
+    BadGateway,
     /// Send `503 Service Unavailable`.
     ServiceUnavailable,
+    /// Send another registered 4xx or 5xx status accepted by `Status::from_code`.
+    Other(StatusCode),
+}
+
+/// A registered 4xx or 5xx status line checked by `Status::from_code`.
+pub struct StatusCode {
+    line: &'static [u8],
+}
+
+impl Status {
+    /// Accept a registered 4xx or 5xx code that Fang does not reserve, or return `None`.
+    ///
+    /// Fang reserves the statuses that describe its own framing and connection
+    /// handling: 405, 407, 408, 411, 413, 414, 417, 426, 431, 501 and 505.
+    /// Unregistered codes, 418, informational, success and redirection codes are
+    /// also rejected, as is 511, which RFC 6585 reserves for intercepting proxies. Named variants remain available for their own codes; this
+    /// constructor always returns `Status::Other`.
+    pub fn from_code(code: u16) -> Option<Self> {
+        let line: &'static [u8] = match code {
+            400 => b"400 Bad Request",
+            401 => b"401 Unauthorized",
+            402 => b"402 Payment Required",
+            403 => b"403 Forbidden",
+            404 => b"404 Not Found",
+            406 => b"406 Not Acceptable",
+            409 => b"409 Conflict",
+            410 => b"410 Gone",
+            412 => b"412 Precondition Failed",
+            415 => b"415 Unsupported Media Type",
+            416 => b"416 Range Not Satisfiable",
+            421 => b"421 Misdirected Request",
+            422 => b"422 Unprocessable Content",
+            423 => b"423 Locked",
+            424 => b"424 Failed Dependency",
+            425 => b"425 Too Early",
+            428 => b"428 Precondition Required",
+            429 => b"429 Too Many Requests",
+            451 => b"451 Unavailable For Legal Reasons",
+            500 => b"500 Internal Server Error",
+            502 => b"502 Bad Gateway",
+            503 => b"503 Service Unavailable",
+            504 => b"504 Gateway Timeout",
+            506 => b"506 Variant Also Negotiates",
+            507 => b"507 Insufficient Storage",
+            508 => b"508 Loop Detected",
+            _ => return None,
+        };
+        Some(Status::Other(StatusCode { line }))
+    }
+
+    fn forbids_content(&self) -> bool {
+        matches!(self, Status::NoContent | Status::ResetContent | Status::NotModified)
+    }
+}
+
+/// The redirect status chosen for `Response::redirect_with`.
+///
+/// A client that follows a 307 or 308 automatically must not change the method or
+/// drop the body. For 301 and 302 it may change POST to GET, or keep the method;
+/// it follows a 303 with GET or HEAD.
+pub enum Redirect {
+    /// Send `301 Moved Permanently`.
+    MovedPermanently,
+    /// Send `302 Found`.
+    Found,
+    /// Send `303 See Other`.
+    SeeOther,
+    /// Send `307 Temporary Redirect`.
+    TemporaryRedirect,
+    /// Send `308 Permanent Redirect`.
+    PermanentRedirect,
 }
 
 pub(super) type Producer = Box<dyn Fn(&mut crate::StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static>;
@@ -441,7 +533,7 @@ impl Response {
     /// Replace the body without changing status or headers. On rejection the draft is unchanged.
     /// Existing metadata, including a JSON content type, is not revalidated.
     pub fn set_body(&mut self, body: Vec<u8>) -> Result<(), RequestError> {
-        if self.upgrade.is_some() || self.deferred.is_some() || body.len() > MAX_BODY_LIMIT || (self.reason == NO_CONTENT && !body.is_empty()) {
+        if self.upgrade.is_some() || self.deferred.is_some() || body.len() > MAX_BODY_LIMIT || (forbids_content(self.reason) && !body.is_empty()) {
             return Err("invalid response body");
         }
         self.body = body;
@@ -479,9 +571,9 @@ impl Response {
         if self.body.len() <= limit { Ok(self) } else { Err("response body exceeds server limit") }
     }
 
-    /// Validate owned JSON bytes without reformatting; a 204 cannot carry JSON.
+    /// Validate owned JSON bytes without reformatting; a 204, 205 or 304 cannot carry JSON.
     pub fn json(status: Status, body: Vec<u8>) -> Result<Self, JsonError> {
-        if matches!(status, Status::NoContent) { return Err(JsonError::NoContent); }
+        if status.forbids_content() { return Err(JsonError::NoContent); }
         JsonText::parse(&body)?;
         let mut response = Self::new(status, body).ok_or(JsonError::TooLarge)?;
         response.insert(b"Content-Type", b"application/json".to_vec());
@@ -490,32 +582,56 @@ impl Response {
 
     /// Quote UTF-8 bytes as one JSON string. Quotes and escapes count toward the 64 KiB limit.
     pub fn json_string(status: Status, value: &[u8]) -> Result<Self, JsonError> {
-        if matches!(status, Status::NoContent) { return Err(JsonError::NoContent); }
+        if status.forbids_content() { return Err(JsonError::NoContent); }
         Self::json(status, crate::quote_json_string(value)?)
     }
 
-    /// Reject bodies above 64 MiB and nonempty bodies for `NoContent`. The server applies its own,
+    /// Reject bodies above 64 MiB and nonempty bodies for 204, 205 and 304. The server applies its own,
     /// usually lower, `response_body_limit` and answers a longer body with a fixed 500.
     pub fn new(status: Status, body: Vec<u8>) -> Option<Self> {
-        if body.len() > MAX_BODY_LIMIT { return None; }
-        let reason: &[u8] = match status {
+        if body.len() > MAX_BODY_LIMIT || (status.forbids_content() && !body.is_empty()) { return None; }
+        let reason: &'static [u8] = match status {
             Status::Ok => b"200 OK",
             Status::Created => b"201 Created",
             Status::Accepted => b"202 Accepted",
-            Status::NoContent => {
-                if !body.is_empty() { return None; }
-                NO_CONTENT
-            }
+            Status::NoContent => NO_CONTENT,
+            Status::ResetContent => RESET_CONTENT,
+            Status::NotModified => NOT_MODIFIED,
             Status::BadRequest => b"400 Bad Request",
             Status::Unauthorized => b"401 Unauthorized",
             Status::Forbidden => b"403 Forbidden",
             Status::NotFound => b"404 Not Found",
+            Status::NotAcceptable => b"406 Not Acceptable",
             Status::Conflict => b"409 Conflict",
+            Status::Gone => b"410 Gone",
+            Status::PreconditionFailed => b"412 Precondition Failed",
+            Status::UnsupportedMediaType => b"415 Unsupported Media Type",
             Status::UnprocessableContent => b"422 Unprocessable Content",
             Status::TooManyRequests => b"429 Too Many Requests",
+            Status::InternalServerError => b"500 Internal Server Error",
+            Status::BadGateway => b"502 Bad Gateway",
             Status::ServiceUnavailable => b"503 Service Unavailable",
+            Status::Other(code) => code.line,
         };
         Some(Self::empty_headers(reason, body))
+    }
+
+    /// Send owned UTF-8 bytes as HTML with `text/html; charset=utf-8`. The bytes are
+    /// not escaped or checked as markup. A 204, 205 or 304, invalid UTF-8 or a body
+    /// above 64 MiB returns `ApplicationError::Internal`.
+    pub fn html(status: Status, body: Vec<u8>) -> Result<Self, ApplicationError> {
+        if std::str::from_utf8(&body).is_err() { return Err(ApplicationError::Internal); }
+        Self::binary(status, b"text/html; charset=utf-8", body)
+    }
+
+    /// Send owned bytes with one explicit media type, which uses the `content_type`
+    /// grammar. A 204, 205 or 304, an invalid media type or a body above 64 MiB
+    /// returns `ApplicationError::Internal`.
+    pub fn binary(status: Status, content_type: &[u8], body: Vec<u8>) -> Result<Self, ApplicationError> {
+        if status.forbids_content() { return Err(ApplicationError::Internal); }
+        let mut response = Self::new(status, body).ok_or(ApplicationError::Internal)?;
+        response.content_type(content_type).map_err(|_| ApplicationError::Internal)?;
+        Ok(response)
     }
 
     fn empty_headers(reason: &'static [u8], body: Vec<u8>) -> Self {
@@ -599,7 +715,19 @@ impl Response {
 
     /// Create an empty 302 with a validated local Location.
     pub fn redirect(location: &[u8]) -> Option<Self> {
-        let mut response = Self::empty_headers(b"302 Found", Vec::new());
+        Self::redirect_with(Redirect::Found, location)
+    }
+
+    /// Create an empty 301, 302, 303, 307 or 308 with a validated local Location.
+    pub fn redirect_with(status: Redirect, location: &[u8]) -> Option<Self> {
+        let line: &'static [u8] = match status {
+            Redirect::MovedPermanently => b"301 Moved Permanently",
+            Redirect::Found => b"302 Found",
+            Redirect::SeeOther => b"303 See Other",
+            Redirect::TemporaryRedirect => b"307 Temporary Redirect",
+            Redirect::PermanentRedirect => b"308 Permanent Redirect",
+        };
+        let mut response = Self::empty_headers(line, Vec::new());
         if !response.fits(b"Location", &[location]) || !local_location(location) { return None; }
         response.insert(b"Location", location.to_vec());
         Some(response)
@@ -623,6 +751,10 @@ impl Response {
         self.insert(b"Set-Cookie", cookie);
         Ok(())
     }
+}
+
+fn forbids_content(reason: &[u8]) -> bool {
+    reason == NO_CONTENT || reason == RESET_CONTENT || reason == NOT_MODIFIED
 }
 
 fn media_token(raw: &[u8]) -> bool {
@@ -1114,7 +1246,8 @@ pub(super) fn stream_head(version: Version, response: &Response, is_head: bool) 
 fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], body: &[u8], is_head: bool, reuse: bool) -> Option<Vec<u8>> {
     if body.len() > MAX_BODY_LIMIT { return None; }
     let mut wire = head_prefix(version, reason, headers, reuse);
-    let payload = !is_head && reason != NO_CONTENT;
+    // A 205 declares its empty content; 204 and 304 end with the head.
+    let payload = !is_head && reason != NO_CONTENT && reason != NOT_MODIFIED;
     if payload {
         wire.extend_from_slice(b"Content-Length: ");
         wire.extend_from_slice(body.len().to_string().as_bytes());
@@ -1559,12 +1692,17 @@ fn fixed_response_bytes() {
 
 #[test]
 fn application_statuses_have_exact_status_lines() {
-    let cases: [(Status, &[u8]); 11] = [
+    let cases: [(Status, &[u8]); 17] = [
         (Status::Ok, b"200 OK"), (Status::Created, b"201 Created"), (Status::Accepted, b"202 Accepted"),
         (Status::BadRequest, b"400 Bad Request"), (Status::Unauthorized, b"401 Unauthorized"),
-        (Status::Forbidden, b"403 Forbidden"), (Status::NotFound, b"404 Not Found"), (Status::Conflict, b"409 Conflict"),
+        (Status::Forbidden, b"403 Forbidden"), (Status::NotFound, b"404 Not Found"),
+        (Status::NotAcceptable, b"406 Not Acceptable"), (Status::Conflict, b"409 Conflict"), (Status::Gone, b"410 Gone"),
+        (Status::PreconditionFailed, b"412 Precondition Failed"),
+        (Status::UnsupportedMediaType, b"415 Unsupported Media Type"),
         (Status::UnprocessableContent, b"422 Unprocessable Content"),
-        (Status::TooManyRequests, b"429 Too Many Requests"), (Status::ServiceUnavailable, b"503 Service Unavailable"),
+        (Status::TooManyRequests, b"429 Too Many Requests"),
+        (Status::InternalServerError, b"500 Internal Server Error"), (Status::BadGateway, b"502 Bad Gateway"),
+        (Status::ServiceUnavailable, b"503 Service Unavailable"),
     ];
     for (status, line) in cases {
         let r = Response::new(status, b"x".to_vec()).unwrap();
@@ -1586,6 +1724,140 @@ fn application_statuses_have_exact_status_lines() {
     challenge.add_header(b"WWW-Authenticate", b"Bearer").unwrap();
     assert_eq!(handler_response(Version::V11, &challenge, b"GET", false).unwrap().as_slice(),
         b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n");
+}
+
+#[test]
+fn statuses_without_content_frame_get_and_head_exactly() {
+    let cases: [(Status, &[u8], &[u8]); 3] = [
+        (Status::NoContent, b"HTTP/1.1 204 No Content\r\nConnection: close\r\nETag: \"a\"\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\nETag: \"a\"\r\n\r\n"),
+        (Status::ResetContent, b"HTTP/1.1 205 Reset Content\r\nConnection: close\r\nETag: \"a\"\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 205 Reset Content\r\nConnection: close\r\nETag: \"a\"\r\n\r\n"),
+        (Status::NotModified, b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"a\"\r\n\r\n",
+            b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"a\"\r\n\r\n"),
+    ];
+    for (status, get, head) in cases {
+        let mut r = Response::new(status, Vec::new()).unwrap();
+        r.add_header(b"ETag", b"\"a\"").unwrap();
+        assert_eq!(handler_response(Version::V11, &r, b"GET", false).unwrap().as_slice(), get);
+        assert_eq!(handler_response(Version::V11, &r, b"HEAD", false).unwrap().as_slice(), head);
+        assert!(r.set_body(vec![0]).is_err());
+        assert!(r.body.is_empty());
+        r.set_body(Vec::new()).unwrap();
+    }
+    let reused = Response::new(Status::NotModified, Vec::new()).unwrap();
+    assert_eq!(handler_response(Version::V10, &reused, b"GET", true).unwrap().as_slice(),
+        b"HTTP/1.0 304 Not Modified\r\nConnection: keep-alive\r\n\r\n");
+    let reset = Response::new(Status::ResetContent, Vec::new()).unwrap();
+    assert_eq!(handler_response(Version::V11, &reset, b"POST", true).unwrap().as_slice(),
+        b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n");
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(Response::new(status, vec![0]).is_none());
+    }
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(matches!(Response::json(status, b"{}".to_vec()), Err(JsonError::NoContent)));
+    }
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(matches!(Response::json_string(status, b"x"), Err(JsonError::NoContent)));
+    }
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(matches!(Response::html(status, Vec::new()), Err(ApplicationError::Internal)));
+    }
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        assert!(matches!(Response::binary(status, b"image/png", Vec::new()), Err(ApplicationError::Internal)));
+    }
+}
+
+#[test]
+fn checked_codes_accept_only_registered_unreserved_errors() {
+    let accepted: [(u16, &[u8]); 26] = [
+        (400, b"400 Bad Request"), (401, b"401 Unauthorized"), (402, b"402 Payment Required"), (403, b"403 Forbidden"),
+        (404, b"404 Not Found"), (406, b"406 Not Acceptable"), (409, b"409 Conflict"), (410, b"410 Gone"),
+        (412, b"412 Precondition Failed"), (415, b"415 Unsupported Media Type"), (416, b"416 Range Not Satisfiable"),
+        (421, b"421 Misdirected Request"), (422, b"422 Unprocessable Content"), (423, b"423 Locked"),
+        (424, b"424 Failed Dependency"), (425, b"425 Too Early"), (428, b"428 Precondition Required"),
+        (429, b"429 Too Many Requests"), (451, b"451 Unavailable For Legal Reasons"),
+        (500, b"500 Internal Server Error"), (502, b"502 Bad Gateway"), (503, b"503 Service Unavailable"),
+        (504, b"504 Gateway Timeout"), (506, b"506 Variant Also Negotiates"), (507, b"507 Insufficient Storage"),
+        (508, b"508 Loop Detected"),
+    ];
+    for (code, line) in accepted {
+        let r = Response::new(Status::from_code(code).unwrap(), b"x".to_vec()).unwrap();
+        let mut expected = b"HTTP/1.0 ".to_vec();
+        expected.extend_from_slice(line);
+        expected.extend_from_slice(b"\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
+        assert_eq!(handler_response(Version::V10, &r, b"GET", false).unwrap(), expected);
+        let mut head = b"HTTP/1.0 ".to_vec();
+        head.extend_from_slice(line);
+        head.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+        assert_eq!(handler_response(Version::V10, &r, b"HEAD", false).unwrap(), head);
+    }
+    let rejected: &[u16] = &[0, 1, 100, 101, 103, 199, 200, 204, 205, 206, 300, 301, 302, 304, 308, 399, 405, 407, 408,
+        411, 413, 414, 417, 418, 419, 420, 426, 427, 430, 431, 450, 499, 501, 505, 509, 510, 511, 512, 599, 600, 999, 65535];
+    for &code in rejected { assert!(Status::from_code(code).is_none()); }
+    let mut accepted_count = 0;
+    for code in 0..=u16::MAX {
+        if Status::from_code(code).is_some() {
+            assert!(code >= 400 && code <= 508);
+            accepted_count += 1;
+        }
+    }
+    assert_eq!(accepted_count, 26);
+}
+
+#[test]
+fn redirects_use_the_chosen_status_and_keep_location_checks() {
+    let cases: [(Redirect, &[u8]); 5] = [
+        (Redirect::MovedPermanently, b"301 Moved Permanently"), (Redirect::Found, b"302 Found"),
+        (Redirect::SeeOther, b"303 See Other"), (Redirect::TemporaryRedirect, b"307 Temporary Redirect"),
+        (Redirect::PermanentRedirect, b"308 Permanent Redirect"),
+    ];
+    for (status, line) in cases {
+        let r = Response::redirect_with(status, b"/a/?b=%2F").unwrap();
+        let mut expected = b"HTTP/1.1 ".to_vec();
+        expected.extend_from_slice(line);
+        expected.extend_from_slice(b"\r\nConnection: close\r\nLocation: /a/?b=%2F\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(handler_response(Version::V11, &r, b"GET", false).unwrap(), expected);
+        let mut head = b"HTTP/1.1 ".to_vec();
+        head.extend_from_slice(line);
+        head.extend_from_slice(b"\r\nConnection: close\r\nLocation: /a/?b=%2F\r\n\r\n");
+        assert_eq!(handler_response(Version::V11, &r, b"HEAD", false).unwrap(), head);
+    }
+    let bad: &[&[u8]] = &[b"", b"https://host/x", b"//host", b"/../x", b"/#frag", b"/?x=%0A", b"/?x=\r\nInjected: y"];
+    for &raw in bad {
+        assert!(Response::redirect_with(Redirect::MovedPermanently, raw).is_none());
+        assert!(Response::redirect_with(Redirect::SeeOther, raw).is_none());
+        assert!(Response::redirect_with(Redirect::TemporaryRedirect, raw).is_none());
+        assert!(Response::redirect_with(Redirect::PermanentRedirect, raw).is_none());
+    }
+    let legacy = Response::redirect(b"/").unwrap();
+    assert_eq!(handler_response(Version::V10, &legacy, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.0 302 Found\r\nConnection: close\r\nLocation: /\r\nContent-Length: 0\r\n\r\n");
+}
+
+#[test]
+fn html_and_binary_helpers_set_one_explicit_media_type() {
+    let mut page = Response::html(Status::Gone, b"<p>caf\xc3\xa9</p>".to_vec()).unwrap();
+    assert!(page.content_type(b"text/plain").is_err());
+    assert_eq!(handler_response(Version::V11, &page, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.1 410 Gone\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 12\r\n\r\n<p>caf\xc3\xa9</p>");
+    assert_eq!(handler_response(Version::V11, &page, b"HEAD", false).unwrap().as_slice(),
+        b"HTTP/1.1 410 Gone\r\nConnection: close\r\nContent-Type: text/html; charset=utf-8\r\n\r\n");
+    assert!(matches!(Response::html(Status::Ok, b"\xff".to_vec()), Err(ApplicationError::Internal)));
+    let image = Response::binary(Status::Ok, b"image/png", vec![0x89, 0, 0xff]).unwrap();
+    assert_eq!(handler_response(Version::V10, &image, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: image/png\r\nContent-Length: 3\r\n\r\n\x89\x00\xff");
+    let empty = Response::binary(Status::Ok, b"application/octet-stream", Vec::new()).unwrap();
+    assert_eq!(handler_response(Version::V10, &empty, b"GET", false).unwrap().as_slice(),
+        b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n");
+    let invalid: &[&[u8]] = &[b"", b"png", b"image/", b"*/*", b"image/png; q=1", b"image/png\r\nX: y"];
+    for &media in invalid {
+        assert!(matches!(Response::binary(Status::Ok, media, vec![0]), Err(ApplicationError::Internal)));
+    }
+    assert!(Response::binary(Status::Ok, b"image/png", vec![0; MAX_BODY_LIMIT]).is_ok());
+    assert!(matches!(Response::binary(Status::Ok, b"image/png", vec![0; MAX_BODY_LIMIT + 1]),
+        Err(ApplicationError::Internal)));
+    assert!(matches!(Response::html(Status::Ok, vec![b'x'; MAX_BODY_LIMIT + 1]), Err(ApplicationError::Internal)));
 }
 
 #[test]
