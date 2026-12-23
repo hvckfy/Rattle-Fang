@@ -98,16 +98,19 @@ CORE_NAMES = ('head_buffer', 'body_read', 'socket_fill', 'socket_write', 'route_
               'ws_decoder_feed', 'ws_flush', 'ws_frame_dispatch', 'ws_abort', 'ws_enqueue', 'ws_callback',
               'ws_payload_copy', 'ws_queue_reject', 'ws_queue_copy', 'ws_encode_copy', 'ws_backpressure_tail',
               'ws_close_frame', 'ws_send_would_block',
-              'h2_connection', 'h2_owner_read', 'h2_owner_write', 'h2_owner_submit', 'h2_owner_tick', 'h2_owner_arm', 'h2_owner_error', 'h2_input_copy', 'h2_preface', 'h2_frame_length', 'h2_frame_receive', 'h2_frame_decode', 'h2_hpack_push', 'h2_hpack_encode', 'h2_body_copy', 'h2_ready', 'h2_work_take', 'h2_queue_wait', 'h2_worker_run', 'h2_completion', 'h2_header_output', 'h2_data_output', 'h2_trailer_output', 'h2_zero_allowance', 'h2_wire_encode', 'h2_write_progress', 'h2_receive_credit', 'h2_window_update', 'h2_credit_written', 'h2_stream_reset', 'h2_stream_discard', 'h2_stream_finished', 'h2_drain', 'h2_connection_fail')
+              'h2_connection', 'h2_owner_read', 'h2_owner_write', 'h2_owner_submit', 'h2_owner_tick', 'h2_owner_arm', 'h2_owner_error', 'h2_input_copy', 'h2_preface', 'h2_frame_length', 'h2_frame_receive', 'h2_frame_decode', 'h2_hpack_push', 'h2_hpack_encode', 'h2_body_copy', 'h2_ready', 'h2_work_take', 'h2_queue_wait', 'h2_worker_run', 'h2_completion', 'h2_header_output', 'h2_data_output', 'h2_trailer_output', 'h2_zero_allowance', 'h2_wire_encode', 'h2_write_progress', 'h2_receive_credit', 'h2_window_update', 'h2_credit_written', 'h2_stream_reset', 'h2_stream_discard', 'h2_stream_finished', 'h2_drain', 'h2_connection_fail',
+              'tls_reserve', 'tls_reserve_refused', 'tls_permit_hold', 'tls_accept_wait', 'tls_accept_call', 'tls_accept_poll', 'tls_accept_sleep', 'tls_connection', 'tls_context_new', 'tls_context_dispose', 'tls_reload', 'tls_context_lock', 'tls_session_create', 'tls_handshake_call', 'tls_handshake_ok', 'tls_handshake_error', 'tls_read_call', 'tls_read_eof', 'tls_read_error', 'tls_write_call', 'tls_write_error', 'tls_shutdown_call', 'tls_shutdown_ok', 'tls_shutdown_error', 'tls_close_ffi', 'tls_socket_drop', 'tls_outcome_served', 'tls_outcome_rejected', 'tls_outcome_exchange_failed', 'tls_outcome_cancelled', 'tls_exchange', 'tls_idle_read', 'tls_body_copy')
 
 WS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("ws_"))
 # These shared wrappers can run under either ownership context.
 WS_SHARED_NAMES = frozenset(("socket_write", "socket_receive", "socket_send", "park", "release", "finish",
                              "epoll_ctl_add", "epoll_ctl_mod", "epoll_ctl_del"))
 H2_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("h2_"))
+TLS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("tls_"))
+PRE_TLS_VOCABULARY = frozenset(name for name in CORE_NAMES if name not in TLS_NAMES)
 # Exact known eight-field vocabularies from the deferred-only and WebSocket
 # releases. Earlier shapes without completion disposition are not this format.
-LEGACY_CORE_NAMES = tuple(name for name in CORE_NAMES if name not in H2_NAMES)
+LEGACY_CORE_NAMES = tuple(name for name in CORE_NAMES if name not in H2_NAMES | TLS_NAMES)
 LEGACY_HTTP_DEFERRED_NAMES = tuple(name for name in LEGACY_CORE_NAMES if name not in WS_NAMES)
 LEGACY_VOCABULARIES = (frozenset(LEGACY_HTTP_DEFERRED_NAMES), frozenset(LEGACY_CORE_NAMES))
 H2_STREAM_ONLY = frozenset(("h2_body_copy", "h2_ready", "h2_work_take", "h2_queue_wait", "h2_worker_run",
@@ -120,6 +123,17 @@ H2_CONNECTION_ONLY = frozenset(("h2_connection", "h2_owner_read", "h2_owner_writ
 H2_CONNECTION_SHARED = frozenset(("socket_receive", "socket_send", "epoll_ctl_add", "epoll_ctl_mod", "epoll_ctl_del"))
 H2_SHARED_NAMES = H2_CONNECTION_SHARED | frozenset(("body_reservation", "route_lookup", "dispatch",
                                                    "pre_middleware", "post_middleware", "context_pre", "handler"))
+# Only actual connection-owned or attempted request phases are correlated.
+TLS_CONNECTION_ONLY = frozenset(("tls_connection", "tls_context_lock", "tls_session_create", "tls_handshake_call",
+                                 "tls_handshake_ok", "tls_handshake_error", "tls_shutdown_call", "tls_shutdown_ok",
+                                 "tls_shutdown_error", "tls_outcome_served", "tls_outcome_rejected",
+                                 "tls_outcome_exchange_failed", "tls_outcome_cancelled", "tls_idle_read"))
+TLS_REQUEST_ONLY = frozenset(("tls_exchange", "tls_body_copy"))
+TLS_UNOWNED_ONLY = frozenset(("tls_reserve", "tls_reserve_refused", "tls_permit_hold", "tls_accept_wait",
+                              "tls_accept_call", "tls_accept_poll", "tls_accept_sleep"))
+TLS_REQUEST_SHARED = frozenset(("head_buffer", "body_read", "socket_fill", "socket_body_read", "route_lookup",
+                                "dispatch", "pre_middleware", "post_middleware", "context_pre", "handler",
+                                "serialize", "body_reservation"))
 
 
 MAX_TRACE = 65536
@@ -184,15 +198,18 @@ def parse_timeline(stdout):
             # Historical HTTP/WS profiles used an implicit domain. Never infer
             # HTTP/2 from a legacy record or from the numeric identifier alone.
             domain = values[8] if count == 9 else (0 if generation == 0 else 2 if ordinal == 0 else 1)
-            if stage not in names or domain not in (0, 1, 2, 3, 4):
+            if stage not in names or domain not in (0, 1, 2, 3, 4, 5, 6):
                 raise RuntimeError("invalid timeline correlation")
             name = names[stage]
             if ((domain == 0 and (generation != 0 or slot != 0 or ordinal != 0))
                     or (domain != 0 and generation == 0)
-                    or (domain == 1 and (ordinal == 0 or name in WS_NAMES | H2_NAMES))
+                    or (domain == 1 and (ordinal == 0 or name in WS_NAMES | H2_NAMES | TLS_NAMES))
                     or (domain == 2 and (ordinal != 0 or name not in WS_NAMES | WS_SHARED_NAMES))
                     or (domain == 3 and (ordinal != 0 or name not in (H2_NAMES - H2_STREAM_ONLY) | H2_CONNECTION_SHARED))
-                    or (domain == 4 and (not 0 < ordinal <= 0x7fff_ffff or name not in (H2_NAMES - H2_CONNECTION_ONLY) | H2_SHARED_NAMES))):
+                    or (domain == 4 and (not 0 < ordinal <= 0x7fff_ffff or name not in (H2_NAMES - H2_CONNECTION_ONLY) | H2_SHARED_NAMES))
+                    or (domain == 5 and (slot != 0 or ordinal != 0 or name not in TLS_NAMES - TLS_REQUEST_ONLY - TLS_UNOWNED_ONLY))
+                    or (domain == 6 and (slot != 0 or not 1 <= ordinal <= 100
+                                         or name not in (TLS_NAMES - TLS_CONNECTION_ONLY - TLS_UNOWNED_ONLY) | TLS_REQUEST_SHARED))):
                 raise RuntimeError("invalid timeline correlation")
             wait = name in ("deferred_wait", "h2_queue_wait")
             if (wait and completion not in (1, 2)) or (not wait and completion != 0):
@@ -204,6 +221,8 @@ def parse_timeline(stdout):
                 identity = {"slot": slot, "generation": generation,
                             "kind": "http2_connection" if domain == 3 else "http2_stream",
                             "stream_id": ordinal}
+            elif domain in (5, 6):
+                identity["kind"] = "tls_connection" if domain == 5 else "tls_request"
             outcomes = (None, "dequeued", "terminal") if name == "h2_queue_wait" else (None, "resumed", "terminal")
             events.append({"stage": name, "correlation": identity,
                            "start_ns": start, "duration_ns": duration, "logical_bytes": logical_bytes,
@@ -214,10 +233,12 @@ def parse_timeline(stdout):
         return None
     vocabulary = frozenset(names.values())
     legacy = vocabulary in LEGACY_VOCABULARIES
+    previous = vocabulary == PRE_TLS_VOCABULARY
     current = vocabulary == frozenset(CORE_NAMES)
-    if (not (legacy or current) or set(names) != set(range(len(names)))
+    if (not (legacy or previous or current) or set(names) != set(range(len(names)))
             or (legacy and row_width not in (None, 8))
-            or (current and row_width not in (None, 9))
+            or ((current or previous) and row_width not in (None, 9))
+            or (previous and any((event["correlation"] or {}).get("kind") in ("tls_connection", "tls_request") for event in events))
             or len(events) != meta["recorded"]):
         raise RuntimeError("incomplete or incompatible timeline vocabulary")
     meta["selected_outcomes"] = None if meta["counter_overflow"] else sum(meta[key] for key in
@@ -230,7 +251,7 @@ def parse_timeline(stdout):
               "events": events, "stages": {name: trace_distribution(group) for name, group in groups.items()},
               "deferred_wait_outcomes": {outcome: trace_distribution([event for event in groups["deferred_wait"]
                   if event["completion"] == outcome]) for outcome in ("resumed", "terminal")}}
-    if current:
+    if "h2_queue_wait" in groups:
         result["h2_queue_outcomes"] = {outcome: trace_distribution([event for event in groups["h2_queue_wait"]
             if event["completion"] == outcome]) for outcome in ("dequeued", "terminal")}
     return result
@@ -861,7 +882,7 @@ def main():
         paranoid = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
     except OSError:
         paranoid = None
-    summary = {"schema_version": 6, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    summary = {"schema_version": 7, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                "toolchain": os.environ.get("RATTLE_COMMIT"), "runner": platform.machine(), "kernel": platform.release(),
                "cpu_model": cpu_model(), "cpu_affinity": available, "placements": masks,
                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),

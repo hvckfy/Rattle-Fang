@@ -119,6 +119,8 @@ pub enum Domain {
     WebSocket,
     Http2Connection,
     Http2Stream,
+    TlsConnection,
+    TlsRequest,
 }
 
 /// No request content or dynamic labels are retained by the isolated collector.
