@@ -30,6 +30,12 @@ int main(void) {
     uint8_t buf[2]={9,9};
     assert(fang_sqlite_copy(b,0,buf,1)==F_DATA && buf[0]==9);
     assert(fang_sqlite_copy(b,0,buf,2)==F_OK && buf[0]==1 && buf[1]==0);
+    fang_sqlite_finish(b);
+    assert(fang_sqlite_prepare(b,SQL("SELECT ?,?,?,?,?"),5,true,false)==F_OK);
+    static uint8_t large[1048576];
+    for (size_t i=1;i<=4;i++)
+        assert(fang_sqlite_bind(b,i,4,0,0,large,sizeof(large))==F_OK);
+    assert(fang_sqlite_bind(b,5,4,0,0,large,sizeof(large))==F_LIMIT);
     fang_sqlite_close(b);
     uint64_t handles[64];
     for (size_t i=0;i<64;i++) {

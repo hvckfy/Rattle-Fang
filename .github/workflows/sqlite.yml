@@ -4,11 +4,21 @@ on:
   pull_request:
     paths:
       - 'packages/fang-sqlite/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel'
+      - '.bazel*'
       - '.github/workflows/sqlite.yml'
   push:
     branches: [master]
     paths:
       - 'packages/fang-sqlite/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel'
+      - '.bazel*'
       - '.github/workflows/sqlite.yml'
 
 permissions:
@@ -52,8 +62,7 @@ jobs:
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
             //:fang_sqlite //:sqlite_probe
-          test -s bazel-bin/sqlite_probe.verdict.axioms
-          cat bazel-bin/sqlite_probe.verdict.axioms
+          bash ci/check-verdict.sh bazel-bin/sqlite_probe.verdict.axioms probe
       - name: Test numeric handle and ownership controls
         working-directory: packages/fang-sqlite
         run: |
@@ -64,8 +73,18 @@ jobs:
           set -euo pipefail
           temp_db="$(mktemp -d)"
           trap 'rm -rf "$temp_db"' EXIT
-          timeout 90s bazel-bin/sqlite_probe "$temp_db/items.db"
+          ln -s "$temp_db/items.db" "$temp_db/link.db"
+          timeout 90s bazel-bin/sqlite_probe "$temp_db/items.db" "$temp_db/link.db"
           test -s "$temp_db/items.db"
           test ! -e "$temp_db/items.db-journal"
           test ! -e "$temp_db/items.db-wal"
           test ! -e "$temp_db/items.db-shm"
+
+      - name: Build and verify independent Fang consumer
+        working-directory: packages/fang-sqlite/tests/fang-consumer
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example
+          bash ../../ci/check-verdict.sh bazel-bin/app_example.verdict.axioms consumer
+          temp_db="$(mktemp -d)"
+          trap 'rm -rf "$temp_db"' EXIT
+          timeout 90s bazel-bin/app_example "$temp_db/consumer.db"

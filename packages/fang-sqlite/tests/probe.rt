@@ -4,8 +4,12 @@ use fang_sqlite::{Connection, Error, Value};
 
 fn main() {
     let path = std::env::args().nth(1).unwrap();
+    let symlink = std::env::args().nth(2).unwrap();
     let mut db = Connection::file(&path, 20).unwrap();
     db.execute("CREATE TABLE item(id INTEGER PRIMARY KEY, label TEXT UNIQUE, bytes BLOB, number REAL, missing TEXT)", &[]).unwrap();
+    db.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)", &[]).unwrap();
+    db.execute("CREATE TABLE child(parent_id INTEGER REFERENCES parent(id))", &[]).unwrap();
+    assert_eq!(db.execute("INSERT INTO child VALUES(5)", &[]), Err(Error::Constraint));
     let hostile = "x'); DROP TABLE item; --";
     let args = [
         Value::Text(String::from(hostile)),
@@ -31,7 +35,11 @@ fn main() {
     assert_eq!(db.query("SELECT load_extension('missing')", &[]), Err(Error::InvalidInput));
     assert_eq!(db.query("SELECT CAST(X'ff' AS TEXT)", &[]), Err(Error::InvalidData));
     assert_eq!(db.query("SELECT ?", &[Value::Blob(vec![0u8; fang_sqlite::MAX_VALUE_BYTES + 1])]), Err(Error::Limit));
+    let large = Value::Blob(vec![0u8; fang_sqlite::MAX_VALUE_BYTES]);
+    assert_eq!(db.query("SELECT ?,?,?,?,?", &[large.clone(), large.clone(), large.clone(), large.clone(), large]), Err(Error::Limit));
+    assert_eq!(db.query("SELECT ?", &[Value::Text(String::from("a\0b"))]).unwrap()[0][0], Value::Text(String::from("a\0b")));
     assert_eq!(db.query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4097) SELECT i FROM n", &[]), Err(Error::Limit));
+    assert_eq!(db.query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5) SELECT zeroblob(900000) FROM n", &[]), Err(Error::Limit));
     assert_eq!(db.query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000000) SELECT sum(i) FROM n", &[]), Err(Error::Interrupted));
     assert_eq!(db.query("SELECT CAST('' AS TEXT), X'', NULL", &[]).unwrap()[0], vec![Value::Text(String::new()), Value::Blob(Vec::new()), Value::Null]);
     // A distinct actual SQLite connection experiences locking, not a mock.
@@ -40,6 +48,12 @@ fn main() {
         let mut tx = db.transaction().unwrap();
         tx.execute("INSERT INTO item(label) VALUES(?)", &[Value::Text(String::from("temporary"))]).unwrap();
         assert_eq!(other.execute("INSERT INTO item(label) VALUES('blocked')", &[]), Err(Error::Busy));
+        let peer_path = path.clone();
+        let other_thread = std::thread::spawn(move || {
+            let mut peer = Connection::file(&peer_path, 20).unwrap();
+            assert_eq!(peer.execute("INSERT INTO item(label) VALUES('also blocked')", &[]), Err(Error::Busy));
+        });
+        other_thread.join();
         assert_eq!(tx.query("SELECT count(*) FROM item", &[]).unwrap()[0][0], Value::Integer(2));
     }
     assert_eq!(other.query("SELECT count(*) FROM item", &[]).unwrap()[0][0], Value::Integer(1));
@@ -62,6 +76,7 @@ fn main() {
     }
     drop(other);
     drop(db);
+    assert!(Connection::file(&symlink, 0).is_err());
     let mut reopened = Connection::file(&path, 0).unwrap();
     assert_eq!(reopened.query("SELECT count(*) FROM item", &[]).unwrap()[0][0], Value::Integer(2));
     let mut memory = Connection::memory(0).unwrap();
@@ -69,5 +84,6 @@ fn main() {
     assert_eq!(memory.query("SELECT count(*) FROM item", &[]), Err(Error::InvalidInput));
     assert!(matches!(Connection::file(":memory:", 0), Err(Error::InvalidInput)));
     assert!(matches!(Connection::memory(5001), Err(Error::InvalidInput)));
+    assert!(matches!(Connection::file("file:test?mode=memory", 0), Err(Error::InvalidInput)));
     println!("SQLite parameter, transaction, contention, bound and persistence checks passed");
 }
