@@ -21,7 +21,7 @@ MAX_TOTAL_DIAGNOSTICS = 100_000
 PATH_RE = re.compile(r"[A-Za-z0-9._/-]{1,1024}\Z")
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 COVERAGE_RE = re.compile(
-    r"(?P<path>[A-Za-z0-9._/-]+): coverage=(?P<coverage>supported-subset|unsupported|invalid|excluded)"
+    r"(?P<path>[A-Za-z0-9._/-]+): coverage=(?P<coverage>supported-subset|declaration-headers-only|unsupported|invalid|excluded)"
     r" names=(?P<names>[0-9]+) opaque=(?P<opaque>[0-9]+) skipped=(?P<skipped>[0-9]+)"
     r" violations=(?P<violations>[0-9]+) suppressed=(?P<suppressed>[0-9]+)\Z"
 )
@@ -133,7 +133,7 @@ def parse_output(output, files, result_code):
     for rec in reports.values():
         if "coverage" not in rec:
             raise ValueError("missing source coverage row")
-        if rec["coverage"] != "supported-subset":
+        if rec["coverage"] not in ("supported-subset", "declaration-headers-only"):
             expected = 2
         elif rec["findings"]:
             expected = max(expected, 1)

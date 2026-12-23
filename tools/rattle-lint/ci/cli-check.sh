@@ -34,8 +34,9 @@ cmp output first
 run 2 proof.rt
 grep -F 'coverage=unsupported' output
 if grep -F 'EarlierBad' output; then exit 1; fi
-run 2 plain.rt
-grep -F 'coverage=unsupported' output
+run 1 plain.rt
+grep -F 'coverage=declaration-headers-only' output
+grep -F 'error[RL001] PlainBad' output
 # Deliberately show non-semantic scope: the compiler, not lexical lint, rejects
 # duplicate declarations. No claim that this source is valid or compiles.
 run 0 duplicate.rs

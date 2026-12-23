@@ -41,7 +41,28 @@ mod good_module;
     let r=lint("src/proof.rt",proof,&config);assert_eq!(r.coverage,Coverage::Unsupported);
     assert_eq!(r.diagnostics.len(),1);assert_eq!(r.diagnostics[0].rule,Rule::Coverage);
     assert_eq!(lint("src/proof_for.rt",b"#![dialect(Rust)]\nfn BadName() {}\nfor \"embedded proof\" {}\n",&config).coverage,Coverage::Unsupported);
-    assert_eq!(lint("src/plain.rt",b"fn BadName() {}\n",&config).coverage,Coverage::Unsupported);
+    let headers=b"#![dialect(Rattle)]\nuse super::State;\n#[total]\npub(super) fn BadName(v: u8) -> Option<usize>\n requires input { v } ensures cr { fn NotSource() {} } ensures { v }\n{ let mut NotChecked=1; }\nfn after(){}\n";
+    let r=lint("src/headers.rt",headers,&config);
+    assert_eq!(r.coverage,Coverage::PlainHeaders);assert_eq!(r.examined_names,2);
+    assert_eq!(r.exit_status(),1);assert_eq!(r.diagnostics.len(),1);
+    assert_eq!(r.diagnostics[0].symbol,"BadName");assert_eq!(r.diagnostics[0].line,4);
+    assert_eq!(r.skipped_contexts,2);assert!(r.opaque_groups>=7);
+    assert_eq!(lint("src/plain.rt",b"fn good(){}\n",&config).coverage,Coverage::PlainHeaders);
+    for unknown in [
+        b"fn BadName(){}\nstruct Unsupported;\n".as_slice(),
+        b"fn bad() ensures cr extra { x } {}\n".as_slice(),
+        b"fn bad() requires cr { x }\nfn after(){}\n".as_slice(),
+        b"fn bad() ensures {} {}\n".as_slice(),
+        b"#[unknown] fn bad(){}\n".as_slice(),
+        b"fn bad<T>(){}\n".as_slice(),
+        b"fn bad() -> Vec<Vec<X>> {}\n".as_slice(),
+        b"fn bad(){}\n#![dialect(Rattle)]\n".as_slice(),
+        b"use super::Thing;\n".as_slice(),
+    ]{
+        let r=lint("src/unknown.rt",unknown,&config);
+        assert_eq!(r.coverage,Coverage::Unsupported);assert_eq!(r.examined_names,0);
+        assert_eq!(r.diagnostics.len(),1);assert_eq!(r.diagnostics[0].rule,Rule::Coverage);
+    }
     assert_eq!(lint("src/other.rt",b"#![dialect(Other)]\nfn BadName() {}\n",&config).coverage,Coverage::Unsupported);
     assert_eq!(lint("src/malformed.rs",b"fn good(] {}",&config).coverage,Coverage::Unsupported);
     assert_eq!(lint("src/quote.rs",b"fn good(){ let a = \"unterminated;",&config).coverage,Coverage::Unsupported);
