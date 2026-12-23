@@ -43,15 +43,18 @@ python3 -I "$provider/ci/check_graph.py" "$mode" "$evidence/configured-graph.txt
 # sandboxes. Only the final foreign-link/conditional verdict build keeps its
 # sandbox for the exact link map. Do not disable sandboxing.
 bazel build "${flags[@]}" //:combined.imports
+# Resolve the output base before this final build. Bazel 9.3.1 retains debug
+# sandboxes only until a subsequent non-debug command may clean them up.
+base=$(bazel info output_base "${flags[@]}")
 bazel build "${flags[@]}" --sandbox_debug //:combined //:combined_image
+# Preserve the exact live map before running any further Bazel command.
+bash "$provider/ci/collect-link-map.sh" "$base/sandbox" "$evidence/foreign-link.map"
 test -s bazel-bin/combined.verdict.axioms
 cp bazel-bin/combined.verdict.axioms "$evidence/"
 awk '/^axiom / { sub(/,$/, "", $2); print $2 }' bazel-bin/combined.verdict.axioms | LC_ALL=C sort > "$evidence/actual-axioms.txt"
 diff -u expected-axioms.txt "$evidence/actual-axioms.txt"
 bazel aquery --output=text --include_param_files //:combined_image "${flags[@]}" > "$evidence/foreign-link-actions.txt"
 test -s "$evidence/foreign-link-actions.txt"
-base=$(bazel info output_base "${flags[@]}")
-bash "$provider/ci/collect-link-map.sh" "$base/sandbox" "$evidence/foreign-link.map"
 grep -F SSL_CTX_new "$evidence/foreign-link.map"
 grep -F HMAC "$evidence/foreign-link.map"
 for binary in combined_image combined; do
