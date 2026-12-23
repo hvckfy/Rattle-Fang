@@ -9,6 +9,7 @@ provider=$(cd "$root/../.." && pwd)
 evidence="${RUNNER_TEMP:?}/fang-provider-combined-$mode"
 mkdir -p "$evidence"
 cd "$root"
+bash "$provider/ci/test-collect-link-map.sh"
 test "$(bazel --version)" = "bazel $(cat .bazelversion)"
 test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 flags=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false "--@fang_openssl_backend//:mode=$mode" --strip=never
@@ -50,10 +51,7 @@ diff -u expected-axioms.txt "$evidence/actual-axioms.txt"
 bazel aquery --output=text --include_param_files //:combined_image "${flags[@]}" > "$evidence/foreign-link-actions.txt"
 test -s "$evidence/foreign-link-actions.txt"
 base=$(bazel info output_base "${flags[@]}")
-mapfile -t maps < <(find "$base/sandbox" -name fang-combined-link.map -type f)
-test "${#maps[@]}" = 1
-cp "${maps[0]}" "$evidence/foreign-link.map"
-test -s "$evidence/foreign-link.map"
+bash "$provider/ci/collect-link-map.sh" "$base/sandbox" "$evidence/foreign-link.map"
 grep -F SSL_CTX_new "$evidence/foreign-link.map"
 grep -F HMAC "$evidence/foreign-link.map"
 for binary in combined_image combined; do
