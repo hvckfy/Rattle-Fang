@@ -38,6 +38,9 @@ struct Connection {
     /// Completed responses.
     served: usize,
     registered: bool,
+    /// Start of the exchange and its wait for slot locks, for the trace.
+    began: u64,
+    waited: u64,
     session: Option<Box<Session>>,
     deferred: Option<Box<Suspended>>,
 }
@@ -99,6 +102,7 @@ struct AdaptiveWorkers {
 
 pub(super) struct Pool<'a> {
     readiness: Readiness,
+    trace: crate::sweep_trace::Trace,
     watch: Mutex<Watch>,
     call: Condvar,
     /// Held while the listener is released. Then the end of the drain, or None after a failure.
@@ -132,6 +136,7 @@ impl<'a> Pool<'a> {
         }
         Ok(Self {
             readiness: Readiness::new()?,
+            trace: crate::sweep_trace::Trace::new(),
             watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
             call: Condvar::new(),
             gate: Mutex::new(None),
@@ -352,7 +357,7 @@ impl<'a> Pool<'a> {
         self.park(Lease {
             index,
             turn,
-            connection: Connection { stream, peer, since: now, served: 0, registered: false, session: None, deferred: None },
+            connection: Connection { stream, peer, since: now, served: 0, registered: false, began: 0, waited: 0, session: None, deferred: None },
         });
     }
 
@@ -366,11 +371,15 @@ impl<'a> Pool<'a> {
 
     fn claim(&self, token: u64) -> Option<Lease> {
         let index = (token & 0x7fff_ffff) as usize;
+        let began = self.trace.now();
         let mut slot = self.slots.get(index)?.lock().unwrap();
+        let waited = self.trace.now().saturating_sub(began);
         let turn = slot.turn;
         if turn != (token >> 32) as u32 { return None; }
         if token & DEFERRED_TOKEN != 0 && slot.parked.as_ref()?.deferred.is_none() { return None; }
-        let connection = slot.parked.take()?;
+        let mut connection = slot.parked.take()?;
+        connection.began = began;
+        connection.waited = waited;
         Some(Lease { index, turn, connection })
     }
 
@@ -379,7 +388,13 @@ impl<'a> Pool<'a> {
         let Lease { index, turn, mut connection } = lease;
         let fd = connection.stream.as_raw_fd();
         let token = (u64::from(turn) << 32) | index as u64;
+        let asked = self.trace.now();
         let mut slot = self.slots[index].lock().unwrap();
+        if connection.began != 0 {
+            let waited = self.trace.now().saturating_sub(asked) + connection.waited;
+            self.trace.exchange(connection.began, waited);
+            connection.began = 0;
+        }
         // Holding the slot keeps the descriptor open until its report is armed,
         // and keeps a worker that gets the report from finding an empty slot.
         if !self.closed.load(Ordering::Acquire) {
@@ -678,6 +693,7 @@ impl<'a> Pool<'a> {
 
     /// Close every waiting connection and let the workers return.
     pub(super) fn close(&self) {
+        self.trace.print();
         self.open.store(false, Ordering::Release);
         *self.gate.lock().unwrap() = None;
         let mut lingering = {
@@ -711,10 +727,12 @@ impl<'a> Pool<'a> {
         let failure = self.failure.lock().unwrap().take();
         if let Some(error) = failure { return Err(error); }
         if !self.is_empty() {
+            let start = self.trace.now();
             for index in 0..self.slots.len() {
                 let expired = self.expire(index, now);
                 if let Some(lease) = expired { self.finish(lease); }
             }
+            self.trace.sweep(start, self.slots.len());
         }
         self.reap(now);
         Ok(())

@@ -22,6 +22,7 @@ mod json_record;
 mod json_tree;
 mod mime;
 mod pool;
+mod sweep_trace;
 mod protocol;
 mod readiness;
 mod referrer_policy;

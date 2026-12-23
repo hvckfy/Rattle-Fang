@@ -414,7 +414,6 @@ fn admit_with_tick<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
         };
         if is_due {
             swept = Some(now);
-            for _ in 0..9 { let _ = pool.sweep(now); }
             if let Err(error) = pool.sweep(now) { break Err(error); }
             if let Err(error) = tick(now) { break Err(error); }
         }

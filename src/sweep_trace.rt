@@ -1,0 +1,91 @@
+//! Diagnostic: when the expiration sweep runs, and when exchanges are slow.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
+const ROOM: usize = 65536;
+const SLOW_NANOS: u64 = 100_000;
+
+/// Start and end in nanoseconds, then slots visited or the wait for slot locks.
+type Span = (u64, u64, u64);
+
+struct Log {
+    sweeps: Vec<Span>,
+    slow: Vec<Span>,
+    sampled: Vec<Span>,
+}
+
+pub(super) struct Trace {
+    base: Instant,
+    exchanges: AtomicU64,
+    log: Mutex<Log>,
+}
+
+impl Trace {
+    pub(super) fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            exchanges: AtomicU64::new(0),
+            log: Mutex::new(Log {
+                sweeps: Vec::with_capacity(ROOM),
+                slow: Vec::with_capacity(ROOM),
+                sampled: Vec::with_capacity(ROOM),
+            }),
+        }
+    }
+
+    pub(super) fn now(&self) -> u64 { Instant::now().duration_since(self.base).as_nanos() as u64 }
+
+    pub(super) fn sweep(&self, start: u64, slots: usize) {
+        let end = self.now();
+        let mut log = self.log.lock().unwrap();
+        if log.sweeps.len() < ROOM { log.sweeps.push((start, end, slots as u64)); }
+    }
+
+    pub(super) fn exchange(&self, start: u64, waited: u64) {
+        let end = self.now();
+        let count = self.exchanges.fetch_add(1, Ordering::Relaxed);
+        let is_slow = end.saturating_sub(start) >= SLOW_NANOS;
+        if !is_slow && count % 16 != 0 { return; }
+        let mut log = self.log.lock().unwrap();
+        if is_slow && log.slow.len() < ROOM { log.slow.push((start, end, waited)); }
+        if count % 16 == 0 && log.sampled.len() < ROOM { log.sampled.push((start, end, waited)); }
+    }
+
+    pub(super) fn print(&self) {
+        let log = self.log.lock().unwrap();
+        println!("SWEEP exchanges {}", self.exchanges.load(Ordering::Relaxed));
+        describe("sweeps", &log.sweeps, &log.sweeps);
+        describe("slow", &log.slow, &log.sweeps);
+        describe("sampled", &log.sampled, &log.sweeps);
+    }
+}
+
+fn at(values: &Vec<u64>, thousandth: usize) -> u64 {
+    if values.is_empty() { return 0; }
+    values[(values.len() * thousandth / 1000).min(values.len() - 1)]
+}
+
+fn describe(name: &str, spans: &Vec<Span>, sweeps: &Vec<Span>) {
+    let mut lengths = Vec::new();
+    let mut extras = Vec::new();
+    let mut overlapping = 0u64;
+    let mut total = 0u64;
+    for span in spans {
+        let (start, end, extra) = *span;
+        lengths.push(end.saturating_sub(start));
+        extras.push(extra);
+        total += end.saturating_sub(start);
+        for sweep in sweeps {
+            if sweep.0 < end && start < sweep.1 { overlapping += 1; break; }
+        }
+    }
+    let first = match spans.first() { Some(span) => span.0, None => 0 };
+    let last = match spans.last() { Some(span) => span.1, None => 0 };
+    lengths.sort();
+    extras.sort();
+    println!("SWEEP {} count {} overlapping {} total_ns {} span_ns {} p50_ns {} p99_ns {} max_ns {} extra_p50 {} extra_p99 {} extra_p999 {} extra_max {}",
+        name, spans.len(), overlapping, total, last.saturating_sub(first), at(&lengths, 500), at(&lengths, 990), at(&lengths, 1000),
+        at(&extras, 500), at(&extras, 990), at(&extras, 999), at(&extras, 1000));
+}
