@@ -44,6 +44,10 @@ class PublicApiTests(unittest.TestCase):
         b = '#![ dialect ( Rust ) ]\n/* nested /* comment */ here */ pub fn f ( x : Vec < Vec < u8 > > ) -> usize { 2 }'
         self.assertEqual(self.manifest(a), self.manifest(b))
         self.assertEqual(api.difference(self.manifest(a), self.manifest(b)), [])
+        shift = self.manifest("pub fn f(x: Vec<Vec<[u8; 8 >> 1]>>) {}")
+        declaration = shift["entries"]["fang::f|fn"]["declaration"]
+        self.assertIn("8 >> 1", declaration)
+        self.assertIn("] > >", declaration)
         self.assertEqual(api.lex('b"/* not a comment */" // gone\nr#"// not a comment"#'),
                          ['b"/* not a comment */"', 'r#"// not a comment"#'])
 
@@ -68,6 +72,7 @@ class PublicApiTests(unittest.TestCase):
         root = "#![dialect(Rust)]\nmod inner;\npub use crate::inner::{Data as Alias, Contract};\n" \
                "pub mod testing { pub fn probe() -> u8 { 0 } }\n" \
                "pub trait BufferedHttpTransport { fn read(&mut self) -> usize; }\n" \
+               "pub use crate::BufferedHttpTransport as AlternateTransport;\n" \
                "impl BufferedHttpTransport for std::net::TcpStream { fn read(&mut self) -> usize { 0 } }"
         inner = """
         pub struct Hidden { pub count: usize }
@@ -91,6 +96,7 @@ class PublicApiTests(unittest.TestCase):
         self.assertFalse(any("::private|method" in k for k in m))
         self.assertEqual(m["fang::testing::probe|fn"]["scope"], "experimental_testing")
         self.assertEqual(m["fang::BufferedHttpTransport|trait"]["scope"], "experimental_transport")
+        self.assertEqual(m["fang::AlternateTransport|trait"]["scope"], "experimental_transport")
         self.assertTrue(any(k.startswith("trait_impl::fang::BufferedHttpTransport for std::net::TcpStream") for k in m))
 
     def test_labels_method_names_and_generic_shadowing_do_not_reach_private_items(self):
@@ -117,6 +123,19 @@ class PublicApiTests(unittest.TestCase):
         m = self.manifest(source + "pub fn actual() -> T { panic!(\"no\") }", extras)["entries"]
         self.assertIn("reachable::crate::hidden::Same|struct", m)
         self.assertEqual(m["fang::actual|fn"]["bindings"]["T"], "crate::hidden::Same")
+
+    def test_where_bound_and_variant_field_labels_have_distinct_roles(self):
+        source = """
+        mod inner;
+        use crate::inner::{Hidden, Label};
+        pub fn f() where Hidden: Clone {}
+        pub enum E { Named { Label: u8 } }
+        """
+        m = self.manifest(source, {"src/inner.rt": "pub struct Hidden; pub struct Label;"})["entries"]
+        self.assertIn("reachable::crate::inner::Hidden|struct", m)
+        self.assertNotIn("reachable::crate::inner::Label|struct", m)
+        self.assertEqual(m["fang::f|fn"]["bindings"]["Hidden"], "crate::inner::Hidden")
+        self.assertNotIn("Label", m["fang::E::Named|variant"]["bindings"])
 
     def test_explicit_import_binding_change_and_reexport_change(self):
         root1 = "mod a;\nmod b;\nuse crate::a::Data;\npub fn get() -> Data { panic!(\"no\") }\npub use crate::a::Data as Public;"

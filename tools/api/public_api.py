@@ -278,16 +278,21 @@ def normal(values):
 
 
 def canonical_type_tokens(values):
-    result, depth = [], 0
+    result, depths = [], [0]
     for token in values:
-        if token == "<":
-            depth += 1
-        if token == ">>" and depth >= 2:
+        if token in PAIR:
+            depths.append(0)
+        elif token in CLOSE:
+            if len(depths) > 1:
+                depths.pop()
+        elif token == "<":
+            depths[-1] += 1
+        elif token == ">>" and depths[-1] >= 2:
             result.extend((">", ">"))
-            depth -= 2
+            depths[-1] -= 2
             continue
-        if token == ">" and depth:
-            depth -= 1
+        elif token == ">" and depths[-1]:
+            depths[-1] -= 1
         result.append(token)
     return result
 
@@ -316,6 +321,56 @@ def generic_names(values):
                 result.add(name)
             elif not LIFETIME.fullmatch(name):
                 fail("unsupported generic binder form")
+    return result
+
+
+def label_indices(values, variant=False):
+    """Locate only actual parameter/variant-field labels, never where bounds."""
+    result = set()
+    t = Tokens(values)
+
+    def labels(start, end):
+        offset = start
+        for part in split_top(values[start:end]):
+            p = Tokens(part)
+            j, depth = 0, 0
+            while j < len(part):
+                token = part[j]
+                if token in PAIR:
+                    j = p.close[j] + 1
+                    continue
+                if token == "<":
+                    depth += 1
+                elif token in (">", ">>"):
+                    depth -= 1 if token == ">" else 2
+                elif token == ":" and not depth:
+                    label = part[j - 1] if j else ""
+                    # Current public signatures use named parameters or
+                    # explicit self receivers; unsupported destructuring is
+                    # not silently interpreted as a type name.
+                    if not IDENT.fullmatch(label):
+                        fail("unsupported parameter or variant-field label")
+                    prefix = part[:j - 1]
+                    if any(token not in ("mut", "ref", "&") and not LIFETIME.fullmatch(token)
+                           for token in prefix):
+                        fail("unsupported parameter pattern in declaration inventory")
+                    result.add(offset + j - 1)
+                    break
+                j += 1
+            offset += len(part) + 1
+
+    for i, token in enumerate(values):
+        if token != "fn":
+            continue
+        start = i + 1
+        if start < len(values) and IDENT.fullmatch(values[start]):
+            start = angle_end(values, start + 1)
+        if t.get(start) == "(":
+            labels(start + 1, t.close[start])
+    if variant:
+        _, start = attrs(t, 0)
+        if t.get(start + 1) == "{":
+            labels(start + 2, t.close[start + 1])
     return result
 
 
@@ -772,9 +827,10 @@ class Inventory:
     def item(self, origin):
         return self.modules[origin[:-1]].items[origin[-1]]
 
-    def bindings(self, module, tokens, inherited=(), member_name=None):
+    def bindings(self, module, tokens, inherited=(), member_name=None, variant=False):
         bindings, references, i = {}, set(), 0
         generics = set(inherited) | generic_names(tokens)
+        labels = label_indices(tokens, variant)
         skipped_member = False
         while i < len(tokens):
             tok = tokens[i]
@@ -783,11 +839,10 @@ class Inventory:
                 continue
             path, end = path_prefix(tokens, i)
             previous = tokens[i - 1] if i else None
-            following = tokens[end] if end < len(tokens) else None
             # Declaration names, labels/parameters/field names, local
             # generic binders and method selectors are not type references.
             if (previous in ("fn", "struct", "enum", "trait", "type", "const", "static", "mod", ".")
-                    or following == ":" or path[0] in generics):
+                    or i in labels or path[0] in generics):
                 i = end
                 continue
             if member_name is not None and not skipped_member and path == (member_name,):
@@ -848,13 +903,13 @@ class Inventory:
         exported_origins = {origin for kind, origin, _ in exposures.values() if kind == "item"}
         entries, pending, expanded = {}, [], set()
 
-        def classification(path, kind):
-            if path == "fang::testing" or path.startswith("fang::testing::"):
+        def classification(path, origin):
+            if path == "fang::testing" or path.startswith("fang::testing::") or origin[0] == "testing":
                 return "experimental_testing"
             parts = path.split("::")
-            if len(parts) >= 2 and parts[1] in EXPERIMENTAL_TYPES:
+            if path.startswith("fang::") and origin[-1] in EXPERIMENTAL_TYPES:
                 return "experimental_transport"
-            if len(parts) >= 3 and (parts[1], parts[2]) in EXPERIMENTAL_METHODS:
+            if path.startswith("fang::") and len(parts) >= 3 and (origin[-1], parts[-1]) in EXPERIMENTAL_METHODS:
                 return "experimental_transport"
             if path.startswith("reachable::"):
                 return "reachable_declaration"
@@ -864,14 +919,14 @@ class Inventory:
 
         def add(key, kind, path, tokens, decorations, module, origin, details=None, reexport=None, inherited=(), member_name=None):
             details = details or {}
-            bindings, references = self.bindings(module, tokens, inherited, member_name)
+            bindings, references = self.bindings(module, tokens, inherited, member_name, kind == "variant")
             for reference in references:
                 if reference not in exported_origins:
                     if len(pending) >= MAX_TOKENS:
                         fail("reachable declaration worklist bound exceeded")
                     pending.append(reference)
             declaration = normal(tokens) if kind in ("const", "static", "associated_const") else normalized(tokens)
-            row = {"path": path, "kind": kind, "scope": classification(path, kind),
+            row = {"path": path, "kind": kind, "scope": classification(path, origin),
                    "declaration": declaration, "attributes": decorations,
                    "origin": "crate::" + "::".join(origin), "bindings": bindings, "details": details}
             if reexport is not None:
@@ -920,7 +975,7 @@ class Inventory:
                 member_path = prefix + ("." if member.kind == "field" else "::") + member.name
                 add(member_path + "|" + member.kind, member.kind, member_path, member.tokens,
                     member.attrs, item.module, origin, member.details,
-                    inherited=generic_names(item.tokens), member_name=member.name if member.kind == "variant" else None)
+                    inherited=generic_names(item.tokens), member_name=member.name if member.kind in ("variant", "field") else None)
             for impl, target, trait in impls:
                 if target[0] == "item" and target[1] == origin:
                     add_impl(impl, target, trait, prefix, origin)
