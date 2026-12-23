@@ -1,5 +1,5 @@
 use crate::{connection::Deadline, wire, Connection, Error, LoopbackTransport, Parameter, QueryResult, Session, TransactionStatus, Transport};
-use crate::slots::{Admission, Slots};
+use crate::slots::{Admission, Held, Pending, Slots};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -53,46 +53,45 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
 
     fn checkout_until(&self, deadline: &Deadline) -> Result<SessionLease<'_, T>, Error> {
         let mut state = self.state.lock().map_err(|_| Error::Closed)?;
-        loop {
+        let pending = loop {
             deadline.remaining()?;
             match state.acquire() {
-                Admission::Reuse(conn) => return Ok(SessionLease { pool: self, connection: Some(conn) }),
-                Admission::Connect => break,
+                Admission::Reuse(conn, held) => return Ok(SessionLease { pool: self, connection: Some(conn), held }),
+                Admission::Connect(pending) => break pending,
                 Admission::Wait => {
                     let (guard, _) = self.room.wait_timeout(state, deadline.remaining()?).map_err(|_| Error::Closed)?;
                     state = guard;
                 }
             }
-        }
+        };
         drop(state);
         // Locals drop in reverse order. On failure the mutex guard goes
         // first, then any new session, then the outstanding reservation.
-        let mut reservation = Reservation { pool: self, live: true };
+        let mut reservation = Reservation { pool: self, pending };
         let connect = deadline.for_connect(self.operation_timeout)?;
         let mut conn = (self.connector)(connect.remaining()?)?;
         let idle = conn.transaction_status() == Some(TransactionStatus::Idle);
         conn.set_default_timeout(self.operation_timeout);
         let mut state = self.state.lock().map_err(|_| Error::Closed)?;
         let timely = connect.remaining().is_ok();
-        if !state.publish(idle, timely) {
+        let Some(held) = state.publish(&mut reservation.pending, idle, timely) else {
             if !timely { return Err(Error::Timeout); }
             if !idle { return Err(Error::TransactionState); }
             return Err(Error::Protocol);
-        }
-        reservation.live = false;
-        Ok(SessionLease { pool: self, connection: Some(conn) })
+        };
+        Ok(SessionLease { pool: self, connection: Some(conn), held })
     }
 }
 
 struct Reservation<'a, T: Transport + Send + 'static> {
     pool: &'a SessionPool<T>,
-    live: bool,
+    pending: Pending,
 }
 impl<T: Transport + Send + 'static> Drop for Reservation<'_, T> {
     fn drop(&mut self) {
-        if !self.live { return; }
+        if !self.pending.active() { return; }
         if let Ok(mut state) = self.pool.state.lock() {
-            if state.refund() { self.pool.room.notify_one(); }
+            if state.refund(&mut self.pending) { self.pool.room.notify_one(); }
         }
     }
 }
@@ -103,6 +102,7 @@ impl<T: Transport + Send + 'static> Drop for Reservation<'_, T> {
 pub struct SessionLease<'a, T: Transport + Send + 'static> {
     pool: &'a SessionPool<T>,
     connection: Option<Session<T>>,
+    held: Held,
 }
 
 impl<T: Transport + Send + 'static> SessionLease<'_, T> {
@@ -138,7 +138,7 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         let mut state = self.pool.state.lock().map_err(|_| Error::Closed)?;
         let conn = self.connection.take().ok_or(Error::Closed)?;
         let timely = deadline.remaining().is_ok();
-        self.connection = state.recycle(conn, discarded, idle, timely);
+        self.connection = state.recycle(&mut self.held, conn, discarded, idle, timely);
         if self.connection.is_some() {
             // Drop will close the session and retire its lease after unlock.
             return Err(if timely { Error::Protocol } else { Error::Timeout });
@@ -153,7 +153,7 @@ impl<T: Transport + Send + 'static> Drop for SessionLease<'_, T> {
         if let Some(conn) = self.connection.take() {
             drop(conn);
             if let Ok(mut state) = self.pool.state.lock() {
-                if state.retire() { self.pool.room.notify_one(); }
+                if state.retire(&mut self.held) { self.pool.room.notify_one(); }
             }
         }
     }
@@ -169,31 +169,40 @@ fn rejects_invalid_capacity_before_connecting() {
 #[test]
 fn full_pool_keeps_rejected_sessions_charged_until_drop() {
     let mut state = Slots::<usize>::new(MAX_CONNECTIONS).unwrap();
+    let mut attempts = Vec::new();
     for _ in 0..MAX_CONNECTIONS {
-        assert!(matches!(state.acquire(), Admission::Connect));
+        let Admission::Connect(pending) = state.acquire() else { panic!("expected reservation"); };
+        attempts.push(pending);
     }
+    let mut pending = attempts.pop().unwrap();
     assert!(matches!(state.acquire(), Admission::Wait));
-    assert!(!state.publish(true, false));
-    assert!(!state.publish(false, true));
+    assert!(state.publish(&mut pending, true, false).is_none());
+    assert!(state.publish(&mut pending, false, true).is_none());
     assert!(matches!(state.acquire(), Admission::Wait));
-    assert!(state.refund());
-    assert!(matches!(state.acquire(), Admission::Connect));
-    for _ in 0..MAX_CONNECTIONS { assert!(state.publish(true, true)); }
-    assert!(!state.refund());
-    assert!(!state.publish(true, true));
-    assert_eq!(state.recycle(0, false, true, true), Some(0));
-    assert_eq!(state.recycle(0, true, false, true), Some(0));
-    assert_eq!(state.recycle(0, true, true, false), Some(0));
+    assert!(state.refund(&mut pending));
+    assert!(!state.refund(&mut pending));
+    assert!(state.publish(&mut pending, true, true).is_none());
+    let Admission::Connect(mut replacement) = state.acquire() else { panic!("expected replacement"); };
+    let mut held = state.publish(&mut replacement, true, true).unwrap();
+    assert!(!state.refund(&mut replacement));
+    assert!(state.publish(&mut replacement, true, true).is_none());
+    assert_eq!(state.recycle(&mut held, 0, false, true, true), Some(0));
+    assert_eq!(state.recycle(&mut held, 0, true, false, true), Some(0));
+    assert_eq!(state.recycle(&mut held, 0, true, true, false), Some(0));
     assert!(matches!(state.acquire(), Admission::Wait));
-    assert!(state.retire());
+    assert!(state.retire(&mut held));
     for id in 1..MAX_CONNECTIONS {
-        assert_eq!(state.recycle(id, true, true, true), None);
+        let mut next = attempts.pop().unwrap();
+        let mut lease = state.publish(&mut next, true, true).unwrap();
+        assert!(!state.retire(&mut held));
+        assert_eq!(state.recycle(&mut held, 0, true, true, true), Some(0));
+        assert_eq!(state.recycle(&mut lease, id, true, true, true), None);
+        held = lease;
     }
-    assert!(!state.retire());
     for id in (1..MAX_CONNECTIONS).rev() {
-        assert!(matches!(state.acquire(), Admission::Reuse(n) if n == id));
+        assert!(matches!(state.acquire(), Admission::Reuse(n, _) if n == id));
     }
-    assert!(matches!(state.acquire(), Admission::Connect));
+    assert!(matches!(state.acquire(), Admission::Connect(_)));
     assert!(matches!(state.acquire(), Admission::Wait));
 }
 
@@ -366,6 +375,19 @@ mod checkout_tests {
             worker.join().unwrap();
             drop(replacement);
         });
+    }
+
+    #[test]
+    fn connector_cannot_outlive_the_shorter_operation_timeout() {
+        let limit = Duration::from_millis(100);
+        let first = AtomicBool::new(true);
+        let pool = SessionPool::with_connector(1, limit, move |remaining| {
+            assert!(remaining <= limit);
+            if first.swap(false, Ordering::SeqCst) { thread::sleep(limit); }
+            session(false, None)
+        }).unwrap();
+        assert!(matches!(pool.checkout(TIMEOUT), Err(Error::Timeout)));
+        drop(pool.checkout(TIMEOUT).unwrap());
     }
 
     #[test]

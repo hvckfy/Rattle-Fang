@@ -11,17 +11,21 @@ PACKAGE = Path(__file__).resolve().parents[1]
 
 # Only the first edit preserves the contract. Each edit starts from pristine source.
 CASES = [
-    (None, "!idle || !timely { return false;", "!timely || !idle { return false;"),
+    (None, "!idle || !timely { return None;", "!timely || !idle { return None;"),
     ("new", "capacity > MAX_CONNECTIONS", "capacity >= MAX_CONNECTIONS"),
     ("live", "self.idle.len() + self.leased + self.reserved", "self.idle.len() + self.leased"),
     ("acquire", "self.reserved += 1;", "self.leased += 1;"),
-    ("publish", "!idle || !timely { return false;", "!idle { return false;"),
-    ("publish", "!idle || !timely { return false;", "!timely { return false;"),
+    ("publish", "!idle || !timely { return None;", "!idle { return None;"),
+    ("publish", "!idle || !timely { return None;", "!timely { return None;"),
     ("recycle", "!discarded || !idle || !timely", "!idle || !timely"),
     ("recycle", "!discarded || !idle || !timely", "!discarded || !timely"),
     ("recycle", "!discarded || !idle || !timely", "!discarded || !idle"),
     ("refund", "self.reserved -= 1;\n        true", "self.reserved -= 0;\n        true"),
     ("retire", "self.leased -= 1;\n        true", "self.leased -= 0;\n        true"),
+    ("publish", "pending.active = false;\n        self.reserved -= 1;\n        self.leased", "self.reserved -= 1;\n        self.leased"),
+    ("recycle", "held.active = false;\n        self.leased -= 1;\n        self.idle", "self.leased -= 1;\n        self.idle"),
+    ("refund", "if !pending.active || self.reserved == 0 {", "if self.reserved == 0 {"),
+    ("retire", "if !held.active || self.leased == 0 {", "if self.leased == 0 {"),
 ]
 
 

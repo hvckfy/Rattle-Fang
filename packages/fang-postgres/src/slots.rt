@@ -14,11 +14,28 @@ pub(crate) struct Slots<T> {
     ghost bounded: { length idle + leased + reserved ≤ capacity },
 }
 
+// Only admission and publication can issue permits. No owner can copy
+// one, and the lock protects both the count and the permit transition.
+#[derive(Drop)]
+pub(crate) struct Pending { active: bool }
+
+impl Pending {
+    #[total]
+    pub(crate) fn active(&self) -> bool
+        ensures { result ≡ self.now.active }
+    {
+        self.active
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Held { active: bool }
+
 #[derive(Drop)]
 pub(crate) enum Admission<T> {
     Wait,
-    Reuse(T),
-    Connect,
+    Reuse(T, Held),
+    Connect(Pending),
 }
 
 impl<T> Slots<T> {
@@ -51,9 +68,10 @@ impl<T> Slots<T> {
             elim result [
                 types.slots-Admission.Wait ↦ (length self.old.idle ≡ 0)
                   × (self.old.leased + self.old.reserved ≡ self.old.capacity) × (self.new ≡ self.old)
-              | types.slots-Admission.Reuse session ↦ (self.old.idle ≡ self.new.idle ++ [ session ])
+              | types.slots-Admission.Reuse session held ↦ (held.active ≡ true)
+                  × (self.old.idle ≡ self.new.idle ++ [ session ])
                   × (self.new.leased ≡ self.old.leased + 1) × (self.new.reserved ≡ self.old.reserved)
-              | types.slots-Admission.Connect ↦ (length self.old.idle ≡ 0)
+              | types.slots-Admission.Connect pending ↦ (pending.active ≡ true) × (length self.old.idle ≡ 0)
                   × (self.old.leased + self.old.reserved < self.old.capacity) × (self.new.idle ≡ self.old.idle)
                   × (self.new.leased ≡ self.old.leased) × (self.new.reserved ≡ self.old.reserved + 1)
             ]
@@ -62,69 +80,82 @@ impl<T> Slots<T> {
         if !self.idle.is_empty() {
             let session = self.idle.pop().unwrap();
             self.leased += 1;
-            return Admission::Reuse(session);
+            return Admission::Reuse(session, Held { active: true });
         }
         if self.live() == self.capacity { return Admission::Wait; }
         self.reserved += 1;
-        Admission::Connect
+        Admission::Connect(Pending { active: true })
     }
 
     // Rejection leaves the reservation with its owner until the session is gone.
     #[total]
-    pub(crate) fn publish(&mut self, idle: bool, timely: bool) -> bool
-        ensures { result ≡ (ltb 0 self.old.reserved && idle && timely) }
+    pub(crate) fn publish(&mut self, pending: &mut Pending, idle: bool, timely: bool) -> Option<Held>
         ensures {
-            cond result
-                ((self.new.capacity ≡ self.old.capacity) × (self.new.idle ≡ self.old.idle)
-                 × (self.new.reserved ≡ self.old.reserved - 1) × (self.new.leased ≡ self.old.leased + 1))
-                (self.new ≡ self.old)
+            elim result [
+                None ↦ ((pending.old.active && ltb 0 self.old.reserved && idle && timely) ≡ false)
+                  × (self.new ≡ self.old) × (pending.new ≡ pending.old)
+              | Some held ↦ ((pending.old.active && ltb 0 self.old.reserved && idle && timely) ≡ true)
+                  × (pending.new.active ≡ false) × (held.active ≡ true)
+                  × (self.new.capacity ≡ self.old.capacity) × (self.new.idle ≡ self.old.idle)
+                  × (self.new.reserved ≡ self.old.reserved - 1) × (self.new.leased ≡ self.old.leased + 1)
+            ]
         }
     {
-        if self.reserved == 0 || !idle || !timely { return false; }
+        if !pending.active || self.reserved == 0 || !idle || !timely { return None; }
+        pending.active = false;
         self.reserved -= 1;
         self.leased += 1;
-        true
+        Some(Held { active: true })
     }
 
     // A rejected session is still leased. Its owner must drop it before retiring the slot.
     #[total]
-    pub(crate) fn recycle(&mut self, session: T, discarded: bool, idle: bool, timely: bool) -> Option<T>
+    pub(crate) fn recycle(&mut self, held: &mut Held, session: T, discarded: bool, idle: bool, timely: bool) -> Option<T>
         ensures {
-            cond (ltb 0 self.old.leased && discarded && idle && timely)
-                ((result ≡ None) × (self.new.idle ≡ self.old.idle ++ [ session ])
+            cond (held.old.active && ltb 0 self.old.leased && discarded && idle && timely)
+                ((result ≡ None) × (held.new.active ≡ false) × (self.new.idle ≡ self.old.idle ++ [ session ])
                  × (self.new.capacity ≡ self.old.capacity) × (self.new.reserved ≡ self.old.reserved)
                  × (self.new.leased ≡ self.old.leased - 1))
-                ((result ≡ Some session) × (self.new ≡ self.old))
+                ((result ≡ Some session) × (held.new ≡ held.old) × (self.new ≡ self.old))
         }
     {
-        if self.leased == 0 || !discarded || !idle || !timely { return Some(session); }
+        if !held.active || self.leased == 0 || !discarded || !idle || !timely { return Some(session); }
+        held.active = false;
         self.leased -= 1;
         self.idle.push(session);
         None
     }
 
     #[total]
-    pub(crate) fn refund(&mut self) -> bool
-        ensures { result ≡ ltb 0 self.old.reserved }
+    pub(crate) fn refund(&mut self, pending: &mut Pending) -> bool
+        ensures { result ≡ (pending.old.active && ltb 0 self.old.reserved) }
         ensures {
-            (self.new.capacity ≡ self.old.capacity) × (self.new.idle ≡ self.old.idle)
-            × (self.new.leased ≡ self.old.leased) × (self.new.reserved ≡ self.old.reserved - 1)
+            cond result
+                ((pending.new.active ≡ false) × (self.new.capacity ≡ self.old.capacity)
+                 × (self.new.idle ≡ self.old.idle) × (self.new.leased ≡ self.old.leased)
+                 × (self.new.reserved ≡ self.old.reserved - 1))
+                ((pending.new ≡ pending.old) × (self.new ≡ self.old))
         }
     {
-        if self.reserved == 0 { return false; }
+        if !pending.active || self.reserved == 0 { return false; }
+        pending.active = false;
         self.reserved -= 1;
         true
     }
 
     #[total]
-    pub(crate) fn retire(&mut self) -> bool
-        ensures { result ≡ ltb 0 self.old.leased }
+    pub(crate) fn retire(&mut self, held: &mut Held) -> bool
+        ensures { result ≡ (held.old.active && ltb 0 self.old.leased) }
         ensures {
-            (self.new.capacity ≡ self.old.capacity) × (self.new.idle ≡ self.old.idle)
-            × (self.new.reserved ≡ self.old.reserved) × (self.new.leased ≡ self.old.leased - 1)
+            cond result
+                ((held.new.active ≡ false) × (self.new.capacity ≡ self.old.capacity)
+                 × (self.new.idle ≡ self.old.idle) × (self.new.reserved ≡ self.old.reserved)
+                 × (self.new.leased ≡ self.old.leased - 1))
+                ((held.new ≡ held.old) × (self.new ≡ self.old))
         }
     {
-        if self.leased == 0 { return false; }
+        if !held.active || self.leased == 0 { return false; }
+        held.active = false;
         self.leased -= 1;
         true
     }
