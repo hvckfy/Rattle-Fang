@@ -205,7 +205,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 #### PostgreSQL pool
 
-**FANG-035 [#363](https://github.com/hvckfy/Rattle-Fang/issues/363) — Slot transitions implemented.** The optional [pool](packages/fang-postgres/src/pool.rt) uses [contracts](packages/fang-postgres/src/slots.rt) for bounded admission, single-use reservation and lease permits, reset eligibility and retirement. The mutex protects the real idle list. A rejected session keeps its charge until drop. See the [guarantee matrix](docs/GUARANTEES.md) for the separate clock, wire and ownership assumptions. Hosted proof and integration results pending.
+**FANG-035 [#363](https://github.com/hvckfy/Rattle-Fang/issues/363) — Slot transitions CI-verified.** The optional [pool](packages/fang-postgres/src/pool.rt) uses [contracts](packages/fang-postgres/src/slots.rt) for bounded admission, single-use reservation and lease permits, reset eligibility and retirement. The mutex protects the real idle list. A rejected session keeps its charge until drop. See the [guarantee matrix](docs/GUARANTEES.md) for the separate clock, wire and ownership assumptions. [Attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51462503339/attempts/1) at `a1d5cf6d176d3a1dc23d1e68b7e315f3ca6f7cf1` checked `//:fang_postgres`, rejected the planted defects and passed the unit, peer, backend and application checks.
 
 #### First proof increment
 
