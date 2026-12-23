@@ -12,6 +12,8 @@ rattle_test(name = "codec_test", crate = ":fang_otel")
 rattle_binary(
     name = "example",
     root = "tests/example.rt",
+    # The component proofs apply to the library, not the independent consumer crate.
+    proofs = [],
     srcs = ["tests/example.rt"],
     deps = [":fang_otel", "@rattle//library/std"],
 )
