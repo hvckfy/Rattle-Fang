@@ -198,10 +198,14 @@ def validate_session_trace(trace, stages, sessions, target):
         for exchange in http.get(key, []):
             assert ex.span_end(exchange) <= life["start_ns"], (key, exchange, life)
             handoffs += 1
-    assert scopes and callbacks, "no retained session/callback containment pairs"
+    # Matched cohort selection can legitimately retain no session/callback
+    # pair (or lose one side to bounded retention). Aggregate counts still
+    # validate the workload; only the separate cohort-one target requires a
+    # retained pair, regardless of the paired performance result.
     # Cohort sampling differs between HTTP ordinal1 and WS session ordinal0;
     # only a targeted cohort-one run requires a retained handoff.
     if target:
+        assert scopes and callbacks, "no retained session/callback containment pairs"
         assert handoffs and meta["sample_rate"] == 1 and not meta["capacity_dropped"] and not meta["missing_clock"], meta
         assert stages["ws_close_frame"]["calls"] == TARGET_ECHO
         assert stages["ws_callback"]["calls"] >= 4 * TARGET_ECHO + TARGET_IDLE + 2
@@ -210,7 +214,8 @@ def validate_session_trace(trace, stages, sessions, target):
     else:
         assert stages["ws_close_frame"]["calls"] == sessions
         assert stages["ws_callback"]["calls"] == sessions * (MESSAGES_PER_SESSION + 2)
-    return {"retained_session_identities": len(events), "retained_lifetimes": scopes,
+    return {"retained_pair_status": "observed" if callbacks else "no_retained_pair",
+            "retained_session_identities": len(events), "retained_lifetimes": scopes,
             "callback_inside_lifetime_pairs": callbacks, "http_to_session_handoff_pairs": handoffs}
 
 

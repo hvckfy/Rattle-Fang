@@ -8,6 +8,7 @@ import tempfile
 import fang_prof as prof
 import prepare_core
 import exercise
+import exercise_ws
 
 
 class ProfileTests(unittest.TestCase):
@@ -178,6 +179,19 @@ class ProfileTests(unittest.TestCase):
         for text in ("missing", old + new, old + old):
             with self.assertRaises(ValueError):
                 prepare_core.readiness_anchor(text, old)
+
+    def test_matched_websocket_zero_retained_session_pairs(self):
+        stages = {name: {"calls": 0} for name in exercise.CORE_NAMES}
+        for name in ("ws_session", "ws_release", "ws_upgrade_write", "ws_turn", "ws_decoder_feed",
+                     "ws_payload_copy", "ws_enqueue", "ws_encode_copy", "ws_flush", "ws_frame_dispatch", "ws_close_frame"):
+            stages[name]["calls"] = 1
+        stages["ws_callback"]["calls"] = exercise_ws.MESSAGES_PER_SESSION + 2
+        trace = {"metadata": {"recorded": 1, "counter_overflow": 0, "generation_exhausted": 0},
+                 "events": [{"correlation": None, "stage": "readiness"}]}
+        result = exercise_ws.validate_session_trace(trace, stages, sessions=1, target=False)
+        self.assertEqual(result["retained_pair_status"], "no_retained_pair")
+        self.assertEqual(result["callback_inside_lifetime_pairs"], 0)
+        self.assertEqual(result["retained_session_identities"], 0)
 
     def test_websocket_correlation_is_session_only(self):
         header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
