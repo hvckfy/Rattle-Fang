@@ -43,8 +43,7 @@ def expected(workload):
     return value.to_bytes(8, "little")
 
 
-def load(port, workload, client_cpus):
-    payload = expected(workload)
+def load(port, workload, client_cpus, payload):
     def client():
         if set(os.sched_getaffinity(0)) != set(client_cpus):
             raise RuntimeError("load client affinity differs from selected placement")
@@ -312,9 +311,10 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
                                              "--output", str(directory / "process")])
                 # The observer also sees startup and idle; not a pure workload-only interval.
                 time.sleep(0.1)
+            payload = expected(workload)
             first = process_endpoint(server.pid, start_ticks, schedstats_initial["value"] is True)
             client_first = client_usage()
-            result = load(port, workload, placement["client"])
+            result = load(port, workload, placement["client"], payload)
             client_last = client_usage()
             last = process_endpoint(server.pid, start_ticks, schedstats_initial["value"] is True)
             schedstats_final = prof.schedstats_state(Path("/proc"))
@@ -324,6 +324,8 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
             result["scheduler_control"] = {"first": schedstats_initial, "last": schedstats_final}
             result["server_affinity_observed"] = {"first": initial_affinity, "last": final_affinity}
             user, system = (b - a for a, b in zip(client_first, client_last, strict=True))
+            if user < 0 or system < 0:
+                raise RuntimeError("load generator CPU counter decreased")
             result["client_cpu"] = {"status": "measured", "user_seconds": user, "system_seconds": system,
                                     "cpu_ns_per_request": (user + system) * 1e9 / result["requests"]}
             if observer is not None and observer.wait(timeout=10):
@@ -427,10 +429,12 @@ def median_metrics(group):
 
 
 def paired_changes(baseline, candidate):
-    old = {row["repetition"]: metrics(row) for row in baseline}
-    new = {row["repetition"]: metrics(row) for row in candidate}
-    if len(old) != len(baseline) or len(new) != len(candidate) or old.keys() != new.keys() or not old:
+    old_rows = {row["repetition"]: row for row in baseline}
+    new_rows = {row["repetition"]: row for row in candidate}
+    if len(old_rows) != len(baseline) or len(new_rows) != len(candidate) or old_rows.keys() != new_rows.keys() or not old_rows:
         raise ValueError("paired comparison requires unique matching repetitions")
+    old = {key: metrics(row) for key, row in old_rows.items()}
+    new = {key: metrics(row) for key, row in new_rows.items()}
     keys = old.keys()
     result = {}
     for metric in next(iter(old.values())):
