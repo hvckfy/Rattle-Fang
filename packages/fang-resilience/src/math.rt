@@ -1,0 +1,49 @@
+#![dialect(Rattle)]
+
+// These bounded scalar transitions are used directly by the runtime owner.
+#[total]
+pub(crate) fn reserve(live: u32, capacity: u32) -> Option<u32>
+    ensures { result ≡ cond (ltb live capacity) (Some (live + 1)) None }
+{
+    if live >= capacity { return None; }
+    prove! { live + 1 ≤ capacity };
+    Some(live + 1)
+}
+
+#[total]
+pub(crate) fn release(live: u32) -> Option<u32>
+    ensures { result ≡ cond (ltb 0 live) (Some (live - 1)) None }
+{
+    if live == 0 { return None; }
+    Some(live - 1)
+}
+
+#[total]
+pub(crate) fn capped_add(value: u64, increment: u64, cap: u64) -> u64
+    ensures { result ≡ cond (leb (value + increment) cap) (value + increment) cap }
+{
+    let sum = (value as u128) + (increment as u128);
+    if sum > cap as u128 { cap } else { sum as u64 }
+}
+
+#[total]
+pub(crate) fn probe_quota(successes: u32, in_flight: u32, target: u32) -> bool
+    ensures { result ≡ ltb (successes + in_flight) target }
+{
+    (successes as u64) + (in_flight as u64) < target as u64
+}
+
+#[total]
+pub(crate) fn remaining(now: u64, deadline: u64) -> u64
+    ensures { result ≡ cond (ltb now deadline) (deadline - now) 0 }
+{
+    if now >= deadline { 0 } else { deadline - now }
+}
+
+#[total]
+pub(crate) fn checked_deadline(now: u64, span: u64) -> Option<u64>
+    ensures { result ≡ cond (leb (now + span) 18446744073709551615) (Some (now + span)) None }
+{
+    let end = (now as u128) + (span as u128);
+    if end > u64::MAX as u128 { None } else { Some(end as u64) }
+}

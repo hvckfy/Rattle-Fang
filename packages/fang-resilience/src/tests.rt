@@ -1,0 +1,177 @@
+#![dialect(Rust)]
+
+use super::*;
+
+fn configured() -> Config {
+    Config {
+        max_in_flight: 3,
+        circuit: Some(CircuitConfig { failure_threshold: 2, open_ms: 10, probe_window_ms: 20,
+            probe_concurrency: 2, probe_successes: 2 }),
+        retry: RetryConfig { max_attempts: 4, tokens: 2, refill_ms: 10,
+            base_backoff_ms: 2, max_backoff_ms: 10 },
+    }
+}
+
+#[test]
+fn config_and_math_boundaries() {
+    let c = configured();
+    assert!(c.valid());
+    assert!(!Config::bulkhead(0).valid());
+    assert!(!Config::bulkhead(MAX_IN_FLIGHT + 1).valid());
+    let mut invalid = c; invalid.retry.max_attempts = MAX_ATTEMPTS + 1;
+    assert!(!invalid.valid());
+    invalid = c; invalid.retry.refill_ms = 0;
+    assert!(!invalid.valid());
+    invalid = c; invalid.circuit = Some(CircuitConfig { failure_threshold: 1, open_ms: 1,
+        probe_window_ms: 1, probe_concurrency: 3, probe_successes: 2 });
+    assert!(!invalid.valid());
+    assert!(matches!(PolicySet::new(&[]), Err(Error::InvalidConfig)));
+    assert!(matches!(PolicySet::new(&vec![c; MAX_ENDPOINTS + 1]), Err(Error::InvalidConfig)));
+    assert_eq!(math::reserve(u32::MAX, u32::MAX), None);
+    assert_eq!(math::reserve(1, 2), Some(2));
+    assert_eq!(math::release(0), None);
+    assert_eq!(math::release(1), Some(0));
+    assert_eq!(math::capped_add(u64::MAX, u64::MAX, 10), 10);
+    assert!(!math::probe_quota(u32::MAX, u32::MAX, u32::MAX));
+    assert_eq!(math::remaining(u64::MAX, 0), 0);
+    assert_eq!(math::checked_deadline(u64::MAX, 1), None);
+    assert_eq!(math::checked_deadline(u64::MAX - 1, 1), Some(u64::MAX));
+}
+
+#[test]
+fn closed_open_half_open_stale_and_recovery() {
+    let mut core = Core::new(configured());
+    let a = core.admit(0, false).unwrap();
+    let b = core.admit(0, false).unwrap();
+    let stale = core.admit(0, false).unwrap();
+    assert!(matches!(core.admit(0, false), Err(Error::BulkheadFull)));
+    core.finish(a, span(1), Health::Failure).unwrap();
+    core.finish(b, span(2), Health::Failure).unwrap();
+    assert_eq!(core.snapshot().circuit, CircuitState::Open);
+    assert_eq!(core.snapshot().in_flight, 1);
+    assert!(matches!(core.admit(span(11), false), Err(Error::CircuitOpen)));
+    let probe1 = core.admit(span(12), false).unwrap();
+    let probe2 = core.admit(span(12), false).unwrap();
+    assert_eq!(core.snapshot().circuit, CircuitState::HalfOpen);
+    assert!(matches!(core.admit(span(12), false), Err(Error::BulkheadFull)));
+    core.finish(stale, span(13), Health::Success).unwrap();
+    assert_eq!(core.snapshot().in_flight, 2);
+    assert_eq!(core.snapshot().metrics.stale, 1);
+    assert!(matches!(core.admit(span(13), false), Err(Error::CircuitOpen)));
+    core.finish(probe1, span(13), Health::Success).unwrap();
+    // Success + current probes consume every allowed recovery slot.
+    assert!(matches!(core.admit(span(13), false), Err(Error::CircuitOpen)));
+    core.finish(probe2, span(14), Health::Success).unwrap();
+    assert_eq!(core.snapshot().circuit, CircuitState::Closed);
+    assert_eq!(core.snapshot().in_flight, 0);
+    assert_eq!(core.snapshot().metrics.recovered, 1);
+}
+
+#[test]
+fn neutral_and_probe_timeout_cannot_recover() {
+    let mut core = Core::new(configured());
+    let a = core.admit(0, false).unwrap();
+    core.finish(a, 0, Health::Failure).unwrap();
+    let a = core.admit(0, false).unwrap();
+    core.finish(a, 0, Health::Neutral).unwrap();
+    assert_eq!(core.failures, 1);
+    let a = core.admit(0, false).unwrap();
+    core.finish(a, 0, Health::Success).unwrap();
+    assert_eq!(core.failures, 0);
+    let a = core.admit(0, false).unwrap();
+    core.finish(a, 0, Health::Failure).unwrap();
+    let a = core.admit(0, false).unwrap();
+    core.finish(a, 0, Health::Failure).unwrap();
+    let a = core.admit(span(10), false).unwrap();
+    core.abandon(a);
+    let b = core.admit(span(10), false).unwrap();
+    // Late probe observes expiry; releases its own slot but remains stale.
+    core.finish(b, span(30), Health::Success).unwrap();
+    assert_eq!(core.snapshot().circuit, CircuitState::Open);
+    assert_eq!(core.snapshot().in_flight, 0);
+    assert_eq!(core.snapshot().metrics.stale, 1);
+    assert_eq!(core.snapshot().metrics.recovered, 0);
+    let p = core.admit(span(40), false).unwrap();
+    core.finish(p, span(41), Health::Failure).unwrap();
+    assert_eq!(core.snapshot().circuit, CircuitState::Open);
+}
+
+#[test]
+fn aggregate_retry_budget_only_actual_admissions() {
+    let mut c = configured(); c.circuit = None; c.max_in_flight = 1;
+    let mut core = Core::new(c);
+    let a = core.admit(0, false).unwrap();
+    assert!(matches!(core.admit(0, true), Err(Error::BulkheadFull)));
+    assert_eq!(core.snapshot().retry_tokens, 2);
+    core.abandon(a);
+    let a = core.admit(0, true).unwrap(); core.abandon(a);
+    let a = core.admit(0, true).unwrap(); core.abandon(a);
+    assert!(matches!(core.admit(span(9), true), Err(Error::RetryBudget)));
+    let a = core.admit(span(10), true).unwrap(); core.abandon(a);
+    assert!(matches!(core.admit(span(19), true), Err(Error::RetryBudget)));
+    let a = core.admit(span(20), true).unwrap(); core.abandon(a);
+    assert_eq!(core.snapshot().metrics.retries, 4);
+    let a = core.admit(span(100), true).unwrap(); core.abandon(a);
+    assert_eq!(core.snapshot().retry_tokens, 1);
+}
+
+#[test]
+fn no_replay_for_writes_with_unknown_outcome_and_bounded_jitter() {
+    for replay in [Replay::Permanent, Replay::TransientBeforeSend, Replay::DefinitiveRetryableReply, Replay::AmbiguousTransport] {
+        assert!(!allows_replay(Safety::NeverReplay, Health::Failure, replay));
+        assert!(!allows_replay(Safety::ReadOnlyIdempotent, Health::Neutral, replay));
+        assert!(!allows_replay(Safety::ReadOnlyIdempotent, Health::Success, replay));
+    }
+    assert!(allows_replay(Safety::ReadOnlyIdempotent, Health::Failure, Replay::AmbiguousTransport));
+    assert!(!allows_replay(Safety::IdempotentNonAmbiguousOnly, Health::Failure, Replay::AmbiguousTransport));
+    assert!(allows_replay(Safety::IdempotentNonAmbiguousOnly, Health::Failure, Replay::TransientBeforeSend));
+    let r = configured().retry;
+    for attempts in 1..=MAX_ATTEMPTS {
+        for entropy in [0, 1, 2, u64::MAX] {
+            let delay = delay_ns(r, attempts, entropy);
+            assert!(delay >= span(r.base_backoff_ms) / 2);
+            assert!(delay <= span(r.max_backoff_ms));
+        }
+    }
+}
+
+#[test]
+fn clock_failure_fails_closed_but_physical_release_remains_exact() {
+    let mut core = Core::new(configured());
+    let a = core.admit(10, false).unwrap();
+    let b = core.admit(10, false).unwrap();
+    assert_eq!(core.finish(a, 9, Health::Success), Err(Error::Clock));
+    assert_eq!(core.snapshot().in_flight, 1);
+    assert!(matches!(core.admit(10, false), Err(Error::Clock)));
+    core.abandon(b);
+    assert_eq!(core.snapshot().in_flight, 0);
+    assert!(core.snapshot().clock_failed);
+    let mut core = Core::new(configured());
+    let a = core.admit(u64::MAX, false).unwrap();
+    core.finish(a, u64::MAX, Health::Failure).unwrap();
+    let a = core.admit(u64::MAX, false).unwrap();
+    assert_eq!(core.finish(a, u64::MAX, Health::Failure), Err(Error::Clock));
+    assert!(core.snapshot().clock_failed);
+    assert_eq!(core.snapshot().in_flight, 0);
+}
+
+#[test]
+fn operation_drop_releases_and_is_terminal() {
+    let policies = PolicySet::new(&[Config::bulkhead(1), Config::bulkhead(1)]).unwrap();
+    assert_eq!(policies.len(), 2);
+    assert!(policies.endpoint(2).is_none());
+    let endpoint = policies.endpoint(0).unwrap();
+    let mut op = endpoint.operation(1000, Safety::NeverReplay).unwrap();
+    let permit = op.try_start().unwrap();
+    let mut competing = endpoint.operation(1000, Safety::NeverReplay).unwrap();
+    assert!(matches!(competing.try_start(), Err(Error::BulkheadFull)));
+    // A different configured endpoint is independent.
+    let mut independent = policies.endpoint(1).unwrap().operation(1000, Safety::NeverReplay).unwrap();
+    let p = independent.try_start().unwrap();
+    assert_eq!(p.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
+    drop(permit);
+    assert_eq!(endpoint.snapshot().in_flight, 0);
+    assert_eq!(endpoint.snapshot().metrics.abandoned, 1);
+    assert!(matches!(op.try_start(), Err(Error::Finished)));
+    assert_eq!(competing.try_start().unwrap().finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
+}

@@ -1,0 +1,521 @@
+#![dialect(Rust)]
+
+//! Optional bounded resilience policies. No transport, threads, sleeps, or
+//! default framework behavior. Each endpoint index is caller-defined.
+mod math;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const MAX_ENDPOINTS: usize = 64;
+pub const MAX_IN_FLIGHT: u32 = 1024;
+pub const MAX_ATTEMPTS: u32 = 8;
+pub const MAX_RETRY_TOKENS: u32 = 1024;
+pub const MAX_INTERVAL_MS: u64 = 3_600_000;
+pub const MAX_BACKOFF_MS: u64 = 60_000;
+const NS_PER_MS: u64 = 1_000_000;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CircuitConfig {
+    pub failure_threshold: u32,
+    pub open_ms: u64,
+    pub probe_window_ms: u64,
+    pub probe_concurrency: u32,
+    pub probe_successes: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RetryConfig {
+    pub max_attempts: u32,
+    pub tokens: u32,
+    pub refill_ms: u64,
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+}
+
+impl RetryConfig {
+    pub fn disabled() -> Self {
+        Self { max_attempts: 1, tokens: 0, refill_ms: 0, base_backoff_ms: 0, max_backoff_ms: 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub max_in_flight: u32,
+    pub circuit: Option<CircuitConfig>,
+    pub retry: RetryConfig,
+}
+
+impl Config {
+    pub fn bulkhead(max_in_flight: u32) -> Self {
+        Self { max_in_flight, circuit: None, retry: RetryConfig::disabled() }
+    }
+
+    fn valid(self) -> bool {
+        if self.max_in_flight == 0 || self.max_in_flight > MAX_IN_FLIGHT { return false; }
+        if let Some(c) = self.circuit {
+            if c.failure_threshold == 0 || c.failure_threshold > MAX_IN_FLIGHT
+                || c.open_ms == 0 || c.open_ms > MAX_INTERVAL_MS
+                || c.probe_window_ms == 0 || c.probe_window_ms > MAX_INTERVAL_MS
+                || c.probe_successes == 0 || c.probe_successes > MAX_IN_FLIGHT
+                || c.probe_concurrency == 0 || c.probe_concurrency > self.max_in_flight
+                || c.probe_concurrency > c.probe_successes { return false; }
+        }
+        let r = self.retry;
+        if r.max_attempts == 1 {
+            return r.tokens == 0 && r.refill_ms == 0 && r.base_backoff_ms == 0 && r.max_backoff_ms == 0;
+        }
+        r.max_attempts >= 2 && r.max_attempts <= MAX_ATTEMPTS
+            && r.tokens > 0 && r.tokens <= MAX_RETRY_TOKENS
+            && r.refill_ms > 0 && r.refill_ms <= MAX_INTERVAL_MS
+            && r.base_backoff_ms > 0 && r.base_backoff_ms <= r.max_backoff_ms
+            && r.max_backoff_ms <= MAX_BACKOFF_MS
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Safety {
+    NeverReplay,
+    ReadOnlyIdempotent,
+    IdempotentNonAmbiguousOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health { Success, Failure, Neutral }
+
+/// Adapter-classified facts about the actual operation, not a transport guess.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Replay {
+    Permanent,
+    TransientBeforeSend,
+    DefinitiveRetryableReply,
+    AmbiguousTransport,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { InvalidConfig, InvalidTimeout, Clock, Deadline, Finished, CircuitOpen, BulkheadFull, RetryBudget, Backoff }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision { Finished, RetryAfter(Duration), Expired, ClockFailed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CircuitState { Closed, Open, HalfOpen }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics {
+    pub attempts: u64,
+    pub retries: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub neutral: u64,
+    pub abandoned: u64,
+    pub stale: u64,
+    pub circuit_rejected: u64,
+    pub bulkhead_rejected: u64,
+    pub retry_budget_rejected: u64,
+    pub deadline_rejected: u64,
+    pub backoff_rejected: u64,
+    pub clock_failed: u64,
+    pub opened: u64,
+    pub recovered: u64,
+}
+
+impl Metrics {
+    fn new() -> Self {
+        Self { attempts: 0, retries: 0, successes: 0, failures: 0, neutral: 0, abandoned: 0,
+            stale: 0, circuit_rejected: 0, bulkhead_rejected: 0, retry_budget_rejected: 0,
+            deadline_rejected: 0, backoff_rejected: 0, clock_failed: 0, opened: 0, recovered: 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Snapshot {
+    pub circuit: CircuitState,
+    pub clock_failed: bool,
+    pub in_flight: u32,
+    pub retry_tokens: u32,
+    pub metrics: Metrics,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Closed,
+    Open { until: u64 },
+    HalfOpen { until: u64, successes: u32, probes: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct Ticket { generation: u64, probe: bool }
+
+struct Core {
+    config: Config,
+    phase: Phase,
+    generation: u64,
+    failed_clock: bool,
+    failures: u32,
+    in_flight: u32,
+    tokens: u32,
+    refill_at: u64,
+    last_tick: u64,
+    metrics: Metrics,
+}
+
+fn span(ms: u64) -> u64 { ms * NS_PER_MS }
+
+fn allows_replay(safety: Safety, health: Health, replay: Replay) -> bool {
+    if health != Health::Failure || safety == Safety::NeverReplay { return false; }
+    match replay {
+        Replay::TransientBeforeSend | Replay::DefinitiveRetryableReply => true,
+        Replay::AmbiguousTransport => safety == Safety::ReadOnlyIdempotent,
+        Replay::Permanent => false,
+    }
+}
+
+/// Equal jitter: positive delay in [ceil(cap/2), cap] with explicit caller entropy.
+/// The caller controls entropy; this is not a cryptographic random-number generator.
+fn delay_ns(config: RetryConfig, attempts: u32, entropy: u64) -> u64 {
+    let cap = span(config.max_backoff_ms);
+    let mut bound = span(config.base_backoff_ms);
+    for _ in 1..attempts {
+        bound = math::capped_add(bound, bound, cap);
+    }
+    let lower = (bound / 2) + (bound % 2);
+    lower + entropy % (bound - lower + 1)
+}
+
+impl Core {
+    fn new(config: Config) -> Self {
+        Self { config, phase: Phase::Closed, generation: 1, failed_clock: false, failures: 0,
+            in_flight: 0, tokens: config.retry.tokens, refill_at: 0, last_tick: 0,
+            metrics: Metrics::new() }
+    }
+
+    fn poison(&mut self) {
+        self.failed_clock = true;
+        self.metrics.clock_failed = self.metrics.clock_failed.saturating_add(1);
+    }
+
+    fn observe(&mut self, now: u64) -> Result<(), Error> {
+        if self.failed_clock { return Err(Error::Clock); }
+        if now < self.last_tick { self.poison(); return Err(Error::Clock); }
+        self.last_tick = now;
+        Ok(())
+    }
+
+    fn bump(&mut self) -> Result<(), Error> {
+        let Some(next) = self.generation.checked_add(1) else { self.poison(); return Err(Error::Clock); };
+        self.generation = next;
+        Ok(())
+    }
+
+    fn open(&mut self, now: u64, config: CircuitConfig) -> Result<(), Error> {
+        let Some(until) = math::checked_deadline(now, span(config.open_ms)) else { self.poison(); return Err(Error::Clock); };
+        self.bump()?;
+        self.phase = Phase::Open { until };
+        self.failures = 0;
+        self.metrics.opened = self.metrics.opened.saturating_add(1);
+        Ok(())
+    }
+
+    /// The open->half-open transition is lazy on a new admission only.
+    /// A closed or stale physical attempt never starts a new probe window.
+    fn advance(&mut self, now: u64, admitting: bool) -> Result<(), Error> {
+        self.observe(now)?;
+        let Some(c) = self.config.circuit else { return Ok(()); };
+        match self.phase {
+            Phase::HalfOpen { until, .. } if now >= until => self.open(now, c),
+            Phase::Open { until } if admitting && now >= until => {
+                let Some(end) = math::checked_deadline(now, span(c.probe_window_ms)) else { self.poison(); return Err(Error::Clock); };
+                self.bump()?;
+                self.phase = Phase::HalfOpen { until: end, successes: 0, probes: 0 };
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn refill(&mut self, now: u64) {
+        let r = self.config.retry;
+        if r.max_attempts == 1 { return; }
+        let interval = span(r.refill_ms);
+        let elapsed = now - self.refill_at;
+        let add = elapsed / interval;
+        self.tokens = math::capped_add(self.tokens as u64, add, r.tokens as u64) as u32;
+        // Preserve the fractional interval; do not move the clock backwards.
+        self.refill_at = now - (elapsed % interval);
+    }
+
+    fn admit(&mut self, now: u64, retry: bool) -> Result<Ticket, Error> {
+        // Do not start a half-open window merely because a full bulkhead or
+        // exhausted retry budget rejected a candidate probe.
+        self.advance(now, false)?;
+        if let Phase::Open { until } = self.phase {
+            if now < until {
+                self.metrics.circuit_rejected = self.metrics.circuit_rejected.saturating_add(1);
+                return Err(Error::CircuitOpen);
+            }
+        }
+        let Some(next) = math::reserve(self.in_flight, self.config.max_in_flight) else {
+            self.metrics.bulkhead_rejected = self.metrics.bulkhead_rejected.saturating_add(1);
+            return Err(Error::BulkheadFull);
+        };
+        if retry {
+            self.refill(now);
+            if self.tokens == 0 {
+                self.metrics.retry_budget_rejected = self.metrics.retry_budget_rejected.saturating_add(1);
+                return Err(Error::RetryBudget);
+            }
+        }
+        self.advance(now, true)?;
+        let probe = match self.phase {
+            Phase::Open { .. } => {
+                self.metrics.circuit_rejected = self.metrics.circuit_rejected.saturating_add(1);
+                return Err(Error::CircuitOpen);
+            }
+            Phase::HalfOpen { successes, probes, .. } => {
+                let Some(c) = self.config.circuit else { self.poison(); return Err(Error::Clock); };
+                if probes >= c.probe_concurrency || !math::probe_quota(successes, probes, c.probe_successes) {
+                    self.metrics.circuit_rejected = self.metrics.circuit_rejected.saturating_add(1);
+                    return Err(Error::CircuitOpen);
+                }
+                true
+            }
+            Phase::Closed => false,
+        };
+        if let Phase::HalfOpen { until, successes, probes } = self.phase {
+            let Some(c) = self.config.circuit else { self.poison(); return Err(Error::Clock); };
+            let Some(probes) = math::reserve(probes, c.probe_concurrency) else { self.poison(); return Err(Error::Clock); };
+            self.phase = Phase::HalfOpen { until, successes, probes };
+        }
+        self.in_flight = next;
+        self.metrics.attempts = self.metrics.attempts.saturating_add(1);
+        if retry {
+            // Checked nonzero while under the same mutex; only actual attempts spend tokens.
+            self.tokens -= 1;
+            self.metrics.retries = self.metrics.retries.saturating_add(1);
+        }
+        Ok(Ticket { generation: self.generation, probe })
+    }
+
+    fn release_physical(&mut self) -> Result<(), Error> {
+        let Some(next) = math::release(self.in_flight) else { self.poison(); return Err(Error::Clock); };
+        self.in_flight = next;
+        Ok(())
+    }
+
+    fn count_health(&mut self, health: Health) {
+        match health {
+            Health::Success => self.metrics.successes = self.metrics.successes.saturating_add(1),
+            Health::Failure => self.metrics.failures = self.metrics.failures.saturating_add(1),
+            Health::Neutral => self.metrics.neutral = self.metrics.neutral.saturating_add(1),
+        }
+    }
+
+    fn finish(&mut self, ticket: Ticket, now: u64, health: Health) -> Result<(), Error> {
+        // Release physical ownership even on clock failure, before considering health.
+        self.release_physical()?;
+        self.count_health(health);
+        self.advance(now, false)?;
+        if ticket.generation != self.generation {
+            self.metrics.stale = self.metrics.stale.saturating_add(1);
+            return Ok(());
+        }
+        let Some(c) = self.config.circuit else { return Ok(()); };
+        match self.phase {
+            Phase::Closed => {
+                if health == Health::Success { self.failures = 0; }
+                else if health == Health::Failure {
+                    self.failures = math::capped_add(self.failures as u64, 1, c.failure_threshold as u64) as u32;
+                    if self.failures >= c.failure_threshold { self.open(now, c)?; }
+                }
+            }
+            Phase::HalfOpen { until, successes, probes } => {
+                if !ticket.probe { self.poison(); return Err(Error::Clock); }
+                let Some(probes) = math::release(probes) else { self.poison(); return Err(Error::Clock); };
+                if health == Health::Failure { self.open(now, c)?; }
+                else {
+                    let successes = if health == Health::Success { math::capped_add(successes as u64, 1, c.probe_successes as u64) as u32 } else { successes };
+                    if successes == c.probe_successes {
+                        self.bump()?;
+                        self.phase = Phase::Closed;
+                        self.failures = 0;
+                        self.metrics.recovered = self.metrics.recovered.saturating_add(1);
+                    } else { self.phase = Phase::HalfOpen { until, successes, probes }; }
+                }
+            }
+            Phase::Open { .. } => { self.poison(); return Err(Error::Clock); }
+        }
+        Ok(())
+    }
+
+    fn abandon(&mut self, ticket: Ticket) {
+        if self.release_physical().is_err() { return; }
+        self.metrics.abandoned = self.metrics.abandoned.saturating_add(1);
+        self.count_health(Health::Neutral);
+        if ticket.generation != self.generation {
+            self.metrics.stale = self.metrics.stale.saturating_add(1);
+            return;
+        }
+        if ticket.probe {
+            if let Phase::HalfOpen { until, successes, probes } = self.phase {
+                if let Some(probes) = math::release(probes) { self.phase = Phase::HalfOpen { until, successes, probes }; }
+                else { self.poison(); }
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let circuit = if self.failed_clock { CircuitState::Open } else {
+            match self.phase { Phase::Closed => CircuitState::Closed, Phase::Open { .. } => CircuitState::Open, Phase::HalfOpen { .. } => CircuitState::HalfOpen }
+        };
+        Snapshot { circuit, clock_failed: self.failed_clock, in_flight: self.in_flight, retry_tokens: self.tokens, metrics: self.metrics }
+    }
+}
+
+/// Fixed caller-indexed endpoint table, not a dynamic registry of request keys.
+pub struct PolicySet { endpoints: Vec<Endpoint> }
+
+impl PolicySet {
+    pub fn new(configs: &[Config]) -> Result<Self, Error> {
+        if configs.is_empty() || configs.len() > MAX_ENDPOINTS { return Err(Error::InvalidConfig); }
+        for config in configs { if !config.valid() { return Err(Error::InvalidConfig); } }
+        let origin = Instant::try_now().map_err(|_| Error::Clock)?;
+        let mut endpoints = Vec::with_capacity(configs.len());
+        for &config in configs { endpoints.push(Endpoint { origin, state: Mutex::new(Core::new(config)) }); }
+        Ok(Self { endpoints })
+    }
+
+    pub fn endpoint(&self, index: usize) -> Option<&Endpoint> { self.endpoints.get(index) }
+    pub fn len(&self) -> usize { self.endpoints.len() }
+}
+
+pub struct Endpoint { origin: Instant, state: Mutex<Core> }
+
+impl Endpoint {
+    fn tick(&self, state: &mut Core) -> Result<u64, Error> {
+        if state.failed_clock { return Err(Error::Clock); }
+        let ticks = match Instant::try_now() {
+            Ok(now) => match now.checked_duration_since(self.origin) {
+                Some(elapsed) => elapsed.as_nanos(),
+                None => { state.poison(); return Err(Error::Clock); }
+            },
+            Err(_) => { state.poison(); return Err(Error::Clock); }
+        };
+        if ticks > u64::MAX as u128 { state.poison(); return Err(Error::Clock); }
+        let time = ticks as u64;
+        state.observe(time)?;
+        Ok(time)
+    }
+
+    /// The duration covers admission, every attempt and all caller backoff.
+    /// No worker waits or transport I/O occurs while the policy mutex is held.
+    pub fn operation(&self, timeout_ms: u64, safety: Safety) -> Result<Operation<'_>, Error> {
+        if timeout_ms == 0 || timeout_ms > MAX_INTERVAL_MS { return Err(Error::InvalidTimeout); }
+        let mut core = self.state.lock().unwrap();
+        let now = self.tick(&mut core)?;
+        let Some(deadline) = math::checked_deadline(now, span(timeout_ms)) else { core.poison(); return Err(Error::Clock); };
+        Ok(Operation { endpoint: self, safety, deadline, not_before: now, attempts: 0, finished: false })
+    }
+
+    /// A passive snapshot; does not advance timers or add network activity.
+    pub fn snapshot(&self) -> Snapshot { self.state.lock().unwrap().snapshot() }
+}
+
+/// One operation, one deadline and no shared or concurrent attempts.
+pub struct Operation<'a> {
+    endpoint: &'a Endpoint,
+    safety: Safety,
+    deadline: u64,
+    not_before: u64,
+    attempts: u32,
+    finished: bool,
+}
+
+impl<'a> Operation<'a> {
+    /// Admission is fail-fast. A denied attempt consumes neither capacity nor retry tokens.
+    pub fn try_start(&mut self) -> Result<AttemptPermit<'_, 'a>, Error> {
+        if self.finished { return Err(Error::Finished); }
+        let endpoint = self.endpoint;
+        let mut core = endpoint.state.lock().unwrap();
+        let now = endpoint.tick(&mut core)?;
+        if now >= self.deadline {
+            self.finished = true;
+            core.metrics.deadline_rejected = core.metrics.deadline_rejected.saturating_add(1);
+            return Err(Error::Deadline);
+        }
+        if now < self.not_before {
+            core.metrics.backoff_rejected = core.metrics.backoff_rejected.saturating_add(1);
+            return Err(Error::Backoff);
+        }
+        let ticket = core.admit(now, self.attempts != 0)?;
+        self.attempts += 1;
+        drop(core);
+        Ok(AttemptPermit { operation: self, ticket: Some(ticket) })
+    }
+
+    pub fn attempts(&self) -> u32 { self.attempts }
+}
+
+/// The permit covers physical local attempt ownership until completion or drop.
+/// Do not drop it merely because a timeout was observed while work continues.
+pub struct AttemptPermit<'op, 'endpoint> {
+    operation: &'op mut Operation<'endpoint>,
+    ticket: Option<Ticket>,
+}
+
+impl AttemptPermit<'_, '_> {
+    /// Remaining local operation budget; caller must configure transport deadlines.
+    /// A zero duration does NOT imply remote cancellation or free this permit.
+    pub fn remaining(&self) -> Result<Duration, Error> {
+        let endpoint = self.operation.endpoint;
+        let mut core = endpoint.state.lock().unwrap();
+        let now = endpoint.tick(&mut core)?;
+        Ok(Duration::from_nanos(math::remaining(now, self.operation.deadline)))
+    }
+
+    /// Consume the physical attempt after it has ended locally. A retry is only
+    /// a suggestion to the caller; no sleep, I/O, task or replay occurs here.
+    pub fn finish(mut self, health: Health, replay: Replay, entropy: u64) -> Decision {
+        let Some(ticket) = self.ticket.take() else { return Decision::ClockFailed; };
+        let operation = &mut self.operation;
+        let endpoint = operation.endpoint;
+        let mut core = endpoint.state.lock().unwrap();
+        let now = match endpoint.tick(&mut core) {
+            Ok(now) => now,
+            Err(_) => { core.abandon(ticket); operation.finished = true; return Decision::ClockFailed; }
+        };
+        if core.finish(ticket, now, health).is_err() {
+            operation.finished = true;
+            return Decision::ClockFailed;
+        }
+        if now >= operation.deadline {
+            operation.finished = true;
+            return Decision::Expired;
+        }
+        let r = core.config.retry;
+        if operation.attempts >= r.max_attempts || !allows_replay(operation.safety, health, replay) {
+            operation.finished = true;
+            return Decision::Finished;
+        }
+        let delay = delay_ns(r, operation.attempts, entropy);
+        if delay >= math::remaining(now, operation.deadline) {
+            operation.finished = true;
+            return Decision::Expired;
+        }
+        let Some(until) = math::checked_deadline(now, delay) else { core.poison(); operation.finished = true; return Decision::ClockFailed; };
+        operation.not_before = until;
+        Decision::RetryAfter(Duration::from_nanos(delay))
+    }
+}
+
+impl Drop for AttemptPermit<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            let operation = &mut self.operation;
+            operation.endpoint.state.lock().unwrap().abandon(ticket);
+            operation.finished = true;
+        }
+    }
+}
