@@ -1,0 +1,1178 @@
+[
+  {
+    "id": "generic/1/1",
+    "suite": "generic/1",
+    "description": "Sends a client connection preface",
+    "requirement": "The endpoint MUST accept client connection preface.",
+    "strict": false,
+    "source": "generic/1_starting_http2.go"
+  },
+  {
+    "id": "generic/2/1",
+    "suite": "generic/2",
+    "description": "Sends a PRIORITY frame on idle stream",
+    "requirement": "The endpoint MUST accept PRIORITY frame.",
+    "strict": false,
+    "source": "generic/2_streams_and_multiplexing.go"
+  },
+  {
+    "id": "generic/2/2",
+    "suite": "generic/2",
+    "description": "Sends a WINDOW_UPDATE frame on half-closed (remote) stream",
+    "requirement": "The endpoint MUST accept WINDOW_UPDATE frame.",
+    "strict": false,
+    "source": "generic/2_streams_and_multiplexing.go"
+  },
+  {
+    "id": "generic/2/3",
+    "suite": "generic/2",
+    "description": "Sends a PRIORITY frame on half-closed (remote) stream",
+    "requirement": "The endpoint MUST accept PRIORITY frame.",
+    "strict": false,
+    "source": "generic/2_streams_and_multiplexing.go"
+  },
+  {
+    "id": "generic/2/4",
+    "suite": "generic/2",
+    "description": "Sends a RST_STREAM frame on half-closed (remote) stream",
+    "requirement": "The endpoint MUST accept RST_STREAM frame.",
+    "strict": false,
+    "source": "generic/2_streams_and_multiplexing.go"
+  },
+  {
+    "id": "generic/2/5",
+    "suite": "generic/2",
+    "description": "Sends a PRIORITY frame on closed stream",
+    "requirement": "The endpoint MUST accept PRIORITY frame.",
+    "strict": false,
+    "source": "generic/2_streams_and_multiplexing.go"
+  },
+  {
+    "id": "generic/3.1/1",
+    "suite": "generic/3.1",
+    "description": "Sends a DATA frame",
+    "requirement": "The endpoint MUST accept DATA frame.",
+    "strict": false,
+    "source": "generic/3_1_data.go"
+  },
+  {
+    "id": "generic/3.1/2",
+    "suite": "generic/3.1",
+    "description": "Sends multiple DATA frames",
+    "requirement": "The endpoint MUST accept multiple DATA frames.",
+    "strict": false,
+    "source": "generic/3_1_data.go"
+  },
+  {
+    "id": "generic/3.1/3",
+    "suite": "generic/3.1",
+    "description": "Sends a DATA frame with padding",
+    "requirement": "The endpoint MUST accept DATA frame with padding.",
+    "strict": false,
+    "source": "generic/3_1_data.go"
+  },
+  {
+    "id": "generic/3.2/1",
+    "suite": "generic/3.2",
+    "description": "Sends a HEADERS frame",
+    "requirement": "The endpoint MUST accept HEADERS frame.",
+    "strict": false,
+    "source": "generic/3_2_headers.go"
+  },
+  {
+    "id": "generic/3.2/2",
+    "suite": "generic/3.2",
+    "description": "Sends a HEADERS frame with padding",
+    "requirement": "The endpoint MUST accept HEADERS frame with padding.",
+    "strict": false,
+    "source": "generic/3_2_headers.go"
+  },
+  {
+    "id": "generic/3.2/3",
+    "suite": "generic/3.2",
+    "description": "Sends a HEADERS frame with priority",
+    "requirement": "The endpoint MUST accept HEADERS frame with priority.",
+    "strict": false,
+    "source": "generic/3_2_headers.go"
+  },
+  {
+    "id": "generic/3.3/1",
+    "suite": "generic/3.3",
+    "description": "Sends a PRIORITY frame with priority 1",
+    "requirement": "The endpoint MUST accept PRIORITY frame with priority 1.",
+    "strict": false,
+    "source": "generic/3_3_priority.go"
+  },
+  {
+    "id": "generic/3.3/2",
+    "suite": "generic/3.3",
+    "description": "Sends a PRIORITY frame with priority 256",
+    "requirement": "The endpoint MUST accept PRIORITY frame with priority 256.",
+    "strict": false,
+    "source": "generic/3_3_priority.go"
+  },
+  {
+    "id": "generic/3.3/3",
+    "suite": "generic/3.3",
+    "description": "Sends a PRIORITY frame with stream dependency",
+    "requirement": "The endpoint MUST accept PRIORITY frame with stream dependency.",
+    "strict": false,
+    "source": "generic/3_3_priority.go"
+  },
+  {
+    "id": "generic/3.3/4",
+    "suite": "generic/3.3",
+    "description": "Sends a PRIORITY frame with exclusive",
+    "requirement": "The endpoint MUST accept PRIORITY frame with exclusive.",
+    "strict": false,
+    "source": "generic/3_3_priority.go"
+  },
+  {
+    "id": "generic/3.3/5",
+    "suite": "generic/3.3",
+    "description": "Sends a PRIORITY frame for an idle stream, then send a HEADER frame for a lower stream ID",
+    "requirement": "The endpoint MUST respond the HEADER frame.",
+    "strict": false,
+    "source": "generic/3_3_priority.go"
+  },
+  {
+    "id": "generic/3.4/1",
+    "suite": "generic/3.4",
+    "description": "Sends a RST_STREAM frame",
+    "requirement": "The endpoint MUST accept RST_STREAM frame.",
+    "strict": false,
+    "source": "generic/3_4_rst_stream.go"
+  },
+  {
+    "id": "generic/3.5/1",
+    "suite": "generic/3.5",
+    "description": "Sends a SETTINGS frame",
+    "requirement": "The endpoint MUST accept SETTINGS frame.",
+    "strict": false,
+    "source": "generic/3_5_settings.go"
+  },
+  {
+    "id": "generic/3.7/1",
+    "suite": "generic/3.7",
+    "description": "Sends a PING frame",
+    "requirement": "The endpoint MUST accept PING frame.",
+    "strict": false,
+    "source": "generic/3_7_ping.go"
+  },
+  {
+    "id": "generic/3.8/1",
+    "suite": "generic/3.8",
+    "description": "Sends a GOAWAY frame",
+    "requirement": "The endpoint MUST accept GOAWAY frame.",
+    "strict": false,
+    "source": "generic/3_8_goaway.go"
+  },
+  {
+    "id": "generic/3.9/1",
+    "suite": "generic/3.9",
+    "description": "Sends a WINDOW_UPDATE frame with stream ID 0",
+    "requirement": "The endpoint MUST accept WINDOW_UPDATE frame.",
+    "strict": false,
+    "source": "generic/3_9_window_update.go"
+  },
+  {
+    "id": "generic/3.9/2",
+    "suite": "generic/3.9",
+    "description": "Sends a WINDOW_UPDATE frame with stream ID 1",
+    "requirement": "The endpoint MUST accept WINDOW_UPDATE frame.",
+    "strict": false,
+    "source": "generic/3_9_window_update.go"
+  },
+  {
+    "id": "generic/3.10/1",
+    "suite": "generic/3.10",
+    "description": "Sends a CONTINUATION frame",
+    "requirement": "The endpoint MUST accept CONTINUATION frame.",
+    "strict": false,
+    "source": "generic/3_10_continuation.go"
+  },
+  {
+    "id": "generic/3.10/2",
+    "suite": "generic/3.10",
+    "description": "Sends multiple CONTINUATION frames",
+    "requirement": "The endpoint MUST accept multiple CONTINUATION frames.",
+    "strict": false,
+    "source": "generic/3_10_continuation.go"
+  },
+  {
+    "id": "generic/4/1",
+    "suite": "generic/4",
+    "description": "Sends a GET request",
+    "requirement": "The endpoint MUST respond to the request.",
+    "strict": false,
+    "source": "generic/4_http_message_exchanges.go"
+  },
+  {
+    "id": "generic/4/2",
+    "suite": "generic/4",
+    "description": "Sends a HEAD request",
+    "requirement": "The endpoint MUST respond to the request.",
+    "strict": false,
+    "source": "generic/4_http_message_exchanges.go"
+  },
+  {
+    "id": "generic/4/3",
+    "suite": "generic/4",
+    "description": "Sends a POST request",
+    "requirement": "The endpoint MUST respond to the request.",
+    "strict": false,
+    "source": "generic/4_http_message_exchanges.go"
+  },
+  {
+    "id": "generic/4/4",
+    "suite": "generic/4",
+    "description": "Sends a POST request with trailers",
+    "requirement": "The endpoint MUST respond to the request.",
+    "strict": false,
+    "source": "generic/4_http_message_exchanges.go"
+  },
+  {
+    "id": "generic/5/1",
+    "suite": "generic/5",
+    "description": "Sends a indexed header field representation",
+    "requirement": "The endpoint MUST accept indexed header field representation",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/2",
+    "suite": "generic/5",
+    "description": "Sends a literal header field with incremental indexing - indexed name",
+    "requirement": "The endpoint MUST accept literal header field with incremental indexing",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/3",
+    "suite": "generic/5",
+    "description": "Sends a literal header field with incremental indexing - indexed name (with Huffman coding)",
+    "requirement": "The endpoint MUST accept literal header field with incremental indexing",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/4",
+    "suite": "generic/5",
+    "description": "Sends a literal header field with incremental indexing - new name",
+    "requirement": "The endpoint MUST accept literal header field with incremental indexing",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/5",
+    "suite": "generic/5",
+    "description": "Sends a literal header field with incremental indexing - new name (with Huffman coding)",
+    "requirement": "The endpoint MUST accept literal header field with incremental indexing",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/6",
+    "suite": "generic/5",
+    "description": "Sends a literal header field without indexing - indexed name",
+    "requirement": "The endpoint MUST accept literal header field without indexing",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/7",
+    "suite": "generic/5",
+    "description": "Sends a literal header field without indexing - indexed name (with Huffman coding)",
+    "requirement": "The endpoint MUST accept literal header field without indexing",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/8",
+    "suite": "generic/5",
+    "description": "Sends a literal header field without indexing - new name",
+    "requirement": "The endpoint MUST accept literal header field without indexing",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/9",
+    "suite": "generic/5",
+    "description": "Sends a literal header field without indexing - new name (huffman encoded)",
+    "requirement": "The endpoint MUST accept literal header field without indexing",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/10",
+    "suite": "generic/5",
+    "description": "Sends a literal header field never indexed - indexed name",
+    "requirement": "The endpoint MUST accept literal header field never indexed",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/11",
+    "suite": "generic/5",
+    "description": "Sends a literal header field never indexed - indexed name (huffman encoded)",
+    "requirement": "The endpoint MUST accept literal header field never indexed",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/12",
+    "suite": "generic/5",
+    "description": "Sends a literal header field never indexed - new name",
+    "requirement": "The endpoint MUST accept literal header field never indexed",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/13",
+    "suite": "generic/5",
+    "description": "Sends a literal header field never indexed - new name (huffman encoded)",
+    "requirement": "The endpoint MUST accept literal header field never indexed",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/14",
+    "suite": "generic/5",
+    "description": "Sends a dynamic table size update",
+    "requirement": "The endpoint MUST accept dynamic table size update",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "generic/5/15",
+    "suite": "generic/5",
+    "description": "Sends multiple dynamic table size update",
+    "requirement": "The endpoint MUST accept multiple dynamic table size update",
+    "strict": false,
+    "source": "generic/5_hpack.go"
+  },
+  {
+    "id": "hpack/2.3.3/1",
+    "suite": "hpack/2.3.3",
+    "description": "Sends a indexed header field representation with invalid index",
+    "requirement": "The endpoint MUST treat this as a decoding error.",
+    "strict": false,
+    "source": "hpack/2_3_3_index_address_space.go"
+  },
+  {
+    "id": "hpack/2.3.3/2",
+    "suite": "hpack/2.3.3",
+    "description": "Sends a literal header field representation with invalid index",
+    "requirement": "The endpoint MUST treat this as a decoding error.",
+    "strict": false,
+    "source": "hpack/2_3_3_index_address_space.go"
+  },
+  {
+    "id": "hpack/4.2/1",
+    "suite": "hpack/4.2",
+    "description": "Sends a dynamic table size update at the end of header block",
+    "requirement": "The endpoint MUST treat this as a decoding error.",
+    "strict": false,
+    "source": "hpack/4_2_maximum_table_size.go"
+  },
+  {
+    "id": "hpack/5.2/1",
+    "suite": "hpack/5.2",
+    "description": "Sends a Huffman-encoded string literal representation with padding longer than 7 bits",
+    "requirement": "The endpoint MUST treat this as a decoding error.",
+    "strict": false,
+    "source": "hpack/5_2_string_literal_representation.go"
+  },
+  {
+    "id": "hpack/5.2/2",
+    "suite": "hpack/5.2",
+    "description": "Sends a Huffman-encoded string literal representation padded by zero",
+    "requirement": "The endpoint MUST treat this as a decoding error.",
+    "strict": false,
+    "source": "hpack/5_2_string_literal_representation.go"
+  },
+  {
+    "id": "hpack/5.2/3",
+    "suite": "hpack/5.2",
+    "description": "Sends a Huffman-encoded string literal representation containing the EOS symbol",
+    "requirement": "The endpoint MUST treat this as a decoding error.",
+    "strict": false,
+    "source": "hpack/5_2_string_literal_representation.go"
+  },
+  {
+    "id": "hpack/6.1/1",
+    "suite": "hpack/6.1",
+    "description": "Sends a indexed header field representation with index 0",
+    "requirement": "The endpoint MUST treat this as a decoding error.",
+    "strict": false,
+    "source": "hpack/6_1_indexed_header_field_representation.go"
+  },
+  {
+    "id": "hpack/6.3/1",
+    "suite": "hpack/6.3",
+    "description": "Sends a dynamic table size update larger than the value of SETTINGS_HEADER_TABLE_SIZE",
+    "requirement": "The endpoint MUST treat this as a decoding error.",
+    "strict": false,
+    "source": "hpack/6_3_dynamic_table_size_update.go"
+  },
+  {
+    "id": "http2/3.5/1",
+    "suite": "http2/3.5",
+    "description": "Sends client connection preface",
+    "requirement": "The server connection preface MUST be the first frame the server sends in the HTTP/2 connection.",
+    "strict": false,
+    "source": "http2/3_5_http2_connection_preface.go"
+  },
+  {
+    "id": "http2/3.5/2",
+    "suite": "http2/3.5",
+    "description": "Sends invalid connection preface",
+    "requirement": "The endpoint MUST terminate the TCP connection.",
+    "strict": false,
+    "source": "http2/3_5_http2_connection_preface.go"
+  },
+  {
+    "id": "http2/4.1/1",
+    "suite": "http2/4.1",
+    "description": "Sends a frame with unknown type",
+    "requirement": "The endpoint MUST ignore and discard any frame that has a type that is unknown.",
+    "strict": false,
+    "source": "http2/4_1_frame_format.go"
+  },
+  {
+    "id": "http2/4.1/2",
+    "suite": "http2/4.1",
+    "description": "Sends a frame with undefined flag",
+    "requirement": "The endpoint MUST ignore any flags that is undefined.",
+    "strict": false,
+    "source": "http2/4_1_frame_format.go"
+  },
+  {
+    "id": "http2/4.1/3",
+    "suite": "http2/4.1",
+    "description": "Sends a frame with reserved field bit",
+    "requirement": "The endpoint MUST ignore the value of reserved field.",
+    "strict": false,
+    "source": "http2/4_1_frame_format.go"
+  },
+  {
+    "id": "http2/4.2/1",
+    "suite": "http2/4.2",
+    "description": "Sends a DATA frame with 2^14 octets in length",
+    "requirement": "The endpoint MUST be capable of receiving and minimally processing frames up to 2^14 octets in length.",
+    "strict": false,
+    "source": "http2/4_2_frame_size.go"
+  },
+  {
+    "id": "http2/4.2/2",
+    "suite": "http2/4.2",
+    "description": "Sends a large size DATA frame that exceeds the SETTINGS_MAX_FRAME_SIZE",
+    "requirement": "The endpoint MUST send an error code of FRAME_SIZE_ERROR.",
+    "strict": false,
+    "source": "http2/4_2_frame_size.go"
+  },
+  {
+    "id": "http2/4.2/3",
+    "suite": "http2/4.2",
+    "description": "Sends a large size HEADERS frame that exceeds the SETTINGS_MAX_FRAME_SIZE",
+    "requirement": "The endpoint MUST respond with a connection error of type FRAME_SIZE_ERROR.",
+    "strict": false,
+    "source": "http2/4_2_frame_size.go"
+  },
+  {
+    "id": "http2/4.3/1",
+    "suite": "http2/4.3",
+    "description": "Sends invalid header block fragment",
+    "requirement": "The endpoint MUST terminate the connection with a connection error of type COMPRESSION_ERROR.",
+    "strict": false,
+    "source": "http2/4_3_header_compression_and_decompression.go"
+  },
+  {
+    "id": "http2/4.3/2",
+    "suite": "http2/4.3",
+    "description": "Sends a PRIORITY frame while sending the header blocks",
+    "requirement": "The endpoint MUST terminate the connection with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/4_3_header_compression_and_decompression.go"
+  },
+  {
+    "id": "http2/4.3/3",
+    "suite": "http2/4.3",
+    "description": "Sends a HEADERS frame to another stream while sending the header blocks",
+    "requirement": "The endpoint MUST terminate the connection with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/4_3_header_compression_and_decompression.go"
+  },
+  {
+    "id": "http2/5.1.1/1",
+    "suite": "http2/5.1.1",
+    "description": "Sends even-numbered stream identifier",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/5_1_1_stream_identifiers.go"
+  },
+  {
+    "id": "http2/5.1.1/2",
+    "suite": "http2/5.1.1",
+    "description": "Sends stream identifier that is numerically smaller than previous",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/5_1_1_stream_identifiers.go"
+  },
+  {
+    "id": "http2/5.1.2/1",
+    "suite": "http2/5.1.2",
+    "description": "Sends HEADERS frames that causes their advertised concurrent stream limit to be exceeded",
+    "requirement": "The endpoint MUST treat this as a stream error of type PROTOCOL_ERROR or REFUSED_STREAM.",
+    "strict": false,
+    "source": "http2/5_1_2_stream_concurrency.go"
+  },
+  {
+    "id": "http2/5.1/1",
+    "suite": "http2/5.1",
+    "description": "idle: Sends a DATA frame",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/2",
+    "suite": "http2/5.1",
+    "description": "idle: Sends a RST_STREAM frame",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/3",
+    "suite": "http2/5.1",
+    "description": "idle: Sends a WINDOW_UPDATE frame",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/4",
+    "suite": "http2/5.1",
+    "description": "idle: Sends a CONTINUATION frame",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/5",
+    "suite": "http2/5.1",
+    "description": "half closed (remote): Sends a DATA frame",
+    "requirement": "The endpoint MUST respond with a stream error of type STREAM_CLOSED.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/6",
+    "suite": "http2/5.1",
+    "description": "half closed (remote): Sends a HEADERS frame",
+    "requirement": "The endpoint MUST respond with a stream error of type STREAM_CLOSED.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/7",
+    "suite": "http2/5.1",
+    "description": "half closed (remote): Sends a CONTINUATION frame",
+    "requirement": "The endpoint MUST respond with a stream error of type STREAM_CLOSED.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/8",
+    "suite": "http2/5.1",
+    "description": "closed: Sends a DATA frame after sending RST_STREAM frame",
+    "requirement": "The endpoint MUST treat this as a stream error of type STREAM_CLOSED.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/9",
+    "suite": "http2/5.1",
+    "description": "closed: Sends a HEADERS frame after sending RST_STREAM frame",
+    "requirement": "The endpoint MUST treat this as a stream error of type STREAM_CLOSED.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/10",
+    "suite": "http2/5.1",
+    "description": "closed: Sends a CONTINUATION frame after sending RST_STREAM frame",
+    "requirement": "The endpoint MUST treat this as a stream error of type STREAM_CLOSED.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/11",
+    "suite": "http2/5.1",
+    "description": "closed: Sends a DATA frame",
+    "requirement": "The endpoint MUST treat this as a connection error of type STREAM_CLOSED.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/12",
+    "suite": "http2/5.1",
+    "description": "closed: Sends a HEADERS frame",
+    "requirement": "The endpoint MUST treat this as a connection error of type STREAM_CLOSED.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.1/13",
+    "suite": "http2/5.1",
+    "description": "closed: Sends a CONTINUATION frame",
+    "requirement": "The endpoint MUST treat this as a connection error of type STREAM_CLOSED.",
+    "strict": false,
+    "source": "http2/5_1_stream_states.go"
+  },
+  {
+    "id": "http2/5.3.1/1",
+    "suite": "http2/5.3.1",
+    "description": "Sends HEADERS frame that depends on itself",
+    "requirement": "The endpoint MUST treat this as a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/5_3_1_stream_dependencies.go"
+  },
+  {
+    "id": "http2/5.3.1/2",
+    "suite": "http2/5.3.1",
+    "description": "Sends PRIORITY frame that depend on itself",
+    "requirement": "The endpoint MUST treat this as a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/5_3_1_stream_dependencies.go"
+  },
+  {
+    "id": "http2/5.4.1/1",
+    "suite": "http2/5.4.1",
+    "description": "Sends an invalid PING frame for connection close",
+    "requirement": "The endpoint MUST close the TCP connection",
+    "strict": false,
+    "source": "http2/5_4_1_connection_error_handling.go"
+  },
+  {
+    "id": "http2/5.4.1/2",
+    "suite": "http2/5.4.1",
+    "description": "Sends an invalid PING frame to receive GOAWAY frame",
+    "requirement": "An endpoint that encounters a connection error SHOULD first send a GOAWAY frame",
+    "strict": true,
+    "source": "http2/5_4_1_connection_error_handling.go"
+  },
+  {
+    "id": "http2/5.5/1",
+    "suite": "http2/5.5",
+    "description": "Sends an unknown extension frame",
+    "requirement": "The endpoint MUST ignore unknown or unsupported values in all extensible protocol elements.",
+    "strict": false,
+    "source": "http2/5_5_extending_http2.go"
+  },
+  {
+    "id": "http2/5.5/2",
+    "suite": "http2/5.5",
+    "description": "Sends an unknown extension frame in the middle of a header block",
+    "requirement": "The endpoint MUST treat as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/5_5_extending_http2.go"
+  },
+  {
+    "id": "http2/6.1/1",
+    "suite": "http2/6.1",
+    "description": "Sends a DATA frame with 0x0 stream identifier",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_1_data.go"
+  },
+  {
+    "id": "http2/6.1/2",
+    "suite": "http2/6.1",
+    "description": "Sends a DATA frame on the stream that is not in \"open\" or \"half-closed (local)\" state",
+    "requirement": "The endpoint MUST respond with a stream error of type STREAM_CLOSED.",
+    "strict": false,
+    "source": "http2/6_1_data.go"
+  },
+  {
+    "id": "http2/6.1/3",
+    "suite": "http2/6.1",
+    "description": "Sends a DATA frame with invalid pad length",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_1_data.go"
+  },
+  {
+    "id": "http2/6.2/1",
+    "suite": "http2/6.2",
+    "description": "Sends a HEADERS frame without the END_HEADERS flag, and a PRIORITY frame",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_2_headers.go"
+  },
+  {
+    "id": "http2/6.2/2",
+    "suite": "http2/6.2",
+    "description": "Sends a HEADERS frame to another stream while sending a HEADERS frame",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_2_headers.go"
+  },
+  {
+    "id": "http2/6.2/3",
+    "suite": "http2/6.2",
+    "description": "Sends a HEADERS frame with 0x0 stream identifier",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_2_headers.go"
+  },
+  {
+    "id": "http2/6.2/4",
+    "suite": "http2/6.2",
+    "description": "Sends a HEADERS frame with invalid pad length",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_2_headers.go"
+  },
+  {
+    "id": "http2/6.3/1",
+    "suite": "http2/6.3",
+    "description": "Sends a PRIORITY frame with 0x0 stream identifier",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_3_priority.go"
+  },
+  {
+    "id": "http2/6.3/2",
+    "suite": "http2/6.3",
+    "description": "Sends a PRIORITY frame with a length other than 5 octets",
+    "requirement": "The endpoint MUST respond with a stream error of type FRAME_SIZE_ERROR.",
+    "strict": false,
+    "source": "http2/6_3_priority.go"
+  },
+  {
+    "id": "http2/6.4/1",
+    "suite": "http2/6.4",
+    "description": "Sends a RST_STREAM frame with 0x0 stream identifier",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_4_rst_stream.go"
+  },
+  {
+    "id": "http2/6.4/2",
+    "suite": "http2/6.4",
+    "description": "Sends a RST_STREAM frame on a idle stream",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_4_rst_stream.go"
+  },
+  {
+    "id": "http2/6.4/3",
+    "suite": "http2/6.4",
+    "description": "Sends a RST_STREAM frame with a length other than 4 octets",
+    "requirement": "The endpoint MUST respond with a connection error of type FRAME_SIZE_ERROR.",
+    "strict": false,
+    "source": "http2/6_4_rst_stream.go"
+  },
+  {
+    "id": "http2/6.5.2/1",
+    "suite": "http2/6.5.2",
+    "description": "SETTINGS_ENABLE_PUSH (0x2): Sends the value other than 0 or 1",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_5_2_defined_settings_parameters.go"
+  },
+  {
+    "id": "http2/6.5.2/2",
+    "suite": "http2/6.5.2",
+    "description": "SETTINGS_INITIAL_WINDOW_SIZE (0x4): Sends the value above the maximum flow control window size",
+    "requirement": "The endpoint MUST treat this as a connection error of type FLOW_CONTROL_ERROR.",
+    "strict": false,
+    "source": "http2/6_5_2_defined_settings_parameters.go"
+  },
+  {
+    "id": "http2/6.5.2/3",
+    "suite": "http2/6.5.2",
+    "description": "SETTINGS_MAX_FRAME_SIZE (0x5): Sends the value below the initial value",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_5_2_defined_settings_parameters.go"
+  },
+  {
+    "id": "http2/6.5.2/4",
+    "suite": "http2/6.5.2",
+    "description": "SETTINGS_MAX_FRAME_SIZE (0x5): Sends the value above the maximum allowed frame size",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_5_2_defined_settings_parameters.go"
+  },
+  {
+    "id": "http2/6.5.2/5",
+    "suite": "http2/6.5.2",
+    "description": "Sends a SETTINGS frame with unknown identifier",
+    "requirement": "The endpoint MUST ignore that setting.",
+    "strict": false,
+    "source": "http2/6_5_2_defined_settings_parameters.go"
+  },
+  {
+    "id": "http2/6.5.3/1",
+    "suite": "http2/6.5.3",
+    "description": "Sends multiple values of SETTINGS_INITIAL_WINDOW_SIZE",
+    "requirement": "The endpoint MUST process the values in the settings in the order they apper.",
+    "strict": false,
+    "source": "http2/6_5_3_settings_synchronization.go"
+  },
+  {
+    "id": "http2/6.5.3/2",
+    "suite": "http2/6.5.3",
+    "description": "Sends a SETTINGS frame without ACK flag",
+    "requirement": "The endpoint MUST immediately emit a SETTINGS frame with the ACK flag set.",
+    "strict": false,
+    "source": "http2/6_5_3_settings_synchronization.go"
+  },
+  {
+    "id": "http2/6.5/1",
+    "suite": "http2/6.5",
+    "description": "Sends a SETTINGS frame with ACK flag and payload",
+    "requirement": "The endpoint MUST respond with a connection error of type FRAME_SIZE_ERROR.",
+    "strict": false,
+    "source": "http2/6_5_settings.go"
+  },
+  {
+    "id": "http2/6.5/2",
+    "suite": "http2/6.5",
+    "description": "Sends a SETTINGS frame with a stream identifier other than 0x0",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_5_settings.go"
+  },
+  {
+    "id": "http2/6.5/3",
+    "suite": "http2/6.5",
+    "description": "Sends a SETTINGS frame with a length other than a multiple of 6 octets",
+    "requirement": "The endpoint MUST respond with a connection error of type FRAME_SIZE_ERROR.",
+    "strict": false,
+    "source": "http2/6_5_settings.go"
+  },
+  {
+    "id": "http2/6.7/1",
+    "suite": "http2/6.7",
+    "description": "Sends a PING frame",
+    "requirement": "The endpoint MUST sends a PING frame with ACK, with an identical payload.",
+    "strict": false,
+    "source": "http2/6_7_ping.go"
+  },
+  {
+    "id": "http2/6.7/2",
+    "suite": "http2/6.7",
+    "description": "Sends a PING frame with ACK",
+    "requirement": "The endpoint MUST NOT respond to PING frames with ACK.",
+    "strict": false,
+    "source": "http2/6_7_ping.go"
+  },
+  {
+    "id": "http2/6.7/3",
+    "suite": "http2/6.7",
+    "description": "Sends a PING frame with a stream identifier field value other than 0x0",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_7_ping.go"
+  },
+  {
+    "id": "http2/6.7/4",
+    "suite": "http2/6.7",
+    "description": "Sends a PING frame with a length field value other than 8",
+    "requirement": "The endpoint MUST treat this as a connection error of type FRAME_SIZE_ERROR.",
+    "strict": false,
+    "source": "http2/6_7_ping.go"
+  },
+  {
+    "id": "http2/6.8/1",
+    "suite": "http2/6.8",
+    "description": "Sends a GOAWAY frame with a stream identifier other than 0x0",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_8_goaway.go"
+  },
+  {
+    "id": "http2/6.9.1/1",
+    "suite": "http2/6.9.1",
+    "description": "Sends SETTINGS frame to set the initial window size to 1 and sends HEADERS frame",
+    "requirement": "The endpoint MUST NOT send a flow-controlled frame with a length that exceeds the space available.",
+    "strict": false,
+    "source": "http2/6_9_1_the_flow_control_window.go"
+  },
+  {
+    "id": "http2/6.9.1/2",
+    "suite": "http2/6.9.1",
+    "description": "Sends multiple WINDOW_UPDATE frames increasing the flow control window to above 2^31-1",
+    "requirement": "The endpoint MUST sends a GOAWAY frame with a FLOW_CONTROL_ERROR code.",
+    "strict": false,
+    "source": "http2/6_9_1_the_flow_control_window.go"
+  },
+  {
+    "id": "http2/6.9.1/3",
+    "suite": "http2/6.9.1",
+    "description": "Sends multiple WINDOW_UPDATE frames increasing the flow control window to above 2^31-1 on a stream",
+    "requirement": "The endpoint MUST sends a RST_STREAM frame with a FLOW_CONTROL_ERROR code.",
+    "strict": false,
+    "source": "http2/6_9_1_the_flow_control_window.go"
+  },
+  {
+    "id": "http2/6.9.2/1",
+    "suite": "http2/6.9.2",
+    "description": "Changes SETTINGS_INITIAL_WINDOW_SIZE after sending HEADERS frame",
+    "requirement": "The endpoint MUST adjust the size of all stream flow-control windows.",
+    "strict": false,
+    "source": "http2/6_9_2_initial_flow_control_window_size.go"
+  },
+  {
+    "id": "http2/6.9.2/2",
+    "suite": "http2/6.9.2",
+    "description": "Sends a SETTINGS frame for window size to be negative",
+    "requirement": "The endpoint MUST track the negative flow-control window.",
+    "strict": false,
+    "source": "http2/6_9_2_initial_flow_control_window_size.go"
+  },
+  {
+    "id": "http2/6.9.2/3",
+    "suite": "http2/6.9.2",
+    "description": "Sends a SETTINGS_INITIAL_WINDOW_SIZE settings with an exceeded maximum window size value",
+    "requirement": "The endpoint MUST treat this as a connection error of type FLOW_CONTROL_ERROR.",
+    "strict": false,
+    "source": "http2/6_9_2_initial_flow_control_window_size.go"
+  },
+  {
+    "id": "http2/6.9/1",
+    "suite": "http2/6.9",
+    "description": "Sends a WINDOW_UPDATE frame with a flow control window increment of 0",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_9_window_update.go"
+  },
+  {
+    "id": "http2/6.9/2",
+    "suite": "http2/6.9",
+    "description": "Sends a WINDOW_UPDATE frame with a flow control window increment of 0 on a stream",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_9_window_update.go"
+  },
+  {
+    "id": "http2/6.9/3",
+    "suite": "http2/6.9",
+    "description": "Sends a WINDOW_UPDATE frame with a length other than 4 octets",
+    "requirement": "The endpoint MUST treat this as a connection error of type FRAME_SIZE_ERROR.",
+    "strict": false,
+    "source": "http2/6_9_window_update.go"
+  },
+  {
+    "id": "http2/6.10/1",
+    "suite": "http2/6.10",
+    "description": "Sends multiple CONTINUATION frames preceded by a HEADERS frame",
+    "requirement": "The endpoint must accept the frame.",
+    "strict": false,
+    "source": "http2/6_10_continuation.go"
+  },
+  {
+    "id": "http2/6.10/2",
+    "suite": "http2/6.10",
+    "description": "Sends a CONTINUATION frame followed by any frame other than CONTINUATION",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_10_continuation.go"
+  },
+  {
+    "id": "http2/6.10/3",
+    "suite": "http2/6.10",
+    "description": "Sends a CONTINUATION frame with 0x0 stream identifier",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_10_continuation.go"
+  },
+  {
+    "id": "http2/6.10/4",
+    "suite": "http2/6.10",
+    "description": "Sends a CONTINUATION frame preceded by a HEADERS frame with END_HEADERS flag",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_10_continuation.go"
+  },
+  {
+    "id": "http2/6.10/5",
+    "suite": "http2/6.10",
+    "description": "Sends a CONTINUATION frame preceded by a CONTINUATION frame with END_HEADERS flag",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_10_continuation.go"
+  },
+  {
+    "id": "http2/6.10/6",
+    "suite": "http2/6.10",
+    "description": "Sends a CONTINUATION frame preceded by a DATA frame",
+    "requirement": "The endpoint MUST respond with a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/6_10_continuation.go"
+  },
+  {
+    "id": "http2/7/1",
+    "suite": "http2/7",
+    "description": "Sends a GOAWAY frame with unknown error code",
+    "requirement": "The endpoint MUST NOT trigger any special behavior.",
+    "strict": false,
+    "source": "http2/7_error_codes.go"
+  },
+  {
+    "id": "http2/7/2",
+    "suite": "http2/7",
+    "description": "Sends a RST_STREAM frame with unknown error code",
+    "requirement": "The endpoint MUST NOT trigger any special behavior.",
+    "strict": false,
+    "source": "http2/7_error_codes.go"
+  },
+  {
+    "id": "http2/8.1.2.1/1",
+    "suite": "http2/8.1.2.1",
+    "description": "Sends a HEADERS frame that contains a unknown pseudo-header field",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_1_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.1/2",
+    "suite": "http2/8.1.2.1",
+    "description": "Sends a HEADERS frame that contains the pseudo-header field defined for response",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_1_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.1/3",
+    "suite": "http2/8.1.2.1",
+    "description": "Sends a HEADERS frame that contains a pseudo-header field as trailers",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_1_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.1/4",
+    "suite": "http2/8.1.2.1",
+    "description": "Sends a HEADERS frame that contains a pseudo-header field that appears in a header block after a regular header field",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_1_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.2/1",
+    "suite": "http2/8.1.2.2",
+    "description": "Sends a HEADERS frame that contains the connection-specific header field",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_2_connection_specific_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.2/2",
+    "suite": "http2/8.1.2.2",
+    "description": "Sends a HEADERS frame that contains the TE header field with any value other than \"trailers\"",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_2_connection_specific_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.3/1",
+    "suite": "http2/8.1.2.3",
+    "description": "Sends a HEADERS frame with empty \":path\" pseudo-header field",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_3_request_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.3/2",
+    "suite": "http2/8.1.2.3",
+    "description": "Sends a HEADERS frame that omits \":method\" pseudo-header field",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_3_request_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.3/3",
+    "suite": "http2/8.1.2.3",
+    "description": "Sends a HEADERS frame that omits \":scheme\" pseudo-header field",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_3_request_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.3/4",
+    "suite": "http2/8.1.2.3",
+    "description": "Sends a HEADERS frame that omits \":path\" pseudo-header field",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_3_request_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.3/5",
+    "suite": "http2/8.1.2.3",
+    "description": "Sends a HEADERS frame with duplicated \":method\" pseudo-header field",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_3_request_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.3/6",
+    "suite": "http2/8.1.2.3",
+    "description": "Sends a HEADERS frame with duplicated \":scheme\" pseudo-header field",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_3_request_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.3/7",
+    "suite": "http2/8.1.2.3",
+    "description": "Sends a HEADERS frame with duplicated \":path\" pseudo-header field",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_3_request_pseudo_header_fields.go"
+  },
+  {
+    "id": "http2/8.1.2.6/1",
+    "suite": "http2/8.1.2.6",
+    "description": "Sends a HEADERS frame with the \"content-length\" header field which does not equal the DATA frame payload length",
+    "requirement": "The endpoint MUST treat this as a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_6_malformed_requests_and_responses.go"
+  },
+  {
+    "id": "http2/8.1.2.6/2",
+    "suite": "http2/8.1.2.6",
+    "description": "Sends a HEADERS frame with the \"content-length\" header field which does not equal the sum of the multiple DATA frames payload length",
+    "requirement": "The endpoint MUST treat this as a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_6_malformed_requests_and_responses.go"
+  },
+  {
+    "id": "http2/8.1.2/1",
+    "suite": "http2/8.1.2",
+    "description": "Sends a HEADERS frame that contains the header field name in uppercase letters",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_2_http_header_fields.go"
+  },
+  {
+    "id": "http2/8.1/1",
+    "suite": "http2/8.1",
+    "description": "Sends a second HEADERS frame without the END_STREAM flag",
+    "requirement": "The endpoint MUST respond with a stream error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_1_http_request_response_exchange.go"
+  },
+  {
+    "id": "http2/8.2/1",
+    "suite": "http2/8.2",
+    "description": "Sends a PUSH_PROMISE frame",
+    "requirement": "The endpoint MUST treat this as a connection error of type PROTOCOL_ERROR.",
+    "strict": false,
+    "source": "http2/8_2_server_push.go"
+  }
+]
