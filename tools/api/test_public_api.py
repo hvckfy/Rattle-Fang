@@ -1,0 +1,203 @@
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import public_api as api
+
+
+class MemoryReader:
+    def __init__(self, source, extras=None, revision=api.BASELINE):
+        self.revision = revision
+        self.data = {"src/lib.rt": source,
+                     api.PIN_FILE: "    uses: CS21B043/setup-rattle@" + "a" * 40 + "\n"
+                                   "      commit: " + "b" * 40 + "\n",
+                     api.BAZEL_FILE: "9.3.1\n"}
+        for path in api.PIN_CHECKS:
+            self.data[path] = self.data[api.PIN_FILE]
+        self.data.update(extras or {})
+
+    @property
+    def files(self):
+        return {k: hashlib.sha256(v.encode()).hexdigest() for k, v in self.data.items()}
+
+    def sources(self):
+        return {p for p in self.data if p.startswith("src/")}
+
+    def read(self, path, limit=api.MAX_FILE):
+        if path not in self.data or len(self.data[path].encode()) > limit:
+            raise api.InventoryError("missing or excessive fixture source")
+        return self.data[path]
+
+    def exists(self, path):
+        return path in self.data
+
+
+class PublicApiTests(unittest.TestCase):
+    def manifest(self, source, extras=None):
+        return api.generate(MemoryReader(source, extras))
+
+    def test_layout_comments_private_body_and_nested_generic_format(self):
+        a = '#![dialect(Rust)]\npub fn f(x: Vec<Vec<u8>>) -> usize { 1 }\nfn hidden() { }'
+        b = '#![ dialect ( Rust ) ]\n/* nested /* comment */ here */ pub fn f ( x : Vec < Vec < u8 > > ) -> usize { 2 }'
+        self.assertEqual(self.manifest(a), self.manifest(b))
+        self.assertEqual(api.difference(self.manifest(a), self.manifest(b)), [])
+        self.assertEqual(api.lex('b"/* not a comment */" // gone\nr#"// not a comment"#'),
+                         ['b"/* not a comment */"', 'r#"// not a comment"#'])
+
+    def test_add_remove_change_fields_variants_methods_and_generic_bounds(self):
+        old = self.manifest("pub struct A { pub field: u8 }\npub enum E { One }\n"
+                            "impl A { pub fn get<F: Clone>(&self, f: F) -> u8 { 1 } }\n"
+                            "pub fn gone() {}")
+        new = self.manifest("pub struct A { pub field: u16, pub added: u8 }\npub enum E { One, Two }\n"
+                            "impl A { pub fn get<F: Copy>(&self, f: F) -> u8 { 1 } }\n"
+                            "pub fn added() {}")
+        changes = {c["key"]: c for c in api.difference(old, new)}
+        self.assertEqual(changes["fang::gone|fn"]["change"], "removed")
+        self.assertEqual(changes["fang::added|fn"]["classification"], "additive")
+        self.assertEqual(changes["fang::A.field|field"]["classification"], "potentially_breaking")
+        self.assertEqual(changes["fang::A.added|field"]["classification"], "potentially_breaking")
+        self.assertEqual(changes["fang::E::Two|variant"]["classification"], "potentially_breaking")
+        method = next(c for k, c in changes.items() if "fang::A::get|method" in k)
+        self.assertEqual(method["change"], "changed")
+        self.assertIn("Copy", method["after"]["declaration"])
+
+    def test_reexport_reachable_type_alias_impl_trait_and_experimental(self):
+        root = "#![dialect(Rust)]\nmod inner;\npub use crate::inner::{Data as Alias, Contract};\n" \
+               "pub mod testing { pub fn probe() -> u8 { 0 } }\n" \
+               "pub trait BufferedHttpTransport { fn read(&mut self) -> usize; }\n" \
+               "impl BufferedHttpTransport for std::net::TcpStream { fn read(&mut self) -> usize { 0 } }"
+        inner = """
+        pub struct Hidden { pub count: usize }
+        pub struct Data<'a> { pub value: &'a Hidden, private: u8 }
+        pub trait Contract { type Out; const N: usize; fn required(&self) -> Self::Out; fn given(&self) {} }
+        impl<'a> Data<'a> { pub fn hidden(&self) -> &Hidden { panic!("no") } fn private(&self) {} }
+        impl<'a> Contract for Data<'a> { type Out = Hidden; const N: usize = 1; fn required(&self) -> Hidden { panic!("no") } }
+        """
+        m = self.manifest(root, {"src/inner.rt": inner})["entries"]
+        self.assertEqual(m["fang::Alias|struct"]["origin"], "crate::inner::Data")
+        self.assertEqual(m["fang::Alias|struct"]["reexport"], "crate::inner::Data")
+        self.assertTrue(m["fang::Alias|struct"]["details"]["has_private_fields"])
+        self.assertIn("fang::Alias.value|field", m)
+        self.assertIn("reachable::crate::inner::Hidden|struct", m)
+        self.assertIn("reachable::crate::inner::Hidden.count|field", m)
+        self.assertEqual(m["fang::Contract::required|method"]["details"]["provided"], False)
+        self.assertEqual(m["fang::Contract::given|method"]["details"]["provided"], True)
+        self.assertIn("fang::Contract::Out|associated_type", m)
+        self.assertIn("fang::Contract::N|associated_const", m)
+        self.assertTrue(any("trait_impl" in k and "Contract" in k for k in m))
+        self.assertFalse(any("::private|method" in k for k in m))
+        self.assertEqual(m["fang::testing::probe|fn"]["scope"], "experimental_testing")
+        self.assertEqual(m["fang::BufferedHttpTransport|trait"]["scope"], "experimental_transport")
+        self.assertTrue(any(k.startswith("trait_impl::fang::BufferedHttpTransport for std::net::TcpStream") for k in m))
+
+    def test_explicit_import_binding_change_and_reexport_change(self):
+        root1 = "mod a;\nmod b;\nuse crate::a::Data;\npub fn get() -> Data { panic!(\"no\") }\npub use crate::a::Data as Public;"
+        root2 = root1.replace("crate::a::Data", "crate::b::Data")
+        extras = {"src/a.rt": "pub struct Data;", "src/b.rt": "pub struct Data;"}
+        old, new = self.manifest(root1, extras), self.manifest(root2, extras)
+        changes = {x["key"]: x for x in api.difference(old, new)}
+        self.assertIn("fang::get|fn", changes)
+        self.assertEqual(changes["fang::get|fn"]["before"]["declaration"], changes["fang::get|fn"]["after"]["declaration"])
+        self.assertNotEqual(changes["fang::get|fn"]["before"]["bindings"], changes["fang::get|fn"]["after"]["bindings"])
+        self.assertIn("fang::Public|struct", changes)
+
+    def test_nested_reexport_and_private_shape(self):
+        root = "mod outer; pub use crate::outer::{Part, Pair};"
+        extras = {"src/outer.rt": "mod child; pub use self::child::Part; pub struct Pair(pub u8, u8);",
+                  "src/outer/child.rt": "pub struct Part { pub data: Vec<u8> }"}
+        m = self.manifest(root, extras)["entries"]
+        self.assertIn("fang::Part.data|field", m)
+        self.assertEqual(m["fang::Part|struct"]["origin"], "crate::outer::child::Part")
+        self.assertIn("fang::Pair.0|field", m)
+        self.assertTrue(m["fang::Pair|struct"]["details"]["has_private_fields"])
+        self.assertNotIn("fang::Pair.1|field", m)
+
+    def test_test_only_and_private_visibility(self):
+        source = "pub fn stable() {} #[cfg(test)] pub fn excluded() {} #[test] fn unit() {} " \
+                 "pub(crate) fn restricted() {} #[cfg(test)] mod tests;"
+        m = self.manifest(source, {"src/tests.rt": "pub fn not_exported() {}"})["entries"]
+        self.assertEqual(set(m), {"fang::stable|fn"})
+
+    def test_unsupported_and_malformed_fail_closed(self):
+        for source in ("pub fn broken( {", "pub fn broken {}", "pub fn f() -> {}",
+                       "pub use crate::*;", "pub use std::net::TcpStream;", "pub unknown X;",
+                       "#[cfg(feature = \"x\")] pub fn f() {}", "#[invent] pub struct X;",
+                       "#[derive(Unknown)] pub struct X;", "unknown! { pub fn hidden() {} }",
+                       "pub struct X { pub field }", "pub enum E { A B }", "pub type X;",
+                       "pub struct X; /* unterminated", "pub fn f() {} mod missing;",
+                       "pub struct X; pub use self::X as X;"):
+            with self.subTest(source=source), self.assertRaises(api.InventoryError):
+                self.manifest(source)
+        with self.assertRaises(api.InventoryError):
+            self.manifest("pub fn f() {}", {"src/orphan.rt": "pub fn missing() {}"})
+
+    def test_trait_required_member_add_is_potentially_breaking(self):
+        old = self.manifest("pub trait T { fn f(&self); }")
+        new = self.manifest("pub trait T { fn f(&self); fn g(&self); }")
+        change = next(c for c in api.difference(old, new) if c["key"] == "fang::T::g|method")
+        self.assertEqual(change["classification"], "potentially_breaking")
+
+    def test_stale_snapshot_and_intentional_transition_visible(self):
+        base = MemoryReader("pub fn f() -> u8 { 1 }", revision="a" * 40)
+        old = api.generate(base)
+        base.data[api.MANIFEST] = api.encoded(old)
+        head = MemoryReader("pub fn f() -> u16 { 1 }", revision="b" * 40)
+        new = api.generate(head)
+        head.data[api.MANIFEST] = api.encoded(old)
+        _, _, changes, _, errors = api.compare_readers(base, head)
+        self.assertEqual(changes[0]["classification"], "potentially_breaking")
+        self.assertTrue(any("stale" in e for e in errors))
+        head.data[api.MANIFEST] = api.encoded(new)
+        _, _, changes, _, errors = api.compare_readers(base, head)
+        self.assertTrue(any("transition record required" in e for e in errors))
+        path = api.transition_path(old, new)
+        record = {"schema_version": 1, "base_manifest_sha256": api.manifest_digest(old),
+                  "candidate_manifest_sha256": api.manifest_digest(new), "classification": "potentially_breaking",
+                  "issue": 417, "reason": "Experimental signature changed intentionally after review."}
+        head.data[path] = api.encoded(record)
+        _, _, changes, intention, errors = api.compare_readers(base, head)
+        self.assertFalse(errors)
+        self.assertEqual(intention, record)
+        report = api.readable(base.revision, head.revision, changes, intention, errors)
+        self.assertIn("fang::f", report)
+        self.assertIn("potentially&#95;breaking", report)
+        self.assertIn("requires maintainer review", report)
+        self.assertIn("u8", report)
+        self.assertIn("u16", report)
+        head.data[path] = api.encoded(dict(record, classification="additive"))
+        self.assertTrue(api.compare_readers(base, head)[-1])
+
+    def test_bootstrap_exact_revision_without_api_changes(self):
+        base = MemoryReader("pub fn f() {}")
+        head = MemoryReader("pub fn f() { panic!(\"no\") }", revision="c" * 40)
+        head.data[api.MANIFEST] = api.encoded(api.generate(head))
+        self.assertFalse(api.compare_readers(base, head)[-1])
+        base.revision = "d" * 40
+        self.assertTrue(api.compare_readers(base, head)[-1])
+        base.revision = api.BASELINE
+        head.data["src/lib.rt"] = "pub fn f() -> u8 { 1 }"
+        head.data[api.MANIFEST] = api.encoded(api.generate(head))
+        self.assertTrue(api.compare_readers(base, head)[-1])
+
+    def test_manifest_validation_and_report_never_claim_unsupported_unchanged(self):
+        m = self.manifest("pub fn f() {}")
+        self.assertEqual(api.parse_json(api.encoded(m)), m)
+        with self.assertRaises(api.InventoryError):
+            api.parse_json('{"a":1,"a":2}')
+        with self.assertRaises(api.InventoryError):
+            api.validate_manifest(dict(m, schema_version=99))
+        base = MemoryReader("pub fn f() {}")
+        head = MemoryReader("pub macro unknown;", revision="c" * 40)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report"
+            md, ok = api.report_check(base, head, output)
+            self.assertFalse(ok)
+            self.assertNotIn("No normalized declaration changes", md)
+            self.assertEqual(json.loads((output / "changes.json").read_text())["status"],
+                             "unsupported_or_invalid")
+
+
+if __name__ == "__main__":
+    unittest.main()
