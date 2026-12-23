@@ -1,4 +1,5 @@
 load("@rattle//tests:defs.bzl", "program_test")
+load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 program_test(
     name = "exchange_loopback",
@@ -7,4 +8,12 @@ program_test(
     deps = ["//:fang", "@rattle//library/std"],
     interpret = False,
     loopback = True,
+)
+
+rattle_binary(
+    name = "http2_fixture",
+    root = "http2_fixture.rt",
+    srcs = ["http2_fixture.rt"],
+    deps = ["//:fang", "@rattle//library/std"],
+    o3 = True,
 )

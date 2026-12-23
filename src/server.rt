@@ -219,7 +219,7 @@ impl Server {
 }
 
 #[never_panics]
-fn set_listen_backlog(fd: i32, backlog: u32) -> io::Result<()> {
+pub(super) fn set_listen_backlog(fd: i32, backlog: u32) -> io::Result<()> {
     if fd < 0 { return Err(io::Error::from_raw_os_error(EBADF)); }
     listen_result(linux::listen(fd as u32, backlog))
 }
@@ -421,7 +421,7 @@ fn admit_with_tick<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
     pool.end_admission(accept, outcome, drain_timeout)
 }
 
-fn retry_accept(error: &io::Error) -> bool {
+pub(super) fn retry_accept(error: &io::Error) -> bool {
     // Rattle retries Interrupted internally. Preserve raw codes because several
     // Linux pending-connection errors map to ErrorKind::Uncategorized.
     matches!(error.raw_os_error(),
@@ -431,7 +431,7 @@ fn retry_accept(error: &io::Error) -> bool {
 
 /// The process or the system lacks descriptors or memory for one more socket.
 /// The connection stays in the listen queue.
-fn is_shortage(error: &io::Error) -> bool {
+pub(super) fn is_shortage(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(EMFILE | ENFILE | ENOBUFS | ENOMEM))
 }
 
