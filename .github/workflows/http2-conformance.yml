@@ -1,4 +1,4 @@
-name: Fang HTTP/2 historical conformance
+name: Fang HTTP/2 targeted conformance
 
 on:
   pull_request:
@@ -141,7 +141,7 @@ jobs:
           go version -m "$RUNNER_TEMP/h2spec" > "$report/build-info.txt"
           "$RUNNER_TEMP/h2spec" --version | tee "$report/h2spec-version.txt"
           grep -Fx "Version: 2.6.0 ($H2SPEC_COMMIT)" "$report/h2spec-version.txt"
-      - name: Run complete historical default and strict suites
+      - name: Run complete historical suites and modern targeted controls
         run: |
           timeout 900s python3 -I tests/h2spec/run.py \
             --fixture "$GITHUB_WORKSPACE/tests/consumer/bazel-bin/h2spec_fixture" \

@@ -4,6 +4,7 @@ import argparse
 import collections
 import json
 import os
+import re
 from pathlib import Path
 import select
 import socket
@@ -192,6 +193,7 @@ class Peer:
             elif kind == 6:
                 assert flags == 1 and stream == 0 and payload == b"witness!"
                 assert credit is None or increments == credit, (increments, credit)
+                self.trace.append({"connection_credit": increments, "expected": credit, "closed_stream": closed})
                 return
             else:
                 raise RuntimeError(f"unexpected frame before barrier: {kind}/{stream}")
@@ -211,6 +213,10 @@ class Peer:
                 result.extend(payload)
             if kind in (0, 1) and flags & 1:
                 assert got_headers and bytes(result) == body, (len(result), len(body), result[:30])
+                event = {"response_stream": stream, "body_bytes": len(result)}
+                if body in (b"1", b"2"):
+                    event["dispatch_count"] = int(result)
+                self.trace.append(event)
                 return
         raise RuntimeError("missing response completion")
 
@@ -349,7 +355,33 @@ def run_modern(args, root):
         results.append(result)
         print("modern", case, result["outcome"], result.get("error", ""), flush=True)
     (root / "modern.json").write_text(json.dumps(results, indent=2) + "\n")
-    return all(r["outcome"] == "passed" for r in results)
+    return results
+
+
+# Exact, observed upstream diagnostics: ports are the only variable bytes.
+# Preserve original JUnit error and requirement. These are not h2spec passes.
+TCP_RESET = r"Error: read tcp 127\.0\.0\.1:[0-9]+->127\.0\.0\.1:[0-9]+: read: connection reset by peer"
+HISTORICAL = {
+    "http2/3.5/2": ("verifier_tcp_reset", re.escape("GOAWAY Frame (Error Code: PROTOCOL_ERROR)\nConnection closed\n") + TCP_RESET),
+    "http2/5.1/8": ("obsolete_closed_stream_rule", re.escape("GOAWAY Frame (Error Code: STREAM_CLOSED)\nRST_STREAM Frame (Error Code: STREAM_CLOSED)\nConnection closed\nWINDOW_UPDATE Frame (length:4, flags:0x00, stream_id:0)")),
+    "http2/5.1/9": ("obsolete_closed_stream_rule", re.escape("GOAWAY Frame (Error Code: STREAM_CLOSED)\nRST_STREAM Frame (Error Code: STREAM_CLOSED)\nConnection closed\nTimeout")),
+    "http2/5.1/11": ("obsolete_closed_stream_rule", re.escape("GOAWAY Frame (Error Code: STREAM_CLOSED)\nRST_STREAM Frame (Error Code: STREAM_CLOSED)\nConnection closed\nWINDOW_UPDATE Frame (length:4, flags:0x00, stream_id:0)")),
+    "http2/5.1/12": ("obsolete_closed_stream_rule", re.escape("GOAWAY Frame (Error Code: STREAM_CLOSED)\nConnection closed\nTimeout")),
+    "http2/5.3.1/1": ("obsolete_priority_semantics", re.escape("GOAWAY Frame (Error Code: PROTOCOL_ERROR)\nRST_STREAM Frame (Error Code: PROTOCOL_ERROR)\nConnection closed\nDATA Frame (length:16384, flags:0x01, stream_id:1)")),
+    "http2/5.3.1/2": ("obsolete_priority_semantics", re.escape("GOAWAY Frame (Error Code: PROTOCOL_ERROR)\nRST_STREAM Frame (Error Code: PROTOCOL_ERROR)\nConnection closed\nTimeout")),
+    "http2/5.4.1/1": ("verifier_tcp_reset", "Connection closed\n" + TCP_RESET),
+}
+
+
+def classify(record, verified):
+    if record["outcome"] == "passed":
+        return "historical_pass"
+    known = HISTORICAL.get(record["id"])
+    if (known is not None and record["outcome"] == "error" and
+            re.fullmatch(known[1], record["detail"]) and record["id"] in verified):
+        record["modern_control"] = record["id"]
+        return known[0]
+    return "blocking"
 
 
 def main():
@@ -373,16 +405,35 @@ def main():
             for case in records:
                 if case["outcome"] != "passed":
                     print(f"{mode} {case['id']} {case['outcome']}: {case['description']}", flush=True)
-            success &= all(case["outcome"] == "passed" for case in records)
+            historical_errors = sum(case["outcome"] != "passed" for case in records)
+            success &= result["exit_code"] == (1 if historical_errors else 0)
         except (OSError, ET.ParseError, TypeError, ValueError) as exc:
             result["report_error"] = str(exc)
             print(f"{mode} incomplete report: {exc}", flush=True)
             success = False
-        success &= result["exit_code"] == 0 and result["fixture_exit"] == 0 and result["error"] is None
+        success &= result["fixture_exit"] == 0 and result["error"] is None
         all_results.append(result)
     (root / "ledger.json").write_text(json.dumps(all_results, indent=2, ensure_ascii=False) + "\n")
-    modern_success = run_modern(args, root)
-    if not success or not modern_success:
+    modern = run_modern(args, root)
+    verified = {case["id"] for case in modern if case["outcome"] == "passed"}
+    success &= verified == set(MODERN_CASES)
+    for result in all_results:
+        if "cases" not in result:
+            continue
+        records = result["cases"]
+        for case in records:
+            if case["outcome"] != "passed":
+                # Guard the exception policy against accidental relaxation.
+                assert classify(dict(case), set()) == "blocking"
+                assert classify({**case, "outcome": "skipped"}, verified) == "blocking"
+                assert classify({**case, "detail": case["detail"] + "?"}, verified) == "blocking"
+                assert classify({**case, "id": "unknown/0/0"}, verified) == "blocking"
+            case["gate_disposition"] = classify(case, verified)
+        result["gate_counts"] = dict(collections.Counter(case["gate_disposition"] for case in records))
+        print(result["mode"], "targeted gate", json.dumps(result["gate_counts"], sort_keys=True), flush=True)
+        success &= all(case["gate_disposition"] != "blocking" for case in records)
+    (root / "ledger.json").write_text(json.dumps(all_results, indent=2, ensure_ascii=False) + "\n")
+    if not success:
         raise SystemExit(1)
 
 
