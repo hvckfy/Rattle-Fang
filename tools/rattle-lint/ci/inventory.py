@@ -5,6 +5,9 @@ import collections
 import hashlib
 import json
 from pathlib import Path
+import os
+import selectors
+import time
 import re
 import subprocess
 import tempfile
@@ -12,6 +15,9 @@ import tempfile
 MAX_FILES = 4096
 MAX_FILE = 1 << 20
 MAX_TOTAL = 64 << 20
+MAX_TREE_OUTPUT = 16 << 20
+MAX_BATCH_OUTPUT = 8 << 20
+MAX_TOTAL_DIAGNOSTICS = 100_000
 PATH_RE = re.compile(r"[A-Za-z0-9._/-]{1,1024}\Z")
 SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 COVERAGE_RE = re.compile(
@@ -25,15 +31,43 @@ DIAGNOSTIC_RE = re.compile(
     r"(?P<symbol>[A-Za-z0-9_#-]+): (?P<reason>[^\r\n]+)\Z"
 )
 
-def git(repo, *args):
-    return subprocess.check_output(["git", "-C", str(repo), *args], timeout=60)
+def bounded_command(argv, work, limit, seconds):
+    deadline = time.monotonic() + seconds
+    data = bytearray()
+    proc = subprocess.Popen(argv, cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                remain = deadline - time.monotonic()
+                if remain <= 0 or not selector.select(remain):
+                    raise ValueError("inventory command exceeded its deadline")
+                chunk = os.read(proc.stdout.fileno(), min(65536, 1 + limit - len(data)))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise ValueError("inventory command output exceeded its bound")
+        return proc.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(data)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        proc.stdout.close()
+
+def git(repo, *args, limit=128):
+    code, output = bounded_command(["git", "-C", str(repo), *args], None, limit, 60)
+    if code != 0:
+        raise ValueError("Git object lookup did not complete")
+    return output
 
 def tracked_sources(repo, revision):
     if not SHA_RE.fullmatch(revision):
         raise ValueError("revision must be one full lowercase SHA")
     if git(repo, "rev-parse", "--verify", revision + "^{commit}").decode().strip() != revision:
         raise ValueError("revision is not this exact commit")
-    rows = git(repo, "ls-tree", "-r", "-z", "--full-tree", revision).split(b"\0")
+    rows = git(repo, "ls-tree", "-r", "-z", "--full-tree", revision, limit=MAX_TREE_OUTPUT).split(b"\0")
     result = {}
     for row in rows:
         if not row:
@@ -43,7 +77,7 @@ def tracked_sources(repo, revision):
             continue
         path = raw_path.decode("ascii")
         parts = path.split("/")
-        if (not PATH_RE.fullmatch(path) or len(parts) > 64
+        if (not PATH_RE.fullmatch(path) or path.startswith("-") or len(parts) > 64
                 or any(part in ("", ".", "..", ".git") for part in parts)):
             raise ValueError("unrepresentable source path")
         mode, kind, oid = meta.decode("ascii").split(" ")
@@ -60,7 +94,7 @@ def write_snapshot(repo, files, dest):
         size = int(git(repo, "cat-file", "-s", oid))
         if not 0 <= size <= MAX_FILE or total + size > MAX_TOTAL:
             raise ValueError("source size limit: " + path)
-        data = git(repo, "cat-file", "blob", oid)
+        data = git(repo, "cat-file", "blob", oid, limit=size)
         if len(data) != size:
             raise ValueError("source size changed: " + path)
         target = dest / path
@@ -107,6 +141,13 @@ def parse_output(output, files, result_code):
         raise ValueError("native exit status and coverage disagree")
     return reports
 
+def binary_digest(tool):
+    digest = hashlib.sha256()
+    with tool.open("rb") as binary:
+        for chunk in iter(lambda: binary.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 def inventory(repo, revision, tool, tool_sha):
     if not SHA_RE.fullmatch(tool_sha):
         raise ValueError("exact tool revision required")
@@ -118,19 +159,27 @@ def inventory(repo, revision, tool, tool_sha):
         # Batch to stay below the OS argument limit, without overlooking files.
         paths = list(files)
         reports = {}
+        total_diagnostics = 0
+        total_output = 0
         for start in range(0, len(paths), 64):
             batch = paths[start:start + 64]
-            run = subprocess.run([str(tool), *batch], cwd=work, stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, timeout=120, check=False)
-            if run.returncode not in (0, 1, 2):
+            code, output = bounded_command([str(tool), *batch], work, MAX_BATCH_OUTPUT, 120)
+            if code not in (0, 1, 2):
                 raise ValueError("native process did not complete")
+            total_output += len(output)
+            if total_output > MAX_TOTAL:
+                raise ValueError("total native output limit")
             subset = {p: files[p] for p in batch}
-            reports.update(parse_output(run.stdout.decode("utf-8"), subset, run.returncode))
+            parsed = parse_output(output.decode("utf-8"), subset, code)
+            total_diagnostics += sum(r["violations"] + r["suppressed"] for r in parsed.values())
+            if total_diagnostics > MAX_TOTAL_DIAGNOSTICS:
+                raise ValueError("total native diagnostic limit")
+            reports.update(parsed)
     counts = collections.Counter(r["coverage"] for r in reports.values())
     rules = collections.Counter(d["rule"] for r in reports.values() for d in r["findings"]
                                 if d["rule"] not in ("RL090", "RL091", "RL092"))
     return {"schema_version": 1, "source_sha": revision, "tool_sha": tool_sha,
-            "tool_binary_sha256": hashlib.sha256(tool.read_bytes()).hexdigest(),
+            "tool_binary_sha256": binary_digest(tool),
             "tracked_files": len(files), "tracked_bytes": total,
             "coverage": dict(sorted(counts.items())), "finding_counts": dict(sorted(rules.items())),
             "files": reports}

@@ -29,6 +29,12 @@ class InventoryTest(unittest.TestCase):
         git(self.repo, "commit", "-qm", "fixture")
         return git(self.repo, "rev-parse", "HEAD")
 
+    def test_command_output_bound(self):
+        code, data = inventory_module.bounded_command([sys.executable, "-c", "print(123)"], None, 4, 5)
+        self.assertEqual((code, data), (0, b"123\n"))
+        with self.assertRaisesRegex(ValueError, "bound"):
+            inventory_module.bounded_command([sys.executable, "-c", "print(123)"], None, 3, 5)
+
     def test_exact_native_source(self):
         (self.repo / "good.rs").write_text("fn good_name() {}\n")
         (self.repo / "bad.rt").write_text("#![dialect(Rust)]\nfn BadName() {}\n")
@@ -54,6 +60,11 @@ class InventoryTest(unittest.TestCase):
 
     def test_unrepresentable_file_name_is_not_silently_ignored(self):
         (self.repo / "has space.rs").write_text("fn fine() {}\n")
+        with self.assertRaisesRegex(ValueError, "unrepresentable"):
+            inventory_module.tracked_sources(self.repo, self.commit())
+
+    def test_option_like_file_name_is_not_a_cli_argument(self):
+        (self.repo / "--config.rs").write_text("fn fine() {}\n")
         with self.assertRaisesRegex(ValueError, "unrepresentable"):
             inventory_module.tracked_sources(self.repo, self.commit())
 
