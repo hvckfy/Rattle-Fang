@@ -15,8 +15,7 @@ app.get(b"/delay", |_, _| {
 The continuation owns everything it needs and returns only a body; set headers
 on the response draft in the initial handler. The middleware and response
 policies run before suspension, not again when the body arrives. The optional
-profiler's existing `handler` elapsed span covers the initial application call,
-not the later continuation; process totals still include both. Errors during
+[isolated profiler](../tools/fang-prof/README.md#deferred-lifecycle-and-logical-suffix-sizes) separates the initial `handler`, userspace parked wait, actual `deferred_callback`, and wider `resume` elapsed scopes. A wait ending at resume entry does not guarantee callback execution; a terminal wait ends at disposal. Logical buffered suffix copy/restore sizes are not allocator accounting; process totals include all these phases. Errors during
 continuation execution use the fixed application-error response. The deferred
 body is subject to the configured response-body limit.
 

@@ -63,9 +63,12 @@ INJECTIONS = {
         ("fn release(&self, lease: Lease) {", "RELEASE", "0"),
         ("fn finish(&self, mut lease: Lease) {", "FINISH", "0"),
         ("fn suspend(&self, mut lease: Lease, input: &mut Input, reply: Box<crate::suspend::Reply>) {", "SUSPEND", "0"),
+        ("        let source = active.fd();\n        let buffered = input.bytes[input.next..input.end].to_vec();", "DEFERRED_BUFFER_COPY", "0"),
+        ("        input.end = buffered.len();\n        input.bytes[..input.end].copy_from_slice(&buffered);", "DEFERRED_BUFFER_RESTORE", "0"),
         ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {", "RESUME", "0"),
         ("            let served = lease.connection.served;\n            let start = lease.connection.since;", "EXCHANGE", "0"),
     ],
+    "src/suspend.rt": [],
     "src/body_budget.rt": [
         ("pub(super) fn hold(&mut self, bytes: usize) -> bool {", "BODY_RESERVATION", "bytes"),
     ],
@@ -73,6 +76,20 @@ INJECTIONS = {
 
 # A scope around the parsed-buffer loop, not around every parsed byte.
 SPECIAL = {
+    "DEFERRED_BUFFER_COPY": (
+        "        let source = active.fd();\n"
+        "        let buffered = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_BUFFER_COPY, input.end - input.next);\n"
+        "            input.bytes[input.next..input.end].to_vec()\n"
+        "        };"
+    ),
+    "DEFERRED_BUFFER_RESTORE": (
+        "        input.end = buffered.len();\n"
+        "        {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_BUFFER_RESTORE, buffered.len());\n"
+        "            input.bytes[..input.end].copy_from_slice(&buffered);\n"
+        "        }"
+    ),
     "EPOLL_CTL_ADD": (
         "        let answer = {\n"
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::EPOLL_CTL_ADD, 0);\n"
@@ -148,6 +165,49 @@ TAIL_HANDOFFS = {
 }
 
 
+# The wait scope owns the sampled identity and remains attached to the same
+# parked continuation across worker ownership changes. It never retains input,
+# callback state or a second descriptor. Terminal is the default disposition.
+DEFERRED_LIFECYCLE = {
+    "struct Suspended {\n    active: crate::suspend::Active,":
+        "struct Suspended {\n    profile_wait: Option<crate::profile_meter::Scope>,\n    active: crate::suspend::Active,",
+    "Suspended { active, buffered, registered: false }":
+        "Suspended { active, buffered, registered: false, profile_wait: None }",
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            slot.parked = Some(lease.connection);":
+        "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+        "            if let Some(pending) = &mut lease.connection.deferred {\n"
+        "                let mut wait = crate::profile_meter::span(&crate::profile_meter::DEFERRED_WAIT, 0);\n"
+        "                wait.set_completion(crate::profile_meter::Completion::Terminal);\n"
+        "                pending.profile_wait = Some(wait);\n"
+        "            }\n"
+        "            slot.parked = Some(lease.connection);\n"
+        "            crate::profile_meter::note_deferred_publication();",
+    "        let Some(pending) = lease.connection.deferred.take() else { return self.release(lease); };":
+        "        let Some(mut pending) = lease.connection.deferred.take() else { return self.release(lease); };\n"
+        "        if let Some(mut wait) = pending.profile_wait.take() {\n"
+        "            wait.set_completion(crate::profile_meter::Completion::Resumed);\n"
+        "            drop(wait);\n"
+        "        }",
+    "        let Lease { index, turn, connection } = lease;\n        let upgraded = connection.session.is_some();":
+        "        let Lease { index, turn, mut connection } = lease;\n        let upgraded = connection.session.is_some();",
+    "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }":
+        "        if let Some(pending) = &mut connection.deferred { drop(pending.profile_wait.take()); }\n"
+        "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }",
+}
+
+DEFERRED_CALLBACKS = {
+    "                resume()":
+        "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
+        "                resume()",
+    "            ActiveWait::Readable(stream, resume) => resume(stream),":
+        "            ActiveWait::Readable(stream, resume) => {\n"
+        "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
+        "                resume(stream)\n"
+        "            },",
+}
+
+
 def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError(f"instrumentation anchor must match once: {old}")
@@ -208,7 +268,14 @@ def transform(root, sample_rate=16, capacity=16384):
             for old, new in HANDLERS.items():
                 text = replace_once(text, old, new)
             stages.append("HANDLER")
+        if path == "src/suspend.rt":
+            for old, new in DEFERRED_CALLBACKS.items():
+                text = replace_once(text, old, new)
+            stages.append("DEFERRED_CALLBACK")
         if path == "src/pool.rt":
+            for old, new in DEFERRED_LIFECYCLE.items():
+                text = replace_once(text, old, new)
+            stages.append("DEFERRED_WAIT")
             for old, new in TAIL_HANDOFFS.items():
                 text = replace_once(text, old, new)
             # A registration turn can change for one live connection. Keep a
@@ -248,12 +315,17 @@ pub(super) struct Scope {
     bytes: usize,
     stage: usize,
     trace: Option<TraceStart>,
+    completion: Completion,
 }
 
 pub(super) fn span(meter: &'static Meter, stage: usize, bytes: usize) -> Scope {
     let sample = meter.begin();
     let trace = begin_trace(sample.ticket);
-    Scope { meter, sample: Some(sample), bytes, stage, trace }
+    Scope { meter, sample: Some(sample), bytes, stage, trace, completion: Completion::Unspecified }
+}
+
+impl Scope {
+    pub(super) fn set_completion(&mut self, completion: Completion) { self.completion = completion; }
 }
 
 impl Drop for Scope {
@@ -261,7 +333,7 @@ impl Drop for Scope {
         let selected = self.sample.as_ref().map_or(false, |sample| sample.selected);
         let end = if selected || self.trace.is_some() { Instant::try_now().ok() } else { None };
         if let Some(sample) = self.sample.take() { self.meter.finish_at(sample, self.bytes, end); }
-        if let Some(trace) = self.trace.take() { finish_trace(self.stage, trace, end, self.bytes); }
+        if let Some(trace) = self.trace.take() { finish_trace(self.stage, trace, end, self.bytes, self.completion); }
     }
 }
 
@@ -271,6 +343,8 @@ fn print_meter(name: &str, meter: &Meter) {
         v.measured, v.missing_clock, v.total_ns, v.max_ns, v.observed_bytes);
 }
 
+pub fn profile_deferred_publications() -> usize { DEFERRED_PUBLICATIONS.load(Ordering::Acquire) }
+
 pub fn print_core_profile() {
 """
     meter_source += "\n".join(f'    print_meter("{name.lower()}", &{name});' for name in stages) + "\n"
@@ -278,10 +352,17 @@ pub fn print_core_profile() {
     meter_source += "\n    print_trace();\n}\n"
     (root / "src/profile_meter.rt").write_text(meter_source)
     lib = root / "src/lib.rt"
-    lib.write_text(replace_once(lib.read_text(), "mod pool;\n", "mod pool;\nmod profile_meter;\npub use crate::profile_meter::{initialize_core_trace, print_core_profile};\n"))
+    lib.write_text(replace_once(lib.read_text(), "mod pool;\n", "mod pool;\nmod profile_meter;\npub use crate::profile_meter::{initialize_core_trace, initialize_core_trace_all, profile_deferred_publications, print_core_profile};\n"))
     fixture = root / "tools/fang-prof/fixture.rt"
-    fixture_text = replace_once(fixture.read_text(), "fn main() -> io::Result<()> {",
-                                "fn main() -> io::Result<()> {\n    fang::initialize_core_trace();")
+    fixture_text = replace_once(fixture.read_text(), "    let instrument = match args.next_bytes() {",
+                                "    let mut trace_all = false;\n    let instrument = match args.next_bytes() {")
+    fixture_text = replace_once(fixture_text, '        Some(arg) if arg == b"--instrument" => true,',
+                                '        Some(arg) if arg == b"--instrument" => true,\n'
+                                '        Some(arg) if arg == b"--trace-all" => { trace_all = true; false },')
+    fixture_text = replace_once(fixture_text, "    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }",
+                                "    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }\n"
+                                "    if trace_all { fang::initialize_core_trace_all(); } else { fang::initialize_core_trace(); }")
+    fixture_text = replace_once(fixture_text, "0usize.to_le_bytes().to_vec()", "fang::profile_deferred_publications().to_le_bytes().to_vec()")
     fixture.write_text(replace_once(fixture_text, '    Ok(())\n}\n', '    fang::print_core_profile();\n    Ok(())\n}\n'))
 
 

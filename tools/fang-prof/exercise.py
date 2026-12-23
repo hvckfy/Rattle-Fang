@@ -12,6 +12,8 @@ import resource
 import json
 from pathlib import Path
 import selectors
+import select
+import socket
 import statistics
 import subprocess
 import sys
@@ -28,7 +30,7 @@ _OBSERVER_SPEC.loader.exec_module(prof)
 CLIENTS = 4
 PER_CLIENT = 256
 REPS = 3
-WORKLOADS = ("wait", "cpu", "buffer")
+WORKLOADS = ("wait", "cpu", "buffer", "defer")
 
 
 def expected(workload):
@@ -36,6 +38,8 @@ def expected(workload):
         return b"wait"
     if workload == "buffer":
         return b"x" * 65536
+    if workload == "defer":
+        return b"defer"
     value = len("/cpu")
     mask = (1 << 64) - 1
     for _ in range(100_000):
@@ -89,7 +93,8 @@ CORE_NAMES = ('head_buffer', 'body_read', 'socket_fill', 'socket_write', 'route_
               'socket_receive', 'socket_body_read', 'worker_wait', 'admission', 'slot_claim', 'body_reservation',
               'park', 'release', 'finish', 'suspend', 'resume', 'exchange',
               'accept_call', 'watch_join', 'watch_leave', 'epoll_ctl_add', 'epoll_ctl_mod',
-              'epoll_ctl_del', 'socket_peek', 'socket_send')
+              'epoll_ctl_del', 'socket_peek', 'socket_send', 'deferred_buffer_copy', 'deferred_buffer_restore',
+              'deferred_wait', 'deferred_callback')
 
 
 MAX_TRACE = 65536
@@ -143,12 +148,15 @@ def parse_timeline(stdout):
         elif line.startswith("TRACE_EVENT "):
             if meta is None or len(events) >= meta["capacity"]:
                 raise RuntimeError("timeline exceeds capacity or lacks metadata")
-            stage, slot, generation, ordinal, start, duration, logical_bytes = numeric_fields(line[len("TRACE_EVENT "):], 7)
+            stage, slot, generation, ordinal, start, duration, logical_bytes, completion = numeric_fields(line[len("TRACE_EVENT "):], 8)
             if stage not in names or (generation == 0 and (slot != 0 or ordinal != 0)) or (generation != 0 and ordinal == 0):
                 raise RuntimeError("invalid timeline correlation")
+            if (names[stage] == "deferred_wait" and completion not in (1, 2)) or (names[stage] != "deferred_wait" and completion != 0):
+                raise RuntimeError("invalid timeline completion disposition")
             events.append({"stage": names[stage], "correlation": None if generation == 0 else
                            {"slot": slot, "generation": generation, "ordinal": ordinal},
-                           "start_ns": start, "duration_ns": duration, "logical_bytes": logical_bytes})
+                           "start_ns": start, "duration_ns": duration, "logical_bytes": logical_bytes,
+                           "completion": (None, "resumed", "terminal")[completion]})
     if meta is None:
         if names or events:
             raise RuntimeError("timeline lacks metadata")
@@ -161,12 +169,14 @@ def parse_timeline(stdout):
     for event in events:
         groups[event["stage"]].append(event)
     return {"metadata": meta, "clock": "process-local monotonic ns relative to trace initialization",
-            "events": events, "stages": {name: trace_distribution(group) for name, group in groups.items()}}
+            "events": events, "stages": {name: trace_distribution(group) for name, group in groups.items()},
+            "deferred_wait_outcomes": {outcome: trace_distribution([event for event in groups["deferred_wait"]
+                if event["completion"] == outcome]) for outcome in ("resumed", "terminal")}}
 
 
 def validate_fixture_correlation(timeline):
-    # The fixed synchronous fixture has no deferred/upgrade dispatch. When both
-    # spans were retained, handler work must lie inside its exchange.
+    # The initial handler (including deferred response setup) must lie inside
+    # its original exchange. The actual resumed callback has a separate span.
     by_id = {}
     for event in timeline["events"]:
         correlation = event["correlation"]
@@ -184,6 +194,64 @@ def validate_fixture_correlation(timeline):
                            for exchange in exchanges), events
                 compared += 1
     assert compared > 0, "no retained correlated handler/exchange pairs"
+
+
+def correlation_key(event):
+    identity = event["correlation"]
+    return None if identity is None else (identity["slot"], identity["generation"], identity["ordinal"])
+
+
+def span_end(event):
+    return event["start_ns"] + event["duration_ns"]
+
+
+def validate_deferred_correlation(timeline, expect_terminal=False, expect_pipeline=False):
+    by_id = {}
+    for event in timeline["events"]:
+        key = correlation_key(event)
+        if key is not None:
+            by_id.setdefault(key, {}).setdefault(event["stage"], []).append(event)
+    compared = copied = 0
+    for key, stages in by_id.items():
+        waits = stages.get("deferred_wait", [])
+        callbacks = stages.get("deferred_callback", [])
+        resumes = stages.get("resume", [])
+        copies = stages.get("deferred_buffer_copy", [])
+        restores = stages.get("deferred_buffer_restore", [])
+        assert len(waits) <= 1 and len(callbacks) <= 1, (key, stages)
+        if waits:
+            wait = waits[0]
+            if wait["completion"] == "terminal":
+                assert not callbacks, (key, stages)
+            elif callbacks:
+                assert span_end(wait) <= callbacks[0]["start_ns"], (key, stages)
+                compared += 1
+        if callbacks and resumes:
+            callback = callbacks[0]
+            assert any(r["start_ns"] <= callback["start_ns"] and span_end(callback) <= span_end(r)
+                       for r in resumes), (key, stages)
+        # When both copy spans are retained, the restored length is exactly the
+        # retained suffix length, not heap usage. A later pipelined request has
+        # its own ordinal and cannot be inside the earlier resume scope.
+        if copies and restores:
+            assert len(copies) == 1 and len(restores) == 1, (key, stages)
+            assert copies[0]["logical_bytes"] == restores[0]["logical_bytes"], (key, stages)
+            if copies[0]["logical_bytes"] > 0:
+                later = by_id.get((key[0], key[1], key[2] + 1), {}).get("exchange", [])
+                if later and resumes and callbacks:
+                    assert span_end(restores[0]) <= later[0]["start_ns"], (key, stages, later)
+                    assert span_end(resumes[0]) <= later[0]["start_ns"], (key, stages, later)
+                    copied += 1
+    assert compared > 0, "no retained correlated deferred wait/callback pair"
+    outcomes = timeline["deferred_wait_outcomes"]
+    assert outcomes["resumed"]["count"] > 0, outcomes
+    if expect_terminal:
+        assert outcomes["terminal"]["count"] > 0, outcomes
+    else:
+        assert outcomes["terminal"]["count"] == 0, outcomes
+    if expect_pipeline:
+        assert copied > 0, "no retained nonempty deferred suffix with a separate next request"
+    return {"wait_callback_pairs": compared, "nonempty_suffix_next_exchange_pairs": copied}
 
 
 def placements(available, selected):
@@ -342,7 +410,7 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
             if server is not None and server.poll() is None:
                 server.kill()
                 server.wait()
-    stages = parse_stages(stdout, "STAGE", ("wait_handler", "cpu_handler", "response_buffer_handler"))
+    stages = parse_stages(stdout, "STAGE", ("wait_handler", "cpu_handler", "response_buffer_handler", "deferred_initial_handler"))
     core_stages = parse_stages(stdout, "CORE_STAGE", CORE_NAMES)
     timeline = parse_timeline(stdout)
     if core:
@@ -361,6 +429,13 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
         # Fixed localhost fixture sends short whole headers; this guards against
         # accidental per-byte span placement, not arbitrary TCP fragmentation.
         assert core_stages["head_buffer"]["calls"] <= CLIENTS * PER_CLIENT * 16, core_stages["head_buffer"]
+        if workload == "defer":
+            assert core_stages["deferred_wait"]["calls"] == CLIENTS * PER_CLIENT
+            assert core_stages["deferred_callback"]["calls"] == CLIENTS * PER_CLIENT
+            result["deferred_correlation"] = validate_deferred_correlation(timeline)
+        else:
+            assert core_stages["deferred_wait"]["calls"] == 0
+            assert core_stages["deferred_callback"]["calls"] == 0
         if workload == "buffer":
             assert core_stages["socket_body_read"]["measured"] > 0
             assert core_stages["serialize"]["observed_bytes"] > 0
@@ -369,7 +444,8 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
         assert not core_stages, core_stages
         assert timeline is None
     if instrumented:
-        stage = stages[{"wait": "wait_handler", "cpu": "cpu_handler", "buffer": "response_buffer_handler"}[workload]]
+        stage = stages[{"wait": "wait_handler", "cpu": "cpu_handler", "buffer": "response_buffer_handler",
+                        "defer": "deferred_initial_handler"}[workload]]
         assert stage["calls"] == CLIENTS * PER_CLIENT, stage
         assert stage["selected"] == stage["calls"] // 16, stage
         assert stage["measured"] + stage["missing_clock"] == stage["selected"], stage
@@ -391,6 +467,140 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
         assert report["samples"][-1]["status_memory_bytes"]["value"]["VmRSS"]["status"] == "measured"
         result["external_profile"] = str(directory.name + "/process/profile.json")
     return result
+
+
+PIPELINED_DEFERRED = 128
+CANCELLED_DEFERRED = 48
+
+
+def read_fixture_response(reader, payload):
+    status = reader.readline(4097)
+    if status != b"HTTP/1.1 200 OK\r\n":
+        raise RuntimeError("incorrect pipelined response status")
+    headers = {}
+    for _ in range(32):
+        line = reader.readline(4097)
+        if line == b"\r\n":
+            break
+        if not line.endswith(b"\r\n") or len(line) > 4096:
+            raise RuntimeError("invalid or oversized fixture header")
+        name, sep, value = line[:-2].partition(b":")
+        name = name.lower()
+        if not sep or name in headers:
+            raise RuntimeError("invalid fixture header")
+        headers[name] = value.strip()
+    else:
+        raise RuntimeError("too many fixture headers")
+    if headers.get(b"content-length") != str(len(payload)).encode() or headers.get(b"x-profile-fixture") != b"yes":
+        raise RuntimeError("incorrect pipelined response headers")
+    if reader.read(len(payload)) != payload:
+        raise RuntimeError("incorrect pipelined response body")
+
+
+def publication_probe(port):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("GET", "/pending", headers={"Connection": "close"})
+        response = connection.getresponse()
+        payload = response.read(9)
+        if response.status != 200 or response.getheader("X-Profile-Fixture") != "yes" or len(payload) != 8:
+            raise RuntimeError("invalid publication probe")
+        return int.from_bytes(payload, "little")
+    finally:
+        connection.close()
+
+
+def run_deferred_lifecycle(binary, directory, placement_name, placement):
+    # This targeted lifecycle trace is intentionally NOT a matched latency or
+    # throughput sample. It uses cohort one, bounded retention and explicit
+    # successful publication probes to exercise cancellation without a guess.
+    directory.mkdir()
+    pending = []
+    server = None
+    probes = 0
+    with affinity(placement["client"]), (directory / "stderr.log").open("w") as err:
+        try:
+            with affinity(placement["server"]):
+                server = subprocess.Popen([str(binary), "--trace-all"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=err, text=True)
+            with selectors.DefaultSelector() as selector:
+                selector.register(server.stdout, selectors.EVENT_READ)
+                if not selector.select(timeout=10):
+                    raise RuntimeError("deferred fixture failed to announce readiness")
+                ready = server.stdout.readline().strip().split()
+            if len(ready) != 2 or ready[0] != "READY":
+                raise RuntimeError("invalid deferred fixture readiness")
+            port = int(ready[1])
+            initial_affinity = verify_server_affinity(server.pid, placement["server"])
+            for _ in range(PIPELINED_DEFERRED):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+                    conn.sendall(b"GET /defer HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+                                 b"GET /fast HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    with conn.makefile("rb") as reader:
+                        read_fixture_response(reader, b"defer")
+                        read_fixture_response(reader, b"fast")
+                        if reader.read(1) != b"":
+                            raise RuntimeError("unexpected data after the terminal pipelined response")
+            # These timers are deliberately much longer than the bounded fixture.
+            # The callback panics if invoked. Keep the peers open until stop.
+            for _ in range(CANCELLED_DEFERRED):
+                conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+                pending.append(conn)
+                conn.sendall(b"GET /cancel HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            expected_publications = PIPELINED_DEFERRED + CANCELLED_DEFERRED
+            for _ in range(100):
+                published = publication_probe(port)
+                probes += 1
+                if published == expected_publications:
+                    break
+                if published > expected_publications:
+                    raise RuntimeError("unexpected deferred publication count")
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("deferred publications were not observed before stop")
+            if select.select(pending, [], [], 0)[0]:
+                raise RuntimeError("a pending continuation responded or closed before stop")
+            final_affinity = verify_server_affinity(server.pid, placement["server"])
+            server.stdin.close()
+            server.stdin = None
+            stdout, _ = server.communicate(timeout=10)
+            if server.returncode:
+                raise RuntimeError("deferred lifecycle server failed")
+            for conn in pending:
+                try:
+                    if conn.recv(1):
+                        raise RuntimeError("terminal continuation sent a response")
+                except ConnectionResetError:
+                    pass  # Terminal socket disposal is also valid.
+        finally:
+            for conn in pending:
+                conn.close()
+            if server is not None and server.poll() is None:
+                server.kill()
+                server.wait()
+    timeline = parse_timeline(stdout)
+    stages = parse_stages(stdout, "CORE_STAGE", CORE_NAMES)
+    assert timeline is not None and set(stages) == set(CORE_NAMES)
+    meta = timeline["metadata"]
+    assert meta["sample_rate"] == 1 and not meta["counter_overflow"] and not meta["generation_exhausted"], meta
+    assert meta["capacity_dropped"] == 0 and meta["missing_clock"] == 0, meta
+    assert stages["deferred_wait"]["calls"] == expected_publications, stages
+    assert stages["deferred_callback"]["calls"] == PIPELINED_DEFERRED, stages
+    assert stages["deferred_buffer_copy"]["calls"] == expected_publications, stages
+    assert stages["deferred_buffer_restore"]["calls"] == PIPELINED_DEFERRED, stages
+    assert stages["resume"]["calls"] == PIPELINED_DEFERRED, stages
+    outcomes = timeline["deferred_wait_outcomes"]
+    resumed, terminal = outcomes["resumed"]["count"], outcomes["terminal"]["count"]
+    assert 0 < resumed <= PIPELINED_DEFERRED and 0 < terminal <= CANCELLED_DEFERRED, outcomes
+    assert resumed + terminal + meta["contended_dropped"] >= expected_publications, outcomes
+    correlation = validate_deferred_correlation(timeline, expect_terminal=True, expect_pipeline=True)
+    return {"scope": "targeted isolated lifecycle fixture; not a matched performance sample",
+            "placement": placement_name, "cpu_sets": placement,
+            "affinity_observed": {"first": initial_affinity, "last": final_affinity},
+            "pipelined_valid_responses": 2 * PIPELINED_DEFERRED, "publication_probe_responses": probes,
+            "terminal_connections_without_response": CANCELLED_DEFERRED,
+            "expected_publications": expected_publications, "expected_callbacks": PIPELINED_DEFERRED,
+            "correlation_checks": correlation, "core_stages": stages, "timeline": timeline}
 
 
 def elf_capabilities(binary):
@@ -514,6 +724,20 @@ def comparison_markdown(report):
                 labels = ("recorded", "capacity_dropped", "contended_dropped", "missing_clock")
                 counts = {key: sum(trace["metadata"][key] for trace in traces) for key in labels}
                 lines += ["", "; ".join(f"{key}: {value}" for key, value in counts.items()) + "."]
+    lifecycle = report.get("deferred_lifecycle")
+    if lifecycle is not None:
+        timeline = lifecycle["timeline"]
+        outcomes = timeline["deferred_wait_outcomes"]
+        lines += ["", "## Targeted deferred lifecycle trace (not a performance sample)", "",
+                  f"Validated pipelined responses: {lifecycle['pipelined_valid_responses']}; "
+                  f"terminal connections without response: {lifecycle['terminal_connections_without_response']}.",
+                  f"Correlated wait/callback pairs: {lifecycle['correlation_checks']['wait_callback_pairs']}; "
+                  f"retained nonempty suffix/next exchange pairs: {lifecycle['correlation_checks']['nonempty_suffix_next_exchange_pairs']}.",
+                  "", "| Wait disposition | Retained | P50 (µs) | P95 (µs) | P99 (µs) | P99.9 (µs) |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: |"]
+        for outcome, values in outcomes.items():
+            measures = [display(values[key], 1000, 3) for key in ("p50_ns", "p95_ns", "p99_ns", "p999_ns")]
+            lines.append(f"| {outcome} | {values['count']} | " + " | ".join(measures) + " |")
     if report["split_vs_shared"]:
         lines += ["", "## Split versus shared (paired placement comparison)", "",
                   "The split placement also reduces CPUs available to each process; differences are not pure contention cost.", "",
@@ -569,18 +793,21 @@ def main():
     for mode in ("stat", "flat", "syscalls"):
         rows.append(one(binary, "cpu", False, mode, args.output / f"{observer_placement}-cpu-{mode}",
                         observer_placement, masks[observer_placement]))
+    lifecycle = run_deferred_lifecycle(core_binary, args.output / "deferred-lifecycle", observer_placement,
+                                       masks[observer_placement]) if core_binary else None
     try:
         paranoid = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
     except OSError:
         paranoid = None
-    summary = {"schema_version": 3, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    summary = {"schema_version": 4, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                "toolchain": os.environ.get("RATTLE_COMMIT"), "runner": platform.machine(), "kernel": platform.release(),
                "cpu_model": cpu_model(), "cpu_affinity": available, "placements": masks,
                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                "core_binary_sha256": hashlib.sha256(core_binary.read_bytes()).hexdigest() if core_binary else None,
                "clients": CLIENTS, "requests_per_client": PER_CLIENT,
                "repetitions": REPS, "perf_event_paranoid": paranoid, "elf": elf_capabilities(binary),
-               "samples": rows, "comparison_by_placement": {}, "paired_by_placement": {}, "split_vs_shared": {}}
+               "samples": rows, "deferred_lifecycle": lifecycle,
+               "comparison_by_placement": {}, "paired_by_placement": {}, "split_vs_shared": {}}
     for placement_name in masks:
         summary["comparison_by_placement"][placement_name] = {}
         summary["paired_by_placement"][placement_name] = {}

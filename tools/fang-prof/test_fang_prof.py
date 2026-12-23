@@ -1,4 +1,5 @@
 import unittest
+import io
 import subprocess
 from unittest.mock import patch, Mock
 from pathlib import Path
@@ -172,8 +173,8 @@ class ProfileTests(unittest.TestCase):
         header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
         handler = exercise.CORE_NAMES.index("handler")
         exchange = exercise.CORE_NAMES.index("exchange")
-        body = f"TRACE_META 16 4 3 2 1 4 0 0\nTRACE_EVENT {handler} 0 21 1 10 5 0\n" \
-               f"TRACE_EVENT {exchange} 0 21 1 5 20 0\nTRACE_EVENT {handler} 0 22 1 11 7 0"
+        body = f"TRACE_META 16 4 3 2 1 4 0 0\nTRACE_EVENT {handler} 0 21 1 10 5 0 0\n" \
+               f"TRACE_EVENT {exchange} 0 21 1 5 20 0 0\nTRACE_EVENT {handler} 0 22 1 11 7 0 0"
         trace = exercise.parse_timeline(header + "\n" + body)
         self.assertEqual(trace["metadata"]["selected_outcomes"], 10)
         self.assertEqual(trace["stages"]["handler"]["p50_ns"], 5)
@@ -256,6 +257,61 @@ class ProfileTests(unittest.TestCase):
         for sample in ("MOD", "MOD MOD MOD", lasting + " MOD MOD"):
             with self.assertRaises(ValueError):
                 prepare_core.replace_mod_calls(sample, old, new)
+
+    def test_deferred_publication_and_disposal_scope_anchors(self):
+        publish = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "slot.parked" in old)
+        self.assertLess(publish.index("arm_cancel"), publish.index("DEFERRED_WAIT"))
+        self.assertLess(publish.index("Completion::Terminal"), publish.index("slot.parked"))
+        self.assertLess(publish.index("slot.parked"), publish.index("note_deferred_publication"))
+        resume = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "deferred.take()" in old)
+        self.assertLess(resume.index("Completion::Resumed"), resume.index("drop(wait)"))
+        terminal = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "remove_wait" in old)
+        self.assertLess(terminal.index("profile_wait.take()"), terminal.index("remove_wait"))
+        for replacement in prepare_core.DEFERRED_CALLBACKS.values():
+            self.assertEqual(replacement.count("DEFERRED_CALLBACK"), 1)
+
+    def test_deferred_wait_completion_and_pipeline_identity(self):
+        header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
+        def stage(name):
+            return exercise.CORE_NAMES.index(name)
+        rows = [
+            f"TRACE_EVENT {stage('deferred_buffer_copy')} 1 7 1 1 1 64 0",
+            f"TRACE_EVENT {stage('deferred_wait')} 1 7 1 3 20 0 1",
+            f"TRACE_EVENT {stage('resume')} 1 7 1 22 20 0 0",
+            f"TRACE_EVENT {stage('deferred_callback')} 1 7 1 24 3 0 0",
+            f"TRACE_EVENT {stage('deferred_buffer_restore')} 1 7 1 30 1 64 0",
+            f"TRACE_EVENT {stage('exchange')} 1 7 2 43 2 0 0",
+            f"TRACE_EVENT {stage('deferred_wait')} 1 8 1 2 40 0 2",
+        ]
+        def parse(records):
+            return exercise.parse_timeline(header + f"\nTRACE_META 1 16 {len(records)} 0 0 0 0 0\n" + "\n".join(records))
+        trace = parse(rows)
+        self.assertEqual(trace["deferred_wait_outcomes"]["resumed"]["count"], 1)
+        self.assertEqual(trace["deferred_wait_outcomes"]["terminal"]["p99_ns"], 40)
+        self.assertEqual(exercise.validate_deferred_correlation(trace, expect_terminal=True, expect_pipeline=True),
+                         {"wait_callback_pairs": 1, "nonempty_suffix_next_exchange_pairs": 1})
+        for malformed in (rows[1][:-1] + "0", rows[1][:-1] + "3", rows[0][:-1] + "1"):
+            with self.assertRaises(RuntimeError):
+                parse([malformed])
+        for bad in ([row.replace("1 24 3 0 0", "1 22 3 0 0") for row in rows],
+                    [row.replace("30 1 64", "30 1 63") for row in rows],
+                    [row.replace("2 43 2", "2 41 2") for row in rows],
+                    rows + [f"TRACE_EVENT {stage('deferred_callback')} 1 8 1 43 1 0 0"]):
+            with self.assertRaises(AssertionError):
+                exercise.validate_deferred_correlation(parse(bad), expect_terminal=True, expect_pipeline=True)
+
+    def test_pipelined_response_parser_is_bounded_and_exact(self):
+        first = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Profile-Fixture: yes\r\n\r\ndefer"
+        second = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Profile-Fixture: yes\r\n\r\nfast"
+        stream = io.BytesIO(first + second)
+        exercise.read_fixture_response(stream, b"defer")
+        exercise.read_fixture_response(stream, b"fast")
+        self.assertEqual(stream.read(), b"")
+        for bad in (first.replace(b"Content-Length: 5", b"Content-Length: 6"), first[:-1],
+                    first.replace(b"X-Profile-Fixture: yes", b"X-Profile-Fixture: no"),
+                    first.replace(b"X-Profile-Fixture: yes", b"X-Profile-Fixture: " + b"x" * 4097)):
+            with self.assertRaises(RuntimeError):
+                exercise.read_fixture_response(io.BytesIO(bad), b"defer")
 
     def test_collection_bound(self):
         with tempfile.TemporaryDirectory() as temporary:

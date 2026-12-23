@@ -101,6 +101,15 @@ impl Correlation {
 pub const MAX_TRACE_EVENTS: usize = 65536;
 pub const MAX_SAMPLE_RATE: usize = 65536;
 
+/// A parked wait ends at entry to resume or terminal disposal. Other spans
+/// do not claim a completion outcome.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    Unspecified,
+    Resumed,
+    Terminal,
+}
+
 /// No request content or dynamic labels are retained by the isolated collector.
 /// Stage numbers identify a fixed, build-time vocabulary.
 #[derive(Clone, Copy)]
@@ -110,6 +119,7 @@ pub struct Event {
     pub start_ns: u64,
     pub duration_ns: u64,
     pub logical_bytes: usize,
+    pub completion: Completion,
 }
 
 pub struct Timeline {
@@ -127,6 +137,11 @@ impl Timeline {
     }
 
     pub fn record(&mut self, stage: usize, correlation: Option<Correlation>, timing: Option<(u64, u64)>, logical_bytes: usize) {
+        self.record_with_completion(stage, correlation, timing, logical_bytes, Completion::Unspecified);
+    }
+
+    pub fn record_with_completion(&mut self, stage: usize, correlation: Option<Correlation>,
+        timing: Option<(u64, u64)>, logical_bytes: usize, completion: Completion) {
         let Some((start_ns, duration_ns)) = timing else {
             self.missing_clock = self.missing_clock.saturating_add(1);
             return;
@@ -135,7 +150,7 @@ impl Timeline {
             self.overflow = self.overflow.saturating_add(1);
             return;
         }
-        self.events.push(Event { stage, correlation, start_ns, duration_ns, logical_bytes });
+        self.events.push(Event { stage, correlation, start_ns, duration_ns, logical_bytes, completion });
     }
 
     pub fn events(&self) -> &[Event] { self.events.as_slice() }
@@ -158,6 +173,7 @@ fn timeline_capacity_drops_new_events_and_missing_clock_is_distinct() {
     assert!(trace.events()[0].correlation == Some(first));
     assert!(trace.events()[1].correlation == Some(reused));
     assert_eq!(trace.events()[0].start_ns, 5);
+    assert!(trace.events()[0].completion == Completion::Unspecified);
     assert_eq!(trace.overflow(), 1);
     assert_eq!(trace.missing_clock(), 1);
     trace.overflow = usize::MAX;
@@ -177,4 +193,17 @@ fn sampling_same_identity_is_stable_and_rate_one_selects_every_identity() {
         if (Correlation { slot: 17, generation, ordinal: 2 }).selected(16) { count += 1; }
     }
     assert!(count > 0 && count < 128);
+}
+
+#[test]
+fn timeline_retains_wait_disposition_with_its_original_identity() {
+    let mut trace = Timeline::new(2).unwrap();
+    let first = Correlation { slot: 1, generation: 7, ordinal: 1 };
+    let reused = Correlation { slot: 1, generation: 8, ordinal: 1 };
+    trace.record_with_completion(1, Some(first), Some((5, 20)), 0, Completion::Resumed);
+    trace.record_with_completion(1, Some(reused), Some((9, 3)), 0, Completion::Terminal);
+    assert!(trace.events()[0].correlation == Some(first));
+    assert!(trace.events()[0].completion == Completion::Resumed);
+    assert!(trace.events()[1].correlation == Some(reused));
+    assert!(trace.events()[1].completion == Completion::Terminal);
 }

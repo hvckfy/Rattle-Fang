@@ -13,6 +13,23 @@ fn wait(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError
     Response::text("wait")
 }
 
+fn deferred(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::defer_after(Duration::from_millis(20), || Ok(b"defer".to_vec()))
+}
+
+fn cancel(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::defer_after(Duration::from_secs(60), || panic!("cancelled continuation ran"))
+}
+
+fn publications(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    // The isolated core replaces this fixture-only probe with its actual count.
+    Response::new(Status::Ok, 0usize.to_le_bytes().to_vec()).ok_or(ApplicationError::Internal)
+}
+
+fn fast(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::text("fast")
+}
+
 fn cpu(req: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
     // The returned value depends on the request target and every iteration.
     let mut value = req.target().len() as u64;
@@ -51,10 +68,14 @@ fn main() -> io::Result<()> {
 
     let mut app = App::new();
     app.layer(ContextLayer { pre: Some(before), post: Some(after) });
+    app.get(b"/cancel", cancel)?;
+    app.get(b"/pending", publications)?;
+    app.get(b"/fast", fast)?;
     let meters = if instrument {
         let wait_meter = Arc::new(Meter::new());
         let cpu_meter = Arc::new(Meter::new());
         let buffer_meter = Arc::new(Meter::new());
+        let deferred_meter = Arc::new(Meter::new());
         let meter = wait_meter.clone();
         app.get(b"/wait", move |req, values| {
             let start = meter.begin();
@@ -76,11 +97,19 @@ fn main() -> io::Result<()> {
             meter.finish(start, if result.is_ok() { 65536 } else { 0 });
             result
         })?;
-        Some((wait_meter, cpu_meter, buffer_meter))
+        let meter = deferred_meter.clone();
+        app.get(b"/defer", move |req, values| {
+            let start = meter.begin();
+            let result = deferred(req, values);
+            meter.finish(start, 0);
+            result
+        })?;
+        Some((wait_meter, cpu_meter, buffer_meter, deferred_meter))
     } else {
         app.get(b"/wait", wait)?;
         app.get(b"/cpu", cpu)?;
         app.post(b"/buffer", buffer)?;
+        app.get(b"/defer", deferred)?;
         None
     };
     let router = app.into_router()?;
@@ -100,10 +129,11 @@ fn main() -> io::Result<()> {
         control.join().unwrap()?;
         served
     })?;
-    if let Some((wait_meter, cpu_meter, buffer_meter)) = meters {
+    if let Some((wait_meter, cpu_meter, buffer_meter, deferred_meter)) = meters {
         report("wait_handler", &wait_meter);
         report("cpu_handler", &cpu_meter);
         report("response_buffer_handler", &buffer_meter);
+        report("deferred_initial_handler", &deferred_meter);
     }
     Ok(())
 }
