@@ -15,20 +15,34 @@ fn handshake()->Vec<u8>{
     add(&mut out,1,1,b"\0\x14\0\x0b\0\0\0\0");
     out
 }
-struct Peer{read:Vec<u8>,pos:usize,writes:Arc<Mutex<Vec<u8>>>}
+struct Peer{read:Vec<u8>,pos:usize,writes:Arc<Mutex<Vec<u8>>>,fault:Arc<Mutex<Option<(bool,Error,usize)>>>}
+impl Peer {
+    fn check(&self,write:bool)->Result<(),Error>{
+        let mut guard=self.fault.lock().unwrap();
+        if let Some((direction,error,remaining))=*guard{
+            if direction==write{
+                if remaining==0{return Err(error);}
+                *guard=Some((direction,error,remaining-1));
+            }
+        }
+        Ok(())
+    }
+}
 impl Transport for Peer{
     fn read_with_timeout(&mut self,out:&mut[u8],_timeout:Duration)->Result<usize,Error>{
+        self.check(false)?;
         let n=out.len().min(1).min(self.read.len()-self.pos);
         out[..n].copy_from_slice(&self.read[self.pos..self.pos+n]);self.pos+=n;Ok(n)
     }
     fn write_with_timeout(&mut self,data:&[u8],_timeout:Duration)->Result<usize,Error>{
+        self.check(true)?;
         let n=data.len().min(3);self.writes.lock().unwrap().extend_from_slice(&data[..n]);Ok(n)
     }
 }
-struct Connector{reply:Vec<u8>,writes:Arc<Mutex<Vec<u8>>>}
+struct Connector{reply:Vec<u8>,writes:Arc<Mutex<Vec<u8>>>,fault:Arc<Mutex<Option<(bool,Error,usize)>>>}
 impl SecureConnector<Peer> for Connector{
     fn open(&self,_timeout:Duration)->Result<Peer,Error>{
-        Ok(Peer{read:self.reply.clone(),pos:0,writes:self.writes.clone()})
+        Ok(Peer{read:self.reply.clone(),pos:0,writes:self.writes.clone(),fault:self.fault.clone()})
     }
 }
 fn options()->Options{
@@ -51,7 +65,7 @@ fn main(){
     add(&mut reply,1,1,b"\0\x55\0\x0b"); // confirm.select-ok
     add(&mut reply,8,0,b"");
     add(&mut reply,1,1,b"\0\x3c\0\x50\0\0\0\0\0\0\0\x01\0"); // basic.ack tag1
-    let connector=Connector{reply,writes:Arc::new(Mutex::new(Vec::new()))};
+    let connector=Connector{reply,writes:Arc::new(Mutex::new(Vec::new())),fault:Arc::new(Mutex::new(None))};
     let mut client=Connection::connect_secure(&connector,&options()).unwrap();
     assert_eq!(client.publish(b"",b"key",b"data",false),Ok(PublishOutcome::Confirmed));
     // No second confirmation is supplied; once publish bytes start the
@@ -64,10 +78,21 @@ fn main(){
     let mut reply=handshake();
     add(&mut reply,1,1,b"\0\x55\0\x0b");
     add(&mut reply,1,1,b"\0\x3c\0\x50\0\0\0\0\0\0\0\x02\0");
-    let connector=Connector{reply,writes:Arc::new(Mutex::new(Vec::new()))};
+    let connector=Connector{reply,writes:Arc::new(Mutex::new(Vec::new())),fault:Arc::new(Mutex::new(None))};
     let mut client=Connection::connect_secure(&connector,&options()).unwrap();
     assert_eq!(client.publish(b"",b"queue",b"",false),Err(Error::PublishUncertain));
     assert!(!client.is_open());
+    // Caller-implemented transport may report arbitrary Error variants.
+    // Once partial I/O started, local State/InvalidInput cannot preserve it.
+    for (write,error) in [(true,Error::InvalidInput),(false,Error::State)]{
+        let mut reply=handshake();
+        add(&mut reply,1,1,b"\0\x32\0\x0b\x01q\0\0\0\0\0\0\0\0");
+        let connector=Connector{reply,writes:Arc::new(Mutex::new(Vec::new())),fault:Arc::new(Mutex::new(None))};
+        let mut client=Connection::connect_secure(&connector,&options()).unwrap();
+        *connector.fault.lock().unwrap()=Some((write,error,1));
+        assert_eq!(client.declare_queue(b"q",false),Err(Error::Transport));
+        assert!(!client.is_open());
+    }
     assert!(Credentials::plain("u\0","pass").is_err());
     println!("AMQP bounded frame and fragmented confirm controls passed");
 }

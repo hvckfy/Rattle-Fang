@@ -1,6 +1,8 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary")
 rattle_library(
     name = "fang_rabbitmq",
+    # Atomic session allocator has a compile-time initialized value, as in the native NATS package.
+    const_eval = True,
     deps = ["@rattle//library/std"],
     visibility = ["//visibility:public"],
 )

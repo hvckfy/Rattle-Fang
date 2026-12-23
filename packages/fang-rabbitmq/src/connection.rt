@@ -19,6 +19,15 @@ fn io_error(error:io::Error)->Error{
         _=>Error::Transport,
     }
 }
+// A caller-provided transport cannot disguise a partial wire failure as
+// local validation/state. Only transport-level categories cross this boundary.
+fn transport_error(error:Error)->Error{
+    match error{
+        Error::Timeout=>Error::Timeout,
+        Error::Disconnected=>Error::Disconnected,
+        _=>Error::Transport,
+    }
+}
 fn until(timeout:Duration)->Result<Instant,Error>{
     Instant::try_now().map_err(io_error)?.checked_add(timeout).ok_or(Error::InvalidInput)
 }
@@ -81,7 +90,7 @@ impl<T:Transport> Wire<T>{
     fn send(&mut self,data:&[u8],deadline:Instant)->Result<(),Error>{
         let mut pos=0;
         while pos<data.len(){
-            let n=self.stream.write_with_timeout(&data[pos..],left(deadline)?)?;
+            let n=self.stream.write_with_timeout(&data[pos..],left(deadline)?).map_err(transport_error)?;
             if n==0{return Err(Error::Disconnected);}
             if n>data.len()-pos{return Err(Error::Protocol);}
             pos+=n;
@@ -91,7 +100,7 @@ impl<T:Transport> Wire<T>{
     fn take(&mut self,data:&mut[u8],deadline:Instant)->Result<(),Error>{
         let mut pos=0;
         while pos<data.len(){
-            let n=self.stream.read_with_timeout(&mut data[pos..],left(deadline)?)?;
+            let n=self.stream.read_with_timeout(&mut data[pos..],left(deadline)?).map_err(transport_error)?;
             if n==0{return Err(Error::Disconnected);}
             if n>data.len()-pos{return Err(Error::Protocol);}
             pos+=n;
@@ -99,7 +108,7 @@ impl<T:Transport> Wire<T>{
         Ok(())
     }
     fn write_frame(&mut self,kind:u8,channel:u16,payload:Vec<u8>,deadline:Instant)->Result<(),Error>{
-        let bytes=encode_frame(&Frame{kind,channel,payload},self.frame_max)?;
+        let bytes=encode_frame(&Frame{kind,channel,payload},self.frame_max).map_err(|_|Error::Protocol)?;
         self.send(&bytes,deadline)
     }
     fn read_frame(&mut self,deadline:Instant)->Result<Frame,Error>{
@@ -197,9 +206,16 @@ impl<T:Transport> Session<T>{
         if c.byte()?!=0 || c.byte()?!=9{return Err(Error::Protocol);}
         c.long()?;let mechanisms=c.long()?;let locales=c.long()?;c.end()?;
         if !offered(mechanisms,b"PLAIN") || !offered(locales,b"en_US"){return Err(Error::UnsupportedEndpoint);}
-        let mut args=method(10,11);args.extend_from_slice(&properties()?);short(&mut args,b"PLAIN")?;
-        let mut response=vec![0u8];response.extend_from_slice(&options.credentials.user);response.push(0);response.extend_from_slice(&options.credentials.password);
-        long(&mut args,&response)?;short(&mut args,b"en_US")?;
+        // Allocate once before copying private credentials. This avoids
+        // avoidable reallocation/copying, not a guarantee of zeroization.
+        let properties=properties()?;
+        let response_len=options.credentials.user.len()+options.credentials.password.len()+2;
+        let mut args=Vec::with_capacity(4+properties.len()+6+4+response_len+6);
+        put16(&mut args,10);put16(&mut args,11);args.extend_from_slice(&properties);short(&mut args,b"PLAIN")?;
+        put32(&mut args,response_len as u32);
+        args.push(0);args.extend_from_slice(&options.credentials.user);
+        args.push(0);args.extend_from_slice(&options.credentials.password);
+        short(&mut args,b"en_US")?;
         wire.write_frame(1,0,args,deadline)?;
         let tune=match wire.expect(0,10,30,deadline){
             Err(Error::ConnectionClosed(403))=>return Err(Error::Authentication),
@@ -376,7 +392,7 @@ impl<T:Transport> Connection<T>{
     fn call<R,F:FnOnce(&mut Session<T>,Instant)->Result<R,Error>>(&mut self,f:F)->Result<R,Error>{
         let deadline=until(self.timeout)?;
         let result=match &mut self.session{Some(s)=>f(s,deadline),None=>return Err(Error::State)};
-        if result.is_err() && !matches!(&result,Err(Error::State|Error::InvalidInput)){self.close();}
+        if result.is_err() && !matches!(&result,Err(Error::State)){self.close();}
         result
     }
     /// Explicit keepalive write. Applications must service an idle connection
