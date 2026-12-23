@@ -15,7 +15,7 @@ disabled, the dispatch path has no additional clock, counter, pattern
 retention, allocation or I/O for observation. Listener paths check an
 optional metrics reference before counter updates; disabled overhead is
 measured independently. When both are enabled, route selection and
-dispatch timing are shared, with metrics recorded before the inline log
+dispatch timing and retained patterns are shared, with metrics recorded before the inline log
 sink. The metrics-only path does not invoke a log sink.
 
 ## Request measurements

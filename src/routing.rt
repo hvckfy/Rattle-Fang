@@ -551,16 +551,21 @@ impl RouterBuilder {
         let websocket = entries.iter().any(|entry| entry.websocket);
         // Install the handle only after every fallible configuration check.
         let observed = if let Some(patterns) = log_patterns {
-            let metrics = if let Some(handle) = &self.metrics {
+            if let Some(handle) = &self.metrics {
                 let mut labels = Vec::with_capacity(entries.len());
-                for i in 0..entries.len() {
-                    labels.push(MetricRoute::Matched { method: entries[i].method.clone(), pattern: patterns[i].clone() });
+                let mut index = 0;
+                for pattern in patterns {
+                    labels.push(MetricRoute::Matched { method: entries[index].method.clone(), pattern });
+                    index += 1;
                 }
                 let state = Arc::new(MetricsState::new(labels));
                 handle.install(state.clone());
-                Some(state)
-            } else { None };
-            Some(Observers { sink: self.request_log, patterns, metrics })
+                // Both observers borrow the same registered patterns when
+                // metrics are enabled; there is no duplicate pattern copy.
+                Some(Observers { sink: self.request_log, patterns: None, metrics: Some(state) })
+            } else {
+                Some(Observers { sink: self.request_log, patterns: Some(patterns), metrics: None })
+            }
         } else { None };
         Ok(Router { entries, route_policies, has_readers, websocket, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
             referrer_policy: self.referrer_policy, cors: self.cors, proxies: self.proxies, next_request_id, observed })
@@ -587,8 +592,14 @@ pub struct Router {
 
 struct Observers {
     sink: Option<RequestLogSink>,
-    patterns: Vec<Vec<u8>>,
+    patterns: Option<Vec<Vec<u8>>>,
     metrics: Option<Arc<MetricsState>>,
+}
+impl Observers {
+    fn pattern(&self, index: usize) -> Option<&[u8]> {
+        if let Some(state) = &self.metrics { state.pattern(index) }
+        else { Some(self.patterns.as_ref()?.get(index)?.as_slice()) }
+    }
 }
 
 pub(super) enum Outcome {
@@ -674,7 +685,7 @@ impl Router {
 
     // Use the same winner and route-shape uniqueness rule as dispatch. This
     // extra lookup is performed only for an explicitly enabled observer.
-    fn request_log_route<'a>(&'a self, request: &Request, patterns: &'a [Vec<u8>]) -> (RequestLogRoute<'a>, usize) {
+    fn request_log_route<'a>(&'a self, request: &Request, observers: &'a Observers) -> (RequestLogRoute<'a>, usize) {
         let sentinel = self.entries.len();
         if self.cors.is_some() && cors::is_preflight(request)
             && self.entries.iter().any(|entry| entry.matches(request.path(), None)) {
@@ -684,8 +695,8 @@ impl Router {
             if selected.websocket != request.upgrade { return (RequestLogRoute::InvalidUpgrade, sentinel + 3); }
             for (index, entry) in self.entries.iter().enumerate() {
                 if entry.method == selected.method && same_shape(&entry.segments, &selected.segments) {
-                    if let Some(pattern) = patterns.get(index) {
-                        return (RequestLogRoute::Matched { method: entry.method.as_slice(), pattern: pattern.as_slice() }, index);
+                    if let Some(pattern) = observers.pattern(index) {
+                        return (RequestLogRoute::Matched { method: entry.method.as_slice(), pattern }, index);
                     }
                 }
             }
@@ -701,7 +712,7 @@ impl Router {
             return self.dispatch_unobserved(request, body, response_limit);
         };
         let started = Instant::try_now().ok();
-        let (route, index) = self.request_log_route(request, &observers.patterns);
+        let (route, index) = self.request_log_route(request, observers);
         let result = self.dispatch_unobserved(request, body, response_limit);
         let elapsed = match (started, Instant::try_now().ok()) {
             (Some(start), Some(end)) if end >= start => Some(end.duration_since(start)),

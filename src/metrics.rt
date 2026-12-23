@@ -146,6 +146,12 @@ impl MetricsState {
         Self { rows, active: AtomicUsize::new(0), busy: AtomicUsize::new(0),
             refused: Counter::new(), descriptor: Counter::new(), memory: Counter::new() }
     }
+    pub(super) fn pattern(&self, index: usize) -> Option<&[u8]> {
+        match &self.rows.get(index)?.label {
+            MetricRoute::Matched { pattern, .. } => Some(pattern.as_slice()),
+            _ => None,
+        }
+    }
     pub(super) fn record(&self, index: usize, status: Option<u16>, elapsed: Option<Duration>) {
         if let Some(row) = self.rows.get(index) { row.record(status, elapsed); }
     }
