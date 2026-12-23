@@ -787,9 +787,11 @@ impl<'a> Session<'a> {
                     }
                     Control::Window(0, bytes) => if !self.state.credit_connection(bytes as usize) { return Err(Fatal(INTERNAL)); },
                     Control::Window(id, bytes) => {
-                        // A stream may have ended or reset during a partial
-                        // write. Connection credit is independent of it.
-                        self.state.credit_stream(id, bytes as usize);
+                        // Only an end or reset during a partial write can
+                        // make a completed update ineligible for restoration.
+                        if !self.state.credit_stream(id, bytes as usize) && self.state.receiving(id) {
+                            return Err(Fatal(INTERNAL));
+                        }
                     }
                     _ => (),
                 }
@@ -1332,6 +1334,35 @@ fn padded_data_stores_only_content_but_credits_full_wire_length() {
     session.receive(&client(Kind::Data, END_STREAM, 1, &[]), 0).unwrap();
     let work = session.take_work().unwrap();
     assert_eq!(work.request.body(), b"abc");
+}
+
+#[test]
+fn excess_stream_credit_is_fatal_only_while_receiving() {
+    for reset in [false, true] {
+        let budget = BodyBudget::new(STREAM_BYTES);
+        let mut session = established(&budget);
+        let block = request_block(b"POST", &[]);
+        session.receive(&client(Kind::Headers, END_HEADERS, 1, &block), 0).unwrap();
+        session.receive(&client(Kind::Data, 0, 1, b"a"), 0).unwrap();
+        assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,8,0,0,0,0,0,0,0,0,1]);
+        if !reset {
+            // Inject a duplicate return into the pending one-byte update.
+            session.queue(Control::Window(1, 1)).unwrap();
+        }
+        let increment = if reset { 1u8 } else { 2 };
+        assert_eq!(session.output().unwrap().unwrap(), &[0,0,4,8,0,0,0,0,1,0,0,0,increment]);
+        session.wrote(1).unwrap();
+        assert_eq!(session.state.stream_receive_available(1), Some(65534));
+        if reset {
+            session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+            session.wrote(12).unwrap();
+            assert_eq!(session.state.stream_receive_available(1), None);
+        } else {
+            assert!(matches!(session.wrote(12), Err(Fatal(INTERNAL))));
+            assert_eq!(session.state.stream_receive_available(1), Some(65534));
+        }
+        assert_eq!(session.state.receive_available(), 65535);
+    }
 }
 
 #[test]

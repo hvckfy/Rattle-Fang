@@ -162,6 +162,7 @@ jobs:
         run: |
           if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
               src/http2_credit.rt src/http2_frame.rt src/http2_state.rt src/http2_session.rt \
+              src/lib.rt specs/ proofs/ BUILD.bazel 'MODULE.bazel*' .bazelversion \
               tests/h2spec/check_credit_proofs.py .github/workflows/http2-conformance.yml; then
             echo "No HTTP/2 credit proof changes"
             exit 0
