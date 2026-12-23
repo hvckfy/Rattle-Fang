@@ -36,7 +36,7 @@ INJECTIONS = {
          "SERIALIZE", "body.len()"),
     ],
     "src/readiness.rt": [
-        ("fn next(&self, timeout_ms: u32) -> io::Result<Option<u64>> {", "READINESS", "0"),
+        ("fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {", "READINESS", "0"),
         ("pub(super) fn receive(stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {",
          "SOCKET_RECEIVE", "0"),
     ],
