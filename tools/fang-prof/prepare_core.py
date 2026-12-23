@@ -4,6 +4,7 @@
 Never edit the checked-out source. All anchors must match exactly once.
 """
 import argparse
+import re
 from pathlib import Path
 import subprocess
 import tarfile
@@ -40,11 +41,22 @@ INJECTIONS = {
         ("pub(super) fn receive(stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {",
          "SOCKET_RECEIVE", "0"),
     ],
+    "src/server.rt": [
+        ("        let accepted = accept();", "ACCEPT_CALL", "0"),
+    ],
     "src/pool.rt": [
         ("fn next_report(&self) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
+        ("fn join_watch(&self, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
+        ("fn leave_watch(&self) {", "WATCH_LEAVE", "0"),
         ("pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {",
          "ADMISSION", "0"),
         ("fn claim(&self, token: u64) -> Option<Lease> {", "SLOT_CLAIM", "0"),
+        ("fn park(&self, lease: Lease) {", "PARK", "0"),
+        ("fn release(&self, lease: Lease) {", "RELEASE", "0"),
+        ("fn finish(&self, mut lease: Lease) {", "FINISH", "0"),
+        ("fn suspend(&self, mut lease: Lease, input: &mut Input, reply: Box<crate::suspend::Reply>) {", "SUSPEND", "0"),
+        ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {", "RESUME", "0"),
+        ("            let served = lease.connection.served;\n            let start = lease.connection.since;", "EXCHANGE", "0"),
     ],
     "src/body_budget.rt": [
         ("pub(super) fn hold(&mut self, bytes: usize) -> bool {", "BODY_RESERVATION", "bytes"),
@@ -53,6 +65,23 @@ INJECTIONS = {
 
 # A scope around the parsed-buffer loop, not around every parsed byte.
 SPECIAL = {
+    "ACCEPT_CALL": (
+        "        let accepted = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
+        "            accept()\n"
+        "        };"
+    ),
+    "EXCHANGE": (
+        "            let served = lease.connection.served;\n"
+        "            let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, served.saturating_add(1));\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EXCHANGE, 0);\n"
+        "            let start = lease.connection.since;"
+    ),
+    "RESUME": (
+        "fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {\n"
+        "        let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, lease.connection.served.saturating_add(1));\n"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::RESUME, 0);"
+    ),
     "HEAD_BUFFER": (
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n        while input.next < input.end {\n"
         "            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {"
@@ -79,18 +108,58 @@ HANDLERS = {
 }
 
 
+# End the old request's span before handing ownership to another protocol or
+# dispatching a buffered later request. The outer serve context may still exist
+# during an upgrade, so explicitly suppress it for the WebSocket handoff.
+TAIL_HANDOFFS = {
+    "                    return self.upgrade(lease, input, head, handler);":
+        "                    drop(_profile);\n"
+        "                    drop(_context);\n"
+        "                    let _uncorrelated = crate::profile_meter::enter(0, None, 0);\n"
+        "                    return self.upgrade(lease, input, head, handler);",
+    "            self.exchange_from(lease, input, true);":
+        "            drop(_profile);\n"
+        "            drop(_context);\n"
+        "            self.exchange_from(lease, input, true);",
+}
+
+
 def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError(f"instrumentation anchor must match once: {old}")
     return text.replace(old, new)
 
 
-def transform(root):
+MAX_TRACE_EVENTS = 65536
+MAX_SAMPLE_RATE = 65536
+
+
+def trace_config(sample_rate, capacity):
+    if not 1 <= sample_rate <= MAX_SAMPLE_RATE or not 1 <= capacity <= MAX_TRACE_EVENTS:
+        raise ValueError("trace rate and capacity must be in 1..65536")
+
+
+def readiness_anchor(text, original):
+    # The lasting-registration implementation changes only the return type.
+    legacy = "fn next(&self, timeout_ms: u32) -> io::Result<Option<u64>> {"
+    lasting = "fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {"
+    if original not in (legacy, lasting):
+        raise ValueError("unsupported readiness instrumentation anchor")
+    candidates = [anchor for anchor in (legacy, lasting) if anchor in text]
+    if len(candidates) != 1 or text.count(candidates[0]) != 1:
+        raise ValueError("expected exactly one supported readiness anchor")
+    return candidates[0]
+
+
+def transform(root, sample_rate=16, capacity=16384):
+    trace_config(sample_rate, capacity)
     stages = []
     for path, injections in INJECTIONS.items():
         source = root / path
         text = source.read_text()
         for anchor, stage, size in injections:
+            if stage == "READINESS":
+                anchor = readiness_anchor(text, anchor)
             if stage in SPECIAL:
                 replacement = SPECIAL[stage]
             else:
@@ -104,6 +173,23 @@ def transform(root):
             for old, new in HANDLERS.items():
                 text = replace_once(text, old, new)
             stages.append("HANDLER")
+        if path == "src/pool.rt":
+            for old, new in TAIL_HANDOFFS.items():
+                text = replace_once(text, old, new)
+            # A registration turn can change for one live connection. Keep a
+            # distinct process-local generation only in this instrumented copy.
+            text = replace_once(text, "    served: usize,\n    registered: bool,",
+                                "    served: usize,\n    registered: bool,\n    profile_generation: Option<u64>,")
+            text = replace_once(text, "Connection { stream, peer, since: now, served: 0, registered: false,",
+                                "Connection { stream, peer, since: now, served: 0, registered: false, "
+                                "profile_generation: crate::profile_meter::next_generation(),")
+            text = replace_once(text, "if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }",
+                                "if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }\n"
+                                "        let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, "
+                                "lease.connection.served.saturating_add(1));")
+        # Every span has a fixed numeric vocabulary entry in the isolated copy.
+        text = re.sub(r"profile_meter::span\(&crate::profile_meter::([A-Z_]+), ",
+                      r"profile_meter::span(&crate::profile_meter::\1, crate::profile_meter::ID_\1, ", text)
         source.write_text(text)
 
     # Static meters evaluate Mutex::new from the pinned standard library.
@@ -117,20 +203,30 @@ def transform(root):
     meter_source = (root / "tools/fang-prof/src/lib.rt").read_text()
     meter_source = replace_once(meter_source, "#![dialect(Rust)]\n\n", "")
     meter_source += "\n" + "\n".join(f"pub(super) static {name}: Meter = Meter::new();" for name in stages)
+    meter_source += "\n" + "\n".join(f"pub(super) const ID_{name}: usize = {index};" for index, name in enumerate(stages))
+    meter_source += f"\nconst TRACE_RATE: usize = {sample_rate};\nconst TRACE_CAPACITY: usize = {capacity};\n"
+    meter_source += (root / "tools/fang-prof/core_trace.rt").read_text()
     meter_source += """
 pub(super) struct Scope {
     meter: &'static Meter,
     sample: Option<Sample>,
     bytes: usize,
+    stage: usize,
+    trace: Option<TraceStart>,
 }
 
-pub(super) fn span(meter: &'static Meter, bytes: usize) -> Scope {
-    Scope { meter, sample: Some(meter.begin()), bytes }
+pub(super) fn span(meter: &'static Meter, stage: usize, bytes: usize) -> Scope {
+    let sample = meter.begin();
+    let trace = begin_trace(sample.ticket);
+    Scope { meter, sample: Some(sample), bytes, stage, trace }
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        if let Some(sample) = self.sample.take() { self.meter.finish(sample, self.bytes); }
+        let selected = self.sample.as_ref().map_or(false, |sample| sample.selected);
+        let end = if selected || self.trace.is_some() { Instant::try_now().ok() } else { None };
+        if let Some(sample) = self.sample.take() { self.meter.finish_at(sample, self.bytes, end); }
+        if let Some(trace) = self.trace.take() { finish_trace(self.stage, trace, end, self.bytes); }
     }
 }
 
@@ -142,15 +238,20 @@ fn print_meter(name: &str, meter: &Meter) {
 
 pub fn print_core_profile() {
 """
-    meter_source += "\n".join(f'    print_meter("{name.lower()}", &{name});' for name in stages) + "\n}\n"
+    meter_source += "\n".join(f'    print_meter("{name.lower()}", &{name});' for name in stages) + "\n"
+    meter_source += "\n".join(f'    println!("TRACE_STAGE {index} {name.lower()}");' for index, name in enumerate(stages))
+    meter_source += "\n    print_trace();\n}\n"
     (root / "src/profile_meter.rt").write_text(meter_source)
     lib = root / "src/lib.rt"
-    lib.write_text(replace_once(lib.read_text(), "mod pool;\n", "mod pool;\nmod profile_meter;\npub use crate::profile_meter::print_core_profile;\n"))
+    lib.write_text(replace_once(lib.read_text(), "mod pool;\n", "mod pool;\nmod profile_meter;\npub use crate::profile_meter::{initialize_core_trace, print_core_profile};\n"))
     fixture = root / "tools/fang-prof/fixture.rt"
-    fixture.write_text(replace_once(fixture.read_text(), '    Ok(())\n}\n', '    fang::print_core_profile();\n    Ok(())\n}\n'))
+    fixture_text = replace_once(fixture.read_text(), "fn main() -> io::Result<()> {",
+                                "fn main() -> io::Result<()> {\n    fang::initialize_core_trace();")
+    fixture.write_text(replace_once(fixture_text, '    Ok(())\n}\n', '    fang::print_core_profile();\n    Ok(())\n}\n'))
 
 
-def materialize(source, destination):
+def materialize(source, destination, sample_rate=16, capacity=16384):
+    trace_config(sample_rate, capacity)
     destination.mkdir(parents=False, exist_ok=False)
     with subprocess.Popen(["git", "-C", str(source), "archive", "--format=tar", "HEAD"],
                           stdout=subprocess.PIPE) as archive:
@@ -158,15 +259,17 @@ def materialize(source, destination):
             tar.extractall(destination, filter="data")
         if archive.wait():
             raise RuntimeError("git archive failed")
-    transform(destination)
+    transform(destination, sample_rate, capacity)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--destination", type=Path, required=True)
+    parser.add_argument("--sample-rate", type=int, default=16)
+    parser.add_argument("--trace-capacity", type=int, default=16384)
     args = parser.parse_args()
-    materialize(args.source.resolve(), args.destination.resolve())
+    materialize(args.source.resolve(), args.destination.resolve(), args.sample_rate, args.trace_capacity)
 
 
 if __name__ == "__main__":

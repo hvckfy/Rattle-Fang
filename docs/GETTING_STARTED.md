@@ -122,6 +122,31 @@ Call `App::enable_nosniff()` before compiling the application to append `X-Conte
 
 To control what browsers send in `Referer`, call `App::enable_referrer_policy(ReferrerPolicy::StrictOriginWhenCrossOrigin)` or another `ReferrerPolicy` value. The field follows the same rules as `nosniff`, including the 500 when a matched response already sets it.
 
+## Stream an HTTP response and stop on write failure
+
+Use a stream when a handler produces bounded pieces of output rather than assembling one complete body. For server-sent events (SSE), the [proxy fixture](../tests/consumer/proxy_fixture.rt) returns this draft from its `/events` route:
+
+```rattle
+Response::sse(|stream| {
+    stream.send_data("first")?;
+    thread::sleep(Duration::from_secs(1));
+    stream.send_data("second")
+})
+```
+
+The example imports `std::thread` and `std::time::Duration`. The two sends are synchronous; the sleep occupies the serving thread for one second. For arbitrary bytes use `Response::stream` and `stream.write(bytes)` instead. For the complete route and exact multiline event framing, see the [SSE consumer](../tests/consumer/sse_example.rt) (`//:sse_example_test` in the [hosted consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/50828104885/job/156868034180)).
+
+Make authorization and other decisions that determine the status before returning the streaming draft. Middleware can replace the draft before transmission; HEAD does not invoke its producer. Transmission of the response head commits the status and headers. After the head has been written, the producer receives a borrowed writer. Returning an error cannot substitute another HTTP response, even if no complete event reached the client.
+
+- Keep work in bounded units. `response_body_limit` (65,536 bytes by default) applies to each raw write or entire encoded SSE event, not to the total stream. Reserve space for SSE field prefixes and line breaks. Fang does not bound application allocations or captured resources.
+- Propagate every write or event error immediately, as the example does with `?`. A size, deadline or I/O error permanently disables that writer; retrying it cannot recover the connection. Returning normally releases producer-local resources and drops the owned callback captures; for a resource with explicit cleanup requirements, perform that cleanup before returning the error. A producer may be discarded without invocation, so never rely on code inside it to clean up resources that must be released even when it is not called. A panic or non-returning application callback is not a cleanup guarantee.
+- One `write_timeout` (five seconds by default) covers the head, producer, every write and final chunk. It is not restarted per event. A slow reader can block a write while the socket has no capacity. The writer observes failures when it next checks state or attempts I/O; a reset can fail a write, but a client that half-closes its request side may still read the response. `flush()` checks the writer state and deadline only; it is not a peer-delivery acknowledgement.
+- End on producer success to send the final zero chunk, provided no failure was latched and budget remains. On error, the connection closes without a replacement status or clean terminating chunk; already-written bytes may include a partial chunk. The client must handle incomplete delivery. Ordinary streams close their HTTP/1.1 connections rather than reusing them.
+
+An active producer occupies an existing worker until it returns, including while blocked on a write. Failed I/O returns an error to that producer; it does not force the producer to return. Stop admission does not forcibly interrupt a producer or its current write. Keep computation and external waits bounded and, if your application needs earlier cooperative stop, arrange an application-owned stop signal checked between units. There is no built-in producer cancellation signal, background event queue or asynchronous delivery. Neither a write deadline nor a drain timeout guarantees shutdown at a fixed instant when arbitrary application work does not return.
+
+The [root stream tests](../src/stream_tests.rt) and [non-reading-peer test](../src/stream.rt) cover first output before producer completion, exact chunk framing, failure latching, a reset client and a stalled write; [the hosted exchange](https://github.com/hvckfy/Rattle-Fang/actions/runs/50828104885/job/156868033966) passed these checks at the original streaming revision `854c3c6b94cdb9683eba6194dbf015c520762edd`. The [active-stream shutdown fixture](../src/server.rt) verifies graceful completion of admitted event streams in a bounded scenario ([hosted result](https://github.com/hvckfy/Rattle-Fang/actions/runs/51092932592/job/157767549004)). See [streaming and SSE](DESIGN.md#streaming-and-server-sent-events) for the API reference and exact constraints, and the next section for proxy-specific behavior.
+
 ## Run behind a reverse proxy
 
 A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP/1.1 to Fang. That is distinct from the separate [buffered HTTPS pilot](../packages/fang-https-openssl/README.md), which supports one HTTP/1 exchange by default or opt-in 2–100 sequential exchanges per TLS connection, not native HTTP/2 or WSS. The [nginx configuration](../tests/consumer/proxy-nginx.conf) shows the settings that matter:
@@ -129,9 +154,20 @@ A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP
 - **Connections:** Each idle upstream connection holds one connection slot and one file descriptor of a concurrent server, but no worker; it occupies a serial server. Keep the total `keepalive` count of all nginx worker processes well below `workers + queue_capacity`. Close idle connections before Fang's five-second idle timeout, so that nginx does not reuse a connection that Fang is closing.
 - **Server-sent events:** With buffering on, nginx can hold small events until more data arrives or the stream ends. Set `proxy_buffering off`, or add `X-Accel-Buffering: no` to the response with `add_header`.
 - **Client address:** By default `request.client_ip()` returns the address of nginx. Let nginx append the client with `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for`, build a policy with `TrustedProxies::new().trust(b"127.0.0.1")`, where the address is the one from which nginx connects, and pass it to `App::trust_proxies(policy)`. Trust only your own proxies. The result is `None` when a trusted proxy sends an unusable field. See the [rules](DESIGN.md#client-address-and-trusted-proxies) and the [example](../tests/consumer/trusted_proxy_example.rt).
-- **Slow clients:** With buffering off, a slow client slows the Fang stream, and the stream must still finish within Fang's write timeout.
+- **Slow clients:** With buffering off, a slow client can backpressure Fang through the proxy. The same write budget still applies to the Fang stream; the proxy can buffer data independently.
 
 The hosted `consumer` check runs a [fixture](../tests/consumer/proxy_fixture.rt) directly and through nginx 1.30.9, pinned by image digest. The [check](../tests/consumer/check-proxy.py) compares status, application fields and body for GET and HEAD, and covers the client address with forged fields, connection reuse, event timing, slow and stalled readers, and client cancellation. It runs over plain loopback HTTP and does not cover TLS, HTTP/2, request bodies or performance.
+
+The [historical proxy run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51037830830/job/157578145005) at `b7dd6a579c229018b1a7631719edf714bd065dd1` observed the following timings with nginx 1.30.9 and the fixture's one-second gap between events:
+
+| Route | First-event line (s) | Stream completion (s) | Slow-reader completion (s) | Producer failure observed after client close (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 0.000 | 1.001 | 1.624 | 0.051 |
+| nginx buffering on | 1.001 | 1.001 | 1.626 | 0.051 |
+| nginx buffering off | 0.001 | 1.001 | 1.624 | 0.051 |
+| nginx buffering on, response with `X-Accel-Buffering: no` | 0.001 | 1.001 | Not measured separately | Not measured separately |
+
+The fixture reads the first event's data line, not a browser-rendered event. These are single-run loopback observations rounded to milliseconds, not a guaranteed latency or a benchmark. With buffering on, the first event may also arrive promptly depending on how nginx reads the upstream bytes. Direct and unbuffered stalled streams both reported failure by the combined observation at 5.449 seconds with a five-second write timeout; healthy requests succeeded afterward. The cancellation measurement observes the producer's failure counter, not a precise worker-release timestamp. In a deployment, measure first-event arrival and producer completion separately on the direct and proxied routes; inspect both sides of the proxy before attributing a slow downstream reader to Fang.
 
 ## Generate a response request ID
 
