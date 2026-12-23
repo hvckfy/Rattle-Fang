@@ -19,6 +19,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          ref: c5c7d620b05a247b9712e79db1f6bde71cc17260
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
         with:
           go-version-file: benchmarks/gin/go.mod
@@ -26,7 +27,9 @@ jobs:
       - name: Build the client, Gin and Axum
         run: |
           mkdir -p bin
-          go build -trimpath -o bin/client benchmarks/client/main.go
+          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:benchmarks/client/main.go" > "$RUNNER_TEMP/main.go"
+          go build -trimpath -o bin/client "$RUNNER_TEMP/main.go"
           (cd benchmarks/gin && go build -mod=readonly -trimpath -o ../../bin/gin .)
           cd benchmarks/axum
           rustup toolchain install "$(awk -F '"' '$1 == "channel = " {print $2}' rust-toolchain.toml)" --profile minimal
@@ -42,8 +45,11 @@ jobs:
     strategy:
       matrix:
         include:
-          - {name: fang, revision: ffcce94449df1648a16ff96b16aec74f570d2732}
-          - {name: lasting, revision: 7c0852c5bbbbd7c07905240a4d9c235fe45dc461}
+          - {name: fang, revision: c5c7d620b05a247b9712e79db1f6bde71cc17260}
+          - {name: rare, revision: 7db37a8aa0819b81ccda85c0aa77ed8a98abcade}
+          - {name: dense, revision: 498fc00d4f2cbf741ac2c13430aee66f3a37164d}
+          - {name: traced, revision: 8fef518d0365b4dfcf481e5420d10f7cd9bb6c1c}
+          - {name: lasting, revision: fa17ccbea824f69c2ff4ef903adf5c2d9fe59025}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -65,8 +71,8 @@ jobs:
           echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
           test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
           git fetch -q --depth 1 origin "$GITHUB_SHA"
-          git show "$GITHUB_SHA:.github/side/add_work.py" > "$RUNNER_TEMP/add_work.py"
-          python3 -I "$RUNNER_TEMP/add_work.py" benchmarks/fang_server.rt
+          git show "$GITHUB_SHA:.github/side/add_queue.py" > "$RUNNER_TEMP/add_queue.py"
+          python3 -I "$RUNNER_TEMP/add_queue.py" benchmarks/fang_server.rt
           mkdir -p "$RUNNER_TEMP/bin"
           cd benchmarks
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
@@ -76,18 +82,14 @@ jobs:
         with:
           name: bin-${{ matrix.name }}
           path: ${{ runner.temp }}/bin
-  tests:
+  keratine:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        revision: [7c0852c5bbbbd7c07905240a4d9c235fe45dc461]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          ref: ${{ matrix.revision }}
+          ref: c5c7d620b05a247b9712e79db1f6bde71cc17260
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -99,12 +101,19 @@ jobs:
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Run the protocol and loopback tests
+      - name: Build the pinned Keratine server with proofs
         run: |
           echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-          bazel --batch test --test_output=errors --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false //:protocol_test //tests:exchange_loopback_test
-  measure:
+          mkdir -p "$RUNNER_TEMP/bin"
+          cd benchmarks/keratine
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:keratine_server
+          install -m 755 bazel-bin/keratine_server "$RUNNER_TEMP/bin/keratine"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bin-keratine
+          path: ${{ runner.temp }}/bin
+  sweep:
     needs: [others, fang]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -130,5 +139,33 @@ jobs:
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" \
-            python3 -I .github/side/gap_checks.py "$RUNNER_TEMP/bin/client" "fang=$RUNNER_TEMP/bin/fang" \
-            "lasting=$RUNNER_TEMP/bin/lasting" "axum=$RUNNER_TEMP/bin/axum"
+            python3 -I .github/side/gap_checks.py sweep "$RUNNER_TEMP/bin/client" \
+            "fang=$RUNNER_TEMP/bin/fang" "rare=$RUNNER_TEMP/bin/rare" "dense=$RUNNER_TEMP/bin/dense" "traced=$RUNNER_TEMP/bin/traced" "axum=$RUNNER_TEMP/bin/axum"
+  servers:
+    needs: [others, fang, keratine]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - name: Measure in a separate network namespace
+        run: |
+          chmod +x "$RUNNER_TEMP"/bin/*
+          grep -m1 'model name' /proc/cpuinfo; uname -r
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" \
+            python3 -I .github/side/gap_checks.py servers "$RUNNER_TEMP/bin/client" \
+            "fang=$RUNNER_TEMP/bin/fang" "lasting=$RUNNER_TEMP/bin/lasting" "axum=$RUNNER_TEMP/bin/axum" "gin=$RUNNER_TEMP/bin/gin" "keratine=$RUNNER_TEMP/bin/keratine"

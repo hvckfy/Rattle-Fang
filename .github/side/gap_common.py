@@ -25,6 +25,17 @@ def cpu_seconds(pid):
     return (int(fields[11]) + int(fields[12])) / TICK
 
 
+def memory(pid):
+    row = {}
+    for name in ("smaps_rollup", "status"):
+        with open(f"/proc/{pid}/{name}") as lines:
+            for line in lines:
+                for key, field in (("Rss:", "rss_kb"), ("Pss:", "pss_kb"), ("VmHWM:", "peak_rss_kb"), ("Threads:", "threads")):
+                    if line.startswith(key):
+                        row[field] = int(line.split()[1])
+    return row
+
+
 def switches(pid):
     voluntary = forced = 0
     for task in os.listdir(f"/proc/{pid}/task"):
@@ -85,6 +96,7 @@ def measure(client, command, layout, clients, batch, rate=0, total=None, keep=Fa
                 subprocess.run(["sudo", "pkill", "-INT", "-x", "perf"], check=True)
                 watcher.wait(timeout=30)
             row["requests"] = count
+            row.update(memory(server.pid))
             row["server_cpus"] = round((cpu_seconds(server.pid) - cpu) / seconds, 2)
             row["server_us"] = round((cpu_seconds(server.pid) - cpu) / count * 1e6, 2)
             row["server_waits"], row["server_preempted"] = (
