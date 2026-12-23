@@ -1,0 +1,73 @@
+#![dialect(Rust)]
+
+use fang_sqlite::{Connection, Error, Value};
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap();
+    let mut db = Connection::file(&path, 20).unwrap();
+    db.execute("CREATE TABLE item(id INTEGER PRIMARY KEY, label TEXT UNIQUE, bytes BLOB, number REAL, missing TEXT)", &[]).unwrap();
+    let hostile = "x'); DROP TABLE item; --";
+    let args = [
+        Value::Text(String::from(hostile)),
+        Value::Blob(vec![0u8, 255, 1, 0]),
+        Value::Real(1.25),
+        Value::Null,
+    ];
+    db.execute("INSERT INTO item(label,bytes,number,missing) VALUES(?,?,?,?)", &args).unwrap();
+    let rows = db.query("SELECT label,bytes,number,missing FROM item WHERE id=?", &[Value::Integer(1)]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].as_slice(), &args);
+    assert_eq!(db.execute("INSERT INTO item(label) VALUES(?)", &[Value::Text(String::from(hostile))]), Err(Error::Constraint));
+    assert_eq!(db.execute("DELETE FROM item; DELETE FROM item", &[]), Err(Error::InvalidInput));
+    assert_eq!(db.execute("INSERT INTO item(label) VALUES(?)", &[]), Err(Error::InvalidInput));
+    assert_eq!(db.query("SELECT ?1", &[Value::Integer(4)]), Err(Error::InvalidInput));
+    assert_eq!(db.query("SELECT :n", &[Value::Integer(4)]), Err(Error::InvalidInput));
+    assert_eq!(db.query("SELECT 1; SELECT 2", &[]), Err(Error::InvalidInput));
+    assert_eq!(db.query("DELETE FROM item RETURNING id", &[]), Err(Error::InvalidInput));
+    assert_eq!(db.execute("SELECT id FROM item", &[]), Err(Error::InvalidInput));
+    assert_eq!(db.execute("BEGIN", &[]), Err(Error::InvalidInput));
+    assert_eq!(db.execute("ATTACH DATABASE ':memory:' AS other", &[]), Err(Error::InvalidInput));
+    assert_eq!(db.execute("PRAGMA journal_mode=OFF", &[]), Err(Error::InvalidInput));
+    assert_eq!(db.query("SELECT load_extension('missing')", &[]), Err(Error::InvalidInput));
+    assert_eq!(db.query("SELECT CAST(X'ff' AS TEXT)", &[]), Err(Error::InvalidData));
+    assert_eq!(db.query("SELECT ?", &[Value::Blob(vec![0u8; fang_sqlite::MAX_VALUE_BYTES + 1])]), Err(Error::Limit));
+    assert_eq!(db.query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4097) SELECT i FROM n", &[]), Err(Error::Limit));
+    assert_eq!(db.query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000000) SELECT sum(i) FROM n", &[]), Err(Error::Interrupted));
+    assert_eq!(db.query("SELECT CAST('' AS TEXT), X'', NULL", &[]).unwrap()[0], vec![Value::Text(String::new()), Value::Blob(Vec::new()), Value::Null]);
+    // A distinct actual SQLite connection experiences locking, not a mock.
+    let mut other = Connection::file(&path, 20).unwrap();
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO item(label) VALUES(?)", &[Value::Text(String::from("temporary"))]).unwrap();
+        assert_eq!(other.execute("INSERT INTO item(label) VALUES('blocked')", &[]), Err(Error::Busy));
+        assert_eq!(tx.query("SELECT count(*) FROM item", &[]).unwrap()[0][0], Value::Integer(2));
+    }
+    assert_eq!(other.query("SELECT count(*) FROM item", &[]).unwrap()[0][0], Value::Integer(1));
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO item(label) VALUES('committed')", &[]).unwrap();
+        tx.commit().unwrap();
+    }
+    {
+        let mut tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO item(label) VALUES('rolled back')", &[]).unwrap();
+        tx.rollback().unwrap();
+    }
+    // A SQLite automatic transaction rollback cannot turn a subsequent guard
+    // operation into an autocommit write.
+    {
+        let mut tx = db.transaction().unwrap();
+        assert_eq!(tx.execute("INSERT OR ROLLBACK INTO item(label) VALUES('committed')", &[]), Err(Error::Constraint));
+        assert_eq!(tx.execute("INSERT INTO item(label) VALUES('must not persist')", &[]), Err(Error::TransactionState));
+    }
+    drop(other);
+    drop(db);
+    let mut reopened = Connection::file(&path, 0).unwrap();
+    assert_eq!(reopened.query("SELECT count(*) FROM item", &[]).unwrap()[0][0], Value::Integer(2));
+    let mut memory = Connection::memory(0).unwrap();
+    assert_eq!(memory.query("SELECT 42", &[]).unwrap()[0][0], Value::Integer(42));
+    assert_eq!(memory.query("SELECT count(*) FROM item", &[]), Err(Error::InvalidInput));
+    assert!(matches!(Connection::file(":memory:", 0), Err(Error::InvalidInput)));
+    assert!(matches!(Connection::memory(5001), Err(Error::InvalidInput)));
+    println!("SQLite parameter, transaction, contention, bound and persistence checks passed");
+}
