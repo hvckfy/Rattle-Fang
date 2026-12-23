@@ -373,7 +373,7 @@ impl<'a> Pool<'a> {
     }
 
     fn claim(&self, token: u64) -> Option<Lease> {
-        let index = (token & 0x3fff_ffff) as usize;
+        let index = (token & 0x1fff_ffff) as usize;
         let mut slot = self.slots.get(index)?.lock().unwrap();
         let turn = slot.turn;
         if turn != (token >> 32) as u32 { return None; }
@@ -431,7 +431,8 @@ impl<'a> Pool<'a> {
                 count
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                lease.connection.drained = !lease.connection.ended;
+                // The receive would have returned an end or an error, so a later one reports.
+                lease.connection.drained = true;
                 return self.park(lease);
             }
             Err(_) => return self.release(lease),
@@ -1075,6 +1076,35 @@ fn requests_behind_a_full_buffer_are_served() {
         }
     }
     assert_eq!(pool.readiness.look().unwrap(), None);
+}
+
+#[test]
+fn a_reset_that_comes_with_a_request_frees_the_slot() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let routes: [crate::Route; 0] = [];
+    let middleware: [crate::Middleware; 0] = [];
+    let pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &stop, 4).unwrap();
+    let (mut client, _) = answered(&pool, &listener);
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    client.write_all(KEPT_REQUEST).unwrap();
+    let token = pool.readiness.wait().unwrap().unwrap();
+    pool.serve(pool.claim(token).unwrap(), &mut input);
+    client.write_all(KEPT_REQUEST).unwrap();
+    // Closing with an unread response resets the connection behind the request.
+    assert!(readiness::is_readable(&client));
+    drop(client);
+    let token = pool.readiness.wait().unwrap().unwrap();
+    assert_ne!(token & ENDED_TOKEN, 0);
+    pool.serve(pool.claim(token).unwrap(), &mut input);
+    // No sweep runs here, so only a report can free the slot.
+    while !pool.is_empty() {
+        let token = pool.readiness.look().unwrap().unwrap();
+        pool.serve(pool.claim(token).unwrap(), &mut input);
+    }
 }
 
 #[test]
