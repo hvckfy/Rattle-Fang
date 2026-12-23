@@ -53,6 +53,25 @@ The health request needs no framing fields; its handler receives an empty `Reque
 
 The listener blocks in `accept` if no client connects. Each call handles one connection, not a stream of requests. The example has no concurrency or graceful shutdown and is not a production server. See the [design](DESIGN.md) for request limits, middleware ordering, and error responses.
 
+## Stop a concurrent application with SIGTERM
+
+A service manager can ask an application to stop without delivering the stop signal to Fang itself. The [SIGTERM consumer](../tests/consumer/sigterm_example.rt) creates its stop flag and subscribes using the pinned [`std::signal::Signals` API](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/std/src/signal.rt). Call `Signals::new(&[Signal::Terminate])` before attempting to start **any** thread, including Fang workers. The Rattle signal subscription blocks SIGTERM so that subsequent threads inherit the mask; `signals.wait()` receives it synchronously in a dedicated application thread. Dropping the subscription does not restore the old signal mask.
+
+The example's first SIGTERM sets an application-owned `AtomicBool` passed by reference to `BoundApp::run_concurrent`. The signal receiver remains detached and consumes later SIGTERMs without escalating. Repeated standard signals can coalesce while pending; they are not a counted queue. A service manager can enforce its own separate escalation policy if necessary. Neither a second SIGTERM in this example nor Fang's drain timeout interrupts a running handler.
+
+On shutdown Fang closes admission and the listener, allows admitted work to follow the configured `drain_timeout`, and joins active workers. A synchronous handler must return, even after the drain period; a blocked callback can delay process exit. Keep application work bounded and resource cleanup explicit.
+
+The [process fixture](../tests/consumer/check-sigterm.py) starts two isolated child processes and sends real SIGTERM signals to each child, not the test runner. It checks active-request completion, queued-request admission before the signal, refusal of new connections after listener closure, a second SIGTERM while a handler is held, and normal exit status 0. With a positive drain window the queued request completes; with a zero drain window it closes without entering its callback. Its test-only stdin control releases the held callback; application handlers should not depend on stdin for shutdown.
+
+The hosted consumer and extracted-source verification build and exercise this example with:
+
+```sh
+bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:sigterm_example
+timeout 60s python3 -I check-sigterm.py
+```
+
+Run these commands from `tests/consumer` on the supported pinned Linux toolchain. See [server behavior](DESIGN.md#serial-standalone-server-implemented-hosted-verification-passed) for stop and drain limits. Signal handling remains outside the framework.
+
 ## Test a route without a socket
 
 `fang::testing::exchange(&router, bytes)` passes one raw HTTP/1 request to a compiled router and returns the complete response bytes. It opens no listener and uses the same parser, router, error policies, and serializer as the server. The testing API is unstable. The snippets below are condensed from the [in-process consumer test](../tests/consumer/in_process.rt), which the hosted consumer job runs as `//:in_process_test`.
