@@ -72,6 +72,11 @@ def compare_rows(before, after):
         elif old and prior == "supported-subset" and current == "declaration-headers-only":
             manual.append(dict(path=path, reason="narrower-declaration-only-coverage",
                                before=prior, after=current))
+        elif current == "declaration-headers-only":
+            # A change in the opaque body can have no naming signal at all.
+            # Even newly gained header coverage is not a full-file clearance.
+            manual.append(dict(path=path, reason="changed-source-headers-only",
+                               before=prior, after=current))
         suppressed_old = count_rows(old["suppressions"], suppressed=True) if old else Counter()
         for row in added_counts(suppressed_old, count_rows(new["suppressions"], suppressed=True)):
             manual.append(dict(path=path, reason="additional-scoped-suppression", **row))

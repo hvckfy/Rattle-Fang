@@ -51,6 +51,19 @@ class RatchetTests(unittest.TestCase):
         self.assertTrue(hidden["manual_source_reviews"])
         self.assertFalse(hidden["no_longer_reported"])
 
+    def test_new_or_changed_headers_only_is_manual_without_a_definite_error(self):
+        new = row("b", "declaration-headers-only")
+        for prior, before in (("absent", {}), ("declaration-headers-only",
+                              {"a.rt": row("a", "declaration-headers-only")}),
+                              ("unsupported", {"a.rt": row("a", "unsupported")})):
+            delta = ratchet.compare_rows(before, {"a.rt": new})
+            self.assertFalse(delta["introduced_definite"])
+            self.assertEqual(delta["manual_source_reviews"], [{
+                "path": "a.rt", "reason": "changed-source-headers-only",
+                "before": prior, "after": "declaration-headers-only"}])
+        self.assertFalse(ratchet.compare_rows({"a.rt": new}, {"a.rt": new})
+                         ["manual_source_reviews"])
+
     def test_new_and_existing_unsupported_source(self):
         for before in ({}, {"a.rt": row("a", "unsupported")}):
             self.assertTrue(ratchet.compare_rows(before, {"a.rt": row("b", "unsupported")})
