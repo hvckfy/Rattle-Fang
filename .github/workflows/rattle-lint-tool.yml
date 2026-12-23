@@ -5,11 +5,15 @@ on:
     paths:
       - 'tools/rattle-lint/**'
       - '.github/workflows/rattle-lint-tool.yml'
+      - '.github/workflows/lint-trusted-review.yml'
+      - 'tools/api/trusted_review.py'
   push:
     branches: [master]
     paths:
       - 'tools/rattle-lint/**'
       - '.github/workflows/rattle-lint-tool.yml'
+      - '.github/workflows/lint-trusted-review.yml'
+      - 'tools/api/trusted_review.py'
 
 permissions:
   contents: read
