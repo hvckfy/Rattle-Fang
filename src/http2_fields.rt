@@ -322,7 +322,7 @@ impl EncodedResponse {
 }
 
 fn response_fields(reason: &[u8], headers: Vec<(Vec<u8>, Vec<u8>)>, body_len: usize,
-    peer_limit: Option<u32>) -> Result<Vec<Header>, Error> {
+    has_trailers: bool, peer_limit: Option<u32>) -> Result<Vec<Header>, Error> {
     if reason.len() < 3 || !reason[..3].iter().all(|byte| byte.is_ascii_digit()) || reason[0] < b'2' || reason[0] > b'5' {
         return Err(Error::Unsupported);
     }
@@ -345,8 +345,11 @@ fn response_fields(reason: &[u8], headers: Vec<(Vec<u8>, Vec<u8>)>, body_len: us
     }
     let mut fields = vec![Header { name: b":status".to_vec(), value: status.to_vec(), sensitive: false }];
     // The actual representation length may be sent for HEAD. For 204/304 we
-    // omit Content-Length; 205 is bodyless and uses zero length.
-    if !matches!(status, b"204" | b"304") {
+    // omit Content-Length; 205 is bodyless and uses zero length. Trailing
+    // HEADERS delimit a trailer-bearing response via END_STREAM, not length.
+    // Omit its optional Content-Length so length-driven HTTP/2 clients
+    // cannot mistake final DATA for the end of the stream.
+    if !has_trailers && !matches!(status, b"204" | b"304") {
         fields.push(Header { name: b"content-length".to_vec(), value: body_len.to_string().as_bytes().to_vec(), sensitive: false });
     }
     for (mut name, value) in headers {
@@ -371,7 +374,7 @@ pub(super) fn response(draft: Response, method: &[u8], body_limit: usize, peer_l
     let Some((reason, headers, body, trailers)) = draft.into_http2_parts() else { return Err(Error::Unsupported); };
     if body.len() > body_limit { return Err(Error::Limit); }
     let is_head = method == b"HEAD";
-    let fields = response_fields(reason, headers, body.len(), peer_limit)?;
+    let fields = response_fields(reason, headers, body.len(), !trailers.is_empty(), peer_limit)?;
     let field_block = hpack::encode(&fields).map_err(|_| Error::Limit)?;
     let trailers_allowed = !is_head && !matches!(&reason[..3], b"204" | b"205" | b"304");
     let trailers = if trailers.is_empty() { None } else { Some(encode_trailers(trailers, peer_limit, trailers_allowed)?) };
@@ -569,7 +572,7 @@ fn response_normally_forbidden_fields_are_filtered_defensively() {
         (b"X-Remove".to_vec(), b"bad".to_vec()), (b"Keep-Alive".to_vec(), b"timeout=1".to_vec()),
         (b"Transfer-Encoding".to_vec(), b"chunked".to_vec()), (b"Content-Length".to_vec(), b"999".to_vec()),
         (b"Trailer".to_vec(), b"x".to_vec()), (b"X-OK".to_vec(), b"yes".to_vec())];
-    let fields = response_fields(b"200 OK", raw, 3, None).unwrap();
+    let fields = response_fields(b"200 OK", raw, 3, false, None).unwrap();
     assert_eq!(fields.len(), 3);
     assert_eq!(fields[1].value, b"3");
     assert_eq!(fields[2].name, b"x-ok");
@@ -587,5 +590,19 @@ fn expect_is_rejected_by_metadata_mapping_before_any_body_wait() {
         fields.push(field(b"content-length", b"65536"));
         fields.push(field(b"expect", value));
         assert!(matches!(request(fields, Scheme::Http, BODY_LIMIT), Err(Error::ExpectationFailed)));
+    }
+}
+
+#[test]
+fn response_fields_omit_length_only_when_trailers_delimit_stream() {
+    let ordinary = response_fields(b"200 OK", Vec::new(), 6, false, None).unwrap();
+    assert_eq!(ordinary.len(), 2);
+    assert_eq!(ordinary[1].name, b"content-length");
+    assert_eq!(ordinary[1].value, b"6");
+    for length in [0, 6, 65536] {
+        let trailing = response_fields(b"200 OK", Vec::new(), length, true, None).unwrap();
+        assert_eq!(trailing.len(), 1);
+        assert_eq!(trailing[0].name, b":status");
+        assert_eq!(trailing[0].value, b"200");
     }
 }

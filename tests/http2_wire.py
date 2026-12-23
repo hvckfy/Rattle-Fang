@@ -9,7 +9,9 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 DATA, HEADERS, RST, SETTINGS, PING, GOAWAY, WINDOW, CONT = 0, 1, 3, 4, 6, 7, 8, 9
@@ -130,7 +132,7 @@ def read_string(data, pos):
     return data[pos:pos + length], pos + length
 
 
-def response_status(block, table_zero=False):
+def response_status(block, table_zero=False, expect_no_length=False):
     # RFC 7541 literal/static-name decoding independent of the Fang encoder.
     pos, status = 0, None
     if table_zero:
@@ -139,6 +141,8 @@ def response_status(block, table_zero=False):
         first = block[pos]
         if first & 0x80:
             index, pos = read_int(block, pos, 7)
+            if expect_no_length:
+                assert index != CONTENT_LENGTH_NAME, "unexpected Content-Length"
             if 8 <= index <= 14:
                 status = (b"200", b"204", b"206", b"304", b"400", b"404", b"500")[index - 8]
         elif first & 0xe0 == 0x20:
@@ -150,7 +154,9 @@ def response_status(block, table_zero=False):
             if index == 0:
                 name, pos = read_string(block, pos)
             else:
-                name = b":status" if index == STATUS_NAME else b"other"
+                name = b":status" if index == STATUS_NAME else b"content-length" if index == CONTENT_LENGTH_NAME else b"other"
+            if expect_no_length:
+                assert name != b"content-length", "unexpected Content-Length"
             value, pos = read_string(block, pos)
             if name == b":status":
                 status = value
@@ -349,12 +355,12 @@ def trailers(port):
         send(sock, HEADERS, END | END_HEADERS, 1, request(b"/trailer"))
         k, f, sid, data = receive(sock)
         assert (k, f, sid) == (HEADERS, END_HEADERS, 1)
-        assert response_status(data, True) == b"200"
+        assert response_status(data, True, expect_no_length=True) == b"200"
         # Stream one cannot send DATA; the zero-DATA error still completes.
         send(sock, HEADERS, END | END_HEADERS, 3, request(b"/empty-trailer"))
         k, f, sid, data = receive(sock)
         assert (k, f, sid) == (HEADERS, END_HEADERS, 3)
-        assert response_status(data, True) == b"200"
+        assert response_status(data, True, expect_no_length=True) == b"200"
         k, f, sid, data = receive(sock)
         assert (k, f, sid) == (HEADERS, END | END_HEADERS, 3)
         assert trailer_fields(data) == [(b"grpc-status", b"7")]
@@ -405,8 +411,21 @@ def curl_probe(port):
                              "--max-time", "5", "--write-out", "|%{http_version}",
                              f"http://127.0.0.1:{port}/health"], check=True, capture_output=True)
     assert result.stdout in (b"ok|2", b"ok|2.0")
-    trailer_result = subprocess.run(["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error", "--include", "--max-time", "5", f"http://127.0.0.1:{port}/trailer"], check=True, capture_output=True)
-    assert b"HTTP/2 200" in trailer_result.stdout and b"answer" in trailer_result.stdout and b"x-result: ok" in trailer_result.stdout
+    # Capture the actual libcurl header callback separately from the body.
+    # Trailer-bearing H2 responses end at trailing HEADERS, not a byte count.
+    with tempfile.TemporaryDirectory(prefix="fang-h2-curl-") as directory:
+        headers = Path(directory) / "headers"
+        trailer_result = subprocess.run(
+            ["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error",
+             "--dump-header", str(headers), "--max-time", "5", "--write-out", "|%{http_version}|%{http_code}",
+             f"http://127.0.0.1:{port}/trailer"], check=True, capture_output=True)
+        wire_headers = headers.read_bytes()
+        assert trailer_result.stdout in (b"answer|2|200", b"answer|2.0|200"), trailer_result.stdout
+        initial, separator, terminal = wire_headers.partition(b"\r\n\r\n")
+        assert separator and initial.startswith(b"HTTP/2 200"), wire_headers
+        assert b"x-result:" not in initial.lower() and b"content-length:" not in initial.lower(), wire_headers
+        assert terminal.splitlines() == [b"x-result: ok"], wire_headers
+        print("curl trailer: actual HTTP/2 200, exact body and terminal x-result", flush=True)
     return "verified HTTP/2 and response trailers"
 
 
