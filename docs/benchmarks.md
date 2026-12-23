@@ -202,6 +202,8 @@ In the comparisons above, each client starts a request as soon as it has the las
 - With 256 and 1,024 clients, P99 after the change is lower in 33 of 36 cells. The three others vary widely between samples.
 - At 95%, the median P99 is 1.8 to 27.3 ms after the change and 7.9 to 183.0 ms before it.
 
+With keep-alive, all clients of these runs reconnect at the same moment, which [raises P99](#effect-on-the-measured-tail) for both versions.
+
 #### Changes that did not help
 
 Each was compared on three runners and none is in Fang. Runs: [waits](https://github.com/hvckfy/Rattle-Fang/actions/runs/51062583132), [extra CPU time](https://github.com/hvckfy/Rattle-Fang/actions/runs/51069219762), [the others](https://github.com/hvckfy/Rattle-Fang/actions/runs/51128963542). The changes are relative to the server without them.
@@ -213,6 +215,8 @@ Each was compared on three runners and none is in Fang. Runs: [waits](https://gi
 - **10, 20 or 40 µs of extra CPU time per request:** P99 rises, so lower throughput alone does not explain the earlier P99.
 
 ### Keep-alive with separate CPUs
+
+The fixed-rate runs in this section use an earlier load generator, in which all clients reconnect at the same moment. This [dominates their P99 values](#effect-on-the-measured-tail), so do not compare them with the [fixed-rate matrix](#fixed-rate-matrix).
 
 These runs use the split of two CPUs each for server and client, shared CPUs, and a fixed rate of 80% of the throughput that the slowest server reaches in the split. Each has four hosted runners and six paired repetitions, so 24 pairs per cell. No request failed.
 
@@ -266,7 +270,7 @@ With 64 clients, Axum has the lowest PSS. The Fang row is the base `c5c7d62`. Th
 **Where the slowest requests wait.** [Run 51212970238](https://github.com/hvckfy/Rattle-Fang/actions/runs/51212970238) compares the same Fang revisions with Axum on three Xeon runners and one EPYC runner, with 16 pairs per cell. It measures two different tails in the split at 80% rate:
 
 - **Slowest 1% of the sampled exchanges:** kernel probes follow one request in 16. The time from the arrival at the server socket (`sock_def_readable`) to the first receive (`tcp_recvmsg`) is 0.03 to 0.05 ms in Fang and 0.06 to 0.40 ms in Axum. The time from the arrival of the response at the client socket to the receive of the client dominates, with 1.1 to 11.6 ms for both.
-- **Slowest 1% against the schedule:** in separate samples without probes, 87% to 92% of this latency is the delay before the client sends the request.
+- **Slowest 1% against the schedule:** in separate samples without probes, 87% to 92% of this latency is the delay before the client sends the request. This delay is mostly not a slow client: in a [later run](#effect-on-the-measured-tail) with the same schedule, a median of 81% of the latency passes while the client still waits for its previous response, 3% in the connect, and 4% in late sends of the client itself.
 
 In the samples without probes, the P99 of Axum differs from Fang by -21% (-29 to 0) with 64 clients, +8% (-4 to +30) with 256 and -6% (-15 to -1) with 1,024. The difference with 256 clients has the opposite sign in the earlier runs.
 
@@ -277,7 +281,64 @@ These results have limits:
 - **Saturated client:** on the EPYC runner, the client does not always reach the 80% rate with 1,024 clients.
 - **Combined stage:** the time before the first receive includes the watcher, the wake-up, the claim of the slot and the wait for a CPU.
 
-[Issue #370](https://github.com/hvckfy/Rattle-Fang/issues/370) has the full results and stays open. [Issue #396](https://github.com/hvckfy/Rattle-Fang/issues/396) tracks the load generator.
+[Issue #370](https://github.com/hvckfy/Rattle-Fang/issues/370) has the full results and stays open. [Issue #396](https://github.com/hvckfy/Rattle-Fang/issues/396) replaced the schedule of the load generator.
+
+### Fixed-rate matrix
+
+Select `matrix=rate` to compare the tail latency of Fang, Gin, Axum and Keratine at the same request rate:
+
+```sh
+gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch> -f matrix=rate
+```
+
+It sends `GET /json` over keep-alive connections with up to 64 requests each, from 64, 256 and 1,024 clients. In the `shared` placement, server and client use all four CPUs. In the `split` placement, each has two. Three unpaced samples per server measure the capacity of each cell. The rates are 50%, 65% and 80% of the median capacity of the slowest server, so all servers get the same rate. Four repetitions with 131,072 requests per sample alternate the server order. `rate-results.json` holds the data.
+
+**The schedule.** With `-rate`, the [client](../benchmarks/client/main.go) gives each request a fixed start time and counts latency from that time. A late response therefore also delays the next request of that client, and the result includes this delay. The clients do not reconnect at the same moment, and each opens its first connection before the schedule starts. The client records four parts of the latency: the wait for its previous response, its own late send, the connect, and the exchange.
+
+**Client-limited cells.** The summary marks a sample when the load generator can determine its result. Do not read such a cell as a difference between servers:
+
+- `client-cpu`: the client uses at least 90% of the CPU time of its CPUs.
+- `late-sends`: the late sends of the client make up at least 50% of the latency of the slowest 1%.
+
+A sample below 99% of the offered rate counts as missed.
+
+#### Fixed-rate results
+
+Runs [51308689938](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308689938) (AMD EPYC 7763) and [51308696875](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308696875) (Intel Xeon 8573C) measure Fang `71ca286`. All 576 samples passed without a failed request and reached the offered rate. The table shows the 80% rate. Each value is the median P99 of four samples in ms, for the EPYC and then the Xeon runner:
+
+| Placement | Clients | Requests per second | Fang | Axum | Gin | Keratine |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | 64 | 52,192 / 83,450 | 0.35 / 0.47 | 0.57 / 0.59 | 2.12 / 1.69 | 0.54 / 0.84 |
+| Shared | 256 | 56,654 / 88,466 | 0.53 / 0.69* | 0.85 / 0.70 | 3.93 / 3.29 | 1.17 / 1.38 |
+| Shared | 1,024 | 56,576 / 93,301 | 1.37 / 1.28 | 2.62 / 1.81 | 10.21 / 7.61 | 4.08 / 2.88 |
+| Split | 64 | 56,830 / 91,048 | 0.60 / 0.98 | 0.48 / 0.80 | 1.87 / 1.70 | 13.49 / 8.53 |
+| Split | 256 | 56,009 / 86,065 | 0.74 / 1.00 | 0.68 / 0.85 | 2.97 / 2.50 | 6.11 / 3.31 |
+| Split | 1,024 | 52,332 / 80,071 | 3.05 / 2.33 | 2.53 / 1.95 | 8.52 / 4.97 | 6.50 / 3.41 |
+
+\* All four samples are client-limited (`late-sends`).
+
+- **Shared CPUs:** the median P99 of Fang is lower than that of Axum and Gin in all nine cells of both runs.
+- **Split, 80% rate:** the median P99 of Axum is 8% to 19% lower than that of Fang in the paired samples. With four pairs per cell, the ranges are wide. At 50% and 65%, neither server is lower in all cells.
+- **Client limits:** the client is the limit mostly at low rates, where P99 is below 1 ms. Fang has marked samples in 13 of 36 cells, and only one of these is at the 80% rate.
+
+These are two runs on two shared runners. They do not establish a general ranking.
+
+#### Effect on the measured tail
+
+[Run 51308382881](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308382881) compares this client with the earlier fixed-rate client of the diagnostic branches on four runners (one Xeon 8573C, two Xeon 6975P-C, one EPYC 7763), with 16 pairs per cell and server. In the earlier client, all clients reconnect at the same moment after every 64 requests. All 2,304 samples reached the rate without a failed request. P99 for Fang at 80% rate, as medians with the quartiles of the paired changes:
+
+| Placement | Clients | Earlier client, ms | This client, ms | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Shared | 64 | 1.96 | 0.88 | -55% (-63 to -49) |
+| Shared | 256 | 10.78 | 1.42 | -84% (-90 to -80) |
+| Shared | 1,024 | 43.15 | 2.85 | -93% (-95 to -92) |
+| Split | 64 | 3.54 | 1.93 | -40% (-57 to -32) |
+| Split | 256 | 19.41 | 2.79 | -85% (-87 to -78) |
+| Split | 1,024 | 58.62 | 6.82 | -90% (-91 to -85) |
+
+- **Cause:** most of the earlier tail came from the simultaneous reconnects, not from the servers. Axum changes by similar amounts.
+- **Single steps:** opening the first connection early lowers P99 mainly with 256 and 1,024 clients. Spreading the reconnects lowers it further in every cell, by 34% to 88%. Less frequent garbage collection in the client (`GOGC=400`) lowers it further mainly with 1,024 clients.
+- **Cost:** the client does not need less CPU time per request. The change is 0.7% at the median and at most +4.5% in a cell. Its median peak memory with 1,024 clients rises from 74 to 120 MiB.
 
 ### Axum
 
@@ -478,7 +539,7 @@ For an actual Fang-only latency comparison crossing the original HTTP/2 listener
 - [Fang](../benchmarks/fang_server.rt), [Gin](../benchmarks/gin/main.go), [Axum](../benchmarks/axum/src/main.rs) and the [pinned Keratine fixture](../benchmarks/keratine/MODULE.bazel) register the two endpoints below with no middleware or access logging. Each request is bodyless HTTP/1.1 and expects `200`, without compression or TLS.
 - All bind an OS-assigned port on `127.0.0.1`. Fang and Gin use five-second idle/read/write timeout settings, but their timeout accounting, framing, kernel socket options, and admission are not identical. Fang uses the public `App` to compile the router, plus `Server::run_concurrent` with 64 workers, 1,088 connection slots (the workers plus a `queue_capacity` of 1024) and a 100-request keep-alive cap. This is **not** the serial README example. Gin uses `gin.New` in release mode with Go `net/http` connection scheduling, not a 64-worker emulation. A Fang connection holds a worker only from the first byte of a request to the end of its response.
 - Axum uses `axum::serve` with its default features and the default multi-threaded Tokio runtime, which starts one worker thread per CPU. `axum::serve` has no timeout or connection limit settings, so this server enforces none and does less work per request than the other two. It listens with a backlog of 4,096, like Fang and Gin, instead of the 1,024 that Tokio requests by default. The ordinary Keratine fixture uses the same effective backlog via the explicitly documented benchmark-only listener patch. Gin and Axum add a `Date` header to each response. Fang does not.
-- The [request generator](../benchmarks/client/main.go) runs a fixed number of sequential clients with one socket each and no pipelining, retries, or redirects. New-TCP opens one connection per request and sends `Connection: close`. Keep-alive sends up to 16 sequential requests on each socket and sends `Connection: close` on the last one. Smaller final batches are allowed: at 1024 clients the measured batch is four requests. All servers get the same request sequence and reconnect pattern for a given case.
+- The [request generator](../benchmarks/client/main.go) runs a fixed number of sequential clients with one socket each and no pipelining, retries, or redirects. New-TCP opens one connection per request and sends `Connection: close`. Keep-alive sends up to 16 sequential requests on each socket and sends `Connection: close` on the last one. Smaller final batches are allowed: at 1024 clients the measured batch is four requests. All servers get the same request sequence and reconnect pattern for a given case. The [fixed-rate matrix](#fixed-rate-matrix) uses its own schedule.
 - Each sample starts a fresh process, waits for its bound port, checks one readiness request, then warms up with at least 1024 total requests and four per client. The measured phase uses 4096 requests split equally among the clients. The harness verifies the HTTP version, status, content type, length, body, expected connection policy, and request/connection counts. Closing the control pipe requests clean shutdown; a timeout or nonzero exit fails the sample.
 - Builds and client tests finish before sampling. The [runner script](../benchmarks/run.py) runs the servers sequentially with the same inherited CPU affinity and orders each ordinary case Fang, Gin, Axum, Keratine, then reverses that order. Server and load generator share the runner. CPU quota, hardware, neighboring workload, and process history can vary across workflow runs. The benchmark has no performance threshold.
 
