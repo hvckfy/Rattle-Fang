@@ -111,6 +111,8 @@ def verified_review(client, env, *, fetch):
     api.require(env["GITHUB_REPOSITORY"].lower() == api.REPO.lower() and
                 env["GITHUB_REF"] == "refs/heads/" + api.BRANCH, "not default branch")
     base = api.sha(env["GITHUB_SHA"])
+    api.require(env["GITHUB_WORKFLOW_REF"] == api.REPO + "/" + WORKFLOW + "@refs/heads/" + api.BRANCH
+                and api.sha(env["GITHUB_WORKFLOW_SHA"]) == base, "unexpected workflow identity")
     api.require(api.git(REPO, "rev-parse", "HEAD") == base, "default checkout changed")
     api.require(api.git(REPO, "remote", "get-url", "origin") in
                 ("https://github.com/" + api.REPO, "https://github.com/" + api.REPO + ".git"),

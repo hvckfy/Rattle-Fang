@@ -18,6 +18,17 @@ def git(repo, *args):
 
 
 class ScopeTests(unittest.TestCase):
+    def test_workflow_identity_matched_before_network_or_git(self):
+        env = {"GITHUB_REPOSITORY": "hvckfy/Rattle-Fang", "GITHUB_REF": "refs/heads/master",
+               "GITHUB_SHA": "a" * 40, "GITHUB_WORKFLOW_SHA": "b" * 40,
+               "GITHUB_WORKFLOW_REF": "hvckfy/Rattle-Fang/" + review.WORKFLOW + "@refs/heads/master"}
+        with self.assertRaisesRegex(ValueError, "workflow identity"):
+            review.verified_review(None, env, fetch=False)
+        env["GITHUB_WORKFLOW_SHA"] = env["GITHUB_SHA"]
+        env["GITHUB_WORKFLOW_REF"] = "hvckfy/Rattle-Fang/" + review.WORKFLOW + "@refs/heads/other"
+        with self.assertRaisesRegex(ValueError, "workflow identity"):
+            review.verified_review(None, env, fetch=False)
+
     def test_docs_only_skips_native_but_workflow_or_config_is_full(self):
         self.assertFalse(review.scope(["README.md"])["needs_native"])
         for path in (review.CONFIG, review.WORKFLOW, "tools/rattle-lint/src/lib.rt"):
