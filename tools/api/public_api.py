@@ -247,10 +247,10 @@ def split_top(values, separator=","):
     return parts
 
 
-def angle_end(values, start):
+def angle_end(values, start, parsed=None):
     if start >= len(values) or values[start] != "<":
         return start
-    t = Tokens(values)
+    t = parsed if parsed is not None else Tokens(values)
     depth, i = 0, start
     while i < len(values):
         token = values[i]
@@ -367,6 +367,11 @@ def label_indices(values, variant=False):
             start = angle_end(values, start + 1)
         if t.get(start) == "(":
             labels(start + 1, t.close[start])
+    # Clause names are labels, not references to same-named local types.
+    _, first = visibility(t, 0)
+    kind, kw, _ = header_kind(t, first)
+    if kind == "fn" and t.get(kw + 1) and IDENT.fullmatch(t.get(kw + 1)):
+        function_boundary(t, kw + 1, header_only=True, labels=result)
     if variant:
         _, start = attrs(t, 0)
         if t.get(start + 1) == "{":
@@ -511,9 +516,54 @@ class Module:
     children: dict = field(default_factory=dict)
 
 
+def function_boundary(t, name_index, *, header_only=False, labels=None):
+    """Walk the function tail only; contract blocks belong to the declaration."""
+    params = angle_end(t.values, name_index + 1, t)
+    if t.get(params) != "(":
+        fail("function declaration has no parameter list")
+    i = t.close[params] + 1
+    if t.get(i) not in CLAUSES | {"->", "where", "{", ";", None}:
+        fail("unsupported function signature tail")
+    saw_contract = False
+    while i < len(t.values):
+        token = t.get(i)
+        if token in CLAUSES:
+            # Result types and where bounds may contain identifiers. Only a
+            # top-level clause following a complete signature starts a contract.
+            if t.get(i - 1) in ("->", "::", "where", ":", "+", "="):
+                fail("ambiguous clause in function signature")
+            opening = i + 1
+            if token in ("requires", "ensures") and t.get(opening) != "{":
+                ident(t.get(opening))
+                if labels is not None:
+                    labels.add(opening)
+                opening += 1
+            if t.get(opening) != "{" or t.close[opening] == opening + 1:
+                fail("unsupported or empty function contract")
+            i = t.close[opening] + 1
+            saw_contract = True
+            continue
+        if token == "{":
+            return i, t.close[i] + 1, True
+        if token == ";":
+            return i, i + 1, False
+        if saw_contract:
+            fail("expected another contract or function body")
+        if token in ("(", "["):
+            i = t.close[i] + 1
+        elif token == "<":
+            i = angle_end(t.values, i, t)
+        else:
+            i += 1
+    if header_only:
+        return i, i, False
+    fail("unterminated function declaration")
+
+
 def item_end(t, i, kind):
     """Find declaration boundary, not a body's internal syntax."""
-    start = i
+    if kind == "fn":
+        return function_boundary(t, i)
     while i < len(t.values):
         token = t.get(i)
         if token in ("(", "["):
@@ -521,11 +571,6 @@ def item_end(t, i, kind):
             continue
         if token == "{":
             if kind in ("const", "static", "type", "use"):
-                i = t.close[i] + 1
-                continue
-            # Rattle's own contract clauses precede the executable function
-            # body. Preserve their complete normalized source tokens.
-            if kind == "fn" and i > start and t.get(i - 1) in CLAUSES:
                 i = t.close[i] + 1
                 continue
             return i, t.close[i] + 1, True
@@ -610,7 +655,7 @@ def associated(values, trait=False, trait_impl=False):
         if kind not in ("fn", "const", "type"):
             fail("unsupported associated declaration: " + str(kind))
         name = ident(t.get(kw + 1))
-        boundary, end, body = item_end(t, kw + 2, kind)
+        boundary, end, body = item_end(t, kw + 1 if kind == "fn" else kw + 2, kind)
         if kind == "fn":
             validate_function(t, kw + 1, boundary)
         if kind == "fn" and not body and not trait:

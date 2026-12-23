@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+
+// Declaration headers only. Never infer the effective module dialect, prove a
+// contract, or scan a proof/body's contents for would-be Fang declarations.
+use crate::{lexer::{Failure, Kind, Token}, naming::{self,Scan}, Rule};
+
+fn text<'a>(src:&'a [u8],tokens:&[Token],i:usize)->&'a [u8]{
+    match tokens.get(i){Some(v)=>v.text(src),None=>b""}
+}
+fn name(tokens:&[Token],i:usize)->bool{
+    matches!(tokens.get(i),Some(v) if v.kind==Kind::Name)
+}
+fn unsupported(tokens:&[Token],i:usize)->Failure{
+    let at=match tokens.get(i){Some(v)=>v.start,None=>tokens.last().map(|v|v.end).unwrap_or(0)};
+    Failure{at,limit:false}
+}
+fn literal_marker(src:&[u8],tokens:&[Token],i:usize,dialect:&[u8])->bool{
+    text(src,tokens,i)==b"#"&&text(src,tokens,i+1)==b"!"&&text(src,tokens,i+2)==b"["
+        &&text(src,tokens,i+3)==b"dialect"&&text(src,tokens,i+4)==b"("
+        &&text(src,tokens,i+5)==dialect&&text(src,tokens,i+6)==b")"&&text(src,tokens,i+7)==b"]"
+}
+// Leave explicit Rust and malformed/other dialect headers to the original
+// Rust scanner, which rejects unknown/misplaced attributes. Absent markers
+// select only common surface forms, never Rust-dialect semantics.
+pub(crate) fn candidate(src:&[u8],tokens:&[Token])->bool{
+    let mut i=0;
+    while text(src,tokens,i)==b"#"{
+        let bracket=if text(src,tokens,i+1)==b"!"{i+2}else{i+1};
+        if text(src,tokens,bracket)!=b"["{return false;}
+        if text(src,tokens,bracket+1)==b"dialect"{
+            return i==0&&literal_marker(src,tokens,i,b"Rattle");
+        }
+        i=tokens[bracket].mate+1;
+    }
+    true
+}
+fn path_end(src:&[u8],tokens:&[Token],mut i:usize)->Result<usize,Failure>{
+    if !name(tokens,i){return Err(unsupported(tokens,i));}
+    i+=1;
+    while text(src,tokens,i)==b":"&&text(src,tokens,i+1)==b":"{
+        if !name(tokens,i+2){return Err(unsupported(tokens,i+2));}
+        i+=3;
+    }
+    Ok(i)
+}
+// Small explicitly understood result type grammar: (), a path, or a path
+// with one simple path argument. Other type forms remain unsupported.
+fn result_end(src:&[u8],tokens:&[Token],i:usize)->Result<usize,Failure>{
+    if text(src,tokens,i)==b"("&&text(src,tokens,i+1)==b")"{return Ok(i+2);}
+    let mut j=path_end(src,tokens,i)?;
+    if text(src,tokens,j)==b"<"{
+        j=path_end(src,tokens,j+1)?;
+        if text(src,tokens,j)!=b">"{return Err(unsupported(tokens,j));}
+        j+=1;
+    }
+    Ok(j)
+}
+pub(crate) fn scan(src:&[u8],tokens:&[Token])->Result<(Scan,usize),Failure>{
+    let mut scan=Scan{findings:Vec::new(),examined:0,skipped:0};
+    let mut opaque=0usize;
+    let mut i=0;
+    if literal_marker(src,tokens,i,b"Rattle"){opaque+=1;i+=8;}
+    while i<tokens.len(){
+        // Only simple path imports. No include, macro, conditional attribute,
+        // reexport, foreign ABI or nested-module traversal.
+        if text(src,tokens,i)==b"use"{
+            i=path_end(src,tokens,i+1)?;
+            if text(src,tokens,i)!=b";"{return Err(unsupported(tokens,i));}
+            i+=1;continue;
+        }
+        while text(src,tokens,i)==b"#"{
+            let attr=text(src,tokens,i+2);
+            if text(src,tokens,i+1)!=b"["||text(src,tokens,i+3)!=b"]"
+                ||!(attr==b"total"||attr==b"partial"||attr==b"never_panics"){
+                return Err(unsupported(tokens,i));
+            }
+            opaque+=1;i+=4;
+        }
+        if text(src,tokens,i)==b"pub"{
+            i+=1;
+            if text(src,tokens,i)==b"("{
+                let vis=text(src,tokens,i+1);
+                if text(src,tokens,i+2)!=b")"||!(vis==b"super"||vis==b"crate"||vis==b"self"){
+                    return Err(unsupported(tokens,i));
+                }
+                i+=3;
+            }
+        }
+        if text(src,tokens,i)!=b"fn"||!name(tokens,i+1)||text(src,tokens,i+2)!=b"("{
+            return Err(unsupported(tokens,i));
+        }
+        let ident=tokens[i+1];let params=i+2;
+        opaque+=1;i=tokens[params].mate+1;
+        if text(src,tokens,i)==b"-"&&text(src,tokens,i+1)==b">"{
+            i=result_end(src,tokens,i+2)?;
+        }
+        while text(src,tokens,i)==b"requires"||text(src,tokens,i)==b"ensures"{
+            i+=1;
+            if name(tokens,i){
+                let label=text(src,tokens,i);
+                if label==b"requires"||label==b"ensures"{return Err(unsupported(tokens,i));}
+                i+=1;
+            }
+            if text(src,tokens,i)!=b"{"||tokens[i].mate==i+1{return Err(unsupported(tokens,i));}
+            opaque+=1;i=tokens[i].mate+1;
+        }
+        if text(src,tokens,i)!=b"{"{return Err(unsupported(tokens,i));}
+        naming::add(&mut scan,src,ident,Rule::Snake).map_err(|at|Failure{at,limit:true})?;
+        opaque+=1;scan.skipped+=1;i=tokens[i].mate+1;
+    }
+    if scan.examined==0{return Err(unsupported(tokens,0));}
+    Ok((scan,opaque))
+}
