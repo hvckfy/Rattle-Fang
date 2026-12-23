@@ -99,42 +99,65 @@ def await_budget(port, expected, observation):
     raise RuntimeError("expected actual budget publication not observed")
 
 
-def check_complete(observed, target):
+def check_observed(observed, target):
     counters = target["counters"]
+    validated = []
+    skipped = []
+
+    def eligible(name):
+        if not counters[name]["complete"]:
+            skipped.append(name)
+            return False
+        validated.append(name)
+        return True
+
     def exact(name, calls, size):
+        if not eligible(name):
+            return False
         row = counters[name]
         if (row["calls"], row["logical_bytes"]) != (calls, size):
             raise RuntimeError("unexpected complete logical operation: " + name)
+        return True
+
+    # Even on an otherwise incomplete attempt, every independently complete
+    # row must pass its fixture expectation; contention is never a reason to
+    # suppress a fatal validation mismatch in another counter.
     probes = observed["probes"]
     exact("budget_acquire", 6, TOTAL)
-    exact("budget_refuse", 1, REUSE)
-    refused = counters["budget_refuse"]
-    if refused["before_bytes_sum"] != 0 or refused["after_bytes_sum"] != 0:
-        raise RuntimeError("refusal did not observe exhausted budget")
+    if exact("budget_refuse", 1, REUSE):
+        refused = counters["budget_refuse"]
+        if refused["before_bytes_sum"] != 0 or refused["after_bytes_sum"] != 0:
+            raise RuntimeError("refusal did not observe exhausted budget")
     exact("budget_release", 5 + probes, TOTAL)
     exact("budget_noop", probes, 0)
     for name in ("unbudgeted_noop", "unbudgeted_grow", "unbudgeted_drop"):
         exact(name, 0, 0)
     exact("body_initial_resize", 4 + probes, 2 * 65536 + 2 * REUSE)
-    exact("body_grow_resize", 1, FIXED - 65536)
-    growth = counters["body_grow_resize"]
-    if growth["before_bytes_sum"] != 65536 or growth["after_bytes_sum"] != FIXED:
-        raise RuntimeError("incorrect actual fixed-body resize lengths")
-    exact("chunk_growth", CHUNK, CHUNK)
-    chunk = counters["chunk_growth"]
-    if chunk["before_bytes_sum"] != CHUNK * (CHUNK - 1) // 2 or chunk["after_bytes_sum"] != CHUNK * (CHUNK + 1) // 2:
-        raise RuntimeError("incorrect actual chunk vector lengths")
-    copied = counters["body_buffer_copy"]
-    # May legitimately be zero if TCP splits the header and body, but is
-    # bounded by the actual 1KiB native input buffer for each of three bodies.
-    if copied["calls"] != probes + 3 or not 0 <= copied["logical_bytes"] <= 3 * 1024:
-        raise RuntimeError("unexpected buffered-copy observation")
+    if exact("body_grow_resize", 1, FIXED - 65536):
+        growth = counters["body_grow_resize"]
+        if growth["before_bytes_sum"] != 65536 or growth["after_bytes_sum"] != FIXED:
+            raise RuntimeError("incorrect actual fixed-body resize lengths")
+    if exact("chunk_growth", CHUNK, CHUNK):
+        chunk = counters["chunk_growth"]
+        if chunk["before_bytes_sum"] != CHUNK * (CHUNK - 1) // 2 or chunk["after_bytes_sum"] != CHUNK * (CHUNK + 1) // 2:
+            raise RuntimeError("incorrect actual chunk vector lengths")
+    if eligible("body_buffer_copy"):
+        copied = counters["body_buffer_copy"]
+        # May legitimately be zero if TCP splits the header and body, but is
+        # bounded by the actual 1KiB native input buffer for each of three bodies.
+        if copied["calls"] != probes + 3 or not 0 <= copied["logical_bytes"] <= 3 * 1024:
+            raise RuntimeError("unexpected buffered-copy observation")
     exact("serialized_output", 4 + probes, observed["wire_bytes"])
     exact("serialized_body_copy", 4 + probes, observed["response_body_bytes"])
-    return {"status": "verified_complete_single_budget",
-            "acquired_bytes": TOTAL, "released_bytes": TOTAL,
-            "refused_offered_bytes": REUSE, "verified_wire_bytes": observed["wire_bytes"],
-            "verified_response_body_bytes": observed["response_body_bytes"]}
+    checks = {"validated_complete_counters": validated, "skipped_incomplete_counters": skipped}
+    if target["complete"] != (not skipped):
+        raise RuntimeError("inconsistent logical target completeness")
+    if skipped:
+        return checks, {"status": "unavailable", "reason": "contended logical operation loss; no conservation inferred"}
+    return checks, {"status": "verified_complete_single_budget",
+                    "acquired_bytes": TOTAL, "released_bytes": TOTAL,
+                    "refused_offered_bytes": REUSE, "verified_wire_bytes": observed["wire_bytes"],
+                    "verified_response_body_bytes": observed["response_body_bytes"]}
 
 
 def target_once(binary, placement):
@@ -216,9 +239,45 @@ def target_once(binary, placement):
         raise RuntimeError("logical target counters unavailable")
     if any(row["overflow"] for row in target["counters"].values()):
         raise RuntimeError("logical target counter overflow")
-    reconciliation = (check_complete(observed, target) if target["complete"] else
-                      {"status": "unavailable", "reason": "contended logical operation loss; no conservation inferred"})
-    return {"observed": observed, "logical": target, "reconciliation": reconciliation}
+    checks, reconciliation = check_observed(observed, target)
+    return {"observed": observed, "logical": target, "counter_checks": checks, "reconciliation": reconciliation}
+
+
+def collect_targets(binary, placement, output, revision, toolchain):
+    output.mkdir()
+    report = {"schema_version": 1, "revision": revision, "toolchain": toolchain,
+              "placement": "shared", "cpu_sets": placement,
+              "scope": "targeted single-budget logical lifecycle; not a matched performance sample",
+              "status": "running", "attempts": []}
+
+    def persist(status):
+        report["status"] = status
+        pending = output / "logical-budget.json.tmp"
+        pending.write_text(json.dumps(report, indent=2) + "\n")
+        pending.replace(output / "logical-budget.json")
+
+    # Preserve each bounded attempt independently. A later fatal failure
+    # records only its attempt index/status, without untrusted raw output.
+    persist("running")
+    for index in range(3):
+        try:
+            result = target_once(binary, placement)
+        except Exception:
+            report["failed_attempt"] = {"attempt": index + 1,
+                                        "status": "fatal_protocol_validation_or_collection_failure"}
+            persist("fatal")
+            (output / "logical-budget.md").write_text(
+                "# Logical budget fixture failed\n\nFatal failure; no retry or conservation inferred. See hosted job and preceding JSON attempts.\n")
+            raise
+        report["attempts"].append(result)
+        if result["logical"]["complete"]:
+            persist("verified")
+            return report
+        persist("running")
+    persist("unavailable")
+    (output / "logical-budget.md").write_text(
+        "# Logical budget fixture unavailable\n\nNo complete loss-free attempt; no conservation inferred. See JSON for all observed incomplete attempts.\n")
+    raise RuntimeError("no complete loss-free logical budget fixture")
 
 
 def main():
@@ -228,25 +287,11 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     placement = exercise.placements(sorted(os.sched_getaffinity(0)), "both")["shared"]
-    attempts = []
-    # No protocol/validation/overflow failure is retried. Preserve an explicit
-    # incomplete diagnostic attempt if an isolated counter gate contends;
-    # require one complete deterministic lifecycle before claiming conservation.
-    for _ in range(3):
-        result = target_once(binary, placement)
-        attempts.append(result)
-        if result["logical"]["complete"]:
-            break
-    report = {"schema_version": 1, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-              "toolchain": os.environ.get("RATTLE_COMMIT"), "placement": "shared", "cpu_sets": placement,
-              "scope": "targeted single-budget logical lifecycle; not a matched performance sample",
-              "attempts": attempts}
-    args.output.mkdir()
-    (args.output / "logical-budget.json").write_text(json.dumps(report, indent=2) + "\n")
+    report = collect_targets(binary, placement, args.output,
+                             subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                             os.environ.get("RATTLE_COMMIT"))
+    attempts = report["attempts"]
     result = attempts[-1]
-    if not result["logical"]["complete"]:
-        (args.output / "logical-budget.md").write_text("# Logical budget fixture unavailable\n\nNo complete loss-free attempt; no conservation inferred. See JSON for all observed incomplete attempts.\n")
-        raise RuntimeError("no complete loss-free logical budget fixture")
     observed = result["observed"]
     lines = ["# Native HTTP logical budget and buffer fixture", "",
              "Complete loss-free single-budget fixture, not a physical allocation total or performance sample.", "",

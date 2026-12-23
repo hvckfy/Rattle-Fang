@@ -149,3 +149,20 @@ fn logical_counter_drops_whole_contended_batch_and_publishes_only_recorded_bytes
     assert_eq!(observed.bytes, 3);
     assert!(!observed.overflow);
 }
+
+#[test]
+fn logical_counter_loss_count_wrap_invalidates_the_row_permanently() {
+    let counter = LogicalCounter::new();
+    let mut batch = LogicalTotals::new();
+    batch.add(3, 0, 3, 3);
+    counter.dropped.store(usize::MAX - 1, Ordering::Relaxed);
+    counter.writing.store(true, Ordering::Relaxed);
+    counter.record_batch(batch);
+    assert_eq!(counter.dropped.load(Ordering::Relaxed), 1);
+    assert!(counter.drop_overflow.load(Ordering::Relaxed));
+    assert_eq!(counter.published_bytes.load(Ordering::Acquire), 0);
+    counter.writing.store(false, Ordering::Relaxed);
+    counter.record_batch(batch);
+    assert_eq!(counter.published_bytes.load(Ordering::Acquire), 3);
+    assert!(counter.drop_overflow.load(Ordering::Relaxed));
+}

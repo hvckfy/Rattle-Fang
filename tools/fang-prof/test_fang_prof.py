@@ -1,5 +1,6 @@
 import unittest
 import io
+import json
 import subprocess
 from unittest.mock import patch, Mock
 from pathlib import Path
@@ -9,6 +10,7 @@ import fang_prof as prof
 import prepare_core
 import exercise
 import exercise_ws
+import exercise_logical
 
 
 class ProfileTests(unittest.TestCase):
@@ -22,6 +24,34 @@ class ProfileTests(unittest.TestCase):
         append = prepare_core.LOGICAL_COUNTERS["src/protocol.rt"][1][1]
         self.assertLess(append.index("wire.extend_from_slice(body)"), append.index("LOGICAL_SERIALIZED_BODY_COPY.record"))
         self.assertLess(append.index("LOGICAL_SERIALIZED_BODY_COPY.record"), append.index("LOGICAL_SERIALIZED_OUTPUT.record"))
+
+    def test_logical_target_checks_complete_rows_even_with_other_loss(self):
+        counters = {name: {"complete": False} for name in exercise.LOGICAL_NAMES}
+        counters["budget_release"] = {"complete": True, "calls": 6, "logical_bytes": 1}
+        target = {"complete": False, "counters": counters}
+        observed = {"probes": 1, "wire_bytes": 100, "response_body_bytes": 16}
+        with self.assertRaisesRegex(RuntimeError, "unexpected complete logical operation: budget_release"):
+            exercise_logical.check_observed(observed, target)
+        counters["budget_release"]["logical_bytes"] = exercise_logical.TOTAL
+        checks, reconciliation = exercise_logical.check_observed(observed, target)
+        self.assertEqual(checks["validated_complete_counters"], ["budget_release"])
+        self.assertEqual(len(checks["skipped_incomplete_counters"]), len(exercise.LOGICAL_NAMES) - 1)
+        self.assertEqual(reconciliation["status"], "unavailable")
+
+    def test_logical_target_retains_prior_incomplete_attempt_on_fatal_failure(self):
+        partial = {"logical": {"complete": False}, "reconciliation": {"status": "unavailable"}}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            with patch.object(exercise_logical, "target_once", side_effect=[partial, RuntimeError("private diagnostic")]) as run:
+                with self.assertRaises(RuntimeError):
+                    exercise_logical.collect_targets(Path("fixture"), {}, output, "revision", "toolchain")
+            self.assertEqual(run.call_count, 2)
+            raw = (output / "logical-budget.json").read_text()
+            report = json.loads(raw)
+            self.assertEqual(report["status"], "fatal")
+            self.assertEqual(report["attempts"], [partial])
+            self.assertEqual(report["failed_attempt"]["attempt"], 2)
+            self.assertNotIn("private diagnostic", raw)
 
     def test_logical_counter_schema_loss_and_bounds(self):
         rows = ["LOGICAL_COUNTER budget_acquire 2 5 3 2 0 0"] + [
