@@ -32,7 +32,8 @@ The [proof cache workflow](.github/workflows/proof-cache.yml) checks the pinned 
 1. Confirm the scope, dependencies and acceptance criteria on the claimed issue. Use the roadmap ID or issue number as the task ID.
 2. Create a task branch named `<type>/<task-id>-<description>`. Use `feat`, `fix`, `refactor`, `docs`, `test`, `ci`, `perf`, or `chore` as the type and a short, hyphenated description.
 3. Keep the change coherent and preserve unrelated work. Review affected Markdown and update tests, documentation and roadmap entries in the same PR. Changes to capability, public API, configuration or installation must review the root README; review the docs index, status, design, plan, benchmarks and relevant package README as applicable. Distinguish published release behavior from unreleased default-branch features. Leave unfinished tasks unchecked. If no documentation changes are warranted, explain the concrete reason in the PR rather than making blanket edits.
-4. Review the complete diff against the project standards. Exclude secrets, temporary files, unrelated edits, and generated artifacts.
+4. Update the [guarantee and evidence matrix](docs/GUARANTEES.md) in the same contribution when a production contract, supported subset, verification scope or trusted assumption changes. Name the production helper, exact checked contract or test, SHA, target and hosted run/attempt; distinguish functional proofs, safety/typing checks, finite tests and foreign assumptions. If the proposed property cannot be stated or verified, record the gap instead of claiming a proof. Include independent package/tool scope and proof-specific negative tests where applicable.
+5. Review the complete diff against the project standards. Exclude secrets, temporary files, unrelated edits, and generated artifacts.
 
 ## Submit and merge
 
