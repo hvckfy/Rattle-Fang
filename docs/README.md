@@ -29,7 +29,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
 | [Native protoc plugin](../tools/fang-protoc/README.md) | Optional deterministic proto3 generator and independent consumer fixture; no runtime generator dependency. |
 | [gRPC wire helpers](../packages/fang-grpc/README.md) | Independent native protocol primitives and Protobuf consumer; no unary server or gRPC transport. |
-| [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling and explicit application-stage counters. |
+| [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling, explicit application-stage counters and an isolated bounded HTTP/1 timeline. |
 | [Project standards](../AGENTS.md) | Engineering, review, and CI standards. |
 | [Contributor guide](../CONTRIBUTING.md) | Branch, commit, pull request, and merge workflow. |
 
