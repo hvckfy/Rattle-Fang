@@ -64,3 +64,4 @@ timeout 120 bash -c 'until timeout 1 bash -c "</dev/tcp/127.0.0.1/13306" 2>/dev/
 docker exec "$name" "$server" --version | tee "$dir/version.txt"
 grep -F "$VERSION" "$dir/version.txt" >/dev/null
 timeout 90 packages/fang-mysql/bazel-bin/backend_test "$dir/password-client" "$dir/ca.pem" "$dir/wrong.pem" "$VERSION"
+timeout 45 packages/fang-mysql/consumer/bazel-bin/fixture "$dir/password-client" "$dir/ca.pem"

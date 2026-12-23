@@ -128,7 +128,8 @@ pub(crate) fn ssl_request(capabilities: u32) -> Vec<u8> {
 }
 
 pub(crate) fn handshake(capabilities: u32, user: &str, database: &str, scramble: &[u8; 32]) -> Vec<u8> {
-    let mut out = ssl_request(capabilities);
+    let mut out = Vec::with_capacity(32 + user.len() + 1 + 1 + 32 + database.len() + 1 + CACHING_SHA2.len() + 1);
+    out.extend_from_slice(&ssl_request(capabilities));
     out.extend_from_slice(user.as_bytes()); out.push(0);
     out.push(32); out.extend_from_slice(scramble);
     out.extend_from_slice(database.as_bytes()); out.push(0);

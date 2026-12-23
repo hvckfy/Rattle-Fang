@@ -7,6 +7,11 @@ on:
       - 'packages/fang-tls-openssl/**'
       - '.github/workflows/fang-mysql.yml'
       - '.bazelversion'
+      - 'src/**'
+      - 'specs/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
   push:
     branches: [master]
     paths:
@@ -14,6 +19,11 @@ on:
       - 'packages/fang-tls-openssl/**'
       - '.github/workflows/fang-mysql.yml'
       - '.bazelversion'
+      - 'src/**'
+      - 'specs/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
   workflow_dispatch:
 
 permissions:
@@ -74,6 +84,13 @@ jobs:
           cat bazel-bin/backend_test.verdict.axioms
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false --test_output=errors //:mysql_test
+      - name: Build independent Fang application with same conditional verdict
+        working-directory: packages/fang-mysql/consumer
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fixture
+          test -s bazel-bin/fixture.verdict.axioms
+          cat bazel-bin/fixture.verdict.axioms
       - name: Run the same semantic fixture against the pinned backend
         env:
           BACKEND: ${{ matrix.backend }}

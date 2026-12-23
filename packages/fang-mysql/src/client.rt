@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-const MAX_TIME: Duration = Duration::from_secs(60);
+fn max_time() -> Duration { Duration::from_secs(60) }
 const SET_CHARSET: &[u8] = b"\x03SET NAMES utf8mb4 COLLATE utf8mb4_general_ci";
 
 /// Explicit address and expected certificate identity; never formatted or logged.
@@ -48,7 +48,8 @@ impl Drop for Secret {
 fn scramble(password: &[u8], nonce: &[u8; 20]) -> Result<Secret32, Error> {
     let a = Secret32(sha256(password).map_err(|_| Error::Authentication)?);
     let b = Secret32(sha256(&a.0).map_err(|_| Error::Authentication)?);
-    let mut challenge = Secret(b.0.to_vec());
+    let mut challenge = Secret(Vec::with_capacity(52));
+    challenge.0.extend_from_slice(&b.0);
     challenge.0.extend_from_slice(nonce);
     let c = Secret32(sha256(&challenge.0).map_err(|_| Error::Authentication)?);
     let mut response = Secret32([0; 32]);
@@ -66,7 +67,7 @@ fn io_error(error: io::Error) -> Error {
 pub(crate) struct Deadline { start: Instant, timeout: Duration }
 impl Deadline {
     pub(crate) fn new(timeout: Duration) -> Result<Self, Error> {
-        if timeout == Duration::ZERO || timeout > MAX_TIME { return Err(Error::InvalidInput); }
+        if timeout == Duration::ZERO || timeout > max_time() { return Err(Error::InvalidInput); }
         Ok(Self { start: Instant::try_now().map_err(|_| Error::Io)?, timeout })
     }
     pub(crate) fn remaining(&self) -> Result<Duration, Error> {
@@ -190,7 +191,8 @@ impl Connection {
             match packet.as_slice() {
                 [0x01, 0x03] if !confirmed => confirmed = true,
                 [0x01, 0x04] if !confirmed => {
-                    let mut password = Secret(config.password.to_vec());
+                    let mut password = Secret(Vec::with_capacity(config.password.len() + 1));
+                    password.0.extend_from_slice(&config.password);
                     password.0.push(0);
                     // Only inside the verified TLS stream, never raw TCP.
                     channel.send(&password.0, &deadline)?;

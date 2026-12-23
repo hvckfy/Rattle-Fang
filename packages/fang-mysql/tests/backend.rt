@@ -7,7 +7,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::thread;
 use std::time::Duration;
 
-const WAIT: Duration = Duration::from_secs(8);
+fn wait() -> Duration { Duration::from_secs(8) }
 
 fn config(port: u16, identity: &str, ca: &str, password: &[u8]) -> Result<Config, Error> {
     let address: SocketAddr = format!("127.0.0.1:{}", port).parse().unwrap();
@@ -27,7 +27,7 @@ fn no_tls_greeting(ca: &str, password: &[u8]) -> Result<(), Error> {
     thread::scope(|scope| -> Result<(), Error> {
         let peer = scope.spawn(|| -> Result<(), Error> {
             let (mut stream, _) = listener.accept().map_err(|_| Error::Io)?;
-            stream.set_read_timeout(Some(WAIT)).map_err(|_| Error::Io)?;
+            stream.set_read_timeout(Some(wait())).map_err(|_| Error::Io)?;
             // Valid protocol-41 greeting deliberately does not advertise SSL.
             let mut hello = vec![10];
             hello.extend_from_slice(b"fixture\0");
@@ -47,7 +47,7 @@ fn no_tls_greeting(ca: &str, password: &[u8]) -> Result<(), Error> {
             Ok(())
         });
         let config = Config::new(address, "localhost", ca, "fang", "fang", password)?;
-        let result = Connection::connect(&config, WAIT, WAIT);
+        let result = Connection::connect(&config, wait(), wait());
         assert!(matches!(result, Err(Error::TransportSecurity)));
         peer.join().unwrap()
     })
@@ -64,14 +64,14 @@ fn main() -> Result<(), Error> {
     let password = fs::read(password_path.as_str()).map_err(|_| Error::Io)?;
     let port = 13306;
     no_tls_greeting(&ca, &password)?;
-    assert!(matches!(Connection::connect(&config(port, "wrong.invalid", &ca, &password)?, WAIT, WAIT),
+    assert!(matches!(Connection::connect(&config(port, "wrong.invalid", &ca, &password)?, wait(), wait()),
         Err(Error::TransportSecurity)));
-    assert!(matches!(Connection::connect(&config(port, "localhost", &wrong_ca, &password)?, WAIT, WAIT),
+    assert!(matches!(Connection::connect(&config(port, "localhost", &wrong_ca, &password)?, wait(), wait()),
         Err(Error::TransportSecurity)));
-    assert!(matches!(Connection::connect(&config(port, "localhost", &ca, b"wrong-password")?, WAIT, WAIT),
+    assert!(matches!(Connection::connect(&config(port, "localhost", &ca, b"wrong-password")?, wait(), wait()),
         Err(Error::Server(1045)) | Err(Error::Authentication)));
 
-    let mut conn = Connection::connect(&config(port, "localhost", &ca, &password)?, WAIT, WAIT)?;
+    let mut conn = Connection::connect(&config(port, "localhost", &ca, &password)?, wait(), wait())?;
     let v = rows(conn.execute("SELECT VERSION()", &[])?);
     assert!(matches!(&v[0][0], Value::Text(bytes) if bytes.starts_with(version.as_bytes())));
     let ssl = rows(conn.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'", &[])?);
@@ -94,30 +94,37 @@ fn main() -> Result<(), Error> {
     conn.commit()?;
     assert_eq!(rows(conn.execute("SELECT id FROM items ORDER BY id", &[])?), vec![vec![Value::I64(1)], vec![Value::I64(3)]]);
     let slow = Duration::from_millis(100);
-    let mut short = Connection::connect(&config(port, "localhost", &ca, &password)?, WAIT, slow)?;
+    let mut short = Connection::connect(&config(port, "localhost", &ca, &password)?, wait(), slow)?;
     assert!(matches!(short.execute("SELECT SLEEP(1)", &[]), Err(Error::Timeout)));
     assert!(!short.is_open());
 
-    let pool = Pool::new(config(port, "localhost", &ca, &password)?, 1, WAIT)?;
-    let mut lease = pool.checkout(WAIT)?;
+    let pool = Pool::new(config(port, "localhost", &ca, &password)?, 1, wait())?;
+    let mut lease = pool.checkout(wait())?;
     let before = rows(lease.execute("SELECT CONNECTION_ID()", &[])?);
+    let charset_sql = "SELECT @@character_set_client, @@character_set_connection, @@character_set_results, @@collation_connection";
+    let expected_charset = rows(lease.execute(charset_sql, &[])?);
+    assert_eq!(expected_charset, vec![vec![Value::Text(b"utf8mb4".to_vec()), Value::Text(b"utf8mb4".to_vec()), Value::Text(b"utf8mb4".to_vec()), Value::Text(b"utf8mb4_general_ci".to_vec())]]);
     lease.execute("SET @fang_test=123", &[])?;
     assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    // Deliberately change the test session after all application values have
+    // been exchanged, solely to verify release restores the configured charset.
+    lease.execute("SET NAMES latin1", &[])?;
     lease.release()?;
-    let mut lease = pool.checkout(WAIT)?;
+    let mut lease = pool.checkout(wait())?;
     assert_eq!(rows(lease.execute("SELECT CONNECTION_ID()", &[])?), before);
     assert_eq!(rows(lease.execute("SELECT @fang_test", &[])?), vec![vec![Value::Null]]);
+    assert_eq!(rows(lease.execute(charset_sql, &[])?), expected_charset);
     lease.begin()?;
     lease.execute("INSERT INTO items VALUES (4, 'abandoned', X'01', NULL)", &[])?;
     assert!(matches!(lease.release(), Err(Error::InvalidInput)));
-    let mut lease = pool.checkout(WAIT)?;
+    let mut lease = pool.checkout(wait())?;
     assert_ne!(rows(lease.execute("SELECT CONNECTION_ID()", &[])?), before);
     assert_eq!(rows(lease.execute("SELECT id FROM items ORDER BY id", &[])?),
         vec![vec![Value::I64(1)], vec![Value::I64(3)]]);
     lease.release()?;
     assert!(matches!(conn.execute("INSERT INTO items VALUES (1, 'duplicate', X'00', NULL)", &[]), Err(Error::Server(1062))));
     assert!(!conn.is_open());
-    let mut conn = Connection::connect(&config(port, "localhost", &ca, &password)?, WAIT, WAIT)?;
+    let mut conn = Connection::connect(&config(port, "localhost", &ca, &password)?, wait(), wait())?;
     assert!(matches!(conn.execute("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<257) SELECT n FROM seq", &[]), Err(Error::Limit)));
     assert!(!conn.is_open());
     println!("Verified real MySQL-compatible TLS, bound values, transactions and pool lifecycle");
