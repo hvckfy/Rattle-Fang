@@ -5,6 +5,12 @@ on:
     paths:
       - 'packages/fang-mysql/**'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-mysql.yml'
       - '.bazelversion'
       - 'src/**'
@@ -17,6 +23,12 @@ on:
     paths:
       - 'packages/fang-mysql/**'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-mysql.yml'
       - '.bazelversion'
       - 'src/**'
@@ -35,12 +47,14 @@ concurrency:
 
 jobs:
   backend:
-    name: ${{ matrix.backend }} verified TLS integration
+    name: ${{ matrix.backend }} verified TLS integration (${{ matrix.provider }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
+        backend: ["MySQL", "MariaDB"]
+        provider: [isolated, system]
         include:
           - backend: MySQL
             image: mysql:8.4.13.1@sha256:5f6879400661ce93f2d9080c9855cb8b3e2a65b1a509986abb21e78f44268b00
@@ -78,15 +92,15 @@ jobs:
         working-directory: packages/fang-mysql
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
             --sandbox_default_allow_network=false //:backend_test
           bash ci/check-verdict.sh bazel-bin/backend_test.verdict.axioms
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
             --sandbox_default_allow_network=false --test_output=errors //:mysql_test
       - name: Build independent Fang application with same conditional verdict
         working-directory: packages/fang-mysql/consumer
         run: |
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
             --sandbox_default_allow_network=false //:fixture
           bash ../ci/check-verdict.sh bazel-bin/fixture.verdict.axioms
       - name: Run the same semantic fixture against the pinned backend

@@ -9,6 +9,12 @@ on:
       - 'packages/fang-grpc/**'
       - 'packages/fang-protobuf/**'
       - 'packages/fang-https-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - 'packages/fang-tls-openssl/ci/install-openssl.sh'
       - 'tests/http2_wire.py'
       - 'tests/consumer/http2_fixture.rt'
@@ -22,6 +28,12 @@ on:
     branches: [master]
     paths:
       - 'tools/fang-prof/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/profiler.yml'
   workflow_dispatch:
     inputs:
@@ -126,25 +138,29 @@ jobs:
             --output "$RUNNER_TEMP/fang-prof-output/http2"
       - name: Install reviewed OpenSSL pin for optional TLS profiling
         run: bash packages/fang-tls-openssl/ci/install-openssl.sh
-      - name: Build canonical conditional HTTPS fixture and isolated copy
+      - name: Profile both selected HTTPS providers against matching isolated instrumentation
         run: |
-          cd "$GITHUB_WORKSPACE/packages/fang-https-openssl"
-          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:https_fixture
-          test -s bazel-bin/https_fixture.verdict.axioms
-          cat bazel-bin/https_fixture.verdict.axioms
-          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
-          cd "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl"
-          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:https_fixture
-          test -s bazel-bin/https_fixture.verdict.axioms
-          cmp bazel-bin/https_fixture.verdict.axioms "$GITHUB_WORKSPACE/packages/fang-https-openssl/bazel-bin/https_fixture.verdict.axioms"
-          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
-      - name: Profile matched HTTPS responses and targeted existing TLS cases
-        working-directory: tools/fang-prof
-        run: |
-          python3 -I exercise_tls.py --binary "$GITHUB_WORKSPACE/packages/fang-https-openssl/bazel-bin/https_fixture" \
-            --core-binary "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl/bazel-bin/https_fixture" \
-            --output "$RUNNER_TEMP/fang-prof-output/tls"
+          set -euo pipefail
+          for provider in isolated system; do
+            flag="--@fang_openssl_backend//:mode=$provider"
+            cd "$GITHUB_WORKSPACE/packages/fang-https-openssl"
+            test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" "$flag" --sandbox_default_allow_network=false //:https_fixture
+            test -s bazel-bin/https_fixture.verdict.axioms
+            cat bazel-bin/https_fixture.verdict.axioms
+            bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" "$flag" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
+            cd "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl"
+            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" "$flag" --sandbox_default_allow_network=false //:https_fixture
+            test -s bazel-bin/https_fixture.verdict.axioms
+            cmp bazel-bin/https_fixture.verdict.axioms "$GITHUB_WORKSPACE/packages/fang-https-openssl/bazel-bin/https_fixture.verdict.axioms"
+            bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" "$flag" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
+            cd "$GITHUB_WORKSPACE/tools/fang-prof"
+            output=tls
+            if [[ "$provider" == system ]]; then output=tls-system; fi
+            python3 -I exercise_tls.py --binary "$GITHUB_WORKSPACE/packages/fang-https-openssl/bazel-bin/https_fixture" \
+              --core-binary "$RUNNER_TEMP/fang-prof-core/packages/fang-https-openssl/bazel-bin/https_fixture" \
+              --output "$RUNNER_TEMP/fang-prof-output/$output"
+          done
       - name: Build canonical proof-enabled unary gRPC fixture and isolated copy
         run: |
           cd "$GITHUB_WORKSPACE/packages/fang-grpc/server"

@@ -5,6 +5,12 @@ on:
     paths:
       - 'packages/fang-rabbitmq/**'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-rabbitmq.yml'
       - 'src/**'
       - 'proofs/**'
@@ -16,6 +22,12 @@ on:
     paths:
       - 'packages/fang-rabbitmq/**'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-rabbitmq.yml'
       - 'src/**'
       - 'proofs/**'
@@ -33,6 +45,10 @@ concurrency:
 
 jobs:
   verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -78,7 +94,7 @@ jobs:
       - name: Conditional proof-enabled optional TLS adapter
         working-directory: packages/fang-rabbitmq/tls
         run: |
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_rabbitmq_tls //:backend_tls
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false //:fang_rabbitmq_tls //:backend_tls
           test -s bazel-bin/backend_tls.verdict.axioms
           awk '/^axiom / { sub(/,$/, "", $2); print $2 }' bazel-bin/backend_tls.verdict.axioms > /tmp/fang-rabbitmq-axioms
           LC_ALL=C sort -u /tmp/fang-rabbitmq-axioms > /tmp/fang-rabbitmq-actual
