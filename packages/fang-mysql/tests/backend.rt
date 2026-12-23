@@ -64,18 +64,21 @@ fn main() -> Result<(), Error> {
     let password = fs::read(password_path.as_str()).map_err(|_| Error::Io)?;
     let port = 13306;
     no_tls_greeting(&ca, &password)?;
-    assert!(matches!(Connection::connect(&config(port, "wrong.invalid", &ca, &password)?, wait(), wait()),
-        Err(Error::TransportSecurity)));
-    assert!(matches!(Connection::connect(&config(port, "localhost", &wrong_ca, &password)?, wait(), wait()),
-        Err(Error::TransportSecurity)));
+    let rejected_host = Connection::connect(&config(port, "wrong.invalid", &ca, &password)?, wait(), wait());
+    match rejected_host { Err(error) => assert_eq!(error, Error::TransportSecurity), Ok(_) => panic!("wrong identity accepted") }
+    let rejected_ca = Connection::connect(&config(port, "localhost", &wrong_ca, &password)?, wait(), wait());
+    match rejected_ca { Err(error) => assert_eq!(error, Error::TransportSecurity), Ok(_) => panic!("wrong CA accepted") }
     assert!(matches!(Connection::connect(&config(port, "localhost", &ca, b"wrong-password")?, wait(), wait()),
         Err(Error::Server(1045)) | Err(Error::Authentication)));
 
+    println!("Verified capability refusal and wrong TLS identity/CA/password");
     let mut conn = Connection::connect(&config(port, "localhost", &ca, &password)?, wait(), wait())?;
+    println!("Verified authenticated session");
     let v = rows(conn.execute("SELECT VERSION()", &[])?);
     assert!(matches!(&v[0][0], Value::Text(bytes) if bytes.starts_with(version.as_bytes())));
     let ssl = rows(conn.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'", &[])?);
     assert!(matches!(&ssl[0][1], Value::Text(bytes) if !bytes.is_empty()));
+    println!("Verified server version and TLS cipher");
     conn.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, label VARCHAR(100), payload VARBINARY(32), note VARCHAR(16))", &[])?;
     let label = "snow 雪'; DROP TABLE items; --";
     let p = [Parameter::I64(1), Parameter::Text(label), Parameter::Bytes(b"\x00\xff"), Parameter::Null(Type::Text)];
@@ -84,6 +87,7 @@ fn main() -> Result<(), Error> {
     assert_eq!(read, vec![vec![Value::I64(1), Value::Text(label.as_bytes().to_vec()), Value::Bytes(b"\x00\xff".to_vec()), Value::Null]]);
     assert_eq!(rows(conn.execute("SELECT CAST(? AS UNSIGNED)", &[Parameter::U64(u64::MAX)])?),
         vec![vec![Value::U64(u64::MAX)]]);
+    println!("Verified typed statement values, NULL and unsigned results");
     conn.begin()?;
     assert!(conn.in_transaction());
     conn.execute("INSERT INTO items VALUES (2, 'rollback', X'00', NULL)", &[])?;
@@ -93,11 +97,13 @@ fn main() -> Result<(), Error> {
     conn.execute("INSERT INTO items VALUES (3, 'commit', X'00', NULL)", &[])?;
     conn.commit()?;
     assert_eq!(rows(conn.execute("SELECT id FROM items ORDER BY id", &[])?), vec![vec![Value::I64(1)], vec![Value::I64(3)]]);
+    println!("Verified transaction commit and rollback");
     let slow = Duration::from_millis(100);
     let mut short = Connection::connect(&config(port, "localhost", &ca, &password)?, wait(), slow)?;
     assert!(matches!(short.execute("SELECT SLEEP(1)", &[]), Err(Error::Timeout)));
     assert!(!short.is_open());
 
+    println!("Verified operation deadline and retirement");
     let pool = Pool::new(config(port, "localhost", &ca, &password)?, 1, wait())?;
     let mut lease = pool.checkout(wait())?;
     let before = rows(lease.execute("SELECT CONNECTION_ID()", &[])?);

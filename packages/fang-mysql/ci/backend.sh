@@ -4,7 +4,17 @@ set -euo pipefail
 umask 077
 dir="$RUNNER_TEMP/fang-mysql"
 name=fang-mysql-fixture
-trap 'docker rm -f "$name" >/dev/null 2>&1 || true; sudo rm -rf "$dir"' EXIT
+cleanup() {
+  result=$?
+  if [ "$result" -ne 0 ]; then
+    # Only container state, not logs or environment (which may reveal SQL).
+    docker inspect --format='fixture state={{.State.Status}} exit={{.State.ExitCode}}' "$name" 2>/dev/null || true
+  fi
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  sudo rm -rf "$dir"
+  exit "$result"
+}
+trap cleanup EXIT
 install -d -m 700 "$dir"
 install -d -m 755 "$dir/certs" "$dir/init"
 password=$(openssl rand -hex 32)
@@ -59,9 +69,51 @@ docker run --detach --name "$name" --memory=1g --pids-limit=256 \
   -e "$root_env=/root-password" -e "$db_env=fang" "$IMAGE" \
   --ssl-ca=/certs/ca.pem --ssl-cert=/certs/server.crt --ssl-key=/certs/server.key \
   --require-secure-transport=ON "${extra[@]}"
-# The initialization daemon does not listen on TCP; wait for its replacement.
-timeout 120 bash -c 'until timeout 1 bash -c "</dev/tcp/127.0.0.1/13306" 2>/dev/null; do sleep 1; done'
 docker exec "$name" "$server" --version | tee "$dir/version.txt"
 grep -F "$VERSION" "$dir/version.txt" >/dev/null
+# A published TCP port can be reached through Docker before the server
+# finishes initialization. Wait for a complete protocol-v10 greeting, not
+# just successful connect(). No credentials are sent by this readiness peer.
+timeout 125 python3 -I - <<'PY'
+import socket
+import time
+
+def exact(peer, count):
+    data = b""
+    while len(data) < count:
+        part = peer.recv(count - len(data))
+        if not part:
+            raise OSError("early greeting EOF")
+        data += part
+    return data
+
+deadline = time.monotonic() + 120
+while time.monotonic() < deadline:
+    try:
+        with socket.create_connection(("127.0.0.1", 13306), timeout=1) as peer:
+            peer.settimeout(1)
+            header = exact(peer, 4)
+            count = int.from_bytes(header[:3], "little")
+            if header[3] != 0 or not 40 <= count <= 1024:
+                raise OSError("invalid readiness greeting length")
+            body = exact(peer, count)
+            if body[0] != 10:
+                raise OSError("not the ready protocol-v10 daemon")
+            # Structural fields are useful on incompatibility, but never
+            # print nonce, auth exchange, arbitrary strings or credentials.
+            offset = body.index(0, 1) + 1 + 4 + 8 + 1
+            floor = int.from_bytes(body[offset:offset+2], "little")
+            upper = int.from_bytes(body[offset+5:offset+7], "little")
+            auth_len = body[offset+7]
+            plugin = body[offset+18+max(13, auth_len-8):].rstrip(b"\0")
+            kind = ("native" if plugin == b"mysql_native_password" else
+                    "caching_sha2" if plugin == b"caching_sha2_password" else "other")
+            print(f"ready protocol-v10: bytes={count} caps={upper:04x}{floor:04x} auth_len={auth_len} plugin_class={kind}")
+            break
+    except (OSError, ValueError, IndexError):
+        time.sleep(0.5)
+else:
+    raise SystemExit("fixture did not produce a bounded ready greeting")
+PY
 timeout 90 packages/fang-mysql/bazel-bin/backend_test "$dir/password-client" "$dir/ca.pem" "$dir/wrong.pem" "$VERSION"
 timeout 45 packages/fang-mysql/consumer/bazel-bin/fixture "$dir/password-client" "$dir/ca.pem"

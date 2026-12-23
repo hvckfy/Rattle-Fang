@@ -44,7 +44,7 @@ jobs:
         include:
           - backend: MySQL
             image: mysql:8.4.13.1@sha256:5f6879400661ce93f2d9080c9855cb8b3e2a65b1a509986abb21e78f44268b00
-            version: '8.4.13.1'
+            version: '8.4.13'
           - backend: MariaDB
             image: mariadb:11.8.10-noble@sha256:8ae188b3e7aef0a748fdaa35dbb6274e3c5ebbc0b21a33aca97077f8d52143a5
             version: '11.8.10'
