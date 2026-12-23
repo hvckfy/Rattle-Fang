@@ -17,6 +17,23 @@ on:
       - 'MODULE.bazel*'
       - '.bazelversion'
       - '.github/workflows/fang-grpc-server.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-grpc/**'
+      - 'packages/fang-protobuf/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'tests/http2_*'
+      - 'tests/BUILD.bazel'
+      - 'tests/consumer/http2_fixture.rt'
+      - 'tests/consumer/BUILD.bazel'
+      - 'tests/consumer/MODULE.bazel*'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazelversion'
+      - '.github/workflows/fang-grpc-server.yml'
   workflow_dispatch:
 
 permissions:

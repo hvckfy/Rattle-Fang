@@ -61,6 +61,7 @@ fn main() -> io::Result<()> {
         Ok(vec![overrun_count.load(Ordering::Acquire) as u8])
     }).unwrap();
     app.add_unary("/demo.Greeter/Large", |_: &Call<'_>, _| Ok(vec![b'x'; 32768])).unwrap();
+    app.add_unary("/demo.Greeter/TooLarge", |_: &Call<'_>, _| Ok(vec![b'x'; 65532])).unwrap();
     let started = Arc::new(AtomicUsize::new(0));
     let cancelled = Arc::new(AtomicUsize::new(0));
     let observe_started = started.clone();

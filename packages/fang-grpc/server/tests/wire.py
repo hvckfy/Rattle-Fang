@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import time
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "tests"))
 from http2_wire import (ACK, CONT, DATA, END, END_HEADERS, GOAWAY, HEADERS, PING,
@@ -111,6 +112,7 @@ def assert_rpc(result, code, body=b"", message=None):
     assert (b":status", b"200") in headers, headers
     assert (b"content-type", b"application/grpc+proto") in headers, headers
     assert (b"grpc-accept-encoding", b"identity") in headers, headers
+    assert not any(name == b"content-length" for name, _ in headers), headers
     assert payload == body, (len(payload), len(body), payload[:100])
     expected = [(b"grpc-status", str(code).encode())]
     if message is not None:
@@ -152,6 +154,9 @@ def errors(port):
             (ECHO, framed(flag=1), (), 13, None),
             (ECHO, framed(flag=2), (), 13, None),
             (ECHO, framed(VALUE), ((b"grpc-timeout", b"1n"), (b"grpc-timeout", b"1S")), 3, None),
+            (ECHO, framed(VALUE), ((b"grpc-encoding", b"identity"), (b"grpc-encoding", b"identity")), 3, None),
+            (ECHO, framed(VALUE), ((b"te", b"trailers"),), 3, None),
+            (PREFIX + b"TooLarge", framed(), (), 8, None),
             (ECHO, framed(VALUE), ((b"x-oversized", b"a" * 8100),), 8, None),
         ]
         for number, (path, body, headers, code, message) in enumerate(cases):
@@ -162,6 +167,17 @@ def errors(port):
         rpc_send(sock, sid, ECHO, framed(), content=b"application/grpc-web")
         headers, body, trailers = rpc_collect(sock, sid)
         assert (b":status", b"415") in headers and body == b"" and trailers is None
+        sid += 2
+        rpc_send(sock, sid, ECHO, framed(), content=None)
+        headers, body, trailers = rpc_collect(sock, sid)
+        assert (b":status", b"415") in headers and body == b"" and trailers is None
+        sid += 2
+        rpc_send(sock, sid, ECHO, framed(), headers=((b"content-type", b"application/grpc+proto"),))
+        headers, body, trailers = rpc_collect(sock, sid)
+        assert (b":status", b"415") in headers and body == b"" and trailers is None
+        sid += 2
+        rpc_send(sock, sid, ECHO, framed(), te=False)
+        assert_rpc(rpc_collect(sock, sid), 3)
         # The ordinary router owns non-POST method misses, never RPC dispatch.
         sid += 2
         rpc_send(sock, sid, ECHO, b"", method=b"GET")
@@ -234,13 +250,21 @@ def curl_probe(port):
     features = next((line for line in version.splitlines() if line.startswith("Features:")), "")
     if "HTTP2" not in features.split():
         return "unavailable"
-    result = subprocess.run(["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error",
-                             "--include", "--verbose", "--max-time", "5", "-H", "content-type: application/grpc+proto",
-                             "-H", "te: trailers", "--data-binary", "@-",
-                             f"http://127.0.0.1:{port}/demo.Greeter/Echo"],
-                            check=True, input=framed(VALUE), capture_output=True)
-    assert b"HTTP/2 200" in result.stdout and framed(VALUE) in result.stdout
-    assert b"grpc-status: 0" in result.stdout or b"< grpc-status: 0" in result.stderr, (result.stdout, result.stderr)
+    with tempfile.TemporaryDirectory(prefix="fang-grpc-curl-") as directory:
+        headers = Path(directory) / "headers"
+        result = subprocess.run(
+            ["curl", "--http2-prior-knowledge", "--fail", "--silent", "--show-error",
+             "--dump-header", str(headers), "--max-time", "5",
+             "--write-out", "|%{http_version}|%{http_code}", "-H", "content-type: application/grpc+proto",
+             "-H", "te: trailers", "--data-binary", "@-",
+             f"http://127.0.0.1:{port}/demo.Greeter/Echo"],
+            check=True, input=framed(VALUE), capture_output=True)
+        wire_headers = headers.read_bytes()
+        assert result.stdout in (framed(VALUE) + b"|2|200", framed(VALUE) + b"|2.0|200"), result.stdout
+        initial, separator, terminal = wire_headers.partition(b"\r\n\r\n")
+        assert separator and initial.startswith(b"HTTP/2 200"), wire_headers
+        assert b"grpc-status:" not in initial.lower() and b"content-length:" not in initial.lower(), wire_headers
+        assert terminal.splitlines() == [b"grpc-status: 0"], wire_headers
     return "verified HTTP/2 wire message and grpc-status trailer"
 
 
