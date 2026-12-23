@@ -88,7 +88,7 @@ fn blocked_writer_cannot_hold_producers_and_shutdown_is_bounded() {
             for _ in 0..256 { q.submit(&event()); }
         }));
     }
-    for t in producers { t.join(); }
+    for t in producers { t.join().unwrap(); }
     submissions += 1024;
     assert!(!release.load(Ordering::Acquire));
     let c = p.counts();

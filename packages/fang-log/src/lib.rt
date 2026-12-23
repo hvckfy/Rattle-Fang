@@ -139,7 +139,7 @@ impl Producer {
         // No callback, I/O or allocation under this gate. Queue lock is
         // uncontended by construction; capacity was reserved at start.
         {
-            let mut queue = s.queue.lock();
+            let mut queue = s.queue.lock().unwrap();
             if s.closed.load(Ordering::Acquire) {
                 s.closed_drop.add(1);
             } else if queue.len() == s.limit {
@@ -244,7 +244,7 @@ fn consume<F: FnMut(&[Record]) -> io::Result<()> + Send + 'static>(
             continue;
         }
         {
-            let mut queue = s.queue.lock();
+            let mut queue = s.queue.lock().unwrap();
             mem::swap(&mut *queue, &mut batch);
         }
         // Observe close while exclusive: any producer accepted before close

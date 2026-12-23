@@ -38,7 +38,7 @@ fn main() -> io::Result<()> {
         app.set_request_log_sink(move |event| {
             c.fetch_add(1, Ordering::Relaxed);
             if let Some(record) = Record::from_event(event) {
-                if write_records(&mut *file.lock(), &[record]).is_err() { f.fetch_add(1, Ordering::Relaxed); }
+                if write_records(&mut *file.lock().unwrap(), &[record]).is_err() { f.fetch_add(1, Ordering::Relaxed); }
             } else { f.fetch_add(1, Ordering::Relaxed); }
         });
     } else if queued {
