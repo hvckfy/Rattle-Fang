@@ -6,6 +6,7 @@ import tempfile
 
 import fang_prof as prof
 import prepare_core
+import exercise
 
 
 class ProfileTests(unittest.TestCase):
@@ -145,6 +146,41 @@ class ProfileTests(unittest.TestCase):
         replacement = prepare_core.SPECIAL["SOCKET_BODY_READ"]
         self.assertLess(replacement.index("profile_meter::span"), replacement.index("stream.read"))
         self.assertEqual(replacement.count("stream.read"), 1)
+
+    def test_trace_config_and_supported_readiness_anchors(self):
+        for rate, capacity in ((0, 1), (1, 0), (65537, 1), (1, 65537)):
+            with self.assertRaises(ValueError):
+                prepare_core.trace_config(rate, capacity)
+        prepare_core.trace_config(1, 65536)
+        old = "fn next(&self, timeout_ms: u32) -> io::Result<Option<u64>> {"
+        new = "fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {"
+        for anchor in (old, new):
+            self.assertEqual(prepare_core.readiness_anchor(anchor, old), anchor)
+        for text in ("missing", old + new, old + old):
+            with self.assertRaises(ValueError):
+                prepare_core.readiness_anchor(text, old)
+
+    def test_timeline_bounds_correlation_and_distribution(self):
+        header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))
+        handler = exercise.CORE_NAMES.index("handler")
+        exchange = exercise.CORE_NAMES.index("exchange")
+        body = f"TRACE_META 16 4 3 2 1 4 0 0\nTRACE_EVENT {handler} 0 21 1 10 5 0\n" \
+               f"TRACE_EVENT {exchange} 0 21 1 5 20 0\nTRACE_EVENT {handler} 0 22 1 11 7 0"
+        trace = exercise.parse_timeline(header + "\n" + body)
+        self.assertEqual(trace["metadata"]["selected_outcomes"], 10)
+        self.assertEqual(trace["stages"]["handler"]["p50_ns"], 5)
+        self.assertEqual(trace["stages"]["handler"]["p999_ns"], 7)
+        self.assertEqual(trace["stages"]["handler"]["total_ns"], 12)
+        self.assertIsNone(trace["stages"]["resume"]["p99_ns"])
+        self.assertNotEqual(trace["events"][0]["correlation"], trace["events"][2]["correlation"])
+        exercise.validate_fixture_correlation(trace)
+        for malformed in (body.replace("16 4 3", "16 2 3"),
+                          body.replace("16 4 3", "16 4 4"),
+                          body.replace("0 21 1", "0 0 1"),
+                          body.replace("10 5", "10 -5"),
+                          body + "\n" + body.splitlines()[-1]):
+            with self.assertRaises(RuntimeError):
+                exercise.parse_timeline(header + "\n" + malformed)
 
     def test_collection_bound(self):
         with tempfile.TemporaryDirectory() as temporary:

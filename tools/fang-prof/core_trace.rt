@@ -1,0 +1,135 @@
+// Compiled only inside the isolated instrumented Fang copy.
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+std::thread_local! {
+    static CURRENT: Cell<Option<Correlation>> = const { Cell::new(None) };
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static GENERATION_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+
+// Independent of the native readiness turn, which can change during one connection.
+pub(super) fn next_generation() -> Option<u64> {
+    match NEXT_GENERATION.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) {
+        Ok(n) => Some(n),
+        Err(_) => {
+            GENERATION_EXHAUSTED.store(true, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+pub(super) struct Context {
+    previous: Option<Correlation>,
+}
+
+pub(super) fn enter(slot: usize, generation: Option<u64>, ordinal: usize) -> Context {
+    let identity = generation.map(|generation| Correlation { slot, generation, ordinal });
+    Context { previous: CURRENT.replace(identity) }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) { CURRENT.set(self.previous); }
+}
+
+struct TraceState {
+    origin: Option<Instant>,
+    timeline: Timeline,
+}
+
+// Initialization and export happen before/after workers. The gate is acquired
+// by one atomic exchange, never by waiting for a competing trace writer.
+static TRACE: Mutex<Option<TraceState>> = Mutex::new(None);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static WRITING: AtomicBool = AtomicBool::new(false);
+static BUSY_DROPS: AtomicUsize = AtomicUsize::new(0);
+static COUNT_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+pub fn initialize_core_trace() {
+    if TRACE_RATE == 0 || TRACE_RATE > MAX_SAMPLE_RATE { return; }
+    if let Some(timeline) = Timeline::new(TRACE_CAPACITY) {
+        *TRACE.lock().unwrap() = Some(TraceState { origin: Instant::try_now().ok(), timeline });
+        ENABLED.store(true, Ordering::Release);
+    }
+}
+
+struct TraceStart {
+    correlation: Option<Correlation>,
+    start: Option<Instant>,
+}
+
+fn begin_trace(ticket: usize) -> Option<TraceStart> {
+    if !ENABLED.load(Ordering::Acquire) { return None; }
+    let correlation = CURRENT.get();
+    let selected = match correlation {
+        Some(id) => id.selected(TRACE_RATE),
+        None => ticket % TRACE_RATE == 0,
+    };
+    if !selected { return None; }
+    Some(TraceStart { correlation, start: Instant::try_now().ok() })
+}
+
+fn finish_trace(stage: usize, trace: TraceStart, end: Option<Instant>, bytes: usize) {
+    if WRITING.swap(true, Ordering::Acquire) {
+        if BUSY_DROPS.fetch_add(1, Ordering::Relaxed) == usize::MAX {
+            COUNT_OVERFLOW.store(true, Ordering::Relaxed);
+        }
+        return;
+    }
+    {
+        let mut state = TRACE.lock().unwrap();
+        if let Some(state) = state.as_mut() {
+            let timing = match (state.origin, trace.start, end) {
+                (Some(origin), Some(start), Some(end)) => {
+                    match (start.checked_duration_since(origin), end.checked_duration_since(start)) {
+                        (Some(offset), Some(duration)) => {
+                            let offset = offset.as_nanos();
+                            let duration = duration.as_nanos();
+                            if offset <= u64::MAX as u128 && duration <= u64::MAX as u128 {
+                                Some((offset as u64, duration as u64))
+                            } else { None }
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            state.timeline.record(stage, trace.correlation, timing, bytes);
+        }
+    }
+    WRITING.store(false, Ordering::Release);
+}
+
+fn print_trace() {
+    ENABLED.store(false, Ordering::Release);
+    let mut state = TRACE.lock().unwrap();
+    let Some(state) = state.take() else { return; };
+    let timeline = state.timeline;
+    let overflow = timeline.overflow();
+    let missing = timeline.missing_clock();
+    println!("TRACE_META {} {} {} {} {} {} {} {}", TRACE_RATE, TRACE_CAPACITY,
+        timeline.events().len(), overflow, missing, BUSY_DROPS.load(Ordering::Relaxed),
+        if COUNT_OVERFLOW.load(Ordering::Relaxed) || overflow == usize::MAX || missing == usize::MAX { 1 } else { 0 },
+        if GENERATION_EXHAUSTED.load(Ordering::Relaxed) { 1 } else { 0 });
+    for event in timeline.events() {
+        match event.correlation {
+            Some(id) => println!("TRACE_EVENT {} {} {} {} {} {} {}", event.stage, id.slot,
+                id.generation, id.ordinal, event.start_ns, event.duration_ns, event.logical_bytes),
+            None => println!("TRACE_EVENT {} 0 0 0 {} {} {}", event.stage, event.start_ns, event.duration_ns, event.logical_bytes),
+        }
+    }
+}
+
+#[test]
+fn nested_context_restores_the_original_identity() {
+    let outer = enter(2, Some(99), 1);
+    assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 1 }));
+    {
+        let _inner = enter(2, Some(99), 2);
+        assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 2 }));
+    }
+    assert!(CURRENT.get() == Some(Correlation { slot: 2, generation: 99, ordinal: 1 }));
+    drop(outer);
+    assert!(CURRENT.get().is_none());
+}
