@@ -161,8 +161,9 @@ class ProfileTests(unittest.TestCase):
         prepare_core.trace_config(1, 65536)
         old = "fn next(&self, timeout_ms: u32) -> io::Result<Option<u64>> {"
         new = "fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {"
-        for anchor in (old, new):
-            self.assertEqual(prepare_core.readiness_anchor(anchor, old), anchor)
+        for primary in (old, new):
+            for anchor in (old, new):
+                self.assertEqual(prepare_core.readiness_anchor(anchor, primary), anchor)
         for text in ("missing", old + new, old + old):
             with self.assertRaises(ValueError):
                 prepare_core.readiness_anchor(text, old)

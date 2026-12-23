@@ -10,6 +10,7 @@ use crate::{hpack, protocol, BodyReader, Request, Response, Router};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const BODY_LIMIT: usize = 65536;
 const STREAM_BYTES: usize = 2 * BODY_LIMIT;
@@ -46,6 +47,8 @@ struct Reply<'a> {
     body: Vec<u8>,
     header_pos: usize,
     header_done: bool,
+    trailers: Option<Vec<u8>>,
+    trailer_pos: usize,
     body_pos: usize,
     reservation: Option<Reservation<'a>>,
     reset_after: bool,
@@ -84,6 +87,33 @@ impl Identity {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TaskGate { Queued, Started, Cancelled }
 
+/// Borrowed by an application callback on the opt-in HTTP/2 listener.
+/// Cancellation is cooperative; no handler is interrupted by this signal.
+pub struct Http2Context {
+    gate: Arc<Mutex<TaskGate>>,
+    deadline: Instant,
+}
+
+impl Http2Context {
+    /// Absolute monotonic callback publication deadline, including mailbox wait.
+    pub fn deadline(&self) -> Instant { self.deadline }
+
+    /// True after an observed reset, lost connection, drain expiry or deadline.
+    /// Clock failure is treated as cancellation. A synchronous callback must
+    /// check and return itself; a result after cancellation cannot publish.
+    pub fn is_cancelled(&self) -> bool { self.cancelled_at(Instant::try_now().ok()) }
+
+    // Cancellation is monotonic. A transient clock failure or a callback's
+    // observation of its deadline must also prevent later publication.
+    fn cancelled_at(&self, now: Option<Instant>) -> bool {
+        let mut gate = self.gate.lock().unwrap();
+        if *gate == TaskGate::Cancelled { return true; }
+        let expired = match now { Some(now) => now >= self.deadline, None => true };
+        if expired { *gate = TaskGate::Cancelled; }
+        expired
+    }
+}
+
 /// The reservation moves with the request to the application's bounded
 /// mailbox, then with the result back to the owner. Its drop returns the
 /// global budget even if the connection/stream is already gone.
@@ -114,19 +144,23 @@ impl<'a> Work<'a> {
     /// Called only on an application worker. The initial HTTP/2 subset
     /// supports buffered callbacks, not BodyReader-based streaming callbacks.
     #[cfg(test)]
-    fn run(self, router: &Router) -> Completion<'a> { self.run_at(router, 0) }
+    fn run(self, router: &Router) -> Completion<'a> { self.run_at(router, 0, Instant::now()) }
 
     /// The mailbox may drop a cancelled task only while it still owns the
     /// waiting Work. A worker-dequeued task remains charged until completion.
     pub(super) fn cancelled(&self) -> bool { *self.gate.lock().unwrap() == TaskGate::Cancelled }
 
-    pub(super) fn run_at(self, router: &Router, now: u64) -> Completion<'a> {
+    pub(super) fn run_at(self, router: &Router, now: u64, origin: Instant) -> Completion<'a> {
         let Work { identity, id, mut request, reservation, gate, deadline } = self;
+        let absolute = origin.checked_add(Duration::from_millis(deadline));
         let admitted = {
             let mut gate = gate.lock().unwrap();
-            if *gate == TaskGate::Queued && now < deadline { *gate = TaskGate::Started; true }
+            if *gate == TaskGate::Queued && now < deadline && absolute.is_some() { *gate = TaskGate::Started; true }
             else { *gate = TaskGate::Cancelled; false }
         };
+        if admitted {
+            if let Some(deadline) = absolute { request.http2 = Some(Box::new(Http2Context { gate, deadline })); }
+        }
         let method = request.method().to_vec();
         let result = if !admitted { WorkResult::Cancelled }
         else if router.body_limits(&request).is_some() {
@@ -165,7 +199,7 @@ impl Control {
 #[derive(Clone, Copy)]
 enum Sent {
     Control(Control),
-    Header { id: u32, length: usize, last: bool, terminal: bool },
+    Header { id: u32, length: usize, last: bool, terminal: bool, trailing: bool },
     Data { id: u32, length: usize, terminal: bool },
 }
 
@@ -304,6 +338,7 @@ impl<'a> Session<'a> {
                 if let Phase::Reply(reply) = &mut self.slots[index].phase {
                     reply.cancelled = true;
                     reply.body = Vec::new();
+                    reply.body_pos = 0;
                     return;
                 }
             }
@@ -559,8 +594,14 @@ impl<'a> Session<'a> {
         let Completion { identity, id, method, result, reservation } = completion;
         if identity != self.identity || self.fatal || !self.state.can_publish(id) { return Ok(()); }
         let Some(index) = self.index(id) else { return Ok(()); };
-        if !matches!(&self.slots[index].phase, Phase::Running(Some(_))) { return Ok(()); }
-        if now >= self.slots[index].deadline { return self.reset_local(id, CANCEL); }
+        let admitted = match &self.slots[index].phase {
+            Phase::Running(Some(gate)) => *gate.lock().unwrap() == TaskGate::Started,
+            _ => return Ok(()),
+        };
+        // The worker completed before it entered this mailbox. No handler can
+        // change its gate after publication, and only this owner cancels it
+        // from the connection side. Never publish a latched cancellation.
+        if !admitted || now >= self.slots[index].deadline { return self.reset_local(id, CANCEL); }
         let limit = self.state.peer_header_list();
         let response = match result {
             WorkResult::Cancelled => return self.reset_local(id, CANCEL),
@@ -585,8 +626,18 @@ impl<'a> Session<'a> {
         let mut block = Vec::with_capacity(output.field_block.len() + 1);
         block.push(0x20);
         block.extend_from_slice(&output.field_block);
+        let trailers = match output.trailers {
+            Some(fields) => {
+                if fields.len() >= hpack::MAX_BLOCK_BYTES { return Err(Fatal(INTERNAL)); }
+                let mut block = Vec::with_capacity(fields.len() + 1);
+                block.push(0x20);
+                block.extend_from_slice(&fields);
+                Some(block)
+            },
+            None => None,
+        };
         let phase = Phase::Reply(Reply { fields: block, body: output.body, header_pos: 0,
-            header_done: false, body_pos: 0, reservation, reset_after, cancelled: false });
+            header_done: false, trailers, trailer_pos: 0, body_pos: 0, reservation, reset_after, cancelled: false });
         if let Some(index) = self.index(id) {
             self.slots[index].phase = phase;
             self.slots[index].deadline = now.saturating_add(WRITE_MILLIS);
@@ -615,15 +666,18 @@ impl<'a> Session<'a> {
     fn header_output(&mut self, id: u32) -> Result<bool, Fatal> {
         let Some(index) = self.index(id) else { return Err(Fatal(INTERNAL)); };
         let Phase::Reply(reply) = &self.slots[index].phase else { return Err(Fatal(INTERNAL)); };
-        if reply.header_done { return Ok(false); }
-        let start = reply.header_pos;
-        let length = (reply.fields.len() - start).min(self.state.max_send_frame());
-        let last = start + length == reply.fields.len();
-        let terminal = reply.body.is_empty();
+        let trailing = reply.header_done;
+        let (fields, start, terminal) = if trailing {
+            if reply.body_pos != reply.body.len() { return Ok(false); }
+            let Some(fields) = &reply.trailers else { return Ok(false); };
+            (fields, reply.trailer_pos, true)
+        } else { (&reply.fields, reply.header_pos, reply.body.is_empty() && reply.trailers.is_none()) };
+        let length = (fields.len() - start).min(self.state.max_send_frame());
+        let last = start + length == fields.len();
         let kind = if start == 0 { Kind::Headers } else { Kind::Continuation };
         let flags = (if last { END_HEADERS } else { 0 }) | (if start == 0 && terminal { END_STREAM } else { 0 });
-        let bytes = wire(kind, flags, id, &reply.fields[start..start + length])?;
-        self.current = Some(Output { bytes, offset: 0, sent: Sent::Header { id, length, last, terminal } });
+        let bytes = wire(kind, flags, id, &fields[start..start + length])?;
+        self.current = Some(Output { bytes, offset: 0, sent: Sent::Header { id, length, last, terminal, trailing } });
         Ok(true)
     }
 
@@ -634,7 +688,7 @@ impl<'a> Session<'a> {
         let left = reply.body.len() - reply.body_pos;
         let length = self.state.send_allowance(id, left.min(self.state.max_send_frame()));
         if length == 0 { return Ok(false); }
-        let terminal = length == left;
+        let terminal = length == left && reply.trailers.is_none();
         if !self.state.select_data(id, length, terminal) { return Ok(false); }
         let bytes = wire(Kind::Data, if terminal { END_STREAM } else { 0 }, id, &reply.body[reply.body_pos..reply.body_pos + length])?;
         self.current = Some(Output { bytes, offset: 0, sent: Sent::Data { id, length, terminal } });
@@ -721,10 +775,11 @@ impl<'a> Session<'a> {
                     _ => (),
                 }
             }
-            Sent::Header { id, length, last, terminal } => {
+            Sent::Header { id, length, last, terminal, trailing } => {
                 let Some(index) = self.index(id) else { return Err(Fatal(INTERNAL)); };
                 let Phase::Reply(reply) = &mut self.slots[index].phase else { return Err(Fatal(INTERNAL)); };
-                reply.header_pos += length;
+                if trailing { reply.trailer_pos += length; }
+                else { reply.header_pos += length; }
                 if last {
                     reply.header_done = true;
                     self.header_lock = None;
@@ -1304,13 +1359,13 @@ fn queued_work_cancelled_or_expired_before_callback_never_invokes_handler() {
     session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
     let work = session.take_work_at(0).unwrap();
     session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 1).unwrap();
-    let completion = work.run_at(&router, 2);
+    let completion = work.run_at(&router, 2, Instant::now());
     assert!(matches!(&completion.result, WorkResult::Cancelled));
     session.complete_at(completion, 2).unwrap();
     assert_eq!(budget.left(), STREAM_BYTES);
     session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &request_block(b"GET", &[])), 3).unwrap();
     let work = session.take_work_at(3).unwrap();
-    let completion = work.run_at(&router, 30003);
+    let completion = work.run_at(&router, 30003, Instant::now());
     assert!(matches!(&completion.result, WorkResult::Cancelled));
     session.complete_at(completion, 30003).unwrap();
     assert_eq!(budget.left(), STREAM_BYTES);
@@ -1331,4 +1386,151 @@ fn absolute_stream_deadline_does_not_extend_on_data_progress() {
         if kind(&wire) == Kind::Reset { saw_reset = true; break; }
     }
     assert!(saw_reset);
+}
+
+#[test]
+fn response_trailers_follow_body_and_are_not_flow_controlled() {
+    fn answer(req: &Request) -> Result<Response, crate::RequestError> {
+        let context = req.http2_context().unwrap();
+        assert!(!context.is_cancelled());
+        assert!(context.deadline() > Instant::now());
+        let mut response = Response::new(crate::Status::Ok, req.body().to_vec()).unwrap();
+        response.add_http2_trailer(req, b"grpc-status", b"0")?;
+        assert!(response.add_http2_trailer(req, b"Content-Type", b"x").is_err());
+        assert!(response.add_http2_trailer(req, b"content-length", b"0").is_err());
+        assert!(response.add_http2_trailer(req, b"x-bad", b"a\nb").is_err());
+        assert!(response.add_http2_trailer(req, b"x-large", &[b'x'; 4096]).is_err());
+        assert!(response.add_http2_trailer(req, b"location", b"/path").is_err());
+        let mut bounded = Response::no_content();
+        assert!(bounded.add_http2_trailer(req, b"x", b"y").is_err());
+        let mut bounded = Response::new(crate::Status::Ok, Vec::new()).unwrap();
+        for _ in 0..16 { assert!(bounded.add_http2_trailer(req, b"x", b"v").is_ok()); }
+        assert!(bounded.add_http2_trailer(req, b"x", b"v").is_err());
+        let mut bytes = Response::new(crate::Status::Ok, Vec::new()).unwrap();
+        assert!(bytes.add_http2_trailer(req, b"x", &[b'y'; 4063]).is_ok());
+        assert!(bytes.add_http2_trailer(req, b"x", b"v").is_err());
+        assert!(Response::no_content().add_http2_trailer(req, b"x", b"y").is_err());
+        Ok(response)
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"POST", b"/", answer, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES * 2);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Settings, 0, 0, &[0,4,0,0,0,0]), 0).unwrap();
+    take_wire(&mut session).unwrap();
+    let block = request_block(b"POST", &[]);
+    session.receive(&client(Kind::Headers, END_HEADERS, 1, &block), 0).unwrap();
+    session.receive(&client(Kind::Data, END_STREAM, 1, b"abc"), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router)).unwrap();
+    // Connection credit precedes the response. Stream one cannot send DATA.
+    assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::WindowUpdate);
+    let head = take_wire(&mut session).unwrap();
+    assert_eq!(kind(&head), Kind::Headers);
+    assert_eq!(head[4], END_HEADERS);
+    assert!(session.output().unwrap().is_none());
+
+    // A trailers-only (no DATA) response can use another stream despite the
+    // earlier stream's zero send window, and trailers are not flow controlled.
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &block), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router)).unwrap();
+    let second_head = take_wire(&mut session).unwrap();
+    assert_eq!(kind(&second_head), Kind::Headers);
+    assert_eq!(second_head[4], END_HEADERS);
+    let second_end = take_wire(&mut session).unwrap();
+    assert_eq!(kind(&second_end), Kind::Headers);
+    assert_eq!(second_end[4], END_HEADERS | END_STREAM);
+    let fields = hpack::Decoder::new(hpack::MAX_TABLE_BYTES).unwrap().push(&second_end[9..], true).unwrap().unwrap();
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].name, b"grpc-status");
+    assert_eq!(fields[0].value, b"0");
+
+    session.receive(&client(Kind::WindowUpdate, 0, 1, &[0,0,0,3]), 0).unwrap();
+    let data = take_wire(&mut session).unwrap();
+    assert_eq!(kind(&data), Kind::Data);
+    assert_eq!(data[4], 0);
+    assert_eq!(&data[9..], b"abc");
+    let end = take_wire(&mut session).unwrap();
+    assert_eq!(end[4], END_HEADERS | END_STREAM);
+    assert_eq!(&end[9..], &second_end[9..]);
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES * 2);
+}
+
+#[test]
+fn reset_after_trailing_header_start_finishes_selected_wire_only() {
+    fn answer(req: &Request) -> Result<Response, crate::RequestError> {
+        let mut response = Response::new(crate::Status::Ok, b"x".to_vec()).unwrap();
+        response.add_http2_trailer(req, b"x-result", b"ok")?;
+        Ok(response)
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"GET", b"/", answer, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router)).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap()[4], END_HEADERS);
+    assert_eq!(take_wire(&mut session).unwrap()[4], 0);
+    let end = session.output().unwrap().unwrap().to_vec();
+    assert_eq!(end[4], END_HEADERS | END_STREAM);
+    session.wrote(1).unwrap();
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    assert_eq!(session.output().unwrap().unwrap(), &end[1..]);
+    session.wrote(end.len() - 1).unwrap();
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+
+    // The selected but not yet started trailing block may be discarded.
+    // No bytes for that reset stream can be published afterwards.
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router)).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap()[4], END_HEADERS);
+    assert_eq!(take_wire(&mut session).unwrap()[4], 0);
+    assert_eq!(session.output().unwrap().unwrap()[4], END_HEADERS | END_STREAM);
+    session.receive(&client(Kind::Reset, 0, 3, &[0,0,0,8]), 0).unwrap();
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn context_observes_cancellation_and_deadline_without_owning_socket() {
+    let gate = Arc::new(Mutex::new(TaskGate::Started));
+    let now = Instant::now();
+    let context = Http2Context { gate: gate.clone(), deadline: now.checked_add(Duration::from_secs(30)).unwrap() };
+    assert!(!context.is_cancelled());
+    *gate.lock().unwrap() = TaskGate::Cancelled;
+    assert!(context.is_cancelled());
+    let deadline = Http2Context { gate: Arc::new(Mutex::new(TaskGate::Started)), deadline: now };
+    assert!(deadline.is_cancelled());
+}
+
+#[test]
+fn observed_clock_failure_latches_and_blocks_even_an_on_time_completion() {
+    fn answer(req: &Request) -> Result<Response, crate::RequestError> {
+        let context = req.http2_context().unwrap();
+        assert!(!context.is_cancelled());
+        assert!(context.cancelled_at(None));
+        // A subsequent successful clock read before the deadline cannot revive.
+        assert!(context.cancelled_at(Some(Instant::now())));
+        Ok(Response::new(crate::Status::Ok, b"must not publish".to_vec()).unwrap())
+    }
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern(b"GET", b"/", answer, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    let completion = work.run(&router);
+    assert!(matches!(&completion.result, WorkResult::Draft(_)));
+    session.complete_at(completion, 1).unwrap();
+    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,1,0,0,0,8]);
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
 }

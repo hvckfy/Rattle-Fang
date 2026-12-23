@@ -37,7 +37,7 @@ INJECTIONS = {
          "SERIALIZE", "body.len()"),
     ],
     "src/readiness.rt": [
-        ("fn next(&self, timeout_ms: u32) -> io::Result<Option<u64>> {", "READINESS", "0"),
+        ("fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {", "READINESS", "0"),
         ("pub(super) fn receive(stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {",
          "SOCKET_RECEIVE", "0"),
     ],
@@ -141,8 +141,11 @@ def trace_config(sample_rate, capacity):
 
 def readiness_anchor(text, original):
     # The lasting-registration implementation changes only the return type.
-    alternate = "fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {"
-    candidates = [anchor for anchor in dict.fromkeys((original, alternate)) if anchor in text]
+    legacy = "fn next(&self, timeout_ms: u32) -> io::Result<Option<u64>> {"
+    lasting = "fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {"
+    if original not in (legacy, lasting):
+        raise ValueError("unsupported readiness instrumentation anchor")
+    candidates = [anchor for anchor in (legacy, lasting) if anchor in text]
     if len(candidates) != 1 or text.count(candidates[0]) != 1:
         raise ValueError("expected exactly one supported readiness anchor")
     return candidates[0]
