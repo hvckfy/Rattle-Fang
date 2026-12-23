@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -43,6 +45,12 @@ type result struct {
 	Errors        []string      `json:"errors"`
 	FastLatencyNS []int64       `json:"fast_latency_ns,omitempty"`
 	WaitLatencyNS []int64       `json:"wait_latency_ns,omitempty"`
+	// With an offered rate, each latency starts at the due time and has these parts, in the same
+	// order. The rest of the latency is the exchange itself.
+	BlockedNS []int64 `json:"blocked_ns,omitempty"` // The worker still had its previous request.
+	LateNS    []int64 `json:"late_ns,omitempty"`    // The worker was free, but woke up late.
+	DialNS    []int64 `json:"dial_ns,omitempty"`    // The worker opened a new connection.
+	CPUNS     int64   `json:"cpu_ns,omitempty"`     // CPU time of this process while the schedule ran.
 	Workers       []workerTrace `json:"workers,omitempty"`
 }
 
@@ -114,9 +122,40 @@ func exchange(conn net.Conn, reader *bufio.Reader, address string, want workload
 	return nil
 }
 
+// schedule offers requests at a constant rate, whatever the server does. The workers take turns.
+type schedule struct {
+	begin          time.Time
+	clients, batch int
+	rate           int // Requests per second of all workers together.
+}
+
+func (s *schedule) due(worker, request int) time.Duration {
+	return time.Duration((int64(request)*int64(s.clients) + int64(worker)) * int64(time.Second) / int64(s.rate))
+}
+
+// firstBatch shortens the first connection of each worker by a different amount. Otherwise all
+// workers reach the connection limit together, and their reconnects delay every other request.
+func (s *schedule) firstBatch(worker int) int {
+	return s.batch - worker*s.batch/s.clients
+}
+
+// await sleeps until a request is due and splits the delay after that time. The worker is free
+// again since the given time.
+func (s *schedule) await(worker, request int, free time.Time) (due time.Time, blocked, late int64) {
+	due = s.begin.Add(s.due(worker, request))
+	time.Sleep(time.Until(due))
+	blocked = max(0, free.Sub(due).Nanoseconds())
+	return due, blocked, time.Since(due).Nanoseconds() - blocked
+}
+
 // Each worker has at most one connection, with no redirects, retries or pipelining.
-func worker(address string, want workload, requests, batch int, begin time.Time, trace *workerTrace, ordinal int) result {
+// Without a plan, each request starts after the previous response.
+func worker(address string, want workload, requests, batch int, begin time.Time, trace *workerTrace, ordinal int, plan *schedule, opened net.Conn) result {
 	var out result
+	limit, free := batch, begin
+	if plan != nil {
+		limit = plan.firstBatch(ordinal)
+	}
 	data := make([]byte, len(want.body))
 	mixed := want.path == ""
 	fast, _ := lookup("plaintext")
@@ -127,14 +166,25 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 		waitData = make([]byte, len(wait.body))
 	}
 	for remaining := requests; remaining > 0; {
-		onConn := min(remaining, batch)
+		onConn := min(remaining, limit)
+		limit = batch
 		start := time.Now()
+		var blocked, late, dialed int64
+		if plan != nil {
+			start, blocked, late = plan.await(ordinal, requests-remaining, free)
+		}
 		var dialStart *int64
 		if trace != nil {
 			dialStartValue := time.Since(begin).Nanoseconds()
 			dialStart = &dialStartValue
 		}
-		conn, err := net.DialTimeout("tcp4", address, timeout)
+		conn, err := opened, error(nil)
+		opened = nil
+		if conn == nil {
+			dialing := time.Now()
+			conn, err = net.DialTimeout("tcp4", address, timeout)
+			dialed = time.Since(dialing).Nanoseconds()
+		}
 		if err != nil {
 			out.Errors = append(out.Errors, err.Error())
 			break
@@ -154,6 +204,10 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 			reader = bufio.NewReader(conn)
 		}
 		for i := 1; i <= onConn; i++ {
+			if plan != nil && i > 1 {
+				start, blocked, late = plan.await(ordinal, requests-remaining+i-1, free)
+				dialed = 0
+			}
 			var request requestTrace
 			if trace != nil {
 				request.StartNS = start.Sub(begin).Nanoseconds()
@@ -182,6 +236,11 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 			}
 			latency := time.Since(start).Nanoseconds()
 			out.LatencyNS = append(out.LatencyNS, latency)
+			if plan != nil {
+				out.BlockedNS = append(out.BlockedNS, blocked)
+				out.LateNS = append(out.LateNS, late)
+				out.DialNS = append(out.DialNS, dialed)
+			}
 			if mixed {
 				if current.path == fast.path {
 					out.FastLatencyNS = append(out.FastLatencyNS, latency)
@@ -194,6 +253,7 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 				trace.Requests = append(trace.Requests, request)
 			}
 			start = time.Now()
+			free = start
 		}
 		var last *requestTrace
 		if trace != nil && err == nil {
@@ -212,8 +272,20 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 	return out
 }
 
-func measure(address string, want workload, clients, perClient, batch int, trace bool, stagger time.Duration) result {
+func processCPU() int64 {
+	var usage syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
+		log.Fatal(err)
+	}
+	return usage.Utime.Nano() + usage.Stime.Nano()
+}
+
+func measure(address string, want workload, clients, perClient, batch int, trace bool, stagger time.Duration, rate int) result {
 	results := make([]result, clients)
+	var plan *schedule
+	if rate > 0 {
+		plan = &schedule{clients: clients, batch: batch, rate: rate}
+	}
 	var traces []workerTrace
 	if trace {
 		traces = make([]workerTrace, clients)
@@ -233,8 +305,20 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 				detail.Requests = make([]requestTrace, 0, perClient)
 				readyAt = time.Now()
 			}
+			// A reused connection exists before the schedule starts, so that the start is not a
+			// burst of connects. Its connect belongs to no request. With one request per
+			// connection, every request includes its connect.
+			var opened net.Conn
+			var err error
+			if plan != nil && batch > 1 {
+				opened, err = net.DialTimeout("tcp4", address, timeout)
+			}
 			ready.Done()
 			<-start
+			if err != nil {
+				results[i].Errors = append(results[i].Errors, err.Error())
+				return
+			}
 			if detail != nil {
 				detail.ReadyNS = readyAt.Sub(begin).Nanoseconds()
 				detail.ReleasedNS = time.Since(begin).Nanoseconds()
@@ -245,21 +329,31 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 			if detail != nil {
 				detail.StartedNS = time.Since(begin).Nanoseconds()
 			}
-			results[i] = worker(address, want, perClient, batch, begin, detail, i)
+			results[i] = worker(address, want, perClient, batch, begin, detail, i, plan, opened)
 			if detail != nil {
 				detail.CompletedNS = time.Since(begin).Nanoseconds()
 			}
 		}()
 	}
 	ready.Wait()
+	cpu := processCPU()
 	begin = time.Now()
+	if plan != nil {
+		plan.begin = begin
+	}
 	close(start)
 	done.Wait()
 	out := result{ElapsedNS: time.Since(begin).Nanoseconds(), LatencyNS: []int64{}, Errors: []string{}}
+	if plan != nil {
+		out.CPUNS = processCPU() - cpu
+	}
 	out.Workers = traces
 	for _, worker := range results {
 		out.Connections += worker.Connections
 		out.LatencyNS = append(out.LatencyNS, worker.LatencyNS...)
+		out.BlockedNS = append(out.BlockedNS, worker.BlockedNS...)
+		out.LateNS = append(out.LateNS, worker.LateNS...)
+		out.DialNS = append(out.DialNS, worker.DialNS...)
 		out.FastLatencyNS = append(out.FastLatencyNS, worker.FastLatencyNS...)
 		out.WaitLatencyNS = append(out.WaitLatencyNS, worker.WaitLatencyNS...)
 		out.Errors = append(out.Errors, worker.Errors...)
@@ -275,15 +369,21 @@ func main() {
 	name := flag.String("workload", "plaintext", "plaintext, static JSON, or alternating mixed workload")
 	trace := flag.Bool("trace", false, "record diagnostic worker timelines")
 	stagger := flag.Duration("stagger", 0, "spread worker starts across this interval")
+	rate := flag.Int("rate", 0, "requests per second offered by all clients together; zero sends each request after the last response")
 	flag.Parse()
 	want, ok := lookup(*name)
 	if *port < 1 || *port > 65535 || *clients < 1 || *clients > 1024 ||
 		*perClient < 1 || *perClient > 4096 || *batch < 1 || *batch > 100 ||
-		*stagger < 0 || *stagger > time.Second || !ok || flag.NArg() != 0 {
+		*stagger < 0 || *stagger > time.Second || *rate < 0 || *rate > 1_000_000 ||
+		(*rate > 0 && (*trace || *stagger > 0)) || !ok || flag.NArg() != 0 {
 		log.Fatal("invalid loopback benchmark workload")
 	}
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(*port))
-	out := measure(address, want, *clients, *perClient, *batch, *trace, *stagger)
+	if *rate > 0 {
+		// Collect garbage less often, because a collection delays the sends that are due.
+		debug.SetGCPercent(400)
+	}
+	out := measure(address, want, *clients, *perClient, *batch, *trace, *stagger, *rate)
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 		log.Fatal(err)
 	}

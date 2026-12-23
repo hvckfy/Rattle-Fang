@@ -8,7 +8,8 @@ from unittest.mock import call, patch
 
 from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
-                 observe_client, observed, queue_row, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
+                 observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections,
+                 run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
                  memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
                  verify_backlog, waiting_cases, waiting_async_cases)
 
@@ -655,6 +656,139 @@ class LatencyTests(unittest.TestCase):
                                         "--bin-dir", "unused", "--output", "unused"]), \
                 patch("sys.stderr"), self.assertRaises(SystemExit):
             main()
+
+
+def rate_raw(count=200, blocked=0, late=1000, connect=0, exchange=9000, cpu=0.5, client_cpus=2, rate=1000):
+    """Timings in which every request has the same parts, at exactly the offered rate."""
+    elapsed = count * 10**9 // rate
+    return dict(latency_ns=[blocked + late + connect + exchange] * count, blocked_ns=[blocked] * count,
+                late_ns=[late] * count, dial_ns=[connect] * count, elapsed_ns=elapsed, cpu_ns=int(elapsed * cpu * client_cpus))
+
+
+class RateTests(unittest.TestCase):
+    def topology(self, root, cores):
+        for cpu, core in enumerate(cores):
+            folder = Path(root) / f"cpu{cpu}" / "topology"
+            folder.mkdir(parents=True)
+            (folder / "physical_package_id").write_text("0\n")
+            (folder / "core_id").write_text(f"{core}\n")
+        return list(range(len(cores)))
+
+    def test_split_keeps_the_threads_of_a_core_together(self):
+        for cores, server, client in (((0, 0, 1, 1), [0, 1], [2, 3]), ((0, 1, 0, 1), [0, 2], [1, 3])):
+            with tempfile.TemporaryDirectory() as temp:
+                places = placements(self.topology(temp, cores), Path(temp))
+            self.assertEqual((places["split"]["server"], places["split"]["client"]), (server, client))
+            self.assertFalse(places["split"]["core_shared_by_sides"])
+            self.assertEqual(sorted(places["shared"]["server"]), [0, 1, 2, 3])
+            self.assertEqual(places["shared"]["server"], places["shared"]["client"])
+
+    def test_split_reports_a_shared_core_and_rejects_odd_counts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cpus = self.topology(temp, (0, 0, 0))
+            self.assertTrue(placements(cpus[:2], Path(temp))["split"]["core_shared_by_sides"])
+            with self.assertRaisesRegex(ValueError, "even number"):
+                placements(cpus, Path(temp))
+
+    def test_pinned_processes_size_their_own_scheduler(self):
+        env = {"GOMAXPROCS": "4", "A": "b"}
+        self.assertEqual(pinned(["server"], env, None), (["server"], env))
+        self.assertEqual(pinned(["server"], env, [2, 3]),
+                         (["taskset", "-c", "2,3", "server"], {"GOMAXPROCS": "2", "A": "b"}))
+
+    def test_connection_count_follows_the_spread_reconnects(self):
+        self.assertEqual(rated_connections(2, 6, 4), 4)
+        self.assertEqual(rated_connections(1, 8, 4), 2)
+        self.assertEqual(rated_connections(3, 5, 1), 15)
+        self.assertEqual(rated_connections(1024, 128, 64), 2 + 1023 * 3)
+
+    def test_only_the_generator_marks_a_sample_as_client_limited(self):
+        for change, limits in (
+                ({}, []),
+                ({"late": 9000}, ["late-sends"]),
+                # A slow response delays the next sends of its worker. That is not the generator.
+                ({"blocked": 90000}, []),
+                ({"connect": 90000}, []),
+                ({"cpu": 0.89}, []),
+                ({"cpu": 0.91}, ["client-cpu"]),
+                ({"cpu": 0.95, "late": 90000}, ["client-cpu", "late-sends"])):
+            with self.subTest(change=change):
+                self.assertEqual(rate_metrics(rate_raw(**change), 1000, 2)["client_limits"], limits)
+
+    def test_late_sends_count_only_in_the_slowest_percent(self):
+        raw = rate_raw(count=1000)
+        for index in range(10):
+            raw["late_ns"][index] = 50000
+            raw["latency_ns"][index] = 59000
+        load = rate_metrics(raw, 1000, 2)
+        self.assertEqual(load["client_limits"], ["late-sends"])
+        self.assertAlmostEqual(load["slowest_percent_share"]["late"], 50 / 59)
+        self.assertEqual((load["late_p50_ms"], load["late_p99_ms"], load["exchange_p99_ms"]), (0.001, 0.001, 0.009))
+
+    def test_a_missed_rate_is_reported_without_blaming_the_client(self):
+        load = rate_metrics(rate_raw(), 1020, 2)
+        self.assertFalse(load["rate_met"])
+        self.assertAlmostEqual(load["achieved_ratio"], 1000 / 1020)
+        self.assertEqual(load["client_limits"], [])
+        self.assertTrue(rate_metrics(rate_raw(), 1000, 2)["rate_met"])
+
+    def test_incomplete_timings_are_rejected(self):
+        raw = rate_raw()
+        raw["late_ns"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            rate_metrics(raw, 1000, 2)
+
+    def test_the_slowest_server_sets_the_rate_of_every_server(self):
+        rows = [dict(framework=arm, clients=clients, diagnostic={"placement": place},
+                     measurement={"requests_per_second": rps * clients})
+                for place in ("shared", "split") for clients in (64, 256, 1024)
+                for arm, speeds in (("fang", (900, 1000, 5000)), ("gin", (700, 100, 800))) for rps in speeds]
+        capacities = rate_capacities(rows)
+        self.assertEqual(capacities["split", 64], 700 * 64)
+        arms = ("fang", "gin", "axum", "keratine")
+        places = {name: {"server": [0, 1], "client": [2, 3]} for name in ("shared", "split")}
+        cases = list(rate_cases(arms, places, capacities))
+        self.assertEqual(len(cases), 4 * 2 * 3 * 3 * 4)
+        positions = {}
+        for start in range(0, len(cases), 4):
+            block = cases[start:start + 4]
+            self.assertEqual(len({(*case[1:5], json.dumps(case[5])) for case in block}), 1)
+            for position, (arm, _, clients, _, _, options) in enumerate(block):
+                self.assertEqual(options["rate"], 700 * clients * options["offered_share"] // 100)
+                self.assertEqual(options["requests"] % clients, 0)
+                positions.setdefault((arm, clients, options["variant"]), []).append(position)
+        self.assertTrue(all(sorted(seen) == [0, 1, 2, 3] for seen in positions.values()))
+
+    def test_matrix_marks_client_limited_cells(self):
+        def fake_sample(framework, workload, clients, mode, repetition, binaries, output, env, options):
+            row = latency_row(framework, repetition, rps={"gin": 500.0}.get(framework, 1000.0), clients=clients)
+            row.update(workload=workload, mode=mode, diagnostic=options)
+            if "rate" in options:
+                self.assertEqual(options["rate"], 500 * options["offered_share"] // 100)
+                late = 90000 if (options["placement"], options["offered_share"], repetition) == ("split", 80, 1) else 0
+                row["measurement"]["latency_ms"]["p99.9"] = 2.0
+                row["measurement"]["load"] = rate_metrics(rate_raw(late=late, rate=options["rate"]), options["rate"], 2)
+            return row
+
+        places = {name: {"server": [0, 1], "client": [2, 3]} for name in ("shared", "split")}
+        with tempfile.TemporaryDirectory() as temp, \
+                patch("run.metadata", return_value={"fang_commit": "test", "cpu_model": "test"}), \
+                patch("run.binary_identity", return_value={}), \
+                patch("run.placements", return_value=places), \
+                patch("run.sample", side_effect=fake_sample), \
+                patch("run.os.sched_getaffinity", return_value={0, 1, 2, 3}, create=True), \
+                patch.object(sys, "argv", ["run.py", "--matrix", "rate", "--bin-dir", temp, "--output", temp]):
+            self.assertEqual(main(), 0)
+            result = json.loads((Path(temp) / "rate-results.json").read_text())
+            text = (Path(temp) / "summary.md").read_text()
+        self.assertEqual((len(result["calibration"]["samples"]), len(result["samples"])), (72, 288))
+        self.assertEqual(len(result["comparisons"]), 72)
+        self.assertEqual({cell["requests_per_second"] for cell in result["calibration"]["capacities"]}, {500.0})
+        for cell in result["comparisons"]:
+            expected = 1 if (cell["placement"], cell["offered_share"]) == ("split", 80) else 0
+            self.assertEqual((cell["client_limited"], cell["rate_missed"]), (expected, 0))
+        self.assertEqual(text.count("**1/4** `late-sends`"), 12)
+        self.assertEqual(text.count("| 0 | 0/4 |"), 60)
 
 
 class ListenerTests(unittest.TestCase):

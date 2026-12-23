@@ -33,6 +33,7 @@ on:
           - sse
           - memory
           - adaptive
+          - rate
         default: routine
       revisions:
         description: Full Fang commit hashes for latency or Fang-only matrices; first is reference (empty = one Fang in Fang-only)
@@ -154,7 +155,7 @@ jobs:
     if: ${{ always() && !cancelled() && needs.changes.outputs.benchmark != 'false' }}
     name: ${{ inputs.matrix == 'listener' && 'Stock listener observation' || inputs.matrix == 'diagnostic' && 'Manual batch diagnostics' || 'Benchmark workload' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.matrix == 'latency' || inputs.matrix == 'fang-latency' || inputs.matrix == 'fang-extended' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'keratine' || inputs.matrix == 'memory' || inputs.matrix == 'adaptive' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.adaptive == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.keratine == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
+    timeout-minutes: ${{ (inputs.matrix == 'latency' || inputs.matrix == 'fang-latency' || inputs.matrix == 'fang-extended' || inputs.matrix == 'waiting' || inputs.matrix == 'waiting-async' || inputs.matrix == 'keratine' || inputs.matrix == 'memory' || inputs.matrix == 'adaptive' || inputs.matrix == 'rate' || needs.changes.outputs.memory == 'true' || needs.changes.outputs.adaptive == 'true' || needs.changes.outputs.waiting == 'true' || needs.changes.outputs.waiting_async == 'true' || needs.changes.outputs.keratine == 'true' || needs.changes.outputs.regression == 'true') && 180 || 90 }}
     env:
       GOTOOLCHAIN: local
       GOOS: linux
@@ -260,7 +261,7 @@ jobs:
             install -m 755 target/release/axum-server "$RUNNER_TEMP/benchmark-bin/axum"
           } > "$log" 2>&1
       - name: Build the pinned proof-enabled O3 Keratine fixture
-        if: env.BENCHMARK_MATRIX == 'keratine' || env.BENCHMARK_MATRIX == 'routine' || env.BENCHMARK_MATRIX == 'extended'
+        if: env.BENCHMARK_MATRIX == 'keratine' || env.BENCHMARK_MATRIX == 'routine' || env.BENCHMARK_MATRIX == 'extended' || env.BENCHMARK_MATRIX == 'rate'
         working-directory: benchmarks/keratine
         run: |
           log="$RUNNER_TEMP/benchmark-output/keratine-build.log"
@@ -322,7 +323,7 @@ jobs:
           arguments=(--matrix "$BENCHMARK_MATRIX")
           for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
           command=(python3 -I benchmarks/run.py)
-          if [[ "$FANG_ONLY" == true || "$BENCHMARK_MATRIX" == extended || "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == keratine || "$BENCHMARK_MATRIX" == memory || "$BENCHMARK_MATRIX" == adaptive ]]; then
+          if [[ "$FANG_ONLY" == true || "$BENCHMARK_MATRIX" == extended || "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == keratine || "$BENCHMARK_MATRIX" == memory || "$BENCHMARK_MATRIX" == adaptive || "$BENCHMARK_MATRIX" == rate ]]; then
             # The runner tracks loopback connections for two minutes after they close. This matrix opens
             # enough to fill that table, and the kernel then drops new connections to every server.
             sudo ip netns add latency
