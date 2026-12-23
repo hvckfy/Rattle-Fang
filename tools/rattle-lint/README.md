@@ -1,10 +1,12 @@
-# rattle-lint (0.1.0, experimental tool)
+# Fang's native naming and coverage checker (0.1.0, experimental)
 
 Standalone native Rattle executable and reusable lint library. No Fang core or runtime dependency, new external parser, or FFI. Pinned Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1. This is a conservative **lexical subset**, not the compiler, formatter, proof checker, semantic name resolver or production quality gate. It never writes source, expands macros, or offers automatic fixes. Hosted CI only under the repository's build policy.
 
 The pinned upstream [compiler parser](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/syntax) and [formatter](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/tools/format) have exact syntax spans; the formatter also documents refusal cases. Both compiler syntax and format targets use `proves_on_build=False`, front compiler logic and eight threads; syntax is marked large. Linking them into this small standalone tool was not selected without new dependency/hosted resource review. The lexer instead conservatively recognizes an explicitly smaller grammar. Upstream [AnTT marker inventory](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/syntax/src/glance.rt) informs whole-file unsupported detection, including the `for` + quoted-literal form.
 
 ## CLI
+
+Use this repository's `//:rattle_lint_cli` Bazel target and `bazel-bin/rattle_lint_cli` executable. [RattleKit v0.2.0](https://github.com/ohernandezdev/rattlekit/tree/v0.2.0) provides a different `rattle-lint` command on `PATH`; do not substitute it for Fang's checker in CI or when reproducing findings.
 
 ```sh
 bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:rattle_lint_cli
@@ -17,7 +19,7 @@ The existing independent tool module uses the pinned compiler; the above command
 
 **Rust lexical subset (`coverage=supported-subset`).** Explicit crate-level `#![dialect(Rust)]` .rt files and implicit Rust .rs files use the declaration and binding checks below. Proof/ghost/AnTT markers outside opaque groups, unknown Unicode identifier/punctuation forms, ambiguous/unbalanced lexical delimiters or incomplete literals produce **whole-file unsupported coverage** rather than partial naming findings. UTF-8 is validated; quoted/byte/raw string and character/lifetime boundaries, line comments and nested block comments are recognized. Attributes and balanced macro rules/invocation bodies are opaque and counted, never analyzed as source declarations. Lexer/parser ambiguities inside those groups also fail closed. No language syntax, duplicate declaration, import, shadowing, semantic binding, dead-code, or macro-expanded name claims. The normal compiler remains authoritative.
 
-**Common Rattle free-function headers (`coverage=declaration-headers-only`).** An .rt file with no explicit dialect marker, or the literal initial `#![dialect(Rattle)]`, is eligible for a separately reported, narrower check. This does not resolve inherited module dialects. The file may contain simple path imports and top-level free functions with simple visibility, selected attributes (`total`, `partial`, `never_panics`), balanced parameter groups, a simple result type, and optional repeated named or anonymous `requires`/`ensures` clauses before the actual body. Only **function names (RL001) and final newline (RL004)** are checked. Parameters, labels, contract expressions and function bodies are opaque, including all proof semantics and names inside them. Unsupported top-level forms, unknown attributes, or missing/ambiguous boundaries invalidate the whole file and discard earlier findings. A file with no checked function is not silently marked covered. This is not a syntax-validity or proof verdict.
+**Common Rattle declaration headers (`coverage=declaration-headers-only`).** An .rt file with no explicit dialect marker, or the literal initial `#![dialect(Rattle)]`, is eligible for a separately reported, narrower check. This does not resolve inherited module dialects. The subset accepts simple/flat grouped imports, simple visibility, selected known attributes (`total`, `partial`, `never_panics`, `test`, `cfg(test)`, built-in derives), simple modules, non-generic struct/enum item names, literal-initialized constants and free-function headers. For functions, balanced parameter groups, a bounded subset of reference/slice/path/generic result types, and repeated named or anonymous `requires`/`ensures` clauses before the actual body are recognized. Only these item names (RL001–RL003) and final newline (RL004) are checked. Fields, variants, imports, labels, parameters, contracts, function bodies, nested modules and simple inherent implementation bodies are opaque. Trait/generic implementations, custom attributes, aliases/nested import trees, unknown boundaries and unsupported top-level items invalidate the whole file and discard earlier potential findings. A file with no checked declaration is not silently marked covered. This is not a syntax-validity, macro-expansion or proof verdict.
 
 | Rule | Definite lexical name/context |
 | --- | --- |
@@ -42,13 +44,13 @@ src/legacy.rt	RL001	ExternalABI	external interface spelling, issue #123
 generated/schema.rs	RL000	-	deterministically generated upstream, issue #123
 ```
 
-A matching finding is rendered as suppressed with the exact rationale, never silently discarded. Future CI should use reviewed trusted configuration, not accept candidate exemptions as approvals.
+A matching finding is rendered as suppressed with the exact rationale, never silently discarded. Trusted CI applies the reviewed base configuration to both revisions; a candidate-proposed exemption requires separate review.
 
 ## Evidence and next milestone
 
 The [initial pinned hosted run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51347201233) completed the standalone proof-enabled build (90 Bazel actions), native fixtures and actual CLI exit/output checks at revision `507bec41fbe8020ed7ac665b5dfcc78054238097`. It tested the tool, not the repository-wide quality of Fang sources.
 
-Dedicated hosted Ubuntu 24.04 proof-enabled CLI/library/fixture builds (fallback disabled) and finite unit/CLI negative tests for comments/literals/raw delimiters, opaque macros, unsupported proof/dialect text, invalid or limited inputs, exact suppression, naming diagnostics, duplicate paths/config and special-file/symlink refusal. These checks do not prove full grammar equivalence or semantic correctness. Initial tool only; Fang style guide, proof-policy change warnings, full baseline inventory grouped by exact violations, trusted changed-file policy and ratcheting CI follow after actual hosted evidence and independent review. No source cleanup or public API rename is part of this initial tool.
+Dedicated hosted Ubuntu 24.04 proof-enabled CLI/library/fixture builds (fallback disabled) and finite unit/CLI negative tests for comments/literals/raw delimiters, opaque macros, unsupported proof/dialect text, invalid or limited inputs, exact suppression, naming diagnostics, duplicate paths/config and special-file/symlink refusal. These checks do not prove full grammar equivalence or semantic correctness. The [coding conventions](../../docs/CODE_STYLE.md) and trusted changed-file review cover how to handle findings, literal proof-policy changes and gaps in coverage. No source cleanup or public API rename is part of this initial tool.
 
 ## Read-only repository inventory
 
