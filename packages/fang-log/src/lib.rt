@@ -1,0 +1,290 @@
+#![dialect(Rust)]
+
+//! Optional bounded queued sink for Fang's borrowed dispatch events.
+use fang::{RequestLogDraft, RequestLogEvent, RequestLogRoute};
+use std::io;
+use std::mem;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const METHOD_LIMIT: usize = 32;
+pub const PATTERN_LIMIT: usize = 256;
+pub const QUEUE_LIMIT: usize = 4096;
+const POLL: Duration = Duration::from_millis(1);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RouteKind { Matched, NotFound, MethodNotAllowed, CorsPreflight, InvalidUpgrade }
+
+/// The input is a redacted Fang event. Labels are exact registered bytes;
+/// oversized labels are rejected rather than silently truncated.
+pub struct Record {
+    pub route: RouteKind,
+    method: [u8; METHOD_LIMIT],
+    method_len: usize,
+    pattern: [u8; PATTERN_LIMIT],
+    pattern_len: usize,
+    pub status: Option<u16>,
+    pub draft: RequestLogDraft,
+    pub elapsed: Option<Duration>,
+}
+impl Record {
+    pub fn from_event(event: &RequestLogEvent<'_>) -> Option<Record> {
+        let mut r = Record {
+            route: RouteKind::NotFound,
+            method: [0; METHOD_LIMIT], method_len: 0,
+            pattern: [0; PATTERN_LIMIT], pattern_len: 0,
+            status: event.status, draft: event.draft, elapsed: event.elapsed,
+        };
+        r.route = match event.route {
+            RequestLogRoute::Matched { method, pattern } => {
+                if method.len() > METHOD_LIMIT || pattern.len() > PATTERN_LIMIT { return None; }
+                r.method_len = method.len();
+                r.pattern_len = pattern.len();
+                r.method[..method.len()].copy_from_slice(method);
+                r.pattern[..pattern.len()].copy_from_slice(pattern);
+                RouteKind::Matched
+            }
+            RequestLogRoute::NotFound => RouteKind::NotFound,
+            RequestLogRoute::MethodNotAllowed => RouteKind::MethodNotAllowed,
+            RequestLogRoute::CorsPreflight => RouteKind::CorsPreflight,
+            RequestLogRoute::InvalidUpgrade => RouteKind::InvalidUpgrade,
+        };
+        Some(r)
+    }
+    pub fn method(&self) -> &[u8] { &self.method[..self.method_len] }
+    pub fn pattern(&self) -> &[u8] { &self.pattern[..self.pattern_len] }
+}
+
+struct Counter {
+    value: AtomicU64,
+    saturated: AtomicBool,
+}
+impl Counter {
+    fn new() -> Counter { Counter { value: AtomicU64::new(0), saturated: AtomicBool::new(false) } }
+    // A single atomic RMW, not a spin loop. If overflow occurs, publish a
+    // permanent saturation marker. Concurrent snapshots are not coherent.
+    fn add(&self, n: u64) {
+        if self.saturated.load(Ordering::Acquire) { return; }
+        let old = self.value.fetch_add(n, Ordering::AcqRel);
+        if n > u64::MAX - old { self.saturated.store(true, Ordering::Release); }
+    }
+    fn get(&self) -> u64 {
+        let n = self.value.load(Ordering::Acquire);
+        if self.saturated.load(Ordering::Acquire) { u64::MAX } else { n }
+    }
+}
+
+struct Shared {
+    // All queue lock acquisitions follow this one-attempt admission gate.
+    gate: AtomicBool,
+    queue: Mutex<Vec<Record>>,
+    limit: usize,
+    closed: AtomicBool,
+    abandon: AtomicBool,
+    done: AtomicBool,
+    failed: AtomicBool,
+    accepted: Counter,
+    contention: Counter,
+    full: Counter,
+    oversize: Counter,
+    closed_drop: Counter,
+    written: Counter,
+    uncertain: Counter,
+    discarded: Counter,
+}
+impl Shared {
+    fn enter(&self) -> bool {
+        self.gate.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+    fn leave(&self) { self.gate.store(false, Ordering::Release); }
+}
+
+/// Counters are independent, non-coherent snapshots. At quiescence:
+/// accepted = written + uncertain + discarded (unless counters saturate).
+/// Each submission belongs to accepted or exactly one admission drop.
+#[derive(Clone, Copy, Debug)]
+pub struct Counts {
+    pub accepted: u64,
+    pub contention: u64,
+    pub full: u64,
+    pub oversize: u64,
+    pub closed: u64,
+    pub written: u64,
+    /// Entire attempted batch whose writer returned an error; delivery unknown.
+    pub uncertain: u64,
+    /// Accepted records never passed to the writer (failure or abandonment).
+    pub discarded: u64,
+}
+
+#[derive(Clone)]
+pub struct Producer { state: Arc<Shared> }
+impl Producer {
+    /// One bounded submission: no I/O, allocation, wait or retry.
+    pub fn submit(&self, event: &RequestLogEvent<'_>) {
+        let s = &self.state;
+        if s.closed.load(Ordering::Acquire) {
+            s.closed_drop.add(1);
+            return;
+        }
+        let Some(record) = Record::from_event(event) else {
+            s.oversize.add(1);
+            return;
+        };
+        if !s.enter() {
+            s.contention.add(1);
+            return;
+        }
+        // No callback, I/O or allocation under this gate. Queue lock is
+        // uncontended by construction; capacity was reserved at start.
+        {
+            let mut queue = s.queue.lock();
+            if s.closed.load(Ordering::Acquire) {
+                s.closed_drop.add(1);
+            } else if queue.len() == s.limit {
+                s.full.add(1);
+            } else {
+                queue.push(record);
+                s.accepted.add(1);
+            }
+        }
+        s.leave();
+    }
+    pub fn counts(&self) -> Counts {
+        let s = &self.state;
+        Counts {
+            accepted: s.accepted.get(), contention: s.contention.get(), full: s.full.get(),
+            oversize: s.oversize.get(), closed: s.closed_drop.get(), written: s.written.get(),
+            uncertain: s.uncertain.get(), discarded: s.discarded.get(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shutdown { Drained, WriterFailed, TimedOut, ClockUnavailable }
+
+/// Owns one worker and two fixed-capacity buffers. Producer clones cannot
+/// restart it. Dropping this owner closes admission and requests abandonment.
+pub struct QueuedLog { producer: Producer }
+impl QueuedLog {
+    /// Queue limits are 1..=4096, batch limits 1..=queue_limit. The caller
+    /// must keep writer callbacks nonpanicking and bound their own I/O.
+    pub fn start<F: FnMut(&[Record]) -> io::Result<()> + Send + 'static>(
+        queue_limit: usize, batch_limit: usize, writer: F,
+    ) -> io::Result<QueuedLog> {
+        if queue_limit == 0 || queue_limit > QUEUE_LIMIT || batch_limit == 0 || batch_limit > queue_limit {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let state = Arc::new(Shared {
+            gate: AtomicBool::new(false), queue: Mutex::new(Vec::with_capacity(queue_limit)), limit: queue_limit,
+            closed: AtomicBool::new(false), abandon: AtomicBool::new(false),
+            done: AtomicBool::new(false), failed: AtomicBool::new(false),
+            accepted: Counter::new(), contention: Counter::new(), full: Counter::new(), oversize: Counter::new(),
+            closed_drop: Counter::new(), written: Counter::new(), uncertain: Counter::new(), discarded: Counter::new(),
+        });
+        let spare = Vec::with_capacity(queue_limit);
+        let worker = state.clone();
+        thread::spawn_detached(move || consume(worker, spare, batch_limit, writer));
+        Ok(QueuedLog { producer: Producer { state } })
+    }
+    pub fn producer(&self) -> Producer { self.producer.clone() }
+    pub fn counts(&self) -> Counts { self.producer.counts() }
+
+    /// Stop new admission, then wait at most the requested monotonic budget
+    /// (scheduler/clock resolution applies). Timeouts abandon pending records.
+    /// No arbitrary blocked callback can be interrupted by this method.
+    pub fn shutdown(&self, timeout: Duration) -> Shutdown {
+        let s = &self.producer.state;
+        s.closed.store(true, Ordering::Release);
+        let start = match Instant::try_now() {
+            Ok(x) => x,
+            Err(_) => {
+                s.abandon.store(true, Ordering::Release);
+                return Shutdown::ClockUnavailable;
+            }
+        };
+        loop {
+            if s.done.load(Ordering::Acquire) {
+                if s.failed.load(Ordering::Acquire) { return Shutdown::WriterFailed; }
+                if s.abandon.load(Ordering::Acquire) { return Shutdown::TimedOut; }
+                return Shutdown::Drained;
+            }
+            let elapsed = match Instant::try_now() {
+                Ok(now) => now.checked_duration_since(start),
+                Err(_) => None,
+            };
+            let Some(elapsed) = elapsed else {
+                s.abandon.store(true, Ordering::Release);
+                return Shutdown::ClockUnavailable;
+            };
+            if elapsed >= timeout {
+                s.abandon.store(true, Ordering::Release);
+                return Shutdown::TimedOut;
+            }
+            let remaining = timeout - elapsed;
+            thread::sleep(if remaining < POLL { remaining } else { POLL });
+        }
+    }
+}
+impl Drop for QueuedLog {
+    fn drop(&mut self) {
+        let s = &self.producer.state;
+        s.closed.store(true, Ordering::Release);
+        if !s.done.load(Ordering::Acquire) { s.abandon.store(true, Ordering::Release); }
+    }
+}
+
+fn consume<F: FnMut(&[Record]) -> io::Result<()> + Send + 'static>(
+    s: Arc<Shared>, mut batch: Vec<Record>, batch_limit: usize, mut writer: F,
+) {
+    loop {
+        if !s.enter() {
+            thread::sleep(POLL);
+            continue;
+        }
+        {
+            let mut queue = s.queue.lock();
+            mem::swap(&mut *queue, &mut batch);
+        }
+        // Observe close while exclusive: any producer accepted before close
+        // either is in this batch or must acquire the gate before our next poll.
+        let closed = s.closed.load(Ordering::Acquire);
+        s.leave();
+        if batch.is_empty() {
+            if closed { break; }
+            thread::sleep(POLL);
+            continue;
+        }
+        let mut i = 0;
+        while i < batch.len() {
+            if s.abandon.load(Ordering::Acquire) || s.failed.load(Ordering::Acquire) {
+                s.discarded.add((batch.len() - i) as u64);
+                break;
+            }
+            let end = (i + batch_limit).min(batch.len());
+            match writer(&batch[i..end]) {
+                Ok(()) => s.written.add((end - i) as u64),
+                Err(_) => {
+                    s.uncertain.add((end - i) as u64);
+                    s.discarded.add((batch.len() - end) as u64);
+                    s.failed.store(true, Ordering::Release);
+                    s.closed.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            i = end;
+        }
+        batch.clear();
+    }
+    // Drop callback and both owned-in-worker resources before marking done.
+    drop(writer);
+    drop(batch);
+    s.done.store(true, Ordering::Release);
+}
+
+mod json;
+pub use json::json_line;
+
+#[cfg(test)]
+mod tests;

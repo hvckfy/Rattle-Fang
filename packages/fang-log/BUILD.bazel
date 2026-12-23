@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+rattle_library(
+    name = "fang_log",
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    const_eval = True,
+    visibility = ["//visibility:public"],
+)
+rattle_test(name = "queue_test", crate = ":fang_log")

@@ -1,0 +1,137 @@
+use super::*;
+
+fn event() -> RequestLogEvent<'static> {
+    RequestLogEvent {
+        route: RequestLogRoute::Matched { method: b"GET", pattern: b"/v/:id" },
+        status: Some(200), draft: RequestLogDraft::Buffered, elapsed: Some(Duration::from_millis(1)),
+    }
+}
+fn wait(flag: &AtomicBool) {
+    for _ in 0..5000 {
+        if flag.load(Ordering::Acquire) { return; }
+        thread::sleep(POLL);
+    }
+    assert!(false, "worker flag deadline");
+}
+fn total(c: Counts) -> u64 { c.accepted + c.contention + c.full + c.oversize + c.closed }
+
+#[test]
+fn exact_normal_saturation_and_json() {
+    let c = Counter::new();
+    c.add(1);
+    assert_eq!(c.get(), 1);
+    c.value.store(u64::MAX - 1, Ordering::Release);
+    c.add(2);
+    assert_eq!(c.get(), u64::MAX);
+    c.add(1);
+    assert_eq!(c.get(), u64::MAX);
+    let r = Record::from_event(&RequestLogEvent {
+        route: RequestLogRoute::Matched { method: b"GET", pattern: b"/x\"\\\n\xff" },
+        status: None, draft: RequestLogDraft::Deferred, elapsed: None,
+    }).unwrap();
+    assert_eq!(json_line(&r).as_slice(), b"{\"route\":\"matched\",\"method\":\"GET\",\"pattern\":\"/x\\u0022\\u005c\\u000a\\u00ff\",\"status\":null,\"draft\":\"deferred\",\"elapsed_ns\":null}\n");
+    let r = Record::from_event(&event()).unwrap();
+    assert_eq!(json_line(&r).as_slice(), b"{\"route\":\"matched\",\"method\":\"GET\",\"pattern\":\"/v/:id\",\"status\":200,\"draft\":\"buffered\",\"elapsed_ns\":1000000}\n");
+    assert!(QueuedLog::start(0, 1, |_| Ok(())).is_err());
+    assert!(QueuedLog::start(1, 2, |_| Ok(())).is_err());
+}
+
+#[test]
+fn blocked_writer_cannot_hold_producers_and_shutdown_is_bounded() {
+    let started = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let start_flag = started.clone();
+    let release_flag = release.clone();
+    let owner = QueuedLog::start(4, 1, move |batch| {
+        assert_eq!(batch.len(), 1);
+        start_flag.store(true, Ordering::Release);
+        wait(&release_flag);
+        Ok(())
+    }).unwrap();
+    let p = owner.producer();
+    // Acquire the same admission gate deliberately to deterministically
+    // verify no waiting on gate contention.
+    let mut held = false;
+    for _ in 0..5000 {
+        if p.state.enter() { held = true; break; }
+        thread::sleep(POLL);
+    }
+    assert!(held);
+    p.submit(&event());
+    p.state.leave();
+    assert_eq!(p.counts().contention, 1);
+    // Initial acceptance while the polling worker may briefly hold the gate.
+    let mut submissions = 1u64;
+    while p.counts().accepted == 0 {
+        p.submit(&event());
+        submissions += 1;
+        if submissions > 5000 { assert!(false); }
+        thread::sleep(POLL);
+    }
+    wait(&started);
+    let oversized = [b'a'; PATTERN_LIMIT + 1];
+    p.submit(&RequestLogEvent {
+        route: RequestLogRoute::Matched { method: b"GET", pattern: &oversized },
+        status: Some(200), draft: RequestLogDraft::Buffered, elapsed: None,
+    });
+    submissions += 1;
+    assert_eq!(p.counts().oversize, 1);
+    let mut producers = Vec::new();
+    for _ in 0..4 {
+        let q = p.clone();
+        producers.push(thread::spawn(move || {
+            for _ in 0..256 { q.submit(&event()); }
+        }));
+    }
+    for t in producers { t.join(); }
+    submissions += 1024;
+    assert!(!release.load(Ordering::Acquire));
+    let c = p.counts();
+    assert!(c.full > 0);
+    assert_eq!(total(c), submissions);
+    let before = Instant::now();
+    assert_eq!(owner.shutdown(Duration::from_millis(20)), Shutdown::TimedOut);
+    assert!(Instant::now().duration_since(before) < Duration::from_secs(2));
+    p.submit(&event());
+    assert_eq!(p.counts().closed, 1);
+    release.store(true, Ordering::Release);
+    wait(&p.state.done);
+    let c = p.counts();
+    assert_eq!(total(c), submissions + 1);
+    assert_eq!(c.accepted, c.written + c.uncertain + c.discarded);
+    assert_eq!(c.uncertain, 0);
+    assert!(c.discarded > 0);
+}
+
+#[test]
+fn fail_stop_without_duplicate_retry_and_clean_drain() {
+    let writes = Arc::new(AtomicU64::new(0));
+    let calls = writes.clone();
+    let owner = QueuedLog::start(8, 2, move |batch| {
+        calls.fetch_add(batch.len() as u64, Ordering::AcqRel);
+        Err(io::Error::from(io::ErrorKind::BrokenPipe))
+    }).unwrap();
+    let p = owner.producer();
+    for _ in 0..5000 {
+        if p.counts().accepted > 0 { break; }
+        p.submit(&event());
+        thread::sleep(POLL);
+    }
+    assert!(p.counts().accepted > 0);
+    assert_eq!(owner.shutdown(Duration::from_secs(2)), Shutdown::WriterFailed);
+    let c = p.counts();
+    assert_eq!(c.written, 0);
+    assert_eq!(c.uncertain, writes.load(Ordering::Acquire));
+    assert!(c.uncertain > 0);
+    assert_eq!(c.accepted, c.uncertain + c.discarded);
+    p.submit(&event());
+    assert_eq!(p.counts().closed, 1);
+    let owner = QueuedLog::start(16, 4, |_| Ok(())).unwrap();
+    let p = owner.producer();
+    for _ in 0..128 { p.submit(&event()); }
+    assert_eq!(owner.shutdown(Duration::from_secs(2)), Shutdown::Drained);
+    let c = p.counts();
+    assert_eq!(total(c), 128);
+    assert_eq!(c.accepted, c.written);
+    assert_eq!(c.uncertain + c.discarded, 0);
+}

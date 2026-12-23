@@ -1,0 +1,71 @@
+use super::{Record, RouteKind};
+use fang::RequestLogDraft;
+
+fn decimal(out: &mut Vec<u8>, mut n: u128) {
+    let mut digits = [0u8; 39];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 { break; }
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
+// Explicit byte encoding: printable ASCII except quote/backslash is literal,
+// all other bytes are escaped as U+00XX. Reversible independent of UTF-8.
+fn quoted(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8] = b"0123456789abcdef";
+    out.push(b'"');
+    for b in bytes {
+        let v = *b;
+        if (32..127).contains(&v) && v != b'"' && v != b'\\' {
+            out.push(v);
+        } else {
+            out.extend_from_slice(b"\\u00");
+            out.push(HEX[(v >> 4) as usize]);
+            out.push(HEX[(v & 15) as usize]);
+        }
+    }
+    out.push(b'"');
+}
+
+/// Generate one JSON Lines record on the writer side. No timestamp or
+/// request identifiers are invented. Method/pattern use byte-wise escaping.
+pub fn json_line(r: &Record) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2048);
+    out.extend_from_slice(b"{\"route\":");
+    let category: &[u8] = match r.route {
+        RouteKind::Matched => b"matched",
+        RouteKind::NotFound => b"not_found",
+        RouteKind::MethodNotAllowed => b"method_not_allowed",
+        RouteKind::CorsPreflight => b"cors_preflight",
+        RouteKind::InvalidUpgrade => b"invalid_upgrade",
+    };
+    quoted(&mut out, category);
+    out.extend_from_slice(b",\"method\":");
+    if r.route == RouteKind::Matched { quoted(&mut out, r.method()); }
+    else { out.extend_from_slice(b"null"); }
+    out.extend_from_slice(b",\"pattern\":");
+    if r.route == RouteKind::Matched { quoted(&mut out, r.pattern()); }
+    else { out.extend_from_slice(b"null"); }
+    out.extend_from_slice(b",\"status\":");
+    match r.status { Some(n) => decimal(&mut out, n as u128), None => out.extend_from_slice(b"null") }
+    out.extend_from_slice(b",\"draft\":");
+    let draft: &[u8] = match r.draft {
+        RequestLogDraft::Buffered => b"buffered",
+        RequestLogDraft::Stream => b"stream",
+        RequestLogDraft::Upgrade => b"upgrade",
+        RequestLogDraft::Deferred => b"deferred",
+        RequestLogDraft::Rejected => b"rejected",
+    };
+    quoted(&mut out, draft);
+    out.extend_from_slice(b",\"elapsed_ns\":");
+    match r.elapsed {
+        Some(duration) => decimal(&mut out, duration.as_nanos()),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b"}\n");
+    out
+}
