@@ -1,0 +1,82 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, Response, Server, ServerConfig, Status};
+use fang_prometheus::{Exporter, Format, ScrapeConfig};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let Some(option) = args.next_bytes() else { return Err(io::ErrorKind::InvalidInput.into()); };
+    let scrape = option == b"--scrape";
+    let enabled = if scrape || option == b"--metrics" { true }
+        else if option == b"--disabled" { false }
+        else { return Err(io::ErrorKind::InvalidInput.into()); };
+    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }
+    let mut app = App::new();
+    app.get(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
+    app.get(b"/json", |_, _| {
+        Response::json(Status::Ok, b"{\"message\":\"Hello, World!\"}".to_vec()).map_err(|_| ApplicationError::Internal)
+    })?;
+    // Only the enabled arm constructs the immutable metrics state.
+    let metrics = if enabled { Some(app.enable_metrics()) } else { None };
+    let router = app.into_router()?;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let admin = if scrape {
+        let handle = metrics.as_ref().ok_or(io::ErrorKind::InvalidInput)?.clone();
+        let exporter = Exporter::new(handle,
+            ScrapeConfig { max_bytes: 64 * 1024, min_interval: Duration::from_millis(1) },
+            |request| {
+                let v = request.header_values(b"Authorization");
+                v.len() == 1 && v[0] == b"Bearer fang-fixture-token"
+            })?;
+        let mut builder = App::new();
+        builder.get(b"/metrics", move |r, _| exporter.respond(r, Format::PrometheusText))?;
+        let router = builder.into_router()?;
+        let mut config = ServerConfig::default();
+        config.response_body_limit = 64 * 1024;
+        config.read_timeout = Duration::from_secs(2);
+        config.write_timeout = Duration::from_millis(500);
+        let listener = Server::bind("127.0.0.1:0", config)?;
+        let port = listener.local_addr()?.port();
+        Some((router, listener, port))
+    } else { None };
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let stop_ref = &stop;
+        let admin_thread = if let Some((router, listener, admin_port)) = admin {
+            println!("ADMIN {}", admin_port);
+            Some(scope.spawn(move || listener.run_concurrent(&router, stop_ref,
+                ConcurrentConfig { workers: 1, queue_capacity: 2, drain_timeout: Duration::ZERO })))
+        } else { None };
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, ConcurrentConfig {
+            workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO,
+        });
+        control.join().unwrap()?;
+        if let Some(worker) = admin_thread { worker.join().unwrap()?; }
+        served
+    })?;
+    let mut count = 0u64;
+    let mut missing = 0u64;
+    if let Some(handle) = metrics {
+        let s = handle.snapshot().ok_or(io::ErrorKind::InvalidData)?;
+        if s.active_connections != 0 || s.busy_workers != 0 || s.refused_connections != 0 ||
+            s.descriptor_shortages != 0 || s.memory_shortages != 0 { return Err(io::ErrorKind::InvalidData.into()); }
+        for row in &s.routes {
+            for n in row.status_classes { count += n; }
+            missing += row.missing_clock;
+        }
+    }
+    println!("METRIC_COUNTS {} {}", count, missing);
+    Ok(())
+}

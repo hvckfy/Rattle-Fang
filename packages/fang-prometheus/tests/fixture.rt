@@ -1,0 +1,67 @@
+#![dialect(Rust)]
+// Loopback-only integration fixture. Both listeners stop when their launcher closes stdin.
+use fang::{App, ApplicationError, ConcurrentConfig, Request, Response, Server, ServerConfig};
+use fang_prometheus::{Exporter, Format, ScrapeConfig, MAX_EXPOSITION_BYTES};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn authorized(request: &Request) -> bool {
+    let values = request.header_values(b"Authorization");
+    values.len() == 1 && values[0] == b"Bearer fang-fixture-token"
+}
+
+fn main() -> io::Result<()> {
+    let mut data = App::new();
+    let metrics = data.enable_metrics();
+    data.get(b"/items/:id", |_, _| Response::text("ok"))?;
+    data.get(b"/fail", |_, _| Err(ApplicationError::Internal))?;
+    data.get(b"/encoded/%22", |_, _| Response::text("encoded"))?;
+    // Registered patterns, not user input: exercise larger scrapes without extra requests.
+    for index in 0..32 {
+        let mut path = b"/configured/".to_vec();
+        path.extend_from_slice(index.to_string().as_bytes());
+        path.push(b'/');
+        path.extend_from_slice(&[b'x'; 512]);
+        data.get(&path, |_, _| Response::text("configured"))?;
+    }
+
+    let data_router = data.into_router()?;
+    let data_server = Server::bind("127.0.0.1:0", ServerConfig::default())?;
+    let mut admin = App::new();
+    for (path, format, max_bytes, interval_ms) in [
+        (b"/metrics".as_slice(), Format::PrometheusText, MAX_EXPOSITION_BYTES, 10),
+        (b"/openmetrics".as_slice(), Format::OpenMetricsText, MAX_EXPOSITION_BYTES, 10),
+        (b"/limited".as_slice(), Format::PrometheusText, 32, 10),
+        (b"/rate".as_slice(), Format::PrometheusText, MAX_EXPOSITION_BYTES, 30_000),
+    ] {
+        let config = ScrapeConfig { max_bytes, min_interval: Duration::from_millis(interval_ms) };
+        let exporter = Exporter::new(metrics.clone(), config, authorized)?;
+        admin.get(path, move |r, _| exporter.respond(r, format))?;
+    }
+    let admin_router = admin.into_router()?;
+    let mut config = ServerConfig::default();
+    config.response_body_limit = MAX_EXPOSITION_BYTES;
+    config.read_timeout = Duration::from_secs(2);
+    config.write_timeout = Duration::from_millis(200);
+    let admin_server = Server::bind("127.0.0.1:0", config)?;
+    let data_port = data_server.local_addr()?.port();
+    let admin_port = admin_server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let admin = scope.spawn(|| admin_server.run_concurrent(&admin_router, &stop,
+            ConcurrentConfig { workers: 2, queue_capacity: 4, drain_timeout: Duration::ZERO }));
+        println!("READY {} {}", data_port, admin_port);
+        let served = data_server.run_concurrent(&data_router, &stop,
+            ConcurrentConfig { workers: 4, queue_capacity: 16, drain_timeout: Duration::ZERO });
+        control.join().unwrap()?;
+        admin.join().unwrap()?;
+        served
+    })
+}

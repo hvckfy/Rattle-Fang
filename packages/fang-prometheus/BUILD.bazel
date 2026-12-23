@@ -1,0 +1,25 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "fang_prometheus",
+    const_eval = True,
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(name = "renderer_test", crate = ":fang_prometheus")
+
+rattle_binary(
+    name = "fixture",
+    root = "tests/fixture.rt",
+    srcs = ["tests/fixture.rt"],
+    deps = [":fang_prometheus", "@fang//:fang", "@rattle//library/std"],
+)
+
+rattle_binary(
+    name = "bench_server",
+    root = "bench/server.rt",
+    srcs = ["bench/server.rt"],
+    deps = [":fang_prometheus", "@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+)

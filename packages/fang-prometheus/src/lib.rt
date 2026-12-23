@@ -1,0 +1,222 @@
+#![dialect(Rust)]
+
+//! Bounded, opt-in exposition of a previously captured Fang metrics snapshot.
+//! No application listener, exporter thread or HTTP endpoint is installed by default.
+use fang::{ApplicationError, MetricRoute, MetricsHandle, MetricsSnapshot, Request, Response, Status,
+    MAX_METRIC_METHOD_BYTES, MAX_METRIC_PATTERN_BYTES, MAX_METRIC_ROUTES, METRIC_DURATION_BOUNDS_NS};
+use std::io;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const MAX_EXPOSITION_BYTES: usize = 1_048_576;
+const CLASSES: [&[u8]; 6] = [b"unknown", b"1xx", b"2xx", b"3xx", b"4xx", b"5xx"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format { PrometheusText, OpenMetricsText }
+impl Format {
+    pub fn content_type(self) -> &'static [u8] {
+        match self {
+            Format::PrometheusText => b"text/plain; version=0.0.4; charset=utf-8",
+            Format::OpenMetricsText => b"application/openmetrics-text; version=1.0.0; charset=utf-8",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RenderError { InvalidLimit, InvalidSnapshot, TooLarge }
+type Written = Result<(), RenderError>;
+struct Output { bytes: Vec<u8>, limit: usize }
+impl Output {
+    fn new(limit: usize) -> Self {
+        Self { bytes: Vec::with_capacity(limit.min(4096)), limit }
+    }
+    fn put(&mut self, data: &[u8]) -> Written {
+        if data.len() > self.limit - self.bytes.len() { return Err(RenderError::TooLarge); }
+        self.bytes.extend_from_slice(data);
+        Ok(())
+    }
+    fn byte(&mut self, value: u8) -> Written { self.put(&[value]) }
+    fn integer(&mut self, mut value: u64) -> Written {
+        let mut digits = [0u8; 20];
+        let mut pos = digits.len();
+        loop {
+            pos -= 1;
+            digits[pos] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 { break; }
+        }
+        self.put(&digits[pos..])
+    }
+    // Render exact nonnegative seconds from integral nanoseconds without floats.
+    fn seconds(&mut self, value: u64, trim: bool) -> Written {
+        self.integer(value / 1_000_000_000)?;
+        let mut remainder = value % 1_000_000_000;
+        if trim && remainder == 0 { return Ok(()); }
+        let mut digits = [b'0'; 9];
+        for i in (0..9).rev() {
+            digits[i] = b'0' + (remainder % 10) as u8;
+            remainder /= 10;
+        }
+        let mut n = digits.len();
+        if trim { while n > 1 && digits[n - 1] == b'0' { n -= 1; } }
+        self.byte(b'.')?;
+        self.put(&digits[..n])
+    }
+    fn label(&mut self, value: &[u8]) -> Written {
+        let hex = b"0123456789ABCDEF";
+        self.byte(b'"')?;
+        for b in value {
+            match *b {
+                b'"' => self.put(b"\\\"")?,
+                b'\\' => self.put(b"\\\\")?,
+                b'\n' => self.put(b"\\n")?,
+                v if (32..127).contains(&v) && v != b'%' => self.byte(v)?,
+                v => {
+                    self.byte(b'%')?;
+                    self.byte(hex[(v >> 4) as usize])?;
+                    self.byte(hex[(v & 15) as usize])?;
+                }
+            }
+        }
+        self.byte(b'"')
+    }
+    fn metadata(&mut self, name: &[u8], suffix: &[u8], kind: &[u8], help: &[u8]) -> Written {
+        self.put(b"# HELP ")?; self.put(name)?; self.put(suffix)?; self.byte(b' ')?;
+        self.put(help)?; self.byte(b'\n')?;
+        self.put(b"# TYPE ")?; self.put(name)?; self.put(suffix)?; self.byte(b' ')?;
+        self.put(kind)?; self.byte(b'\n')
+    }
+    fn counter_metadata(&mut self, format: Format, name: &[u8], help: &[u8]) -> Written {
+        let suffix: &[u8] = if format == Format::PrometheusText { b"_total" } else { b"" };
+        self.metadata(name, suffix, b"counter", help)
+    }
+    fn route(&mut self, route: &MetricRoute) -> Written {
+        let (kind, method, pattern): (&[u8], &[u8], &[u8]) = match route {
+            MetricRoute::Matched { method, pattern } => (b"matched", method.as_slice(), pattern.as_slice()),
+            MetricRoute::NotFound => (b"not_found", b"", b""),
+            MetricRoute::MethodNotAllowed => (b"method_not_allowed", b"", b""),
+            MetricRoute::CorsPreflight => (b"cors_preflight", b"", b""),
+            MetricRoute::InvalidUpgrade => (b"invalid_upgrade", b"", b""),
+        };
+        self.put(b"{kind=")?; self.label(kind)?;
+        self.put(b",method=")?; self.label(method)?;
+        self.put(b",pattern=")?; self.label(pattern)
+    }
+    fn end(&mut self, value: u64) -> Written {
+        self.put(b"} ")?; self.integer(value)?; self.byte(b'\n')
+    }
+    fn gauge(&mut self, name: &[u8], help: &[u8], value: u64) -> Written {
+        self.metadata(name, b"", b"gauge", help)?;
+        self.put(name)?; self.byte(b' ')?; self.integer(value)?; self.byte(b'\n')
+    }
+    fn counter(&mut self, name: &[u8], format: Format, help: &[u8], value: u64) -> Written {
+        self.counter_metadata(format, name, help)?;
+        self.put(name)?; self.put(b"_total ")?; self.integer(value)?; self.byte(b'\n')
+    }
+}
+fn valid(snapshot: &MetricsSnapshot) -> bool {
+    if snapshot.routes.len() > MAX_METRIC_ROUTES + 4 { return false; }
+    let mut matched = 0;
+    for (i, row) in snapshot.routes.iter().enumerate() {
+        if let MetricRoute::Matched { method, pattern } = &row.route {
+            matched += 1;
+            if matched > MAX_METRIC_ROUTES || method.is_empty() || method.len() > MAX_METRIC_METHOD_BYTES ||
+                !pattern.starts_with(b"/") || pattern.len() > MAX_METRIC_PATTERN_BYTES { return false; }
+        }
+        if snapshot.routes[..i].iter().any(|r| r.route == row.route) { return false; }
+    }
+    true
+}
+
+/// Render one immutable snapshot. The source fields were independently sampled.
+/// A limit failure returns no partial document.
+pub fn render(snapshot: &MetricsSnapshot, format: Format, max_bytes: usize) -> Result<Vec<u8>, RenderError> {
+    if max_bytes == 0 || max_bytes > MAX_EXPOSITION_BYTES { return Err(RenderError::InvalidLimit); }
+    if !valid(snapshot) { return Err(RenderError::InvalidSnapshot); }
+    let mut out = Output::new(max_bytes);
+    out.counter_metadata(format, b"fang_dispatch_requests", b"Router response drafts by registered route and status class.")?;
+    for row in &snapshot.routes {
+        for (i, class) in CLASSES.iter().enumerate() {
+            out.put(b"fang_dispatch_requests_total")?; out.route(&row.route)?;
+            out.put(b",status_class=")?; out.label(class)?; out.end(row.status_classes[i])?;
+        }
+    }
+    out.metadata(b"fang_dispatch_duration_seconds", b"", b"histogram", b"Monotonic router dispatch duration in seconds.")?;
+    if format == Format::OpenMetricsText { out.put(b"# UNIT fang_dispatch_duration_seconds seconds\n")?; }
+    for row in &snapshot.routes {
+        let mut count = 0u64;
+        for (i, bucket) in row.duration_buckets.iter().enumerate() {
+            count = count.saturating_add(*bucket);
+            out.put(b"fang_dispatch_duration_seconds_bucket")?; out.route(&row.route)?;
+            out.put(b",le=\"")?;
+            if i < METRIC_DURATION_BOUNDS_NS.len() { out.seconds(METRIC_DURATION_BOUNDS_NS[i], true)?; }
+            else { out.put(b"+Inf")?; }
+            out.byte(b'"')?; out.end(count)?;
+        }
+        out.put(b"fang_dispatch_duration_seconds_sum")?; out.route(&row.route)?;
+        out.put(b"} ")?; out.seconds(row.duration_sum_ns, false)?; out.byte(b'\n')?;
+        out.put(b"fang_dispatch_duration_seconds_count")?; out.route(&row.route)?; out.end(count)?;
+    }
+    out.counter_metadata(format, b"fang_dispatch_missing_clock", b"Router dispatches without a valid monotonic duration.")?;
+    for row in &snapshot.routes {
+        out.put(b"fang_dispatch_missing_clock_total")?; out.route(&row.route)?; out.end(row.missing_clock)?;
+    }
+    out.gauge(b"fang_active_connections", b"Admitted compiled HTTP/1 connection slots, excluding kernel-tail linger.", snapshot.active_connections as u64)?;
+    out.gauge(b"fang_busy_workers", b"Workers with a claimed connection lease or a serial exchange.", snapshot.busy_workers as u64)?;
+    out.counter(b"fang_refused_connections", format, b"Accepted sockets refused by a full concurrent slot budget.", snapshot.refused_connections)?;
+    out.counter(b"fang_descriptor_shortages", format, b"Accept attempts backing off because of descriptor exhaustion.", snapshot.descriptor_shortages)?;
+    out.counter(b"fang_memory_shortages", format, b"Accept attempts backing off because of memory or socket buffer exhaustion.", snapshot.memory_shortages)?;
+    if format == Format::OpenMetricsText { out.put(b"# EOF\n")?; }
+    Ok(out.bytes)
+}
+
+#[derive(Clone, Copy)]
+pub struct ScrapeConfig { pub max_bytes: usize, pub min_interval: Duration }
+pub struct Exporter {
+    metrics: MetricsHandle,
+    config: ScrapeConfig,
+    authorize: Box<dyn Fn(&Request) -> bool + Send + Sync + 'static>,
+    last: Mutex<Option<Instant>>,
+}
+impl Exporter {
+    pub fn new<F: Fn(&Request) -> bool + Send + Sync + 'static>(
+        metrics: MetricsHandle, config: ScrapeConfig, authorize: F,
+    ) -> io::Result<Self> {
+        if config.max_bytes == 0 || config.max_bytes > MAX_EXPOSITION_BYTES ||
+            config.min_interval < Duration::from_millis(1) || config.min_interval > Duration::from_secs(3600) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self { metrics, config, authorize: Box::new(authorize), last: Mutex::new(None) })
+    }
+
+    /// The caller chooses a format explicitly when registering this endpoint.
+    /// No default endpoint, permissive authorization or background listener.
+    pub fn respond(&self, request: &Request, format: Format) -> Result<Response, ApplicationError> {
+        if !(self.authorize)(request) { return fixed(Status::Forbidden, b"Forbidden\n"); }
+        if request.method() != b"GET" { return fixed(Status::BadRequest, b"Expected GET\n"); }
+        let mut last = match self.last.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return fixed(Status::TooManyRequests, b"Scrape busy\n"),
+        };
+        let Ok(now) = Instant::try_now() else { return fixed(Status::ServiceUnavailable, b"Metrics unavailable\n"); };
+        if let Some(previous) = *last {
+            let Some(elapsed) = now.checked_duration_since(previous) else {
+                return fixed(Status::ServiceUnavailable, b"Metrics unavailable\n");
+            };
+            if elapsed < self.config.min_interval { return fixed(Status::TooManyRequests, b"Scrape too frequent\n"); }
+        }
+        *last = Some(now);
+        let Some(snapshot) = self.metrics.snapshot() else { return fixed(Status::ServiceUnavailable, b"Metrics unavailable\n"); };
+        let Ok(body) = render(&snapshot, format, self.config.max_bytes) else {
+            return fixed(Status::ServiceUnavailable, b"Metrics unavailable\n");
+        };
+        drop(last);
+        Response::binary(Status::Ok, format.content_type(), body)
+    }
+}
+fn fixed(status: Status, message: &[u8]) -> Result<Response, ApplicationError> {
+    Response::binary(status, b"text/plain; charset=utf-8", message.to_vec())
+}
+
+#[cfg(test)]
+mod tests;

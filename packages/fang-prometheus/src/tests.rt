@@ -1,0 +1,111 @@
+use super::*;
+use fang::RouteMetrics;
+fn row(route: MetricRoute) -> RouteMetrics {
+    RouteMetrics {
+        route, status_classes: [1, 0, 3, 0, 2, 0],
+        duration_buckets: [1, 0, 2, 0, 0, 1, 0, 0, 1],
+        duration_sum_ns: 2_105_200_001, missing_clock: 1,
+    }
+}
+fn sample() -> MetricsSnapshot {
+    MetricsSnapshot {
+        routes: vec![
+            row(MetricRoute::Matched { method: b"GET".to_vec(), pattern: b"/x\"\\\n%\xff".to_vec() }),
+            row(MetricRoute::NotFound),
+        ],
+        active_connections: 2, busy_workers: 1, refused_connections: 3,
+        descriptor_shortages: 4, memory_shortages: 5,
+    }
+}
+fn contains(wire: &[u8], part: &[u8]) -> bool { wire.windows(part.len()).any(|x| x == part) }
+#[test]
+fn format_escaping_histogram_and_exact_limit() {
+    let snap = sample();
+    let prom = render(&snap, Format::PrometheusText, MAX_EXPOSITION_BYTES).unwrap();
+    assert!(contains(&prom, b"# TYPE fang_dispatch_requests_total counter\n"));
+    assert!(contains(&prom, b"fang_dispatch_requests_total{kind=\"matched\",method=\"GET\",pattern=\"/x\\\"\\\\\\n%25%FF\",status_class=\"2xx\"} 3\n"));
+    assert!(contains(&prom, b"fang_dispatch_duration_seconds_bucket{kind=\"not_found\",method=\"\",pattern=\"\",le=\"0.005\"} 3\n"));
+    assert!(contains(&prom, b"fang_dispatch_duration_seconds_bucket{kind=\"not_found\",method=\"\",pattern=\"\",le=\"+Inf\"} 5\n"));
+    assert!(contains(&prom, b"fang_dispatch_duration_seconds_count{kind=\"not_found\",method=\"\",pattern=\"\"} 5\n"));
+    assert!(contains(&prom, b"fang_dispatch_duration_seconds_sum{kind=\"not_found\",method=\"\",pattern=\"\"} 2.105200001\n"));
+    assert!(contains(&prom, b"fang_active_connections 2\n"));
+    assert!(!prom.ends_with(b"# EOF\n"));
+    assert_eq!(render(&snap, Format::PrometheusText, prom.len()).unwrap(), prom);
+    assert_eq!(render(&snap, Format::PrometheusText, prom.len() - 1), Err(RenderError::TooLarge));
+    let open = render(&snap, Format::OpenMetricsText, MAX_EXPOSITION_BYTES).unwrap();
+    assert!(contains(&open, b"# TYPE fang_dispatch_requests counter\n"));
+    assert!(contains(&open, b"# UNIT fang_dispatch_duration_seconds seconds\n"));
+    assert!(open.ends_with(b"# EOF\n"));
+    assert_eq!(Format::PrometheusText.content_type(), b"text/plain; version=0.0.4; charset=utf-8");
+    assert_eq!(Format::OpenMetricsText.content_type(), b"application/openmetrics-text; version=1.0.0; charset=utf-8");
+}
+
+#[test]
+fn reject_invalid_inventory_and_preserve_saturation() {
+    let mut snap = sample();
+    snap.routes.push(row(MetricRoute::NotFound));
+    assert_eq!(render(&snap, Format::PrometheusText, MAX_EXPOSITION_BYTES), Err(RenderError::InvalidSnapshot));
+    snap.routes.pop();
+    snap.routes.push(row(MetricRoute::Matched { method: vec![b'X'; MAX_METRIC_METHOD_BYTES+1], pattern: b"/".to_vec() }));
+    assert_eq!(render(&snap, Format::PrometheusText, MAX_EXPOSITION_BYTES), Err(RenderError::InvalidSnapshot));
+    snap.routes.pop();
+    snap.routes.push(row(MetricRoute::Matched { method: b"GET".to_vec(), pattern: b"no-slash".to_vec() }));
+    assert_eq!(render(&snap, Format::OpenMetricsText, MAX_EXPOSITION_BYTES), Err(RenderError::InvalidSnapshot));
+    snap.routes.pop();
+    assert_eq!(render(&snap, Format::PrometheusText, 0), Err(RenderError::InvalidLimit));
+    assert_eq!(render(&snap, Format::PrometheusText, MAX_EXPOSITION_BYTES+1), Err(RenderError::InvalidLimit));
+    snap.routes[1].duration_buckets = [u64::MAX, 1, 0, 0, 0, 0, 0, 0, 9];
+    snap.routes[1].duration_sum_ns = u64::MAX;
+    let open = render(&snap, Format::OpenMetricsText, MAX_EXPOSITION_BYTES).unwrap();
+    assert!(contains(&open, b"fang_dispatch_duration_seconds_bucket{kind=\"not_found\",method=\"\",pattern=\"\",le=\"+Inf\"} 18446744073709551615\n"));
+    assert!(contains(&open, b"fang_dispatch_duration_seconds_count{kind=\"not_found\",method=\"\",pattern=\"\"} 18446744073709551615\n"));
+    assert!(contains(&open, b"fang_dispatch_duration_seconds_sum{kind=\"not_found\",method=\"\",pattern=\"\"} 18446744073.709551615\n"));
+}
+
+#[test]
+fn escapes_are_injective() {
+    let mut out = Output::new(100);
+    out.label(b"\n").unwrap();
+    assert_eq!(out.bytes.as_slice(), b"\"\\n\"");
+    let mut out = Output::new(100);
+    out.label(b"\\n").unwrap();
+    assert_eq!(out.bytes.as_slice(), b"\"\\\\n\"");
+    let mut out = Output::new(100);
+    out.label(b"%FF\xff").unwrap();
+    assert_eq!(out.bytes.as_slice(), b"\"%25FF%FF\"");
+}
+
+#[test]
+fn auth_busy_rate_and_uninitialized() {
+    use fang::{App, testing::exchange};
+    use std::sync::Arc;
+    let mut source = App::new();
+    let metrics = source.enable_metrics();
+    let _source_router = source.into_router().unwrap();
+    let exporter = Arc::new(Exporter::new(metrics, ScrapeConfig {
+        max_bytes: MAX_EXPOSITION_BYTES, min_interval: Duration::from_secs(30),
+    }, |r| {
+        let v = r.header_values(b"Authorization");
+        v.len() == 1 && v[0] == b"Bearer test"
+    }).unwrap());
+    let captured = exporter.clone();
+    let mut admin = App::new();
+    admin.get(b"/metrics", move |r, _| captured.respond(r, Format::PrometheusText)).unwrap();
+    let admin = admin.into_router().unwrap();
+    let valid = b"GET /metrics HTTP/1.0\r\nAuthorization: Bearer test\r\n\r\n";
+    assert!(exchange(&admin, b"GET /metrics HTTP/1.0\r\n\r\n").unwrap().starts_with(b"HTTP/1.0 403 Forbidden\r\n"));
+    {
+        let _held = exporter.last.lock().unwrap();
+        assert!(exchange(&admin, valid).unwrap().starts_with(b"HTTP/1.0 429 Too Many Requests\r\n"));
+    }
+    assert!(exchange(&admin, valid).unwrap().starts_with(b"HTTP/1.0 200 OK\r\n"));
+    assert!(exchange(&admin, valid).unwrap().starts_with(b"HTTP/1.0 429 Too Many Requests\r\n"));
+    let mut incomplete = App::new();
+    let handle = incomplete.enable_metrics();
+    let exporter = Exporter::new(handle, ScrapeConfig {
+        max_bytes: MAX_EXPOSITION_BYTES, min_interval: Duration::from_millis(1),
+    }, |_| true).unwrap();
+    let mut admin = App::new();
+    admin.get(b"/metrics", move |r, _| exporter.respond(r, Format::OpenMetricsText)).unwrap();
+    assert!(exchange(&admin.into_router().unwrap(), valid).unwrap().starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
+}

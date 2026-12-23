@@ -1,0 +1,153 @@
+name: Fang Prometheus exporter
+
+on:
+  pull_request:
+    paths:
+      - 'src/metrics.rt'
+      - 'packages/fang-prometheus/**'
+      - 'benchmarks/run.py'
+      - 'benchmarks/client/**'
+      - 'src/lib.rt'
+      - '.bazelversion'
+      - '.github/workflows/prometheus.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'src/metrics.rt'
+      - 'packages/fang-prometheus/**'
+      - 'benchmarks/run.py'
+      - 'benchmarks/client/**'
+      - 'src/lib.rt'
+      - '.bazelversion'
+      - '.github/workflows/prometheus.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prometheus-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          mkdir -p "$RUNNER_TEMP/prometheus-output" "$RUNNER_TEMP/prometheus-bin"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Prove and test renderer and compile isolated listener fixture
+        working-directory: packages/fang-prometheus
+        run: |
+          test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=errors //:renderer_test
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:fixture
+          install -m 755 bazel-bin/fixture "$RUNNER_TEMP/prometheus-bin/fixture"
+      - name: Verify pinned CI-only upstream Prometheus and promtool
+        run: |
+          archive="$RUNNER_TEMP/prometheus-3.13.7.linux-amd64.tar.gz"
+          upstream="https://github.com/prometheus/prometheus/releases/download/v3.13.7"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 2 --max-time 180 \
+            "$upstream/prometheus-3.13.7.linux-amd64.tar.gz" --output "$archive"
+          echo "69b8fa6c5edd912da5f5ad1d8a89520c325cd859a0838b30bf98621e593dac89  $archive" | sha256sum --check
+          prefix="prometheus-3.13.7.linux-amd64"
+          tar -xzf "$archive" --strip-components=1 -C "$RUNNER_TEMP/prometheus-bin" "$prefix/prometheus" "$prefix/promtool"
+          for tool in prometheus promtool; do
+            "$RUNNER_TEMP/prometheus-bin/$tool" --version 2>&1 | tee "$RUNNER_TEMP/prometheus-output/$tool-version.log"
+            grep -F 'version 3.13.7' "$RUNNER_TEMP/prometheus-output/$tool-version.log"
+          done
+      - name: Run independent two-format scrapes and queries
+        run: |
+          python3 -I packages/fang-prometheus/tests/scrape.py \
+            --fixture "$RUNNER_TEMP/prometheus-bin/fixture" \
+            --prometheus "$RUNNER_TEMP/prometheus-bin/prometheus" --promtool "$RUNNER_TEMP/prometheus-bin/promtool" \
+            --output "$RUNNER_TEMP/prometheus-output" --scratch "$RUNNER_TEMP/prometheus-scratch"
+      - name: Retain test report, exposition and independent scraper evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-prometheus-integration-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prometheus-output
+          if-no-files-found: warn
+          retention-days: 30
+
+  overhead:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          mkdir -p "$RUNNER_TEMP/prometheus-output" "$RUNNER_TEMP/prometheus-bin"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: benchmarks/gin/go.mod
+          cache: false
+      - name: Build and verify the same proof-enabled O3 diagnostic fixture
+        working-directory: packages/fang-prometheus
+        run: |
+          test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:bench_server
+          install -m 755 bazel-bin/bench_server "$RUNNER_TEMP/prometheus-bin/server"
+      - name: Test and build the canonical request generator
+        run: |
+          test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
+          go test benchmarks/client/main.go benchmarks/client/main_test.go
+          go build -trimpath -o "$RUNNER_TEMP/prometheus-bin/client" benchmarks/client/main.go
+      - name: Compare disabled, metrics-only and synthetic 20 Hz scrape arms
+        run: |
+          python3 -I packages/fang-prometheus/bench/run.py --server "$RUNNER_TEMP/prometheus-bin/server" \
+            --client "$RUNNER_TEMP/prometheus-bin/client" --output "$RUNNER_TEMP/prometheus-output"
+      - name: Retain structured comparisons and raw logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-prometheus-overhead-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/prometheus-output
+          if-no-files-found: warn
+          retention-days: 30
