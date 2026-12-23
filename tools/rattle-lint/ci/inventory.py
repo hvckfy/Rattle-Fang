@@ -165,7 +165,7 @@ def summarize(reports):
         coverage[rec["coverage"]] = coverage.get(rec["coverage"], 0) + 1
         for d in rec["findings"] + rec["suppressions"]:
             rule, severity = d["rule"], d["severity"]
-            if rule not in DEFINITE_RULES | COVERAGE_RULES:
+            if rule not in DEFINITE_RULES | COVERAGE_RULES and not (rule == "RL000" and severity == "suppressed" and rec["coverage"] == "excluded"):
                 raise ValueError("unrecognized native rule: " + rule)
             if severity == "suppressed":
                 category = "suppressions"
@@ -185,14 +185,23 @@ def binary_digest(tool):
             digest.update(chunk)
     return digest.hexdigest()
 
-def inventory(repo, revision, tool, tool_sha):
+def inventory(repo, revision, tool, tool_sha, *, selected_paths=None, reviewed_config=None):
     if not SHA_RE.fullmatch(tool_sha):
         raise ValueError("exact tool revision required")
     files = tracked_sources(repo, revision)
-    if not files:
+    if selected_paths is None and not files:
         raise ValueError("empty source inventory")
+    if selected_paths is not None:
+        files = {path: oid for path, oid in files.items() if path in selected_paths}
+    if reviewed_config is not None and len(reviewed_config) > 65536:
+        raise ValueError("reviewed config exceeds native bound")
     with tempfile.TemporaryDirectory() as work:
         total = write_snapshot(repo, files, Path(work))
+        options = []
+        if reviewed_config is not None:
+            # Construct a fixed, non-source path; CLI receives only trusted config bytes.
+            (Path(work) / ".fang-lint-reviewed.tsv").write_bytes(reviewed_config)
+            options = ["--config", ".fang-lint-reviewed.tsv"]
         # Batch to stay below the OS argument limit, without overlooking files.
         paths = list(files)
         reports = {}
@@ -200,7 +209,7 @@ def inventory(repo, revision, tool, tool_sha):
         total_output = 0
         for start in range(0, len(paths), 64):
             batch = paths[start:start + 64]
-            code, output = bounded_command([str(tool), *batch], work, MAX_BATCH_OUTPUT, 120)
+            code, output = bounded_command([str(tool), *options, *batch], work, MAX_BATCH_OUTPUT, 120)
             if code not in (0, 1, 2):
                 raise ValueError("native process did not complete")
             total_output += len(output)

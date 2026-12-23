@@ -59,6 +59,10 @@ jobs:
       - name: Verify actual CLI status, deterministic diagnostics and path bounds
         working-directory: tools/rattle-lint
         run: bash ci/cli-check.sh
+      - name: Check delta identity, proof-policy classification and inert Git handling
+        run: |
+          python3 -I tools/rattle-lint/ci/test_ratchet.py
+          python3 -I tools/rattle-lint/ci/test_trusted_lint.py
       - name: Check native inventory fixtures and scan the exact tracked source revisions
         env:
           SOURCE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
