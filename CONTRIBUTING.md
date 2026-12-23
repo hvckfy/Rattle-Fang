@@ -55,6 +55,7 @@ The [v0.1.0 release](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) 
 Before tagging a release, verify each item against the exact commit being released and record the evidence in its release pull request:
 
 - [ ] Rebuild the source archive and checksum from the tag on GitHub-hosted Linux; verify the separate reproduction run matches both published assets byte for byte.
+- [ ] Confirm that `MODULE.bazel` declares the version that the tag names without its `v`, and that the change since the previous release follows the [versioning policy](docs/VERSIONING.md). Record the exact Rattle revision and Bazel version in the release pull request.
 - [ ] Review the README, getting-started guide, design/API reference, status, and documentation website for claims that match the verified implementation; identify the API as unstable until the roadmap permits a stability claim.
 - [ ] List supported behavior, concrete limits, and known gaps for request framing, connection reuse, concurrency, shutdown, security boundaries, and unsupported transports. Do not imply production readiness, unsupported HTTP/2, reusable HTTPS, WSS, or arbitrary asynchronous I/O. Distinguish the separately verified buffered HTTPS pilot and optional outbound TLS from core behavior.
 - [ ] Confirm interoperability with the tested independent HTTP client and exact HTTP/1 request/response cases; state untested clients and protocols as limitations.
