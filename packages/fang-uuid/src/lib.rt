@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+
+//! Fixed-width UUID values, strict hyphenated ASCII and opt-in legacy spellings.
+//! No entropy source, time source, database adapter or HTTP dependency.
+mod codec;
+#[cfg(test)]
+mod tests;
+
+pub const UUID_BYTES: usize = 16;
+pub const TEXT_BYTES: usize = 36;
+
+/// Errors carry no input data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error { Length, Syntax, NonCanonical }
+
+/// The bit classes of octet 8, including legacy and reserved forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Variant { Ncs, Rfc9562, Microsoft, Reserved }
+
+/// Exactly sixteen octets in network order. All bit patterns are representable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Uuid {
+    bytes: [u8; UUID_BYTES],
+}
+
+impl Uuid {
+    /// Preserve all octets; this does not rewrite variant or version bits.
+    pub fn from_bytes(bytes: [u8; UUID_BYTES]) -> Self { Self { bytes } }
+
+    /// Convert a byte slice only if its length is exactly sixteen.
+    pub fn try_from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let bytes = codec::copy_uuid_bytes(bytes).ok_or(Error::Length)?;
+        Ok(Self::from_bytes(bytes))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; UUID_BYTES] { &self.bytes }
+    pub fn into_bytes(self) -> [u8; UUID_BYTES] { self.bytes }
+
+    /// Parse only the 8-4-4-4-12 ASCII form. Hex letters may be either case.
+    pub fn parse(text: &[u8]) -> Result<Self, Error> {
+        if text.len() != TEXT_BYTES { return Err(Error::Length); }
+        let bytes = codec::parse_text(text).ok_or(Error::Syntax)?;
+        Ok(Self::from_bytes(bytes))
+    }
+
+    /// Parse the same representation from a string without changing its bytes.
+    pub fn parse_str(text: &str) -> Result<Self, Error> { Self::parse(text.as_bytes()) }
+
+    /// Opt in to the four ASCII spellings accepted by uuid 1.26.1:
+    /// compact, hyphenated, braced-hyphenated, and lowercase urn:uuid:.
+    /// Hex digits may use either case; wrappers are exact. No trimming.
+    pub fn parse_compatible(text: &[u8]) -> Result<Self, Error> {
+        if !matches!(text.len(), 32 | 36 | 38 | 45) { return Err(Error::Length); }
+        let bytes = codec::parse_compatible(text).ok_or(Error::Syntax)?;
+        Ok(Self::from_bytes(bytes))
+    }
+
+    /// The same explicit compatibility profile for a UTF-8 string.
+    pub fn parse_compatible_str(text: &str) -> Result<Self, Error> {
+        Self::parse_compatible(text.as_bytes())
+    }
+
+    /// Require the unique lower-case hyphenated spelling.
+    pub fn parse_canonical(text: &[u8]) -> Result<Self, Error> {
+        let value = Self::parse(text)?;
+        if text != value.format().as_slice() { return Err(Error::NonCanonical); }
+        Ok(value)
+    }
+
+    /// Return the lower-case ASCII representation without allocation or a NUL terminator.
+    pub fn format(&self) -> [u8; TEXT_BYTES] { codec::format_uuid(self.bytes) }
+
+    pub fn variant(&self) -> Variant {
+        match codec::variant_class(self.bytes) {
+            0 => Variant::Ncs,
+            1 => Variant::Rfc9562,
+            2 => Variant::Microsoft,
+            _ => Variant::Reserved,
+        }
+    }
+
+    /// The high nibble of octet 6, even for legacy or reserved variants.
+    /// This does not claim that a version is defined or that its other fields are valid.
+    pub fn version_nibble(&self) -> u8 { codec::version_nibble(self.bytes) }
+
+    /// Report the version field only for the RFC 9562 variant.
+    /// Unknown or reserved version numbers are preserved, not reinterpreted.
+    pub fn version(&self) -> Option<u8> {
+        if self.variant() == Variant::Rfc9562 { Some(self.version_nibble()) } else { None }
+    }
+
+    pub fn is_nil(&self) -> bool { self.bytes == [0; UUID_BYTES] }
+    pub fn is_max(&self) -> bool { self.bytes == [255; UUID_BYTES] }
+}

@@ -1,0 +1,8 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "uuid_fixture",
+    root = "src/main.rt",
+    deps = ["@fang_uuid//:fang_uuid", "@rattle//library/std"],
+    fallback = False,
+)
