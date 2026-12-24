@@ -3,7 +3,7 @@
 This optional Rattle-native module represents an exact 16-octet UUID in network
 byte order as defined by [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html).
 It does not depend on Fang itself, a database driver, a clock, entropy, OpenSSL,
-an external C/Rust library, or a request allocator. This candidate uses Rattle
+an external C/Rust library, or a request allocator. The module uses Rattle
 at commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1; the
 independently versioned module and its hosted verification are not a claim
 about any previously published Fang archive.
@@ -90,9 +90,12 @@ against independent [AnTT specifications](specs/Lib.antt): ASCII digit/pair
 semantics, exact 8-4-4-4-12 grammar and decoded bytes, four exact
 compatibility shapes and their decoded sixteen bytes, byte-slice length,
 lower-case formatting and decode-after-encode roundtrip, and fixed
-variant/version bit classification and bounds. These are concrete
-production-linked candidate obligations, not verified claims until the
-pinned hosted compiler accepts them. The public Rust-dialect wrappers and
+variant/version bit classification and bounds. The pinned [native and independent consumer job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260614/job/159160142115) on exact
+`b8a024c07695ab4126b80d8e02c712bf364098f0` accepted these production-linked obligations, built the
+proof-enabled native library/test harness and independent consumer, observed the
+independent consumer's RattleVerdict action, and checked that neither executable
+had a nonempty verdict-axiom ledger under the native zero-axiom configuration.
+The pinned native verdict need not emit a ledger. The public Rust-dialect wrappers and
 strict-canonical mode are additionally exercised by native fixtures; no
 separate theorem about every public wrapper, UUID generation, or canonical
 spelling after an arbitrary parse is claimed.
@@ -104,19 +107,41 @@ possible bytes at each of the 36 strict text positions and each position
 of all four compatibility shapes (32 + 36 + 38 + 45), independent nibble
 expectations, variant/version boundaries, and nil/max values. A separately
 built consumer resolves only
-`fang_uuid` and pinned Rattle. CI compares its 256 independently
-constructed byte/text/variant/version rows and 1,024 compatibility
-form conversions with the Python standard library UUID implementation
+`fang_uuid` and pinned Rattle. All seven native fixture groups passed, and
+CI successfully compared its 256 independently constructed byte/text/variant/version
+rows and 1,024 compatibility form conversions with the Python standard library UUID implementation
 (test-only; no installation or runtime dependency). Upstream source
 inspection fixes the acceptance grammar; Python's UUID parser is not an
-admission oracle for exact prefix/wrapper rules. Isolated planted defects
-must fail their specific codec proofs; a harmless predicate reorder and
-the restored original must still prove. Only the exact
-successful hosted evidence can establish these gates.
+admission oracle for exact prefix/wrapper rules. The independent [negative proof job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260614/job/159160142434) on the same head
+rejected exactly 12 isolated planted defects at their named production
+codec theorem: digit/pair decoding and encoding, fixed/compact/braced/URN/compatible
+parsing, formatting, version nibble, and variant classification. A harmless
+predicate reorder and the restored original both proved. No proof policy
+or imported assumptions were added to make these checks pass.
+
+The [candidate source-archive check](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260596/job/159160485150) independently reproduced the
+archive and checksum file byte-for-byte, checked extracted documentation
+and passed the archived root runtime and dependent consumer. It does not
+replace the dedicated UUID proof evidence above. Published-asset comparison
+and publication were skipped for this pull request; no package or Fang tag
+was created by these checks. The [exact trusted API review](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501303092) reported
+zero root API changes, and the [trusted lint review](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501303034) reported no
+introduced definite findings or invalid inputs; the Rattle codec's unsupported
+tuple-return syntax, pin/build and workflow review flags were separately
+reviewed without adding suppressions.
+The same exact candidate passed the other ordinary [baseline](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260652),
+[exchange/consumer](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260637),
+[documentation](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260597),
+[documentation website](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260673) and
+[API inventory precursor](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260591) workflows.
+The [benchmark-policy workflow](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260588)
+classified the optional change; benchmark workloads were skipped, so no performance result is claimed.
 
 There is deliberately no UUIDv4/v7 generation, CSPRNG, crypto/FFI,
 JSON/HTTP integration, database binding or automatic storage normalization
-in this stage. These are separate remaining [#464 requirements](https://github.com/hvckfy/Rattle-Fang/issues/464)
-and must preserve exact values and use only already-approved entropy/
-transport providers. Do not treat this value codec as a complete
-UUID ecosystem.
+in this stage. Explicit v4 generation, typed JSON and driver integrations remain
+open [#464 requirements](https://github.com/hvckfy/Rattle-Fang/issues/464);
+explicit v7 layout and optional approved entropy are tracked separately in
+[#470](https://github.com/hvckfy/Rattle-Fang/issues/470). They must preserve exact
+values and use only already-approved entropy/transport providers. Do not treat
+this value codec as a complete UUID ecosystem.

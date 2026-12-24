@@ -1,0 +1,56 @@
+pub mod Tokens
+pub mod Lines
+pub mod Control
+pub mod Headers
+
+from RattleGenerated.Prelude use Err, List, Ok, Result, cond, drop, eqb, false, length, ltb, take, ℕ, ◌+◌, ◌||◌
+use Rattle.fang_nats.types as types
+pub from Rattle.fang_nats.specs.Tokens use
+    decimal_fold, number, part_step, pub_command, pub_line_bound, publish, size, subject, subject_byte,
+    subject_bytes, subject_scan
+pub from Rattle.fang_nats.specs.Lines use equals_op, extent, fields, info_object, run, scan, separator, terminator, word
+pub from Rattle.fang_nats.specs.Control use bounded, control, envelope, info, message, optional
+pub from Rattle.fang_nats.specs.Headers use
+    description, field_scan, field_step, header_status, name_byte, status_line, text_byte
+
+-- The same body grammar serves buffered decoding and the socket reader.
+-- The declared total includes headers but excludes the final CRLF.
+abbrev pub message_body : types.protocol-Envelope → List ℕ → Result types.protocol-Frame types.protocol-Error
+message_body e bytes =
+    let bad : Result types.protocol-Frame types.protocol-Error = Err types.protocol-Error.Protocol in
+    let content = take e.total bytes in
+    let headers = take e.headers content in
+    cond (ltb types.protocol-MAX_PAYLOAD_BYTES e.total || ltb e.total e.headers) bad
+        (cond (eqb (length bytes) (e.total + 2))
+            (cond (terminator (drop e.total bytes))
+                (elim (header_status headers) [
+                    Err reason ↦ Err reason
+                  | Ok status ↦ Ok (types.protocol-Frame.Message
+                      (record { subject = e.subject; sid = e.sid; reply = e.reply; headers = headers;
+                          payload = drop e.headers content; status = status }))
+                ]) bad) bad)
+
+-- Return the parsed frame with both its wire length and the actual
+-- residual list. The body advances only within the control line's suffix.
+abbrev pub Parsed : Type 0
+Parsed = Result ((types.protocol-Frame × ℕ) × List ℕ) types.protocol-Error
+
+abbrev pub following : types.protocol-Control → ℕ → List ℕ → Parsed
+following (types.protocol-Control.Ready frame) next rest = Ok ((frame, next), rest)
+following (types.protocol-Control.Body e) next rest =
+    let count = e.total + 2 in
+    cond (ltb (length rest) count) (Err types.protocol-Error.Incomplete)
+        (elim (message_body e (take count rest)) [
+            Err reason ↦ Err reason
+          | Ok frame ↦ Ok ((frame, next + count), drop count rest)
+        ])
+
+abbrev pub read_frame : List ℕ → Parsed
+read_frame bytes =
+    elim (scan 0 false bytes) [
+        Err reason ↦ Err reason
+      | Ok n ↦ elim (control (take n bytes)) [
+            Err reason ↦ Err reason
+          | Ok c ↦ following c (n + 2) (drop (n + 2) bytes)
+        ]
+    ]

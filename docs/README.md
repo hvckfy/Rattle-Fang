@@ -36,7 +36,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts and bounded buffered/persistent HTTP/1 HTTPS; separate from core. |
 | [Crypto provider](../packages/fang-crypto/README.md) | Optional bounded HMAC-SHA-256 key ownership, verification and independent consumer; no JWT, asymmetric or post-quantum capability yet. |
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
-| [UUID values](../packages/fang-uuid/README.md) | Optional fixed 16-octet value, exact hyphenated ASCII parse/format, opt-in four-form compatibility and variant/version reporting candidate; hosted evidence pending. |
+| [UUID values](../packages/fang-uuid/README.md) | Optional fixed 16-octet value, exact hyphenated ASCII parse/format, opt-in four-form compatibility and variant/version reporting with [hosted proof and fixture evidence](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260614/job/159160142115). |
 | [Native protoc plugin](../tools/fang-protoc/README.md) | Optional deterministic proto3 generator and independent consumer fixture; no runtime generator dependency. |
 | [gRPC wire helpers](../packages/fang-grpc/README.md) | Independent native protocol primitives and Protobuf consumer; no listener dependency. |
 | [Unary gRPC server pilot](../packages/fang-grpc/server/README.md) | Separate experimental cleartext unary service router; independent raw-wire, curl and pinned official grpcio unary checks, cooperative callback deadlines and remaining streaming/TLS gates. |
