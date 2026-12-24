@@ -1,0 +1,54 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, Response, Server, ServerConfig, Status};
+use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let Some(option) = args.next_bytes() else { return Err(io::ErrorKind::InvalidInput.into()); };
+    let enabled = if option == b"--enabled" { true }
+        else if option == b"--disabled" { false }
+        else { return Err(io::ErrorKind::InvalidInput.into()); };
+    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }
+    let mut app = App::new();
+    app.get(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
+    app.get(b"/json", |_, _| {
+        Response::json(Status::Ok, b"{\"message\":\"Hello, World!\"}".to_vec()).map_err(|_| ApplicationError::Internal)
+    })?;
+    // The setup allocations are identical in both arms. Only the enabled
+    // sink performs these relaxed counter updates on the serving path.
+    let count = Arc::new(AtomicUsize::new(0));
+    let missing = Arc::new(AtomicUsize::new(0));
+    if enabled {
+        let count = count.clone();
+        let missing = missing.clone();
+        app.set_request_log_sink(move |event| {
+            count.fetch_add(1, Ordering::Relaxed);
+            if event.elapsed.is_none() { missing.fetch_add(1, Ordering::Relaxed); }
+        });
+    }
+    let router = app.into_router()?;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, ConcurrentConfig {
+            workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO,
+        });
+        control.join().unwrap()?;
+        served
+    })?;
+    println!("LOG_RECORDS {} {}", count.load(Ordering::Acquire), missing.load(Ordering::Acquire));
+    Ok(())
+}
