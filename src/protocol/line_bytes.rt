@@ -3,6 +3,8 @@
 //! Byte rules shared by HTTP/1 request lines and fields. The caller keeps
 //! the original spelling, including both digits of a percent escape.
 
+use super::edges::split_once;
+
 #[total]
 pub(super) fn token(byte: u8) -> bool
     ensures { result ≡ specs.line_bytes.token byte }
@@ -69,4 +71,24 @@ pub(crate) fn target(raw: &[u8]) -> bool
         }
     }
     digits == 0
+}
+
+/// The first two spaces delimit the method and target. Compare the whole
+/// remaining slice so even a trailing space after the version is invalid.
+#[total]
+pub(super) fn words(line: &[u8]) -> Option<(&[u8], &[u8], bool)>
+    ensures {
+        elim result [
+            None ↦ specs.line_bytes.Invalid line.now
+          | Some parts ↦ specs.line_bytes.Words line.now parts.0.now parts.1.now parts.2
+        ]
+    }
+{
+    let Some((method, rest)) = split_once(line, b' ') else { return None; };
+    if !routed_method(method) { return None; }
+    let Some((raw, word)) = split_once(rest, b' ') else { return None; };
+    if !target(raw) { return None; }
+    if word == b"HTTP/1.1".as_slice() { return Some((method, raw, true)); }
+    if word == b"HTTP/1.0".as_slice() { return Some((method, raw, false)); }
+    None
 }

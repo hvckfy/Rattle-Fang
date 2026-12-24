@@ -4,15 +4,15 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Sequences.Search use AllBefore, AllFrom
 from Rattle.fang.crate.given use
-    protocol-edges-split_once-given, protocol-edges-trim_end-given, protocol-edges-trim_start-given
-from Rattle.fang.specs.Edges use NoDelimiter, ows
-from native.List use length
-from std.Bool use true
-from Rattle.fang.crate.given use content_length-decode-given, protocol-line_bytes-field_value-given,
+    content_length-decode-given, protocol-edges-split_once-given, protocol-edges-trim_end-given,
+    protocol-edges-trim_start-given, protocol-line_bytes-field_value-given,
     protocol-line_bytes-method_token-given, protocol-line_bytes-target-given
+from Rattle.fang.specs.Edges use NoDelimiter, ows
 from Rattle.fang.specs.LineBytes use field_value, scan, target, token_bytes
 from Rattle.fang.specs use capped_decimal
 from Rattle.fang.types use MAX_STREAM_LIMIT
+from native.List use length
+from std.Bool use true
 from std.Path use ◌≡◌
 
 -- Reading the rest from the current size gives what reading the whole field from zero does.

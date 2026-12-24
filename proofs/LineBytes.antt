@@ -1,8 +1,12 @@
 from Prim.Native.Nat use ℕ
-from Rattle.fang.specs.LineBytes use scan, target, units
-from std.Bool use false, true
-from std.List use List, [], ◌∷◌
-from std.Path use ◌≡◌
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.fang.crate.proofs.Edges use request_words_rejoin
+from Rattle.fang.specs.LineBytes use Words, same, scan, target, units, version, version_word
+from RattleGenerated.Prelude use Some
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ◌∙◌, ◌≡◌
 
 -- The scanner can neither skip a literal nor accept an incomplete escape.
 pub scan_consumes_units : (text : List ℕ) → scan 0 text ≡ units text
@@ -19,3 +23,20 @@ accepted_target (b ∷ tail) accepted = grind (scan_consumes_units tail)
 
 pub slash_and_units_are_accepted : (tail : List ℕ) → units tail ≡ true → target (47 ∷ tail) ≡ true
 slash_and_units_are_accepted tail valid = grind (scan_consumes_units tail)
+
+pub same_bytes : (xs ys : List ℕ) → same xs ys ≡ true → xs ≡ ys
+same_bytes xs ys matched =
+    same_if_list_eq (λ x y. is_eq (nat_cmp x y)) xs ys matched (λ x y equal. grind only equal)
+
+pub exact_version : (word : List ℕ) (http11 : Bool)
+    → version word ≡ Some http11 → word ≡ version_word http11
+exact_version word true accepted = grind (same_bytes word (version_word true))
+exact_version word false accepted = grind (same_bytes word (version_word false))
+
+-- No fourth word, trailing byte or change of spelling is possible.
+pub exact_request_line : (line method raw : List ℕ) (http11 : Bool)
+    → Words line method raw http11
+    → line ≡ method ++ (32 ∷ (raw ++ (32 ∷ version_word http11)))
+exact_request_line line method raw http11 valid =
+    request_words_rejoin line method valid.0 raw valid.1 valid.2 valid.3
+    ∙ ap (λ suffix. method ++ (32 ∷ (raw ++ (32 ∷ suffix)))) (exact_version valid.1 http11 valid.6)

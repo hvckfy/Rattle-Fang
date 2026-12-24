@@ -913,18 +913,8 @@ pub(super) enum Version {
 }
 
 fn request_line(line: &[u8]) -> Option<(Version, Request)> {
-    let (method, rest) = split_once(line, b' ')?;
-    if !routed_method(method) { return None; }
-    let (raw, word) = split_once(rest, b' ')?;
-    if !target(raw) { return None; }
-    // Compare the whole suffix. Any fourth word also makes this fail.
-    let version = if word == b"HTTP/1.1" {
-        Version::V11
-    } else if word == b"HTTP/1.0" {
-        Version::V10
-    } else {
-        return None;
-    };
+    let (method, raw, http11) = line_bytes::words(line)?;
+    let version = if http11 { Version::V11 } else { Version::V10 };
     Some((version, Request::from_line(method, raw)))
 }
 
@@ -1623,6 +1613,21 @@ fn methods_and_field_names_accept_the_same_token_bytes() {
             _ => panic!("unexpected field name decision for {:?}", wire),
         }
     }
+}
+
+#[test]
+fn connect_is_a_field_name_and_a_field_needs_a_colon() {
+    let valid = b"GET / HTTP/1.0\r\nCONNECT: ok\r\n\r\n";
+    let Progress::Complete(Version::V10, request) = parse_head(valid, true, false).0 else {
+        panic!("CONNECT is a valid field name")
+    };
+    assert_eq!(request.headers.len(), 1);
+    assert_eq!(request.headers[0].0.as_slice(), b"CONNECT");
+    assert_eq!(request.headers[0].1.as_slice(), b"ok");
+
+    let (before, mut head) = parse_head(b"GET / HTTP/1.0\r\nX-Test\r", true, false);
+    assert!(matches!(before, Progress::More));
+    assert!(matches!(head.push(b'\n'), Progress::Reject(false)));
 }
 
 #[test]
