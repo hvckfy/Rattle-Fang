@@ -75,7 +75,7 @@ Registries are a separate distribution channel. Fang 0.1.0 is listed in the unof
 
 ## Changelog
 
-The [changelog](../CHANGELOG.md) lists the user-visible changes of each version, newest first. Its `Unreleased` section holds the changes on `master` that no published version contains. A pull request adds an entry to `Unreleased` for each of these changes.
+The [changelog](../CHANGELOG.md) lists the user-visible changes of each version, newest first. Its `Unreleased` section holds the changes on `master` that have yet to move into a numbered section. A pull request adds an entry to `Unreleased` for each of these changes.
 
 - a new, removed or renamed crate-root export, or a change to its signature, contract clauses, fields, variants or trait obligations
 - documented behavior, such as status codes, header fields, framing, connection handling, limits, defaults, error classes, documented error text and timing
@@ -89,7 +89,7 @@ A difference confined to an internal origin path, a binding record or the setup 
 
 Tests, proofs, benchmarks, CI and documentation that change none of these need no entry. Neither do the consumer, example and fixture modules of a package, a build or verification pilot that offers nothing to depend on or run, or a tool that only this repository's CI runs, such as the API inventory. A change in verification scope alone belongs in the [guarantee and evidence matrix](GUARANTEES.md). The pull request description says which case applies, and the reviewer checks it.
 
-Write one present-tense entry per `- ` list item under a group heading. Indent continuations by at least two spaces. An entry can start with a code fence or put it on a continuation line indented by two spaces. Indent the closing fence by two spaces. Keep related entries together by module or public item. It names the exact public items and links the reference documentation or the pull request. It describes the difference from the previous published version, so a pull request that changes something still unreleased edits the existing entry instead of adding another. Each entry goes into one group:
+Write one present-tense entry per `- ` list item under a group heading. Indent continuations by at least two spaces. An entry can start with a code fence or put it on a continuation line indented by two spaces. Indent the closing fence by two spaces. Keep related entries together by module or public item. Name the exact public items, link the reference documentation or pull request and describe the difference from the previous version. If the same item changes again while its entry is under `Unreleased`, update that entry. Once it moves into a numbered section, record subsequent changes under `Unreleased`. Choose one group per entry.
 
 | Group | Contents |
 | --- | --- |
