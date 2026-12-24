@@ -11,6 +11,10 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - `App::set_request_log_sink` and `RouterBuilder::set_request_log_sink` install an optional synchronous sink for `RequestLogEvent`. The event reports a `RequestLogRoute` and a `RequestLogDraft` after compiled-router dispatch, before serialization or continuation work. Logging is off by default. See [structured dispatch logging](docs/DESIGN.md#structured-dispatch-logging) and [#427](https://github.com/hvckfy/Rattle-Fang/pull/427).
 - This changelog is new. [Versions and compatibility](docs/VERSIONING.md#changelog) defines which changes need an entry and what each group contains, the contribution workflow asks each pull request for the entry or for the reason that none is needed, and the documentation workflow checks the structure of this file against the version that `MODULE.bazel` declares. See [#222](https://github.com/hvckfy/Rattle-Fang/issues/222).
 
+### Fixed
+
+- `Http2Server` no longer resets a connection that it ends while bytes from the client are unread, for example a PING that follows the client's GOAWAY. It ends its write side and then discards up to 64 KiB for at most 100 ms, as the HTTP/1 servers do. See [the listener's design](docs/DESIGN.md#experimental-cleartext-http2-listener) and [#497](https://github.com/hvckfy/Rattle-Fang/issues/497).
+
 ### Optional packages and tools
 
 - `fang_postgres` 0.1.0 adds the opt-in `Session::query_command_with_timeout` and `CommandResult`, requiring genuine NoData, an exact bounded command tag and the expected synchronized successful transaction state. A malformed or mismatched response closes the session; synchronized SQLSTATE recovery is not a command result. Existing query and pool APIs are unchanged. See [the command acknowledgement reference](packages/fang-postgres/README.md#strict-command-acknowledgements) and [#490](https://github.com/hvckfy/Rattle-Fang/issues/490).
