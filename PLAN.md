@@ -372,6 +372,8 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 ### Phase 10: Developer experience
 
+- The optional [migration tool](tools/fang-migrate/README.md) has a bounded additive PostgreSQL-first plan/apply slice with its own SHA-256 history and transaction advisory lock; no startup migration or arbitrary SQL. [exact proof/native, CLI and PostgreSQL 17.6 run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51354068686/job/158656888761) at `f92846b4997ea44fc7abfc4ebc38da26e7219713` passed. [#385](https://github.com/hvckfy/Rattle-Fang/issues/385) remains open for broader migration coverage, including a separate SQLx-compatible profile; it is not a core release gate.
+
 - [x] **FANG-028: Add a high-level App API** — Complete
   - **Objective:** Make a minimal Fang application straightforward to register and start without hiding the verified low-level APIs.
   - **Scope:** Add an owning `App` setup facade with common HTTP method registration, custom-method registration, existing `RouteGroup` composition, ordered router middleware, bounded text/no-content response helpers, a safe loopback startup default and explicit-address startup. Delegate dispatch, framing, middleware/error policy, connection reuse and limits to the existing compiled router and server; expose `into_router` for advanced server configuration. Preserve existing `serve_one*`, `RouterBuilder`, and `Server` APIs. Keep a realistic minimal example within 10–15 lines of idiomatic Rattle; no parallel context, router, server, or response-framing implementation.
