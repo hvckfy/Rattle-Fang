@@ -1,12 +1,14 @@
 mod chunk_data;
 mod chunks;
 mod edges;
+mod framing;
 mod line_bytes;
 mod multipart;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
 use self::edges::ows;
+use self::framing::{Coding, Field, Fields, Name, Verdict};
 use self::line_bytes::token;
 use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonLimits, JsonObject, JsonRecordError,
     JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
@@ -997,16 +999,6 @@ fn request_line(line: &[u8]) -> Option<(Version, Request)> {
     Some((version, Request::from_line(method, raw)))
 }
 
-#[derive(Default)]
-struct Fields {
-    host: bool,
-    length: Option<usize>,
-    transfer: Option<Coding>,
-    upgrade: bool,
-}
-
-enum Coding { Chunked, Unsupported }
-
 // Both grammars use token names and token or quoted-string values. Keep
 // delimiters inside quoted strings opaque, including escaped quotes.
 struct WireCursor<'a> {
@@ -1157,27 +1149,16 @@ impl Fields {
             || !value.iter().all(|b| *b == b'\t' || (*b >= b' ' && *b <= b'~')) {
             return false;
         }
-        if name.eq_ignore_ascii_case(b"host") {
-            if self.host || !valid_host(value) { return false; }
-            self.host = true;
-        } else if name.eq_ignore_ascii_case(b"content-length") {
-            let value = trim_ows(value);
-            if self.length.is_some() || self.transfer.is_some() || value.is_empty() { return false; }
-            let Some(length) = crate::content_length::decode(value) else { return false };
-            self.length = Some(length);
-        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            if !routed || matches!(version, Version::V10) || self.transfer.is_some() || self.length.is_some() {
-                return false;
-            }
-            let Some(coding) = transfer_coding(value) else { return false };
-            self.transfer = Some(coding);
-        } else if name.eq_ignore_ascii_case(b"upgrade") {
-            if !allow_upgrade || !routed || matches!(version, Version::V10) || self.upgrade
-                || !trim_ows(value).eq_ignore_ascii_case(b"websocket") { return false; }
-            self.upgrade = true;
-        } else if (routed && name.eq_ignore_ascii_case(b"trailer")) || name.eq_ignore_ascii_case(b"expect") {
-            return false;
-        }
+        let field = match framing::classify(name) {
+            Name::Host => Field::Host(valid_host(value)),
+            Name::ContentLength => framing::content_length(trim_ows(value)),
+            Name::TransferEncoding => Field::TransferEncoding(transfer_coding(value)),
+            Name::Upgrade => framing::upgrade(trim_ows(value)),
+            Name::Trailer => Field::Trailer,
+            Name::Expect => Field::Expect,
+            Name::Other => Field::Other,
+        };
+        if !self.admit(field, routed, matches!(version, Version::V11), allow_upgrade) { return false; }
         headers.push((name.to_vec(), trim_ows(value).to_vec()));
         true
     }
@@ -1203,12 +1184,10 @@ pub(super) struct Head {
 }
 
 impl Head {
-    pub(super) fn chunked(&self) -> bool {
-        matches!(self.fields.transfer, Some(Coding::Chunked))
-    }
+    pub(super) fn chunked(&self) -> bool { self.fields.chunked() }
 
     /// The declared length of a body that is not chunked.
-    pub(super) fn length(&self) -> usize { self.fields.length.unwrap_or(0) }
+    pub(super) fn length(&self) -> usize { self.fields.length() }
 
     pub(super) fn has_body(&self) -> bool { self.chunked() || self.length() != 0 }
 
@@ -1223,7 +1202,7 @@ impl Head {
     }
 
     pub(super) fn new(routed: bool) -> Self {
-        Self { line: Vec::new(), bytes: 0, request: None, routed, fields: Fields::default(), allow_upgrade: false }
+        Self { line: Vec::new(), bytes: 0, request: None, routed, fields: Fields::new(), allow_upgrade: false }
     }
 
     pub(super) fn enable_upgrade(&mut self) { self.allow_upgrade = true; }
@@ -1248,17 +1227,11 @@ impl Head {
         if self.line.pop() != Some(b'\r') { return self.reject(); }
         if self.line.is_empty() {
             let Some((version, mut request)) = self.request.take() else { return self.reject() };
-            if matches!(version, Version::V11) && !self.fields.host {
-                return Progress::Reject(request.method() == b"HEAD");
-            }
-            if self.fields.upgrade {
-                if request.method() != b"GET" || self.has_body() || self.fields.transfer.is_some() {
-                    return Progress::Reject(request.method() == b"HEAD");
-                }
-                request.upgrade = true;
-            }
-            if matches!(self.fields.transfer, Some(Coding::Unsupported)) {
-                return Progress::Unsupported(request.method() == b"HEAD");
+            match self.fields.finish(matches!(version, Version::V11), request.method() == b"GET") {
+                Verdict::Reject => return Progress::Reject(request.method() == b"HEAD"),
+                Verdict::Unsupported => return Progress::Unsupported(request.method() == b"HEAD"),
+                Verdict::Upgrade => request.upgrade = true,
+                Verdict::Proceed => {}
             }
             return Progress::Complete(version, request);
         }
@@ -1474,6 +1447,19 @@ fn parse_with_limit(input: &[u8], limit: usize) -> Progress {
         }
     }
     Progress::More
+}
+
+#[cfg(test)]
+fn parse_head(input: &[u8], routed: bool, allow_upgrade: bool) -> (Progress, Head) {
+    let mut head = Head::new(routed);
+    if allow_upgrade { head.enable_upgrade(); }
+    for &byte in input {
+        match head.push(byte) {
+            Progress::More => (),
+            decision => return (decision, head),
+        }
+    }
+    (Progress::More, head)
 }
 
 #[test]
@@ -1837,6 +1823,7 @@ fn rejected_fields_and_framing() {
         b"Host:a\r\nContent-Length:", b"Host:a\r\nContent-Length:-1",
         b"Host:a\r\nContent-Length:99999999999999999999x",
         b"Host:a\r\nContent-Length:0,0", b"Host:a\r\nContent-Length:+0",
+        b"Host:a\r\nContent-Length: \t", b"Host:a\r\nContent-Length:5, 5",
         b"Host:a\r\nContent-Length:0\r\ncontent-length:0",
         b"Host:a\r\nTRANSFER-ENCODING:", b"Host:a\r\nExpect:", b"Host:a\r\nUpgrade:"];
     for field in fields {
@@ -1850,6 +1837,182 @@ fn rejected_fields_and_framing() {
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nHost:a\r\nHost:b\r\n\r\n"), Progress::Reject(_)));
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nContent-Length:\t000 \r\n\r\n"),
         Progress::Complete(Version::V10, _)));
+}
+
+/// What one field line of a generated head says.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum Says { Host, BadHost, Length(usize), BadLength, Chunked, OtherThenChunked, BadCoding, WebSocket, OtherProtocol,
+    Trailer, Expect, Plain }
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ruling { Reject, Unsupported, Complete { upgrade: bool, chunked: bool, length: usize } }
+
+/// The framing rules stated over a whole head: what each field says and how many fields of a kind there are.
+#[cfg(test)]
+fn ruling(fields: &[Says], routed: bool, allow_upgrade: bool, http11: bool, get: bool) -> Ruling {
+    let (mut hosts, mut lengths, mut codings, mut upgrades) = (0, 0, 0, 0);
+    let mut length = 0;
+    let mut other_coding = false;
+    for &says in fields {
+        match says {
+            Says::Host => hosts += 1,
+            Says::Length(declared) => { lengths += 1; length = declared; }
+            Says::Chunked => codings += 1,
+            Says::OtherThenChunked => { codings += 1; other_coding = true; }
+            Says::WebSocket => upgrades += 1,
+            Says::Trailer => { if routed { return Ruling::Reject; } }
+            Says::Plain => (),
+            Says::BadHost | Says::BadLength | Says::BadCoding | Says::OtherProtocol | Says::Expect => return Ruling::Reject,
+        }
+    }
+    if hosts > 1 || lengths + codings > 1 || upgrades > 1 || (http11 && hosts == 0) { return Ruling::Reject; }
+    if codings == 1 && !(routed && http11) { return Ruling::Reject; }
+    if upgrades == 1 {
+        if !(allow_upgrade && routed && http11 && get) || codings == 1 || length != 0 { return Ruling::Reject; }
+        return Ruling::Complete { upgrade: true, chunked: false, length: 0 };
+    }
+    if other_coding { return Ruling::Unsupported; }
+    Ruling::Complete { upgrade: false, chunked: codings == 1, length }
+}
+
+#[test]
+fn every_head_of_up_to_three_fields_follows_the_framing_rules() {
+    let lines: &[(&[u8], Says)] = &[(b"Host: a", Says::Host), (b"host:-a", Says::BadHost),
+        (b"Content-Length: 0", Says::Length(0)), (b"content-length:5", Says::Length(5)),
+        (b"Content-Length: 5x", Says::BadLength), (b"Transfer-Encoding: chunked", Says::Chunked),
+        (b"transfer-encoding:gzip, chunked", Says::OtherThenChunked), (b"Transfer-Encoding: gzip", Says::BadCoding),
+        (b"Upgrade: WebSocket", Says::WebSocket), (b"upgrade:h2c", Says::OtherProtocol),
+        (b"Trailer: X-Sum", Says::Trailer), (b"Expect: 100-continue", Says::Expect), (b"X-Plain: 1", Says::Plain)];
+    let methods: &[&[u8]] = &[b"GET", b"POST", b"HEAD"];
+    let (mut rejected, mut unsupported, mut upgraded, mut chunked) = (0, 0, 0, 0);
+    let mut combinations = 1;
+    for count in 0..=3 {
+        for combination in 0..combinations {
+            let mut chosen = Vec::new();
+            let mut fields = Vec::new();
+            let mut rest = combination;
+            for _ in 0..count {
+                let (line, says) = lines[rest % lines.len()];
+                chosen.push(line);
+                fields.push(says);
+                rest /= lines.len();
+            }
+            for routed in [false, true] {
+                for allow_upgrade in [false, true] {
+                    for http11 in [false, true] {
+                        for &method in methods {
+                            let mut wire = method.to_vec();
+                            wire.extend_from_slice(if http11 { b" / HTTP/1.1\r\n" } else { b" / HTTP/1.0\r\n" });
+                            for &line in &chosen {
+                                wire.extend_from_slice(line);
+                                wire.extend_from_slice(b"\r\n");
+                            }
+                            wire.extend_from_slice(b"\r\n");
+                            // A head that is not routed serves GET only.
+                            let wanted = if !routed && method != b"GET" { Ruling::Reject }
+                                else { ruling(&fields, routed, allow_upgrade, http11, method == b"GET") };
+                            let (progress, head) = parse_head(&wire, routed, allow_upgrade);
+                            let actual = match progress {
+                                Progress::Reject(is_head) => {
+                                    assert_eq!(is_head, method == b"HEAD");
+                                    Ruling::Reject
+                                }
+                                Progress::Unsupported(is_head) => {
+                                    assert_eq!(is_head, method == b"HEAD");
+                                    Ruling::Unsupported
+                                }
+                                Progress::Complete(version, request) => {
+                                    assert_eq!(matches!(version, Version::V11), http11);
+                                    assert_eq!(request.headers.len(), count);
+                                    Ruling::Complete { upgrade: request.upgrade, chunked: head.chunked(),
+                                        length: head.length() }
+                                }
+                                _ => panic!("the head ends with an empty line"),
+                            };
+                            match actual {
+                                Ruling::Reject => rejected += 1,
+                                Ruling::Unsupported => unsupported += 1,
+                                Ruling::Complete { upgrade: true, .. } => upgraded += 1,
+                                Ruling::Complete { chunked: true, .. } => chunked += 1,
+                                Ruling::Complete { .. } => (),
+                            }
+                            assert_eq!((actual, routed, allow_upgrade, wire.as_slice()),
+                                (wanted, routed, allow_upgrade, wire.as_slice()));
+                        }
+                    }
+                }
+            }
+        }
+        combinations *= lines.len();
+    }
+    // Every kind of outcome occurs, so the comparison above is not vacuous.
+    assert!(rejected > 0 && unsupported > 0 && upgraded > 0 && chunked > 0);
+}
+
+#[test]
+fn framing_rules_follow_exact_field_names_in_any_letter_case() {
+    let framing: &[&[u8]] = &[b"host", b"HOST", b"hOsT", b"content-length", b"CONTENT-LENGTH", b"cOnTeNt-lEnGtH",
+        b"transfer-encoding", b"TRANSFER-ENCODING", b"tRaNsFeR-eNcOdInG", b"upgrade", b"UPGRADE", b"uPgRaDe",
+        b"trailer", b"TRAILER", b"tRaIlEr", b"expect", b"EXPECT", b"eXpEcT"];
+    let ordinary: &[&[u8]] = &[b"hos", b"hostt", b"x-host", b"content_length", b"content-lengt", b"content-length2",
+        b"x-content-length", b"transfer_encoding", b"transfer-encodin", b"transfer-encodings", b"upgrad",
+        b"upgrades", b"traile", b"trailers", b"expec", b"expect1", b"expect-ct"];
+    // After `Host: a`, every framing rule of a routed head refuses the value `-`, and an ordinary field keeps it.
+    for (names, refused) in [(framing, true), (ordinary, false)] {
+        for &name in names {
+            let mut wire = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
+            wire.extend_from_slice(name);
+            wire.extend_from_slice(b": -\r\n\r\n");
+            match parse_head(&wire, true, true).0 {
+                Progress::Reject(false) => assert!(refused),
+                Progress::Complete(_, request) => {
+                    assert!(!refused);
+                    assert_eq!(request.headers[1].0.as_slice(), name);
+                    assert_eq!(request.headers[1].1.as_slice(), b"-");
+                }
+                _ => panic!("the head is rejected or complete"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_field_ends_the_head_at_its_line_and_an_unsupported_coding_at_the_empty_line() {
+    let refused: &[&[u8]] = &[b"Expect: 100-continue", b"Trailer: X-Sum", b"Host: b",
+        b"Content-Length: 1\r\nContent-Length: 1", b"Content-Length: 1\r\nTransfer-Encoding: chunked",
+        b"Transfer-Encoding: gzip, chunked\r\nContent-Length: 1",
+        b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", b"Upgrade: websocket\r\nUpgrade: websocket"];
+    for &lines in refused {
+        let mut wire = b"POST / HTTP/1.1\r\nHost: a\r\n".to_vec();
+        wire.extend_from_slice(lines);
+        assert!(matches!(parse_head(&wire, true, true).0, Progress::More));
+        wire.extend_from_slice(b"\r\n");
+        assert!(matches!(parse_head(&wire, true, true).0, Progress::Reject(false)));
+    }
+    let unsupported = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n";
+    assert!(matches!(parse_head(unsupported, true, true).0, Progress::More));
+    let mut wire = unsupported.to_vec();
+    wire.extend_from_slice(b"\r\n");
+    assert!(matches!(parse_head(&wire, true, true).0, Progress::Unsupported(false)));
+}
+
+#[test]
+fn admitted_fields_keep_their_order_spelling_and_inner_whitespace() {
+    let (progress, head) = parse_head(
+        b"POST / HTTP/1.1\r\nhOsT:\ta \r\nX-One: 1  2\t\r\ncOnTeNt-LeNgTh: 0003\r\nx-two:\r\nTransfer:chunked\r\n\r\n",
+        true, false);
+    let Progress::Complete(_, request) = progress else { panic!("expected a request") };
+    let fields: &[(&[u8], &[u8])] = &[(b"hOsT", b"a"), (b"X-One", b"1  2"), (b"cOnTeNt-LeNgTh", b"0003"),
+        (b"x-two", b""), (b"Transfer", b"chunked")];
+    assert_eq!(request.headers.len(), fields.len());
+    for index in 0..fields.len() {
+        assert_eq!(request.headers[index].0.as_slice(), fields[index].0);
+        assert_eq!(request.headers[index].1.as_slice(), fields[index].1);
+    }
+    assert!(!head.chunked());
+    assert_eq!(head.length(), 3);
 }
 
 #[test]
@@ -1904,7 +2067,7 @@ fn head_accepts_bounded_length_declarations() {
 #[test]
 fn field_value_bytes() {
     for byte in 0u8..=255 {
-        let mut fields = Fields::default();
+        let mut fields = Fields::new();
         let line = [b'X', b':', b'a', byte, b'z'];
         assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10, false), byte == 9 || (byte >= 32 && byte < 127));
     }

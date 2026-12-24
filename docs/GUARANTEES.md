@@ -52,13 +52,42 @@ After the last payload byte, [`Chunks::push`](../src/protocol/chunks.rt) account
 
 The split-input protocol test retains one decoder across CR and LF and finishes a second nonempty chunk; a separate test supplies each incorrect byte in both positions and checks the body on rejection. These tests exercise caller integration, not a proof of socket delivery, complete framing, final-chunk handling or behavior after an error. Verification requires the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate this contract.
 
+### Request-head framing selection
+
+[`Fields::accept`](../src/protocol.rt) checks the bytes of one field line, asks [`framing::classify`](../src/protocol/framing.rt) which rule the name selects, and passes what the value says to `Fields::admit`. `Head::push` asks `Fields::finish` at the empty line. Each helper of `protocol::framing` has an exact contract, for every input and without a precondition:
+
+| Helper | Contract |
+| --- | --- |
+| `classify` | Selects the Host, Content-Length, Transfer-Encoding, Upgrade, Trailer or Expect rule exactly when the name spells that word in any ASCII letter case. |
+| `content_length` | Returns what the value declares, which is the function `declared_length` in [specs/Lib.antt](../specs/Lib.antt): no length for an empty value or a value with a byte that is not an ASCII digit, and otherwise the decimal value capped at `MAX_STREAM_LIMIT + 1`. It rests on the `content_length::decode` contract. |
+| `upgrade` | Holds exactly for `websocket` in any ASCII letter case. |
+| `Fields::new`, `Fields::admit`, `Fields::finish`, `Fields::chunked`, `Fields::length` | Return the values of their specification functions in [specs/Framing.antt](../specs/Framing.antt), for every state, field and policy. `admit` leaves the state unchanged when it refuses a field. |
+
+The state type holds one length or one coding list, so no value of it holds both.
+
+[proofs/Framing.antt](../proofs/Framing.antt) proves the following for every finite list of fields that `admit` accepts in order from the initial state, under any one policy (routed or not, HTTP/1.1 or not, upgrades allowed or not):
+
+| Theorem | Statement |
+| --- | --- |
+| `admitted_fields_fill_the_state` | From any state, each admitted Host, Content-Length, Transfer-Encoding and Upgrade field fills an empty part of the state with what it says, and the state changes in no other way. Every theorem below except `admitted_fields_are_permitted` rests on it. |
+| `head_declares_one_framing` | The fields hold no Content-Length and no Transfer-Encoding, or exactly one Content-Length whose value decoded and no Transfer-Encoding, or exactly one Transfer-Encoding whose coding list was accepted and no Content-Length. The state holds exactly that length or coding list. |
+| `finished_head_has_its_host` | A head that `finish` does not reject has exactly one Host field, with a valid value. A head that is not HTTP/1.1 may instead have none. |
+| `admitted_fields_are_permitted` | The fields hold no Expect, no Trailer on a routed head, a Transfer-Encoding only on a routed HTTP/1.1 head, and an Upgrade only on a routed HTTP/1.1 head that allows upgrades. |
+| `upgrade_has_no_body` | An upgrade is a GET with exactly one Upgrade field, which names `websocket`, no Transfer-Encoding, and no Content-Length other than zero. |
+| `proceeding_head_is_supported` | A head that proceeds without an upgrade has no Upgrade field, and its coding list, if any, is `chunked` alone. |
+| `unsupported_head_has_another_coding` | The unsupported verdict is given only for one accepted coding list that names another coding before the final `chunked`. |
+
+"A valid value", "decoded" and "accepted" refer to what the caller passes to `admit`: the results of `valid_host`, `framing::content_length` and `transfer_coding`. The grammar of the first and the last is tested, not proved.
+
+The theorems concern the specification functions, which the contracts tie to the production helpers. They do not cover the callers: that `Fields::accept` and `Head::push`, which are in the Rust dialect, apply the helpers once to each field line, in order and under one policy, and act on the result is tested, not proved. Field-line syntax, whitespace trimming, line endings, head limits and body reading are outside these contracts. The protocol test `every_head_of_up_to_three_fields_follows_the_framing_rules` therefore sends every sequence of up to three field lines, drawn from 13 valid and invalid lines, through `Head::push` byte by byte, as routed and unrouted heads, with and without upgrades, as HTTP/1.0 and HTTP/1.1, and with GET, POST and HEAD. It compares each result with the rules stated as counts over the whole head. Three further tests cover letter case and near-miss field names, the line at which each refusal is answered, and the order, spelling and trimming of the admitted fields. These are finite tests. Verification requires the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate these contracts.
+
 ## Root crate: tested behavior and remaining guarantees
 
 The root [Bazel targets](../BUILD.bazel), [loopback test](../tests/exchange.rt) and [consumer targets](../tests/consumer/BUILD.bazel) execute the supported subset under the pinned compiler; see the exact exchange and consumer jobs above and the independent transport checks below.
 
 | Area | Evidence and tested scope | Stronger property not claimed |
 | --- | --- | --- |
-| HTTP/1 parsing and exchange | [protocol](../src/protocol.rt), [lib](../src/lib.rt), [loopback](../tests/exchange.rt): bounded request line/fields, Host, fixed and chunked framing, malformed/oversize input, splits, suffix reuse, read/write deadlines and pipelining. Narrow contracts and the chunk decoder's theorems above only. | Full grammar equivalence, all-input framing/suffix theorem beyond [chunked bodies](#chunked-request-bodies), protocol conformance or peer progress. |
+| HTTP/1 parsing and exchange | [protocol](../src/protocol.rt), [lib](../src/lib.rt), [loopback](../tests/exchange.rt): bounded request line/fields, Host, fixed and chunked framing, malformed/oversize input, splits, suffix reuse, read/write deadlines and pipelining. Narrow contracts, the chunk decoder's theorems and the framing selection theorems above only. | Full grammar equivalence, all-input framing/suffix theorem beyond [chunked bodies](#chunked-request-bodies), protocol conformance or peer progress. |
 | Request metadata, body reading and budgeting | [protocol](../src/protocol.rt), [body reader](../src/body_reader.rt), [body budget](../src/body_budget.rt), [form](../tests/consumer/form_example.rt), [multipart](../tests/consumer/upload_example.rt): checked subsets, limits, typed field failures, reservations and streaming lifetime. | Global memory/RSS bound, aggregate reservation conservation theorem, filesystem upload confinement or application validation. |
 | Routing, composition and application context | [routing](../src/routing.rt), [App](../src/app.rt), [context](../src/context.rt), [routing consumer](../tests/consumer/routing.rt), [context probe](../tests/consumer/context_probe.rt): precedence, captures, groups, pre/post order, early/error paths and request-local values. Mounted `Routes` modules: [composition consumer](../tests/consumer/compose_example.rt) and [serving composition consumer](../tests/consumer/compose_serving.rt) cover a finite grid of methods, paths, prefixes and layers that compares mounted and flat registration byte for byte, atomic rejection of a conflicting or invalid mount, layer order and nesting, the module error policy for callback failures on its matched routes (including application and mount layers), and mounted WebSocket and body-reader routes on fixed and adaptive servers. | Universally unique best route, exact callback-trace theorem, a general mounted/flat equivalence theorem beyond the tested grid, authorization completeness or business-logic correctness. |
 | Response serialization and helpers | [protocol](../src/protocol.rt), [status consumer](../tests/consumer/status_example.rt), [HTML](../src/html.rt), [MIME](../src/mime.rt): fixed safe errors, bodyless/HEAD, header grammar, local redirects, content types, attachment names and text escaping. | All possible response/framing/redirect correctness or complete XSS protection. HTML text escaping is not a template/sanitization policy for all contexts. |

@@ -1,0 +1,170 @@
+#![dialect(Rattle)]
+
+//! Framing selection for an HTTP/1 request head: which header fields decide the Host, the body
+//! framing and an upgrade, and when a head with those fields may go on to dispatch.
+
+/// The coding list of an admitted `Transfer-Encoding` field.
+#[derive(Clone, Copy)]
+pub(super) enum Coding {
+    /// `chunked` alone.
+    Chunked,
+    /// Another coding before the final `chunked`.
+    Unsupported,
+}
+
+/// The body framing that the admitted fields declare. It holds a length or a coding list, never both.
+#[derive(Clone, Copy)]
+pub(super) enum Framing { Undeclared, Length(usize), Coded(Coding) }
+
+/// The rule that a field name selects.
+#[derive(Clone, Copy)]
+pub(super) enum Name { Host, ContentLength, TransferEncoding, Upgrade, Trailer, Expect, Other }
+
+/// One header field as framing selection sees it: its rule and what its value says.
+#[derive(Clone, Copy)]
+pub(super) enum Field {
+    /// Whether the value is a valid host.
+    Host(bool),
+    /// The declared length, or `None` for a malformed value.
+    ContentLength(Option<usize>),
+    /// The coding list, or `None` for a malformed value or one that does not end in `chunked`.
+    TransferEncoding(Option<Coding>),
+    /// Whether the value is the `websocket` token.
+    Upgrade(bool),
+    Trailer,
+    Expect,
+    Other,
+}
+
+/// What the end of the head decides for the fields that it admitted.
+#[derive(Clone, Copy)]
+pub(super) enum Verdict {
+    Reject,
+    /// The coding list is `Coding::Unsupported`.
+    Unsupported,
+    Upgrade,
+    Proceed,
+}
+
+#[total]
+pub(super) fn classify(name: &[u8]) -> Name
+    ensures { specs.framing.Classifies name.now result }
+{
+    if name.eq_ignore_ascii_case(b"host") { return Name::Host; }
+    if name.eq_ignore_ascii_case(b"content-length") { return Name::ContentLength; }
+    if name.eq_ignore_ascii_case(b"transfer-encoding") { return Name::TransferEncoding; }
+    if name.eq_ignore_ascii_case(b"upgrade") { return Name::Upgrade; }
+    if name.eq_ignore_ascii_case(b"trailer") { return Name::Trailer; }
+    if name.eq_ignore_ascii_case(b"expect") { return Name::Expect; }
+    Name::Other
+}
+
+/// The `Content-Length` field of a value without surrounding whitespace.
+#[total]
+pub(super) fn content_length(value: &[u8]) -> Field
+    ensures { result ≡ types.protocol-framing-Field.ContentLength (specs.declared_length value.now) }
+{
+    if value.is_empty() { return Field::ContentLength(None); }
+    Field::ContentLength(crate::content_length::decode(value))
+}
+
+/// The `Upgrade` field of a value without surrounding whitespace.
+#[total]
+pub(super) fn upgrade(value: &[u8]) -> Field
+    ensures {
+        (websocket : Bool) × (result ≡ types.protocol-framing-Field.Upgrade websocket)
+            × (websocket ≡ true ↔ specs.framing.Named value.now "websocket")
+    }
+{
+    Field::Upgrade(value.eq_ignore_ascii_case(b"websocket"))
+}
+
+/// What the fields admitted so far have decided.
+#[derive(Clone, Copy)]
+pub(super) struct Fields {
+    host: bool,
+    framing: Framing,
+    upgrade: bool,
+}
+
+impl Fields {
+    #[total]
+    pub(super) fn new() -> Fields
+        ensures { result ≡ specs.framing.start }
+    {
+        Fields { host: false, framing: Framing::Undeclared, upgrade: false }
+    }
+
+    /// Admit one more field, or refuse it and leave the state as it was.
+    #[total]
+    pub(super) fn admit(&mut self, field: Field, routed: bool, http11: bool, allow_upgrade: bool) -> bool
+        ensures {
+            specs.framing.admit routed http11 allow_upgrade self.old field ≡ cond result (Some self.new) None
+        }
+        ensures refused { result ≡ false → self.new ≡ self.old }
+    {
+        match field {
+            Field::Host(valid) => {
+                if self.host || !valid { return false; }
+                self.host = true;
+            }
+            Field::ContentLength(value) => {
+                let Framing::Undeclared = self.framing else { return false };
+                let Some(length) = value else { return false };
+                self.framing = Framing::Length(length);
+            }
+            Field::TransferEncoding(value) => {
+                if !routed || !http11 { return false; }
+                let Framing::Undeclared = self.framing else { return false };
+                let Some(coding) = value else { return false };
+                self.framing = Framing::Coded(coding);
+            }
+            Field::Upgrade(websocket) => {
+                if !allow_upgrade || !routed || !http11 || self.upgrade || !websocket { return false; }
+                self.upgrade = true;
+            }
+            Field::Trailer => {
+                if routed { return false; }
+            }
+            Field::Expect => { return false; }
+            Field::Other => {}
+        }
+        true
+    }
+
+    /// Decide at the empty line. `get` says whether the method is `GET`.
+    #[total]
+    pub(super) fn finish(&self, http11: bool, get: bool) -> Verdict
+        ensures { result ≡ specs.framing.finish http11 get self.now }
+    {
+        if http11 && !self.host { return Verdict::Reject; }
+        if self.upgrade {
+            if !get { return Verdict::Reject; }
+            match self.framing {
+                Framing::Undeclared => {}
+                Framing::Length(length) => {
+                    if length != 0 { return Verdict::Reject; }
+                }
+                Framing::Coded(_) => { return Verdict::Reject; }
+            }
+            return Verdict::Upgrade;
+        }
+        if let Framing::Coded(Coding::Unsupported) = self.framing { return Verdict::Unsupported; }
+        Verdict::Proceed
+    }
+
+    #[total]
+    pub(super) fn chunked(&self) -> bool
+        ensures { result ≡ specs.framing.is_chunked self.now.framing }
+    {
+        if let Framing::Coded(Coding::Chunked) = self.framing { true } else { false }
+    }
+
+    /// The declared length of a body that is not chunked.
+    #[total]
+    pub(super) fn length(&self) -> usize
+        ensures { result ≡ specs.framing.length_or_zero self.now.framing }
+    {
+        if let Framing::Length(length) = self.framing { length } else { 0 }
+    }
+}
