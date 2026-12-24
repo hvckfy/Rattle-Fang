@@ -228,6 +228,16 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(len(prepare_core.WS_POOL_STAGES) + len(prepare_core.WS_SESSION_STAGES)
                          + len(prepare_core.INJECTIONS["src/websocket.rt"]), len(exercise.WS_NAMES))
 
+    def test_websocket_feed_and_partial_payload_scopes(self):
+        feed = prepare_core.SPECIAL["WS_DECODER_FEED"]
+        self.assertLess(feed.index("WS_DECODER_FEED"), feed.index("self.header.take()"))
+        payload = next(value for anchor, value in prepare_core.WS_SESSION.items()
+                       if "ws_payload::append" in anchor)
+        self.assertEqual(payload.count("ws_payload::append"), 1)
+        self.assertLess(payload.index("WS_PAYLOAD_COPY"), payload.index("ws_payload::append"))
+        self.assertLess(payload.index("ws_payload::append"), payload.index("set_bytes(self.payload.len() - before)"))
+        self.assertLess(payload.index("set_bytes"), payload.index("if !appended"))
+
     def test_trace_config_and_supported_readiness_anchors(self):
         for rate, capacity in ((0, 1), (1, 0), (65537, 1), (1, 65537)):
             with self.assertRaises(ValueError):

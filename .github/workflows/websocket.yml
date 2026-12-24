@@ -3,6 +3,9 @@ name: Fang WebSocket conformance
 on:
   pull_request:
     paths:
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazel*'
       - 'src/websocket.rt'
       - 'src/websocket/**'
       - 'src/ws_*.rt'
@@ -95,7 +98,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           if base=$(git merge-base --all "$BASE_SHA" HEAD) && \
               [[ "$base" =~ ^[0-9a-f]{40}$ ]] && \
-              git diff --quiet "$base" HEAD -- src/websocket.rt 'src/ws_*.rt' src/websocket \
+              git diff --quiet "$base" HEAD -- BUILD.bazel 'MODULE.bazel*' '.bazel*' src/lib.rt \
+                src/websocket.rt 'src/ws_*.rt' src/websocket \
                 specs proofs tests/consumer/check-websocket-proofs.py .github/workflows/websocket.yml; then
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
           fi

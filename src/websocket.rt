@@ -509,6 +509,70 @@ impl Decoder {
                     ]
             ]
         }
+        ensures partial {
+            elim result [
+                Err _ ↦ ⊤
+              | Ok pair ↦ self.old.header ≡ None → self.new.header ≡ None → pair.1 ≡ None →
+                    (self.new.header_count ≡ self.old.header_count + pair.0)
+                    × (take self.new.header_count self.new.header_bytes
+                        ≡ take self.old.header_count self.old.header_bytes ++ take pair.0 input.now)
+                    × (self.new.payload ≡ self.old.payload)
+                    × (self.new.messages ≡ self.old.messages) × (self.new.utf8 ≡ self.old.utf8)
+            ]
+        }
+        ensures starting {
+            let used = self.new.header_count - self.old.header_count in
+            elim result [
+                Err _ ↦ ⊤
+              | Ok _ ↦ self.old.header ≡ None → elim self.new.header [
+                    None ↦ ⊤
+                  | Some h ↦
+                    let beginning = specs.ws_begin self.old.messages.pending h.opcode self.old.utf8 in
+                    let chunk = take (length input.now - used) (drop used input.now) in
+                    let plain = specs.ws_plain h.mask (length self.old.payload) chunk in
+                    (0 < used) × (used ≤ length input.now)
+                        × (beginning.0 ≡ Ok self.new.text_frame)
+                        × (self.new.messages ≡ self.old.messages)
+                        × (Some self.new.utf8 ≡ cond self.new.text_frame
+                            (specs.utf8_scan (Some beginning.1) plain) (Some beginning.1))
+                        × (take self.new.header_count self.new.header_bytes
+                            ≡ take self.old.header_count self.old.header_bytes ++ take used input.now)
+                        × (length self.new.payload ≡ length self.old.payload + (length input.now - used))
+                        × (self.new.payload ≡ specs.ws_collect h.mask self.old.payload chunk)
+                ]
+            ]
+        }
+        ensures resumed {
+            elim self.old.header [
+                None ↦ ⊤
+              | Some h ↦
+                  let have = length self.old.payload in
+                  let count = min (h.length - have) (length input.now) in
+                  let chunk = take count input.now in
+                  let plain = specs.ws_plain h.mask have chunk in
+                  let message = specs.ws_collect h.mask self.old.payload chunk in
+                  let scanned = cond self.old.text_frame
+                      (specs.utf8_scan (Some self.old.utf8) plain) (Some self.old.utf8) in
+                  elim result [
+                      Err reason ↦ have ≤ h.length → h.length ≤ types.websocket-FRAME_LIMIT →
+                          elim scanned [
+                              None ↦ reason ≡ types.websocket-FrameError.InvalidUtf8
+                            | Some state ↦ (have + count ≡ h.length)
+                                × specs.ws_rejected self.old.messages.pending h message
+                                    self.old.text_frame state self.new.messages.pending reason
+                          ]
+                    | Ok pair ↦ (Some self.new.utf8 ≡ scanned) × (self.new.text_frame ≡ self.old.text_frame)
+                          × elim pair.1 [
+                              None ↦ (self.new.header ≡ Some h) × (self.new.payload ≡ message)
+                                  × (self.new.messages ≡ self.old.messages)
+                            | Some event ↦ (have + count ≡ h.length) × (self.new.header ≡ None)
+                                  × (self.new.header_count ≡ 0) × (self.new.payload ≡ [])
+                                  × specs.ws_push self.old.messages.pending h.fin h.opcode h.length message
+                                      self.new.messages.pending (Ok event)
+                          ]
+                  ]
+            ]
+        }
         ensures parked {
             elim result [
                 Err _ ↦ ⊤
@@ -551,11 +615,32 @@ impl Decoder {
                     × elim pair.1 [
                         None ↦ (pair.0 ≡ length input.now) × (have + count < header.length)
                             × (self.new.header ≡ Some header) × (self.new.header_count ≡ self.old.header_count)
+                            × (self.new.header_bytes ≡ self.old.header_bytes)
                             × (length self.new.payload ≡ have + count)
                             × (self.new.payload ≡ specs.ws_collect header.mask self.old.payload
                                 (take count (drop start input.now)))
                       | Some _ ↦ (have + count ≡ header.length) × (self.new.header ≡ None)
                             × (self.new.header_count ≡ 0) × (self.new.payload ≡ [])
+                    ]
+            ]
+        }
+        ensures rejection {
+            let have = length self.old.payload in
+            let count = min (header.length - have) (length (drop start input.now)) in
+            let chunk = take count (drop start input.now) in
+            let plain = specs.ws_plain header.mask have chunk in
+            let scanned = cond self.old.text_frame
+                (specs.utf8_scan (Some self.old.utf8) plain) (Some self.old.utf8) in
+            elim result [
+                Ok _ ↦ ⊤
+              | Err reason ↦ start ≤ length input.now → have ≤ header.length →
+                    header.length ≤ types.websocket-FRAME_LIMIT →
+                    elim scanned [
+                        None ↦ reason ≡ types.websocket-FrameError.InvalidUtf8
+                      | Some state ↦ (have + count ≡ header.length)
+                          × specs.ws_rejected self.old.messages.pending header
+                              (specs.ws_collect header.mask self.old.payload chunk)
+                              self.old.text_frame state self.new.messages.pending reason
                     ]
             ]
         }

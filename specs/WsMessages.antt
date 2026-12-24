@@ -1,11 +1,11 @@
 from Rattle.core.specs.Text.Utf8 use IsUtf8
-from Rattle.fang.specs.WsUtf8 use utf8_start
+from Rattle.fang.specs.WsUtf8 use utf8_complete, utf8_start
 from Rattle.fang.types use
-    websocket-DataKind as Kind, websocket-FRAME_LIMIT as cap, websocket-FrameError as Error,
+    websocket-ClientHeader as Header, websocket-DataKind as Kind, websocket-FRAME_LIMIT as cap, websocket-FrameError as Error,
     websocket-FrameEvent as Event, ws_utf8-Utf8State as State
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, length, ltb, true, ℕ,
-    ◌+◌, ◌++◌, ◌≡◌, ◌||◌
+    ⊤, ◌&&◌, ◌+◌, ◌++◌, ◌≡◌, ◌||◌
 
 abbrev pub Pending : Type 0
 Pending = Option (Kind × List ℕ)
@@ -63,3 +63,10 @@ ws_push before fin opcode declared bytes after result =
                             (cond (eqb opcode 9) ((after ≡ before) × (result ≡ Ok (Event.Ping bytes)))
                                 (cond (eqb opcode 10) ((after ≡ before) × (result ≡ Ok (Event.Pong bytes)))
                                     reject))))))) reject
+
+-- Invalid close codes and reasons are checked separately by validate_close.
+abbrev pub ws_rejected : Pending → Header → List ℕ → Bool → State → Pending → Error → Type 0
+ws_rejected before header bytes check state after reason =
+    let rejected = cond (eqb header.opcode 8) ⊤
+        (ws_push before header.fin header.opcode header.length bytes after (Err reason)) in
+    cond (check && header.fin) (cond (utf8_complete state) rejected (reason ≡ Error.InvalidUtf8)) rejected
