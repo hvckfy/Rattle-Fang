@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.core.specs.Lemmas.Numbers.Decimal use few_digits
+from Rattle.core.specs.Numbers.Decimal use digits_within, of_natural
+from Rattle.fang_nats.types use protocol-MAX_PAYLOAD_BYTES
+from native.List use drop-drop, length, length-drop, lengths, take-append-drop
+from std.Path use ap
+pub from Rattle.core.specs.Lemmas.Auto use auto as tokens-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as lines-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as headers-default_tactic
+
+pub ruleset protocol-default_tactic = (with_lists, take-append-drop, length-drop, drop-drop)
+
+-- At the 1 MiB cap at most seven decimal digits enter the PUB line.
+decimal_width : (fuel n : ℕ) → length (digits_within fuel n) ≤ suc fuel
+decimal_width zero _ = omega
+decimal_width (suc fuel) n = grind only (lengths, decimal_width fuel (n / 10))
+
+pub pub_count_width : (n : ℕ) → n ≤ protocol-MAX_PAYLOAD_BYTES → length (of_natural n) ≤ 7
+pub_count_width n small =
+    omega only (ap length (few_digits 6 n (omega only small)), decimal_width 6 n)
+
+pub ruleset tokens-publish_frame-default_tactic = (auto, pub_count_width)

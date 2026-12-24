@@ -40,82 +40,11 @@ pub enum Frame {
     Message(Message),
 }
 
-// Restrict the initial API to printable ASCII subject tokens. Wildcards are
-// supported only in subscriptions; a final '>' consumes at least one token.
-pub(crate) fn subject_valid(value: &[u8], wildcard: bool) -> bool {
-    if value.is_empty() || value.len() > MAX_SUBJECT_BYTES {
-        return false;
-    }
-    let mut start = 0;
-    for i in 0..=value.len() {
-        if i == value.len() || value[i] == b'.' {
-            if i == start {
-                return false;
-            }
-            let token = &value[start..i];
-            if token == b"*" {
-                if !wildcard { return false; }
-            } else if token == b">" {
-                if !wildcard || i != value.len() { return false; }
-            } else {
-                for b in token {
-                    if *b < 33 || *b > 126 || *b == b'*' || *b == b'>' {
-                        return false;
-                    }
-                }
-            }
-            start = i + 1;
-        }
-    }
-    true
-}
-
-pub(crate) fn number(value: &[u8]) -> Result<u64, Error> {
-    if value.is_empty() || value.len() > 20 {
-        return Err(Error::Protocol);
-    }
-    let mut n = 0u64;
-    for b in value {
-        if *b < b'0' || *b > b'9' {
-            return Err(Error::Protocol);
-        }
-        n = n.checked_mul(10).and_then(|v| v.checked_add((*b - b'0') as u64)).ok_or(Error::Limit)?;
-    }
-    Ok(n)
-}
-
-fn size(value: &[u8], limit: usize) -> Result<usize, Error> {
-    let n = number(value)?;
-    if n > limit as u64 { return Err(Error::Limit); }
-    Ok(n as usize)
-}
-
-fn equals_op(value: &[u8], expected: &[u8]) -> bool {
-    if value.len() != expected.len() { return false; }
-    for i in 0..value.len() {
-        let b = value[i];
-        let upper = if b >= b'a' && b <= b'z' { b - 32 } else { b };
-        if upper != expected[i] { return false; }
-    }
-    true
-}
-
-fn parts(line: &[u8]) -> Result<Vec<&[u8]>, Error> {
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < line.len() {
-        while i < line.len() && (line[i] == b' ' || line[i] == b'\t') { i += 1; }
-        if i == line.len() { break; }
-        let start = i;
-        while i < line.len() && line[i] != b' ' && line[i] != b'\t' {
-            if line[i] < 33 || line[i] > 126 { return Err(Error::Protocol); }
-            i += 1;
-        }
-        if tokens.len() == 6 { return Err(Error::Protocol); }
-        tokens.push(&line[start..i]);
-    }
-    Ok(tokens)
-}
+pub use crate::tokens::publish_frame;
+pub(crate) use crate::tokens::{number, subject_valid};
+use crate::tokens::size;
+use crate::lines::{self, equals_op, word};
+use crate::headers::header_status;
 
 pub(crate) struct Envelope {
     subject: Vec<u8>,
@@ -130,154 +59,151 @@ pub(crate) enum Control {
     Body(Envelope),
 }
 
-pub(crate) fn control(line: &[u8]) -> Result<Control, Error> {
-    if line.is_empty() || line.len() > MAX_LINE_BYTES { return Err(Error::Limit); }
-    let mut op_end = 0;
-    while op_end < line.len() && line[op_end] != b' ' && line[op_end] != b'\t' { op_end += 1; }
-    let op = &line[..op_end];
-    if equals_op(op, b"INFO") {
-        let mut start = op_end;
-        while start < line.len() && (line[start] == b' ' || line[start] == b'\t') { start += 1; }
-        let mut end = line.len();
-        while end > start && (line[end-1] == b' ' || line[end-1] == b'\t') { end -= 1; }
-        if start == end || line[start] != b'{' || line[end-1] != b'}' {
-            return Err(Error::Protocol);
-        }
-        return Ok(Control::Ready(Frame::Info(line[start..end].to_vec())));
+// Only a checked envelope can reach the transport's allocation.
+fn envelope(subject: &[u8], sid: &[u8], reply: Option<&[u8]>, headers: Option<&[u8]>,
+    payload: &[u8]) -> Result<Control, Error>
+    ensures {
+        result ≡ specs.envelope subject.now sid.now (specs.optional reply) (specs.optional headers) payload.now
     }
-    if equals_op(op, b"-ERR") {
-        return Ok(Control::Ready(Frame::ServerError));
-    }
-    let tokens = parts(line)?;
-    if tokens.len() == 1 {
-        if equals_op(op, b"PING") { return Ok(Control::Ready(Frame::Ping)); }
-        if equals_op(op, b"PONG") { return Ok(Control::Ready(Frame::Pong)); }
-        if equals_op(op, b"+OK") { return Ok(Control::Ready(Frame::Ok)); }
-    }
-    let hmsg = equals_op(op, b"HMSG");
-    let msg = equals_op(op, b"MSG");
-    let min = if hmsg { 5 } else { 4 };
-    if (!msg && !hmsg) || (tokens.len() != min && tokens.len() != min+1) {
-        return Err(Error::Protocol);
-    }
-    if !subject_valid(tokens[1], false) { return Err(Error::Protocol); }
-    let sid = number(tokens[2])?;
+    ensures { specs.bounded result }
+{
+    if !subject_valid(subject, false) { return Err(Error::Protocol); }
+    let sid = number(sid)?;
     if sid == 0 { return Err(Error::Protocol); }
-    let reply = if tokens.len() == min+1 {
-        if !subject_valid(tokens[3], false) { return Err(Error::Protocol); }
-        Some(tokens[3].to_vec())
-    } else { None };
-    let total = size(tokens[tokens.len()-1], MAX_PAYLOAD_BYTES)?;
-    let headers = if hmsg {
-        let value = size(tokens[tokens.len()-2], MAX_HEADER_BYTES)?;
-        if value < 12 || value > total { return Err(Error::Protocol); }
-        value
-    } else { 0 };
-    Ok(Control::Body(Envelope { subject: tokens[1].to_vec(), sid, reply, headers, total }))
-}
-
-fn header_status(headers: &[u8]) -> Result<Option<u16>, Error> {
-    if headers.is_empty() { return Ok(None); }
-    if headers.len() < 12 || &headers[..8] != b"NATS/1.0"
-        || &headers[headers.len()-4..] != b"\r\n\r\n" {
-        return Err(Error::Protocol);
-    }
-    let mut first_end = 8;
-    while first_end+1 < headers.len() && &headers[first_end..first_end+2] != b"\r\n" {
-        first_end += 1;
-    }
-    if first_end+1 >= headers.len() { return Err(Error::Protocol); }
-    let status = if first_end == 8 {
-        None
-    } else {
-        if first_end < 12 || headers[8] != b' ' || (first_end > 12 && headers[12] != b' ') {
-            return Err(Error::Protocol);
+    let reply = match reply {
+        Some(name) => {
+            if !subject_valid(name, false) { return Err(Error::Protocol); }
+            Some(name.to_vec())
         }
-        let code = number(&headers[9..12])?;
-        if code < 100 || code > 999 { return Err(Error::Protocol); }
-        for b in &headers[12..first_end] {
-            if *b < 32 || *b == 127 { return Err(Error::Protocol); }
-        }
-        Some(code as u16)
+        None => None,
     };
-    let mut pos = first_end + 2;
-    while pos < headers.len()-2 {
-        let start = pos;
-        while pos+1 < headers.len() && &headers[pos..pos+2] != b"\r\n" { pos += 1; }
-        if pos+1 >= headers.len() || pos == start { return Err(Error::Protocol); }
-        let mut colon = start;
-        while colon < pos && headers[colon] != b':' {
-            if headers[colon] <= 32 || headers[colon] >= 127 { return Err(Error::Protocol); }
-            colon += 1;
+    let total = size(payload, MAX_PAYLOAD_BYTES)?;
+    let headers = match headers {
+        Some(field) => {
+            let count = size(field, MAX_HEADER_BYTES)?;
+            if count < 12 || count > total { return Err(Error::Protocol); }
+            count
         }
-        if colon == start || colon == pos { return Err(Error::Protocol); }
-        for b in &headers[colon+1..pos] {
-            if (*b < 32 && *b != b'\t') || *b == 127 { return Err(Error::Protocol); }
-        }
-        pos += 2;
-    }
-    if pos != headers.len()-2 { return Err(Error::Protocol); }
-    Ok(status)
+        None => 0,
+    };
+    Ok(Control::Body(Envelope { subject: subject.to_vec(), sid, reply, headers, total }))
 }
 
-pub(crate) fn body(envelope: Envelope, bytes: Vec<u8>) -> Result<Frame, Error> {
-    if bytes.len() != envelope.total+2 || &bytes[envelope.total..] != b"\r\n" {
+// MSG has three or four fields after the operation. HMSG has four or
+// five. A nonempty remainder after the fifth field is always invalid.
+fn message(fields: &[u8], hmsg: bool) -> Result<Control, Error>
+    ensures { result ≡ specs.message hmsg fields.now }
+    ensures { specs.bounded result }
+{
+    let (name, rest) = word(fields);
+    let (sid, rest) = word(rest);
+    let (first, rest) = word(rest);
+    let (second, rest) = word(rest);
+    let (third, rest) = word(rest);
+    if !rest.is_empty() || first.is_empty() { return Err(Error::Protocol); }
+    if hmsg {
+        if second.is_empty() { return Err(Error::Protocol); }
+        if third.is_empty() { return envelope(name, sid, None, Some(first), second); }
+        envelope(name, sid, Some(first), Some(second), third)
+    } else {
+        if !third.is_empty() { return Err(Error::Protocol); }
+        if second.is_empty() { return envelope(name, sid, None, None, first); }
+        envelope(name, sid, Some(first), None, second)
+    }
+}
+
+fn info(bytes: &[u8]) -> Result<Control, Error>
+    ensures { result ≡ specs.info bytes.now }
+    ensures { specs.bounded result }
+{
+    let text = lines::trim_end(bytes);
+    if !text.starts_with(b"{") || !text.ends_with(b"}") { return Err(Error::Protocol); }
+    Ok(Control::Ready(Frame::Info(text.to_vec())))
+}
+
+pub(crate) fn control(line: &[u8]) -> Result<Control, Error>
+    ensures { result ≡ specs.control line.now }
+    ensures { specs.bounded result }
+{
+    if line.is_empty() || line.len() > MAX_LINE_BYTES { return Err(Error::Limit); }
+    let (op, rest) = word(line);
+    if equals_op(op, b"INFO") { return info(rest); }
+    if equals_op(op, b"-ERR") { return Ok(Control::Ready(Frame::ServerError)); }
+    if !lines::fields(rest) { return Err(Error::Protocol); }
+    if equals_op(op, b"MSG") { return message(rest, false); }
+    if equals_op(op, b"HMSG") { return message(rest, true); }
+    if !rest.is_empty() { return Err(Error::Protocol); }
+    if equals_op(op, b"PING") { return Ok(Control::Ready(Frame::Ping)); }
+    if equals_op(op, b"PONG") { return Ok(Control::Ready(Frame::Pong)); }
+    if equals_op(op, b"+OK") { return Ok(Control::Ready(Frame::Ok)); }
+    Err(Error::Protocol)
+}
+
+pub(crate) fn body(envelope: Envelope, bytes: Vec<u8>) -> Result<Frame, Error>
+    ensures { result ≡ specs.message_body envelope bytes }
+    ensures {
+        elim result [
+            Ok frame ↦ elim frame [
+                types.protocol-Frame.Message m ↦
+                    (length m.headers ≡ envelope.headers)
+                    × (length m.headers + length m.payload ≡ envelope.total)
+                    × (m.headers ++ m.payload ≡ take envelope.total bytes)
+                    × (specs.header_status m.headers ≡ Ok m.status)
+              | _ ↦ ⊥
+            ]
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if envelope.total > MAX_PAYLOAD_BYTES || envelope.headers > envelope.total
+        || bytes.len() != envelope.total + 2 {
         return Err(Error::Protocol);
     }
-    let headers = &bytes[..envelope.headers];
+    let (content, trailer) = bytes.as_slice().split_at(envelope.total);
+    if trailer != b"\r\n".as_slice() { return Err(Error::Protocol); }
+    let (headers, payload) = content.split_at(envelope.headers);
     let status = header_status(headers)?;
     Ok(Frame::Message(Message {
         subject: envelope.subject,
         sid: envelope.sid,
         reply: envelope.reply,
         headers: headers.to_vec(),
-        payload: bytes[envelope.headers..envelope.total].to_vec(),
+        payload: payload.to_vec(),
         status,
     }))
 }
 
-/// Decode exactly one bounded server frame and return the consumed byte count.
-/// Remaining bytes belong to later frames. Incomplete input is not a protocol error.
-pub fn decode(bytes: &[u8]) -> Result<(Frame, usize), Error> {
-    let mut end = 0;
-    while end+1 < bytes.len() && &bytes[end..end+2] != b"\r\n" {
-        if end == MAX_LINE_BYTES { return Err(Error::Limit); }
-        if bytes[end] == b'\r' || bytes[end] == b'\n' { return Err(Error::Protocol); }
-        end += 1;
+/// Decode one bounded server frame. The returned count stops immediately
+/// after its final CRLF. Keep any remaining bytes for the next call.
+pub fn decode(bytes: &[u8]) -> Result<(Frame, usize), Error>
+    ensures wire {
+        specs.read_frame bytes.now ≡ elim result [
+            Ok pair ↦ Ok (pair, drop pair.1 bytes.now)
+          | Err reason ↦ Err reason
+        ]
     }
-    if end+1 >= bytes.len() {
-        return Err(Error::Incomplete);
+    ensures {
+        elim result [
+            Ok pair ↦ (2 ≤ pair.1) × (pair.1 ≤ length bytes.now)
+                × (pair.1 ≤ types.protocol-MAX_LINE_BYTES + types.protocol-MAX_PAYLOAD_BYTES + 4)
+                × (take pair.1 bytes.now ++ drop pair.1 bytes.now ≡ bytes.now)
+          | Err _ ↦ ⊤
+        ]
     }
-    if end > MAX_LINE_BYTES { return Err(Error::Limit); }
-    let next = end+2;
-    match control(&bytes[..end])? {
+{
+    let end = lines::end(bytes)?;
+    let line = bytes.split_at(end).0;
+    let next = end + 2;
+    match control(line)? {
         Control::Ready(frame) => Ok((frame, next)),
         Control::Body(envelope) => {
-            let consumed = next+envelope.total+2;
-            if bytes.len() < consumed { return Err(Error::Incomplete); }
-            Ok((body(envelope, bytes[next..consumed].to_vec())?, consumed))
+            let rest = bytes.split_at(next).1;
+            let count = envelope.total + 2;
+            if rest.len() < count { return Err(Error::Incomplete); }
+            let block = rest.split_at(count).0;
+            Ok((body(envelope, block.to_vec())?, next + count))
         }
     }
-}
-
-/// Encode binary-safe PUB. The caller must enforce the server's advertised
-/// payload limit in addition to this package's hard limit.
-pub fn publish_frame(subject: &[u8], reply: Option<&[u8]>, payload: &[u8]) -> Result<Vec<u8>, Error> {
-    if !subject_valid(subject, false) { return Err(Error::InvalidInput); }
-    if payload.len() > MAX_PAYLOAD_BYTES { return Err(Error::Limit); }
-    let mut result = b"PUB ".to_vec();
-    result.extend_from_slice(subject);
-    if let Some(reply) = reply {
-        if !subject_valid(reply, false) { return Err(Error::InvalidInput); }
-        result.push(b' ');
-        result.extend_from_slice(reply);
-    }
-    result.push(b' ');
-    result.extend_from_slice(payload.len().to_string().as_bytes());
-    result.extend_from_slice(b"\r\n");
-    result.extend_from_slice(payload);
-    result.extend_from_slice(b"\r\n");
-    Ok(result)
 }
 
 #[test]
@@ -305,4 +231,162 @@ fn invalid_limits() {
     assert!(matches!(decode(b"MSG a 1 3\r\nabcxx"), Err(Error::Protocol)));
     assert!(matches!(decode(b"HMSG a 1 16 12\r\n"), Err(Error::Protocol)));
     assert!(matches!(decode(b"HMSG a 1 12 12\r\nBAD!/1.0\r\n\r\n\r\n"), Err(Error::Protocol)));
+}
+
+#[test]
+fn every_frame_stops_before_the_next_control() {
+    let hmsg: &[u8] = b"hMsg  a.b\t2 inbox 25 29\r\nNATS/1.0 100 ok\r\nX:\t\xff\r\n\r\n\x00\r\n\xff\r\n";
+    let frames: &[&[u8]] = &[
+        b"iNfo\t { \"k\": 1 } \t\r\n", b"pInG\r\n", b"PONG \t\r\n", b"+oK\r\n", b"-ERR 'bad'\r\n",
+        b"MSG a 1 0\r\n\r\n", b"Msg\tb  2 r 10 \r\n\r\nPING\r\n\x00\xff\r\n",
+        b"HMSG a 1 12 12\r\nNATS/1.0\r\n\r\n\r\n", hmsg,
+    ];
+    for &first in frames {
+        for cut in 0..first.len() {
+            assert!(matches!(decode(&first[..cut]), Err(Error::Incomplete)));
+        }
+        for &second in frames {
+            let mut pair = first.to_vec();
+            pair.extend_from_slice(second);
+            for cut in 0..=second.len() {
+                let input = &pair[..first.len() + cut];
+                let (_, used) = decode(input).unwrap();
+                assert_eq!(used, first.len());
+                assert_eq!(&input[used..], &second[..cut]);
+            }
+            assert_eq!(decode(&pair[first.len()..]).unwrap().1, second.len());
+        }
+    }
+    let (Frame::Message(msg), _) = decode(hmsg).unwrap() else { panic!("expected HMSG"); };
+    assert_eq!(msg.subject.as_slice(), b"a.b");
+    assert_eq!(msg.sid, 2);
+    assert_eq!(msg.reply, Some(b"inbox".to_vec()));
+    assert_eq!(msg.status, Some(100));
+    assert_eq!(msg.headers.as_slice(), b"NATS/1.0 100 ok\r\nX:\t\xff\r\n\r\n");
+    assert_eq!(msg.payload.as_slice(), b"\x00\r\n\xff");
+    assert!(matches!(decode(b"pOnG \t\r\n\n"), Ok((Frame::Pong, 8))));
+    assert!(matches!(decode(b"+oK\r\n\xff"), Ok((Frame::Ok, 5))));
+}
+
+#[test]
+fn control_line_limit_excludes_the_delimiter() {
+    let mut line = b"-ERR ".to_vec();
+    line.extend_from_slice(&vec![b'x'; MAX_LINE_BYTES - 5]);
+    assert!(matches!(decode(&line), Err(Error::Incomplete)));
+    line.push(b'\r');
+    assert!(matches!(decode(&line), Err(Error::Incomplete)));
+    line.push(b'\n');
+    assert!(matches!(decode(&line), Ok((Frame::ServerError, n)) if n == MAX_LINE_BYTES + 2));
+    line[MAX_LINE_BYTES] = b'x';
+    assert!(matches!(decode(&line[..MAX_LINE_BYTES + 1]), Err(Error::Limit)));
+    assert!(matches!(decode(b"PING\n"), Err(Error::Protocol)));
+    assert!(matches!(decode(b"PING\rX"), Err(Error::Protocol)));
+    assert!(matches!(decode(b"\r\n"), Err(Error::Limit)));
+}
+
+#[test]
+fn decimal_limits_and_positive_subscription_ids() {
+    assert_eq!(number(b"00000000000000000000"), Ok(0));
+    assert_eq!(number(b"000000000000000000000"), Err(Error::Protocol));
+    assert_eq!(number(b"18446744073709551615"), Ok(u64::MAX));
+    assert_eq!(number(b"18446744073709551616"), Err(Error::Limit));
+    assert_eq!(number(b"99999999999999999999"), Err(Error::Limit));
+    assert_eq!(number(b""), Err(Error::Protocol));
+    assert!(matches!(decode(b"MSG a 18446744073709551615 00\r\n\r\n"),
+        Ok((Frame::Message(m), _)) if m.sid == u64::MAX && m.payload.is_empty()));
+    assert!(matches!(decode(b"MSG a 18446744073709551616 0\r\n"), Err(Error::Limit)));
+    assert!(matches!(decode(b"MSG a 1 1048577x\r\n"), Err(Error::Protocol)));
+    assert!(matches!(decode(b"HMSG a 1 16385 16385\r\n"), Err(Error::Limit)));
+    assert!(matches!(decode(b"HMSG a 1 16384 1048577\r\n"), Err(Error::Limit)));
+
+    let invalid: &[&[u8]] = &[
+        b" PING\r\n", b"PING x\r\n", b"PIN\r\n", b"PINGX\r\n", b"INFO x\r\n",
+        b"MSG a 1\r\n", b"MSG a 1 r 1 2\r\n", b"MSG a 00 1\r\n", b"MSG a -1 0\r\n",
+        b"MSG a +1 0\r\n", b"MSG a 1x 0\r\n", b"MSG a 1 +1\r\n", b"MSG a 1 3\x00\r\n",
+        b"MSG * 1 0\r\n", b"MSG x 1 r.> 0\r\n", b"MSG a..b 1 0\r\n", b"MSG a\xff 1 0\r\n",
+        b"HMSG x 1 12\r\n", b"HMSG x 1 r 12 12 12\r\n", b"HMSG x 1 11 12\r\n",
+        b"HMSG x 1 -1 12\r\n", b"MSG a 1 0\r\n\rX", b"MSG a 1 1\r\nxx\r\n",
+    ];
+    for &input in invalid {
+        assert!(matches!(decode(input), Err(Error::Protocol)));
+    }
+}
+
+#[test]
+fn only_subscription_filters_allow_whole_token_wildcards() {
+    let filters: &[&[u8]] = &[b"*", b">", b"*.x.*", b"x.*.*.>"];
+    for &name in filters {
+        assert!(subject_valid(name, true));
+        assert!(matches!(publish_frame(name, None, b""), Err(Error::InvalidInput)));
+        assert!(matches!(publish_frame(b"x", Some(name), b""), Err(Error::InvalidInput)));
+    }
+    let invalid: &[&[u8]] = &[
+        b"", b".x", b"x.", b"x..y", b"a*", b"*a", b"a>", b">a", b">.a", b"a.>.*", b"**",
+        b"x y", b"\tx", b"a\x00b", b"\x7f", b"\xff", b"a\r\nPING", b"x\n", b"\ry",
+    ];
+    for &name in invalid {
+        assert!(!subject_valid(name, true));
+        assert!(matches!(publish_frame(name, None, b""), Err(Error::InvalidInput)));
+        assert!(matches!(publish_frame(b"x", Some(name), b""), Err(Error::InvalidInput)));
+    }
+}
+
+#[test]
+fn header_status_and_fields_end_at_the_declared_boundary() {
+    assert_eq!(header_status(b"NATS/1.0 999\r\nX:\r\nX:a:b\r\n\r\n"), Ok(Some(999)));
+    let invalid: &[&[u8]] = &[
+        b"NATS/1.0 099\r\n\r\n", b"NATS/1.0 10\r\n\r\n", b"NATS/1.0 1000\r\n\r\n",
+        b"NATS/1.0 1x3\r\n\r\n", b"NATS/1.0 200bad\r\n\r\n", b"NATS/1.0 200 a\tb\r\n\r\n",
+        b"NATS/1.0\r\n:x\r\n\r\n", b"NATS/1.0\r\nX\r\n\r\n", b"NATS/1.0\r\nX Y:z\r\n\r\n",
+        b"NATS/1.0\r\nX:\x00\r\n\r\n", b"NATS/1.0\r\nX:\x7f\r\n\r\n", b"NATS/1.0\r\nX:a\n\r\n",
+        b"NATS/1.0\r\nX:a\r\n", b"NATS/1.0\r\n\r\nX:a\r\n\r\n",
+    ];
+    for &headers in invalid {
+        assert_eq!(header_status(headers), Err(Error::Protocol));
+    }
+    // The payload cannot supply the header's missing blank line.
+    assert!(matches!(decode(b"HMSG a 1 15 17\r\nNATS/1.0\r\nX:a\r\n\r\n\r\n"), Err(Error::Protocol)));
+}
+
+#[test]
+fn incoming_total_includes_the_entire_header() {
+    let mut headers = b"NATS/1.0\r\nX:".to_vec();
+    headers.extend_from_slice(&vec![b'x'; MAX_HEADER_BYTES - 16]);
+    headers.extend_from_slice(b"\r\n\r\n");
+    assert_eq!(headers.len(), MAX_HEADER_BYTES);
+    let payload = vec![0xff; MAX_PAYLOAD_BYTES - MAX_HEADER_BYTES];
+    let mut wire = b"HMSG a 1 16384 1048576\r\n".to_vec();
+    wire.extend_from_slice(&headers);
+    wire.extend_from_slice(&payload);
+    wire.push(b'\r');
+    assert!(matches!(decode(&wire), Err(Error::Incomplete)));
+    wire.extend_from_slice(b"\nPING\r\n");
+    let (Frame::Message(msg), used) = decode(&wire).unwrap() else { panic!("expected HMSG"); };
+    assert!(msg.headers == headers);
+    assert!(msg.payload == payload);
+    assert_eq!(&wire[used..], b"PING\r\n");
+}
+
+#[test]
+fn pub_preserves_every_byte_at_the_payload_and_subject_caps() {
+    assert_eq!(publish_frame(b"a", None, b"").unwrap().as_slice(), b"PUB a 0\r\n\r\n");
+    assert_eq!(publish_frame(b"a", None, b"\r\nPING\r\n\x00\xff").unwrap().as_slice(),
+        b"PUB a 10\r\n\r\nPING\r\n\x00\xff\r\n");
+    let mut name = vec![b'x'; MAX_SUBJECT_BYTES];
+    let mut payload = vec![0xff; MAX_PAYLOAD_BYTES];
+    for i in 0..256 { payload[i] = i as u8; }
+    let mut expected = b"PUB ".to_vec();
+    expected.extend_from_slice(&name);
+    expected.push(b' ');
+    expected.extend_from_slice(&name);
+    expected.extend_from_slice(b" 1048576\r\n");
+    expected.extend_from_slice(&payload);
+    expected.extend_from_slice(b"\r\n");
+    assert!(publish_frame(&name, Some(name.as_slice()), &payload).unwrap() == expected);
+    payload.push(0);
+    assert!(matches!(publish_frame(&name, None, &payload), Err(Error::Limit)));
+    name.push(b'x');
+    assert!(!subject_valid(&name, true));
+    assert!(matches!(publish_frame(&name, None, b""), Err(Error::InvalidInput)));
+    assert!(matches!(publish_frame(b"x", Some(name.as_slice()), b""), Err(Error::InvalidInput)));
 }

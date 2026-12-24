@@ -39,6 +39,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -56,13 +57,35 @@ jobs:
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Build and verify independent package
         working-directory: packages/fang-nats
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_nats
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:protocol_test
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fault_integration //:backend_integration //:token_integration //:jetstream_integration
+          # The four integration binaries still require their own compiler verdicts.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" --output=text \
+            'mnemonic("RattleVerdict", //:fault_integration + //:backend_integration + //:token_integration + //:jetstream_integration)' > "$RUNNER_TEMP/nats-verdicts.txt"
+          for target in fault_integration backend_integration token_integration jetstream_integration; do
+            grep -E "^[[:space:]]*Target: //:${target}$" "$RUNNER_TEMP/nats-verdicts.txt"
+          done
           timeout 45s bazel-bin/fault_integration
+      - name: Check NATS frame proof rejection on package changes or manual runs
+        if: github.event_name != 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ] && base=$(git merge-base --all "$BASE_SHA" HEAD) && \
+              git diff --quiet --no-renames "$base" HEAD -- \
+              packages/fang-nats/{BUILD.bazel,'MODULE.bazel*','.bazel*',src,specs,proofs,tests} \
+              .github/workflows/fang-nats.yml; then
+            echo "No NATS frame proof changes"
+            exit 0
+          fi
+          python3 -I packages/fang-nats/tests/check_frame_proofs.py
       - name: Build independent Fang application consumer
         working-directory: packages/fang-nats/examples/consumer
         run: |

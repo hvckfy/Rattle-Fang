@@ -9,10 +9,13 @@ rattle_library(
 
 rattle_test(name = "protocol_test", crate = ":fang_nats")
 
+# The authored proof files refer to the library's generated goals. Each
+# fixture still builds its own verdict and depends on the checked library.
 rattle_binary(
     name = "backend_integration",
     root = "tests/backend.rt",
     srcs = ["tests/backend.rt"],
+    proofs = [],
     deps = [":fang_nats", "@rattle//library/std"],
 )
 
@@ -20,6 +23,7 @@ rattle_binary(
     name = "fault_integration",
     root = "tests/faults.rt",
     srcs = ["tests/faults.rt"],
+    proofs = [],
     deps = [":fang_nats", "@rattle//library/std"],
 )
 
@@ -27,6 +31,7 @@ rattle_binary(
     name = "token_integration",
     root = "tests/token.rt",
     srcs = ["tests/token.rt"],
+    proofs = [],
     deps = [":fang_nats", "@rattle//library/std"],
 )
 
@@ -34,5 +39,6 @@ rattle_binary(
     name = "jetstream_integration",
     root = "tests/jetstream.rt",
     srcs = ["tests/jetstream.rt"],
+    proofs = [],
     deps = [":fang_nats", "@rattle//library/std"],
 )
