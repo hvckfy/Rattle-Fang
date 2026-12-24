@@ -178,6 +178,8 @@ Every implementation task requires proof-enabled checks on GitHub-hosted `ubuntu
 
 The [guarantee and evidence matrix](docs/GUARANTEES.md) records current production-linked contracts, finite test coverage and trusted assumptions separately from the acceptance goals below. [#156](https://github.com/hvckfy/Rattle-Fang/issues/156) tracks its initial publication; the contributor workflow requires updates when a contract, verified subset or assumption changes.
 
+The [HPACK context candidate](docs/GUARANTEES.md#hpack-compression-context-candidate-contracts) for [#342](https://github.com/hvckfy/Rattle-Fang/issues/342) separates decoder table accounting and literal selection from the scalar integer, string and Huffman work in [#338](https://github.com/hvckfy/Rattle-Fang/issues/338). It remains in progress pending the exact hosted verdict and the extensional contract for the complete scalar parser; the partition relation is not yet a theorem about that parser.
+
 Formal properties are an independent cross-cutting workstream, not a synonym for tests, compiler effect checks, or successful proof-enabled builds. Each property names the production behavior it constrains, uses a machine-checked proof under the pinned Rattle toolchain, and is verified on GitHub-hosted Linux at an exact commit SHA. A CI link records the run and attempt, named target, and proof location. Do not call a property verified from tests alone, absence of panics, or an effect check. Do not weaken an upstream specification, disable proof checking, or add an assumption that is not itself established. Keep safety claims separate from liveness claims; blocked user code is not required to terminate.
 
 Use these states for every individual property:
