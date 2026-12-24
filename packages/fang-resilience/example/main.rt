@@ -1,0 +1,167 @@
+#![dialect(Rust)]
+
+use fang_resilience::{AttemptPermit, CircuitConfig, CircuitState, Config, Decision, Error, Health, PolicySet, Replay, RetryConfig, Safety};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn budget(permit: &AttemptPermit<'_, '_>, cap: Duration) -> io::Result<Duration> {
+    let remaining = permit.remaining().map_err(|_| io::ErrorKind::TimedOut)?.min(cap);
+    if remaining.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+    Ok(remaining)
+}
+
+fn open(address: SocketAddr, permit: &AttemptPermit<'_, '_>, cap: Duration) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&address, budget(permit, cap)?)?;
+    budget(permit, cap)?;
+    Ok(stream)
+}
+
+// This fixture's protocol uses one byte per step. Refresh the remaining
+// operation budget before each syscall, not just once at connect. Check
+// again after successful progress: an OS timeout is not a hard deadline.
+fn send_byte(socket: &mut TcpStream, permit: &AttemptPermit<'_, '_>, value: u8, cap: Duration) -> io::Result<()> {
+    socket.set_write_timeout(Some(budget(permit, cap)?))?;
+    if socket.write(&[value])? != 1 { return Err(io::ErrorKind::WriteZero.into()); }
+    budget(permit, cap)?;
+    Ok(())
+}
+
+fn read_byte(socket: &mut TcpStream, permit: &AttemptPermit<'_, '_>, cap: Duration) -> io::Result<u8> {
+    socket.set_read_timeout(Some(budget(permit, cap)?))?;
+    let mut response = [0u8; 1];
+    if socket.read(&mut response)? != 1 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+    budget(permit, cap)?;
+    Ok(response[0])
+}
+
+fn exchange(address: SocketAddr, permit: &AttemptPermit<'_, '_>, mode: u8, cap: Duration) -> io::Result<u8> {
+    let mut socket = open(address, permit, cap)?;
+    send_byte(&mut socket, permit, mode, cap)?;
+    read_byte(&mut socket, permit, cap)
+}
+
+fn wait_flag(flag: &AtomicBool) -> io::Result<()> {
+    let deadline = Instant::now().checked_add(Duration::from_secs(5)).unwrap();
+    while !flag.load(Ordering::Acquire) {
+        if Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+fn retry_config() -> RetryConfig {
+    RetryConfig { max_attempts: 2, tokens: 1, refill_ms: 60_000, base_backoff_ms: 10, max_backoff_ms: 10 }
+}
+
+fn main() -> io::Result<()> {
+    let address_bytes = std::env::var_bytes(b"FANG_RESILIENCE_ADDR").expect("fixture address");
+    let address: SocketAddr = std::str::from_utf8(&address_bytes).unwrap().parse().unwrap();
+    let mut breaker = Config::bulkhead(2);
+    breaker.circuit = Some(CircuitConfig { failure_threshold: 2, open_ms: 1000, probe_window_ms: 2000, probe_concurrency: 1, probe_successes: 1 });
+    let mut retries = Config::bulkhead(1);
+    retries.retry = retry_config();
+    let policies = PolicySet::new(&[breaker, retries, retries, Config::bulkhead(1)]).unwrap();
+    let seconds = Duration::from_secs(2);
+
+    // Independent downstream closes after receiving two actual read requests.
+    let circuit = policies.endpoint(0).unwrap();
+    for _ in 0..2 {
+        let mut op = circuit.operation(5000, Safety::NeverReplay).unwrap();
+        let permit = op.try_start().unwrap();
+        let result = exchange(address, &permit, b'F', seconds);
+        assert!(result.is_err());
+        assert_eq!(permit.finish(Health::Failure, Replay::AmbiguousTransport, 0), Decision::Finished);
+        assert_eq!(op.attempts(), 1);
+    }
+    assert_eq!(circuit.snapshot().circuit, CircuitState::Open);
+    let mut probe = circuit.operation(5000, Safety::NeverReplay).unwrap();
+    assert!(matches!(probe.try_start(), Err(Error::CircuitOpen)));
+    thread::sleep(Duration::from_millis(1100));
+    let permit = probe.try_start().unwrap();
+    assert_eq!(circuit.snapshot().circuit, CircuitState::HalfOpen);
+    assert_eq!(exchange(address, &permit, b'H', seconds)?, b'K');
+    assert_eq!(permit.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
+    assert_eq!(circuit.snapshot().circuit, CircuitState::Closed);
+
+    // Real downstream stall produces a local read timeout. Only a declared
+    // read-only idempotent operation can request retry after ambiguous transport.
+    let endpoint = policies.endpoint(1).unwrap();
+    let mut read = endpoint.operation(5000, Safety::ReadOnlyIdempotent).unwrap();
+    let permit = read.try_start().unwrap();
+    let result = exchange(address, &permit, b'T', Duration::from_millis(50));
+    match result {
+        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => (),
+        _ => panic!("expected actual read timeout"),
+    }
+    let wait = match permit.finish(Health::Failure, Replay::AmbiguousTransport, 7) {
+        Decision::RetryAfter(d) => d,
+        _ => panic!("expected bounded retry suggestion"),
+    };
+    assert_eq!(endpoint.snapshot().in_flight, 0);
+    thread::sleep(wait);
+    let permit = read.try_start().unwrap();
+    assert_eq!(exchange(address, &permit, b'H', seconds)?, b'K');
+    assert_eq!(permit.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
+    assert_eq!(read.attempts(), 2);
+    assert_eq!(endpoint.snapshot().retry_tokens, 0);
+    let mut exhausted = endpoint.operation(5000, Safety::ReadOnlyIdempotent).unwrap();
+    let permit = exhausted.try_start().unwrap();
+    assert!(exchange(address, &permit, b'F', seconds).is_err());
+    let wait = match permit.finish(Health::Failure, Replay::AmbiguousTransport, 0) {
+        Decision::RetryAfter(d) => d,
+        _ => panic!("expected retry suggestion"),
+    };
+    thread::sleep(wait);
+    assert!(matches!(exhausted.try_start(), Err(Error::RetryBudget)));
+    assert_eq!(exhausted.attempts(), 1);
+
+    // A write request is observed by the peer but its result is unknown.
+    // Even declared idempotency does not allow ambiguous write replay.
+    let endpoint = policies.endpoint(2).unwrap();
+    let mut write = endpoint.operation(5000, Safety::IdempotentNonAmbiguousOnly).unwrap();
+    let permit = write.try_start().unwrap();
+    assert!(exchange(address, &permit, b'W', seconds).is_err());
+    assert_eq!(permit.finish(Health::Failure, Replay::AmbiguousTransport, 0), Decision::Finished);
+    assert!(matches!(write.try_start(), Err(Error::Finished)));
+    assert_eq!(write.attempts(), 1);
+
+    // A physical local attempt stays charged while held across real I/O.
+    // Explicit two-party handshake removes timing dependence from admission.
+    let bulkhead = policies.endpoint(3).unwrap();
+    let connected = AtomicBool::new(false);
+    let proceed = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let active = scope.spawn(|| -> io::Result<()> {
+            let mut work = bulkhead.operation(5000, Safety::NeverReplay).unwrap();
+            let permit = work.try_start().unwrap();
+            let mut socket = open(address, &permit, seconds)?;
+            send_byte(&mut socket, &permit, b'B', seconds)?;
+            connected.store(true, Ordering::Release);
+            wait_flag(&proceed)?;
+            send_byte(&mut socket, &permit, b'G', seconds)?;
+            assert_eq!(read_byte(&mut socket, &permit, seconds)?, b'K');
+            assert_eq!(permit.finish(Health::Success, Replay::Permanent, 0), Decision::Finished);
+            Ok(())
+        });
+        wait_flag(&connected)?;
+        let mut other = bulkhead.operation(5000, Safety::NeverReplay).unwrap();
+        assert_eq!(bulkhead.snapshot().in_flight, 1);
+        assert!(matches!(other.try_start(), Err(Error::BulkheadFull)));
+        proceed.store(true, Ordering::Release);
+        active.join().unwrap()?;
+        assert_eq!(bulkhead.snapshot().in_flight, 0);
+        Ok(())
+    })?;
+    // A logical operation that expires before admission produces no ninth
+    // request. The independent peer verifies the exact eight wire requests.
+    let mut expired = bulkhead.operation(1, Safety::NeverReplay).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    assert!(matches!(expired.try_start(), Err(Error::Deadline)));
+    assert_eq!(expired.attempts(), 0);
+    assert_eq!(bulkhead.snapshot().in_flight, 0);
+    println!("resilience peer verified");
+    Ok(())
+}
