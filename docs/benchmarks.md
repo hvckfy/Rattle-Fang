@@ -109,7 +109,7 @@ It measures keep-alive plaintext and JSON with 16, 256 and 1,024 clients. Client
 
 **Between cells** it is not. All cells of a repetition use the same row, so the first sample of a cell always follows the other copy of its own build, on the cell before it. That covers four of the twelve ordered pairs of copies, and each cell always comes after the same other cell. The design keeps the direction even, because each build follows the base as often as the head, but it can't separate what a copy leaves behind from what the previous cell leaves behind. One lead-in sample before each repetition does the same for its first cell. The 16 lead-in samples stay in the results with their mark and take no part in any comparison.
 
-The report records when each sample started and ended. From those times it derives the position, the copy and cell that ran just before, and whether that sample was a lead-in. `coverage` counts the predecessors within a cell, from another cell and from a lead-in separately. The run fails if that order is not complete and balanced, or if any sample fails or lacks a value. A failed run prints no comparison.
+The report records when each sample started and ended. From those times it derives the position, the copy and cell that ran just before, and whether that sample was a lead-in. `coverage` counts the predecessors within a cell, from another cell and from a lead-in separately. The run fails if that order is not complete and balanced, or if any sample fails, lacks a value or contradicts itself: its throughput must fit its elapsed time, and its latency percentiles must rise. A failed run prints no comparison.
 
 **Reading the result.** Every change is a ratio within one cell and repetition. The harness averages the logarithms of these ratios, so every mean below is a geometric mean, not an arithmetic one.
 
@@ -120,13 +120,17 @@ The report records when each sample started and ended. From those times it deriv
 - **CPU shares** show how much of all CPUs the server and the client use while the requests run. Together they keep the CPUs mostly busy, so a change in server cost moves throughput by less than its own size. Server CPU per request is the clearer measure of that cost.
 - **Requests ≥1 s** counts stalled requests over all samples of a build. One stalled connection can move its whole cell.
 
-One run says nothing about the spread between runs, so repeat it before you rely on a small change, even when its interval misses zero. `combine` lists several runs of the same executables. For runs on the same kind of machine it adds their geometric mean and the spread between them, each run as one value. It does not pool different processors or CPU counts, or hosted runners with other machines. It accepts other commits if they built the same executables, lists the commits of every run, and says so when the runs used different versions of the harness:
+One run says nothing about the spread between runs, so repeat it before you rely on a small change, even when its interval misses zero. `combine` lists several runs of the same executables. For runs on the same kind of machine it adds their geometric mean and the spread between them, each run as one value. It does not pool different processors or CPU counts, or hosted runners with other machines. It knows a processor only by the name that the machine reports, and some virtual machines report a generic one. It accepts other commits if they built the same executables, and lists the commits, runner image and kernel of every run. It says so when pooled runs used different images or kernels, or when any runs used different versions of the harness:
 
 ```sh
 python3 -I benchmarks/controlled.py combine <first>/controlled-results.json <second>/controlled-results.json
 ```
 
-`combine` takes no result from a file on trust. It checks that all 400 samples are there in the scheduled order, derives the metrics, the order and the comparison from the raw measurements again, and stops if a saved value differs. It also stops if a run and attempt is listed twice, or if two runs share a sample. That finds incomplete, edited and repeated files. It can't tell whether the raw measurements themselves are genuine, so compare the file with the artifact of its hosted run.
+`combine` doesn't rely on the comparison that a file already holds. It checks that all 400 samples are there in the scheduled order and that each one passed. From the raw measurements it derives the metrics, the order and the comparison again, and it stops if a saved value differs. It also stops if a run and attempt is listed twice, or if the same measurement appears twice, in one run or in two. That finds incomplete and repeated files, and edits that leave a derived value behind.
+
+It can't tell whether the raw measurements are genuine. It also reads the run's description as written: the processor, runner, commits, run number and digests. So compare a file with the artifact of its hosted run before you rely on it.
+
+It accepts only runs with the report format and design of its own harness. For an older run with another design, use the harness that wrote it: `metadata.harness` holds the digests of its files and `metadata.harness_commit` its commit, which on a pull request is GitHub's temporary merge commit.
 
 `fang-controlled-comparison-<attempt>` contains `controlled-results.json` with the digests, processor and topology, the order, every per-repetition change and all values, plus the raw latency of every request per sample. A run that was stopped early leaves its samples in `progress.jsonl`.
 

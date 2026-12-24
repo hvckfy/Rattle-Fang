@@ -18,21 +18,24 @@ import run
 BASE, HEAD = "a" * 40, "b" * 40
 
 
-def measurement(rate=100_000.0):
+def measurement(rate=100_000.0, average=1.0, ticks=123):
+    connections = controlled.REQUESTS // 16
     return dict(
         status="passed", successes=controlled.REQUESTS, errors=0, unattempted=0, requests_per_second=rate,
+        expected_requests=controlled.REQUESTS, connections=connections, expected_connections=connections, client_exit_code=0,
         elapsed_seconds=controlled.REQUESTS / rate, requests_ge_1s=0,
-        latency_ms=dict(average=1.0, p50=1e5 / rate, p95=2e5 / rate, p99=3e5 / rate),
-        server_cpu_window=dict(seconds=2.0, delta_ticks=123, ticks_per_second=100),
+        latency_ms=dict(average=average, p50=1e5 / rate, p95=2e5 / rate, p99=3e5 / rate),
+        server_cpu_window=dict(seconds=2.0, delta_ticks=ticks, ticks_per_second=100),
         server_context_switches=dict(before=run.observed(1), after=run.observed(2)),
         client_cpu=dict(seconds=1.02))
 
 
 class Runner:
-    """Stand in for the sampler. The rate of a sample may depend on everything that ran before it."""
+    """Stand in for the sampler. The rate of a sample may depend on everything that ran before it. Like real samples,
+    no two have the same latencies, and neither have two runs with other pauses."""
 
-    def __init__(self, rate=lambda arm, previous, index: 100_000.0, change=None, pause=1.0):
-        self.rate, self.change, self.pause, self.time, self.arms, self.cases = rate, change, pause, 0.0, [], []
+    def __init__(self, rate=lambda arm, previous, index: 100_000.0, change=None, pause=1.0, ticks=lambda arm, repetition: 123):
+        self.rate, self.change, self.pause, self.ticks, self.time, self.arms, self.cases = rate, change, pause, ticks, 0.0, [], []
 
     def clock(self):
         return self.time
@@ -42,9 +45,12 @@ class Runner:
         self.arms.append(arm)
         self.cases.append((workload, clients, mode, options, env["GOMAXPROCS"]))
         self.time += self.pause + controlled.REQUESTS / rate
+        ticks = self.ticks(arm, repetition)
         row = dict(framework=arm, workload=workload, clients=clients, mode=mode, repetition=repetition, status="passed",
                    reason=None, logs=f"{options['variant']}-{workload}-{mode}-{clients}-{repetition}-{arm}",
-                   measurement=measurement(rate), server_peak_rss_bytes=run.observed(20 * 2**20), diagnostic=options)
+                   max_requests_per_connection=16, server_exit_code=0, server_cpu_percent=run.observed(100 * ticks / 100 / 2.0),
+                   measurement=measurement(rate, self.pause + len(self.arms) / 1e6, ticks),
+                   server_peak_rss_bytes=run.observed(20 * 2**20), diagnostic=options)
         if self.change:
             self.change(len(self.arms), row)
         return row
@@ -55,7 +61,8 @@ def new_report():
     return dict(schema_version=controlled.SCHEMA, matrix="controlled", status="incomplete", reason=None, samples=[], coverage=None,
                 comparison=None, settings=controlled.settings(), metadata=dict(
                     revisions=dict(base=BASE, head=HEAD), cpu_model="Processor A", cpu_affinity=[0, 1, 2, 3], run_id="1",
-                    run_attempt="1", runner_image="1", identical_builds=False, harness=dict.fromkeys(controlled.HARNESS, "digest"), binaries=dict(images, client=dict(bytes=1, sha256="client"))))
+                    run_attempt="1", runner_image="1", uname=dict(release="kernel 1"), identical_builds=False,
+                    harness=dict.fromkeys(controlled.HARNESS, "digest"), binaries=dict(images, client=dict(bytes=1, sha256="client"))))
 
 
 def execute(runner, **options):
@@ -355,7 +362,8 @@ class FailureTests(unittest.TestCase):
                 (("measurement", "requests_per_second"), math.nan), (("measurement", "latency_ms", "p99"), 0),
                 (("measurement", "latency_ms"), None), (("measurement", "server_cpu_window", "delta_ticks"), None),
                 (("measurement", "server_cpu_window", "delta_ticks"), 0), (("measurement", "elapsed_seconds"), None),
-                (("measurement", "client_cpu", "seconds"), 0), (("measurement", "successes"), controlled.REQUESTS - 1),
+                (("measurement", "client_cpu", "seconds"), 0), (("measurement", "client_cpu", "seconds"), math.nan),
+                (("measurement", "client_cpu", "seconds"), math.inf), (("measurement", "successes"), controlled.REQUESTS - 1),
                 (("measurement", "errors"), 1), (("measurement", "unattempted"), 1),
                 # Values that contradict each other: another duration than the throughput needs, and P95 above P99.
                 (("measurement", "elapsed_seconds"), 1.0), (("measurement", "latency_ms", "p95"), 9.0),
@@ -486,9 +494,10 @@ class BuildTests(unittest.TestCase):
 controlled_measure = controlled.measure
 
 
-def finished_run(number, head=100_000.0, processor="Processor A"):
-    """A complete simulated run. Its own pause between samples gives it times of its own, like every real run."""
-    _, report, _ = execute(Runner(lambda arm, previous, _: head if arm.startswith("head") else 100_000.0, pause=1 + number / 64))
+def finished_run(number, head=100_000.0, processor="Processor A", **options):
+    """A complete simulated run. Its own pause between samples gives it times and latencies of its own, like every real run."""
+    _, report, _ = execute(Runner(lambda arm, previous, _: head if arm.startswith("head") else 100_000.0,
+                                  pause=1 + number / 64, **options))
     report["metadata"].update(cpu_model=processor, run_id=str(number))
     return report
 
@@ -526,6 +535,25 @@ class CombineTests(unittest.TestCase):
             self.assertEqual(text.count("One run gives no spread between runs."), 2)
             self.assertNotIn("Between 2 runs", text)
 
+    def test_runs_without_a_processor_name_stay_apart(self):
+        text = controlled.combine([self.edited(lambda report: report["metadata"].update(cpu_model=None), index) for index in (0, 2)])
+        self.assertEqual(text.count("One run gives no spread between runs."), 2)
+        self.assertNotIn("Between 2 runs", text)
+        self.assertIn("| unknown |", text)
+
+    def test_runner_image_and_kernel_are_shown_and_a_difference_is_named(self):
+        note = "different runner images or kernels"
+        text = controlled.combine([self.reports[0], self.reports[2]])
+        self.assertIn("| Processor A | 1 | kernel 1 |", text)
+        self.assertNotIn(note, text)
+        for values in (dict(runner_image="2"), dict(uname=dict(release="kernel 2"))):
+            text = controlled.combine([self.reports[0], self.edited(lambda report: report["metadata"].update(values))])
+            self.assertIn("**Between 2 runs**", text)
+            self.assertIn(note, text)
+        # Runs that are not pooled need no such note.
+        text = controlled.combine([self.reports[0], self.edited(lambda report: report["metadata"].update(runner_image="2"), index=1)])
+        self.assertNotIn(note, text)
+
     def rejects(self, words, *reports):
         with self.assertRaisesRegex(ValueError, words):
             controlled.combine(reports)
@@ -549,8 +577,8 @@ class CombineTests(unittest.TestCase):
                 ("only complete", lambda report: report.update(status="incomplete")),
                 ("only complete", lambda report: report.update(reason="a sample failed")),
                 ("only complete", lambda report: report.update(matrix="latency")),
-                ("only complete", lambda report: report.update(schema_version=2)),
-                ("another design", lambda report: report["settings"].update(repetitions=4)),
+                ("another report format or design", lambda report: report.update(schema_version=2)),
+                ("another report format or design", lambda report: report["settings"].update(repetitions=4)),
                 ("copies of a build differ", lambda report: report["metadata"]["binaries"]["head-2"].update(sha256="other")),
                 ("says wrongly", lambda report: report["metadata"].update(identical_builds=True)),
                 ("different executables", lambda report: [
@@ -566,9 +594,29 @@ class CombineTests(unittest.TestCase):
         for values in (dict(run_id="9"), dict(run_attempt="2"), dict(run_id=None, run_attempt=None)):
             self.rejects("repeats a sample", self.reports[0],
                          self.edited(lambda report: report["metadata"].update(values), index=0))
+
+        def moved(report):
+            # A copy whose times were shifted agrees with itself in every derived value.
+            report["metadata"].update(run_id="9")
+            for row in report["samples"]:
+                row.update(started_seconds=row["started_seconds"] + 1, finished_seconds=row["finished_seconds"] + 1)
+
+        controlled.combine([self.edited(moved, index=0)])
+        self.rejects("repeats a sample", self.reports[0], self.edited(moved, index=0))
         # Another attempt with samples of its own is another run.
         self.assertIn("**Between 2 runs**", controlled.combine([self.reports[0], self.edited(
             lambda report: report["metadata"].update(run_id="1", run_attempt="2"))]))
+
+    def test_measurements_repeated_within_a_run_are_rejected(self):
+        def spread_out(report):
+            # The first four repetitions fill the run, with every derived value made to fit.
+            rows = report["samples"]
+            for index in range(100, 400):
+                rows[index]["measurement"] = copy.deepcopy(rows[index % 100]["measurement"])
+                controlled.analyze(rows[index], 4)
+            report["comparison"] = controlled.compare(rows)
+
+        self.rejects("run 3 attempt 1 repeats a sample", self.edited(spread_out))
 
     def test_partial_or_made_up_samples_are_rejected(self):
         def repeat(rows):
@@ -585,14 +633,24 @@ class CombineTests(unittest.TestCase):
                 lambda rows: rows.__setitem__(slice(None), [index for index in range(400)]), repeat, exchange,
                 lambda rows: rows[30].update(status="failed"), lambda rows: rows[30]["measurement"].update(status="failed"),
                 lambda rows: rows[30].update(mode="new-tcp"), lambda rows: rows[30]["diagnostic"].update(requests=4096),
+                lambda rows: rows[30].update(reason="server did not shut down cleanly"), lambda rows: rows[30].update(server_exit_code=1),
+                # A new connection for each request, consistently.
+                lambda rows: rows[30].update(max_requests_per_connection=1, measurement=dict(
+                    rows[30]["measurement"], connections=controlled.REQUESTS, expected_connections=controlled.REQUESTS)),
+                lambda rows: rows[30].update(server_cpu_percent=run.observed(12345)),
+                lambda rows: rows[30]["measurement"].update(client_exit_code=1), lambda rows: rows[30]["measurement"].update(connections=0),
+                lambda rows: rows[30]["measurement"].update(expected_connections=1),
+                lambda rows: rows[30]["measurement"].update(expected_requests=1),
+                lambda rows: rows[30]["measurement"].pop("connections"),
+                lambda rows: rows[30]["measurement"]["server_cpu_window"].update(ticks_per_second=0),
+                lambda rows: rows[30]["measurement"]["server_cpu_window"].update(delta_ticks=10**400),
                 lambda rows: rows[25].update(lead_in=False), lambda rows: rows[30].update(lead_in=True),
                 lambda rows: rows[30].update(started_seconds=rows[30]["started_seconds"] - 1.2),
                 lambda rows: rows[30].update(finished_seconds=rows[30]["started_seconds"] + 0.1),
                 lambda rows: rows[399].update(finished_seconds=math.inf), lambda rows: rows[0].update(started_seconds=-1.0),
                 lambda rows: rows[30]["measurement"].update(successes=1),
                 lambda rows: rows[30]["measurement"]["latency_ms"].update(p99=math.nan)):
-            with self.assertRaises((ValueError, TypeError, AttributeError)):
-                controlled.combine([self.edited(lambda report: change(report["samples"]))])
+            self.rejects("^report 1: ", self.edited(lambda report: change(report["samples"])))
 
     def test_another_balanced_order_is_not_the_schedule(self):
         def exchange_copies(report):
@@ -613,13 +671,13 @@ class CombineTests(unittest.TestCase):
                 ("saved comparison", lambda report: overall(report).update(percent=overall(report)["percent"] + 1e-6)),
                 ("saved comparison", lambda report: overall(report).update(low=math.nan)),
                 ("saved comparison", lambda report: overall(report).update(count=17)),
+                ("saved comparison", lambda report: overall(report).update(better=1.0)),
                 ("saved comparison", lambda report: report["comparison"]["cells"][3]["requests_ge_1s"].update(head=1)),
                 ("saved comparison", lambda report: report["comparison"]["cells"].pop()),
                 ("saved comparison", lambda report: report["comparison"]["repetitions"].pop()),
                 ("saved comparison", lambda report: report.update(comparison=None)),
                 ("saved comparison", lambda report: report.update(comparison=copy.deepcopy(self.reports[0]["comparison"]))),
-                ("saved comparison", lambda report: report["coverage"][5]["positions"].reverse()
-                    or report["coverage"][5]["positions"].append(0)),
+                ("saved coverage", lambda report: report["coverage"][5]["positions"].append(0)),
                 ("saved metrics", lambda report: report["samples"][30]["metrics"].update(requests_per_second=120_000.0)),
                 ("saved metrics", lambda report: report["samples"][30]["metrics"].pop("p50_ms")),
                 ("saved order", lambda report: report["samples"][30]["order"].update(position=4)),
@@ -628,6 +686,45 @@ class CombineTests(unittest.TestCase):
                 ("saved comparison", self.faster)):
             with self.subTest(words=words):
                 self.rejects(words, self.edited(change))
+
+    def test_rounding_and_another_json_writer_do_not_refuse_a_run(self):
+        # The copies of a build tie in CPU ticks crosswise in every repetition, so the A/B change is zero but for rounding.
+        tied = finished_run(1, ticks=lambda arm, repetition: 100 + 3 * repetition + (arm in ("base-2", "head-1")))
+
+        def printed():
+            # Rounding also decides the sign of a printed zero.
+            return controlled.combine([tied]).replace("-0.00", "+0.00")
+
+        text = printed()
+        exact, counts = math.log, []
+        for shift in (-1e-15, 1e-15):
+            with patch.object(controlled.math, "log", lambda value: exact(value) * (1 + shift * (value * 1e6 % 3 - 1))):
+                self.assertEqual(printed(), text)
+                counts.append(controlled.compare(copy.deepcopy(tied["samples"]))["overall"]["server_cpu_us_per_request"]["head_base"]["higher"])
+        # The case is there: the count of higher repetitions does depend on the rounding.
+        self.assertGreater(len({*counts, tied["comparison"]["overall"]["server_cpu_us_per_request"]["head_base"]["higher"]}), 1)
+
+        def whole(value):
+            if isinstance(value, dict):
+                return {name: whole(item) for name, item in value.items()}
+            if isinstance(value, list):
+                return [whole(item) for item in value]
+            return int(value) if isinstance(value, float) and value.is_integer() else value
+
+        # Like JavaScript, which writes 0.0 as 0.
+        report = whole(json.loads(json.dumps(self.reports[2])))
+        self.assertIs(type(report["comparison"]["overall"]["requests_per_second"]["base_copies"]["percent"]), int)
+        self.assertEqual(controlled.combine([report]), controlled.combine([self.reports[2]]))
+        self.rejects("saved comparison", self.edited(
+            lambda report: report["comparison"]["overall"]["requests_per_second"]["base_copies"].update(percent=False)))
+
+    def test_metrics_that_only_one_harness_version_knows_do_not_refuse_a_run(self):
+        self.assertIn("run", controlled.combine([self.edited(lambda report: [
+            row["metrics"].update(later_metric=1.0) for row in report["samples"]])]))
+        self.assertIn("run", controlled.combine([self.edited(lambda report: [
+            row["metrics"].pop("server_switches_per_request") for row in report["samples"]])]))
+        self.rejects("saved metrics", self.edited(
+            lambda report: report["samples"][30]["metrics"].update(server_switches_per_request=99.0)))
 
     @staticmethod
     def faster(report):
@@ -665,12 +762,23 @@ class CombineTests(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 self.assertEqual(controlled.main(["combine", str(paths[0]), str(paths[1])]), 0)
             self.assertEqual(output.getvalue(), controlled.combine([self.reports[0], self.reports[2]]))
-            for wrong, words in ((paths[2], "not a report"), (paths[3], "not a report"), (Path(directory) / "missing", "No such file")):
+            damaged = {
+                "cut.json": (json.dumps(self.reports[2])[:-9], "not a report"), "text.json": ("no JSON", "not a report"),
+                "edited.json": (json.dumps(self.edited(self.faster)), "saved comparison"),
+                "none.json": (json.dumps(self.edited(lambda report: report["samples"][30]["measurement"].update(successes=0))),
+                              "not a report"),
+                "again.json": (json.dumps(self.reports[0]), "listed twice")}
+            for file, (content, _) in damaged.items():
+                (Path(directory) / file).write_text(content)
+            for wrong, words in ((paths[2], "not a report"), (paths[3], "not a report"), (Path(directory) / "missing", "No such file"),
+                                 *((Path(directory) / file, words) for file, (_, words) in damaged.items())):
                 errors = io.StringIO()
                 with self.assertRaises(SystemExit) as stopped, contextlib.redirect_stderr(errors):
                     controlled.main(["combine", str(paths[0]), str(wrong)])
                 self.assertEqual(stopped.exception.code, 2)
                 self.assertIn(words, errors.getvalue())
+                self.assertIn(str(wrong), errors.getvalue())
+                self.assertNotIn(str(paths[0]), errors.getvalue())
 
 
 if __name__ == "__main__":

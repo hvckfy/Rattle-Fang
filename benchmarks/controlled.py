@@ -415,24 +415,42 @@ def topology(cpus, root=Path("/sys/devices/system/cpu")):
 
 
 def agrees(saved, value):
-    """Whether a saved value is the recomputed one. Another Python or C library may round the last digits differently."""
+    """Whether a saved value is the recomputed one. Another C library may round the last digits differently, and another
+    JSON writer may leave out the point of a whole number."""
     if isinstance(value, float):
-        return isinstance(saved, float) and math.isclose(saved, value, rel_tol=1e-9, abs_tol=1e-9)
+        return type(saved) in (int, float) and math.isclose(saved, value, rel_tol=1e-9, abs_tol=1e-9)
     if isinstance(value, dict):
-        return isinstance(saved, dict) and saved.keys() == value.keys() and all(agrees(saved[name], value[name]) for name in value)
+        # `higher` counts the ratios above one. The last digit of a logarithm decides it when two samples tie.
+        return isinstance(saved, dict) and saved.keys() == value.keys() and all(
+            agrees(saved[name], value[name]) for name in value if name != "higher")
     if isinstance(value, (list, tuple)):
         return isinstance(saved, (list, tuple)) and len(saved) == len(value) and all(map(agrees, saved, value))
     return type(saved) is type(value) and saved == value
+
+
+def check_sample(row):
+    """Require everything that a passed sample of this design records about its own success."""
+    measurement, window = row["measurement"], row["measurement"]["server_cpu_window"]
+    connections = REQUESTS // row["max_requests_per_connection"]
+    found = (row["status"], row["reason"], row["server_exit_code"], row["mode"], row["max_requests_per_connection"], row["diagnostic"],
+             *(measurement[name] for name in ("status", "client_exit_code", "expected_requests", "connections", "expected_connections")))
+    if found != ("passed", None, 0, "keep-alive", 16, options_of(row["lead_in"]), "passed", 0, REQUESTS, connections, connections):
+        raise ValueError("not a passed sample of this design")
+    cpu = run.observed(100 * window["delta_ticks"] / window["ticks_per_second"] / window["seconds"])
+    if not agrees(row["server_cpu_percent"], cpu):
+        raise ValueError("the saved server CPU percentage does not match its ticks")
+    if not 0 <= row["started_seconds"] <= row["started_seconds"] + measurement["elapsed_seconds"] <= row["finished_seconds"] < math.inf:
+        raise ValueError("impossible times")
 
 
 def recompute(report):
     """Compare a saved run again from its raw samples. Each value that the file derives from them must agree: the
     metrics, the order, its coverage and the comparison."""
     metadata = report["metadata"]
-    if (report["matrix"], report["schema_version"], report["status"], report["reason"]) != ("controlled", SCHEMA, "passed", None):
+    if (report["matrix"], report["status"], report["reason"]) != ("controlled", "passed", None):
         raise ValueError("only complete controlled runs can be combined")
-    if report["settings"] != settings():
-        raise ValueError("the run has another design than this harness")
+    if report["schema_version"] != SCHEMA or report["settings"] != settings():
+        raise ValueError("the run has another report format or design than this harness. Use the harness that wrote it")
     images = metadata["binaries"]
     if any(images[arm] != images[f"{build_of(arm)}-1"] for arm in ARMS):
         raise ValueError("the copies of a build differ")
@@ -441,56 +459,69 @@ def recompute(report):
     rows = []
     for saved in report["samples"]:
         row = {name: value for name, value in saved.items() if name not in ("metrics", "order")}
-        if (row["status"], row["measurement"]["status"], row["mode"]) != ("passed", "passed", "keep-alive") \
-                or row["diagnostic"] != options_of(row["lead_in"]):
-            raise ValueError(f"{row['logs']} is not a passed sample of this design")
-        analyze(row, len(metadata["cpu_affinity"]))
-        taken = row["finished_seconds"] - row["started_seconds"]
-        if not (row["started_seconds"] >= 0 and row["measurement"]["elapsed_seconds"] <= taken < math.inf):
-            raise ValueError(f"{row['logs']} has impossible times")
+        try:
+            check_sample(row)
+            analyze(row, len(metadata["cpu_affinity"]))
+        except ValueError as error:
+            raise ValueError(f"{row['logs']}: {error}") from None
         rows.append(row)
     ordered = record_order(rows)
     if [(row["framework"], row["workload"], row["clients"], row["repetition"], row["lead_in"]) for row in ordered] != list(schedule()):
         raise ValueError("the samples are not the whole schedule in its order")
     counts, comparison = check_order(rows), compare(rows)
     for saved, row in zip(report["samples"], rows):
-        for name in ("metrics", "order"):
-            if not agrees(saved[name], row[name]):
-                raise ValueError(f"{row['logs']}: the saved {name} do not match its measurement")
-    if not agrees(report["coverage"], counts) or not agrees(report["comparison"], comparison):
+        # Another version of the harness may record further metrics. Those that both know must agree as well.
+        names = {*METRICS, *SHARES, *(saved["metrics"].keys() & row["metrics"].keys())}
+        if not agrees({name: saved["metrics"].get(name) for name in names}, {name: row["metrics"][name] for name in names}):
+            raise ValueError(f"{row['logs']}: the saved metrics do not match its measurement")
+        if not agrees(saved["order"], row["order"]):
+            raise ValueError(f"{row['logs']}: the saved order is not that of the recorded times")
+    if not agrees(report["coverage"], counts):
+        raise ValueError("the saved coverage does not follow from the recorded times")
+    if not agrees(report["comparison"], comparison):
         raise ValueError("the saved comparison does not follow from the samples")
     return comparison
 
 
-def combine(reports):
-    """Compare whole runs of the same executables, each recomputed from its samples. Runs on different processors, or on
-    hosted runners and other machines, stay apart."""
+def combine(reports, labels=None):
+    """Compare whole runs of the same executables, each recomputed from its samples. Runs on different processors or CPU
+    counts, or on hosted runners and other machines, stay apart. `labels` name the reports in errors."""
     identities, versions, processors, names, samples = [], [], {}, set(), set()
-    if len(reports) > RUN_LIMIT:
-        raise ValueError(f"combine at most {RUN_LIMIT} runs")
-    lines = ["## Controlled runs", "", "| Run | Base | Head | Processor |", "| --- | --- | --- | --- |"]
-    for index, report in enumerate(reports, 1):
-        comparison = recompute(report)
-        metadata = report["metadata"]
-        identities.append({name: metadata["binaries"][name]["sha256"] for name in ("base-1", "head-1", "client")})
-        versions.append(metadata["harness"])
-        name = f"{metadata['run_id']} attempt {metadata['run_attempt']}" if metadata["run_id"] else f"local {index}"
-        if name in names:
-            raise ValueError(f"run {name} is listed twice")
-        names.add(name)
-        # No clock and no measurement repeats to the last digit, so a sample found in two runs was copied.
-        for row in report["samples"]:
-            sample = json.dumps([row["started_seconds"], row["finished_seconds"], row["measurement"]], sort_keys=True)
-            if sample in samples:
-                raise ValueError(f"run {name} repeats a sample: {row['logs']}")
-            samples.add(sample)
-        machine = "hosted runner" if metadata["runner_image"] else "another machine"
-        processors.setdefault(f"{metadata['cpu_model']}, {len(metadata['cpu_affinity'])} CPUs, {machine}", []).append((name, comparison))
-        lines.append(f"| {name} | `{metadata['revisions']['base']}` | `{metadata['revisions']['head']}` | {metadata['cpu_model']} |")
     if not reports:
         raise ValueError("no run is given")
-    if any(identity != identities[0] for identity in identities):
-        raise ValueError("the runs compare different executables")
+    if len(reports) > RUN_LIMIT:
+        raise ValueError(f"combine at most {RUN_LIMIT} runs")
+    lines = ["## Controlled runs", "", "| Run | Base | Head | Processor | Runner image | Kernel |", "| --- | --- | --- | --- | --- | --- |"]
+    for index, report in enumerate(reports, 1):
+        label = labels[index - 1] if labels else f"report {index}"
+        try:
+            comparison = recompute(report)
+            metadata = report["metadata"]
+            identities.append({name: metadata["binaries"][name]["sha256"] for name in ("base-1", "head-1", "client")})
+            versions.append(metadata["harness"])
+            system = (metadata["runner_image"], metadata["uname"]["release"])
+            revisions, model = metadata["revisions"], metadata["cpu_model"]
+            name = f"{metadata['run_id']} attempt {metadata['run_attempt']}" if metadata["run_id"] else f"local {index}"
+        except (KeyError, TypeError, AttributeError, ArithmeticError) as error:
+            raise ValueError(f"{label}: not a report of a controlled run: {error!r}") from error
+        except ValueError as error:
+            raise ValueError(f"{label}: {error}") from error
+        if identities[-1] != identities[0]:
+            raise ValueError(f"{label}: the runs compare different executables")
+        if name in names:
+            raise ValueError(f"{label}: run {name} is listed twice")
+        names.add(name)
+        # A duration in nanoseconds and four latencies never repeat together, so a sample found twice was copied.
+        for row in report["samples"]:
+            sample = json.dumps([row["measurement"]["elapsed_seconds"], row["measurement"]["latency_ms"]], sort_keys=True)
+            if sample in samples:
+                raise ValueError(f"{label}: run {name} repeats a sample: {row['logs']}")
+            samples.add(sample)
+        machine = "hosted runner" if system[0] else "another machine"
+        # Two machines that don't name their processor may have different ones.
+        processor = model or f"Unknown processor of run {name}"
+        processors.setdefault(f"{processor}, {len(metadata['cpu_affinity'])} CPUs, {machine}", []).append((name, system, comparison))
+        lines.append(f"| {name} | `{revisions['base']}` | `{revisions['head']}` | {model or 'unknown'} | {system[0] or 'none'} | {system[1]} |")
     identical = identities[0]["base-1"] == identities[0]["head-1"]
     lines.append("")
     if identical:
@@ -498,13 +529,15 @@ def combine(reports):
     if any(version != versions[0] for version in versions):
         lines += ["**The runs used different versions of the harness.** Part of a difference between them may come from that.", ""]
     for processor, group in processors.items():
-        lines += [f"### {processor}", "", "| Run | Metric | " + " | ".join(CONTRASTS.values()) + " |",
-                  "| --- | --- |" + " ---: |" * len(CONTRASTS)]
+        lines += [f"### {processor}", ""]
+        if any(system != group[0][1] for _, system, _ in group):
+            lines += ["**These runs used different runner images or kernels.** Part of a difference between them may come from that.", ""]
+        lines += ["| Run | Metric | " + " | ".join(CONTRASTS.values()) + " |", "| --- | --- |" + " ---: |" * len(CONTRASTS)]
         between = {} if len(group) == 1 else {metric: {name: estimate(
-            [comparison["overall"][metric][name]["mean_log_ratio"] for _, comparison in group])
+            [comparison["overall"][metric][name]["mean_log_ratio"] for *_, comparison in group])
             for name in CONTRASTS} for metric in METRICS}
         for metric, title in METRICS.items():
-            for run_name, comparison in group:
+            for run_name, _, comparison in group:
                 values = comparison["overall"][metric]
                 lines.append(f"| {run_name} | {title} | " + " | ".join(show(values[name]) for name in CONTRASTS) + " |")
             if between:
@@ -515,8 +548,16 @@ def combine(reports):
         lines += ["", "One run gives no spread between runs." if not between else
                   "A run's own interval covers the spread within it. The row between runs is the geometric mean of the runs' changes, "
                   "each run as one value.", ""]
-    lines.append("Runs on different processors are not pooled, and neither are hosted runners and other machines.")
+    lines.append("Runs on processors of different names or with different CPU counts are not pooled, and neither are hosted runners "
+                 "and other machines.")
     return "\n".join(lines) + "\n"
+
+
+def load(path):
+    try:
+        return json.loads(path.read_text())
+    except ValueError as error:
+        raise ValueError(f"{path}: not a report of a controlled run: {error}") from error
 
 
 def revision(text):
@@ -538,9 +579,7 @@ def main(arguments=None):
     args = parser.parse_args(arguments)
     if args.command == "combine":
         try:
-            print(combine([json.loads(path.read_text()) for path in args.reports]), end="")
-        except (KeyError, TypeError, AttributeError) as error:
-            parser.error(f"not a report of a controlled run: {error!r}")
+            print(combine([load(path) for path in args.reports], args.reports), end="")
         except (OSError, ValueError) as error:
             parser.error(str(error))
         return 0
