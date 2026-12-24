@@ -19,3 +19,11 @@ rattle_binary(
     deps = [":fang_sqlx_postgres", "@fang_postgres//:fang_postgres", "@fang_sqlx_profile//:fang_sqlx_profile", "@rattle//library/std"],
     fallback = False,
 )
+
+rattle_binary(
+    name = "apply_fixture",
+    root = "tests/apply_backend.rt",
+    srcs = ["tests/apply_backend.rt"],
+    deps = [":fang_sqlx_postgres", "@fang_postgres//:fang_postgres", "@fang_sqlx_profile//:fang_sqlx_profile", "@rattle//library/std"],
+    fallback = False,
+)
