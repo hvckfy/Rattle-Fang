@@ -1,0 +1,53 @@
+#![dialect(Rattle)]
+
+// Six slot bits and 58 generation bits. Reserve the entire final generation,
+// including the readiness bell, and generation zero (including owner signals).
+// The HTTP/2 owner consumes raw one-shot reports via wait_for.
+pub(super) const MAX_GENERATION: u64 = 288230376151711742;
+
+/// A reused slot advances once and stops at the inclusive retirement cap.
+#[total]
+pub(super) fn next_generation(current: u64) -> Option<u64>
+    ensures next {
+        result ≡ cond (ltb current 288230376151711742) (Some (current + 1)) None
+    }
+{
+    if current >= MAX_GENERATION { return None; }
+    Some(current + 1)
+}
+
+/// Only a finite live slot and a positive generation may encode a peer token.
+/// Arithmetic is widened before narrowing; the exact last legal token is
+/// u64::MAX - 64, so it cannot collide with the reserved bell.
+#[total]
+pub(super) fn pack(index: usize, generation: u64) -> Option<u64>
+    ensures encoding {
+        result ≡ cond (ltb index 64)
+            (cond (ltb 0 generation)
+                (cond (leb generation 288230376151711742) (Some (generation * 64 + index)) None)
+                None) None
+    }
+    ensures bounds {
+        elim result [
+            None ↦ ⊤
+          | Some encoded ↦ (64 ≤ encoded) × (encoded ≤ 18446744073709551551)
+        ]
+    }
+{
+    if index >= 64 || generation == 0 || generation > MAX_GENERATION { return None; }
+    Some((generation as u128 * 64 + index as u128) as u64)
+}
+
+/// Only a positive in-range generation equal to the current slot generation
+/// may pass the owner lookup. The caller separately checks for a live peer.
+#[total]
+pub(super) fn same_generation(current: u64, reported: u64) -> bool
+    ensures identity {
+        result ≡ cond (ltb reported 1) false
+            (cond (ltb 288230376151711742 reported) false
+                (cond (ltb current reported) false (leb current reported)))
+    }
+{
+    if reported == 0 || reported > MAX_GENERATION { return false; }
+    if current < reported { false } else { current <= reported }
+}
