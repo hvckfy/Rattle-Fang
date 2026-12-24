@@ -1,0 +1,120 @@
+#![dialect(Rattle)]
+
+use crate::protocol::{Error, MAX_PAYLOAD_BYTES, MAX_SUBJECT_BYTES};
+
+#[derive(Clone, Copy)]
+enum Part { Start, Literal, Star, Tail }
+
+#[total]
+fn subject_byte(byte: u8, wildcard: bool) -> bool
+    ensures { result ≡ specs.subject_byte wildcard byte }
+{
+    if byte < 33 || byte > 126 { return false; }
+    wildcard || (byte != b'*' && byte != b'>')
+}
+
+// A wildcard occupies the whole token. Only '*' may have a successor.
+#[total]
+fn step(part: Part, byte: u8) -> Option<Part>
+    ensures { result ≡ specs.part_step part byte }
+{
+    match part {
+        Part::Start => match byte {
+            b'.' => None,
+            b'*' => Some(Part::Star),
+            b'>' => Some(Part::Tail),
+            _ => Some(Part::Literal),
+        },
+        Part::Literal => match byte {
+            b'.' => Some(Part::Start),
+            b'*' | b'>' => None,
+            _ => Some(Part::Literal),
+        },
+        Part::Star => if byte == b'.' { Some(Part::Start) } else { None },
+        Part::Tail => None,
+    }
+}
+
+#[total]
+pub(crate) fn subject_valid(value: &[u8], wildcard: bool) -> bool
+    ensures { result ≡ specs.subject wildcard value.now }
+    ensures {
+        result ≡ true → (0 < length value.now) × (length value.now ≤ types.protocol-MAX_SUBJECT_BYTES)
+            × (specs.subject_bytes wildcard value.now ≡ true)
+    }
+{
+    if value.is_empty() || value.len() > MAX_SUBJECT_BYTES { return false; }
+    let mut part = Part::Start;
+    for &byte in value {
+        if !subject_byte(byte, wildcard) { return false; }
+        let Some(next) = step(part, byte) else { return false; };
+        part = next;
+    }
+    match part {
+        Part::Start => false,
+        _ => true,
+    }
+}
+
+const MAX_DECIMAL_BYTES: usize = 20;
+
+// Width counts leading zeros. Widen a single step so that even an
+// overflowing final digit has a well-defined mathematical value.
+#[total]
+pub(crate) fn number(value: &[u8]) -> Result<u64, Error>
+    ensures { result ≡ specs.number value.now }
+{
+    if value.is_empty() || value.len() > MAX_DECIMAL_BYTES { return Err(Error::Protocol); }
+    let mut n = 0u64;
+    for &byte in value {
+        if byte < b'0' || byte > b'9' { return Err(Error::Protocol); }
+        let next = 10 * n as u128 + (byte - b'0') as u128;
+        if next > u64::MAX as u128 { return Err(Error::Limit); }
+        n = next as u64;
+    }
+    Ok(n)
+}
+
+#[total]
+pub(crate) fn size(value: &[u8], limit: usize) -> Result<usize, Error>
+    ensures { result ≡ specs.size limit value.now }
+    ensures { elim result [ Ok n ↦ n ≤ limit | Err _ ↦ ⊤ ] }
+{
+    let n = number(value)?;
+    if n > limit as u64 { return Err(Error::Limit); }
+    Ok(n as usize)
+}
+
+/// Encode one binary-safe PUB. Both subjects must be literal. The caller
+/// must enforce the server's advertised limit in addition to the hard cap.
+#[total]
+pub fn publish_frame(subject: &[u8], reply: Option<&[u8]>, payload: &[u8]) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.publish subject.now reply payload.now }
+    ensures {
+        elim result [
+            Ok bytes ↦ (specs.subject_bytes false subject.now ≡ true)
+                × (elim reply [ None ↦ ⊤ | Some inbox ↦ specs.subject_bytes false inbox.now ≡ true ])
+                × (length payload.now ≤ types.protocol-MAX_PAYLOAD_BYTES)
+                × (length bytes ≤ length payload.now + specs.pub_line_bound + 4)
+                × (specs.pub_line_bound ≤ types.protocol-MAX_LINE_BYTES)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if !subject_valid(subject, false) { return Err(Error::InvalidInput); }
+    if payload.len() > MAX_PAYLOAD_BYTES { return Err(Error::Limit); }
+    let mut out = Vec::new();
+    out.extend_from_bytes(b"PUB ");
+    out.extend_from_bytes(subject);
+    if let Some(inbox) = reply {
+        if !subject_valid(inbox, false) { return Err(Error::InvalidInput); }
+        out.push(b' ');
+        out.extend_from_bytes(inbox);
+    }
+    out.push(b' ');
+    out.extend_from_bytes(payload.len().to_string().as_bytes());
+    out.extend_from_bytes(b"\r\n");
+    out.extend_from_bytes(payload);
+    out.extend_from_bytes(b"\r\n");
+    Ok(out)
+}

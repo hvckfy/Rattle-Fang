@@ -1,6 +1,7 @@
 #![dialect(Rattle)]
 
 use std::vec::Vec;
+use super::ChunkState;
 
 #[total]
 pub(super) fn consume(body: &mut Vec<u8>, left: usize, byte: u8) -> Option<usize>
@@ -14,4 +15,23 @@ pub(super) fn consume(body: &mut Vec<u8>, left: usize, byte: u8) -> Option<usize
     let next = left - 1;
     body.push(byte);
     Some(next)
+}
+
+#[total]
+pub(super) fn delimiter(state: &mut ChunkState, byte: u8) -> bool
+    ensures {
+        (state.old ≡ types.DataCr → cond (eqb byte 13)
+            ((result ≡ true) × (state.new ≡ types.DataLf))
+            ((result ≡ false) × (state.new ≡ state.old))) ×
+        (state.old ≡ types.DataLf → cond (eqb byte 10)
+            ((result ≡ true) × (state.new ≡ types.Size))
+            ((result ≡ false) × (state.new ≡ state.old)))
+    }
+{
+    match *state {
+        ChunkState::DataCr if byte == b'\r' => *state = ChunkState::DataLf,
+        ChunkState::DataLf if byte == b'\n' => *state = ChunkState::Size,
+        _ => return false,
+    }
+    true
 }

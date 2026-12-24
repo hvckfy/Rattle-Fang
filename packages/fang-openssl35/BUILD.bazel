@@ -1,0 +1,9 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+cc_binary(
+    name = "provider_probe",
+    srcs = ["probe.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = ["@fang_openssl35_binary//:openssl35"],
+    linkstatic = True,
+)

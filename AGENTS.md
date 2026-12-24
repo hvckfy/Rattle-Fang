@@ -25,6 +25,8 @@ These rules apply to everyone and every tool working in this repository.
 
 ## 4. Code quality
 
+- Apply the [Fang coding and review conventions](docs/CODE_STYLE.md). Review unsupported lexical contexts manually and distinguish compiler or proof evidence from style checks. For applicable PRs, inspect the [trusted lint report](tools/rattle-lint/ci/REVIEW.md) for the exact current pair; do not approve your own new exemptions or mistake `manual_review_required` for a clean result.
+
 - Write code, names, and comments in English. Use clear names, direct control flow, focused modules, and explicit error handling.
 - Remove unused, dead, and placeholder code. Use named constants for non-obvious values. Avoid global mutable state and unnecessary wrappers. Do not impose arbitrary file or function length limits.
 - Comment to explain non-obvious intent, invariants, or constraints, not to restate code. Omit decorative, AI-generated, personal, or history comments.
@@ -59,7 +61,7 @@ These rules apply to everyone and every tool working in this repository.
 - Write concise, active, technically accurate English. Omit marketing, emojis, filler, dates, authorship, conversation, chronology, decision logs, and AI logs.
 - Use the present tense for implemented behavior. Label unrealized work as Planned and keep it separate in the plan, status, or design documents.
 - Describe real behavior, limitations, and errors. Use exact-case relative links for internal references, and exercise realistic executable examples in CI.
-- Every PR must review affected Markdown and update it in the same PR when behavior, public API, configuration, installation, dependencies, limits, verification or release status changes. Review root `README.md` for capability/API/configuration/installation changes, and the documentation index, status, design, plan, benchmark and optional-package documentation as applicable. Distinguish published tags from unreleased default-branch changes, and link exact verification evidence rather than treating plans or pending PRs as current behavior.
+- Every PR must review affected Markdown and update it in the same PR when behavior, public API, configuration, installation, dependencies, limits, verification or release status changes. Review root `README.md` for capability/API/configuration/installation changes, and the documentation index, status, design, plan, benchmark and optional-package documentation as applicable. Distinguish published tags from unreleased default-branch changes, and link exact verification evidence rather than treating plans or pending PRs as current behavior. Add a [changelog](CHANGELOG.md) entry for each user-visible change, as the [versioning policy](docs/VERSIONING.md#changelog) defines.
 - The PR description must list the documentation reviewed and changed, or give a concrete reason why the change has no documentation impact. Reviewers check factual claims against the implementation and verified evidence, and request changes before merge when documentation is stale or incomplete. Do not edit unrelated files just to satisfy this rule.
 
 ## 11. Repository documentation structure
@@ -68,7 +70,7 @@ These rules apply to everyone and every tool working in this repository.
 - Research mature frameworks and upstream Rattle and Anthropic repositories. Use their conventions as references, not templates or evidence of equivalent Rattle tooling.
 - Use Tutorials, Guides, Concepts, and Reference categories only when implemented material justifies them. Add examples only when they are executable. Do not create empty pages or directories or document nonexistent usage, APIs, or installation.
 - Keep tracked files, scripts, workflows, and documentation purposeful. Remove obsolete or redundant code and artifacts; avoid duplicate documentation and unnecessary development infrastructure. Keep the roadmap actionable and separate unrelated cleanup from a scoped contribution.
-- Use `SECURITY.md` for vulnerability reporting and supported release policy once a disclosure channel and release policy are verified. Defer changelog, code of conduct, and site configuration until justified. Add a license only with owner approval.
+- Use `SECURITY.md` for vulnerability reporting and supported release policy once a disclosure channel and release policy are verified. Keep the [changelog](CHANGELOG.md) to the user-visible changes of each version. Defer a code of conduct until justified. Add a license only with owner approval.
 
 ## 12. CI and platform
 

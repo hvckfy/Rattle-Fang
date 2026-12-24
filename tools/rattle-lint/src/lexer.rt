@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+// Conservative ASCII-token subset. Unknown UTF-8 bytes survive as Unknown
+// tokens so an opaque balanced macro can contain them without pretending to
+// parse them. Outside opaque groups, unknown tokens invalidate coverage.
+use crate::{MAX_DEPTH, MAX_TOKENS};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Kind { Name, Punct, Literal, Other, Unknown, Abi, Opaque }
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Token {
+    pub(crate) kind: Kind,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) mate: usize,
+}
+impl Token {
+    pub(crate) fn new(kind:Kind,start:usize,end:usize)->Self{Self{kind,start,end,mate:0}}
+    pub(crate) fn text<'a>(&self,src:&'a [u8])->&'a [u8]{&src[self.start..self.end]}
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Failure{pub(crate) at:usize,pub(crate) limit:bool}
+fn bad(at:usize)->Failure{Failure{at,limit:false}}
+fn limit(at:usize)->Failure{Failure{at,limit:true}}
+pub(crate) fn ident_start(c:u8)->bool{c.is_ascii_alphabetic()||c==b'_'}
+pub(crate) fn ident_part(c:u8)->bool{ident_start(c)||c.is_ascii_digit()}
+fn byte_at(src:&[u8],i:usize)->u8{src.get(i).copied().unwrap_or(0)}
+fn name_end(src:&[u8],mut i:usize)->usize{
+    while i<src.len()&&ident_part(src[i]){i+=1;}i
+}
+fn comment(src:&[u8],start:usize)->Result<usize,Failure>{
+    let mut i=start+2;let mut depth=1usize;
+    while i<src.len(){
+        if byte_at(src,i)==b'/'&&byte_at(src,i+1)==b'*'{
+            depth+=1;if depth>MAX_DEPTH{return Err(limit(i));}i+=2;
+        }else if byte_at(src,i)==b'*'&&byte_at(src,i+1)==b'/'{
+            depth-=1;i+=2;if depth==0{return Ok(i);}
+        }else{i+=1;}
+    }
+    Err(bad(start))
+}
+fn quote(src:&[u8],start:usize,delimiter:u8)->Result<usize,Failure>{
+    let mut i=start+1;
+    while i<src.len(){
+        if src[i]==delimiter{return Ok(i+1);}
+        if delimiter==b'\''&&(src[i]==b'\n'||src[i]==b'\r'){return Err(bad(start));}
+        if src[i]==b'\\'{
+            if i+1>=src.len(){return Err(bad(start));}i+=2;
+        }else{i+=1;}
+    }
+    Err(bad(start))
+}
+fn character_or_lifetime(src:&[u8],i:usize)->Result<(Kind,usize),Failure>{
+    // A lifetime/label begins with apostrophe plus identifier and has no
+    // terminating apostrophe. Single-character and escaped literals are opaque.
+    if ident_start(byte_at(src,i+1)){
+        let end=name_end(src,i+1);
+        if byte_at(src,end)==b'\''{
+            if end!=i+2{return Err(bad(i));}
+            return Ok((Kind::Literal,end+1));
+        }
+        return Ok((Kind::Other,end));
+    }
+    Ok((Kind::Literal,quote(src,i,b'\'')?))
+}
+fn raw_prefix(src:&[u8],r:usize)->Result<Option<(usize,usize)>,Failure>{
+    let mut i=r+1;let mut hashes=0usize;
+    while byte_at(src,i)==b'#'{
+        hashes+=1;if hashes>255{return Err(limit(r));}i+=1;
+    }
+    if byte_at(src,i)==b'"'{Ok(Some((i+1,hashes)))}else{Ok(None)}
+}
+fn raw_end(src:&[u8],start:usize,hashes:usize)->Result<usize,Failure>{
+    let mut i=start;
+    while i<src.len(){
+        if src[i]==b'"'{
+            let mut j=0;
+            while j<hashes&&byte_at(src,i+1+j)==b'#'{j+=1;}
+            if j==hashes{return Ok(i+1+j);}
+            i+=j;
+        }
+        i+=1;
+    }
+    Err(bad(start))
+}
+fn punct(c:u8)->bool{b"!#%&()*+,-./:;<=>?@[]^{}|~$".contains(&c)}
+pub(crate) fn lex(src:&[u8])->Result<Vec<Token>,Failure>{
+    let mut tokens=Vec::new();let mut i=0;
+    while i<src.len(){
+        let c=src[i];
+        if c.is_ascii_whitespace(){i+=1;continue;}
+        if c==b'/'&&byte_at(src,i+1)==b'/'{
+            while i<src.len()&&src[i]!=b'\n'{i+=1;}continue;
+        }
+        if c==b'/'&&byte_at(src,i+1)==b'*'{i=comment(src,i)?;continue;}
+        if tokens.len()>=MAX_TOKENS{return Err(limit(i));}
+        let start=i;
+        let kind;
+        if c==b'"'{i=quote(src,i,b'"')?;kind=Kind::Literal;}
+        else if c==b'\''{let (k,end)=character_or_lifetime(src,i)?;i=end;kind=k;}
+        else if c==b'b'&&(byte_at(src,i+1)==b'"'||byte_at(src,i+1)==b'\''){
+            i=quote(src,i+1,src[i+1])?;kind=Kind::Literal;
+        }else if c==b'r'||(c==b'b'&&byte_at(src,i+1)==b'r'){
+            let r=if c==b'b'{i+1}else{i};
+            if let Some((body,hashes))=raw_prefix(src,r)?{
+                i=raw_end(src,body,hashes)?;kind=Kind::Literal;
+            }else if c==b'r'&&byte_at(src,i+1)==b'#'&&ident_start(byte_at(src,i+2)){
+                i=name_end(src,i+2);kind=Kind::Name;
+            }else{i=name_end(src,i+1);kind=Kind::Name;}
+        }else if c==b'c'&&(byte_at(src,i+1)==b'"'||(byte_at(src,i+1)==b'r'&&(byte_at(src,i+2)==b'"'||byte_at(src,i+2)==b'#'))){
+            // C literal grammar is not in this lint subset. Tokenize the
+            // prefix as Unknown; any apparent trailing source is not linted.
+            i=name_end(src,i+1);kind=Kind::Unknown;
+        }else if ident_start(c){i=name_end(src,i+1);kind=Kind::Name;}
+        else if c.is_ascii_digit(){
+            i+=1;while i<src.len()&&ident_part(src[i]){i+=1;}kind=Kind::Other;
+        }else if punct(c){i+=1;kind=Kind::Punct;}
+        else{i+=1;kind=Kind::Unknown;}
+        tokens.push(Token::new(kind,start,i));
+    }
+    pairs(src,&mut tokens)?;Ok(tokens)
+}
+fn opening(text:&[u8])->bool{text==b"("||text==b"["||text==b"{"}
+fn closing(text:&[u8])->bool{text==b")"||text==b"]"||text==b"}"}
+fn matches_pair(a:&[u8],b:&[u8])->bool{
+    (a==b"("&&b==b")")||(a==b"["&&b==b"]")||(a==b"{"&&b==b"}")
+}
+pub(crate) fn pairs(src:&[u8],tokens:&mut [Token])->Result<(),Failure>{
+    let mut stack:Vec<usize>=Vec::new();
+    for i in 0..tokens.len(){
+        let text=tokens[i].text(src);
+        if tokens[i].kind!=Kind::Punct{continue;}
+        if opening(text){
+            if stack.len()>=MAX_DEPTH{return Err(limit(tokens[i].start));}stack.push(i);
+        }else if closing(text){
+            let j=stack.pop().ok_or(bad(tokens[i].start))?;
+            if !matches_pair(tokens[j].text(src),text){return Err(bad(tokens[i].start));}
+            tokens[j].mate=i;tokens[i].mate=j;
+        }
+    }
+    if let Some(i)=stack.pop(){return Err(bad(tokens[i].start));}Ok(())
+}
+fn text_at<'a>(src:&'a [u8],tokens:&[Token],i:usize)->&'a [u8]{
+    match tokens.get(i){Some(t)=>t.text(src),None=>b""}
+}
+fn macro_before(src:&[u8],tokens:&[Token],i:usize)->bool{
+    if i==0||tokens[i-1].kind!=Kind::Name{return false;}
+    let p=tokens[i-1].text(src);
+    p!=b"if"&&p!=b"while"&&p!=b"return"&&p!=b"else"&&p!=b"match"&&p!=b"break"
+}
+pub(crate) fn visible(src:&[u8],raw:&[Token])->Result<(Vec<Token>,usize,bool),Failure>{
+    let mut out=Vec::new();let mut opaque=0usize;let mut rust=false;let mut i=0;
+    while i<raw.len(){
+        let text=raw[i].text(src);
+        if text==b"#"{
+            let bracket=if text_at(src,raw,i+1)==b"!"{i+2}else{i+1};
+            if text_at(src,raw,bracket)!=b"["{return Err(bad(raw[i].start));}
+            let end=raw[bracket].mate;
+            // Only the explicit supported dialect marker is accepted.
+            if text_at(src,raw,bracket+1)==b"dialect" {
+                if rust||!out.is_empty()||bracket!=i+2||end!=bracket+5||text_at(src,raw,bracket+2)!=b"("||
+                   text_at(src,raw,bracket+3)!=b"Rust"||text_at(src,raw,bracket+4)!=b")"{
+                    return Err(bad(raw[i].start));
+                }
+                rust=true;
+            }
+            let mut abi=false;
+            for j in bracket+1..end{
+                let t=raw[j].text(src);
+                if t==b"dialect"&&j!=bracket+1{return Err(bad(raw[i].start));}
+                if t==b"no_mangle"||t==b"export_name"||t==b"link_name"{abi=true;}
+            }
+            if abi{out.push(Token::new(Kind::Abi,raw[i].start,raw[end].end));}
+            opaque+=1;i=end+1;continue;
+        }
+        if text==b"macro_rules"{
+            let group=i+3;
+            if text_at(src,raw,i+1)!=b"!"||!matches!(raw.get(i+2),Some(t) if t.kind==Kind::Name)||
+               !opening(text_at(src,raw,group)){return Err(bad(raw[i].start));}
+            i=raw[group].mate+1;opaque+=1;continue;
+        }
+        if text==b"!"&&macro_before(src,raw,i)&&opening(text_at(src,raw,i+1)){
+            let end=raw[i+1].mate;out.push(Token::new(Kind::Opaque,raw[i].start,raw[end].end));
+            i=end+1;opaque+=1;continue;
+        }
+        out.push(raw[i]);i+=1;
+    }
+    pairs(src,&mut out)?;Ok((out,opaque,rust))
+}

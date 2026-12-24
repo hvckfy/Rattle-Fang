@@ -1,0 +1,63 @@
+name: Fang OpenSSL backend selection
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-openssl-backend/**'
+      - 'packages/fang-openssl35/**'
+      - '.github/workflows/fang-openssl-backend.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-openssl-backend/**'
+      - 'packages/fang-openssl35/**'
+      - '.github/workflows/fang-openssl-backend.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  provider-native:
+    name: Independent native consumer (${{ matrix.mode }})
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [isolated, system]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - name: Install only the reviewed system-reference pin
+        if: matrix.mode == 'system'
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Check selected native graph and behavior
+        env:
+          MODE: ${{ matrix.mode }}
+        run: bash packages/fang-openssl-backend/ci/verify-selection.sh "$MODE"
+      - name: Repeat upstream and independent feature feasibility with the isolated policy
+        if: matrix.mode == 'isolated'
+        run: bash packages/fang-openssl35/verify-provider.sh --isolated-policy
+      - name: Retain native graph and source provenance evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: provider-native-${{ matrix.mode }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/fang-provider-${{ matrix.mode }}-evidence
+            ${{ runner.temp }}/fang-openssl35-evidence
+          if-no-files-found: warn
+          retention-days: 30

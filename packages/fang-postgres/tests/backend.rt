@@ -51,6 +51,20 @@ fn pool_test() -> Result<(), Error> {
     assert!(timed.release().is_err());
     let mut fresh = pool.checkout(TIMEOUT)?;
     assert_eq!(fresh.query("SELECT 1::int4", &[])?.rows, vec![vec![Field::I32(1)]]);
+    let active_pid = fresh.query("SELECT pg_backend_pid()", &[])?.rows;
+    fresh.begin()?;
+    assert_eq!(fresh.release(), Err(Error::TransactionState));
+
+    let mut failed = pool.checkout(TIMEOUT)?;
+    let failed_pid = failed.query("SELECT pg_backend_pid()", &[])?.rows;
+    assert_ne!(failed_pid, active_pid);
+    failed.begin()?;
+    assert_eq!(failed.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
+    assert_eq!(failed.transaction_status(), Some(TransactionStatus::Failed));
+    assert_eq!(failed.release(), Err(Error::TransactionState));
+
+    let mut fresh = pool.checkout(TIMEOUT)?;
+    assert_ne!(fresh.query("SELECT pg_backend_pid()", &[])?.rows, failed_pid);
     fresh.release()?;
 
     let first = AtomicBool::new(true);
@@ -92,6 +106,12 @@ fn main() -> Result<(), Error> {
     conn.query("INSERT INTO items VALUES($1)", &[Parameter::I32(43)])?;
     conn.commit()?;
     assert_eq!(conn.query("SELECT n FROM items", &[])?.rows, vec![vec![Field::I32(43)]]);
+
+    // A successful Execute may still be followed by a constraint error at Sync.
+    conn.query("CREATE TEMP TABLE deferred_items(n int4 UNIQUE DEFERRABLE INITIALLY DEFERRED)", &[])?;
+    assert_eq!(conn.query("INSERT INTO deferred_items VALUES (1), (1)", &[]), Err(Error::Database(*b"23505")));
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::Idle));
+    assert_eq!(conn.query("SELECT count(*) FROM deferred_items", &[])?.rows, vec![vec![Field::I64(0)]]);
 
     assert_eq!(conn.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
     assert_eq!(conn.transaction_status(), Some(TransactionStatus::Idle));

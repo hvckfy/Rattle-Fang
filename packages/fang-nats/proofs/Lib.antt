@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.core.specs.Lemmas.Numbers.Decimal use few_digits
+from Rattle.core.specs.Numbers.Decimal use digits_within, of_natural
+from Rattle.fang_nats.types use protocol-MAX_PAYLOAD_BYTES
+from native.List use drop-drop, length, length-drop, length-eq-zero_iff, lengths, take-append-drop
+from Rattle.fang_nats.specs.Info use below, descend, members, parse
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.fang_nats.specs use unprintable, unprintable_byte
+from native.Nat use add_assoc, zero-add
+from std.List use List, [], ◌++◌, ◌∷◌
+pub from Rattle.core.specs.Lemmas.Auto use auto as tokens-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as lines-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as headers-default_tactic
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as metadata-default_tactic
+pub ruleset lex-default_tactic = (auto, length-eq-zero_iff)
+pub ruleset protocol-default_tactic = (with_lists, take-append-drop, length-drop, drop-drop)
+
+-- At the 1 MiB cap at most seven decimal digits enter the PUB line.
+decimal_width : (fuel n : ℕ) → length (digits_within fuel n) ≤ suc fuel
+decimal_width zero _ = omega
+decimal_width (suc fuel) n = grind only (lengths, decimal_width fuel (n / 10))
+
+pub pub_count_width : (n : ℕ) → n ≤ protocol-MAX_PAYLOAD_BYTES → length (of_natural n) ≤ 7
+pub_count_width n small =
+    omega only (ap length (few_digits 6 n (omega only small)), decimal_width 6 n)
+
+pub ruleset tokens-publish_frame-default_tactic = (auto, pub_count_width)
+
+pub unprintable_append : (xs ys : List ℕ) → unprintable (xs ++ ys) ≡ unprintable xs + unprintable ys
+unprintable_append [] ys = sym (zero-add (unprintable ys))
+unprintable_append (x ∷ xs) ys =
+    ap (λ n. unprintable_byte x + n) (unprintable_append xs ys)
+        ∙ sym (add_assoc (unprintable_byte x) (unprintable xs) (unprintable ys))
+
+pub ruleset credentials-default_tactic = (auto, unprintable_append)
+
+-- Expose one level at the loop entry. Keep recursive calls opaque
+-- while relating them to the child in the loop invariant.
+pub members_step : (levels : ℕ) → members levels ≡ descend (below levels)
+unfolding members parse
+members_step zero = refl
+members_step (suc n) = grind_qf
+
+pub members_parse : (levels : ℕ) → members levels ≡ parse levels
+unfolding members
+members_parse _ = refl
+
+pub ruleset info-default_tactic = (with_lists, length-drop, length-eq-zero_iff)
+pub ruleset info-members-default_tactic = (auto, members_step, members_parse)
