@@ -1,0 +1,25 @@
+#![dialect(Rust)]
+
+use fang_postgres::{Error, Field, Parameter, Pool, QueryResult, SessionOperations, TransactionStatus};
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(2);
+
+fn read<S: SessionOperations>(db: &mut S) -> Result<QueryResult, Error> {
+    db.query_with_timeout("SELECT $1::int4", &[Parameter::I32(8)], TIMEOUT)
+}
+
+fn checked(pool: &Pool) -> Result<(), Error> {
+    // BEGIN OWNERSHIP CONTROL
+    let mut lease = pool.checkout(TIMEOUT)?;
+    let result = read(&mut lease)?;
+    lease.release()?;
+    assert_eq!(result.rows, vec![vec![Field::I32(8)]]);
+    // END OWNERSHIP CONTROL
+    Ok(())
+}
+
+fn main() -> Result<(), Error> {
+    let pool = Pool::loopback_trust(15432, "fang", "fang", 1, TIMEOUT)?;
+    checked(&pool)
+}
