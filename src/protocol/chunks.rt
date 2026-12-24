@@ -140,15 +140,6 @@ fn read_line(line: &[u8], left: usize) -> Result<usize, ChunkError>
     }
 }
 
-/// Whether the last byte of the line so far is a carriage return.
-#[total]
-fn returned(line: &[u8]) -> bool
-    ensures { result ≡ specs.chunks.returned line.now }
-{
-    let len = line.len();
-    len > 0 && line[len - 1] == b'\r'
-}
-
 impl Chunks {
     #[total]
     pub(crate) fn new(body_limit: usize) -> Chunks
@@ -157,39 +148,6 @@ impl Chunks {
         let scaled = body_limit / BYTES_PER_OVERHEAD;
         let overhead_limit = if scaled > CHUNK_OVERHEAD_LIMIT { scaled } else { CHUNK_OVERHEAD_LIMIT };
         Chunks { state: ChunkState::Size, line: Vec::new(), overhead: 0, overhead_limit }
-    }
-
-    /// Read a whole line, which still has its carriage return. `line_byte` runs for every byte, so it leaves this
-    /// to a function of its own and stays small enough to become part of the caller's loop.
-    #[total]
-    fn line_end(&mut self, used: usize, limit: usize) -> Result<bool, ChunkError>
-        ensures { specs.chunks.Answers (specs.chunks.ended self.old (limit - used)) result self.new }
-    {
-        let _ = self.line.pop();
-        let left = if used < limit { limit - used } else { 0 };
-        let size = match read_line(&self.line, left) {
-            Ok(size) => size,
-            Err(error) => return Err(error),
-        };
-        self.line.clear();
-        self.state = if size == 0 { ChunkState::FinalCr } else { ChunkState::Data(size) };
-        Ok(false)
-    }
-
-    /// Take one byte of a chunk line. `used` of the `limit` payload bytes are already in the body.
-    #[total]
-    fn line_byte(&mut self, byte: u8, used: usize, limit: usize) -> Result<bool, ChunkError>
-        ensures { specs.chunks.Answers (specs.chunks.line_byte self.old byte (limit - used)) result self.new }
-    {
-        if self.line.len() >= CHUNK_LINE_LIMIT { return Err(ChunkError::TooLarge); }
-        let returned = returned(&self.line);
-        if byte != b'\n' {
-            if returned { return Err(ChunkError::Malformed); }
-            self.line.push(byte);
-            return Ok(false);
-        }
-        if !returned { return Err(ChunkError::Malformed); }
-        self.line_end(used, limit)
     }
 
     /// Take one byte of a chunked body. `limit` covers `body` and the chunks to come. True means that the
@@ -208,7 +166,29 @@ impl Chunks {
         if self.overhead >= self.overhead_limit { return Err(ChunkError::TooLarge); }
         self.overhead += 1;
         match self.state {
-            ChunkState::Size => self.line_byte(byte, body.len(), limit),
+            // A line feed reads the line on a branch of its own. In a separate function, the compiler would put
+            // `read_line` into that function and call the whole of it for every byte of a line.
+            ChunkState::Size => {
+                let len = self.line.len();
+                if len >= CHUNK_LINE_LIMIT { return Err(ChunkError::TooLarge); }
+                let returned = len > 0 && self.line[len - 1] == b'\r';
+                if byte == b'\n' {
+                    if !returned { return Err(ChunkError::Malformed); }
+                    let _ = self.line.pop();
+                    let used = body.len();
+                    let left = if used < limit { limit - used } else { 0 };
+                    let size = match read_line(&self.line, left) {
+                        Ok(size) => size,
+                        Err(error) => return Err(error),
+                    };
+                    self.line.clear();
+                    self.state = if size == 0 { ChunkState::FinalCr } else { ChunkState::Data(size) };
+                } else {
+                    if returned { return Err(ChunkError::Malformed); }
+                    self.line.push(byte);
+                }
+                Ok(false)
+            }
             ChunkState::DataCr | ChunkState::DataLf => {
                 if chunk_data::delimiter(&mut self.state, byte) { Ok(false) } else { Err(ChunkError::Malformed) }
             }
