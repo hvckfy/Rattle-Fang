@@ -135,11 +135,15 @@ abbrev pub opened : Chunks → Result ℕ Error → Next
 opened c (Err error) = Err error
 opened c (Ok size) = Ok (record c { state = cond (eqb size 0) State.FinalCr (State.Data size); line = [] }, false)
 
+-- At the line feed of a line that still has its carriage return.
+abbrev pub ended : Chunks → ℕ → Next
+ended c left = opened c (line left (take (length c.line - 1) c.line))
+
 abbrev pub line_byte : Chunks → ℕ → ℕ → Next
 line_byte c b left =
     cond (leb line_limit (length c.line)) (Err Error.TooLarge)
         (cond (eqb b 10)
-            (cond (returned c.line) (opened c (line left (take (length c.line - 1) c.line))) (Err Error.Malformed))
+            (cond (returned c.line) (ended c left) (Err Error.Malformed))
             (cond (returned c.line) (Err Error.Malformed) (Ok (record c { line = c.line ++ (b ∷ []) }, false))))
 
 -- A byte that isn't payload. It has already been counted.

@@ -13,24 +13,28 @@ DIGITS = "src/chunk_size.rt"
 SPEC = "specs/Chunks.antt"
 THEOREMS = ("proofs/Chunks.antt", "proofs/ChunkBodies.antt")
 
-# One wrong production decision at a time, with the specification fixed. The named function's contract must refuse it.
+# Wrong production decisions, with the specification fixed. The contract of the named function must refuse each one.
 CASES = [
     (DIGITS, "hex", "b'A'..=b'F'", "b'A'..=b'G'"),
     (DIGITS, "hex", "byte - b'A' + 10", "byte - b'A' + 11"),
 
-    (DECODER, "separator", "b';'", "b','"),
-    (DECODER, "separator", "Place::Gap", "Place::Digits"),
-    (DECODER, "named", "b'='", "b':'"),
     (DECODER, "quoted", " || byte == 127", ""),
     (DECODER, "quoted", r"byte != b'\t' && ", ""),
     (DECODER, "quoted", "if escaped { return Some(Place::Quoted); }", ""),
     (DECODER, "quoted", r"byte == b'\\'", "byte == b'/'"),
-    (DECODER, "step", "Place::Start => {\n            if hex(byte).is_some()", "Place::Start => {\n            if token(byte)"),
-    (DECODER, "step", "Place::Gap => return separator(byte)", "Place::Gap => return named(byte)"),
-    (DECODER, "step", "if token(byte) { return Some(Place::Name); }", ""),
-    (DECODER, "step", "Place::AfterName => return named(byte)", "Place::AfterName => return separator(byte)"),
-    (DECODER, "step", "byte == b'\"'", r"byte == b'\''"),
-    (DECODER, "step", "quoted(byte, true)", "quoted(byte, false)"),
+    (DECODER, "step", "matches!(place, Place::Escaped)", "false"),
+    (DECODER, "step", "if matches!(place, Place::Start | Place::BeforeName | Place::BeforeValue) { return None; }", ""),
+    # An extension without the value that its equals sign announces.
+    (DECODER, "step", "Place::Start | Place::BeforeName | Place::BeforeValue", "Place::Start | Place::BeforeName"),
+    (DECODER, "step", "Place::Name | Place::AfterName) { return Some(Place::BeforeValue); }",
+        "Place::Name) { return Some(Place::BeforeValue); }"),
+    (DECODER, "step", "if matches!(place, Place::Start) { return None; }", ""),
+    (DECODER, "step", "if matches!(place, Place::Name | Place::AfterName) { return Some(Place::AfterName); }", ""),
+    (DECODER, "step", "return Some(Place::Gap);", "return Some(Place::Digits);"),
+    (DECODER, "step", "if hex(byte).is_some()", "if token(byte)"),
+    (DECODER, "step", "matches!(place, Place::BeforeValue) { return", "matches!(place, Place::BeforeValue | Place::Value) { return"),
+    (DECODER, "step", "if !token(byte) { return None; }", ""),
+    (DECODER, "step", "Place::BeforeName | Place::Name)", "Place::BeforeName | Place::AfterName | Place::Name)"),
     (DECODER, "continues", "token(byte)", "true"),
     (DECODER, "continues", "byte != b'\"' && ", ""),
     (DECODER, "size_digit", "Place::Digits)", "Place::Digits | Place::Gap)"),
@@ -51,10 +55,10 @@ CASES = [
     (DECODER, "line_byte", "return Err(ChunkError::TooLarge);", "return Err(ChunkError::Malformed);"),
     (DECODER, "line_byte", "if returned { return Err(ChunkError::Malformed); }", ""),
     (DECODER, "line_byte", "if !returned { return Err(ChunkError::Malformed); }", ""),
-    (DECODER, "line_byte", "let _ = self.line.pop();", ""),
-    (DECODER, "line_byte", "{ limit - used }", "{ limit }"),
-    (DECODER, "line_byte", "{ limit - used }", "{ limit - used - 1 }"),
-    (DECODER, "line_byte", "if size == 0 { ChunkState::FinalCr } else { ChunkState::Data(size) }", "ChunkState::Data(size)"),
+    (DECODER, "line_end", "let _ = self.line.pop();", ""),
+    (DECODER, "line_end", "{ limit - used }", "{ limit }"),
+    (DECODER, "line_end", "{ limit - used }", "{ limit - used - 1 }"),
+    (DECODER, "line_end", "if size == 0 { ChunkState::FinalCr } else { ChunkState::Data(size) }", "ChunkState::Data(size)"),
     (DECODER, "push", "ChunkState::DataCr } else", "ChunkState::Size } else"),
     (DECODER, "push", "self.overhead >= self.overhead_limit", "self.overhead > self.overhead_limit"),
     (DECODER, "push", "return Err(ChunkError::TooLarge);", "return Err(ChunkError::Malformed);"),
@@ -68,16 +72,16 @@ CASES = [
 
 # The same mistake in the code and in the specification. The contracts agree with it, so only a theorem can refuse it.
 SHARED_CASES = [
-    ("framing_is_within_its_budget", "counted_at",
-        ("push", "self.overhead >= self.overhead_limit", "self.overhead > self.overhead_limit"),
-        ("cond (leb c.overhead_limit c.overhead)", "cond (ltb c.overhead_limit c.overhead)")),
+    ("only_a_correct_body_is_decoded", "line_taken",
+        ("line_byte", ">= CHUNK_LINE_LIMIT", "> CHUNK_LINE_LIMIT"),
+        ("cond (leb line_limit (length c.line))", "cond (ltb line_limit (length c.line))")),
     ("framing_is_within_its_budget", "counted_at",
         ("push", "self.overhead += 1;", ""),
         ("record c { overhead = c.overhead + 1 }", "c")),
     ("only_a_correct_body_is_decoded", "final_return_told",
         ("push", r"if byte != b'\r' { return Err(ChunkError::Malformed); }", ""),
         ("cond (eqb b 13) (onward c State.FinalLf) (Err Error.Malformed)", "onward c State.FinalLf")),
-    ("a_correct_body_is_decoded", "data_ended",
+    ("a_correct_body_is_decoded", "data_stored",
         ("push", "ChunkState::DataCr } else", "ChunkState::Size } else"),
         ("(cond (eqb n 1) State.DataCr", "(cond (eqb n 1) State.Size")),
 ]
@@ -103,10 +107,21 @@ def trial(work):
     return bazel(work, "run", "//:fang.dev", "--", "--only", "protocol-chunks", "--only", "chunk_size-hex")
 
 
-def refused(run, errors, function):
-    """Whether the named function's contract refused the code, and nothing else did."""
-    goal = re.compile(rf"`(?:protocol-chunks|chunk_size)-(?:impl-Chunks-)?{function}` has goals that its tactic doesn't prove")
-    return run.returncode != 0 and bool(errors) and all(goal.match(message) for message, _, _ in errors)
+def refused(run, errors, functions):
+    """Whether the contract of each of these functions refused the code, and nothing else did."""
+    goal = re.compile(r"`(?:protocol-chunks|chunk_size)-(?:impl-Chunks-)?(\w+)` has goals that its tactic doesn't prove")
+    found = [goal.match(message) for message, _, _ in errors]
+    return run.returncode != 0 and all(found) and {match[1] for match in found} == set(functions)
+
+
+def rounds():
+    """The cases, with at most one for each function in a round. A function is checked against the contracts of
+    those that it calls and not against their code, so mistakes in different functions don't hide each other."""
+    waiting = {}
+    for case in CASES:
+        waiting.setdefault(case[1], []).append(case)
+    for number in range(max(map(len, waiting.values()))):
+        yield [cases[number] for cases in waiting.values() if number < len(cases)]
 
 
 def enclosing(work, path, line):
@@ -155,11 +170,14 @@ def main():
         run, _ = trial(work)
         if run.returncode != 0:
             stop(run, "The unchanged decoder fails")
-        for source, function, before, after in CASES:
-            change(work, source, function, before, after)
+        for cases in rounds():
+            for case in cases:
+                change(work, *case)
+            functions = [case[1] for case in cases]
             run, errors = trial(work)
-            if not refused(run, errors, function):
-                stop(run, f"Not refused by the contract of {function}")
+            if not refused(run, errors, functions):
+                stop(run, "Not refused by exactly the contracts of " + ", ".join(functions))
+            print("Each contract refuses its own.", flush=True)
             restore()
 
         for theorem, lemma, (function, before, after), (specified, instead) in SHARED_CASES:
@@ -175,7 +193,7 @@ def main():
         # The full build decides: it refuses a wrong decoder, and accepts an equivalent and the restored one.
         change(work, *CASES[-1])
         run, errors = bazel(work, "build", "//:fang")
-        if not refused(run, errors, CASES[-1][1]):
+        if not refused(run, errors, [CASES[-1][1]]):
             stop(run, "The build does not refuse a wrong decoder at its contract")
         restore()
         change(work, *EQUIVALENT)

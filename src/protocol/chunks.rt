@@ -36,27 +36,6 @@ enum Place {
     Closed,
 }
 
-/// What may follow the size or a value.
-#[total]
-fn separator(byte: u8) -> Option<Place>
-    ensures { result ≡ specs.chunks.separator byte }
-{
-    if ows(byte) { return Some(Place::Gap); }
-    if byte == b';' { return Some(Place::BeforeName); }
-    None
-}
-
-/// What may follow an extension name.
-#[total]
-fn named(byte: u8) -> Option<Place>
-    ensures { result ≡ specs.chunks.named byte }
-{
-    if ows(byte) { return Some(Place::AfterName); }
-    if byte == b'=' { return Some(Place::BeforeValue); }
-    if byte == b';' { return Some(Place::BeforeName); }
-    None
-}
-
 #[total]
 fn quoted(byte: u8, escaped: bool) -> Option<Place>
     ensures { result ≡ specs.chunks.quoted byte escaped }
@@ -68,41 +47,39 @@ fn quoted(byte: u8, escaped: bool) -> Option<Place>
     Some(Place::Quoted)
 }
 
+/// The place after one more byte. The specification chooses by place first. That would be a jump through a table
+/// for almost every byte of a short extension, and not every processor predicts those, so this looks at the byte
+/// first and then asks whether the place allows it.
 #[total]
 fn step(place: Place, byte: u8) -> Option<Place>
     ensures { result ≡ specs.chunks.step place byte }
 {
-    match place {
-        Place::Start => {
-            if hex(byte).is_some() { return Some(Place::Digits); }
-        }
-        Place::Digits => {
-            if hex(byte).is_some() { return Some(place); }
-            return separator(byte);
-        }
-        Place::Gap => return separator(byte),
-        Place::BeforeName => {
-            if ows(byte) { return Some(place); }
-            if token(byte) { return Some(Place::Name); }
-        }
-        Place::Name => {
-            if token(byte) { return Some(place); }
-            return named(byte);
-        }
-        Place::AfterName => return named(byte),
-        Place::BeforeValue => {
-            if ows(byte) { return Some(place); }
-            if byte == b'"' { return Some(Place::Quoted); }
-            if token(byte) { return Some(Place::Value); }
-        }
-        Place::Value => {
-            if token(byte) { return Some(place); }
-            return separator(byte);
-        }
-        Place::Quoted => return quoted(byte, false),
-        Place::Escaped => return quoted(byte, true),
-        Place::Closed => return separator(byte),
+    if matches!(place, Place::Quoted | Place::Escaped) { return quoted(byte, matches!(place, Place::Escaped)); }
+    if byte == b';' {
+        if matches!(place, Place::Start | Place::BeforeName | Place::BeforeValue) { return None; }
+        return Some(Place::BeforeName);
     }
+    if byte == b'=' {
+        if matches!(place, Place::Name | Place::AfterName) { return Some(Place::BeforeValue); }
+        return None;
+    }
+    if ows(byte) {
+        if matches!(place, Place::Start) { return None; }
+        if matches!(place, Place::BeforeName | Place::BeforeValue) { return Some(place); }
+        if matches!(place, Place::Name | Place::AfterName) { return Some(Place::AfterName); }
+        return Some(Place::Gap);
+    }
+    if matches!(place, Place::Start | Place::Digits) {
+        if hex(byte).is_some() { return Some(Place::Digits); }
+        return None;
+    }
+    if byte == b'"' {
+        if matches!(place, Place::BeforeValue) { return Some(Place::Quoted); }
+        return None;
+    }
+    if !token(byte) { return None; }
+    if matches!(place, Place::BeforeName | Place::Name) { return Some(Place::Name); }
+    if matches!(place, Place::BeforeValue | Place::Value) { return Some(Place::Value); }
     None
 }
 
@@ -182,6 +159,23 @@ impl Chunks {
         Chunks { state: ChunkState::Size, line: Vec::new(), overhead: 0, overhead_limit }
     }
 
+    /// Read a whole line, which still has its carriage return. `line_byte` runs for every byte, so it leaves this
+    /// to a function of its own and stays small enough to become part of the caller's loop.
+    #[total]
+    fn line_end(&mut self, used: usize, limit: usize) -> Result<bool, ChunkError>
+        ensures { specs.chunks.Answers (specs.chunks.ended self.old (limit - used)) result self.new }
+    {
+        let _ = self.line.pop();
+        let left = if used < limit { limit - used } else { 0 };
+        let size = match read_line(&self.line, left) {
+            Ok(size) => size,
+            Err(error) => return Err(error),
+        };
+        self.line.clear();
+        self.state = if size == 0 { ChunkState::FinalCr } else { ChunkState::Data(size) };
+        Ok(false)
+    }
+
     /// Take one byte of a chunk line. `used` of the `limit` payload bytes are already in the body.
     #[total]
     fn line_byte(&mut self, byte: u8, used: usize, limit: usize) -> Result<bool, ChunkError>
@@ -195,15 +189,7 @@ impl Chunks {
             return Ok(false);
         }
         if !returned { return Err(ChunkError::Malformed); }
-        let _ = self.line.pop();
-        let left = if used < limit { limit - used } else { 0 };
-        let size = match read_line(&self.line, left) {
-            Ok(size) => size,
-            Err(error) => return Err(error),
-        };
-        self.line.clear();
-        self.state = if size == 0 { ChunkState::FinalCr } else { ChunkState::Data(size) };
-        Ok(false)
+        self.line_end(used, limit)
     }
 
     /// Take one byte of a chunked body. `limit` covers `body` and the chunks to come. True means that the
