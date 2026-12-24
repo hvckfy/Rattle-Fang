@@ -32,10 +32,10 @@ pub(crate) fn same_status(actual: TransactionStatus, expected: TransactionStatus
 pub(crate) fn authentication_ok(body: &[u8]) -> Result<bool, Error>
     ensures {
         elim result [
-            Ok ok ↦ (4 ≤ length body.now) × (ok ≡ specs.starts_with eqb body.now [ 0, 0, 0, 0 ])
+            Ok ok ↦ (4 ≤ length body.now) × (ok ≡ specs.ok_prefix body.now)
                 × (ok ≡ true → length body.now ≡ 4)
           | Err reason ↦ (reason ≡ types.Error.Protocol) × ((length body.now < 4)
-                ⊎ ((4 < length body.now) × (specs.starts_with eqb body.now [ 0, 0, 0, 0 ] ≡ true)))
+                ⊎ ((4 < length body.now) × (specs.ok_prefix body.now ≡ true)))
         ]
     }
 {
