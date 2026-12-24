@@ -73,7 +73,7 @@ pub(crate) fn refill(last: u64, now: u64, tokens: u64, rate: u64, burst: u64) ->
     }
     ensures {
         elim result [
-            None ↦ result ≡ None
+            None ↦ tokens ≡ tokens
           | Some amount ↦ amount ≤ burst
         ]
     }

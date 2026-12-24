@@ -15,6 +15,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tacti
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_state-admission-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 
 pub buffered_partition {ℓ} : {A : Type ℓ} (start count : ℕ) (buf : List A)
@@ -57,6 +58,3 @@ suspend-timer-timerfd_settime-requires-clause-bytes_3 _ = refl
 pub suspend-timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
     needs.suspend-timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
 suspend-timer-timerfd_settime-requires-clause-buffer_4 _ = refl
-
--- Scalar HTTP/2 admission and resource transitions used by the owner.
-pub from Rattle.core.specs.Lemmas.Auto use auto as http2_state-admission-default_tactic
