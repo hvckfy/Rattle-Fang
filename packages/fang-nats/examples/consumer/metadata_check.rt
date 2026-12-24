@@ -52,8 +52,11 @@ fn main() {
 
     // General JSON lookup decodes key escapes. NATS rejects an escaped
     // root key even when no other spelling of that key is present.
-    let alias = b"{\"max\\u005fpayload\":4096}";
-    assert_eq!(JsonText::parse(alias).unwrap().field_i64("max_payload").unwrap(), Some(4096));
+    // Keep the required payload limit literal. Ignoring the optional
+    // escaped key would send CONNECT and fail the silent peer check.
+    let alias = b"{\"max_payload\":4096,\"he\\u0061ders\":true}";
+    let headers = JsonText::parse(alias).unwrap().field("headers").unwrap().unwrap();
+    assert_eq!(headers.as_bytes(), b"true");
     let duplicate = b"{\"max_payload\":1,\"max\\u005fpayload\":4096}";
     assert!(matches!(JsonText::parse(duplicate).unwrap().field("max_payload"), Err(JsonFieldError::DuplicateField)));
     for &value in &[alias.as_slice(), duplicate.as_slice()] {
