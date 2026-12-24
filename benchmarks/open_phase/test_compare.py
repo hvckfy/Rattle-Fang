@@ -219,11 +219,13 @@ class TestHarness(unittest.TestCase):
             self.assertIn("latency", row["reason"])
 
     def test_malformed_preparation_never_starts_measurement(self):
-        for phase in ("readiness", "warmup"):
-            row = self.exercise(MODES[1], None, malformed=phase)
-            self.assertEqual(row["status"], "failed")
-            self.assertIsNone(row["measurement"])
-            self.assertIn("latency", row["reason"])
+        for mode in (MODES[1], None):
+            for phase in ("readiness", "warmup"):
+                with self.subTest(mode=mode, phase=phase):
+                    row = self.exercise(mode, None, malformed=phase)
+                    self.assertEqual(row["status"], "failed")
+                    self.assertIsNone(row["measurement"])
+                    self.assertIn("latency", row["reason"])
 
     def test_summary_keeps_both_clocks(self):
         rows = {}
