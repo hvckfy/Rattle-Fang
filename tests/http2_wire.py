@@ -325,7 +325,8 @@ def codes(frames):
 
 
 def end_without_reset(port):
-    """Bytes that arrive around Fang's close must not reset the connection, which could lose its last frames."""
+    """Bytes within the drain limits that arrive around Fang's close must not reset the connection, which could lose
+    its last frames."""
     leave, ping = frame(GOAWAY, 0, 0, bytes(8)), frame(PING, 0, 0, b"12345678")
     for pause in (None, 0, 0.00005, 0.0001, 0.0002, 0.001, 0.01):
         for _ in range(40):
@@ -361,7 +362,7 @@ def end_after_response(port):
 
 
 def end_is_bounded(port):
-    """A client that never closes doesn't keep the socket: Fang gives it up after 100 ms."""
+    """A client that never closes doesn't keep the socket: Fang gives it up once its loop sees that 100 ms passed."""
     with connect(port) as sock:
         start = time.monotonic()
         send(sock, PING, 0, 3, b"12345678")
@@ -378,7 +379,8 @@ def end_is_bounded(port):
 
 
 def closing_slots_give_way(port):
-    """64 clients that never close hold every slot while Fang closes. A new client is still served."""
+    """64 clients that never close take every slot, and a new client is still served. Earlier slots may expire while
+    the others are opened."""
     held = []
     try:
         for _ in range(64):

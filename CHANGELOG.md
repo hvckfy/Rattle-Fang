@@ -13,7 +13,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Fixed
 
-- `Http2Server` no longer resets a connection that it ends while bytes from the client are unread, for example a PING that follows the client's GOAWAY. It ends its write side and then discards up to 64 KiB for at most 100 ms, as the HTTP/1 servers do. See [the listener's design](docs/DESIGN.md#experimental-cleartext-http2-listener) and [#497](https://github.com/hvckfy/Rattle-Fang/issues/497).
+- `Http2Server` now avoids resetting a connection that it ends while bytes from the client are unread, for example a PING that follows the client's GOAWAY, when those bytes fit its limits. It ends its write side and then discards up to 64 KiB for about 100 ms, as the HTTP/1 servers do. It can still close with unread bytes, and so reset, when the byte or time limit is used up, a new connection takes the slot or the server's drain ends. The server compares the time limit at times it samples, so 100 ms is not a hard wall-clock bound. See [the listener's design](docs/DESIGN.md#experimental-cleartext-http2-listener) and [#497](https://github.com/hvckfy/Rattle-Fang/issues/497).
 
 ### Optional packages and tools
 

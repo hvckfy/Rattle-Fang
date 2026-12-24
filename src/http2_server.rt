@@ -434,7 +434,9 @@ impl<'a> Peer<'a> {
 }
 
 /// A connection that Fang ended. Closing it with unread bytes would reset it, and the peer could lose the last
-/// frames. So its later bytes are dropped until the peer closes too, or a limit is reached.
+/// frames. So its later bytes are dropped until the peer closes too, or a limit is reached, which avoids the reset
+/// while they fit the limits. It can still close with unread bytes at a limit, when a new connection takes its slot or
+/// when the server's drain ends. The time limit is compared at times the owner loop samples, not as a hard bound.
 struct Closing {
     socket: TcpStream,
     since: u64,
