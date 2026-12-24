@@ -39,12 +39,15 @@ CONTRACTS = (
 LIMITS = (
     ("head_is_within_its_limits", "const HEAD_LIMIT: usize = 8192;", "const HEAD_LIMIT: usize = 8193;",
      "a larger head"),
+    ("head_is_within_its_limits", "const LINE_LIMIT: usize = 2048;", "const LINE_LIMIT: usize = 2049;",
+     "a longer request line"),
     ("well_formed_head_is_taken", "const HEADER_LIMIT: usize = 32;", "const HEADER_LIMIT: usize = 31;",
      "fewer field lines"),
 )
 
 # The same mistake in the code and in the specification. The contracts agree
-# with it, so only the named lemma can reject it.
+# with it, so only lemmas can reject it, and the named one must be among them
+# in each theorem action.
 PAIRS = (
     ("head_takes_its_bytes",
      ("        self.head -= 1;\n", ""),
@@ -107,7 +110,8 @@ def require_rejection(run, name, accepted):
     """Both theorem actions reject, and every diagnostic is one that `accepted` takes.
 
     `accepted` gets the message, path and line of a diagnostic and says
-    whether it is the targeted rejection. The diagnostics are returned.
+    whether it is the targeted rejection. The diagnostics of each action are
+    returned under its owner.
     """
     errors = ERROR.findall(run.stdout)
     if (run.returncode != 1 or not errors or len(errors) != len(re.findall(r"^error: ", run.stdout, re.MULTILINE))
@@ -118,7 +122,7 @@ def require_rejection(run, name, accepted):
     # unrelated Bazel error, a compiler crash or a failure confined to the
     # generated test crate cannot stand in for the shared library rejection.
     action_errors = list(re.finditer(r"^ERROR: .*", run.stdout, re.MULTILINE))
-    owners = set()
+    owners = {}
     for index, error in enumerate(action_errors):
         if error.group() == "ERROR: Build did NOT complete successfully":
             continue
@@ -127,10 +131,10 @@ def require_rejection(run, name, accepted):
         found = ERROR.findall(run.stdout[error.end():end])
         if not owner or not found or not all(accepted(message, path, int(line)) for message, path, line in found):
             raise AssertionError(f"unattributed theorem/action rejection for {name}")
-        owners.add(owner.group(1))
-    if owners != {"//:fang", "//:fang.tests"}:
+        owners.setdefault(owner.group(1), []).extend(found)
+    if set(owners) != {"//:fang", "//:fang.tests"}:
         raise AssertionError(f"both production and test theorem must reject {name}: {sorted(owners)}")
-    return errors
+    return owners
 
 
 def contract_of(function, answers):
@@ -150,12 +154,14 @@ def in_theorems(found, path, line):
 
 
 def require_lemma(run, lemma, proofs):
-    """Only lemmas of the proof file reject, and `lemma` is one of them."""
-    errors = require_rejection(run, lemma, in_theorems)
-    rejecting = sorted({str(enclosing(proofs, int(line))) for _, _, line in errors})
-    if lemma not in rejecting:
-        raise AssertionError(f"{lemma} did not reject: {rejecting}")
-    return ", ".join(rejecting)
+    """Only lemmas of the proof file reject, and `lemma` is one of them in each theorem action."""
+    rejecting = set()
+    for owner, errors in require_rejection(run, lemma, in_theorems).items():
+        lemmas = {str(enclosing(proofs, int(line))) for _, _, line in errors}
+        if lemma not in lemmas:
+            raise AssertionError(f"{lemma} did not reject in {owner}: {sorted(lemmas)}")
+        rejecting |= lemmas
+    return ", ".join(sorted(rejecting))
 
 
 # The verdict of the root test harness, and the verdict of the exchange
