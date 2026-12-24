@@ -25,6 +25,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_ta
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
 
 pub ruleset protocol-edges-default_tactic = (auto, get_elem?-eq-none)
 
