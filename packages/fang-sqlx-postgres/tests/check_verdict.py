@@ -15,7 +15,8 @@ spec.loader.exec_module(checker)
 checker.TARGETS = {
     "test": ("preflight_test_harness","fang_sqlx_postgres.tests.linked-theorem"),
     "fixture": ("preflight_fixture","fang_sqlx_postgres.typing"),
+    "apply": ("apply_fixture","fang_sqlx_postgres.typing"),
 }
 if len(sys.argv)!=3 or sys.argv[1] not in checker.TARGETS:
-    raise SystemExit("usage: check_verdict.py test|fixture ACTION.json")
+    raise SystemExit("usage: check_verdict.py test|fixture|apply ACTION.json")
 checker.check(sys.argv[1],Path(sys.argv[2]))

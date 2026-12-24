@@ -17,6 +17,14 @@ CASES = (
      "if n == 0 { false } else { n <= 62 }"),
     ("one_row", "{ n == 1 }", "{ n == 0 }"),
     ("ledger_rows", "{ n <= 64 }", "{ n <= 65 }"),
+    ("prefix_range", "start <= target && target <= total && total <= 64",
+     "start <= target && target < total && total <= 64"),
+    ("command_count", "commands == spans && commands > 0 && commands <= 64",
+     "commands == spans && commands >= 0 && commands <= 64"),
+    ("witness_count", "if n == 0 { false } else { n <= 16 }",
+     "if n == 0 { false } else { n <= 15 }"),
+    ("witness_bytes", "if n == 0 { false } else { n <= 65536 }",
+     "if n == 0 { false } else { n <= 65535 }"),
 )
 
 def build(directory):
