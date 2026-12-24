@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Framing
+pub mod HeadLines
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
@@ -18,6 +19,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-head_lines-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 
 pub buffered_partition {ℓ} : {A : Type ℓ} (start count : ℕ) (buf : List A)

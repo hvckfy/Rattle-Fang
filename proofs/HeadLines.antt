@@ -1,0 +1,174 @@
+-- Which byte sequences begin with a whole head, what each line hands over in such a head,
+-- and the bounds on unfinished heads and the line buffer.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.fang.specs.HeadLines use all_plain, apply, buffer_after, buffered, filled, handed, kept, later_filled, plain,
+    prefixed, render, rest, size, start, unfinished, verdict
+from Rattle.fang.types use protocol-head_lines-Lines as Lines
+from RattleGenerated.Prelude use Some
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌, ◌≢◌
+from std.Path use ◌≡◌
+from native.List use length, length-append
+
+pub lines_spell_the_bytes : (s : Lines) (wire after : List ℕ)
+    → rest s wire ≡ Some after
+    → (wire ≡ render s.carriage (kept s wire) after)
+        × (s.blank ≡ false → kept s wire ≢ [])
+        × (s.carriage ≡ true → (kept s wire ≡ []) ⊎ ((later : List (List ℕ)) × (kept s wire ≡ [] ∷ later)))
+lines_spell_the_bytes s [] after ended = grind
+lines_spell_the_bytes s (byte ∷ wire) after ended =
+    grind (lines_spell_the_bytes (apply (verdict s byte) s) wire after)
+
+pub lines_are_plain : (s : Lines) (wire after : List ℕ)
+    → rest s wire ≡ Some after
+    → all_plain (kept s wire) ≡ true
+lines_are_plain s [] after ended = grind
+lines_are_plain s (byte ∷ wire) after ended = grind (lines_are_plain (apply (verdict s byte) s) wire after)
+
+pub lines_are_filled : (s : Lines) (wire after : List ℕ)
+    → rest s wire ≡ Some after
+    → (later_filled (kept s wire) ≡ true)
+        × (s.blank ≡ true → filled (kept s wire) ≡ true)
+        × (s.started ≡ false → kept s wire ≢ [])
+lines_are_filled s [] after ended = grind
+lines_are_filled s (byte ∷ wire) after ended = grind (lines_are_filled (apply (verdict s byte) s) wire after)
+
+pub buffers_are_the_lines : (s : Lines) (buffer wire after : List ℕ)
+    → rest s wire ≡ Some after
+    → handed s buffer wire ≡ prefixed (cond s.blank [] buffer) (kept s wire)
+buffers_are_the_lines s buffer [] after ended = grind
+buffers_are_the_lines s buffer (byte ∷ wire) after ended =
+    grind (buffers_are_the_lines (apply (verdict s byte) s) (buffered (verdict s byte) s buffer byte) wire after,
+        lines_spell_the_bytes (apply (verdict s byte) s) wire after, append_assoc, append-nil)
+
+pub head_takes_its_bytes : (s : Lines) (wire after : List ℕ)
+    → rest s wire ≡ Some after
+    → length wire ≤ s.head + length after
+head_takes_its_bytes s [] after ended = grind
+head_takes_its_bytes s (byte ∷ wire) after ended = grind (head_takes_its_bytes (apply (verdict s byte) s) wire after)
+
+pub head_takes_its_lines : (s : Lines) (wire after : List ℕ)
+    → rest s wire ≡ Some after
+    → length (kept s wire) ≤ s.fields + cond s.started 0 1
+head_takes_its_lines s [] after ended = grind
+head_takes_its_lines s (byte ∷ wire) after ended =
+    grind (head_takes_its_lines (apply (verdict s byte) s) wire after,
+        lines_spell_the_bytes (apply (verdict s byte) s) wire after)
+
+pub request_line_takes_its_bytes : (s : Lines) (wire after line : List ℕ) (later : List (List ℕ))
+    → rest s wire ≡ Some after
+    → s.started ≡ false
+    → kept s wire ≡ line ∷ later
+    → length line + 2 ≤ s.line + cond s.carriage 1 0
+request_line_takes_its_bytes s [] after line later ended fresh first = grind
+request_line_takes_its_bytes s (byte ∷ wire) after line later ended fresh first =
+    grind (request_line_takes_its_bytes (apply (verdict s byte) s) wire after,
+        lines_spell_the_bytes (apply (verdict s byte) s) wire after)
+
+pub line_is_taken : (line : List ℕ) (later : List (List ℕ)) (after : List ℕ)
+    → ((t : Lines) → t.started ≡ true → t.blank ≡ true → t.carriage ≡ false
+        → all_plain later ≡ true → filled later ≡ true → size later ≤ t.head → length later ≤ t.fields
+        → (rest t (render false later after) ≡ Some after) × (kept t (render false later after) ≡ later))
+    → (s : Lines)
+    → s.carriage ≡ false
+    → plain line ≡ true → all_plain later ≡ true → filled later ≡ true
+    → (s.blank ≡ true → line ≢ [])
+    → length line + 2 + size later ≤ s.head
+    → (s.started ≡ false → length line + 2 ≤ s.line)
+    → length later + cond s.started 1 0 ≤ s.fields
+    → (rest s (render false (line ∷ later) after) ≡ Some after)
+        × (kept s (render false (line ∷ later) after) ≡ line ∷ later)
+line_is_taken [] later after onward s unheld clean cleaner full begun fits short few =
+    grind (onward (apply (verdict (apply (verdict s 13) s) 10) (apply (verdict s 13) s)))
+line_is_taken (byte ∷ line) later after onward s unheld clean cleaner full begun fits short few =
+    grind (line_is_taken line later after onward (apply (verdict s byte) s))
+
+-- The lines after a line end are taken when they are well formed and fit.
+pub later_lines_are_taken : (later : List (List ℕ)) (after : List ℕ) (t : Lines)
+    → t.started ≡ true → t.blank ≡ true → t.carriage ≡ false
+    → all_plain later ≡ true → filled later ≡ true → size later ≤ t.head → length later ≤ t.fields
+    → (rest t (render false later after) ≡ Some after) × (kept t (render false later after) ≡ later)
+later_lines_are_taken [] after t begun blank unheld clean full fits few = grind
+later_lines_are_taken (line ∷ later) after t begun blank unheld clean full fits few =
+    grind (line_is_taken line later after (later_lines_are_taken later after) t)
+
+-- Every head of well-formed lines within the limits is taken whole, and its lines are those lines.
+pub well_formed_head_is_taken : (request : List ℕ) (fields : List (List ℕ)) (after : List ℕ)
+    → all_plain (request ∷ fields) ≡ true
+    → filled (request ∷ fields) ≡ true
+    → size (request ∷ fields) ≤ 8192
+    → length request + 2 ≤ 2048
+    → length fields ≤ 32
+    → (rest start (render false (request ∷ fields) after) ≡ Some after)
+        × (kept start (render false (request ∷ fields) after) ≡ request ∷ fields)
+well_formed_head_is_taken request fields after clean full fits short few =
+    grind (line_is_taken request fields after (later_lines_are_taken fields after) start)
+
+pub unfinished_head_takes_its_bytes : (s : Lines) (wire : List ℕ)
+    → unfinished s wire ≡ true
+    → length wire ≤ s.head
+unfinished_head_takes_its_bytes s [] going = grind
+unfinished_head_takes_its_bytes s (byte ∷ wire) going =
+    grind (unfinished_head_takes_its_bytes (apply (verdict s byte) s) wire)
+
+pub buffer_takes_its_bytes : (s : Lines) (buffer wire : List ℕ)
+    → (length (buffer_after s buffer wire) ≤ length buffer)
+        ⊎ (length (buffer_after s buffer wire) ≤ cond s.blank 0 (length buffer) + s.head)
+buffer_takes_its_bytes s buffer [] = grind
+buffer_takes_its_bytes s buffer (byte ∷ wire) =
+    grind (buffer_takes_its_bytes (apply (verdict s byte) s) (buffered (verdict s byte) s buffer byte) wire,
+        length-append)
+
+-- A head that is taken is its lines, each with its line ending, then an empty line. Each line end hands over
+-- exactly its line. No line is empty, and none holds a carriage return or a line feed.
+pub head_is_its_lines : (buffer wire after : List ℕ)
+    → rest start wire ≡ Some after
+    → (wire ≡ render false (kept start wire) after)
+        × (handed start buffer wire ≡ kept start wire)
+        × (all_plain (kept start wire) ≡ true)
+        × (filled (kept start wire) ≡ true)
+        × (kept start wire ≢ [])
+head_is_its_lines buffer wire after ended =
+    grind (lines_spell_the_bytes start wire after ended, buffers_are_the_lines start buffer wire after ended,
+        lines_are_plain start wire after ended, lines_are_filled start wire after ended)
+
+-- A head that is taken is within the limits on its bytes, on its request line and on its field lines.
+pub head_is_within_its_limits : (wire after request : List ℕ) (fields : List (List ℕ))
+    → rest start wire ≡ Some after
+    → kept start wire ≡ request ∷ fields
+    → (length wire ≤ 8192 + length after)
+        × (length request + 2 ≤ 2048)
+        × (length fields ≤ 32)
+head_is_within_its_limits wire after request fields ended first =
+    grind (head_takes_its_bytes start wire after ended, head_takes_its_lines start wire after ended,
+        request_line_takes_its_bytes start wire after request fields ended)
+
+-- A head that has neither ended nor been refused takes at most 8,192 bytes.
+pub unfinished_head_is_bounded : (wire : List ℕ)
+    → unfinished start wire ≡ true
+    → length wire ≤ 8192
+unfinished_head_is_bounded wire going = grind (unfinished_head_takes_its_bytes start wire going)
+
+-- An initially empty line buffer holds at most 8,192 bytes for any input.
+pub buffer_is_bounded : (wire : List ℕ) → length (buffer_after start [] wire) ≤ 8192
+buffer_is_bounded wire = grind (buffer_takes_its_bytes start [] wire)
+
+pub rendered_lines_have_their_size : (lines : List (List ℕ)) (after : List ℕ)
+    → length (render false lines after) ≡ size lines + length after
+rendered_lines_have_their_size [] after = grind (length-append)
+rendered_lines_have_their_size (line ∷ later) after =
+    grind (rendered_lines_have_their_size later after, length-append)
+
+-- The heads that are taken are exactly the heads of well-formed lines within the limits.
+pub taken_heads_are_the_well_formed_heads : (wire after request : List ℕ) (fields : List (List ℕ))
+    → ((rest start wire ≡ Some after) × (kept start wire ≡ request ∷ fields))
+        ↔ ((wire ≡ render false (request ∷ fields) after)
+            × (all_plain (request ∷ fields) ≡ true)
+            × (filled (request ∷ fields) ≡ true)
+            × (size (request ∷ fields) ≤ 8192)
+            × (length request + 2 ≤ 2048)
+            × (length fields ≤ 32))
+taken_heads_are_the_well_formed_heads wire after request fields =
+    grind (head_is_its_lines [] wire after, head_is_within_its_limits wire after request fields,
+        well_formed_head_is_taken request fields after, rendered_lines_have_their_size (request ∷ fields) after)

@@ -1,0 +1,153 @@
+-- Line discipline of an HTTP/1 request head: where each line ends, which bytes it keeps, and the limits on
+-- the head, on its request line and on the number of its field lines.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.fang.types use protocol-head_lines-HEADER_LIMIT as HEADER_LIMIT,
+    protocol-head_lines-HEAD_LIMIT as HEAD_LIMIT, protocol-head_lines-LINE_LIMIT as LINE_LIMIT,
+    protocol-head_lines-Lines as Lines, protocol-head_lines-Step as Step
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub lines : (head line fields : ℕ) (started blank carriage : Bool) → Lines
+lines head line fields started blank carriage =
+    record { head = head; line = line; fields = fields; started = started; blank = blank; carriage = carriage }
+
+-- The state before the first byte.
+abbrev pub start : Lines
+start = lines HEAD_LIMIT LINE_LIMIT HEADER_LIMIT false true false
+
+-- What a line feed does. It ends a line only after a carriage return, and an empty line ends the head.
+abbrev pub line_feed : Lines → Step
+line_feed s =
+    cond (not s.carriage) Step.Reject
+        (cond s.blank (cond s.started Step.End Step.Reject)
+            (cond (not s.started) Step.RequestLine (cond (eqb s.fields 0) Step.Reject Step.Field)))
+
+-- What one byte does. A head or a request line that has used its bytes takes no more, and only a line feed
+-- may follow a carriage return.
+abbrev pub verdict : Lines → ℕ → Step
+verdict s byte =
+    cond (eqb s.head 0) Step.Reject
+        (cond (not s.started && eqb s.line 0) Step.Reject
+            (cond (eqb byte 10) (line_feed s)
+                (cond s.carriage Step.Reject (cond (eqb byte 13) Step.Hold Step.Keep))))
+
+-- Every byte that is not rejected takes one from the head, and one from the request line until it ends.
+abbrev pub taken : Lines → Bool → Bool → Bool → ℕ → Lines
+taken s started blank carriage fields =
+    lines (s.head - 1) (cond s.started s.line (s.line - 1)) fields started blank carriage
+
+-- The state after a step.
+abbrev pub apply : Step → Lines → Lines
+apply Step.Keep s = taken s s.started false s.carriage s.fields
+apply Step.Hold s = taken s s.started s.blank true s.fields
+apply Step.RequestLine s = taken s true true false s.fields
+apply Step.Field s = taken s s.started true false (s.fields - 1)
+apply Step.End s = taken s s.started s.blank false s.fields
+apply Step.Reject s = s
+
+-- The buffer of the current line after a step. The first byte that a line keeps replaces the line before.
+abbrev pub buffered : Step → Lines → List ℕ → ℕ → List ℕ
+buffered Step.Keep s line byte = (cond s.blank [] line) ++ (byte ∷ [])
+buffered _ s line byte = line
+
+-- What a step leaves of the bytes after it: the end of the head leaves them all, a rejected byte none.
+abbrev pub onward : Step → List ℕ → Option (List ℕ) → Option (List ℕ)
+onward Step.End wire later = Some wire
+onward Step.Reject wire later = None
+onward _ wire later = later
+
+-- The bytes after a head, or None when the bytes do not begin with a whole head.
+abbrev pub rest : Lines → List ℕ → Option (List ℕ)
+rest s [] = None
+rest s (byte ∷ wire) = onward (verdict s byte) wire (rest (apply (verdict s byte) s) wire)
+
+-- What a step adds to the lines that follow it. The first line of the list is the current line.
+abbrev pub grow : Step → ℕ → List (List ℕ) → List (List ℕ)
+grow Step.Keep byte [] = (byte ∷ []) ∷ []
+grow Step.Keep byte (line ∷ later) = (byte ∷ line) ∷ later
+grow Step.Hold byte later = later
+grow Step.RequestLine byte later = [] ∷ later
+grow Step.Field byte later = [] ∷ later
+grow Step.End byte later = []
+grow Step.Reject byte later = []
+
+-- The lines of a head from the current line on, without their line endings.
+abbrev pub kept : Lines → List ℕ → List (List ℕ)
+kept s [] = []
+kept s (byte ∷ wire) = grow (verdict s byte) byte (kept (apply (verdict s byte) s) wire)
+
+-- What a step hands over: the end of a line hands over the buffer.
+abbrev pub hand : Step → List ℕ → List (List ℕ) → List (List ℕ)
+hand Step.Keep buffer later = later
+hand Step.Hold buffer later = later
+hand Step.RequestLine buffer later = buffer ∷ later
+hand Step.Field buffer later = buffer ∷ later
+hand Step.End buffer later = []
+hand Step.Reject buffer later = []
+
+-- The buffers that the line ends of a head hand over, in order.
+abbrev pub handed : Lines → List ℕ → List ℕ → List (List ℕ)
+handed s buffer [] = []
+handed s buffer (byte ∷ wire) =
+    hand (verdict s byte) (buffered (verdict s byte) s buffer byte)
+        (handed (apply (verdict s byte) s) (buffered (verdict s byte) s buffer byte) wire)
+
+-- A line ending, of which the carriage return may already be read.
+abbrev pub ending : Bool → List ℕ
+ending true = 10 ∷ []
+ending false = 13 ∷ 10 ∷ []
+
+-- Lines with their line endings, then the empty line, then the bytes after the head.
+abbrev pub render : Bool → List (List ℕ) → List ℕ → List ℕ
+render carriage [] after = ending carriage ++ after
+render carriage (line ∷ later) after = line ++ (ending carriage ++ render false later after)
+
+-- The lines after a prefix of the current line that was kept before.
+abbrev pub prefixed : List ℕ → List (List ℕ) → List (List ℕ)
+prefixed prefix [] = []
+prefixed prefix (line ∷ later) = (prefix ++ line) ∷ later
+
+-- A line without a carriage return and without a line feed.
+abbrev pub plain : List ℕ → Bool
+plain [] = true
+plain (byte ∷ line) = not (eqb byte 10) && not (eqb byte 13) && plain line
+
+abbrev pub all_plain : List (List ℕ) → Bool
+all_plain [] = true
+all_plain (line ∷ later) = plain line && all_plain later
+
+-- Every line holds at least one byte.
+abbrev pub filled : List (List ℕ) → Bool
+filled [] = true
+filled ([] ∷ later) = false
+filled ((byte ∷ line) ∷ later) = filled later
+
+-- Every line after the first holds at least one byte.
+abbrev pub later_filled : List (List ℕ) → Bool
+later_filled [] = true
+later_filled (line ∷ later) = filled later
+
+-- The bytes that lines take with their line endings and with the empty line after them.
+abbrev pub size : List (List ℕ) → ℕ
+size [] = 2
+size (line ∷ later) = length line + 2 + size later
+
+-- Whether a step leaves the head unfinished.
+abbrev pub continues : Step → Bool
+continues Step.End = false
+continues Step.Reject = false
+continues _ = true
+
+-- Whether every byte is taken and none ends the head.
+abbrev pub unfinished : Lines → List ℕ → Bool
+unfinished s [] = true
+unfinished s (byte ∷ wire) = continues (verdict s byte) && unfinished (apply (verdict s byte) s) wire
+
+-- The buffer of the current line after some bytes.
+abbrev pub buffer_after : Lines → List ℕ → List ℕ → List ℕ
+buffer_after s buffer [] = buffer
+buffer_after s buffer (byte ∷ wire) =
+    buffer_after (apply (verdict s byte) s) (buffered (verdict s byte) s buffer byte) wire

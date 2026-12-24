@@ -1,0 +1,123 @@
+#![dialect(Rattle)]
+
+//! Line discipline of an HTTP/1 request head: where each line ends, which bytes it keeps, and the limits
+//! on the head, on its request line and on the number of its field lines.
+
+use std::vec::Vec;
+
+/// The most bytes in a head, with every line ending and the empty line that ends it.
+pub(super) const HEAD_LIMIT: usize = 8192;
+/// The most bytes in a request line, with its line ending.
+pub(crate) const LINE_LIMIT: usize = 2048;
+/// The most field lines in a head.
+pub(super) const HEADER_LIMIT: usize = 32;
+
+/// What one byte does to the head.
+#[derive(Clone, Copy)]
+pub(super) enum Step {
+    /// The byte belongs to the current line.
+    Keep,
+    /// The byte is a carriage return, which only a line feed may follow.
+    Hold,
+    /// The line feed ends the request line.
+    RequestLine,
+    /// The line feed ends a field line.
+    Field,
+    /// The line feed ends the empty line that ends the head.
+    End,
+    Reject,
+}
+
+/// Where a head stands between two of its bytes.
+#[derive(Clone, Copy)]
+pub(super) struct Lines {
+    /// Bytes that the head may still take.
+    head: usize,
+    /// Bytes that the request line may still take.
+    line: usize,
+    /// Field lines that the head may still take.
+    fields: usize,
+    /// Whether the request line has ended.
+    started: bool,
+    /// Whether the current line has kept no byte.
+    blank: bool,
+    /// Whether the last byte was the carriage return of the current line.
+    carriage: bool,
+}
+
+impl Lines {
+    #[total]
+    pub(super) fn new() -> Lines
+        ensures { result ≡ specs.head_lines.start }
+    {
+        Lines { head: HEAD_LIMIT, line: LINE_LIMIT, fields: HEADER_LIMIT, started: false, blank: true, carriage: false }
+    }
+
+    /// Once the caller decides the head, leave no budget for another byte.
+    #[total]
+    pub(super) fn stop(&mut self)
+        ensures {
+            self.new ≡ specs.head_lines.lines 0 self.old.line self.old.fields self.old.started self.old.blank self.old.carriage
+        }
+    {
+        self.head = 0;
+    }
+
+    /// What `byte` does in this state.
+    #[total]
+    fn verdict(&self, byte: u8) -> Step
+        ensures { result ≡ specs.head_lines.verdict self.now byte }
+    {
+        if self.head == 0 { return Step::Reject; }
+        if !self.started && self.line == 0 { return Step::Reject; }
+        if byte != b'\n' {
+            if self.carriage { return Step::Reject; }
+            if byte == b'\r' { return Step::Hold; }
+            return Step::Keep;
+        }
+        if !self.carriage { return Step::Reject; }
+        if self.blank {
+            if self.started { return Step::End; }
+            return Step::Reject;
+        }
+        if !self.started { return Step::RequestLine; }
+        if self.fields == 0 { return Step::Reject; }
+        Step::Field
+    }
+
+    /// Take one more byte of the head. `line` receives the bytes of the current line, without its line
+    /// ending, and holds the whole line when the result is `RequestLine` or `Field`. A rejected byte
+    /// changes nothing.
+    #[total]
+    pub(super) fn step(&mut self, line: &mut Vec<u8>, byte: u8) -> Step
+        ensures { result ≡ specs.head_lines.verdict self.old byte }
+        ensures state { self.new ≡ specs.head_lines.apply result self.old }
+        ensures buffer { line.new ≡ specs.head_lines.buffered result self.old line.old byte }
+    {
+        let step = self.verdict(byte);
+        if let Step::Reject = step { return step; }
+        self.head -= 1;
+        if !self.started { self.line -= 1; }
+        match step {
+            Step::Keep => {
+                if self.blank { line.clear(); }
+                line.push(byte);
+                self.blank = false;
+            }
+            Step::Hold => self.carriage = true,
+            Step::RequestLine => {
+                self.started = true;
+                self.blank = true;
+                self.carriage = false;
+            }
+            Step::Field => {
+                self.fields -= 1;
+                self.blank = true;
+                self.carriage = false;
+            }
+            Step::End => self.carriage = false,
+            Step::Reject => {}
+        }
+        step
+    }
+}
