@@ -472,9 +472,9 @@ H2_SESSION = {
         "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);\n"
         "                        if !self.state.credit_connection(bytes as usize) { return Err(Fatal(INTERNAL)); }\n"
         "                    },",
-    "                        self.state.credit_stream(id, bytes as usize);":
-        "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);\n"
-        "                        self.state.credit_stream(id, bytes as usize);",
+    "                    Control::Window(id, bytes) => {":
+        "                    Control::Window(id, bytes) => {\n"
+        "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);",
     "    fn receive_credit(&mut self, id: u32, bytes: usize, stream: bool) -> Result<(), Fatal> {":
         "    fn receive_credit(&mut self, id: u32, bytes: usize, stream: bool) -> Result<(), Fatal> {\n"
         "        let _context = self.profile_context(id);\n"

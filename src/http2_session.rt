@@ -564,8 +564,8 @@ impl<'a> Session<'a> {
                 body.extend_from_slice(bytes);
             }
             // An early bounded rejection is already responding. Discard
-            // received DATA, credit the connection only and cancel it after
-            // the response. No extra body is collected.
+            // received DATA, credit only the connection and cancel any
+            // unfinished upload after the response.
             Phase::Reply(reply) if reply.reset_after => return self.receive_credit(id, wire_bytes, false),
             _ => return Err(Fatal(INTERNAL)),
         }
@@ -724,7 +724,7 @@ impl<'a> Session<'a> {
                 let discard = match current.sent {
                     Sent::Data { id, .. } => !self.state.can_start_selected(id),
                     Sent::Header { id, .. } if self.header_lock.is_none() => self.index(id).is_none(),
-                    Sent::Control(Control::Window(id, _)) if id != 0 => !self.state.has_stream(id),
+                    Sent::Control(Control::Window(id, _)) if id != 0 => !self.state.receiving(id),
                     _ => false,
                 };
                 if discard {
@@ -740,7 +740,7 @@ impl<'a> Session<'a> {
                 if !self.header_output(id)? { return Err(Fatal(INTERNAL)); }
             } else {
                 while let Some(control) = self.controls.pop_front() {
-                    if matches!(control, Control::Window(id, _) if id != 0 && !self.state.has_stream(id)) {
+                    if matches!(control, Control::Window(id, _) if id != 0 && !self.state.receiving(id)) {
                         if !self.control_budget.release(control.terminal()) { return Err(Fatal(INTERNAL)); }
                         continue;
                     }
@@ -787,9 +787,11 @@ impl<'a> Session<'a> {
                     }
                     Control::Window(0, bytes) => if !self.state.credit_connection(bytes as usize) { return Err(Fatal(INTERNAL)); },
                     Control::Window(id, bytes) => {
-                        // A stream may have ended or reset during a partial
-                        // write. Connection credit is independent of it.
-                        self.state.credit_stream(id, bytes as usize);
+                        // Only an end or reset during a partial write can
+                        // make a completed update ineligible for restoration.
+                        if !self.state.credit_stream(id, bytes as usize) && self.state.receiving(id) {
+                            return Err(Fatal(INTERNAL));
+                        }
                     }
                     _ => (),
                 }
@@ -1145,6 +1147,29 @@ fn expect_is_answered_without_body_and_then_stream_cancelled() {
 }
 
 #[test]
+fn data_during_early_rejection_restores_only_connection_credit() {
+    for flags in [8, 8 | END_STREAM] {
+        let budget = BodyBudget::new(STREAM_BYTES);
+        let mut session = established(&budget);
+        let extra = [hpack::Header { name: b"expect".to_vec(), value: b"100-continue".to_vec(), sensitive: false }];
+        session.receive(&client(Kind::Headers, END_HEADERS, 1, &request_block(b"POST", &extra)), 0).unwrap();
+        session.receive(&client(Kind::Data, flags, 1, &[2,97,0,0]), 0).unwrap();
+        assert_eq!(session.state.receive_available(), 65531);
+        assert_eq!(session.state.stream_receive_available(1), Some(65531));
+        assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,8,0,0,0,0,0,0,0,0,4]);
+        assert_eq!(session.state.receive_available(), 65535);
+        assert_eq!(session.state.stream_receive_available(1), Some(65531));
+        assert_eq!(parsed_status(&take_wire(&mut session).unwrap()), b"417");
+        if flags & END_STREAM == 0 {
+            assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,1,0,0,0,0]);
+        }
+        assert_eq!(session.state.stream_receive_available(1), None);
+        assert!(session.output().unwrap().is_none());
+        assert!(!session.has_work());
+    }
+}
+
+#[test]
 fn goaway_last_dispatched_and_new_headers_are_not_routed() {
     let budget = BodyBudget::new(2 * STREAM_BYTES);
     let mut session = established(&budget);
@@ -1313,6 +1338,72 @@ fn padded_data_stores_only_content_but_credits_full_wire_length() {
     session.receive(&client(Kind::Data, END_STREAM, 1, &[]), 0).unwrap();
     let work = session.take_work().unwrap();
     assert_eq!(work.request.body(), b"abc");
+}
+
+#[test]
+fn excess_stream_credit_is_fatal_only_while_receiving() {
+    for reset in [false, true] {
+        let budget = BodyBudget::new(STREAM_BYTES);
+        let mut session = established(&budget);
+        let block = request_block(b"POST", &[]);
+        session.receive(&client(Kind::Headers, END_HEADERS, 1, &block), 0).unwrap();
+        session.receive(&client(Kind::Data, 0, 1, b"a"), 0).unwrap();
+        assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,8,0,0,0,0,0,0,0,0,1]);
+        if !reset {
+            // Inject a duplicate return into the pending one-byte update.
+            session.queue(Control::Window(1, 1)).unwrap();
+        }
+        let increment = if reset { 1u8 } else { 2 };
+        assert_eq!(session.output().unwrap().unwrap(), &[0,0,4,8,0,0,0,0,1,0,0,0,increment]);
+        session.wrote(1).unwrap();
+        assert_eq!(session.state.stream_receive_available(1), Some(65534));
+        if reset {
+            session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+            session.wrote(12).unwrap();
+            assert_eq!(session.state.stream_receive_available(1), None);
+        } else {
+            assert!(matches!(session.wrote(12), Err(Fatal(INTERNAL))));
+            assert_eq!(session.state.stream_receive_available(1), Some(65534));
+        }
+        assert_eq!(session.state.receive_available(), 65535);
+    }
+}
+
+#[test]
+fn remote_end_cancels_only_unwritten_stream_updates() {
+    let trailer = hpack::encode(&[hpack::Header {
+        name: b"x-result".to_vec(), value: b"ok".to_vec(), sensitive: false,
+    }]).unwrap();
+    for (stage, split) in [(0,false), (1,false), (2,false), (0,true), (1,true), (2,true)] {
+        let budget = BodyBudget::new(STREAM_BYTES);
+        let mut session = established(&budget);
+        let block = request_block(b"POST", &[]);
+        session.receive(&client(Kind::Headers, END_HEADERS, 1, &block), 0).unwrap();
+        session.receive(&client(Kind::Data, 8, 1, &[2,97,0,0]), 0).unwrap();
+        assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,8,0,0,0,0,0,0,0,0,4]);
+        let update = [0,0,4,8,0,0,0,0,1,0,0,0,4];
+        if stage >= 1 { assert_eq!(session.output().unwrap().unwrap(), &update); }
+        if stage == 2 { session.wrote(1).unwrap(); }
+
+        if split {
+            session.receive(&client(Kind::Headers, END_STREAM, 1, &trailer[..1]), 0).unwrap();
+            assert!(!session.has_work());
+        } else {
+            session.receive(&client(Kind::Data, END_STREAM, 1, &[]), 0).unwrap();
+        }
+        if stage == 2 {
+            assert_eq!(session.output().unwrap().unwrap(), &update[1..]);
+            session.wrote(update.len() - 1).unwrap();
+        }
+        assert!(session.output().unwrap().is_none());
+        assert_eq!(session.state.receive_available(), 65535);
+        assert_eq!(session.state.stream_receive_available(1), Some(65531));
+        if split {
+            session.receive(&client(Kind::Continuation, END_HEADERS, 1, &trailer[1..]), 0).unwrap();
+            assert!(session.output().unwrap().is_none());
+        }
+        assert_eq!(session.take_work().unwrap().request.body(), b"a");
+    }
 }
 
 #[test]

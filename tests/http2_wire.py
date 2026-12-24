@@ -15,7 +15,7 @@ from pathlib import Path
 
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 DATA, HEADERS, RST, SETTINGS, PING, GOAWAY, WINDOW, CONT = 0, 1, 3, 4, 6, 7, 8, 9
-END, END_HEADERS, ACK = 1, 4, 1
+END, END_HEADERS, PADDED, ACK = 1, 4, 8, 1
 STATUS_NAME = 8
 CONTENT_LENGTH_NAME = 28
 
@@ -164,12 +164,14 @@ def response_status(block, table_zero=False, expect_no_length=False):
     return status
 
 
-def collect(sock, streams, table_zero=False):
+def collect(sock, streams, table_zero=False, windows=None):
     """Read bounded response frames, separating connection, streams and bodies."""
     result = {sid: {"status": None, "body": bytearray(), "end": False, "block": bytearray()} for sid in streams}
     for _ in range(200):
         k, f, sid, payload = receive(sock)
         if k == WINDOW:
+            if windows is not None:
+                windows.append((f, sid, payload))
             continue
         if k == PING and f & ACK:
             continue
@@ -205,9 +207,16 @@ def health(port):
 def padded_echo(port):
     with connect(port) as sock:
         send(sock, HEADERS, END_HEADERS, 1, request(b"/echo", b"POST", 3))
-        send(sock, DATA, END | 8, 1, b"\x02abc\0\0")
-        obj = collect(sock, [1])[1]
+        payload = b"\x02abc\0\0"
+        send(sock, DATA, END | PADDED, 1, payload)
+        windows = []
+        obj = collect(sock, [1], windows=windows)[1]
         assert obj["status"] == b"200" and obj["body"] == b"abc"
+        # END_STREAM leaves only connection credit, including the pad count and padding.
+        assert windows == [(0, 0, struct.pack("!I", len(payload)))], windows
+        # A queued extra update would precede this ACK. No idle timeout is needed.
+        send(sock, PING, 0, 0, b"afterend")
+        assert receive(sock) == (PING, ACK, 0, b"afterend")
 
 
 def slow_stream(port):

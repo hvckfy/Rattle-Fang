@@ -91,6 +91,35 @@ The servers and the clients share a network namespace of their own. In the runne
 
 `fang-benchmarks-<attempt>` contains `latency-results.json` with throughput, P50, P95, P99, server and client CPU time, server context switches, peak RSS, errors, and the requests that took at least 100 ms or 1 s. The clients wait for each response before they send the next request, so mean latency stays close to the client count divided by throughput: a server that serves waiting connections evenly has a higher P50 and a lower P99 than one that favors a few connections.
 
+### Default HTTP/1 listener with HTTP/2 flow control changes
+
+[Run 51482148132, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51482148132/job/159097162838) compared base `fb2b9522b1e9998791c0e63225a5e4ee67cbf03e` with head `5603a3698dac04e47bd1180eae48563af010e546` on an AMD EPYC 9V74. The server and client shared CPUs 0–3. Both proof-enabled O3 Fang executables were 596,104 bytes. All 384 samples of 65,536 requests passed across the two Fang builds, Gin and Axum. The [raw measurements](https://github.com/hvckfy/Rattle-Fang/actions/runs/51482148132/artifacts/17727765088) record zero errors and zero unattempted requests.
+
+Each cell gives the median percentage change from base to head within matched repetitions and the range over the six pairs. The head ran before the base in repetitions 1, 3, 4 and 5. The CPU column measures server CPU time per request. Higher latency or CPU means higher cost.
+
+| Payload | Mode | Clients | Req/s | P50 | P95 | P99 | CPU/req |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| plaintext | keep-alive | 16 | -0.3 (-1.7 to +1.3) | +0.5 (-1.5 to +3.1) | -0.9 (-3.0 to +2.5) | -0.9 (-3.0 to +5.1) | -0.6 (-2.4 to +0.0) |
+| plaintext | keep-alive | 64 | -0.6 (-1.0 to +2.9) | -0.3 (-1.3 to +2.5) | -1.5 (-6.2 to +2.4) | +5.6 (-17.2 to +8.1) | -0.6 (-2.6 to +2.5) |
+| plaintext | keep-alive | 256 | +0.3 (-1.2 to +7.9) | -2.1 (-6.0 to +1.5) | +0.4 (-12.1 to +4.1) | -0.9 (-12.2 to +8.2) | -0.6 (-2.5 to +1.3) |
+| plaintext | keep-alive | 1024 | +0.3 (-3.8 to +4.0) | +2.2 (-5.0 to +8.0) | +0.9 (-25.4 to +11.1) | +4.4 (-19.0 to +26.4) | -1.2 (-5.8 to +0.0) |
+| plaintext | new-tcp | 16 | -0.7 (-2.2 to +0.5) | +0.8 (-0.6 to +2.0) | +0.6 (-1.6 to +2.8) | +2.3 (-2.2 to +4.6) | +0.5 (-0.9 to +1.8) |
+| plaintext | new-tcp | 64 | -0.3 (-1.6 to +1.0) | -0.2 (-1.8 to +0.8) | +0.8 (+0.0 to +3.4) | +2.1 (-2.3 to +4.4) | -0.2 (-1.0 to +1.0) |
+| plaintext | new-tcp | 256 | -0.3 (-2.0 to +1.1) | -1.4 (-5.2 to +7.2) | +1.1 (-2.6 to +3.5) | -1.9 (-5.0 to +5.7) | -0.5 (-1.9 to +1.0) |
+| plaintext | new-tcp | 1024 | +0.7 (-1.4 to +2.9) | -0.5 (-6.5 to +3.9) | +2.1 (-6.8 to +10.2) | +2.4 (-6.5 to +9.9) | -0.9 (-2.7 to +1.0) |
+| json | keep-alive | 16 | -0.5 (-2.4 to -0.0) | +0.1 (-1.0 to +2.0) | +2.1 (-1.5 to +8.6) | +3.1 (+0.6 to +6.0) | -0.6 (-2.3 to +2.4) |
+| json | keep-alive | 64 | +0.4 (-3.0 to +5.3) | -1.4 (-5.4 to +3.7) | -2.1 (-6.0 to +8.4) | +0.9 (-11.9 to +31.2) | +0.6 (-3.7 to +2.6) |
+| json | keep-alive | 256 | -0.7 (-5.5 to +2.4) | -1.8 (-5.5 to +1.2) | +3.8 (-1.1 to +14.3) | +1.6 (-7.6 to +18.9) | +0.0 (-2.6 to +1.3) |
+| json | keep-alive | 1024 | +0.3 (-2.5 to +2.6) | -0.8 (-5.3 to +7.2) | -7.5 (-9.7 to +7.1) | +17.7 (-3.8 to +28.0) | -0.6 (-3.6 to +2.5) |
+| json | new-tcp | 16 | -0.4 (-1.6 to +0.9) | +0.8 (-1.3 to +1.9) | -0.7 (-1.5 to +0.9) | +0.8 (-4.6 to +3.3) | -0.2 (-0.9 to +0.5) |
+| json | new-tcp | 64 | -0.9 (-2.0 to +0.9) | +0.9 (-1.1 to +1.8) | +2.5 (-1.9 to +3.9) | +2.4 (-8.3 to +6.3) | +0.0 (-1.5 to +2.5) |
+| json | new-tcp | 256 | +0.0 (-1.0 to +1.3) | -1.0 (-4.0 to +3.0) | -0.6 (-3.1 to +4.6) | +1.7 (-0.7 to +5.1) | +0.2 (+0.0 to +1.0) |
+| json | new-tcp | 1024 | -1.5 (-3.5 to +0.5) | -1.5 (-3.5 to +9.0) | +6.8 (-3.4 to +13.3) | +6.3 (-3.6 to +11.6) | +0.5 (-1.4 to +3.6) |
+
+At 16 clients, JSON keep-alive throughput fell and P99 rose in every pair. The smallest throughput loss rounded to zero. At 1,024 clients, JSON keep-alive P99 increased in five pairs. In repetition order, base to head in milliseconds was 26.26 → 30.71, 32.08 → 32.28, 24.65 → 31.14, 27.94 → 35.76, 31.58 → 30.38 and 27.27 → 32.31. The median within each arm was 27.61 ms on the base and 31.71 ms on the head. The median of paired percentage changes was +17.7%.
+
+Only new connections at 1,024 clients recorded Fang requests at or above 100 ms. The plaintext count increased from 2,048 to 2,253 and JSON from 1,261 to 1,705. Neither Fang build reached one second. The shared-runner tail differences warrant a matched repeat. This workload exercises the default HTTP/1 listener and cannot establish an HTTP/2 performance effect.
+
 ### Baseline
 
 [Run 50932990660](https://github.com/hvckfy/Rattle-Fang/actions/runs/50932990660) passed all 288 samples with zero errors on `ubuntu-24.04` image `20261129.29.1` with an Intel Xeon 6975P-C. It measured Fang commit [`c41e79bbd6dd674c1f5f5c2318f8025a41c1af80`](https://github.com/hvckfy/Rattle-Fang/commit/c41e79bbd6dd674c1f5f5c2318f8025a41c1af80) with a listen backlog of 128, the default at that commit. Values are medians of six samples, written as Fang / Gin. The last column is a total over the six samples.
