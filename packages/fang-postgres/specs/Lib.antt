@@ -1,0 +1,69 @@
+pub from Rattle.core.specs.Numbers.Int.Duration use nanos
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Sequences.Search use starts_with
+pub from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from RattleGenerated.Prelude use Err, Ok, Result
+use Rattle.fang_postgres.types as types
+from native.Bool use eqb
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+-- Use the byte comparison from the standard library's slice search contract.
+abbrev pub ok_prefix : List ℕ → Bool
+ok_prefix bytes = starts_with (λ x y. is_eq (nat_cmp x y)) bytes [ 0, 0, 0, 0 ]
+
+-- The fixed English sets in PostgreSQL 17 section 53.8. An unfamiliar
+-- severity is only usable as localized S alongside a canonical V.
+abbrev pub matches_level : List ℕ → List ℕ → Bool
+matches_level text label = list_eq (λ x y. is_eq (nat_cmp x y)) text label
+
+abbrev pub level : List ℕ → types.protocol-Severity
+level text =
+    cond (matches_level text [ b'E', b'R', b'R', b'O', b'R' ]) types.protocol-Severity.Ordinary
+    (cond (matches_level text [ b'F', b'A', b'T', b'A', b'L' ]) types.protocol-Severity.Fatal
+    (cond (matches_level text [ b'P', b'A', b'N', b'I', b'C' ]) types.protocol-Severity.Panic
+    (cond (matches_level text [ b'W', b'A', b'R', b'N', b'I', b'N', b'G' ]) types.protocol-Severity.NoticeOnly
+    (cond (matches_level text [ b'N', b'O', b'T', b'I', b'C', b'E' ]) types.protocol-Severity.NoticeOnly
+    (cond (matches_level text [ b'D', b'E', b'B', b'U', b'G' ]) types.protocol-Severity.NoticeOnly
+    (cond (matches_level text [ b'I', b'N', b'F', b'O' ]) types.protocol-Severity.NoticeOnly
+    (cond (matches_level text [ b'L', b'O', b'G' ]) types.protocol-Severity.NoticeOnly
+        types.protocol-Severity.Other)))))))
+
+-- False permits recovery. A missing V uses the same S for both arguments.
+abbrev pub classify : types.protocol-Severity → types.protocol-Severity → Result Bool types.Error
+classify types.protocol-Severity.Ordinary types.protocol-Severity.Ordinary = Ok false
+classify types.protocol-Severity.Fatal types.protocol-Severity.Fatal = Ok true
+classify types.protocol-Severity.Panic types.protocol-Severity.Panic = Ok true
+classify types.protocol-Severity.Other types.protocol-Severity.Ordinary = Ok false
+classify types.protocol-Severity.Other types.protocol-Severity.Fatal = Ok true
+classify types.protocol-Severity.Other types.protocol-Severity.Panic = Ok true
+classify _ _ = Err types.Error.Protocol
+
+-- The complete body of a ReadyForQuery message.
+abbrev pub ready : List ℕ → Result types.connection-TransactionStatus types.Error
+ready (b ∷ []) =
+    cond (eqb b 73) (Ok types.connection-TransactionStatus.Idle)
+        (cond (eqb b 84) (Ok types.connection-TransactionStatus.InTransaction)
+            (cond (eqb b 69) (Ok types.connection-TransactionStatus.Failed) (Err types.Error.Protocol)))
+ready _ = Err types.Error.Protocol
+
+-- Ordinary responses to Parse, Bind, portal Describe and Execute.
+-- ErrorResponse and ReadyForQuery have their own transitions at Sync.
+abbrev pub next : types.protocol-Phase → ℕ → ℕ → Result types.protocol-Phase types.Error
+next types.protocol-Phase.Parse tag size =
+    cond (eqb tag 49 && eqb size 0) (Ok types.protocol-Phase.Bind) (Err types.Error.Protocol)
+next types.protocol-Phase.Bind tag size =
+    cond (eqb tag 50 && eqb size 0) (Ok types.protocol-Phase.Describe) (Err types.Error.Protocol)
+next types.protocol-Phase.Describe tag size =
+    cond (eqb tag 84) (Ok types.protocol-Phase.Rows)
+        (cond (eqb tag 110 && eqb size 0) (Ok types.protocol-Phase.NoData) (Err types.Error.Protocol))
+next types.protocol-Phase.Rows tag _ =
+    cond (eqb tag 68) (Ok types.protocol-Phase.Rows)
+        (cond (eqb tag 67) (Ok (types.protocol-Phase.Done true))
+            (cond (eqb tag 115) (Err types.Error.Limit) (Err types.Error.Protocol)))
+next types.protocol-Phase.NoData tag size =
+    cond (eqb tag 67) (Ok (types.protocol-Phase.Done false))
+        (cond (eqb tag 73 && eqb size 0) (Ok (types.protocol-Phase.Done false))
+            (cond (eqb tag 115) (Err types.Error.Limit) (Err types.Error.Protocol)))
+next _ _ _ = Err types.Error.Protocol
