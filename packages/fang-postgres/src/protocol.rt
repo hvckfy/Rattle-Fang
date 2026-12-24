@@ -45,6 +45,30 @@ pub(crate) fn authentication_ok(body: &[u8]) -> Result<bool, Error>
     Ok(ok)
 }
 
+// Only the explicit ordinary severity can permit recovery. With no translation
+// table, an unfamiliar localized S cannot establish agreement with V.
+#[total]
+pub(crate) fn fatal(local: &[u8], canonical: Option<&[u8]>, message: bool) -> Result<bool, Error>
+    ensures {
+        elim result [
+            Ok terminal ↦ (message ≡ true)
+                × (elim canonical [ Some level ↦ level.now ≡ local.now | None ↦ ⊤ ])
+                × cond terminal
+                    ((local.now ≡ [ 70, 65, 84, 65, 76 ]) ⊎ (local.now ≡ [ 80, 65, 78, 73, 67 ]))
+                    (local.now ≡ [ 69, 82, 82, 79, 82 ])
+          | Err reason ↦ reason ≡ types.Error.Protocol
+        ]
+    }
+{
+    if !message { return Err(Error::Protocol); }
+    if let Some(level) = canonical {
+        if level != local { return Err(Error::Protocol); }
+    }
+    if local == b"ERROR".as_slice() { return Ok(false); }
+    if local == b"FATAL".as_slice() || local == b"PANIC".as_slice() { return Ok(true); }
+    Err(Error::Protocol)
+}
+
 #[derive(Drop)]
 pub(crate) struct Startup {
     authenticated: bool,
@@ -52,7 +76,7 @@ pub(crate) struct Startup {
 }
 
 #[derive(Drop)]
-pub(crate) enum StartupAction { Authenticate, Parameter, Key, Notice, Error, Ready }
+pub(crate) enum StartupAction { Authenticate, Parameter, Key, Notice, Rejected, Ready }
 
 impl Startup {
     #[total]
@@ -74,7 +98,7 @@ impl Startup {
                   | types.protocol-StartupAction.Key ↦ (tag ≡ 75) × (size ≡ 8)
                         × (self.old.authenticated ≡ true) × (self.old.key_seen ≡ false)
                   | types.protocol-StartupAction.Notice ↦ tag ≡ 78
-                  | types.protocol-StartupAction.Error ↦ tag ≡ 69
+                  | types.protocol-StartupAction.Rejected ↦ tag ≡ 69
                   | types.protocol-StartupAction.Ready ↦ (tag ≡ 90) × (self.old.authenticated ≡ true)
                 ]
               | Err reason ↦ (reason ≡ types.Error.Protocol) × (self.new ≡ self.old)
@@ -94,7 +118,7 @@ impl Startup {
                 Ok(StartupAction::Key)
             }
             b'N' => Ok(StartupAction::Notice),
-            b'E' => Ok(StartupAction::Error),
+            b'E' => Ok(StartupAction::Rejected),
             b'Z' if self.authenticated => Ok(StartupAction::Ready),
             _ => Err(Error::Protocol),
         }

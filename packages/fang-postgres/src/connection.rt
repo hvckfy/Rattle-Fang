@@ -191,7 +191,7 @@ impl<T: Transport> Session<T> {
                 StartupAction::Parameter => wire::parameter_status(&body)?,
                 StartupAction::Key => (), // cancellation unsupported
                 StartupAction::Notice => wire::notice(&body)?,
-                StartupAction::Error => return Err(Error::Database(wire::error_response(&body)?.0)),
+                StartupAction::Rejected => return Err(Error::Database(wire::error_response(&body)?.0)),
                 StartupAction::Ready => {
                     let TransactionStatus::Idle = ready(&body)? else { return Err(Error::Protocol); };
                     deadline.remaining()?;
@@ -219,32 +219,37 @@ impl<T: Transport> Session<T> {
 
     /// Override this operation's timeout without changing the configured default.
     pub fn query_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration) -> Result<QueryResult, Error> {
-        let (result, _) = self.query_until(sql, parameters, &Deadline::new(timeout)?)?;
+        let deadline = Deadline::new(timeout)?;
+        let (result, _) = self.query_until(wire::request(sql, parameters), &deadline)?;
         Ok(result)
     }
 
     // A synchronized query alone does not confirm a reset. Require NoData
     // (even a zero-column RowDescription is different) and the exact tag.
     pub(crate) fn discard_all(&mut self, deadline: &Deadline) -> Result<bool, Error> {
-        let (answer, described_rows) = self.query_until("DISCARD ALL", &[], deadline)?;
+        let (answer, described_rows) = self.query_until(wire::request("DISCARD ALL", &[]), deadline)?;
         Ok(!described_rows && answer.command.as_slice() == b"DISCARD ALL")
     }
 
-    fn query_until(&mut self, sql: &str, parameters: &[Parameter<'_>], deadline: &Deadline)
+    // Take the transport only after successful local validation. Once taken,
+    // an error can return a live session only to report a database error.
+    fn query_until(&mut self, request: Result<Vec<u8>, Error>, deadline: &Deadline)
         -> Result<(QueryResult, bool), Error>
         ensures { self.new.timeout ≡ self.old.timeout }
         ensures {
-            elim result [
-                Ok _ ↦ (self.old.stream ≢ None) × (self.new.stream ≢ None)
-              | Err reason ↦ (self.new ≡ self.old) ⊎ (self.new.stream ≡ None)
-                  ⊎ elim reason [
+            elim request [
+                Err reason ↦ (self.new ≡ self.old) × (result ≡ Err reason)
+              | Ok _ ↦ elim result [
+                    Ok _ ↦ (self.old.stream ≢ None) × (self.new.stream ≢ None)
+                  | Err reason ↦ (self.new.stream ≡ None) ⊎ elim reason [
                         types.Error.Database _ ↦ (self.old.stream ≢ None) × (self.new.stream ≢ None)
                       | _ ↦ ⊥
                     ]
+                ]
             ]
         }
     {
-        let request = wire::request(sql, parameters)?;
+        let request = request?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
         let (answer, complete) = cycle(&mut stream, deadline, &request)?;
         deadline.remaining()?;
@@ -470,7 +475,7 @@ fn terminal_message_must_fit_the_same_budget() {
         let mut input = Vec::new();
         for _ in 0..(crate::MAX_ROWS + 126) { input.extend_from_slice(notice); }
         if extra { input.extend_from_slice(notice); }
-        input.extend_from_slice(b"E\0\0\0\x0cC22012\0\0Z\0\0\0\x05I");
+        input.extend_from_slice(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0Z\0\0\0\x05I");
         let stream = DummyTransport { input, pos: 0, output: Vec::new() };
         let mut conn = Session { stream: Some(stream), status: TransactionStatus::Idle, timeout };
         if extra {
