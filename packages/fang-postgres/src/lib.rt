@@ -5,6 +5,7 @@
 
 mod wire;
 mod connection;
+mod slots;
 mod pool;
 
 pub use crate::connection::{AuthResponse, Authenticator, Connection, LoopbackTransport, Session, TransactionStatus, Transport};
