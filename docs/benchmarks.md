@@ -81,6 +81,8 @@ One run on a shared runner does not establish a performance effect. A performanc
 
 The [startup diagnostic](../benchmarks/diagnostics.md#json-keep-alive-startup-diagnostic) compares the original [#462](https://github.com/hvckfy/Rattle-Fang/pull/462) images after two full runs showed higher keep-alive P99 at 1,024 clients. Its synchronized, staggered, traced and fixed-rate samples have their own [workflow](../.github/workflows/json-startup.yml). Keep them separate from the latency and rate matrices.
 
+The [JSON codec profile](../benchmarks/json-codec/README.md) is a separate matched default request-decoding/response-writing diagnostic, plus candidate-only opt-in 1 MiB buffered HTTP/1 profiles. It does not replace the ordinary latency matrix, imply large-payload baseline support, or constitute verified evidence before the exact hosted run is reviewed. The [historical original candidate and isolated quote-loop results](../benchmarks/json-codec/README.md#historical-484-candidate-and-quote-loop-isolation) retain both the adverse original comparison and the targeted improvements; they do not establish current-base parity.
+
 ## Controlled comparison
 
 Use the [controlled comparison](../.github/workflows/controlled-benchmark.yml) when a change of about 1% matters, or when the latency matrix shows a small change that might come from the measurement itself. It is opt-in and separate from every matrix on this page. Do not mix its samples with theirs.
