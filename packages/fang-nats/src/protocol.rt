@@ -117,7 +117,7 @@ fn info(bytes: &[u8]) -> Result<Control, Error>
     ensures { specs.bounded result }
 {
     let text = lines::trim_end(bytes);
-    if !text.starts_with(b"{") || !text.ends_with(b"}") { return Err(Error::Protocol); }
+    if !lines::info_object(text) { return Err(Error::Protocol); }
     Ok(Control::Ready(Frame::Info(text.to_vec())))
 }
 
@@ -139,15 +139,15 @@ pub(crate) fn control(line: &[u8]) -> Result<Control, Error>
     Err(Error::Protocol)
 }
 
-pub(crate) fn body(envelope: Envelope, bytes: Vec<u8>) -> Result<Frame, Error>
-    ensures { result ≡ specs.message_body envelope bytes }
+pub(crate) fn body(envelope: Envelope, bytes: &[u8]) -> Result<Frame, Error>
+    ensures { result ≡ specs.message_body envelope bytes.now }
     ensures {
         elim result [
             Ok frame ↦ elim frame [
                 types.protocol-Frame.Message m ↦
                     (length m.headers ≡ envelope.headers)
                     × (length m.headers + length m.payload ≡ envelope.total)
-                    × (m.headers ++ m.payload ≡ take envelope.total bytes)
+                    × (m.headers ++ m.payload ≡ take envelope.total bytes.now)
                     × (specs.header_status m.headers ≡ Ok m.status)
               | _ ↦ ⊥
             ]
@@ -159,8 +159,8 @@ pub(crate) fn body(envelope: Envelope, bytes: Vec<u8>) -> Result<Frame, Error>
         || bytes.len() != envelope.total + 2 {
         return Err(Error::Protocol);
     }
-    let (content, trailer) = bytes.as_slice().split_at(envelope.total);
-    if trailer != b"\r\n".as_slice() { return Err(Error::Protocol); }
+    let (content, trailer) = bytes.split_at(envelope.total);
+    if !lines::terminator(trailer) { return Err(Error::Protocol); }
     let (headers, payload) = content.split_at(envelope.headers);
     let status = header_status(headers)?;
     Ok(Frame::Message(Message {
@@ -195,13 +195,16 @@ pub fn decode(bytes: &[u8]) -> Result<(Frame, usize), Error>
     let line = bytes.split_at(end).0;
     let next = end + 2;
     match control(line)? {
-        Control::Ready(frame) => Ok((frame, next)),
+        Control::Ready(frame) => return Ok((frame, next)),
         Control::Body(envelope) => {
             let rest = bytes.split_at(next).1;
             let count = envelope.total + 2;
             if rest.len() < count { return Err(Error::Incomplete); }
-            let block = rest.split_at(count).0;
-            Ok((body(envelope, block.to_vec())?, next + count))
+            let (block, suffix) = rest.split_at(count);
+            prove! { suffix.now ≡ drop (next + count) bytes.now };
+            prove! { next + count ≤ length bytes.now };
+            let frame = body(envelope, block)?;
+            return Ok((frame, next + count));
         }
     }
 }

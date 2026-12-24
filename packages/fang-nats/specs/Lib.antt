@@ -3,13 +3,12 @@ pub mod Lines
 pub mod Control
 pub mod Headers
 
-from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
-from RattleGenerated.Prelude use Err, List, Ok, Result, [], cond, drop, eqb, false, length, ltb, take, ℕ, ◌+◌, ◌||◌, ◌∷◌
+from RattleGenerated.Prelude use Err, List, Ok, Result, cond, drop, eqb, false, length, ltb, take, ℕ, ◌+◌, ◌||◌
 use Rattle.fang_nats.types as types
 pub from Rattle.fang_nats.specs.Tokens use
     decimal_fold, number, part_step, pub_command, pub_line_bound, publish, size, subject, subject_byte,
     subject_bytes, subject_scan
-pub from Rattle.fang_nats.specs.Lines use equals_op, extent, fields, run, scan, separator, word
+pub from Rattle.fang_nats.specs.Lines use equals_op, extent, fields, info_object, run, scan, separator, terminator, word
 pub from Rattle.fang_nats.specs.Control use bounded, control, envelope, info, message, optional
 pub from Rattle.fang_nats.specs.Headers use
     description, field_scan, field_step, header_status, name_byte, status_line, text_byte
@@ -23,7 +22,7 @@ message_body e bytes =
     let headers = take e.headers content in
     cond (ltb types.protocol-MAX_PAYLOAD_BYTES e.total || ltb e.total e.headers) bad
         (cond (eqb (length bytes) (e.total + 2))
-            (cond (list_eq (λ x y. is_eq (nat_cmp x y)) (drop e.total bytes) [ 13, 10 ])
+            (cond (terminator (drop e.total bytes))
                 (elim (header_status headers) [
                     Err reason ↦ Err reason
                   | Ok status ↦ Ok (types.protocol-Frame.Message

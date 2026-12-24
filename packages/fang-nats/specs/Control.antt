@@ -1,10 +1,8 @@
-from Rattle.core.specs.Sequences.Search use ends_with, starts_with
-from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, take, true, ℕ,
-    ⊤, ◌&&◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌, ◌||◌, ◌∷◌
+    ⊤, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌, ◌||◌, ◌∷◌
 from RattleOwnership.References use RefValue
-from Rattle.fang_nats.specs.Lines use equals_op, extent, fields, word
+from Rattle.fang_nats.specs.Lines use equals_op, extent, fields, info_object, word
 from Rattle.fang_nats.specs.Tokens use number, size, subject
 use Rattle.fang_nats.types as types
 
@@ -81,9 +79,7 @@ ready frame = Ok (types.protocol-Control.Ready frame)
 abbrev pub info : List ℕ → Outcome
 info bytes =
     let text = take (extent 0 0 bytes) bytes in
-    cond (starts_with (λ x y. is_eq (nat_cmp x y)) text [ 123 ]
-        && ends_with (λ x y. is_eq (nat_cmp x y)) text [ 125 ])
-        (ready (types.protocol-Frame.Info text)) invalid
+    cond (info_object text) (ready (types.protocol-Frame.Info text)) invalid
 
 abbrev pub simple : List ℕ → Outcome
 simple op =

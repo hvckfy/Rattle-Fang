@@ -1,3 +1,5 @@
+from Rattle.core.specs.Sequences.Search use ends_with, starts_with
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
 from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, length, ltb, take, true, ◌&&◌, ◌||◌, ◌∷◌
 use Rattle.fang_nats.types as types
@@ -46,3 +48,11 @@ abbrev pub extent : ℕ → ℕ → List ℕ → ℕ
 extent _ used [] = used
 extent count used (b ∷ rest) =
     extent (count + 1) (cond (separator b) used (count + 1)) rest
+
+abbrev pub info_object : List ℕ → Bool
+info_object text =
+    starts_with (λ x y. is_eq (nat_cmp x y)) text [ 123 ]
+    && ends_with (λ x y. is_eq (nat_cmp x y)) text [ 125 ]
+
+abbrev pub terminator : List ℕ → Bool
+terminator bytes = list_eq (λ x y. is_eq (nat_cmp x y)) bytes [ 13, 10 ]

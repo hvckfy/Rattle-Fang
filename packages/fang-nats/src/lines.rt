@@ -100,3 +100,19 @@ pub(crate) fn trim_end(bytes: &[u8]) -> &[u8]
     }
     bytes.split_at(used).0
 }
+
+// The Rust dialect's slice comparisons don't expose the compared bytes
+// in their contracts. Make both wire checks available to the driver.
+#[total]
+pub(crate) fn info_object(text: &[u8]) -> bool
+    ensures { result ≡ specs.info_object text.now }
+{
+    text.starts_with(b"{") && text.ends_with(b"}")
+}
+
+#[total]
+pub(crate) fn terminator(trailer: &[u8]) -> bool
+    ensures { result ≡ specs.terminator trailer.now }
+{
+    trailer == b"\r\n".as_slice()
+}

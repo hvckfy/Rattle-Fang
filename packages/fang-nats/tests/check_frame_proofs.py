@@ -42,6 +42,9 @@ CASES = [
     ("lines", "equals_op", "byte - 32", "byte - 31"),
     ("lines", "trim_end", "if !separator(byte) { used = count; }", "if separator(byte) { used = count; }"),
 
+    ("lines", "info_object", 'text.ends_with(b"}")', '!text.is_empty()'),
+    ("lines", "terminator", r'trailer == b"\r\n".as_slice()', r'trailer == b"\n\r".as_slice()'),
+
     ("headers", "text_byte", "byte != 127", "byte != 128"),
     ("headers", "description", "!text_byte(byte)", r"byte != b'\t' && !text_byte(byte)"),
     ("headers", "status_line", 'b"NATS/1.0"', 'b"NATS/1.1"'),
@@ -63,17 +66,15 @@ CASES = [
     ("protocol", "envelope", "count < 12 || count > total", "count < 12"),
     ("protocol", "message", "!rest.is_empty() || first.is_empty()", "first.is_empty()"),
     ("protocol", "message", "Some(first), Some(second), third", "Some(first), Some(third), second"),
-    ("protocol", "info", '!text.ends_with(b"}")', 'text.is_empty()'),
     ("protocol", "control", "line.len() > MAX_LINE_BYTES", "line.len() >= MAX_LINE_BYTES"),
     ("protocol", "control", "return message(rest, true);", "return message(rest, false);"),
-    ("protocol", "body", r'trailer != b"\r\n".as_slice()', r'trailer != b"\n\r".as_slice()'),
     ("protocol", "body", "payload: payload.to_vec()", "payload: headers.to_vec()"),
     ("protocol", "body", "sid: envelope.sid", "sid: 1"),
     ("protocol", "decode", "Ok((frame, next))", "Ok((frame, bytes.len()))"),
     ("protocol", "decode", "rest.len() < count", "rest.len() <= count"),
     ("protocol", "decode", "rest.len() < count { return Err(Error::Incomplete); }",
         "rest.len() < count { return Err(Error::Protocol); }"),
-    ("protocol", "decode", "block.to_vec())?, next + count", "block.to_vec())?, next + 2"),
+    ("protocol", "decode", "Ok((frame, next + count))", "Ok((frame, next + 2))"),
 ]
 
 

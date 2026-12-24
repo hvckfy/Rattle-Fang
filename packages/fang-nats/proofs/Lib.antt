@@ -9,7 +9,7 @@ from Rattle.fang_nats.types use protocol-MAX_PAYLOAD_BYTES
 from native.List use drop-drop, length, length-drop, lengths, take-append-drop
 from std.Path use ap
 pub from Rattle.core.specs.Lemmas.Auto use auto as tokens-default_tactic
-pub from Rattle.core.specs.Lemmas.Auto use auto as lines-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as lines-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as headers-default_tactic
 
 pub ruleset protocol-default_tactic = (with_lists, take-append-drop, length-drop, drop-drop)
