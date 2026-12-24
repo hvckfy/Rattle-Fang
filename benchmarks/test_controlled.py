@@ -598,7 +598,7 @@ class CombineTests(unittest.TestCase):
                      self.edited(lambda report: report["metadata"].update(run_id="1")))
         # The same samples under another run, attempt or none.
         for values in (dict(run_id="9"), dict(run_attempt="2"), dict(run_id=None, run_attempt=None)):
-            self.rejects("repeats a sample", self.reports[0],
+            self.rejects("looks like a copy", self.reports[0],
                          self.edited(lambda report: report["metadata"].update(values), index=0))
 
     def test_a_changed_copy_of_a_run_is_not_another_run(self):
@@ -623,7 +623,7 @@ class CombineTests(unittest.TestCase):
             # The copy agrees with itself in every derived value, so only the comparison with its original can refuse it.
             copy_of_first = copied(change)
             self.assertIn("One run gives no spread", controlled.combine([copy_of_first]))
-            self.rejects("repeats a sample", self.reports[0], copy_of_first)
+            self.rejects("looks like a copy", self.reports[0], copy_of_first)
         # Another attempt with samples of its own is another run.
         self.assertIn("**Between 2 runs**", controlled.combine([self.reports[0], self.edited(
             lambda report: report["metadata"].update(run_id="1", run_attempt="2"))]))
@@ -637,7 +637,7 @@ class CombineTests(unittest.TestCase):
                 controlled.analyze(rows[index], 4)
             report["comparison"] = controlled.compare(rows)
 
-        self.rejects("run 3 attempt 1 repeats a sample", self.edited(spread_out))
+        self.rejects("run 3 attempt 1 looks like a copy", self.edited(spread_out))
 
     def test_partial_or_made_up_samples_are_rejected(self):
         def repeat(rows):

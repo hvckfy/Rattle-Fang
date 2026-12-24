@@ -524,12 +524,12 @@ def combine(reports, labels=None):
         if name in names:
             raise ValueError(f"{label}: run {name} is listed twice")
         names.add(name)
-        # Three percentiles in nanoseconds never repeat together, so a sample found twice was copied. Nothing else takes
-        # part, because a copy could change it and keep these metrics.
+        # Two samples with the same three percentiles, in nanoseconds, are most likely copies. Refuse them, even if that
+        # may hit a genuine pair one day. Nothing else takes part, because a copy could change it and keep these metrics.
         for row in report["samples"]:
             sample = tuple(round(1e6 * row["measurement"]["latency_ms"][name]) for name in ("p50", "p95", "p99"))
             if sample in samples:
-                raise ValueError(f"{label}: run {name} repeats a sample: {row['logs']}")
+                raise ValueError(f"{label}: {row['logs']} of run {name} looks like a copy: another sample has the same P50, P95 and P99")
             samples.add(sample)
         machine = "hosted runner" if system[0] else "another machine"
         # Two machines that don't name their processor may have different ones.
