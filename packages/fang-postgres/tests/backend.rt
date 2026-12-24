@@ -125,6 +125,28 @@ fn command_test() -> Result<(), Error> {
     assert_eq!(empty_command.query_command_with_timeout("/* empty */", &[], b"SET", TransactionStatus::Idle, TIMEOUT), Err(Error::Protocol));
     assert_eq!(empty_command.transaction_status(), None);
 
+    // In a failed transaction PostgreSQL treats COMMIT as ROLLBACK and
+    // returns an idle ReadyForQuery. The legacy query API reports that tag;
+    // a separate strict attempt must not turn it into a COMMIT witness.
+    let mut legacy = connect()?;
+    legacy.begin()?;
+    assert_eq!(legacy.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
+    assert_eq!(legacy.transaction_status(), Some(TransactionStatus::Failed));
+    let rolled_back = legacy.query("COMMIT", &[])?;
+    assert_eq!(rolled_back.command.as_slice(), b"ROLLBACK");
+    assert_eq!(legacy.transaction_status(), Some(TransactionStatus::Idle));
+    legacy.close()?;
+
+    let mut aborted = connect()?;
+    aborted.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(aborted.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
+    assert_eq!(aborted.transaction_status(), Some(TransactionStatus::Failed));
+    assert_eq!(aborted.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT),
+        Err(Error::Protocol));
+    assert_eq!(aborted.transaction_status(), None);
+    assert_eq!(aborted.query("SELECT 1", &[]), Err(Error::Closed));
+    aborted.close()?;
+
     let mut deferred = connect()?;
     deferred.query_command_with_timeout("CREATE TEMP TABLE command_deferred(n int4 UNIQUE DEFERRABLE INITIALLY DEFERRED)",
         &[], b"CREATE TABLE", TransactionStatus::Idle, TIMEOUT)?;
