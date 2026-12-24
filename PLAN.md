@@ -201,7 +201,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 #### HTTP/2 flow control
 
-**FANG-035 [#341](https://github.com/hvckfy/Rattle-Fang/issues/341) — Credit transitions CI-verified.** The cleartext listener uses [contracts](src/http2_credit.rt) for connection and stream receive credit, signed stream SETTINGS changes and a single DATA reservation up to the first committed byte. The [hosted proof controls](https://github.com/hvckfy/Rattle-Fang/actions/runs/51469464435/job/159054672845) at `32e714d8f8bfc10b475fcdd7b89f1a3c47fe53c9` accepted an equivalent guard and rejected 17 isolated defects. See the [guarantee matrix](docs/GUARANTEES.md#http2-flow-control) for the protocol tests, terminal error and I/O assumptions.
+**FANG-035 [#341](https://github.com/hvckfy/Rattle-Fang/issues/341) — Credit transitions CI-verified.** The cleartext listener uses [contracts](src/http2_credit.rt) for connection and stream receive credit, signed stream SETTINGS changes and a single DATA reservation up to the first committed byte. The [hosted proof controls](https://github.com/hvckfy/Rattle-Fang/actions/runs/51482148040/job/159097089370) at `5603a3698dac04e47bd1180eae48563af010e546` accepted an equivalent guard and rejected 17 isolated defects. See the [guarantee matrix](docs/GUARANTEES.md#http2-flow-control) for the protocol tests, terminal error and I/O assumptions.
 
 #### Protobuf wire bounds
 
