@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "f740d90d663b85b20d9d5cd6f5994719d9b28aec3d45e669e5ed8f7dba740cbf",
+  "candidate_manifest_sha256": "da500ee4ddc28d68db70669dc498b11301fb71624f708d0a64269e1760803b9e",
+  "classification": "potentially_breaking",
+  "issue": 83,
+  "reason": "Introduce an opt-in bounded dispatch observation event and caller-owned sink without changing existing root declarations or default behavior. Newly introduced public fields and enum variants receive the inventory's conservative classification.",
+  "schema_version": 1
+}

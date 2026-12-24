@@ -1,9 +1,9 @@
 #![dialect(Rust)]
 
-use fang_redis::{Client, Command, Config, Error, Reply};
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::time::Duration;
+use fang_redis::{Client, Command, Config, Error, Pool, Reply};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
 
 const HELLO: &[u8] = b"*2\r\n$5\r\nHELLO\r\n$1\r\n2\r\n";
 const CONFIRM: &[u8] = b"*2\r\n$5\r\nproto\r\n:2\r\n";
@@ -83,14 +83,144 @@ fn fragmented_success_and_pipeline() {
         assert!(ping[..PING.len()] == *PING);
         assert!(ping[PING.len()..] == *PING);
         socket.write_all(b"+PONG\r\n-ERR fixture\r\n").unwrap();
+        expect_eof(&mut socket);
     });
     let config = Config::new(address, Duration::from_secs(3)).unwrap();
     let mut client = Client::connect(&config).unwrap();
+    // SET fits exactly on its own. The earlier GET leaves too little room.
+    // No part of either command may precede the two PINGs on the wire.
+    let key = vec![0; 48_541];
+    let value = vec![0; 1_000_000];
+    let rejected = [Command::Get(b"key"), Command::Set(&key, &value)];
+    assert!(matches!(client.pipeline(&rejected), Err(Error::Limit)));
+    assert!(client.is_open());
     let replies = client.pipeline(&[Command::Ping, Command::Ping]).unwrap();
     assert_eq!(replies.len(), 2);
     assert!(matches!(&replies[0], Reply::Simple(bytes) if bytes.as_slice() == b"PONG"));
     assert!(matches!(&replies[1], Reply::ServerError));
+    client.close();
     t.join().unwrap();
+}
+
+fn expect_bytes(socket: &mut TcpStream, expected: &[u8]) {
+    let mut bytes = vec![0; expected.len()];
+    socket.read_exact(&mut bytes).unwrap();
+    assert!(bytes.as_slice() == expected);
+}
+
+fn receive_hello(listener: &TcpListener) -> TcpStream {
+    // A missed redial must fail the fixture instead of blocking accept forever.
+    let timeout = Duration::from_secs(3);
+    let start = Instant::now();
+    listener.set_nonblocking(true).unwrap();
+    loop {
+        match listener.accept() {
+            Ok((mut socket, _)) => {
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(timeout)).unwrap();
+                socket.set_write_timeout(Some(timeout)).unwrap();
+                expect_bytes(&mut socket, HELLO);
+                return socket;
+            }
+            Err(error) => {
+                assert!(matches!(error.kind(), ErrorKind::WouldBlock));
+                assert!(start.elapsed() < timeout);
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+fn expect_eof(socket: &mut TcpStream) {
+    let mut byte = [0];
+    assert_eq!(socket.read(&mut byte).unwrap(), 0);
+}
+
+fn close_during_dial() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Config::new(listener.local_addr().unwrap(), Duration::from_secs(3)).unwrap();
+    let pool = Pool::new(config, 2).unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            let mut socket = receive_hello(&listener);
+            socket.write_all(CONFIRM).unwrap();
+            socket
+        });
+        let lease = pool.acquire().unwrap();
+        let mut idle = first.join().unwrap();
+        let pending = scope.spawn(|| {
+            assert!(matches!(pool.acquire(), Err(Error::Closed)));
+        });
+
+        // HELLO proves the second dial has reserved the last slot. Withhold
+        // confirmation until the first slot is returned and drained by close.
+        let mut late = receive_hello(&listener);
+        assert!(matches!(pool.acquire(), Err(Error::PoolExhausted)));
+        drop(lease);
+        pool.close();
+        expect_eof(&mut idle);
+        pool.close();
+        late.write_all(CONFIRM).unwrap();
+        pending.join().unwrap();
+        expect_eof(&mut late);
+        assert!(matches!(pool.acquire(), Err(Error::Closed)));
+    });
+}
+
+fn recover_single_slot() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Config::new(listener.local_addr().unwrap(), Duration::from_secs(3)).unwrap();
+    let pool = Pool::new(config, 1).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut failed = receive_hello(&listener);
+        failed.write_all(b"+OK\r\n").unwrap();
+        expect_eof(&mut failed);
+
+        let mut broken = receive_hello(&listener);
+        broken.write_all(CONFIRM).unwrap();
+        expect_bytes(&mut broken, PING);
+        expect_bytes(&mut broken, PING);
+        broken.write_all(b"+PONG\r\n?").unwrap();
+        expect_eof(&mut broken);
+
+        let mut discarded = receive_hello(&listener);
+        discarded.write_all(CONFIRM).unwrap();
+        expect_eof(&mut discarded);
+
+        // A complete server error, unlike a protocol fault, permits reuse.
+        let mut healthy = receive_hello(&listener);
+        healthy.write_all(CONFIRM).unwrap();
+        expect_bytes(&mut healthy, PING);
+        healthy.write_all(b"-ERR fixture\r\n").unwrap();
+        expect_bytes(&mut healthy, PING);
+        healthy.write_all(b"+PONG\r\n").unwrap();
+        expect_eof(&mut healthy);
+    });
+
+    assert!(matches!(pool.acquire(), Err(Error::Protocol)));
+    {
+        let mut lease = pool.acquire().unwrap();
+        assert!(matches!(lease.pipeline(&[Command::Ping, Command::Ping]), Err(Error::Protocol)));
+        assert!(matches!(lease.execute(Command::Ping), Err(Error::Closed)));
+        assert!(matches!(pool.acquire(), Err(Error::PoolExhausted)));
+    }
+    {
+        let mut lease = pool.acquire().unwrap();
+        lease.discard();
+        assert!(matches!(lease.execute(Command::Ping), Err(Error::Closed)));
+        assert!(matches!(pool.acquire(), Err(Error::PoolExhausted)));
+    }
+    {
+        let mut lease = pool.acquire().unwrap();
+        assert!(matches!(lease.execute(Command::Ping), Err(Error::Server)));
+    }
+    {
+        let mut lease = pool.acquire().unwrap();
+        let reply = lease.execute(Command::Ping).unwrap();
+        assert!(matches!(reply, Reply::Simple(bytes) if bytes.as_slice() == b"PONG"));
+    }
+    pool.close();
+    server.join().unwrap();
 }
 
 fn main() {
@@ -100,5 +230,7 @@ fn main() {
     fault(b"", Error::Disconnected);
     slow_reply_exhausts_total_deadline();
     fragmented_success_and_pipeline();
+    close_during_dial();
+    recover_single_slot();
     println!("fault integration passed");
 }

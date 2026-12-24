@@ -1,0 +1,32 @@
+#![dialect(Rust)]
+
+use fang_uuid::{Uuid, Variant, V7Error, V7_MAX_UNIX_MS};
+
+fn emit(unix_ms: u64, rand_a: u16, rand_b: u64) {
+    let value = Uuid::from_v7_parts(unix_ms, rand_a, rand_b).unwrap();
+    assert_eq!(value.variant(), Variant::Rfc9562);
+    assert_eq!(value.version(), Some(7));
+    let text = value.format();
+    let parsed = Uuid::parse_canonical(&text).unwrap();
+    assert_eq!(parsed, value);
+    let read = parsed.v7_timestamp_ms().unwrap();
+    println!("{} {} {} {} {}", unix_ms, rand_a, rand_b,
+        std::str::from_utf8(&text).unwrap(), read);
+}
+
+fn main() {
+    emit(0, 0, 0);
+    emit(1_645_557_742_000, 0x0cc3, 0x18c4_dc0c_0c07_398f);
+    emit(V7_MAX_UNIX_MS, 4095, 0x3fff_ffff_ffff_ffff);
+    for bit in 0..48usize { emit(1u64 << bit, 0, 0); }
+    for bit in 0..12usize { emit(0, 1u16 << bit, 0); }
+    for bit in 0..62usize { emit(0, 0, 1u64 << bit); }
+    // Mixed fields and non-palindromic byte patterns.
+    for seed in 0u64..=255 {
+        emit(seed * 0x00fd_0304_0506, (seed * 13) as u16,
+            seed * 0x0011_2233_4455_6677);
+    }
+    assert_eq!(Uuid::from_v7_parts(V7_MAX_UNIX_MS + 1, 0, 0), Err(V7Error::TimestampOutOfRange));
+    assert_eq!(Uuid::from_v7_parts(0, 4096, 0), Err(V7Error::RandomOutOfRange));
+    assert_eq!(Uuid::from_v7_parts(0, 0, 0x4000_0000_0000_0000), Err(V7Error::RandomOutOfRange));
+}

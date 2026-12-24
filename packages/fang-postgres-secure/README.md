@@ -4,7 +4,7 @@ This independent optional module adds verified TLS and SCRAM-SHA-256 to [fang-po
 
 ## Install from source
 
-This package declares version 0.1.0. It is not a published registry release. Use the checked-out, independently versioned `fang_postgres_secure`, `fang_postgres` and `fang_tls_openssl` modules together (the module file uses explicit local overrides within the repository). The shared adapter documents its pinned OpenSSL setup. Hosted checks use Rattle commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1. A separate application supplies its own module overrides for the same reviewed revisions.
+This package declares version 0.1.0. It is not a published registry release. Use the checked-out, independently versioned `fang_postgres_secure`, `fang_postgres`, `fang_tls_openssl` and `fang_openssl_backend` modules together (the module file uses explicit local overrides within the repository). The [shared backend](../fang-openssl-backend/README.md) defaults to a private 3.5.10 source build; a consuming root may explicitly select system mode for its entire OpenSSL graph. Hosted checks use Rattle commit `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1. A separate application supplies its own module overrides for the same reviewed revisions.
 
 An [executable integration](tests/backend.rt) constructs the configuration, runs typed queries on an authenticated session and reuses a reset pool lease. A CA file and expected peer identity are required, not optional verification switches.
 

@@ -2,7 +2,8 @@
 
 use crate::{Error, Frame, Message, MAX_LINE_BYTES, MAX_PAYLOAD_BYTES};
 use crate::protocol::{Control, body, control, publish_frame, subject_valid};
-use crate::info::{parse_info, quote};
+use crate::info::parse_info;
+pub use crate::credentials::Credentials;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,55 +12,11 @@ use std::time::{Duration, Instant};
 pub const MAX_SUBSCRIPTIONS: usize = 32;
 pub const MAX_QUEUED_MESSAGES: usize = 64;
 pub const MAX_QUEUED_BYTES: usize = 4 * MAX_PAYLOAD_BYTES;
-const MAX_CREDENTIAL_BYTES: usize = 128;
 const BUFFER_BYTES: usize = 8192;
 
 // A process-wide monotonically increasing identity prevents stale or foreign
 // subscription tokens from naming a fresh session's reused wire SID.
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
-
-pub enum Credentials {
-    UserPassword(Vec<u8>, Vec<u8>),
-    Token(Vec<u8>),
-}
-
-fn credential_valid(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > MAX_CREDENTIAL_BYTES { return false; }
-    for b in bytes {
-        if *b < 32 || *b > 126 { return false; }
-    }
-    true
-}
-
-impl Credentials {
-    pub fn user_password(user: &[u8], password: &[u8]) -> Result<Self, Error> {
-        if !credential_valid(user) || !credential_valid(password) { return Err(Error::InvalidInput); }
-        Ok(Self::UserPassword(user.to_vec(), password.to_vec()))
-    }
-
-    pub fn token(token: &[u8]) -> Result<Self, Error> {
-        if !credential_valid(token) { return Err(Error::InvalidInput); }
-        Ok(Self::Token(token.to_vec()))
-    }
-
-    fn append(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        match self {
-            Self::UserPassword(user, password) => {
-                if !credential_valid(user) || !credential_valid(password) { return Err(Error::InvalidInput); }
-                out.extend_from_slice(b",\"user\":");
-                quote(out, user);
-                out.extend_from_slice(b",\"pass\":");
-                quote(out, password);
-            }
-            Self::Token(token) => {
-                if !credential_valid(token) { return Err(Error::InvalidInput); }
-                out.extend_from_slice(b",\"auth_token\":");
-                quote(out, token);
-            }
-        }
-        Ok(())
-    }
-}
 
 pub struct Options {
     timeout: Duration,
@@ -195,7 +152,7 @@ impl<T: Transport> Wire<T> {
             Control::Body(envelope) => {
                 let mut data = vec![0; envelope.total+2];
                 self.take(&mut data, until)?;
-                body(envelope, data)?
+                body(envelope, &data)?
             }
         };
         remaining(until)?;

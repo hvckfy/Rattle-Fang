@@ -1,0 +1,90 @@
+name: Fang optional SQLite
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-sqlite/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel'
+      - '.bazel*'
+      - '.github/workflows/sqlite.yml'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-sqlite/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel'
+      - '.bazel*'
+      - '.github/workflows/sqlite.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  sqlite-adapter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse the restored proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build proof-enabled wrapper and conditional verdict with explicit foreign contracts
+        working-directory: packages/fang-sqlite
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
+            //:fang_sqlite //:sqlite_probe
+          bash ci/check-verdict.sh bazel-bin/sqlite_probe.verdict.axioms probe
+      - name: Test numeric handle and ownership controls
+        working-directory: packages/fang-sqlite
+        run: |
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:shim_test
+      - name: Exercise a real isolated SQLite file and contention
+        working-directory: packages/fang-sqlite
+        run: |
+          set -euo pipefail
+          temp_db="$(mktemp -d)"
+          trap 'rm -rf "$temp_db"' EXIT
+          ln -s "$temp_db/items.db" "$temp_db/link.db"
+          timeout 90s bazel-bin/sqlite_probe "$temp_db/items.db" "$temp_db/link.db"
+          test -s "$temp_db/items.db"
+          test ! -e "$temp_db/items.db-journal"
+          test ! -e "$temp_db/items.db-wal"
+          test ! -e "$temp_db/items.db-shm"
+
+      - name: Build and verify independent Fang consumer
+        working-directory: packages/fang-sqlite/tests/fang-consumer
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example
+          bash ../../ci/check-verdict.sh bazel-bin/app_example.verdict.axioms consumer
+          temp_db="$(mktemp -d)"
+          trap 'rm -rf "$temp_db"' EXIT
+          timeout 90s bazel-bin/app_example "$temp_db/consumer.db"

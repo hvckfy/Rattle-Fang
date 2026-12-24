@@ -6,6 +6,12 @@ on:
       - 'packages/fang-postgres/**'
       - 'packages/fang-postgres-secure/**'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-postgres-secure.yml'
       - '.bazelversion'
   push:
@@ -14,6 +20,12 @@ on:
       - 'packages/fang-postgres/**'
       - 'packages/fang-postgres-secure/**'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-postgres-secure.yml'
       - '.bazelversion'
   workflow_dispatch:
@@ -27,7 +39,11 @@ concurrency:
 
 jobs:
   secure-postgres:
-    name: PostgreSQL verified TLS and SCRAM
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+    name: PostgreSQL verified TLS and SCRAM (${{ matrix.provider }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -56,10 +72,10 @@ jobs:
         working-directory: packages/fang-postgres-secure
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:secure_backend_test
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false //:secure_backend_test
           test -s bazel-bin/secure_backend_test.verdict.axioms
           cat bazel-bin/secure_backend_test.verdict.axioms
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:scram_test
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false --test_output=errors //:scram_test
       - name: Start isolated TLS and non-TLS PostgreSQL services
         env:
           POSTGRES_IMAGE: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3

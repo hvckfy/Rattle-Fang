@@ -77,6 +77,10 @@ On an issue, the label means that the work is expected to provide benchmark evid
 
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
 
+## HTTP/1 JSON startup controls
+
+The [startup diagnostic](../benchmarks/diagnostics.md#json-keep-alive-startup-diagnostic) compares the original [#462](https://github.com/hvckfy/Rattle-Fang/pull/462) images after two full runs showed higher keep-alive P99 at 1,024 clients. Its synchronized, staggered, traced and fixed-rate samples have their own [workflow](../.github/workflows/json-startup.yml). Keep them separate from the latency and rate matrices.
+
 ## Latency matrix
 
 Select `matrix=latency` to judge a scheduling change. On a pull request, the `benchmark-regression` label instead compares its head with the event's exact base commit on the same runner. It runs both payloads and connection modes at 16, 64, 256 and 1,024 clients with 65,536 requests per sample, 16 times the routine volume. `revisions` lists other Fang commits by full hash, separated by spaces. One job builds the dispatched commit and every listed commit with the same proof-enabled target, then runs all of them, Gin and Axum on the same runner:
@@ -576,6 +580,44 @@ Gin and Axum are comparison targets and add no dependency to Fang itself. The lo
 - **Server CPU and peak RSS:** CPU is the server process user+system tick delta during the load-generator process window (`100%` is one logical CPU). It excludes the client and may exceed `100%`; sub-tick deltas are unavailable. Peak RSS is Linux `VmHWM` from server startup through the end of measurement, including warm-up. It is not a measurement of client or total machine memory.
 - **Executable size:** file size in bytes as built, without extra stripping; it reflects compiler, runtime, dependencies, and file-format differences.
 - **Missing metrics:** JSON `null` with a status or reason, not a measured zero. Short samples are particularly sensitive to scheduler timing and CPU tick resolution.
+
+## Structured dispatch log overhead
+
+The [dedicated request-log diagnostic](../.github/workflows/request-log-diagnostic.yml) uses one proof-enabled O3 native server executable, the canonical Go request generator and the existing [measurement helpers](../benchmarks/run.py). It alternates disabled and enabled arms for each plaintext/JSON, keep-alive/new-TCP and 16/64/256-client cell, with four repetitions and 16,384 successful measured requests per sample. Both arms share the same runner, limits, route definitions, backlog calibration and build. The enabled arm invokes a minimal inline counting sink (one relaxed counter increment per event, plus missing-clock accounting when necessary); it performs no formatting or storage I/O. Both arms allocate its counter handles at setup to keep setup comparable. A final fixture witness checks the exact number of events including readiness and warmup and requires no missing-clock observations. This measures the cost of the selected counting sink plus observation, not an arbitrary production logger.
+
+The retained raw samples record throughput, nearest-rank P95/P99, server CPU time per successful request, and peak RSS. The comparison pairs each arm with the same repetition; it does not claim that enabling observation is free or that a synchronous storage sink has bounded latency. The ordinary base/head regression matrix independently checks the default disabled path. No queued writer comparison is included; #138 tracks it.
+
+Historical paired evidence on one shared four-vCPU runner, not a prediction for every machine or sink:
+
+- [Opt-in counting sink vs. disabled, same `fdbd534a` binary](https://github.com/hvckfy/Rattle-Fang/actions/runs/51343552814): 96/96 samples, 1,572,864 measured requests, no request errors, unattempted requests or missing clocks. Across cells, paired median changes were −2.005% to +2.239% RPS, −3.947% to +4.418% P95, −8.594% to +17.443% P99, 0% to +5.296% CPU per request, and −0.466% to +0.522% peak RSS. Plaintext keep-alive at 64 clients had **+17.443% P99 and −2.005% RPS**; all four pairs moved in those directions. JSON new TCP at 64 clients had −8.594% P99 but +5.296% CPU per request. Artifact `17667107213`, archive SHA-256 `85bbb78c7a0c829eede39c0e0b9e7d551820cfcd7467d15dc27eeb6da3e066dc`.
+- [Default disabled vs. base `6da37f60`](https://github.com/hvckfy/Rattle-Fang/actions/runs/51343552864): 384/384 samples, 25,165,824 measured requests, zero errors or unattempted requests. Across 16 cells, paired medians ranged from −1.723% to +1.369% RPS, −2.337% to +6.669% P95, −8.558% to +6.959% P99, −0.424% to +1.163% CPU per request and +0.102% to +0.256% peak RSS. Plaintext keep-alive at 1,024 clients had **+5.677% P99**; all six pairs were higher (+2.131% to +25.834%). This signal is not explained by the opt-in counting sink, which was disabled in both arms. Artifact `17669765217`, archive SHA-256 `a7fccacc45af7f1351f6cf8284677cdae9606ca3da23e7887449024b7049905b`.
+
+Both runs used GitHub-hosted shared cores. They do not measure writing, formatting, or a queued sink and do not establish the performance of later source revisions.
+
+## Worked example: reading latency and throughput together
+
+The numbers below are illustrative, not measured Fang results. They describe the ordinary unpaced routine workload, not the [fixed-rate matrix](#fixed-rate-matrix), whose scheduled start times and reconnect policy differ. Each case uses the same plaintext response, 16 sequential clients, and 4,096 successful measured requests. Only the connection mode or the illustrated connection delay changes.
+
+| Case | Mode | Clients | Elapsed (s) | Requests/s | P50 (ms) | P95 (ms) | P99 (ms) | Maximum (ms) | Longest dial (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | Keep-alive | 16 | 0.054 | 75,852 | 0.12 | 0.28 | 0.55 | 0.90 | 0.30 |
+| B | New TCP | 16 | 0.108 | 37,926 | 0.30 | 0.72 | 1.20 | 2.80 | 1.00 |
+| C | New TCP, one delayed dial | 16 | 1.078 | 3,800 | 0.30 | 0.72 | 1.21 | 1,000 | 999.50 |
+
+### Read sample duration and latency percentiles separately
+
+Throughput is successful requests divided by the total measured wall-clock duration. In case B, 4,096 / 0.108 is about 37,926 requests/s. In case C, a single delayed dial extends the completion of the slowest client; 4,096 / 1.078 is about 3,800 requests/s. Other clients can continue while one is delayed, so a one-second delay does not always add one full second to the measurement.
+
+A sample's P99 is the nearest-rank 99th percentile of successful request durations. For 4,096 requests, it is the 4,056th value in ascending order. One one-second request is only about 0.024% of the sample and cannot itself become P99; at least 41 requests would need that delay for P99 to reach one second. A single such request changes the maximum and may change total elapsed time and throughput without materially shifting P99. Read the maximum, P95/P99, total duration, success counts and repeated samples together instead of attributing a throughput drop to slow server code from one tail value.
+
+Dial time is the time to establish a TCP connection, not the time to complete a request. The longest-dial column is an illustrative diagnostic observation, not a separate metric in the routine benchmark table. A SYN retransmission or client scheduling delay can produce a late dial. A dropped SYN sometimes leads to an initial retry around one second, but the timing and cause are not guaranteed. Inspect actual connection and namespace TCP counters, observed backlog and client/server CPU before attributing a delay to listen-queue overflow; the counters are not per-request evidence. The load generator does not perform application retries.
+
+### Compare the connection modes separately
+
+- **Keep-alive:** sequential requests reuse the connection for up to 16 requests. The first request on each new connection includes the TCP dial in its latency, as do the first requests after subsequent reconnects. Requests reusing an existing socket do not include a new dial.
+- **New TCP:** each request opens a fresh TCP connection, so its timed duration includes the dial, request/response and body validation. Final socket close is outside the individual request latency but is part of the measured sample's total wall-clock duration.
+
+Both modes exercise HTTP parsing, routing and response handling; new TCP additionally emphasizes connection setup and teardown. Compare like-for-like payload, client count, mode and runner conditions across repeated samples. Cases A and B therefore illustrate different modes, not a universal performance ranking. Cases B and C illustrate why one delayed connection can change total throughput without demonstrating a sustained server capacity limit.
 
 ## Reproduce on hosted Linux
 

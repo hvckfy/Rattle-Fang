@@ -1,0 +1,17 @@
+#![dialect(Rust)]
+
+// Private conditional foreign boundary. No raw SQLite pointer crosses it.
+// The C shim must honor every slice, initialized output and numeric handle;
+// the proof verdict records these contracts, not correctness of SQLite.
+unsafe extern "C" {
+    pub safe fn fang_sqlite_open(path: &[u8], memory: bool, busy_ms: u32, error: &mut i32) -> u64;
+    pub safe fn fang_sqlite_close(handle: u64);
+    pub safe fn fang_sqlite_prepare(handle: u64, sql: &[u8], count: usize, query: bool, in_tx: bool) -> i32;
+    pub safe fn fang_sqlite_bind(handle: u64, index: usize, kind: i32, integer: i64, real: f64, data: &[u8]) -> i32;
+    pub safe fn fang_sqlite_step(handle: u64) -> i32;
+    pub safe fn fang_sqlite_columns(handle: u64) -> i32;
+    pub safe fn fang_sqlite_cell(handle: u64, index: usize, kind: &mut i32, integer: &mut i64, real: &mut f64) -> i32;
+    pub safe fn fang_sqlite_copy(handle: u64, index: usize, output: &mut [u8]) -> i32;
+    pub safe fn fang_sqlite_finish(handle: u64);
+    pub safe fn fang_sqlite_tx(handle: u64, op: i32) -> i32;
+}

@@ -1,0 +1,230 @@
+#![dialect(Rust)]
+
+//! Optional synchronous SQLite access. Foreign contracts are assumptions,
+//! not a verification of the database engine or OS storage semantics.
+mod ffi;
+
+pub const MAX_SQL_BYTES: usize = 65_536;
+pub const MAX_VALUE_BYTES: usize = 1_048_576;
+pub const MAX_PARAMETERS: usize = 128;
+pub const MAX_BIND_BYTES: usize = 4_194_304;
+pub const MAX_COLUMNS: usize = 64;
+pub const MAX_ROWS: usize = 4096;
+pub const MAX_RESULT_CHARGE: usize = 4_194_304;
+pub const MAX_BUSY_MS: u32 = 5000;
+pub const MAX_PATH_BYTES: usize = 4095;
+
+/// The error has no SQL, paths, parameters or SQLite error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidInput, Limit, Busy, Constraint, Database, Closed,
+    TransactionState, Interrupted, Memory, InvalidData,
+}
+fn error(code: i32) -> Error {
+    match code {
+        -1 => Error::InvalidInput,
+        -2 => Error::Limit,
+        -3 => Error::Busy,
+        -4 => Error::Constraint,
+        -6 => Error::Closed,
+        -7 => Error::TransactionState,
+        -8 => Error::Interrupted,
+        -9 => Error::Memory,
+        -10 => Error::InvalidData,
+        _ => Error::Database,
+    }
+}
+fn checked(code: i32) -> Result<(), Error> {
+    if code == 0 { Ok(()) } else { Err(error(code)) }
+}
+
+/// SQLite's five storage classes; Text is UTF-8. Non-finite real parameters
+/// are rejected by the shim instead of silently turning NaN into NULL.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+/// A single owned connection. No raw handle, clone, or statement escapes.
+/// The synchronous API borrows the connection mutably for each operation.
+pub struct Connection { handle: u64 }
+
+impl Connection {
+    /// Explicit private in-memory database.
+    pub fn memory(busy_ms: u32) -> Result<Self, Error> {
+        Self::open("", true, busy_ms)
+    }
+
+    /// The caller chooses and trusts the path and its containing directory.
+    /// No URI interpretation or final-component symlink opening.
+    pub fn file(path: &str, busy_ms: u32) -> Result<Self, Error> {
+        Self::open(path, false, busy_ms)
+    }
+
+    fn open(path: &str, memory: bool, busy_ms: u32) -> Result<Self, Error> {
+        if busy_ms > MAX_BUSY_MS || path.len() > MAX_PATH_BYTES ||
+           (!memory && (path.is_empty() || path == ":memory:" || path.starts_with("file:"))) ||
+           path.as_bytes().contains(&0) {
+            return Err(Error::InvalidInput);
+        }
+        let mut code = -5;
+        let handle = ffi::fang_sqlite_open(path.as_bytes(), memory, busy_ms, &mut code);
+        if handle == 0 { return Err(error(code)); }
+        if code != 0 {
+            ffi::fang_sqlite_close(handle);
+            return Err(error(code));
+        }
+        Ok(Self { handle })
+    }
+
+    fn prepare(&mut self, sql: &str, values: &[Value], query: bool, in_tx: bool) -> Result<Statement<'_>, Error> {
+        if sql.is_empty() || sql.as_bytes().contains(&0) { return Err(Error::InvalidInput); }
+        if sql.len() > MAX_SQL_BYTES || values.len() > MAX_PARAMETERS { return Err(Error::Limit); }
+        // Validate parameter payload bounds before any foreign operation.
+        let mut bind_bytes: usize = 0;
+        for value in values {
+            let size = match value {
+                Value::Text(text) => text.len(),
+                Value::Blob(data) => data.len(),
+                _ => 0,
+            };
+            if size > MAX_VALUE_BYTES { return Err(Error::Limit); }
+            bind_bytes = bind_bytes.checked_add(size).ok_or(Error::Limit)?;
+            if bind_bytes > MAX_BIND_BYTES { return Err(Error::Limit); }
+        }
+        checked(ffi::fang_sqlite_prepare(self.handle, sql.as_bytes(), values.len(), query, in_tx))?;
+        let statement = Statement { connection: self };
+        let mut index: usize = 0;
+        for value in values {
+            index += 1;
+            statement.bind(index, value)?;
+        }
+        Ok(statement)
+    }
+
+    /// Execute exactly one trusted SQL statement with no result columns.
+    /// Only anonymous '?' placeholders are accepted, each bound exactly once.
+    pub fn execute(&mut self, sql: &str, values: &[Value]) -> Result<(), Error> {
+        self.execute_inner(sql, values, false)
+    }
+
+    fn execute_inner(&mut self, sql: &str, values: &[Value], in_tx: bool) -> Result<(), Error> {
+        let statement = self.prepare(sql, values, false, in_tx)?;
+        let code = ffi::fang_sqlite_step(statement.connection.handle);
+        if code == 2 { Ok(()) } else if code == 1 { Err(Error::InvalidData) } else { Err(error(code)) }
+    }
+
+    /// Read one read-only statement into a bounded owned result. Row and cell
+    /// overhead plus payload bytes are charged before allocation. No partial
+    /// result is returned on an error, including invalid UTF-8 or a limit.
+    pub fn query(&mut self, sql: &str, values: &[Value]) -> Result<Vec<Vec<Value>>, Error> {
+        self.query_inner(sql, values, false)
+    }
+
+    fn query_inner(&mut self, sql: &str, values: &[Value], in_tx: bool) -> Result<Vec<Vec<Value>>, Error> {
+        let statement = self.prepare(sql, values, true, in_tx)?;
+        statement.collect()
+    }
+
+    /// Acquire a write reservation with BEGIN IMMEDIATE. Explicit COMMIT is
+    /// required; a dropped guard rolls back, including failed commits.
+    pub fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        checked(ffi::fang_sqlite_tx(self.handle, 0))?;
+        Ok(Transaction { connection: self, active: true })
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) { ffi::fang_sqlite_close(self.handle); }
+}
+
+struct Statement<'a> { connection: &'a mut Connection }
+impl Statement<'_> {
+    fn bind(&self, index: usize, v: &Value) -> Result<(), Error> {
+        let h = self.connection.handle;
+        let code = match v {
+            Value::Null => ffi::fang_sqlite_bind(h, index, 0, 0, 0.0, &[]),
+            Value::Integer(n) => ffi::fang_sqlite_bind(h, index, 1, *n, 0.0, &[]),
+            Value::Real(n) => ffi::fang_sqlite_bind(h, index, 2, 0, *n, &[]),
+            Value::Text(s) => ffi::fang_sqlite_bind(h, index, 3, 0, 0.0, s.as_bytes()),
+            Value::Blob(b) => ffi::fang_sqlite_bind(h, index, 4, 0, 0.0, b.as_slice()),
+        };
+        checked(code)
+    }
+    fn collect(&self) -> Result<Vec<Vec<Value>>, Error> {
+        let h = self.connection.handle;
+        let raw_columns = ffi::fang_sqlite_columns(h);
+        if raw_columns < 0 { return Err(error(raw_columns)); }
+        let columns = raw_columns as usize;
+        if columns == 0 || columns > MAX_COLUMNS { return Err(Error::InvalidData); }
+        let mut rows = Vec::new();
+        let mut charge: usize = 0;
+        loop {
+            let code = ffi::fang_sqlite_step(h);
+            if code == 2 { return Ok(rows); }
+            if code != 1 { return Err(error(code)); }
+            if rows.len() >= MAX_ROWS { return Err(Error::Limit); }
+            charge = charge.checked_add(32 + columns * 48).ok_or(Error::Limit)?;
+            if charge > MAX_RESULT_CHARGE { return Err(Error::Limit); }
+            let mut row = Vec::with_capacity(columns);
+            for i in 0..columns {
+                let mut kind = -1;
+                let mut integer = 0i64;
+                let mut real = 0.0f64;
+                let n = ffi::fang_sqlite_cell(h, i, &mut kind, &mut integer, &mut real);
+                if n < 0 { return Err(error(n)); }
+                let length = n as usize;
+                if length > MAX_VALUE_BYTES { return Err(Error::Limit); }
+                charge = charge.checked_add(length).ok_or(Error::Limit)?;
+                if charge > MAX_RESULT_CHARGE { return Err(Error::Limit); }
+                let value = match kind {
+                    0 if length == 0 => Value::Null,
+                    1 if length == 0 => Value::Integer(integer),
+                    2 if length == 0 => Value::Real(real),
+                    3 | 4 => {
+                        let mut bytes = vec![0u8; length];
+                        checked(ffi::fang_sqlite_copy(h, i, &mut bytes))?;
+                        if kind == 3 {
+                            Value::Text(String::from_utf8(bytes).map_err(|_| Error::InvalidData)?)
+                        } else { Value::Blob(bytes) }
+                    }
+                    _ => return Err(Error::InvalidData),
+                };
+                row.push(value);
+            }
+            rows.push(row);
+        }
+    }
+}
+impl Drop for Statement<'_> {
+    fn drop(&mut self) { ffi::fang_sqlite_finish(self.connection.handle); }
+}
+
+/// An exclusive borrowed transaction. No nested/raw transaction commands.
+pub struct Transaction<'a> { connection: &'a mut Connection, active: bool }
+impl Transaction<'_> {
+    pub fn execute(&mut self, sql: &str, values: &[Value]) -> Result<(), Error> {
+        self.connection.execute_inner(sql, values, true)
+    }
+    pub fn query(&mut self, sql: &str, values: &[Value]) -> Result<Vec<Vec<Value>>, Error> {
+        self.connection.query_inner(sql, values, true)
+    }
+    pub fn commit(mut self) -> Result<(), Error> {
+        checked(ffi::fang_sqlite_tx(self.connection.handle, 1))?;
+        self.active = false;
+        Ok(())
+    }
+    pub fn rollback(mut self) -> Result<(), Error> {
+        checked(ffi::fang_sqlite_tx(self.connection.handle, 2))?;
+        self.active = false;
+        Ok(())
+    }
+}
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if self.active { let _ = ffi::fang_sqlite_tx(self.connection.handle, 2); }
+    }
+}
