@@ -129,6 +129,7 @@ impl Budget {
         ensures {
             elim result [
                 Ok children ↦ (count ≤ self.now.nodes) × (count ≤ types.resp-MAX_ARRAY_ITEMS)
+                    × (specs.collected children ≡ [])
                     × elim children [
                         types.framing-Array.Complete values ↦ (count ≡ 0) × (values ≡ [])
                       | types.framing-Array.More pending ↦ (pending.total ≡ count) × (pending.values ≡ [])
@@ -211,6 +212,12 @@ pub(crate) enum Array {
 impl Pending {
     #[total]
     pub(crate) fn push(self, child: Reply) -> Array
+        ensures {
+            specs.forest_nodes (specs.collected result) ≡ specs.forest_nodes self.values + specs.nodes child
+        }
+        ensures {
+            specs.forest_height (specs.collected result) ≡ max (specs.forest_height self.values) (specs.height child)
+        }
         ensures {
             elim result [
                 types.framing-Array.Complete values ↦ (length values ≡ self.total)

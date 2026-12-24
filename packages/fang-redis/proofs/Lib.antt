@@ -1,13 +1,20 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as slots-default_tactic
-
+from Prim.Native.Nat use max
 from RattleGenerated.Prelude use List, Some, length, take, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌∷◌, []
 from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
 from Rattle.core.specs.Lemmas.Auto use auto
-from native.List use get_elem?, take_of_length-le
+from Rattle.fang_redis.types use resp-Reply
+from Rattle.fang_redis.specs use forest_height, forest_nodes, height, nodes
+from native.List use get_elem?, take-append-drop, take_of_length-le
 from std.Path use sym, ◌∙◌
+pub from Rattle.core.specs.Lemmas.Auto use auto as slots-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as decimal-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as decimal-length-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as framing-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as command-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as resp-default_tactic
 
 pub popped : {A : Type 0} (xs : List A) (x : A)
     → get_elem? xs (length xs - 1) ≡ Some x
@@ -18,10 +25,16 @@ popped xs x hit =
 
 pub ruleset slots-impl-Slots-T-acquire-default_tactic = (auto, popped)
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as decimal-default_tactic
-pub from Rattle.core.specs.Lemmas.Auto use with_lists as decimal-length-default_tactic
-pub from Rattle.core.specs.Lemmas.Auto use auto as framing-default_tactic
-from native.List use take-append-drop
-
 pub ruleset framing-take-default_tactic = (auto, take-append-drop)
-pub from Rattle.core.specs.Lemmas.Auto use auto as command-default_tactic
+
+pub nodes_push : (xs : List resp-Reply) (x : resp-Reply)
+    → forest_nodes (xs ++ [ x ]) ≡ forest_nodes xs + nodes x
+nodes_push [] x = omega
+nodes_push (_ ∷ xs) x = omega (nodes_push xs x)
+
+pub height_push : (xs : List resp-Reply) (x : resp-Reply)
+    → forest_height (xs ++ [ x ]) ≡ max (forest_height xs) (height x)
+height_push [] x = omega
+height_push (_ ∷ xs) x = omega (height_push xs x)
+
+pub ruleset framing-impl-Pending-push-default_tactic = (auto, nodes_push, height_push)

@@ -58,22 +58,50 @@ struct Decoder<'a, S: Source> {
 }
 
 impl<S: Source> Decoder<'_, S> {
-    fn read(&mut self, out: &mut [u8]) -> Result<(), Error> {
+    fn read(&mut self, out: &mut [u8]) -> Result<(), Error>
+        ensures {
+            elim result [
+                Ok _ ↦ (self.new.budget.nodes ≡ self.old.budget.nodes)
+                    × (self.new.budget.limit ≡ self.old.budget.limit)
+                    × (self.new.budget.left + length out.old ≡ self.old.budget.left)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
         // A source failure terminates this decoder. The returned byte
         // count is meaningful only after a complete successful read.
         self.budget.charge(out.len())?;
         self.source.take(out)
     }
 
-    fn byte(&mut self) -> Result<u8, Error> {
+    fn byte(&mut self) -> Result<u8, Error>
+        ensures {
+            elim result [
+                Ok _ ↦ (self.new.budget.nodes ≡ self.old.budget.nodes)
+                    × (self.new.budget.limit ≡ self.old.budget.limit)
+                    × (self.new.budget.left + 1 ≡ self.old.budget.left)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
         let mut b = [0];
         self.read(&mut b)?;
         Ok(b[0])
     }
 
-    fn line(&mut self) -> Result<Vec<u8>, Error> {
+    fn line(&mut self) -> Result<Vec<u8>, Error>
+        ensures {
+            elim result [
+                Ok bytes ↦ (self.new.budget.nodes ≡ self.old.budget.nodes)
+                    × (self.new.budget.limit ≡ self.old.budget.limit)
+                    × (self.new.budget.left + length bytes + 2 ≡ self.old.budget.left)
+                    × (length bytes ≤ types.resp-MAX_LINE_BYTES)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
         let mut line = Vec::new();
-        loop {
+        'scan: loop {
             let b = self.byte()?;
             if framing::line_byte(&mut line, b)? {
                 framing::crlf(b, self.byte()?)?;
@@ -82,7 +110,19 @@ impl<S: Source> Decoder<'_, S> {
         }
     }
 
-    fn value(&mut self, depth: usize) -> Result<Reply, Error> {
+    // Even an empty line consumes a marker and CRLF. The bound applies
+    // to the entire subtree, including the headers of its arrays.
+    fn value(&mut self, depth: usize) -> Result<Reply, Error>
+        ensures {
+            elim result [
+                Ok reply ↦ (self.new.budget.nodes + specs.nodes reply ≡ self.old.budget.nodes)
+                    × (depth + specs.height reply ≤ types.resp-MAX_NESTING)
+                    × (self.new.budget.limit ≡ self.old.budget.limit)
+                    × (self.new.budget.left + 3 * specs.nodes reply ≤ self.old.budget.left)
+              | Err _ ↦ ⊤
+            ]
+        }
+    {
         self.budget.node(depth)?;
         match framing::kind(self.byte()?)? {
             Kind::Simple => Ok(Reply::Simple(self.line()?)),
@@ -112,7 +152,7 @@ impl<S: Source> Decoder<'_, S> {
                     None => return Ok(Reply::Array(None)),
                 };
                 let mut children = self.budget.children(count)?;
-                loop {
+                'items: loop {
                     children = match children {
                         Array::Complete(values) => return Ok(Reply::Array(Some(values))),
                         Array::More(pending) => pending.push(self.value(next)?),
@@ -123,18 +163,45 @@ impl<S: Source> Decoder<'_, S> {
     }
 }
 
-pub(crate) fn read_reply<S: Source>(source: &mut S) -> Result<Reply, Error> {
+pub(crate) fn read_reply<S: Source>(source: &mut S) -> Result<Reply, Error>
+    ensures {
+        elim result [
+            Ok reply ↦ (specs.nodes reply ≤ types.resp-MAX_ARRAY_ITEMS)
+                × (specs.height reply ≤ types.resp-MAX_NESTING)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
     Ok(read_reply_bounded(source, MAX_FRAME_BYTES)?.0)
 }
 
-pub(crate) fn read_reply_bounded<S: Source>(source: &mut S, limit: usize) -> Result<(Reply, usize), Error> {
+pub(crate) fn read_reply_bounded<S: Source>(source: &mut S, limit: usize) -> Result<(Reply, usize), Error>
+    ensures {
+        elim result [
+            Ok pair ↦ (specs.nodes pair.0 ≤ types.resp-MAX_ARRAY_ITEMS)
+                × (specs.height pair.0 ≤ types.resp-MAX_NESTING)
+                × (3 * specs.nodes pair.0 ≤ pair.1)
+                × (pair.1 ≤ limit) × (pair.1 ≤ types.resp-MAX_FRAME_BYTES)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
     let mut decoder = Decoder { source, budget: Budget::new(limit) };
     let value = decoder.value(0)?;
     Ok((value, decoder.budget.used()))
 }
 
 /// Decode exactly one bounded frame. A trailing byte is a protocol error.
-pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
+pub fn decode(frame: &[u8]) -> Result<Reply, Error>
+    ensures {
+        elim result [
+            Ok reply ↦ (specs.nodes reply ≤ types.resp-MAX_ARRAY_ITEMS)
+                × (specs.height reply ≤ types.resp-MAX_NESTING)
+                × (length frame.now ≤ types.resp-MAX_FRAME_BYTES)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
     if frame.len() > MAX_FRAME_BYTES {
         return Err(Error::Limit);
     }
