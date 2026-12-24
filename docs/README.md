@@ -37,6 +37,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Outbound HTTP client](../packages/fang-http-client/README.md) | Native bounded HTTP/1.1 streams, per-origin pool and cooperative cancellation; separate HTTPS/HTTP/2 work remains open. |
 | [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts and bounded buffered/persistent HTTP/1 HTTPS; separate from core. |
 | [Crypto provider](../packages/fang-crypto/README.md) | Optional bounded HMAC-SHA-256 key ownership, verification and independent consumer; no JWT, asymmetric or post-quantum capability yet. |
+| [Opaque token primitives](../packages/fang-api-auth/README.md) | Optional fixed-profile CSPRNG issuance, canonical wire admission and keyed API-token digests; no store, session policy or authorization. |
 | [Password profile](../packages/fang-password/README.md) | Fixed Argon2id password hash/verify candidate, separate admission and provider boundaries; no general historical compatibility. |
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
 | [UUID values](../packages/fang-uuid/README.md) | Optional fixed 16-octet value, exact hyphenated ASCII parse/format, opt-in four-form compatibility and variant/version reporting with [hosted proof and fixture evidence](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260614/job/159160142115). |
