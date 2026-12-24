@@ -115,7 +115,7 @@ class TestObservations(unittest.TestCase):
 class TestHarness(unittest.TestCase):
     """Use the real sample and request paths, with subprocess and Linux counters replaced."""
 
-    def exercise(self, mode, measured, exit_code=0):
+    def exercise(self, mode, measured, exit_code=0, malformed=None):
         run = compare.run
         seen = []
         cpus = {"server": [0, 1], "client": [2, 3]}
@@ -127,6 +127,9 @@ class TestHarness(unittest.TestCase):
             self.assertEqual(env["GOMAXPROCS"], "2")
             seen.append(command[3:])
             phase = Path(stdout.name).stem
+            if phase == malformed:
+                json.dump(dict(latency_ns=[1, None], connections=1, elapsed_ns=100, errors=[]), stdout)
+                return Mock(returncode=0)
             if phase == "measurement":
                 json.dump(measured, stdout)
                 return Mock(returncode=exit_code)
@@ -153,6 +156,11 @@ class TestHarness(unittest.TestCase):
             self.assertEqual(popen.call_args.args[0], ["taskset", "-c", "0,1", binaries["base"]])
             server.stdin.close.assert_called_once()
             self.assertEqual(row["shutdown"], "clean")
+            if malformed:
+                self.assertEqual(len(seen), 1 if malformed == "readiness" else 2)
+                self.assertTrue((Path(tmp) / row["logs"] / f"{malformed}.json").is_file())
+                self.assertTrue(all(cmd[0] == binaries["client"] and "-open" not in cmd for cmd in seen))
+                return row
             self.assertEqual((Path(tmp) / row["logs"] / "measurement.json").read_text(), json.dumps(measured))
             self.assertEqual(len(seen), 3)
             for cmd in seen[:2]:
@@ -208,6 +216,13 @@ class TestHarness(unittest.TestCase):
             raw["latency_ns"][-1] = None
             row = self.exercise(mode, raw)
             self.assertEqual(row["status"], "failed")
+            self.assertIn("latency", row["reason"])
+
+    def test_malformed_preparation_never_starts_measurement(self):
+        for phase in ("readiness", "warmup"):
+            row = self.exercise(MODES[1], None, malformed=phase)
+            self.assertEqual(row["status"], "failed")
+            self.assertIsNone(row["measurement"])
             self.assertIn("latency", row["reason"])
 
     def test_summary_keeps_both_clocks(self):

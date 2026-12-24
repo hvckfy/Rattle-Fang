@@ -516,7 +516,7 @@ def check_open_phase_result(raw, mode):
 
 
 def request_phase(client, port, workload, clients, per_client, batch, logs, phase, env, pid=None, diagnostic=None,
-                  listener=None, cpus=None):
+                  listener=None, cpus=None, *, validate_control=False):
     stdout = logs / f"{phase}.json"
     command = [client, "-port", str(port), "-workload", workload, "-clients", str(clients),
                "-requests", str(per_client), "-batch", str(batch)]
@@ -550,7 +550,9 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         switches_after, client_cpu_after = context_switches(pid), children_cpu_seconds()
         tcp_after = listener["tcp_after"] if listener is not None else tcp_snapshot()
     raw = json.loads(stdout.read_text())
-    if diagnostic and "open_phase" in diagnostic:
+    if validate_control:
+        check_open_phase_result(raw, None)
+    elif diagnostic and "open_phase" in diagnostic:
         check_open_phase_result(raw, diagnostic["open_phase"])
     times = sorted(raw["latency_ns"])
     expected = clients * per_client
@@ -675,6 +677,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     report[phase], _ = request_phase(
                         binaries["client"], port, workload, 1 if phase == "readiness" else clients,
                         count, 1 if phase == "readiness" else batch, logs, phase, env, cpus=client_cpus,
+                        validate_control=diagnostic is not None and "open_phase" in diagnostic,
                     )
                     if report[phase]["status"] != "passed":
                         raise RuntimeError(f"{phase} workload failed")
