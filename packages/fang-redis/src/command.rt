@@ -80,3 +80,21 @@ pub(crate) fn append_command(out: &mut Vec<u8>, fields: &[&[u8]]) -> Result<(), 
     }
     Ok(())
 }
+
+/// Encode one command as a bulk-string array without textual interpolation.
+/// The client restricts its public execution API to commands with one RESP2 reply.
+#[total]
+pub fn encode_command(args: &[&[u8]]) -> Result<Vec<u8>, Error>
+    ensures {
+        elim result [
+            Ok bytes ↦ (specs.valid_command types.resp-MAX_COMMAND_ARGS args.now ≡ true)
+                × (bytes ≡ specs.command [] args.now) × (length bytes ≤ types.resp-MAX_FRAME_BYTES)
+          | Err reason ↦ reason ≡ cond (specs.valid_command types.resp-MAX_COMMAND_ARGS args.now)
+                types.resp-Error.Limit types.resp-Error.InvalidInput
+        ]
+    }
+{
+    let mut out = Vec::new();
+    append_command(&mut out, args)?;
+    Ok(out)
+}

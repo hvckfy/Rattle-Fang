@@ -19,6 +19,7 @@ CASES = [
     ("framing", "impl-Budget-used", "self.limit - self.left", "self.limit"),
     ("framing", "impl-Budget-charge", "self.left -= count;", "self.left -= 0;"),
     ("framing", "impl-Budget-node", "self.nodes -= 1;", "self.nodes -= 0;"),
+    ("framing", "impl-Budget-allocate", "vec![0; count]", "vec![0; 0]"),
     ("framing", "impl-Budget-bulk", "self.left - count < 2", "self.left - count < 1"),
     ("framing", "impl-Budget-children", "count > self.nodes", "count > MAX_ARRAY_ITEMS"),
     ("framing", "descend", "depth >= MAX_NESTING", "depth > MAX_NESTING"),
@@ -38,6 +39,7 @@ CASES = [
     ("command", "bulk", "header(out, b'$', bytes.len())?;", "header(out, b'$', 0)?;"),
     ("command", "valid", "fields.len() > MAX_COMMAND_ARGS", "fields.len() >= MAX_COMMAND_ARGS"),
     ("command", "append_command", "header(out, b'*', fields.len())?;", "header(out, b'*', 0)?;"),
+    ("command", "encode_command", "Ok(out)", "Ok(Vec::new())"),
 ]
 
 

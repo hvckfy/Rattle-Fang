@@ -97,13 +97,22 @@ impl Budget {
         Ok(())
     }
 
+    #[total]
+    fn allocate(&self, count: usize) -> Vec<u8>
+        requires { (count ≤ types.resp-MAX_VALUE_BYTES) × (count + 2 ≤ self.now.left) }
+        ensures { length result ≡ count }
+    {
+        vec![0; count]
+    }
+
     // Admission covers the declared allocation and the two trailing
     // bytes. Only Source::take can establish that those bytes arrived.
     #[total]
-    pub(crate) fn bulk(&self, count: usize) -> Result<(), Error>
+    pub(crate) fn bulk(&self, count: usize) -> Result<Vec<u8>, Error>
         ensures {
             elim result [
-                Ok _ ↦ (count ≤ types.resp-MAX_VALUE_BYTES) × (count + 2 ≤ self.now.left)
+                Ok bytes ↦ (length bytes ≡ count) × (count ≤ types.resp-MAX_VALUE_BYTES)
+                    × (count + 2 ≤ self.now.left)
               | Err reason ↦ ((types.resp-MAX_VALUE_BYTES < count) ⊎ (self.now.left < count + 2))
                     × (reason ≡ types.resp-Error.Limit)
             ]
@@ -112,7 +121,7 @@ impl Budget {
         if count > MAX_VALUE_BYTES || count > self.left || self.left - count < 2 {
             return Err(Error::Limit);
         }
-        Ok(())
+        Ok(self.allocate(count))
     }
 
     #[total]

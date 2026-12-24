@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
 pub(crate) use crate::command::append_command;
+pub use crate::command::encode_command;
 use crate::decimal::{integer, length};
 use crate::framing::{self, Array, Budget, Kind};
 
@@ -96,8 +97,7 @@ impl<S: Source> Decoder<'_, S> {
                     Some(count) => count,
                     None => return Ok(Reply::Bulk(None)),
                 };
-                self.budget.bulk(count)?;
-                let mut value = vec![0; count];
+                let mut value = self.budget.bulk(count)?;
                 self.read(value.as_mut_slice())?;
                 let mut end = [0; 2];
                 self.read(&mut end)?;
@@ -142,14 +142,6 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
     let value = read_reply(&mut source)?;
     framing::exact(source.bytes)?;
     Ok(value)
-}
-
-/// Encode one command as a bulk-string array without textual interpolation.
-/// The client restricts its public execution API to commands with one RESP2 reply.
-pub fn encode_command(args: &[&[u8]]) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    append_command(&mut out, args)?;
-    Ok(out)
 }
 
 #[test]
