@@ -1,8 +1,15 @@
+pub mod Chunks
+pub mod Edges
+pub mod LineBytes
+
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
 from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use ltb
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
+pub use Rattle.fang.specs.Chunks as chunks
+pub use Rattle.fang.specs.Edges as edges
+pub use Rattle.fang.specs.LineBytes as line_bytes
 
 abbrev pub all_digits : List ℕ → Bool
 all_digits [] = true

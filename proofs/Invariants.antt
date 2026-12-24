@@ -2,8 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌
-from Rattle.fang.crate.given use content_length-decode-given
+from Rattle.fang.crate.given use content_length-decode-given, protocol-chunks-read_line-given
 from Rattle.fang.specs use capped_decimal
+from Rattle.fang.specs.Chunks use line, read
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from std.Path use ◌≡◌
 
@@ -13,4 +14,11 @@ content_length-decode = record {
   loop-byte = λ now.
       capped_decimal (MAX_STREAM_LIMIT + 1) now.size now.byte-iterator
       ≡ capped_decimal (MAX_STREAM_LIMIT + 1) 0 now.field.now;
+}
+
+-- Reading the rest of the line from the current place gives what reading the whole line does.
+abbrev pub protocol-chunks-read_line {𝓁} : protocol-chunks-read_line-given {𝓁, _}
+protocol-chunks-read_line = record {
+  loop-byte = λ now.
+      read now.left now.place now.size now.byte-iterator ≡ line now.left now.line.now;
 }
