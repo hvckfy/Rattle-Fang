@@ -1,5 +1,9 @@
 #![dialect(Rust)]
 
+pub(crate) use crate::command::append_command;
+use crate::decimal::{integer, length};
+use crate::framing::{self, Array, Budget, Kind};
+
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 pub const MAX_LINE_BYTES: usize = 1024;
 pub const MAX_VALUE_BYTES: usize = 1_000_000;
@@ -39,35 +43,25 @@ pub(crate) trait Source {
 
 struct SliceSource<'a> {
     bytes: &'a [u8],
-    offset: usize,
 }
 
 impl Source for SliceSource<'_> {
     fn take(&mut self, out: &mut [u8]) -> Result<(), Error> {
-        if out.len() > self.bytes.len() - self.offset {
-            return Err(Error::Protocol);
-        }
-        let end = self.offset + out.len();
-        out.copy_from_slice(&self.bytes[self.offset..end]);
-        self.offset = end;
-        Ok(())
+        framing::take(&mut self.bytes, out)
     }
 }
 
 struct Decoder<'a, S: Source> {
     source: &'a mut S,
-    bytes: usize,
-    items: usize,
+    budget: Budget,
 }
 
 impl<S: Source> Decoder<'_, S> {
     fn read(&mut self, out: &mut [u8]) -> Result<(), Error> {
-        if out.len() > self.bytes {
-            return Err(Error::Limit);
-        }
-        self.source.take(out)?;
-        self.bytes -= out.len();
-        Ok(())
+        // A source failure terminates this decoder. The returned byte
+        // count is meaningful only after a complete successful read.
+        self.budget.charge(out.len())?;
+        self.source.take(out)
     }
 
     fn byte(&mut self) -> Result<u8, Error> {
@@ -80,74 +74,51 @@ impl<S: Source> Decoder<'_, S> {
         let mut line = Vec::new();
         loop {
             let b = self.byte()?;
-            if b == b'\r' {
-                if self.byte()? != b'\n' {
-                    return Err(Error::Protocol);
-                }
+            if framing::line_byte(&mut line, b)? {
+                framing::crlf(b, self.byte()?)?;
                 return Ok(line);
             }
-            if b == b'\n' {
-                return Err(Error::Protocol);
-            }
-            if line.len() == MAX_LINE_BYTES {
-                return Err(Error::Limit);
-            }
-            line.push(b);
         }
     }
 
     fn value(&mut self, depth: usize) -> Result<Reply, Error> {
-        if depth > MAX_NESTING || self.items == 0 {
-            return Err(Error::Limit);
-        }
-        self.items -= 1;
-        let kind = self.byte()?;
-        match kind {
-            b'+' => Ok(Reply::Simple(self.line()?)),
-            b'-' => {
+        self.budget.node(depth)?;
+        match framing::kind(self.byte()?)? {
+            Kind::Simple => Ok(Reply::Simple(self.line()?)),
+            Kind::ServerError => {
                 self.line()?;
                 Ok(Reply::ServerError)
             }
-            b':' => Ok(Reply::Integer(integer(&self.line()?)?)),
-            b'$' => {
+            Kind::Integer => Ok(Reply::Integer(integer(&self.line()?)?)),
+            Kind::Bulk => {
                 let line = self.line()?;
                 let count = match length(&line, MAX_VALUE_BYTES)? {
                     Some(count) => count,
                     None => return Ok(Reply::Bulk(None)),
                 };
-                if count > self.bytes || self.bytes - count < 2 {
-                    return Err(Error::Limit);
-                }
+                self.budget.bulk(count)?;
                 let mut value = vec![0; count];
                 self.read(value.as_mut_slice())?;
                 let mut end = [0; 2];
                 self.read(&mut end)?;
-                if end != *b"\r\n" {
-                    return Err(Error::Protocol);
-                }
+                framing::crlf(end[0], end[1])?;
                 Ok(Reply::Bulk(Some(value)))
             }
-            b'*' => {
-                // depth counts enclosing arrays. A scalar may follow sixteen
-                // array nodes, but another array (even empty/null) may not.
-                if depth >= MAX_NESTING {
-                    return Err(Error::Limit);
-                }
+            Kind::Array => {
+                let next = framing::descend(depth)?;
                 let line = self.line()?;
                 let count = match length(&line, MAX_ARRAY_ITEMS)? {
                     Some(count) => count,
                     None => return Ok(Reply::Array(None)),
                 };
-                if count > self.items {
-                    return Err(Error::Limit);
+                let mut children = self.budget.children(count)?;
+                loop {
+                    children = match children {
+                        Array::Complete(values) => return Ok(Reply::Array(Some(values))),
+                        Array::More(pending) => pending.push(self.value(next)?),
+                    };
                 }
-                let mut values = Vec::new();
-                for _ in 0..count {
-                    values.push(self.value(depth + 1)?);
-                }
-                Ok(Reply::Array(Some(values)))
             }
-            _ => Err(Error::Protocol),
         }
     }
 }
@@ -157,10 +128,9 @@ pub(crate) fn read_reply<S: Source>(source: &mut S) -> Result<Reply, Error> {
 }
 
 pub(crate) fn read_reply_bounded<S: Source>(source: &mut S, limit: usize) -> Result<(Reply, usize), Error> {
-    let limit = limit.min(MAX_FRAME_BYTES);
-    let mut decoder = Decoder { source, bytes: limit, items: MAX_ARRAY_ITEMS };
+    let mut decoder = Decoder { source, budget: Budget::new(limit) };
     let value = decoder.value(0)?;
-    Ok((value, limit - decoder.bytes))
+    Ok((value, decoder.budget.used()))
 }
 
 /// Decode exactly one bounded frame. A trailing byte is a protocol error.
@@ -168,87 +138,10 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error> {
     if frame.len() > MAX_FRAME_BYTES {
         return Err(Error::Limit);
     }
-    let mut source = SliceSource { bytes: frame, offset: 0 };
+    let mut source = SliceSource { bytes: frame };
     let value = read_reply(&mut source)?;
-    if source.offset != frame.len() {
-        return Err(Error::Protocol);
-    }
+    framing::exact(source.bytes)?;
     Ok(value)
-}
-
-fn integer(bytes: &[u8]) -> Result<i64, Error> {
-    if bytes.is_empty() {
-        return Err(Error::Protocol);
-    }
-    let negative = bytes[0] == b'-';
-    let start = if negative || bytes[0] == b'+' { 1 } else { 0 };
-    if start == bytes.len() {
-        return Err(Error::Protocol);
-    }
-    let mut number: i64 = 0;
-    for &b in &bytes[start..] {
-        if b < b'0' || b > b'9' {
-            return Err(Error::Protocol);
-        }
-        let digit = (b - b'0') as i64;
-        number = number.checked_mul(10).ok_or(Error::Protocol)?;
-        number = if negative {
-            number.checked_sub(digit).ok_or(Error::Protocol)?
-        } else {
-            number.checked_add(digit).ok_or(Error::Protocol)?
-        };
-    }
-    Ok(number)
-}
-
-fn length(bytes: &[u8], max: usize) -> Result<Option<usize>, Error> {
-    if bytes == b"-1" {
-        return Ok(None);
-    }
-    if bytes.is_empty() {
-        return Err(Error::Protocol);
-    }
-    let mut value = 0usize;
-    for &b in bytes {
-        if b < b'0' || b > b'9' {
-            return Err(Error::Protocol);
-        }
-        let digit = (b - b'0') as usize;
-        value = value.checked_mul(10).ok_or(Error::Limit)?;
-        value = value.checked_add(digit).ok_or(Error::Limit)?;
-        if value > max {
-            return Err(Error::Limit);
-        }
-    }
-    Ok(Some(value))
-}
-
-fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
-    if bytes.len() > MAX_FRAME_BYTES - out.len() {
-        return Err(Error::Limit);
-    }
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
-pub(crate) fn append_command(out: &mut Vec<u8>, args: &[&[u8]]) -> Result<(), Error> {
-    if args.is_empty() || args.len() > MAX_COMMAND_ARGS || args[0].is_empty() {
-        return Err(Error::InvalidInput);
-    }
-    append(out, b"*")?;
-    append(out, args.len().to_string().as_bytes())?;
-    append(out, b"\r\n")?;
-    for &arg in args {
-        if arg.len() > MAX_VALUE_BYTES {
-            return Err(Error::Limit);
-        }
-        append(out, b"$")?;
-        append(out, arg.len().to_string().as_bytes())?;
-        append(out, b"\r\n")?;
-        append(out, arg)?;
-        append(out, b"\r\n")?;
-    }
-    Ok(())
 }
 
 /// Encode one command as a bulk-string array without textual interpolation.
@@ -352,4 +245,219 @@ fn limits_and_binary_command() {
     assert!(matches!(encode_command(&[]), Err(Error::InvalidInput)));
     let too_large = vec![0; MAX_VALUE_BYTES + 1];
     assert!(matches!(encode_command(&[b"SET", &too_large]), Err(Error::Limit)));
+}
+
+#[test]
+fn signed_decimal_requires_digits_and_checks_both_limits() {
+    assert_eq!(integer(b"+000"), Ok(0));
+    assert_eq!(integer(b"-0"), Ok(0));
+    assert_eq!(integer(b"000123"), Ok(123));
+    assert_eq!(integer(b"-000123"), Ok(-123));
+    assert_eq!(integer(b"+9223372036854775807"), Ok(i64::MAX));
+    assert_eq!(integer(b"-9223372036854775807"), Ok(i64::MIN + 1));
+    assert_eq!(integer(b"-9223372036854775808"), Ok(i64::MIN));
+
+    let bad: &[&[u8]] = &[
+        b"", b"+", b"-", b"++1", b"-+1", b"+-1", b"--1", b"1-2",
+        b" 1", b"1 ", b"1\x00", b"1\r", b"/", b":", b"\xff",
+        b"9223372036854775808", b"+9223372036854775808", b"-9223372036854775809",
+        b"18446744073709551616", b"-18446744073709551616",
+    ];
+    for &text in bad {
+        assert_eq!(integer(text), Err(Error::Protocol));
+    }
+}
+
+#[test]
+fn decimal_lengths_distinguish_null_zero_and_the_first_error() {
+    assert_eq!(length(b"-1", 0), Ok(None));
+    assert_eq!(length(b"000", 0), Ok(Some(0)));
+    assert_eq!(length(b"1", 0), Err(Error::Limit));
+    assert_eq!(length(b"00010", 10), Ok(Some(10)));
+    assert_eq!(length(b"00011", 10), Err(Error::Limit));
+    assert_eq!(length(b"11x", 10), Err(Error::Limit));
+    assert_eq!(length(b"10x", 10), Err(Error::Protocol));
+    assert_eq!(length(b"1x1", 10), Err(Error::Protocol));
+    assert_eq!(length(b"18446744073709551616", usize::MAX), Err(Error::Limit));
+
+    let bad: &[&[u8]] = &[
+        b"", b"+", b"-", b"+0", b"+1", b"-0", b"-01", b"-2", b"-1x", b"-1\x00",
+        b" 1", b"1 ", b"1\n", b"1\xff", b"/", b":",
+    ];
+    for &text in bad {
+        assert_eq!(length(text, 10), Err(Error::Protocol));
+    }
+}
+
+#[test]
+fn full_decimal_lines_keep_the_last_digit() {
+    let mut minimum = vec![b'0'; MAX_LINE_BYTES - 19];
+    minimum[0] = b'-';
+    minimum.extend_from_slice(b"9223372036854775808");
+    assert_eq!(integer(&minimum), Ok(i64::MIN));
+    minimum[MAX_LINE_BYTES - 1] = b'9';
+    assert_eq!(integer(&minimum), Err(Error::Protocol));
+
+    let mut size = vec![b'0'; MAX_LINE_BYTES - 7];
+    size.extend_from_slice(b"1000000");
+    assert_eq!(length(&size, MAX_VALUE_BYTES), Ok(Some(1_000_000)));
+    size[MAX_LINE_BYTES - 1] = b'1';
+    assert_eq!(length(&size, MAX_VALUE_BYTES), Err(Error::Limit));
+    size[MAX_LINE_BYTES - 1] = b'x';
+    assert_eq!(length(&size, MAX_VALUE_BYTES), Err(Error::Protocol));
+}
+
+// A transport can deliver a prefix of the requested bytes before disconnecting.
+#[cfg(test)]
+struct ShortSource<'a> {
+    rest: &'a [u8],
+}
+
+#[cfg(test)]
+impl Source for ShortSource<'_> {
+    fn take(&mut self, out: &mut [u8]) -> Result<(), Error> {
+        let count = out.len().min(self.rest.len());
+        let (bytes, suffix) = self.rest.split_at(count);
+        out[..count].copy_from_slice(bytes);
+        self.rest = suffix;
+        if count < out.len() { return Err(Error::Disconnected); }
+        Ok(())
+    }
+}
+
+#[test]
+fn streamed_reply_leaves_the_next_frame_untouched() {
+    let wire = b"*3\r\n$5\r\n\x00\r\n*\xff\r\n*-1\r\n-ERR private\r\n$0\r\n\r\n+OK\r\n";
+    let suffix = b"$0\r\n\r\n+OK\r\n";
+    let mut source = ShortSource { rest: wire };
+    let (reply, used) = read_reply_bounded(&mut source, wire.len()).unwrap();
+    assert_eq!(used, wire.len() - suffix.len());
+    assert_eq!(source.rest, suffix);
+    let Reply::Array(Some(items)) = reply else { panic!("expected array"); };
+    assert_eq!(items.len(), 3);
+    assert!(matches!(&items[0], Reply::Bulk(Some(value)) if value.as_slice() == b"\x00\r\n*\xff"));
+    assert!(matches!(&items[1], Reply::Array(None)));
+    assert!(matches!(&items[2], Reply::ServerError));
+    assert!(matches!(read_reply_bounded(&mut source, 6), Ok((Reply::Bulk(Some(value)), 6)) if value.is_empty()));
+    assert_eq!(source.rest, b"+OK\r\n");
+    assert!(matches!(read_reply_bounded(&mut source, 5), Ok((Reply::Simple(value), 5)) if value.as_slice() == b"OK"));
+    assert!(source.rest.is_empty());
+    assert!(matches!(decode(wire), Err(Error::Protocol)));
+    assert!(decode(&wire[..used]).is_ok());
+}
+
+#[test]
+fn frame_budget_and_transport_truncation_are_distinct() {
+    let wire = b"*2\r\n$4\r\na\x00\r\n\r\n:7\r\n";
+    for cut in 0..wire.len() {
+        let mut source = ShortSource { rest: wire };
+        assert!(matches!(read_reply_bounded(&mut source, cut), Err(Error::Limit)));
+        assert!(wire.len() - source.rest.len() <= cut);
+        let mut source = ShortSource { rest: &wire[..cut] };
+        assert!(matches!(read_reply_bounded(&mut source, wire.len()), Err(Error::Disconnected)));
+        assert!(source.rest.is_empty());
+    }
+
+    // Four declared bytes plus CRLF need six more wire bytes after the header.
+    let mut source = ShortSource { rest: b"$4\r\nabc" };
+    assert!(matches!(read_reply_bounded(&mut source, 9), Err(Error::Limit)));
+    assert_eq!(source.rest, b"abc");
+    let mut source = ShortSource { rest: b"$4\r\nabc" };
+    assert!(matches!(read_reply_bounded(&mut source, 10), Err(Error::Disconnected)));
+    assert!(source.rest.is_empty());
+}
+
+#[test]
+fn nested_nodes_share_one_budget_per_reply() {
+    // Count the root, the inner array, each empty array and the final null array.
+    let mut frame = b"*2\r\n*1021\r\n".to_vec();
+    for _ in 0..1021 { frame.extend_from_slice(b"*0\r\n"); }
+    frame.extend_from_slice(b"*-1\r\n");
+    let mut pair = frame.as_slice().to_vec();
+    pair.extend_from_slice(&frame);
+    let mut source = ShortSource { rest: &pair };
+    for _ in 0..2 {
+        let (reply, used) = read_reply_bounded(&mut source, frame.len()).unwrap();
+        assert_eq!(used, frame.len());
+        let Reply::Array(Some(items)) = reply else { panic!("expected root array"); };
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0], Reply::Array(Some(children)) if children.len() == 1021));
+        assert!(matches!(&items[1], Reply::Array(None)));
+    }
+    assert!(source.rest.is_empty());
+    let mut over = b"*2\r\n*1022\r\n".to_vec();
+    for _ in 0..1022 { over.extend_from_slice(b"*0\r\n"); }
+    over.extend_from_slice(b"*-1\r\n");
+    assert!(matches!(decode(&over), Err(Error::Limit)));
+    assert!(matches!(decode(b"*1024\r\n"), Err(Error::Limit)));
+}
+
+#[test]
+fn line_limit_excludes_crlf_and_also_applies_to_redacted_errors() {
+    let body = vec![b'x'; 1024];
+    for kind in [b'+', b'-'] {
+        let mut frame = vec![kind];
+        frame.extend_from_slice(&body);
+        let mut over = frame.as_slice().to_vec();
+        over.extend_from_slice(b"x\r\n");
+        assert!(matches!(decode(&over), Err(Error::Limit)));
+        frame.extend_from_slice(b"\r\n");
+        if kind == b'+' {
+            assert!(matches!(decode(&frame), Ok(Reply::Simple(value)) if value == body));
+        } else {
+            assert!(matches!(decode(&frame), Ok(Reply::ServerError)));
+        }
+    }
+    assert!(matches!(decode(b"-ERR private\n"), Err(Error::Protocol)));
+    assert!(matches!(decode(b"-ERR private\rX"), Err(Error::Protocol)));
+}
+
+#[test]
+fn command_arguments_are_counted_bulk_strings() {
+    assert!(matches!(encode_command(&[b"", b"key"]), Err(Error::InvalidInput)));
+    let mut args: Vec<&[u8]> = Vec::new();
+    args.push(b"SET");
+    args.push(b"x\r\n*1\r\n$3\r\nGET\r\n\x00\xff");
+    let mut expected = b"*16\r\n$3\r\nSET\r\n$18\r\nx\r\n*1\r\n$3\r\nGET\r\n\x00\xff\r\n".to_vec();
+    for _ in 2..16 {
+        args.push(b"");
+        expected.extend_from_slice(b"$0\r\n\r\n");
+    }
+    assert_eq!(encode_command(&args).unwrap(), expected);
+    args.push(b"");
+    assert!(matches!(encode_command(&args), Err(Error::InvalidInput)));
+}
+
+#[test]
+fn command_and_reply_limits_include_all_wire_bytes() {
+    // The array, SET and both bulk headers and delimiters account for 35 bytes.
+    let value = vec![0xff; 1_000_000];
+    for size in [48_541, 48_542] {
+        let key = vec![0; size];
+        let args: &[&[u8]] = &[b"SET", &key, &value];
+        let mut frame = if size == 48_541 {
+            b"*3\r\n$3\r\nSET\r\n$48541\r\n".to_vec()
+        } else {
+            b"*3\r\n$3\r\nSET\r\n$48542\r\n".to_vec()
+        };
+        frame.extend_from_slice(&key);
+        frame.extend_from_slice(b"\r\n$1000000\r\n");
+        frame.extend_from_slice(&value);
+        frame.extend_from_slice(b"\r\n");
+        let mut source = ShortSource { rest: &frame };
+        if size == 48_541 {
+            assert_eq!(frame.len(), 1_048_576);
+            assert!(encode_command(args).unwrap().as_slice() == frame.as_slice());
+            assert!(decode(&frame).is_ok());
+            let (_, used) = read_reply_bounded(&mut source, usize::MAX).unwrap();
+            assert_eq!(used, 1_048_576);
+            assert!(source.rest.is_empty());
+        } else {
+            assert_eq!(frame.len(), 1_048_577);
+            assert!(matches!(encode_command(args), Err(Error::Limit)));
+            assert!(matches!(decode(&frame), Err(Error::Limit)));
+            assert!(matches!(read_reply_bounded(&mut source, usize::MAX), Err(Error::Limit)));
+            assert_eq!(source.rest.len(), 1_000_002);
+        }
+    }
 }

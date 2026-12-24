@@ -17,3 +17,11 @@ popped xs x hit =
     ∙ take_next xs (length xs - 1) hit
 
 pub ruleset slots-impl-Slots-T-acquire-default_tactic = (auto, popped)
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as decimal-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as decimal-length-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as framing-default_tactic
+from native.List use take-append-drop
+
+pub ruleset framing-take-default_tactic = (auto, take-append-drop)
+pub from Rattle.core.specs.Lemmas.Auto use auto as command-default_tactic

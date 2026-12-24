@@ -1,0 +1,59 @@
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
+use Rattle.fang_redis.types as types
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+
+-- Evaluate a decimal prefix in the naturals. Only the first failing byte
+-- determines the error, even if the remaining bytes contain other faults.
+abbrev pub decimal_fold : (limit value : ℕ) → List ℕ → Result ℕ types.resp-Error
+decimal_fold _ value [] = Ok value
+decimal_fold limit value (byte ∷ rest) =
+    let next = 10 * value + (byte - 48) in
+    cond (ltb byte 48) (Err types.resp-Error.Protocol)
+      (cond (ltb 57 byte) (Err types.resp-Error.Protocol)
+        (cond (ltb limit next) (Err types.resp-Error.Limit) (decimal_fold limit next rest)))
+
+abbrev pub decimal_digits : ℕ → List ℕ → Result ℕ types.resp-Error
+decimal_digits limit text =
+    cond (eqb (length text) 0) (Err types.resp-Error.Protocol) (decimal_fold limit 0 text)
+
+abbrev pub decimal_signed : Bool → List ℕ → Result ℤ types.resp-Error
+decimal_signed negative text =
+    let limit = cond negative (2 ^ 63) (2 ^ 63 - 1) in
+    elim (decimal_digits limit text) [
+        Ok n ↦ Ok (cond negative (pos 0 -ℤ pos n) (pos n))
+      | Err _ ↦ Err types.resp-Error.Protocol
+    ]
+
+abbrev pub decimal_integer : List ℕ → Result ℤ types.resp-Error
+decimal_integer [] = Err types.resp-Error.Protocol
+decimal_integer (first ∷ rest) =
+    cond (eqb first 45) (decimal_signed true rest)
+      (cond (eqb first 43) (decimal_signed false rest) (decimal_signed false (first ∷ rest)))
+
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from RattleOwnership.References use RefValue
+from std.List use ◌++◌
+
+-- Commands are RESP arrays of bulk strings. The payload is opaque.
+abbrev pub header : List ℕ → ℕ → ℕ → List ℕ
+header out marker count = ((out ++ [ marker ]) ++ of_natural count) ++ [ 13, 10 ]
+
+abbrev pub bulk : List ℕ → List ℕ → List ℕ
+bulk out bytes = (header out 36 (length bytes) ++ bytes) ++ [ 13, 10 ]
+
+abbrev pub arguments : List ℕ → List (RefValue (List ℕ)) → List ℕ
+arguments out [] = out
+arguments out (arg ∷ rest) = arguments (bulk out arg.now) rest
+
+abbrev pub command : List ℕ → List (RefValue (List ℕ)) → List ℕ
+command out fields = arguments (header out 42 (length fields)) fields
+
+abbrev pub valid_command : ℕ → List (RefValue (List ℕ)) → Bool
+valid_command _ [] = false
+valid_command limit (verb ∷ rest) =
+    cond (ltb limit (length (verb ∷ rest))) false (ltb 0 (length verb.now))

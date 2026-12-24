@@ -90,12 +90,26 @@ jobs:
         run: |
           if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
               packages/fang-redis/BUILD.bazel packages/fang-redis/src/{slots,pool}.rt \
-              packages/fang-redis/proofs \
+              packages/fang-redis/proofs packages/fang-redis/specs \
               packages/fang-redis/tests/check_pool_proofs.py .github/workflows/fang-redis.yml; then
             echo "No pool proof changes"
             exit 0
           fi
           python3 packages/fang-redis/tests/check_pool_proofs.py
+      - name: Check RESP2 proof rejection on codec changes or manual runs
+        if: matrix.backend == '' && github.event_name != 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
+              packages/fang-redis/{BUILD.bazel,MODULE.bazel*,.bazelversion} \
+              packages/fang-redis/src/{lib,resp,framing,decimal,command}.rt \
+              packages/fang-redis/{specs,proofs} packages/fang-redis/tests/check_resp_proofs.py \
+              .github/workflows/fang-redis.yml; then
+            echo "No RESP2 proof changes"
+            exit 0
+          fi
+          python3 -I packages/fang-redis/tests/check_resp_proofs.py
       - name: Build service integration executable
         if: matrix.backend != ''
         working-directory: packages/fang-redis

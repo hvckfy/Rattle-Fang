@@ -6,3 +6,28 @@ from native.List use length-map
 
 pub slots-Slots-is_parametric {𝓁} : slots-Slots-is_parametric-goal {𝓁}
 slots-Slots-is_parametric = grind length-map
+
+from Prim.Native.Nat use ◌≤◌
+from Rattle.fang_redis.crate.given use decimal-digits-given
+from Rattle.fang_redis.specs use decimal_digits, decimal_fold
+from std.Path use ◌≡◌
+
+abbrev pub decimal-digits {𝓁} : decimal-digits-given {𝓁, _}
+decimal-digits = record {
+  loop-byte = λ now. (now.value ≤ now.limit)
+      × (decimal_fold now.limit now.value now.byte-iterator ≡ decimal_digits now.limit now.text.now);
+}
+
+from Rattle.fang_redis.crate.given use command-append_command-given
+from Rattle.fang_redis.specs use arguments, command, valid_command
+from Rattle.fang_redis.types use resp-MAX_COMMAND_ARGS, resp-MAX_FRAME_BYTES
+from native.List use length
+from std.Bool use true
+
+abbrev pub command-append_command {𝓁} : command-append_command-given {𝓁, _}
+command-append_command = record {
+  loop-arg = λ now.
+      (length now.out.old ≤ resp-MAX_FRAME_BYTES)
+      × (valid_command resp-MAX_COMMAND_ARGS now.fields.now ≡ true)
+      × (arguments now.out.old now.arg-iterator ≡ command now.args.out.old now.fields.now);
+}
