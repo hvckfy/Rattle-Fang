@@ -1,0 +1,118 @@
+#![dialect(Rattle)]
+
+use crate::{Error, MAX_LINE_BYTES};
+
+// Stop at the first complete CRLF. Only a final CR may need another byte.
+// An ordinary byte beyond the cap cannot begin a valid continuation.
+#[total]
+pub(crate) fn end(input: &[u8]) -> Result<usize, Error>
+    ensures { result ≡ specs.scan 0 false input.now }
+    ensures {
+        elim result [
+            Ok count ↦ (count ≤ types.protocol-MAX_LINE_BYTES) × (count + 2 ≤ length input.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut count = 0;
+    let mut pending = false;
+    for &byte in input {
+        if pending {
+            if byte != b'\n' { return Err(Error::Protocol); }
+            return Ok(count);
+        }
+        if byte == b'\n' { return Err(Error::Protocol); }
+        if byte == b'\r' {
+            pending = true;
+        } else {
+            if count == MAX_LINE_BYTES { return Err(Error::Limit); }
+            count += 1;
+        }
+    }
+    Err(Error::Incomplete)
+}
+
+#[total]
+fn separator(byte: u8) -> bool
+    ensures { result ≡ specs.separator byte }
+{
+    byte == b' ' || byte == b'\t'
+}
+
+#[total]
+fn run(bytes: &[u8], spaces: bool) -> usize
+    ensures { result ≡ specs.run spaces 0 bytes.now }
+    ensures { result ≤ length bytes.now }
+{
+    let mut count = 0;
+    for &byte in bytes {
+        if separator(byte) != spaces { break; }
+        count += 1;
+    }
+    count
+}
+
+// Keep the first word empty on a leading separator. Only subsequent
+// fields can have a run of spaces and tabs before them.
+#[total]
+pub(crate) fn word(bytes: &[u8]) -> (&[u8], &[u8])
+    ensures { (result.0.now, result.1.now) ≡ specs.word bytes.now }
+{
+    let (first, rest) = bytes.split_at(run(bytes, false));
+    (first, rest.split_at(run(rest, true)).1)
+}
+
+#[total]
+pub(crate) fn fields(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.fields bytes.now }
+{
+    for &byte in bytes {
+        if byte != b'\t' && (byte < 32 || byte > 126) { return false; }
+    }
+    true
+}
+
+#[total]
+pub(crate) fn equals_op(value: &[u8], expected: &[u8]) -> bool
+    ensures { result ≡ specs.equals_op value.now expected.now }
+{
+    let mut tail = expected;
+    for &byte in value {
+        let Some((&first, rest)) = tail.split_first() else { return false; };
+        let upper = if byte >= b'a' && byte <= b'z' { byte - 32 } else { byte };
+        if upper != first { return false; }
+        tail = rest;
+    }
+    tail.is_empty()
+}
+
+// The INFO body is opaque here. Preserve internal whitespace, trimming
+// only trailing separators left after extraction of the operation name.
+#[total]
+pub(crate) fn trim_end(bytes: &[u8]) -> &[u8]
+    ensures { result.now ≡ take (specs.extent 0 0 bytes.now) bytes.now }
+{
+    let mut count = 0;
+    let mut used = 0;
+    for &byte in bytes {
+        count += 1;
+        if !separator(byte) { used = count; }
+    }
+    bytes.split_at(used).0
+}
+
+// The Rust dialect's slice comparisons don't expose the compared bytes
+// in their contracts. Make both wire checks available to the driver.
+#[total]
+pub(crate) fn info_object(text: &[u8]) -> bool
+    ensures { result ≡ specs.info_object text.now }
+{
+    text.starts_with(b"{") && text.ends_with(b"}")
+}
+
+#[total]
+pub(crate) fn terminator(trailer: &[u8]) -> bool
+    ensures { result ≡ specs.terminator trailer.now }
+{
+    trailer == b"\r\n".as_slice()
+}

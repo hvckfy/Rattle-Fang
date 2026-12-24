@@ -1,0 +1,117 @@
+#![dialect(Rattle)]
+
+use crate::{Error, MAX_HEADER_BYTES};
+use crate::lines::end;
+use crate::tokens::number;
+
+// Descriptions and field values preserve bytes above ASCII. Only field
+// values may also contain a horizontal tab.
+#[total]
+fn text_byte(byte: u8) -> bool
+    ensures { result ≡ specs.text_byte byte }
+{
+    byte >= 32 && byte != 127
+}
+
+#[total]
+fn description(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.description bytes.now }
+{
+    for &byte in bytes {
+        if !text_byte(byte) { return false; }
+    }
+    true
+}
+
+#[total]
+fn status_line(line: &[u8]) -> Result<Option<u16>, Error>
+    ensures { result ≡ specs.status_line line.now }
+    ensures {
+        elim result [
+            Ok status ↦ elim status [ None ↦ ⊤ | Some n ↦ (100 ≤ n) × (n ≤ 999) ]
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if !line.starts_with(b"NATS/1.0") { return Err(Error::Protocol); }
+    if line.len() == 8 { return Ok(None); }
+    if line.len() < 12 || !line.split_at(8).1.starts_with(b" ") { return Err(Error::Protocol); }
+    let (digits, suffix) = line.split_at(9).1.split_at(3);
+    let code = number(digits)?;
+    if code < 100 || code > 999 { return Err(Error::Protocol); }
+    if !suffix.is_empty() && !suffix.starts_with(b" ") { return Err(Error::Protocol); }
+    if !description(suffix) { return Err(Error::Protocol); }
+    Ok(Some(code as u16))
+}
+
+#[derive(Clone, Copy)]
+enum Field { Start, Name, Value, FieldLf, FinalLf, Done }
+
+#[total]
+fn name_byte(byte: u8) -> bool
+    ensures { result ≡ specs.name_byte byte }
+{
+    byte > 32 && byte < 127 && byte != b':'
+}
+
+// A colon requires a nonempty name. CR at the start of a field begins
+// the final blank line, after which no bytes may remain.
+#[total]
+fn step(field: Field, byte: u8) -> Option<Field>
+    ensures { result ≡ specs.field_step field byte }
+{
+    match field {
+        Field::Start => {
+            if byte == b'\r' { Some(Field::FinalLf) }
+            else if name_byte(byte) { Some(Field::Name) }
+            else { None }
+        }
+        Field::Name => {
+            if byte == b':' { Some(Field::Value) }
+            else if name_byte(byte) { Some(Field::Name) }
+            else { None }
+        }
+        Field::Value => {
+            if byte == b'\r' { Some(Field::FieldLf) }
+            else if byte == b'\t' || text_byte(byte) { Some(Field::Value) }
+            else { None }
+        }
+        Field::FieldLf => if byte == b'\n' { Some(Field::Start) } else { None },
+        Field::FinalLf => if byte == b'\n' { Some(Field::Done) } else { None },
+        Field::Done => None,
+    }
+}
+
+#[total]
+fn valid_fields(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.field_scan types.headers-Field.Start bytes.now }
+{
+    let mut field = Field::Start;
+    for &byte in bytes {
+        let Some(next) = step(field, byte) else { return false; };
+        field = next;
+    }
+    matches!(field, Field::Done)
+}
+
+// The envelope fixes the exact header extent. A missing CRLF within
+// that extent is malformed even if more payload bytes follow.
+#[total]
+pub(crate) fn header_status(headers: &[u8]) -> Result<Option<u16>, Error>
+    ensures { result ≡ specs.header_status headers.now }
+    ensures {
+        elim result [
+            Ok status ↦ (length headers.now ≤ types.protocol-MAX_HEADER_BYTES)
+                × (elim status [ None ↦ ⊤ | Some n ↦ (100 ≤ n) × (n ≤ 999) ])
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if headers.is_empty() { return Ok(None); }
+    if headers.len() > MAX_HEADER_BYTES { return Err(Error::Limit); }
+    if headers.len() < 12 { return Err(Error::Protocol); }
+    let Ok(count) = end(headers) else { return Err(Error::Protocol); };
+    let (first, rest) = headers.split_at(count);
+    if !valid_fields(rest.split_at(2).1) { return Err(Error::Protocol); }
+    status_line(first)
+}
