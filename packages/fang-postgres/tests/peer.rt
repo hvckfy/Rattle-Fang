@@ -1,10 +1,13 @@
 #![dialect(Rust)]
 
-use fang_postgres::{Connection, Error, MAX_FRAME_BYTES};
+use fang_postgres::{Connection, Error, Pool, TransactionStatus, MAX_FRAME_BYTES};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+
+const AUTHENTICATED_IDLE: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
 
 fn consume_startup(stream: &mut TcpStream) -> io::Result<()> {
     let mut length = [0; 4];
@@ -14,14 +17,16 @@ fn consume_startup(stream: &mut TcpStream) -> io::Result<()> {
     stream.read_exact(&mut vec![0; n - 4])
 }
 
-fn consume_query(stream: &mut TcpStream) -> io::Result<()> {
+fn consume_query(stream: &mut TcpStream, parse: &[u8]) -> io::Result<()> {
     for tag in [b'P', b'B', b'D', b'E', b'S'] {
         let mut header = [0; 5];
         stream.read_exact(&mut header)?;
         assert_eq!(header[0], tag);
         let n = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
         assert!(n >= 4 && n <= MAX_FRAME_BYTES);
-        stream.read_exact(&mut vec![0; n - 4])?;
+        let mut body = vec![0; n - 4];
+        stream.read_exact(&mut body)?;
+        if tag == b'P' { assert_eq!(body.as_slice(), parse); }
     }
     Ok(())
 }
@@ -53,8 +58,8 @@ fn malformed_query() -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let t = thread::spawn(move || -> io::Result<()> {
-        let mut stream = peer(listener, b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")?;
-        consume_query(&mut stream)?;
+        let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
+        consume_query(&mut stream, b"\0SELECT 1\0\0\0")?;
         // A data row before ParseComplete/BindComplete/RowDescription.
         stream.write_all(b"D\0\0\0\x06\0\0")?;
         let mut byte = [0; 1];
@@ -81,6 +86,54 @@ fn partial_header() -> io::Result<()> {
     t.join().unwrap()
 }
 
+fn pool_reset(after_bind: &'static [u8], expected: Result<(), Error>) -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let truncated = expected == Err(Error::Io);
+    let t = thread::spawn(move || -> io::Result<()> {
+        let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
+        consume_query(&mut stream, b"\0DISCARD ALL\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04")?; // ParseComplete and BindComplete
+        stream.write_all(after_bind)?;
+        if !truncated {
+            // After a rejected reset or an unreleased lease, Drop must send no SQL.
+            let mut byte = [0; 1];
+            assert_eq!(stream.read(&mut byte)?, 0);
+        }
+        Ok(())
+    });
+
+    // A distinct connector error distinguishes a refunded slot from a stale
+    // idle session or a leaked reservation, without waiting for another accept.
+    let first = AtomicBool::new(true);
+    let timeout = Duration::from_secs(2);
+    let pool = Pool::with_connector(1, timeout, move |remaining| {
+        if !first.swap(false, Ordering::SeqCst) { return Err(Error::AuthenticationRequired); }
+        Connection::connect_loopback_trust(port, "fang", "fang", remaining)
+    }).unwrap();
+    assert_eq!(pool.checkout(timeout).unwrap().release(), expected);
+    if expected.is_ok() {
+        let reused = pool.checkout(timeout).unwrap();
+        assert_eq!(reused.transaction_status(), Some(TransactionStatus::Idle));
+        drop(reused);
+    }
+    assert!(matches!(pool.checkout(timeout), Err(Error::AuthenticationRequired)));
+    t.join().unwrap()
+}
+
+fn reset_replies() -> io::Result<()> {
+    // An idle status alone cannot establish that the reset ran.
+    pool_reset(b"n\0\0\0\x04C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I", Err(Error::Protocol))?;
+    pool_reset(b"n\0\0\0\x04I\0\0\0\x04Z\0\0\0\x05I", Err(Error::Protocol))?;
+    // Even a zero-column RowDescription differs from NoData.
+    pool_reset(b"T\0\0\0\x06\0\0C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I", Err(Error::Protocol))?;
+    pool_reset(b"n\0\0\0\x04E\0\0\0\x0cC22023\0\0Z\0\0\0\x05I", Err(Error::Database(*b"22023")))?;
+    pool_reset(b"n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05T", Err(Error::Protocol))?;
+    pool_reset(b"n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05E", Err(Error::Protocol))?;
+    pool_reset(b"n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05", Err(Error::Io))?;
+    pool_reset(b"n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I", Ok(()))
+}
+
 fn main() -> io::Result<()> {
     refuse(b"R\0\0\0\x08\0\0\0\x03", Error::AuthenticationRequired)?;
     refuse(b"R\xff\xff\xff\xff", Error::Limit)?;
@@ -88,6 +141,7 @@ fn main() -> io::Result<()> {
     refuse(b"Z\0\0\0\x05I", Error::Protocol)?;
     malformed_query()?;
     partial_header()?;
-    println!("Malformed peer and deadline tests passed");
+    reset_replies()?;
+    println!("Malformed peer, deadline and pool reset tests passed");
     Ok(())
 }
