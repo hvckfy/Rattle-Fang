@@ -3,11 +3,19 @@
 //! Fixed-width UUID values, strict hyphenated ASCII and opt-in legacy spellings.
 //! No entropy source, time source, database adapter or HTTP dependency.
 mod codec;
+mod v7;
 #[cfg(test)]
 mod tests;
 
 pub const UUID_BYTES: usize = 16;
 pub const TEXT_BYTES: usize = 36;
+
+/// Maximum 48-bit unsigned Unix timestamp in milliseconds.
+pub const V7_MAX_UNIX_MS: u64 = 281_474_976_710_655;
+
+/// Field admission errors; never carries the supplied field values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V7Error { TimestampOutOfRange, RandomOutOfRange }
 
 /// Errors carry no input data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +34,20 @@ pub struct Uuid {
 impl Uuid {
     /// Preserve all octets; this does not rewrite variant or version bits.
     pub fn from_bytes(bytes: [u8; UUID_BYTES]) -> Self { Self { bytes } }
+
+    /// Construct the random-field RFC 9562 UUIDv7 profile from explicit inputs.
+    /// No clock or entropy is acquired here; callers supply both random fields.
+    /// Rejects overflow instead of truncating; timestamp errors take precedence.
+    pub fn from_v7_parts(unix_ms: u64, rand_a: u16, rand_b: u64) -> Result<Self, V7Error> {
+        if unix_ms > V7_MAX_UNIX_MS { return Err(V7Error::TimestampOutOfRange); }
+        let bytes = v7::layout(unix_ms, rand_a, rand_b).ok_or(V7Error::RandomOutOfRange)?;
+        Ok(Self::from_bytes(bytes))
+    }
+
+    /// Extract the raw 48-bit millisecond field only for version 7 / RFC variant.
+    /// Does not authenticate the clock or establish that a value was generated
+    /// by this module; UUIDs from arbitrary bytes are still representable.
+    pub fn v7_timestamp_ms(&self) -> Option<u64> { v7::timestamp(self.bytes) }
 
     /// Convert a byte slice only if its length is exactly sixteen.
     pub fn try_from_bytes(bytes: &[u8]) -> Result<Self, Error> {

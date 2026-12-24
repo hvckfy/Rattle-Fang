@@ -137,11 +137,66 @@ The same exact candidate passed the other ordinary [baseline](https://github.com
 The [benchmark-policy workflow](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260588)
 classified the optional change; benchmark workloads were skipped, so no performance result is claimed.
 
-There is deliberately no UUIDv4/v7 generation, CSPRNG, crypto/FFI,
-JSON/HTTP integration, database binding or automatic storage normalization
-in this stage. Explicit v4 generation, typed JSON and driver integrations remain
-open [#464 requirements](https://github.com/hvckfy/Rattle-Fang/issues/464);
-explicit v7 layout and optional approved entropy are tracked separately in
-[#470](https://github.com/hvckfy/Rattle-Fang/issues/470). They must preserve exact
-values and use only already-approved entropy/transport providers. Do not treat
-this value codec as a complete UUID ecosystem.
+The UUID value/codec stage was also independently checked on the exact
+reconciled [native/consumer head](https://github.com/hvckfy/Rattle-Fang/actions/runs/51523086631/job/159231275840)
+`e5ba0dd4c0049c837ac7b6c71e229ee912b84d6c`, including all seven native
+groups and 256 + 1,024 independent checks, and
+[12 targeted proof rejections](https://github.com/hvckfy/Rattle-Fang/actions/runs/51523086631/job/159231275438).
+The immutable value-codec and proof sources were merged in [#474](https://github.com/hvckfy/Rattle-Fang/pull/474)
+at `e2577c1e10220dd829b68f4d5c889ea4f6fe5eea`.
+The source, proof and fixture evidence above belongs to that value stage,
+not the proposed v7 field-layout obligations below.
+
+## Explicit UUIDv7 field layout (candidate)
+
+`Uuid::from_v7_parts(unix_ms, rand_a, rand_b)` builds the random-field
+profile of [RFC 9562 §5.7](https://www.rfc-editor.org/rfc/rfc9562.html#name-uuid-version-7).
+The caller supplies an unsigned Unix millisecond timestamp in
+0..=`V7_MAX_UNIX_MS` (48 bits), a 12-bit `rand_a` and a 62-bit `rand_b`.
+The constructor rejects values outside those ranges before narrowing.
+Timestamp errors take precedence over random-field errors. It encodes
+the timestamp in octets 0–5, version 7 in octet 6, RFC variant 10 in octet 8
+and preserves exactly the supplied random bits in the remaining
+positions. `v7_timestamp_ms()` returns the raw timestamp only if
+the version and variant bits are correct; arbitrary parsed UUIDs retain
+their ordinary byte-preserving representation.
+
+```rust
+use fang_uuid::Uuid;
+
+let value = Uuid::from_v7_parts(
+    1_645_557_742_000,
+    0x0cc3,
+    0x18c4_dc0c_0c07_398f,
+).unwrap();
+assert_eq!(value.format(), *b"017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
+assert_eq!(value.v7_timestamp_ms(), Some(1_645_557_742_000));
+```
+
+This fixed vector comes from RFC 9562 Appendix A.6. Never use fixed
+random fields for live identifiers. The pure constructor does not
+read a clock or test entropy. A caller must reject an invalid clock
+sample (e.g. pre-epoch or overflow) rather than clamp, wrap or silently
+replace it; same-millisecond generation is random, not monotonic.
+Clock drift and collisions remain application concerns. UUIDs are
+identifiers, not credentials or authorization tokens.
+
+The production `src/v7.rt` candidate contracts specify exact positional
+octets, reconstructed timestamp and random fields, version/variant,
+bounds and timestamp admission against `specs/Lib.antt`. Hosted checks
+must establish these obligations before they can be described as proved.
+The native tests include the RFC example, all field bounds, every one-bit
+position in the three input fields, and all version/variant octet values.
+A distinct optional-package consumer emits 381 deterministic rows; the
+Python standard UUID library independently packs the expected 128-bit
+integer from the three fields and verifies exact byte/text and timestamp
+output. Isolated version, variant, field-order, random-field, boundary
+and reconstruction defects must fail their named production contracts.
+
+The actual entropy acquisition stage for [#470](https://github.com/hvckfy/Rattle-Fang/issues/470)
+is separate and remains open until verified with the already-approved
+optional provider. There is deliberately no UUIDv4 generator, clock
+source, CSPRNG, crypto/FFI, JSON/HTTP integration, database binding or
+automatic storage normalization in this value module. Those are distinct
+requirements of [#464](https://github.com/hvckfy/Rattle-Fang/issues/464).
+Do not treat this as a complete UUID ecosystem.
