@@ -80,8 +80,11 @@ CASES = [
 
 def check(work, module, method, target):
     print(f"Requesting only {target}", flush=True)
+    # The test crate can fail in parallel with the library. Let Bazel
+    # finish both so the dependent control must show the production error.
+    flags = ["--keep_going"] if target != "//:fang_nats" and method is not None else []
     run = subprocess.run(
-        ["bazel", "build", "--color=no", "--sandbox_default_allow_network=false",
+        ["bazel", "build", *flags, "--color=no", "--sandbox_default_allow_network=false",
          "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"], target],
         cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )

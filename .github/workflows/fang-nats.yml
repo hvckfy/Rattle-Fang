@@ -84,8 +84,13 @@ jobs:
             label="//tests:$target"
             theorem=".*/tests/$target[.]theorem"
             check_rattle_action "$label" RattleTheorem "outputs(\"$theorem\", $label)"
-            check_rattle_action "$label" RattleVerdict \
-              "inputs(\"$theorem\", inputs(\".*/fang_nats[.]typing\", $label))"
+            # Repeated inputs filters match a single file. Check the
+            # two inputs separately against the same verdict output.
+            verdict=".*/tests/$target[.]verdict"
+            for input in "$theorem" '.*/fang_nats[.]typing'; do
+              check_rattle_action "$label" RattleVerdict \
+                "outputs(\"$verdict\", inputs(\"$input\", $label))"
+            done
           done
           timeout 45s bazel-bin/tests/fault_integration
       - name: Check NATS frame proof rejection on package changes or manual runs
