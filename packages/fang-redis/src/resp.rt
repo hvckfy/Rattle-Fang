@@ -534,6 +534,38 @@ fn rejected_slice_consumes_only_a_bounded_prefix() {
 }
 
 #[test]
+fn slice_truncation_and_byte_credit_choose_the_first_failure() {
+    let wire = b"*2\r\n$4\r\na\x00\r\n\r\n:7\r\n+OK\r\n";
+    let cuts = wire.len() + 1;
+    for cut in 0..cuts {
+        // The payload [8, 12) and CRLF [12, 14) are separate atomic
+        // slice reads. The other fields are read one byte at a time.
+        let available = if cut >= 8 && cut < 12 { 8 }
+            else if cut >= 12 && cut < 14 { 12 }
+            else { cut };
+        for limit in 0..cuts {
+            // The decoder checks credit for the payload and CRLF together
+            // before allocating. Credit is checked before input on a tie.
+            let allowed = if limit >= 8 && limit < 14 { 8 } else { limit };
+            let end = available.min(allowed);
+            if end < 18 {
+                let reason = if allowed <= available { Error::Limit } else { Error::Protocol };
+                rejected_slice(&wire[..cut], limit, reason, &wire[end..cut]);
+            } else {
+                let mut source = SliceSource { bytes: &wire[..cut] };
+                let (reply, used) = read_reply_bounded(&mut source, limit).unwrap();
+                assert_eq!(used, 18);
+                assert_eq!(source.bytes, &wire[18..cut]);
+                let Reply::Array(Some(items)) = reply else { panic!("expected array"); };
+                assert_eq!(items.len(), 2);
+                assert!(matches!(&items[0], Reply::Bulk(Some(value)) if value.as_slice() == b"a\x00\r\n"));
+                assert!(matches!(&items[1], Reply::Integer(7)));
+            }
+        }
+    }
+}
+
+#[test]
 fn nested_nodes_share_one_budget_per_reply() {
     // Count the root, the inner array, each empty array and the final null array.
     let mut frame = b"*2\r\n*1021\r\n".to_vec();
