@@ -3,6 +3,8 @@
 //! Bounded, schema-independent Protocol Buffers wire codec.
 //! Field interpretation and singular/repeated semantics belong to the schema codec.
 
+mod bounds;
+
 pub const MAX_MESSAGE_BYTES: usize = 65_531;
 pub const MAX_DEPTH: usize = 16;
 pub const MAX_FIELD_NUMBER: u32 = 536_870_911;
@@ -14,10 +16,7 @@ struct Cursor<'a> { rest: &'a [u8] }
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
-        if count > self.rest.len() { return Err(Error::Truncated); }
-        let (bytes, rest) = self.rest.split_at(count);
-        self.rest = rest;
-        Ok(bytes)
+        bounds::consume(&mut self.rest, count)
     }
 
     fn varint(&mut self) -> Result<u64, Error> {
@@ -47,8 +46,7 @@ impl<'a> Cursor<'a> {
 
     fn bytes(&mut self) -> Result<&'a [u8], Error> {
         let length = self.varint()?;
-        if length > MAX_MESSAGE_BYTES as u64 { return Err(Error::Limit); }
-        self.take(length as usize)
+        bounds::delimited(&mut self.rest, length)
     }
 
     fn tag(&mut self) -> Result<(u32, u8), Error> {
@@ -73,16 +71,13 @@ impl<'a> Cursor<'a> {
     // Groups are obsolete in proto3 but may occur as unknown fields. Skip
     // them using a bounded explicit stack and require matching end tags.
     fn skip_group(&mut self, number: u32, depth: usize) -> Result<(), Error> {
-        if depth >= MAX_DEPTH { return Err(Error::Depth); }
-        let mut stack = vec![number];
+        let mut groups = bounds::Groups::new(depth, number)?;
         loop {
             let (field, wire) = self.tag()?;
             if wire == 3 {
-                if stack.len() >= MAX_DEPTH - depth { return Err(Error::Depth); }
-                stack.push(field);
+                groups.enter(field)?;
             } else if wire == 4 {
-                if stack.pop() != Some(field) { return Err(Error::Group); }
-                if stack.is_empty() { return Ok(()); }
+                if groups.leave(field)? { return Ok(()); }
             } else {
                 self.value(wire)?;
             }
@@ -114,12 +109,12 @@ impl<'a> Field<'a> {
         match &self.value { Value::Bytes(v) => Ok(*v), _ => Err(Error::WireType) }
     }
     pub fn string(&self) -> Result<&'a str, Error> {
-        str::from_utf8(self.bytes()?).map_err(|_| Error::Utf8)
+        bounds::text(self.bytes()?)
     }
     /// Decode a known embedded message while retaining the depth budget.
     pub fn message(&self) -> Result<Reader<'a>, Error> {
-        if self.depth >= MAX_DEPTH { return Err(Error::Depth); }
-        Ok(Reader { cursor: Cursor { rest: self.bytes()? }, depth: self.depth + 1 })
+        let depth = bounds::child(self.depth)?;
+        Ok(Reader { cursor: Cursor { rest: self.bytes()? }, depth })
     }
     /// Read a packed repeated scalar field. Use the same scalar type until EOF.
     pub fn packed(&self) -> Result<PackedReader<'a>, Error> {
@@ -149,8 +144,7 @@ pub struct Reader<'a> { cursor: Cursor<'a>, depth: usize }
 
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Result<Self, Error> {
-        if bytes.len() > MAX_MESSAGE_BYTES { return Err(Error::Limit); }
-        Ok(Self { cursor: Cursor { rest: bytes }, depth: 0 })
+        Ok(Self { cursor: Cursor { rest: bounds::input(bytes)? }, depth: 0 })
     }
 
     /// Ignore unrecognized field numbers by dropping their Field. After any
@@ -245,14 +239,6 @@ fn tag_bytes(number: u32, wire: u8) -> Result<EncodedVarint, Error> {
     Ok(varint_bytes((u64::from(number) << 3) | u64::from(wire)))
 }
 
-fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
-    if bytes.len() > MAX_MESSAGE_BYTES || out.len() > MAX_MESSAGE_BYTES - bytes.len() {
-        return Err(Error::Limit);
-    }
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-
 pub struct Writer { bytes: Vec<u8>, depth: usize }
 
 impl Writer {
@@ -262,15 +248,7 @@ impl Writer {
 
     fn field(&mut self, number: u32, wire: u8, value: &[u8]) -> Result<(), Error> {
         let encoded = tag_bytes(number, wire)?;
-        let tag = encoded.as_slice();
-        if tag.len() > MAX_MESSAGE_BYTES || value.len() > MAX_MESSAGE_BYTES - tag.len() {
-            return Err(Error::Limit);
-        }
-        let count = tag.len() + value.len();
-        if self.bytes.len() > MAX_MESSAGE_BYTES - count { return Err(Error::Limit); }
-        self.bytes.extend_from_slice(tag);
-        self.bytes.extend_from_slice(value);
-        Ok(())
+        bounds::append(&mut self.bytes, encoded.as_slice(), &[], value)
     }
 
     pub fn varint(&mut self, number: u32, value: u64) -> Result<(), Error> {
@@ -288,23 +266,14 @@ impl Writer {
         if value.len() > MAX_MESSAGE_BYTES { return Err(Error::Limit); }
         let encoded_length = varint_bytes(value.len() as u64);
         let length = encoded_length.as_slice();
-        let prefix = tag.len().checked_add(length.len()).ok_or(Error::Limit)?;
-        if prefix > MAX_MESSAGE_BYTES || value.len() > MAX_MESSAGE_BYTES - prefix {
-            return Err(Error::Limit);
-        }
-        if self.bytes.len() > MAX_MESSAGE_BYTES - (prefix + value.len()) { return Err(Error::Limit); }
-        self.bytes.extend_from_slice(tag);
-        self.bytes.extend_from_slice(length);
-        self.bytes.extend_from_slice(value);
-        Ok(())
+        bounds::append(&mut self.bytes, tag, length, value)
     }
     pub fn string(&mut self, number: u32, value: &str) -> Result<(), Error> {
         self.bytes(number, value.as_bytes())
     }
     /// Build a known embedded message while retaining the depth budget.
     pub fn message<F: FnOnce(&mut Writer) -> Result<(), Error>>(&mut self, number: u32, build: F) -> Result<(), Error> {
-        if self.depth >= MAX_DEPTH { return Err(Error::Depth); }
-        let mut nested = Self { bytes: Vec::new(), depth: self.depth + 1 };
+        let mut nested = Self { bytes: Vec::new(), depth: bounds::child(self.depth)? };
         build(&mut nested)?;
         self.bytes(number, nested.as_bytes())
     }
@@ -333,13 +302,13 @@ impl PackedWriter {
     pub fn new() -> Self { Self { bytes: Vec::new() } }
     pub fn as_bytes(&self) -> &[u8] { &self.bytes }
     pub fn varint(&mut self, value: u64) -> Result<(), Error> {
-        append(&mut self.bytes, varint_bytes(value).as_slice())
+        bounds::append(&mut self.bytes, &[], &[], varint_bytes(value).as_slice())
     }
     pub fn fixed32(&mut self, value: u32) -> Result<(), Error> {
-        append(&mut self.bytes, &value.to_le_bytes())
+        bounds::append(&mut self.bytes, &[], &[], &value.to_le_bytes())
     }
     pub fn fixed64(&mut self, value: u64) -> Result<(), Error> {
-        append(&mut self.bytes, &value.to_le_bytes())
+        bounds::append(&mut self.bytes, &[], &[], &value.to_le_bytes())
     }
     pub fn uint32(&mut self, value: u32) -> Result<(), Error> { self.varint(u64::from(value)) }
     pub fn uint64(&mut self, value: u64) -> Result<(), Error> { self.varint(value) }
@@ -495,5 +464,140 @@ mod tests {
         writer.message(1, |child| child.uint32(1, 42)).unwrap();
         let field = Reader::new(writer.as_bytes()).unwrap().next().unwrap().unwrap();
         assert_eq!(field.message().unwrap().next().unwrap().unwrap().uint32().unwrap(), 42);
+    }
+
+    #[test]
+    fn take_splits_at_every_boundary() {
+        let wire = b"\x00\xff\x0c\x80";
+        for count in 0..=wire.len() {
+            let mut cursor = Cursor { rest: wire };
+            let prefix = cursor.take(count).unwrap();
+            assert_eq!(prefix, &wire[..count]);
+            assert_eq!(cursor.rest, &wire[count..]);
+        }
+        let mut cursor = Cursor { rest: wire };
+        assert_eq!(cursor.take(wire.len() + 1), Err(Error::Truncated));
+        assert_eq!(cursor.rest, wire);
+    }
+
+    #[test]
+    fn borrowed_payloads_stop_at_the_declared_length() {
+        let wire = b"\x0a\x03A\xffB\x12\x02\x08\x01\x18\x07";
+        let mut reader = Reader::new(wire).unwrap();
+        let field = reader.next().unwrap().unwrap();
+        let bytes = field.bytes().unwrap();
+        assert_eq!(reader.cursor.rest, &wire[5..]);
+        let mut child = reader.next().unwrap().unwrap().message().unwrap();
+        assert_eq!(reader.cursor.rest, &wire[9..]);
+        assert_eq!(reader.next().unwrap().unwrap().uint32(), Ok(7));
+        assert!(reader.next().unwrap().is_none());
+        assert_eq!(child.next().unwrap().unwrap().uint32(), Ok(1));
+        assert!(child.next().unwrap().is_none());
+        assert_eq!(bytes, &wire[2..5]);
+        assert_eq!(field.string(), Err(Error::Utf8));
+        assert_eq!(field.packed().unwrap().next_fixed32(), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn failed_fields_can_consume_their_headers() {
+        // Declared lengths 65,531 and 65,532 both exceed the remaining input.
+        let mut reader = Reader::new(b"\x0a\xfb\xff\x03ab").unwrap();
+        assert!(matches!(reader.next(), Err(Error::Truncated)));
+        assert_eq!(reader.cursor.rest, b"ab");
+        let mut reader = Reader::new(b"\x0a\xfc\xff\x03ab").unwrap();
+        assert!(matches!(reader.next(), Err(Error::Limit)));
+        assert_eq!(reader.cursor.rest, b"ab");
+        let mut reader = Reader::new(b"\x0eab").unwrap();
+        assert!(matches!(reader.next(), Err(Error::WireType)));
+        assert_eq!(reader.cursor.rest, b"ab");
+        let mut reader = Reader::new(b"\x08\x80").unwrap();
+        assert!(matches!(reader.next(), Err(Error::Truncated)));
+        assert!(reader.cursor.rest.is_empty());
+    }
+
+    #[test]
+    fn nested_groups_share_the_message_depth_budget() {
+        // Two groups below 14 or 15 messages reach depths 16 and 17.
+        // End tags inside the bytes payload must not close either group.
+        for depth in [14, 15] {
+            let mut nested = b"\x0b\x13\x1a\x02\x14\x0c\x14\x0c\x20\x09".to_vec();
+            for _ in 0..depth {
+                let mut writer = Writer::new();
+                writer.bytes(1, &nested).unwrap();
+                nested = writer.finish();
+            }
+            let mut reader = Reader::new(&nested).unwrap();
+            for _ in 0..depth {
+                reader = reader.next().unwrap().unwrap().message().unwrap();
+            }
+            if depth == 14 {
+                assert_eq!(reader.next().unwrap().unwrap().wire_type(), 3);
+                assert_eq!(reader.cursor.rest, b"\x20\x09");
+                assert_eq!(reader.next().unwrap().unwrap().uint32(), Ok(9));
+            } else {
+                assert!(matches!(reader.next(), Err(Error::Depth)));
+            }
+        }
+        let mut reader = Reader::new(b"\x0b\x13\x0c\x14").unwrap();
+        assert!(matches!(reader.next(), Err(Error::Group)));
+    }
+
+    #[test]
+    fn nested_failures_leave_the_parent_intact() {
+        let mut writer = Writer { bytes: Vec::new(), depth: MAX_DEPTH - 1 };
+        writer.uint32(1, 7).unwrap();
+        let failed = writer.message(2, |child| {
+            child.bytes(1, b"local")?;
+            Err(Error::Utf8)
+        });
+        assert_eq!(failed, Err(Error::Utf8));
+        assert_eq!(writer.as_bytes(), b"\x08\x07");
+        assert_eq!(writer.message(0, |child| child.uint32(1, 1)), Err(Error::FieldNumber));
+        assert_eq!(writer.as_bytes(), b"\x08\x07");
+        let deep = writer.message(2, |child| child.message(3, |_| Ok(())));
+        assert_eq!(deep, Err(Error::Depth));
+        assert_eq!(writer.as_bytes(), b"\x08\x07");
+        writer.message(2, |child| child.uint32(1, 1)).unwrap();
+        assert_eq!(writer.as_bytes(), b"\x08\x07\x12\x02\x08\x01");
+    }
+
+    #[test]
+    fn complete_field_must_fit_before_append() {
+        let mut packed = PackedWriter::new();
+        for value in [1, 2, 3] { packed.varint(value).unwrap(); }
+        let mut writer = Writer::new();
+        // Four header bytes leave five free. Each field numbered 16 needs six.
+        writer.bytes(1, &vec![0x5a; MAX_MESSAGE_BYTES - 4 - 5]).unwrap();
+        let mut expected = writer.as_bytes().to_vec();
+        assert_eq!(writer.fixed32(16, 1), Err(Error::Limit));
+        assert_eq!(writer.as_bytes(), expected.as_slice());
+        assert_eq!(writer.string(16, "abc"), Err(Error::Limit));
+        assert_eq!(writer.as_bytes(), expected.as_slice());
+        assert_eq!(writer.packed(16, &packed), Err(Error::Limit));
+        assert_eq!(writer.as_bytes(), expected.as_slice());
+        assert_eq!(writer.message(16, |child| child.bytes(1, b"x")), Err(Error::Limit));
+        assert_eq!(writer.as_bytes(), expected.as_slice());
+        writer.packed(2, &packed).unwrap();
+        expected.extend_from_slice(b"\x12\x03\x01\x02\x03");
+        assert_eq!(writer.as_bytes().len(), MAX_MESSAGE_BYTES);
+        assert_eq!(writer.finish(), expected);
+    }
+
+    #[test]
+    fn packed_append_is_atomic_at_its_own_limit() {
+        let mut packed = PackedWriter::new();
+        for _ in 0..MAX_MESSAGE_BYTES / 8 { packed.fixed64(0x1234).unwrap(); }
+        let mut expected = packed.as_bytes().to_vec();
+        assert_eq!(packed.fixed32(1), Err(Error::Limit));
+        assert_eq!(packed.as_bytes(), expected.as_slice());
+        for value in [1, 2, 3] { packed.varint(value).unwrap(); }
+        expected.extend_from_slice(b"\x01\x02\x03");
+        assert_eq!(packed.as_bytes().len(), MAX_MESSAGE_BYTES);
+        assert_eq!(packed.varint(4), Err(Error::Limit));
+        assert_eq!(packed.as_bytes(), expected.as_slice());
+        let mut writer = Writer::new();
+        writer.uint32(1, 7).unwrap();
+        assert_eq!(writer.packed(2, &packed), Err(Error::Limit));
+        assert_eq!(writer.as_bytes(), b"\x08\x07");
     }
 }

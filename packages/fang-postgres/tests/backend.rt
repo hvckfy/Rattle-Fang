@@ -51,6 +51,20 @@ fn pool_test() -> Result<(), Error> {
     assert!(timed.release().is_err());
     let mut fresh = pool.checkout(TIMEOUT)?;
     assert_eq!(fresh.query("SELECT 1::int4", &[])?.rows, vec![vec![Field::I32(1)]]);
+    let active_pid = fresh.query("SELECT pg_backend_pid()", &[])?.rows;
+    fresh.begin()?;
+    assert_eq!(fresh.release(), Err(Error::TransactionState));
+
+    let mut failed = pool.checkout(TIMEOUT)?;
+    let failed_pid = failed.query("SELECT pg_backend_pid()", &[])?.rows;
+    assert_ne!(failed_pid, active_pid);
+    failed.begin()?;
+    assert_eq!(failed.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
+    assert_eq!(failed.transaction_status(), Some(TransactionStatus::Failed));
+    assert_eq!(failed.release(), Err(Error::TransactionState));
+
+    let mut fresh = pool.checkout(TIMEOUT)?;
+    assert_ne!(fresh.query("SELECT pg_backend_pid()", &[])?.rows, failed_pid);
     fresh.release()?;
 
     let first = AtomicBool::new(true);
