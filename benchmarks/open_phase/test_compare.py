@@ -251,6 +251,7 @@ class TestHarness(unittest.TestCase):
                 result = compare.measure(report, {}, {}, output, Mock(side_effect=[clean, timeout]))
             saved = json.loads((output / "pairs.json").read_text())
             self.assertEqual(result, 1)
+            self.assertEqual(saved["status"], "failed")
             self.assertEqual(saved["samples"][0]["status"], "passed")
             self.assertEqual(saved["samples"][1]["status"], "failed")
             self.assertEqual(saved["samples"][1]["logs"], "candidate")
