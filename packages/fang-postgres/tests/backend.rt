@@ -107,6 +107,12 @@ fn main() -> Result<(), Error> {
     conn.commit()?;
     assert_eq!(conn.query("SELECT n FROM items", &[])?.rows, vec![vec![Field::I32(43)]]);
 
+    // A successful Execute may still be followed by a constraint error at Sync.
+    conn.query("CREATE TEMP TABLE deferred_items(n int4 UNIQUE DEFERRABLE INITIALLY DEFERRED)", &[])?;
+    assert_eq!(conn.query("INSERT INTO deferred_items VALUES (1), (1)", &[]), Err(Error::Database(*b"23505")));
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::Idle));
+    assert_eq!(conn.query("SELECT count(*) FROM deferred_items", &[])?.rows, vec![vec![Field::I64(0)]]);
+
     assert_eq!(conn.query("SELECT 1/0", &[]), Err(Error::Database(*b"22012")));
     assert_eq!(conn.transaction_status(), Some(TransactionStatus::Idle));
     conn.begin()?;

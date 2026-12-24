@@ -54,7 +54,7 @@ def main():
         work = Path(directory)
         for name in (".bazelversion", "BUILD.bazel", "MODULE.bazel"):
             shutil.copyfile(PACKAGE / name, work / name)
-        for name in ("src", "proofs", "tests"):
+        for name in ("src", "specs", "proofs", "tests"):
             shutil.copytree(PACKAGE / name, work / name)
         source = work / "src/slots.rt"
         original = source.read_text()

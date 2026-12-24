@@ -29,6 +29,25 @@ The [pool](src/pool.rt) keeps the idle connections and two counts under one mute
 
 These are logical slots. A retired transport can still await destruction outside the mutex. The contracts cover the state transitions, assuming normal locking, one completion per reservation, one return per dropped lease and an accurate `is_open()` result from the [client](src/client.rt). They do not establish socket liveness, scheduling, connector correctness or recovery from process abort.
 
+## RESP2 wire grammar
+
+The [decoder](src/resp.rt) consumes one reply at a time. Each successful slice read takes the exact requested prefix and leaves the suffix for the next read. Streaming reads report the frame's wire byte count. A transport can read ahead into its own buffer. Public `decode` rejects a nonempty suffix. After any failure the caller abandons the decoder. The source can have consumed part of a field.
+
+| Marker | Accepted value |
+| --- | --- |
+| `+` or `-` | Up to 1,024 bytes other than CR and LF, then CRLF. A simple reply retains those bytes. A server error discards them and returns only `ServerError`. |
+| `:` | Optional `+` or `-`, then at least one ASCII digit, then CRLF. Leading zeros are accepted. The magnitude limit is 2⁶³ for negative numbers and 2⁶³ − 1 otherwise. |
+| `$` | Decimal length and CRLF followed by that many arbitrary bytes and CRLF. The payload may include NUL, CRLF and frame markers. The special length `-1` ends at the first CRLF and denotes a null bulk. |
+| `*` | Decimal child count and CRLF followed by exactly that many replies in order. The special count `-1` denotes a null array. |
+
+The 1,024-byte line limit also applies to integers, lengths and counts. Only the exact two bytes `-1` denote null. Other lengths and counts require one or more unsigned ASCII digits. Zero denotes an empty bulk or array. The [decimal fold](src/decimal.rt) checks each digit and rejects the first malformed or excessive prefix. Invalid integers return `Protocol`. An excessive length or count returns `Limit`.
+
+The [frame budget](src/framing.rt) counts every requested byte including delimiters. A bulk allocation requires room for its declared size and the final CRLF within the remaining allowance. The source may still be truncated. Each node, including the root and each null or empty value, spends one of 1,024 slots. Every array spends a nesting level, even a null or empty one. A scalar can occur under 16 arrays. An unfinished parent accepts one completed child at a time and can finish only at its declared count.
+
+The [command encoder](src/command.rt) writes one array containing 1–16 bulk arguments. The command name must be nonempty. Decimal counts use the pinned standard library's unsigned formatting. The [argument fold](specs/Lib.antt) specifies the exact bytes appended to an existing pipeline on success. Invalid command shape takes precedence over size errors. For valid commands the error contract requires an argument larger than 1,000,000 bytes or an encoding larger than 1 MiB including any earlier commands. A failed private append may leave earlier bytes in the buffer. On encoding failure the public encoder discards its private buffer. The [client](src/client.rt) discards the entire pending pipeline without sending any of it.
+
+The [loop invariants](proofs/Invariants.antt) track the exact debit for each successful line, including CRLF. The [tree folds](specs/Lib.antt) count every node in the returned reply and compute its maximum array depth. The recursive contract relates those counts to the shared node budget and requires at least three wire bytes per node. For the in-memory slice, the contract relates the reported byte count to the exact remaining suffix. Public decoding rejects any tail at runtime. The proof checks that the reported count equals the input length. Tests cover the grammar of the consumed prefix, value construction, redaction and the boundary between successive replies. Each successful `Source::take` must fill its destination with the next bytes in order. It can combine several short socket reads. The compiler, standard library, allocation and transport remain trusted. These checks do not establish a whole-socket or connection reuse theorem.
+
 ## Bounds and failures
 
 - A single reply uses at most 1 MiB of wire bytes (including framing), with 1,000,000 bytes per bulk value, 1,024 bytes per line, 1,024 total values and 16 nested array levels. The parser rejects malformed, truncated, unsupported or oversized frames. The public `decode` function also rejects trailing bytes.
@@ -44,6 +63,12 @@ Plain TCP is restricted to numeric loopback addresses. The module also exposes a
 Protocol sources: [Redis RESP specification](https://redis.io/docs/latest/develop/reference/protocol-spec/), [Valkey RESP specification](https://valkey.io/topics/protocol/), [Redis HELLO](https://redis.io/docs/latest/commands/hello/), and [Valkey HELLO](https://valkey.io/commands/hello/). No existing driver implementation is reused.
 
 ## Hosted verification
+
+The [codec controls](tests/check_resp_proofs.py) require one equivalent change to build and targeted defects to fail at the intended method. The separate pool controls omit only the slot parametricity proof for the missing-proof case, retaining the codec loop invariants.
+
+At `e9e811b79027f3559964f3cd95acb8f222c96711`, [attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51478702332/attempts/1) ran on GitHub-hosted Ubuntu 24.04 with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1. The [protocol job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51478702332/job/159085676030) checked `//:fang_redis` and passed `//:resp_test` and `//:fault_integration`. Both equivalent guards built. All 36 codec defects failed in the intended methods, including a false byte count, a missing empty-tail check, a rejection at the exact bulk cap and a spurious limit error on a valid command. The pool controls rejected all eight defects and a missing parametricity proof.
+
+The [Redis 7.2.17](https://github.com/hvckfy/Rattle-Fang/actions/runs/51478702332/job/159085676646) and [Valkey 8.0.14](https://github.com/hvckfy/Rattle-Fang/actions/runs/51478702332/job/159085675523) jobs passed the backend and cache consumer. The [TLS matrix](https://github.com/hvckfy/Rattle-Fang/actions/runs/51478702246/attempts/1) passed both providers on each backend. Each TLS verdict depends on ten foreign assumptions. The [mixed consumers](https://github.com/hvckfy/Rattle-Fang/actions/runs/51478702272/attempts/1) passed in both modes with 18 foreign assumptions each.
 
 The independent workflow builds with the exact compiler pin and default proof-enabled configuration. It runs codec tests, loopback malformed/fragmented/timeout fault tests, and separate Redis 7.2.17 and Valkey 8.0.14 integration jobs using architecture-specific image digests. The backend tests include password rejection, binary round-trips, hash and expiration behavior, pipeline ordering, pool exhaustion, disconnect and new acquisition. The root framework's own workflows do not rely on either backend.
 

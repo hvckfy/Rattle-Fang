@@ -1,0 +1,88 @@
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, true, ℕ,
+    ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌^◌, ◌∷◌
+from RattleOwnership.References use RefValue
+use Rattle.fang_nats.types as types
+
+-- Printable ASCII above space excludes every wire separator. Literal
+-- subjects also exclude '*' (42) and '>' (62) anywhere in the field.
+abbrev pub subject_byte : Bool → ℕ → Bool
+subject_byte wild b =
+    cond (ltb b 33) false (cond (ltb 126 b) false
+        (cond wild true (cond (eqb b 42) false (cond (eqb b 62) false true))))
+
+abbrev pub subject_bytes : Bool → List ℕ → Bool
+subject_bytes _ [] = true
+subject_bytes wild (b ∷ rest) = cond (subject_byte wild b) (subject_bytes wild rest) false
+
+-- A dot (46) separates nonempty tokens. A star matches one token,
+-- a tail wildcard must end the subject, and literals may span bytes.
+abbrev pub part_step : types.tokens-Part → ℕ → Option types.tokens-Part
+part_step types.tokens-Part.Start b =
+    cond (eqb b 46) None
+        (cond (eqb b 42) (Some types.tokens-Part.Star)
+            (cond (eqb b 62) (Some types.tokens-Part.Tail) (Some types.tokens-Part.Literal)))
+part_step types.tokens-Part.Literal b =
+    cond (eqb b 46) (Some types.tokens-Part.Start)
+        (cond (eqb b 42) None (cond (eqb b 62) None (Some types.tokens-Part.Literal)))
+part_step types.tokens-Part.Star b = cond (eqb b 46) (Some types.tokens-Part.Start) None
+part_step types.tokens-Part.Tail _ = None
+
+abbrev pub subject_scan : Bool → types.tokens-Part → List ℕ → Bool
+subject_scan _ part [] = elim part [ types.tokens-Part.Start ↦ false | _ ↦ true ]
+subject_scan wild part (b ∷ rest) =
+    cond (subject_byte wild b)
+        (elim (part_step part b) [ None ↦ false | Some next ↦ subject_scan wild next rest ])
+        false
+
+abbrev pub subject : Bool → List ℕ → Bool
+subject wild value =
+    cond (eqb (length value) 0) false
+        (cond (ltb types.protocol-MAX_SUBJECT_BYTES (length value)) false
+            (subject_scan wild types.tokens-Part.Start value))
+
+-- Natural decimal value of the prefix, bounded only at the wire's u64
+-- limit. A caller's smaller size limit applies after parsing all digits.
+abbrev pub decimal_fold : ℕ → List ℕ → Result ℕ types.protocol-Error
+decimal_fold n [] = Ok n
+decimal_fold n (b ∷ rest) =
+    let next = 10 * n + (b - 48) in
+    cond (ltb b 48) (Err types.protocol-Error.Protocol)
+        (cond (ltb 57 b) (Err types.protocol-Error.Protocol)
+            (cond (ltb (2 ^ 64 - 1) next) (Err types.protocol-Error.Limit) (decimal_fold next rest)))
+
+abbrev pub number : List ℕ → Result ℕ types.protocol-Error
+number value =
+    cond (eqb (length value) 0) (Err types.protocol-Error.Protocol)
+        (cond (ltb types.tokens-MAX_DECIMAL_BYTES (length value)) (Err types.protocol-Error.Protocol)
+            (decimal_fold 0 value))
+
+abbrev pub size : ℕ → List ℕ → Result ℕ types.protocol-Error
+size limit value = elim (number value) [
+    Err reason ↦ Err reason
+  | Ok n ↦ cond (ltb limit n) (Err types.protocol-Error.Limit) (Ok n)
+]
+
+-- "PUB ", two subjects with separators, and at most seven count digits.
+abbrev pub pub_line_bound : ℕ
+pub_line_bound = 4 + types.protocol-MAX_SUBJECT_BYTES + 1 + types.protocol-MAX_SUBJECT_BYTES + 1 + 7
+
+-- PUB carries a decimal byte count followed by the opaque payload.
+abbrev pub pub_command : List ℕ → List ℕ → List ℕ
+pub_command address payload =
+    let header = ((address ++ [ 32 ]) ++ of_natural (length payload)) ++ [ 13, 10 ] in
+    (header ++ payload) ++ [ 13, 10 ]
+
+abbrev pub publish : List ℕ → Option (RefValue (List ℕ)) → List ℕ → Result (List ℕ) types.protocol-Error
+publish name reply payload =
+    let address = [ 80, 85, 66, 32 ] ++ name in
+    cond (subject false name)
+        (cond (ltb types.protocol-MAX_PAYLOAD_BYTES (length payload)) (Err types.protocol-Error.Limit)
+            (elim reply [
+                None ↦ Ok (pub_command address payload)
+              | Some inbox ↦ cond (subject false inbox.now)
+                    (Ok (pub_command ((address ++ [ 32 ]) ++ inbox.now) payload))
+                    (Err types.protocol-Error.InvalidInput)
+            ]))
+        (Err types.protocol-Error.InvalidInput)

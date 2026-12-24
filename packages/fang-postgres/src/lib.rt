@@ -5,6 +5,8 @@
 
 mod wire;
 mod connection;
+mod accounting;
+mod protocol;
 mod slots;
 mod pool;
 
