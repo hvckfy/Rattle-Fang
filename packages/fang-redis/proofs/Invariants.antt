@@ -11,6 +11,7 @@ from Rattle.fang_redis.types use
     resp-MAX_COMMAND_ARGS, resp-MAX_FRAME_BYTES, resp-MAX_LINE_BYTES, resp-MAX_NESTING, resp-MAX_VALUE_BYTES
 from native.List use length, length-map
 from std.Bool use true
+from std.List use []
 from std.Path use ◌≡◌
 
 pub slots-Slots-is_parametric {𝓁} : slots-Slots-is_parametric-goal {𝓁}

@@ -44,6 +44,9 @@ CASES = [
         "None => return Ok(Reply::Array(Some(Vec::new()))),"),
     ("resp", "impl-Decoder-S-value", "match framing::kind(self.byte()?)? {",
         "let marker = framing::kind(self.byte()?); if marker.is_err() { let _ = self.byte(); } match marker? {"),
+    ("resp", "read_reply_bounded", "let value = decoder.value(0)?;",
+        "let value = match decoder.value(0) { Ok(value) => value, Err(_) => return Err(Error::Protocol) };",
+        "returns-clause-wire"),
     ("resp", "read_reply_bounded", "decoder.budget.used()", "0"),
     ("resp", "read_reply_bounded", "decoder.budget.used()", "limit.min(MAX_FRAME_BYTES)"),
     ("resp", "decode", "framing::exact(source.bytes)?;", ""),
@@ -66,7 +69,7 @@ CASES = [
 ]
 
 
-def check(work, module, method):
+def check(work, module, method, goal=None):
     run = subprocess.run(
         ["bazel", "build", "--color=no", "--sandbox_default_allow_network=false",
          "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"], "//:fang_redis"],
@@ -89,8 +92,11 @@ def check(work, module, method):
         failures = [line for line in run.stdout.splitlines()
                     if line.startswith("ERROR: ") and line != "ERROR: Build did NOT complete successfully"]
         if (matches and len(matches) == len(errors) and failures
+                and (goal is None or goal in run.stdout)
                 and all("error executing RattleTheorem command" in line for line in failures)):
             print(matches[0])
+            if goal is not None:
+                print(f"Rejected at {goal}")
             return
     print(run.stdout)
     raise SystemExit("Unexpected build failure")
@@ -103,14 +109,14 @@ def main():
             shutil.copyfile(PACKAGE / name, work / name)
         for name in ("src", "specs", "proofs", "tests"):
             shutil.copytree(PACKAGE / name, work / name)
-        for module, method, before, after in CASES:
+        for module, method, before, after, *goals in CASES:
             source = work / f"src/{module}.rt"
             original = source.read_text()
             if original.count(before) != 1:
                 raise SystemExit(f"Expected one occurrence of {before!r} in {module}.rt")
             print(f"{module}-{method or 'control'}: {before!r} -> {after!r}", flush=True)
             source.write_text(original.replace(before, after))
-            check(work, module, method)
+            check(work, module, method, *goals)
             source.write_text(original)
 
 

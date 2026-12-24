@@ -518,6 +518,11 @@ fn rejected_slice(bytes: &[u8], limit: usize, expected: Error, suffix: &[u8]) {
 
 #[test]
 fn rejected_slice_consumes_only_a_bounded_prefix() {
+    rejected_slice(b"+OK\r\n", 0, Error::Limit, b"+OK\r\n");
+    rejected_slice(b"", 0, Error::Limit, b"");
+    rejected_slice(b"", 1, Error::Protocol, b"");
+    rejected_slice(b"+bad\rX+OK\r\n", 11, Error::Protocol, b"+OK\r\n");
+    rejected_slice(b"+bad\n+OK\r\n", 10, Error::Protocol, b"+OK\r\n");
     rejected_slice(b"$4\r\nabc", 9, Error::Limit, b"abc");
     rejected_slice(b"$4\r\nabc", 10, Error::Protocol, b"abc");
     rejected_slice(b"$1\r\nX\r", 7, Error::Protocol, b"\r");
