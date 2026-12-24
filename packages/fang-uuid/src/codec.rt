@@ -131,22 +131,22 @@ fn parse_fixed(text: [u8; 36]) -> Option<[u8; 16]>
     if separator_1 != b'-' || separator_2 != b'-' || separator_3 != b'-' || separator_4 != b'-' {
         return None;
     }
-    prove! { text ≡ [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7, 45, digit_8, digit_9, digit_10, digit_11, 45, digit_12, digit_13, digit_14, digit_15, 45, digit_16, digit_17, digit_18, digit_19, 45, digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31] };
+    prove! { text ≡ [ digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7, 45, digit_8, digit_9, digit_10, digit_11, 45, digit_12, digit_13, digit_14, digit_15, 45, digit_16, digit_17, digit_18, digit_19, 45, digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31 ] };
     let Some([octet_0, octet_1, octet_2, octet_3]) = decode_4_octets([digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7])
         else { return None };
-    prove! { specs.decode_octets [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7] ≡ Some [octet_0, octet_1, octet_2, octet_3] };
+    prove! { specs.decode_octets [ digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7 ] ≡ Some [ octet_0, octet_1, octet_2, octet_3 ] };
     let Some([octet_4, octet_5]) = decode_2_octets([digit_8, digit_9, digit_10, digit_11])
         else { return None };
-    prove! { specs.decode_octets [digit_8, digit_9, digit_10, digit_11] ≡ Some [octet_4, octet_5] };
+    prove! { specs.decode_octets [ digit_8, digit_9, digit_10, digit_11 ] ≡ Some [ octet_4, octet_5 ] };
     let Some([octet_6, octet_7]) = decode_2_octets([digit_12, digit_13, digit_14, digit_15])
         else { return None };
-    prove! { specs.decode_octets [digit_12, digit_13, digit_14, digit_15] ≡ Some [octet_6, octet_7] };
+    prove! { specs.decode_octets [ digit_12, digit_13, digit_14, digit_15 ] ≡ Some [ octet_6, octet_7 ] };
     let Some([octet_8, octet_9]) = decode_2_octets([digit_16, digit_17, digit_18, digit_19])
         else { return None };
-    prove! { specs.decode_octets [digit_16, digit_17, digit_18, digit_19] ≡ Some [octet_8, octet_9] };
+    prove! { specs.decode_octets [ digit_16, digit_17, digit_18, digit_19 ] ≡ Some [ octet_8, octet_9 ] };
     let Some([octet_10, octet_11, octet_12, octet_13, octet_14, octet_15]) = decode_6_octets([digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31])
         else { return None };
-    prove! { specs.decode_octets [digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31] ≡ Some [octet_10, octet_11, octet_12, octet_13, octet_14, octet_15] };
+    prove! { specs.decode_octets [ digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31 ] ≡ Some [ octet_10, octet_11, octet_12, octet_13, octet_14, octet_15 ] };
     Some([octet_0, octet_1, octet_2, octet_3, octet_4, octet_5, octet_6, octet_7, octet_8, octet_9, octet_10, octet_11, octet_12, octet_13, octet_14, octet_15])
 }
 
@@ -245,22 +245,22 @@ pub(crate) fn format_uuid(bytes: [u8; 16]) -> [u8; 36]
     ensures size { length result ≡ 36 }
 {
     let [octet_0, octet_1, octet_2, octet_3, octet_4, octet_5, octet_6, octet_7, octet_8, octet_9, octet_10, octet_11, octet_12, octet_13, octet_14, octet_15] = bytes;
-    prove! { bytes ≡ [octet_0, octet_1, octet_2, octet_3, octet_4, octet_5, octet_6, octet_7, octet_8, octet_9, octet_10, octet_11, octet_12, octet_13, octet_14, octet_15] };
+    prove! { bytes ≡ [ octet_0, octet_1, octet_2, octet_3, octet_4, octet_5, octet_6, octet_7, octet_8, octet_9, octet_10, octet_11, octet_12, octet_13, octet_14, octet_15 ] };
     let [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7] = encode_4_octets([octet_0, octet_1, octet_2, octet_3]);
-    prove! { specs.encode_octets [octet_0, octet_1, octet_2, octet_3] ≡ [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7] };
-    prove! { specs.decode_octets [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7] ≡ Some [octet_0, octet_1, octet_2, octet_3] };
+    prove! { specs.encode_octets [ octet_0, octet_1, octet_2, octet_3 ] ≡ [ digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7 ] };
+    prove! { specs.decode_octets [ digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7 ] ≡ Some [ octet_0, octet_1, octet_2, octet_3 ] };
     let [digit_8, digit_9, digit_10, digit_11] = encode_2_octets([octet_4, octet_5]);
-    prove! { specs.encode_octets [octet_4, octet_5] ≡ [digit_8, digit_9, digit_10, digit_11] };
-    prove! { specs.decode_octets [digit_8, digit_9, digit_10, digit_11] ≡ Some [octet_4, octet_5] };
+    prove! { specs.encode_octets [ octet_4, octet_5 ] ≡ [ digit_8, digit_9, digit_10, digit_11 ] };
+    prove! { specs.decode_octets [ digit_8, digit_9, digit_10, digit_11 ] ≡ Some [ octet_4, octet_5 ] };
     let [digit_12, digit_13, digit_14, digit_15] = encode_2_octets([octet_6, octet_7]);
-    prove! { specs.encode_octets [octet_6, octet_7] ≡ [digit_12, digit_13, digit_14, digit_15] };
-    prove! { specs.decode_octets [digit_12, digit_13, digit_14, digit_15] ≡ Some [octet_6, octet_7] };
+    prove! { specs.encode_octets [ octet_6, octet_7 ] ≡ [ digit_12, digit_13, digit_14, digit_15 ] };
+    prove! { specs.decode_octets [ digit_12, digit_13, digit_14, digit_15 ] ≡ Some [ octet_6, octet_7 ] };
     let [digit_16, digit_17, digit_18, digit_19] = encode_2_octets([octet_8, octet_9]);
-    prove! { specs.encode_octets [octet_8, octet_9] ≡ [digit_16, digit_17, digit_18, digit_19] };
-    prove! { specs.decode_octets [digit_16, digit_17, digit_18, digit_19] ≡ Some [octet_8, octet_9] };
+    prove! { specs.encode_octets [ octet_8, octet_9 ] ≡ [ digit_16, digit_17, digit_18, digit_19 ] };
+    prove! { specs.decode_octets [ digit_16, digit_17, digit_18, digit_19 ] ≡ Some [ octet_8, octet_9 ] };
     let [digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31] = encode_6_octets([octet_10, octet_11, octet_12, octet_13, octet_14, octet_15]);
-    prove! { specs.encode_octets [octet_10, octet_11, octet_12, octet_13, octet_14, octet_15] ≡ [digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31] };
-    prove! { specs.decode_octets [digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31] ≡ Some [octet_10, octet_11, octet_12, octet_13, octet_14, octet_15] };
+    prove! { specs.encode_octets [ octet_10, octet_11, octet_12, octet_13, octet_14, octet_15 ] ≡ [ digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31 ] };
+    prove! { specs.decode_octets [ digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31 ] ≡ Some [ octet_10, octet_11, octet_12, octet_13, octet_14, octet_15 ] };
     [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7, b'-',
         digit_8, digit_9, digit_10, digit_11, b'-',
         digit_12, digit_13, digit_14, digit_15, b'-',
