@@ -1,6 +1,10 @@
 name: Fang JSON codec profile
 
 on:
+  push:
+    branches: [diagnostic/json-quote-isolation-486]
+    paths:
+      - '.github/workflows/json-codec-profile.yml'
   pull_request:
     paths:
       - 'benchmarks/json-codec/**'
@@ -29,7 +33,7 @@ jobs:
       GOAMD64: v1
       CGO_ENABLED: '0'
       GOTOOLCHAIN: local
-      BASE: ${{ inputs.reference || github.event.pull_request.base.sha }}
+      BASE: ${{ github.event_name == 'push' && 'f42cd1f4203c5d4f419d6b30d6837521f7a6a7a7' || inputs.reference || github.event.pull_request.base.sha }}
       CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
     defaults:
       run:
@@ -47,6 +51,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           git cat-file -e "$BASE^{commit}"
           git merge-base --is-ancestor "$BASE" "$CANDIDATE"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$GITHUB_REF" = "refs/heads/diagnostic/json-quote-isolation-486"
+            test "$BASE" = "f42cd1f4203c5d4f419d6b30d6837521f7a6a7a7"
+            test "$(git diff --name-only "$BASE" "$CANDIDATE" | LC_ALL=C sort)" = "$(printf '%s\n' '.github/workflows/json-codec-profile.yml' 'src/json.rt' | LC_ALL=C sort)"
+          fi
           git diff --exit-code "$BASE" "$CANDIDATE" -- benchmarks/client benchmarks/run.py
           mkdir "$RUNNER_TEMP/json-profile" "$RUNNER_TEMP/json-profile-bin"
           python3 -I -m unittest discover -s benchmarks/json-codec -p 'test_*.py'
