@@ -99,23 +99,14 @@ jobs:
           # profiler theorem. Retain the fully expanded graph for exact review.
           mkdir "$RUNNER_TEMP/fang-prof-verdicts"
           for fixture in meter_test_harness meter_test_io_harness profile_fixture; do
-            case "$fixture" in
-              profile_fixture)
-                target=profile_fixture; theorem='fang_prof[.]typing'
-                library=fang_prof; step=RattleTyping ;;
-              *)
-                target=meter_test; theorem='fang_prof[.]tests[.]linked-theorem'
-                library=fang_prof.tests; step=RattleTheorem ;;
-            esac
-            # Include the producer actions themselves, not just paths with
-            # matching basenames among the verdict's declared inputs.
-            native="mnemonic(\"RattleVerdict\", outputs(\".*/${fixture}[.]verdict$\", inputs(\".*/${theorem}$\", inputs(\".*/${fixture}[.]theorem$\", deps(//:${target})))))"
-            shared="mnemonic(\"${step}\", outputs(\".*/${theorem}$\", //:${library}))"
-            own="mnemonic(\"RattleTheorem\", outputs(\".*/${fixture}[.]theorem$\", //:${fixture}))"
+            # The pinned aquery supports full dependency action graphs.
+            # Select exact output producers in the checker, including
+            # competing claims; do not assume a union of filters omits
+            # unrelated actions or the library's separate unlinked theorem.
             bazel --batch aquery --override_module="rattle=$RATTLE_WORKSPACE" \
               --sandbox_default_allow_network=false --output=jsonproto \
               --include_commandline=true --include_artifacts=true --include_param_files=true \
-              "${native} union ${shared} union ${own}" \
+              "deps(//:${fixture})" \
               > "$RUNNER_TEMP/fang-prof-verdicts/${fixture}.json"
             python3 -I check_meter_verdict.py "$fixture" "$RUNNER_TEMP/fang-prof-verdicts/${fixture}.json"
             test ! -e "bazel-bin/${fixture}.verdict.axioms"

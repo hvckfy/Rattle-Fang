@@ -18,7 +18,7 @@ def graph_for(target):
                  target + ".verdict.axioms", "other"]
     directory = "bazel-out/k8-fastbuild/bin/"
     # Model both directly declared and nested input artifacts, and the actual
-    # producer actions returned by the union aquery.
+    # producer actions returned by the dependency aquery.
     return {
         "targets": [{"id": 1, "label": "//:" + target},
                     {"id": 2, "label": library_owner}],
@@ -83,6 +83,48 @@ class MeterVerdictTests(unittest.TestCase):
                 self.check_graph(target, wrong)
             wrong = copy.deepcopy(graph)
             wrong["depSetOfFiles"][1]["directArtifactIds"] = []
+            with self.assertRaises(AssertionError):
+                self.check_graph(target, wrong)
+
+    def test_full_graph_with_incidental_actions_and_same_owner_other_output(self):
+        for target in verdict.TARGETS:
+            graph = graph_for(target)
+            graph["targets"].append({"id": 3, "label": "//:meter_test"})
+            graph["pathFragments"][7]["label"] = "meter_test.sh"
+            unrelated = {"targetId": 3, "mnemonic": "FileWrite", "outputIds": [5]}
+            graph["actions"].insert(0, unrelated)
+            # The observed hosted test graph has an ordinary theorem from the
+            # same target/mnemonic as its required linked theorem.
+            graph["pathFragments"].append({"id": 9, "label": "unlinked.theorem", "parentId": 3})
+            graph["artifacts"].append({"id": 6, "pathFragmentId": 9})
+            other_theorem = {"targetId": 2, "mnemonic": verdict.TARGETS[target][2], "outputIds": [6]}
+            graph["actions"].append(other_theorem)
+            with self.subTest(target=target):
+                self.check_graph(target, graph)
+
+            for identifier in (1, 2, 3, 4):
+                # The full graph must not hide a competing verdict/theorem
+                # producer, or any separate declaration of the axiom ledger.
+                wrong = copy.deepcopy(graph)
+                wrong["actions"][0]["outputIds"].append(identifier)
+                with self.subTest(target=target, competing=identifier), self.assertRaises(AssertionError):
+                    self.check_graph(target, wrong)
+            wrong = copy.deepcopy(graph)
+            wrong["actions"][2]["targetId"] = 3
+            wrong["actions"][2]["mnemonic"] = "FileWrite"
+            with self.assertRaises(AssertionError):
+                self.check_graph(target, wrong)
+            wrong = copy.deepcopy(graph)
+            del wrong["actions"][2]
+            # An unrelated theorem with the expected owner and mnemonic
+            # cannot substitute for the missing linked proof output.
+            with self.assertRaises(AssertionError):
+                self.check_graph(target, wrong)
+            wrong = copy.deepcopy(graph)
+            # A different artifact ID with the same output path is also a
+            # competing claim even when the real producer is still present.
+            wrong["artifacts"].append({"id": 7, "pathFragmentId": 5})
+            wrong["actions"][0]["outputIds"].append(7)
             with self.assertRaises(AssertionError):
                 self.check_graph(target, wrong)
 

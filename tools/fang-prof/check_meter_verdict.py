@@ -23,18 +23,6 @@ def check(mode, path):
     graph = json.loads(path.read_text(encoding="utf-8"))
     targets = {int(item["id"]): item["label"] for item in graph["targets"]}
     owner = "//:" + owner_name
-    expected_actions = {(owner, "RattleVerdict"), (owner, "RattleTheorem"),
-                        (library_owner, library_step)}
-    actions = {}
-    for item in graph["actions"]:
-        key = (targets[int(item["targetId"])], item["mnemonic"])
-        if key not in expected_actions or key in actions:
-            raise AssertionError(f"unexpected or duplicate verdict/theorem producer: {key}")
-        actions[key] = item
-    if actions.keys() != expected_actions:
-        raise AssertionError("missing exact native verdict/theorem producer")
-    action = actions[(owner, "RattleVerdict")]
-
     fragments = {int(item["id"]): item for item in graph["pathFragments"]}
     artifacts = {int(item["id"]): int(item["pathFragmentId"])
                  for item in graph["artifacts"]}
@@ -51,12 +39,40 @@ def check(mode, path):
             fragment = int(item.get("parentId", 0))
         return "/".join(reversed(parts))
 
+    # A full deps() action graph also contains unrelated build/test actions,
+    # and a single library target can produce both an ordinary and a linked
+    # theorem. Index output claims across the ENTIRE graph before checking
+    # owners. An incidental action is harmless only if it claims none of
+    # the exact required output names or the prohibited axiom ledger.
+    names = {
+        owner_name + ".verdict": (owner, "RattleVerdict"),
+        library_theorem: (library_owner, library_step),
+        owner_name + ".theorem": (owner, "RattleTheorem"),
+    }
+    claims = {name: [] for name in names}
+    for item in graph["actions"]:
+        for identifier in item.get("outputIds", []):
+            output = artifact_path(identifier)
+            name = Path(output).name
+            if name == owner_name + ".verdict.axioms":
+                raise AssertionError("declared native verdict axiom ledger")
+            if name in claims:
+                claims[name].append((item, int(identifier), output))
+
+    for name, expected in names.items():
+        found = claims[name]
+        if len(found) != 1:
+            raise AssertionError(f"missing or competing producer of exact native output {name}")
+        item, _, _ = found[0]
+        actual = (targets[int(item["targetId"])], item["mnemonic"])
+        if actual != expected:
+            raise AssertionError(f"unexpected producer of {name}: {actual}")
+
+    action, _, verdict_output = claims[owner_name + ".verdict"][0]
     outputs = [artifact_path(identifier) for identifier in action["outputIds"]]
-    verdicts = [output for output in outputs
-                if Path(output).name == owner_name + ".verdict"]
-    if len(verdicts) != 1 or any(output.endswith(".verdict.axioms") for output in outputs):
+    if any(output.endswith(".verdict.axioms") for output in outputs):
         raise AssertionError("unexpected native verdict outputs or declared axiom ledger")
-    directory = Path(verdicts[0]).parent
+    directory = Path(verdict_output).parent
     if (len(directory.parts) != 3 or directory.parts[0] != "bazel-out"
             or directory.parts[-1] != "bin"):
         raise AssertionError("unexpected native verdict output directory")
@@ -89,7 +105,7 @@ def check(mode, path):
         return arguments[index]
 
     if (len(arguments) < 3 or Path(arguments[0]).name != "rattle"
-            or arguments[1] != "verdict" or flag_value("--output") != verdicts[0]
+            or arguments[1] != "verdict" or flag_value("--output") != verdict_output
             or arguments.count("--no-fallback") != 1
             or any(arg == "--fallback" or arg.startswith(("--fallback=", "--no-fallback="))
                    for arg in arguments)
@@ -119,18 +135,14 @@ def check(mode, path):
     # Resolve each expected theorem from its exact producer's outputs.
     # All three targets live in the same root package and configuration:
     # the theorem paths must be siblings of the actual native verdict.
-    for expected, producer in (
-        (library_theorem, actions[(library_owner, library_step)]),
-        (owner_name + ".theorem", actions[(owner, "RattleTheorem")]),
-    ):
+    for expected in (library_theorem, owner_name + ".theorem"):
+        _, produced_id, produced_path = claims[expected][0]
         expected_path = str(directory / expected)
-        produced = [int(item) for item in producer["outputIds"]
-                    if artifact_path(item) == expected_path]
         declared = {item for item in inputs if Path(artifact_path(item)).name == expected}
         named = [arg for arg in arguments if Path(arg).name == expected]
-        if len(produced) != 1 or declared != {produced[0]} or named != [expected_path]:
+        if produced_path != expected_path or declared != {produced_id} or named != [expected_path]:
             raise AssertionError(f"missing, repeated, relocated or detached exact verdict theorem {expected}")
-    print(f"{owner}: {action['mnemonic']} -> {verdicts[0]}; "
+    print(f"{owner}: {action['mnemonic']} -> {verdict_output}; "
           f"checked {len(arguments)} command arguments, exact producer-owned library/program theorem inputs, "
           "no fallback, no --axiom and no declared axiom ledger", flush=True)
 
