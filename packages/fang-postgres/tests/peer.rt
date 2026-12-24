@@ -370,8 +370,12 @@ mod partial_io {
             assert_eq!(trace.output.as_slice(),
                 b"P\0\0\0\x10\0ROLLBACK\0\0\0B\0\0\0\x0e\0\0\0\0\0\0\0\x01\0\x01D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\x04\x01S\0\0\0\x04");
         }
+        // Terminate is a new timed operation, with its own deadline.
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
         session.close().unwrap();
-        assert!(log.lock().unwrap().dropped);
+        let trace = log.lock().unwrap();
+        assert_eq!(trace.output.as_slice(), b"X\0\0\0\x04");
+        assert!(trace.dropped);
     }
 
     pub fn check_commands() {
@@ -405,7 +409,15 @@ mod partial_io {
             assert!(trace.input.is_empty() && !trace.dropped);
             assert_eq!(trace.output.as_slice(), REQUEST);
         }
+        // The successful command's trace was checked above; close starts
+        // a separate operation rather than extending that command's deadline.
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
         session.close().unwrap();
+        {
+            let trace = log.lock().unwrap();
+            assert_eq!(trace.output.as_slice(), b"X\0\0\0\x04");
+            assert!(trace.dropped);
+        }
 
         // Independent, fragmented backend transcripts. A trailing command
         // before Ready, even one with the same tag, is not a second result.
