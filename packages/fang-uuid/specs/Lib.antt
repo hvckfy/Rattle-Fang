@@ -3,6 +3,7 @@ from RattleGenerated.Prelude use None, Option, Some, length
 from native.Bool use eqb, leb, ltb
 from std.Bool use cond, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ◌≡◌
 
 -- ASCII hexadecimal digits only.
 abbrev pub decode_digit : ℕ → Option ℕ
@@ -11,17 +12,17 @@ decode_digit byte =
         (cond (leb 97 byte && leb byte 102) (Some (byte - 97 + 10))
             (cond (leb 65 byte && leb byte 70) (Some (byte - 65 + 10)) None))
 
-abbrev pub lower_digit : ℕ → ℕ
+unfoldable pub lower_digit : ℕ → ℕ
 lower_digit digit = cond (ltb digit 10) (48 + digit) (87 + digit)
 
-abbrev pub decode_pair : ℕ → ℕ → Option ℕ
+unfoldable pub decode_pair : ℕ → ℕ → Option ℕ
 decode_pair high low =
     elim (decode_digit high) [
         None ↦ None
       | Some h ↦ elim (decode_digit low) [ None ↦ None | Some l ↦ Some (16 * h + l) ]
     ]
 
-abbrev pub decode_octets : List ℕ → Option (List ℕ)
+unfoldable pub decode_octets : List ℕ → Option (List ℕ)
 decode_octets [] = Some []
 decode_octets (high ∷ low ∷ rest) =
     elim (decode_pair high low) [
@@ -30,10 +31,47 @@ decode_octets (high ∷ low ∷ rest) =
     ]
 decode_octets _ = None
 
-abbrev pub encode_octets : List ℕ → List ℕ
+unfoldable pub encode_octets : List ℕ → List ℕ
 encode_octets [] = []
 encode_octets (byte ∷ rest) =
     lower_digit (byte / 16) ∷ lower_digit (byte % 16) ∷ encode_octets rest
+
+-- Keep small semantic functions opaque to larger proofs. The following
+-- rewrite equations expose exactly their original definitions, selectively,
+-- without branching again through the ASCII class tests in every group.
+pub lower_digit_equation : (digit : ℕ) → lower_digit digit ≡ cond (ltb digit 10) (48 + digit) (87 + digit)
+unfolding lower_digit
+lower_digit_equation digit = refl
+
+pub decode_pair_equation : (high low : ℕ) → decode_pair high low ≡
+    elim (decode_digit high) [
+        None ↦ None
+      | Some h ↦ elim (decode_digit low) [ None ↦ None | Some l ↦ Some (16 * h + l) ]
+    ]
+unfolding decode_pair
+decode_pair_equation high low = refl
+
+pub decode_octets_empty : decode_octets [] ≡ Some []
+unfolding decode_octets
+decode_octets_empty = refl
+
+pub decode_octets_step : (high low : ℕ) (rest : List ℕ) →
+    decode_octets (high ∷ low ∷ rest) ≡
+        elim (decode_pair high low) [
+            None ↦ None
+          | Some byte ↦ elim (decode_octets rest) [ None ↦ None | Some tail ↦ Some (byte ∷ tail) ]
+        ]
+unfolding decode_octets
+decode_octets_step high low rest = refl
+
+pub encode_octets_empty : encode_octets [] ≡ []
+unfolding encode_octets
+encode_octets_empty = refl
+
+pub encode_octets_step : (byte : ℕ) (rest : List ℕ) →
+    encode_octets (byte ∷ rest) ≡ lower_digit (byte / 16) ∷ lower_digit (byte % 16) ∷ encode_octets rest
+unfolding encode_octets
+encode_octets_step byte rest = refl
 
 abbrev join : Option (List ℕ) → Option (List ℕ) → Option (List ℕ)
 join left right =

@@ -1,4 +1,22 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as codec-default_tactic
+from Rattle.core.specs.Lemmas.Auto use auto
+from native.List use elements
+from Rattle.fang_uuid.specs use
+    lower_digit_equation, decode_pair_equation,
+    decode_octets_empty, decode_octets_step, encode_octets_empty, encode_octets_step
+
+-- Each tactic unfolds only the abstraction level whose production
+-- implementation it is checking. A whole UUID proof reuses verified
+-- group contracts rather than re-solving hexadecimal classification.
+pub ruleset codec-default_tactic = (auto, elements)
+pub ruleset codec-encode_digit-default_tactic = (auto, lower_digit_equation)
+pub ruleset codec-decode_pair-default_tactic = (auto, decode_pair_equation)
+pub ruleset codec-encode_pair-default_tactic = (auto, lower_digit_equation, decode_pair_equation)
+pub ruleset codec-decode_2_octets-default_tactic = (auto, elements, decode_octets_empty, decode_octets_step)
+pub ruleset codec-decode_4_octets-default_tactic = (auto, elements, decode_octets_empty, decode_octets_step)
+pub ruleset codec-decode_6_octets-default_tactic = (auto, elements, decode_octets_empty, decode_octets_step)
+pub ruleset codec-encode_2_octets-default_tactic = (auto, elements, decode_octets_empty, decode_octets_step, encode_octets_empty, encode_octets_step)
+pub ruleset codec-encode_4_octets-default_tactic = (auto, elements, decode_octets_empty, decode_octets_step, encode_octets_empty, encode_octets_step)
+pub ruleset codec-encode_6_octets-default_tactic = (auto, elements, decode_octets_empty, decode_octets_step, encode_octets_empty, encode_octets_step)
