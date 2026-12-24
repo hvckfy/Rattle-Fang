@@ -1,0 +1,195 @@
+#![dialect(Rattle)]
+
+use crate::Error;
+
+#[total]
+pub(crate) fn whitespace(bytes: &[u8]) -> usize
+    ensures { result ≡ specs.whitespace bytes.now }
+    ensures { result ≤ length bytes.now }
+{
+    let mut count = 0;
+    for &byte in bytes {
+        if byte != b' ' && byte != b'\t' && byte != b'\r' && byte != b'\n' { break; }
+        count += 1;
+    }
+    count
+}
+
+#[total]
+fn digit(byte: u8) -> bool
+    ensures { result ≡ specs.digit byte }
+{
+    byte >= b'0' && byte <= b'9'
+}
+
+#[derive(Clone, Copy)]
+enum Number { Minus, Zero, Whole, Dot, Fraction, Mark, Sign, Exponent }
+
+#[total]
+fn integer_start(byte: u8) -> Result<Number, Error>
+    ensures { result ≡ specs.integer_start byte }
+{
+    if byte == b'0' { return Ok(Number::Zero); }
+    if digit(byte) { return Ok(Number::Whole); }
+    Err(Error::Protocol)
+}
+
+#[total]
+fn exponent_mark(byte: u8) -> Option<Number>
+    ensures { result ≡ specs.exponent_mark byte }
+{
+    if byte == b'e' || byte == b'E' { Some(Number::Mark) } else { None }
+}
+
+// None leaves the first byte after the number for the enclosing grammar.
+// A minus, decimal point or exponent sign always requires another digit.
+#[total]
+fn numeric_step(state: Number, byte: u8) -> Result<Option<Number>, Error>
+    ensures { result ≡ specs.numeric_step state byte }
+{
+    match state {
+        Number::Minus => Ok(Some(integer_start(byte)?)),
+        Number::Zero => {
+            if digit(byte) { return Err(Error::Protocol); }
+            if byte == b'.' { return Ok(Some(Number::Dot)); }
+            Ok(exponent_mark(byte))
+        }
+        Number::Whole => {
+            if digit(byte) { return Ok(Some(Number::Whole)); }
+            if byte == b'.' { return Ok(Some(Number::Dot)); }
+            Ok(exponent_mark(byte))
+        }
+        Number::Dot => {
+            if digit(byte) { Ok(Some(Number::Fraction)) } else { Err(Error::Protocol) }
+        }
+        Number::Fraction => {
+            if digit(byte) { Ok(Some(Number::Fraction)) } else { Ok(exponent_mark(byte)) }
+        }
+        Number::Mark => {
+            if byte == b'+' || byte == b'-' { return Ok(Some(Number::Sign)); }
+            if digit(byte) { Ok(Some(Number::Exponent)) } else { Err(Error::Protocol) }
+        }
+        Number::Sign => {
+            if digit(byte) { Ok(Some(Number::Exponent)) } else { Err(Error::Protocol) }
+        }
+        Number::Exponent => {
+            if digit(byte) { Ok(Some(Number::Exponent)) } else { Ok(None) }
+        }
+    }
+}
+
+#[total]
+pub(crate) fn numeric(bytes: &[u8]) -> Result<usize, Error>
+    ensures { result ≡ specs.numeric bytes.now }
+    ensures { elim result [ Ok n ↦ (1 ≤ n) × (n ≤ length bytes.now) | Err _ ↦ ⊤ ] }
+{
+    let Some((&first, rest)) = bytes.split_first() else { return Err(Error::Protocol); };
+    let mut state = if first == b'-' { Number::Minus } else { integer_start(first)? };
+    let mut count = 1;
+    for &byte in rest {
+        let Some(next) = numeric_step(state, byte)? else { return Ok(count); };
+        state = next;
+        count += 1;
+    }
+    match state {
+        Number::Zero | Number::Whole | Number::Fraction | Number::Exponent => Ok(count),
+        _ => Err(Error::Protocol),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Quoted {
+    Text, Escape, First, Second, AfterD, Third(bool), Fourth(bool),
+    PairSlash, PairU, PairD, PairLow,
+}
+
+#[total]
+fn hex_next(byte: u8, next: Quoted) -> Result<Option<Quoted>, Error>
+    ensures { result ≡ specs.hex_next byte next }
+{
+    if digit(byte) || (byte >= b'a' && byte <= b'f') || (byte >= b'A' && byte <= b'F') {
+        Ok(Some(next))
+    } else {
+        Err(Error::Protocol)
+    }
+}
+
+#[total]
+fn simple_escape(byte: u8) -> bool
+    ensures { result ≡ specs.simple_escape byte }
+{
+    byte == b'"' || byte == b'\\' || byte == b'/' || byte == b'b'
+        || byte == b'f' || byte == b'n' || byte == b'r' || byte == b't'
+}
+
+// The first two hex digits distinguish D800..DBFF from DC00..DFFF.
+// Carry a pending high surrogate through the last two hex digits. Only
+// a second escape in the low range can return it to ordinary text.
+#[total]
+fn string_step(plain: bool, state: Quoted, byte: u8) -> Result<Option<Quoted>, Error>
+    ensures { result ≡ specs.string_step plain state byte }
+{
+    match state {
+        Quoted::Text => {
+            if byte == b'"' { return Ok(None); }
+            if byte < 32 { return Err(Error::Protocol); }
+            if byte == b'\\' {
+                if plain { return Err(Error::Protocol); }
+                return Ok(Some(Quoted::Escape));
+            }
+            Ok(Some(Quoted::Text))
+        }
+        Quoted::Escape => {
+            if byte == b'u' { return Ok(Some(Quoted::First)); }
+            if simple_escape(byte) { Ok(Some(Quoted::Text)) } else { Err(Error::Protocol) }
+        }
+        Quoted::First => {
+            if byte == b'd' || byte == b'D' { return Ok(Some(Quoted::AfterD)); }
+            hex_next(byte, Quoted::Second)
+        }
+        Quoted::Second => hex_next(byte, Quoted::Third(false)),
+        Quoted::AfterD => {
+            if byte >= b'0' && byte <= b'7' { return Ok(Some(Quoted::Third(false))); }
+            if byte == b'8' || byte == b'9' || byte == b'a' || byte == b'A' || byte == b'b' || byte == b'B' {
+                return Ok(Some(Quoted::Third(true)));
+            }
+            Err(Error::Protocol)
+        }
+        Quoted::Third(high) => hex_next(byte, Quoted::Fourth(high)),
+        Quoted::Fourth(high) => hex_next(byte, if high { Quoted::PairSlash } else { Quoted::Text }),
+        Quoted::PairSlash => {
+            if byte == b'\\' { Ok(Some(Quoted::PairU)) } else { Err(Error::Protocol) }
+        }
+        Quoted::PairU => {
+            if byte == b'u' { Ok(Some(Quoted::PairD)) } else { Err(Error::Protocol) }
+        }
+        Quoted::PairD => {
+            if byte == b'd' || byte == b'D' { Ok(Some(Quoted::PairLow)) } else { Err(Error::Protocol) }
+        }
+        Quoted::PairLow => {
+            if (byte >= b'c' && byte <= b'f') || (byte >= b'C' && byte <= b'F') {
+                Ok(Some(Quoted::Third(false)))
+            } else {
+                Err(Error::Protocol)
+            }
+        }
+    }
+}
+
+// Count both quotes. UTF-8 is checked once for the entire document.
+#[total]
+pub(crate) fn string(bytes: &[u8], plain: bool) -> Result<usize, Error>
+    ensures { result ≡ specs.string plain bytes.now }
+    ensures { elim result [ Ok n ↦ (2 ≤ n) × (n ≤ length bytes.now) | Err _ ↦ ⊤ ] }
+{
+    let Some((&first, rest)) = bytes.split_first() else { return Err(Error::Protocol); };
+    if first != b'"' { return Err(Error::Protocol); }
+    let mut state = Quoted::Text;
+    let mut count = 1;
+    for &byte in rest {
+        count += 1;
+        let Some(next) = string_step(plain, state, byte)? else { return Ok(count); };
+        state = next;
+    }
+    Err(Error::Protocol)
+}

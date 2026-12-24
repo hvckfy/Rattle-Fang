@@ -203,6 +203,8 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 #### NATS frames
 
+**FANG-035 [#354](https://github.com/hvckfy/Rattle-Fang/issues/354) — Hosted verification pending.** The [NATS metadata parser](packages/fang-nats/README.md#info-and-consumer-metadata) specifies bounded progress, scoped INFO and consumer options, and credential quoting. It uses the #350 decimal parser. The remote configuration may change after bind.
+
 **FANG-035 [#350](https://github.com/hvckfy/Rattle-Fang/issues/350) — [Checked on b9f1f3b](https://github.com/hvckfy/Rattle-Fang/actions/runs/51491887697/job/159129504422).** The optional [NATS codec](packages/fang-nats/README.md#single-frame-contracts) specifies the consumed frame and remaining bytes, checked decimal and header bounds, subscription filters, literal subjects and binary PUB encoding. The [matrix](docs/GUARANTEES.md) distinguishes these transitions from INFO metadata, the transport and JetStream acknowledgement.
 
 #### Protobuf wire bounds
