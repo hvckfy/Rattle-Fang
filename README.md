@@ -36,6 +36,7 @@ The independent experimental modules below are available from the default-branch
 | [Outbound HTTP client](packages/fang-http-client/README.md) | Independent experimental native HTTP/1.1 request/response streaming, bounded per-origin pool and synchronous deadlines; HTTPS and HTTP/2 outbound stages remain planned. |
 | [OpenSSL adapter](packages/fang-tls-openssl/README.md) and [HTTPS serving](packages/fang-https-openssl/README.md) | Optional foreign transport and cryptographic contracts; external OpenSSL code and trust configuration remain assumptions, not proved cryptography. |
 | [Crypto provider](packages/fang-crypto/README.md) | Optional owned bounded HMAC-SHA-256 keys, full-length MAC verification and conditional OpenSSL trust boundary; no JOSE or asymmetric provider yet. |
+| [Opaque token primitives](packages/fang-api-auth/README.md) | Optional fixed-profile CSPRNG issuance, canonical wire admission and keyed API-token digests; no store, session policy or authorization. |
 | [Password profile](packages/fang-password/README.md) | Optional fixed Argon2id PHC profile with bounded synchronous admission; exact hosted verification is required; no login/session or worker queue integration. |
 | [Shared OpenSSL backend](packages/fang-openssl-backend/README.md) | Optional native provider used only by the secure packages: source-pinned private 3.5.10 by default, explicit system compatibility; one build selection per supported process. Ordinary TLS stays classical. |
 | [Protocol Buffers](packages/fang-protobuf/README.md) | Bounded native scalar, nested and repeated wire codec; independently verified, no HTTP/2 or gRPC serving. |
@@ -48,6 +49,7 @@ The independent experimental modules below are available from the default-branch
 | [PostgreSQL migration tool](tools/fang-migrate/README.md) | Explicit snapshot plan or locked, transactional apply of bounded additive DDL. No application startup migration or arbitrary SQL. |
 | [SQLx PostgreSQL migration profile](packages/fang-sqlx-profile/README.md) | Bounded SQLx advisory lock ID, digest/manifest/span admission and exact clean ledger-prefix metadata checks; caller-supplied digest provider, no database execution or startup apply. |
 | [SQLx PostgreSQL backend preflight](packages/fang-sqlx-postgres/README.md) | Explicitly owned read-only PostgreSQL session, native digest and strict existing-ledger checks under nonblocking held SQLx lock; no SQL execution or initialization. |
+| [Explicit SQLx PostgreSQL apply](packages/fang-sqlx-postgres/README.md#explicit-trusted-transactional-apply) | Separate caller-reviewed immutable DDL, required historical-schema admission, one transaction per file and strict command acknowledgement with no automatic migration or replay. |
 
 ## Performance
 
