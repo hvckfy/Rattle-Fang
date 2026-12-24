@@ -65,7 +65,7 @@ Benchmark a change that can affect work done on every request or connection.
 | `benchmark` label required | Changes to request parsing, route dispatch, middleware execution, response serialization, buffering, workers, queueing, admission or timeouts outside the automatic paths; opt-in features that run on each request, to check that the disabled path adds no noticeable cost; proof work that changes production code on these paths; any pull request that claims a performance effect. |
 | Not needed | Documentation, tests, proofs that leave production code unchanged, and helpers that run only when a handler calls them. |
 
-The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect. On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
+The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect on this workload; `benchmark-controlled` starts the separate [controlled comparison](#controlled-comparison). On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
 
 On an issue, the label means that the work is expected to provide benchmark evidence. By roadmap item:
 
@@ -80,6 +80,53 @@ One run on a shared runner does not establish a performance effect. A performanc
 ## HTTP/1 JSON startup controls
 
 The [startup diagnostic](../benchmarks/diagnostics.md#json-keep-alive-startup-diagnostic) compares the original [#462](https://github.com/hvckfy/Rattle-Fang/pull/462) images after two full runs showed higher keep-alive P99 at 1,024 clients. Its synchronized, staggered, traced and fixed-rate samples have their own [workflow](../.github/workflows/json-startup.yml). Keep them separate from the latency and rate matrices.
+
+## Controlled comparison
+
+Use the [controlled comparison](../.github/workflows/controlled-benchmark.yml) when a change of about 1% matters, or when the latency matrix shows a small change that might come from the measurement itself. It is opt-in and separate from every matrix on this page. Do not mix its samples with theirs.
+
+- On a pull request, the `benchmark-controlled` label compares the exact head with the event's exact base commit. The label starts the run at once, and each later push starts a new one until the label is removed. The harness comes from the pull request's merge with its base branch, so an older branch works too. GitHub starts no run while the branch has a merge conflict. If someone adds another label, GitHub lists a skipped run for the same commit; the results stay in the run before it.
+- For a fixed pair, give two full commit hashes to a manual run. The harness then comes from the selected branch and both servers from the given commits:
+
+```sh
+gh workflow run controlled-benchmark.yml --repo hvckfy/Rattle-Fang --ref <branch> -f base=<full-commit> -f head=<full-commit>
+```
+
+One job builds both commits with the proof-enabled O3 target of the latency matrix and copies each executable twice. The copies `base-1`, `base-2`, `head-1` and `head-2` are separate files. The [driver](../benchmarks/controlled.py) replaces all four by new files before each repetition, so that a lasting difference between two equal files shows up in the spread, and it stops unless every copy has the SHA-256 digest of its build. If base and head are the same executable, the report says so and the whole run is an A/A control.
+
+It measures keep-alive plaintext and JSON with 16, 256 and 1,024 clients. Client, request count, server settings and network namespace are those of the latency matrix. Sixteen repetitions of six cells and four copies give 384 measured samples.
+
+**Order.** The latency matrix rotates its servers. That moves each server through every position but keeps its neighbors: with one reference commit, 94 of the reference's 96 samples directly follow the head. Here the order is a Latin square that is also balanced for predecessors, after [Williams (1949)](https://doi.org/10.1071/CH9490149):
+
+| Repetition | First | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| 1, 5, 9, 13 | `base-1` | `head-1` | `head-2` | `base-2` |
+| 2, 6, 10, 14 | `head-1` | `base-2` | `base-1` | `head-2` |
+| 3, 7, 11, 15 | `base-2` | `head-2` | `head-1` | `base-1` |
+| 4, 8, 12, 16 | `head-2` | `base-1` | `base-2` | `head-1` |
+
+**Within a cell** the order is balanced: in every four repetitions each copy takes each position once and directly follows each other copy once.
+
+**Between cells** it is not. All cells of a repetition use the same row, so the first sample of a cell always follows the other copy of its own build, on the cell before it. That covers four of the twelve ordered pairs of copies, and each cell always comes after the same other cell. The design keeps the direction even, because each build follows the base as often as the head, but it can't separate what a copy leaves behind from what the previous cell leaves behind. One lead-in sample before each repetition does the same for its first cell. The 16 lead-in samples stay in the results with their mark and take no part in any comparison.
+
+The report records when each sample started and ended. From those times it derives the position, the copy and cell that ran just before, and whether that sample was a lead-in. `coverage` counts the predecessors within a cell, from another cell and from a lead-in separately. The run fails if that order is not complete and balanced, or if any sample fails or lacks a value. A failed run prints no comparison.
+
+**Reading the result.** Every change is a ratio within one cell and repetition.
+
+- **A/B** compares the mean of both head copies with the mean of both base copies.
+- **A/A** compares the two copies of one build. It shows what the measurement does without any change. It compares single samples, so at equal noise its interval is about 1.4 times as wide.
+- **Intervals** are 95% t intervals over 16 values, one for each repetition. For the change over all cells, that value is the mean of the repetition's six cells. The 384 samples share one machine and are not independent observations, so an interval covers the spread within that run only. About one in twenty misses zero by chance.
+- **The A/B change over all cells** in throughput and server CPU per request is the primary result, chosen before any run. An interval that includes both no change and a loss of 1% is reported as **inconclusive**. It is not proof that nothing changed. The other metrics and the single cells help to find a cause; with that many intervals, some miss zero by chance.
+- **CPU shares** show how much of all CPUs the server and the client use while the requests run. Together they keep the CPUs mostly busy, so a change in server cost moves throughput by less than its own size. Server CPU per request is the clearer measure of that cost.
+- **Requests ≥1 s** counts stalled requests over all samples of a build. One stalled connection can move its whole cell.
+
+One run says nothing about the spread between runs, so repeat it before you rely on a small change, even when its interval misses zero. `combine` lists several runs of the same executables, and adds the mean and spread between the runs on one processor, each run as one value. It does not pool runs on different processors. It accepts other commits if they built the same executables, lists the commits of every run, and says so when the runs used different versions of the harness:
+
+```sh
+python3 -I benchmarks/controlled.py combine <first>/controlled-results.json <second>/controlled-results.json
+```
+
+`fang-controlled-comparison-<attempt>` contains `controlled-results.json` with the digests, processor and topology, the order, every per-repetition change and all values, plus the raw latency of every request per sample. A run that was stopped early leaves its samples in `progress.jsonl`.
 
 ## Latency matrix
 
