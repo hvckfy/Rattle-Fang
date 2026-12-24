@@ -72,6 +72,20 @@ jobs:
       - name: Compare exact independent fixtures to Python standard UUID
         working-directory: packages/fang-uuid/tests/consumer
         run: python3 -I ../compare_uuid.py bazel-bin/uuid_fixture
+      - name: Build and verify independent UUIDv7 layout consumer
+        working-directory: packages/fang-uuid/tests/consumer
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:uuid_v7_fixture
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=text \
+            'mnemonic("RattleVerdict", //:uuid_v7_fixture)' > /tmp/uuid-v7-verdict-actions.txt
+          grep -F 'Mnemonic: RattleVerdict' /tmp/uuid-v7-verdict-actions.txt
+          test ! -s bazel-bin/uuid_v7_fixture.verdict.axioms
+      - name: Compare exact independent UUIDv7 fields and timestamp
+        working-directory: packages/fang-uuid/tests/consumer
+        run: python3 -I ../compare_v7.py bazel-bin/uuid_v7_fixture
 
   negative-proofs:
     if: github.event_name != 'push'
@@ -106,3 +120,37 @@ jobs:
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           python3 -I tests/check_proofs.py
+
+  negative-v7-proofs:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Reject planted UUIDv7 field and timestamp defects
+        working-directory: packages/fang-uuid
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          python3 -I tests/check_v7_proofs.py

@@ -6,3 +6,10 @@ rattle_binary(
     deps = ["@fang_uuid//:fang_uuid", "@rattle//library/std"],
     fallback = False,
 )
+
+rattle_binary(
+    name = "uuid_v7_fixture",
+    root = "src/v7_main.rt",
+    deps = ["@fang_uuid//:fang_uuid", "@rattle//library/std"],
+    fallback = False,
+)

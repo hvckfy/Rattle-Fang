@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
+pub from Rattle.core.specs.Lemmas.Auto use auto as v7-default_tactic
 from native.List use elements
 from Rattle.fang_uuid.specs use
     lower_digit_equation, decode_pair_equation,

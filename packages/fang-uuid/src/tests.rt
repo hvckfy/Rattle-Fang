@@ -204,3 +204,68 @@ fn every_compatibility_position_and_octet_class() {
     check_compatibility_positions(b"{919108f7-52d1-4320-9bac-f847db4148a8}", 1, true);
     check_compatibility_positions(b"urn:uuid:919108f7-52d1-4320-9bac-f847db4148a8", 9, true);
 }
+
+#[test]
+fn v7_rfc_vector_and_boundaries() {
+    use super::{V7Error, V7_MAX_UNIX_MS};
+    // RFC 9562 Appendix A.6. rand_b's top two field bits are 01;
+    // the variant is a separate high two-bit prefix 10.
+    let value = Uuid::from_v7_parts(1_645_557_742_000, 0x0cc3, 0x18c4_dc0c_0c07_398f).unwrap();
+    assert_eq!(value.format(), *b"017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
+    assert_eq!(value.v7_timestamp_ms(), Some(1_645_557_742_000));
+    assert_eq!(value.variant(), Variant::Rfc9562);
+    assert_eq!(value.version(), Some(7));
+    let zero = Uuid::from_v7_parts(0, 0, 0).unwrap();
+    assert_eq!(zero.format(), *b"00000000-0000-7000-8000-000000000000");
+    assert_eq!(zero.v7_timestamp_ms(), Some(0));
+    let maximum = Uuid::from_v7_parts(V7_MAX_UNIX_MS, 4095, 0x3fff_ffff_ffff_ffff).unwrap();
+    assert_eq!(maximum.format(), *b"ffffffff-ffff-7fff-bfff-ffffffffffff");
+    assert_eq!(maximum.v7_timestamp_ms(), Some(V7_MAX_UNIX_MS));
+    assert_eq!(Uuid::from_v7_parts(V7_MAX_UNIX_MS + 1, 0, 0), Err(V7Error::TimestampOutOfRange));
+    assert_eq!(Uuid::from_v7_parts(u64::MAX, u16::MAX, u64::MAX), Err(V7Error::TimestampOutOfRange));
+    assert_eq!(Uuid::from_v7_parts(0, 4096, 0), Err(V7Error::RandomOutOfRange));
+    assert_eq!(Uuid::from_v7_parts(0, u16::MAX, 0), Err(V7Error::RandomOutOfRange));
+    assert_eq!(Uuid::from_v7_parts(0, 0, 0x4000_0000_0000_0000), Err(V7Error::RandomOutOfRange));
+    assert_eq!(Uuid::from_v7_parts(0, 0, u64::MAX), Err(V7Error::RandomOutOfRange));
+}
+
+#[test]
+fn v7_preserves_each_supplied_bit_in_its_own_field() {
+    let baseline = Uuid::from_v7_parts(0, 0, 0).unwrap().into_bytes();
+    for bit in 0..48usize {
+        let unix_ms = 1u64 << bit;
+        let mut expected = baseline;
+        expected[5 - bit / 8] |= 1u8 << (bit % 8);
+        let value = Uuid::from_v7_parts(unix_ms, 0, 0).unwrap();
+        assert_eq!(value.into_bytes(), expected);
+        assert_eq!(value.v7_timestamp_ms(), Some(unix_ms));
+    }
+    for bit in 0..12usize {
+        let mut expected = baseline;
+        expected[7 - bit / 8] |= 1u8 << (bit % 8);
+        assert_eq!(Uuid::from_v7_parts(0, 1u16 << bit, 0).unwrap().into_bytes(), expected);
+    }
+    for bit in 0..62usize {
+        let mut expected = baseline;
+        expected[15 - bit / 8] |= 1u8 << (bit % 8);
+        assert_eq!(Uuid::from_v7_parts(0, 0, 1u64 << bit).unwrap().into_bytes(), expected);
+    }
+}
+
+#[test]
+fn v7_timestamp_admission_checks_exact_version_and_variant() {
+    let sample = Uuid::from_v7_parts(123, 17, 987654).unwrap().into_bytes();
+    for number in 0u16..=255 {
+        let byte = number as u8;
+        let mut altered = sample;
+        altered[6] = byte;
+        assert_eq!(Uuid::from_bytes(altered).v7_timestamp_ms(),
+            if byte & 0xf0 == 0x70 { Some(123) } else { None });
+        altered = sample;
+        altered[8] = byte;
+        assert_eq!(Uuid::from_bytes(altered).v7_timestamp_ms(),
+            if byte & 0xc0 == 0x80 { Some(123) } else { None });
+    }
+    assert_eq!(Uuid::from_bytes([0; 16]).v7_timestamp_ms(), None);
+    assert_eq!(Uuid::from_bytes([255; 16]).v7_timestamp_ms(), None);
+}

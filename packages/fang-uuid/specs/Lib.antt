@@ -127,3 +127,38 @@ abbrev pub variant_of : List ℕ → ℕ
 variant_of (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ octet ∷ _) =
     cond (ltb octet 128) 0 (cond (ltb octet 192) 1 (cond (ltb octet 224) 2 3))
 variant_of _ = 0
+
+-- RFC 9562 section 5.7: independent positional field model.
+-- Inputs are mathematical naturals, and checks precede any narrowing.
+abbrev pub v7_octets : ℕ → ℕ → ℕ → List ℕ
+v7_octets unix_ms rand_a rand_b =
+    [ (unix_ms / 1099511627776 % 256), (unix_ms / 4294967296 % 256), (unix_ms / 16777216 % 256), (unix_ms / 65536 % 256), (unix_ms / 256 % 256), (unix_ms / 1 % 256),
+      (112 + rand_a / 256), (rand_a % 256),
+      (128 + rand_b / 72057594037927936), (rand_b / 281474976710656 % 256), (rand_b / 1099511627776 % 256), (rand_b / 4294967296 % 256), (rand_b / 16777216 % 256), (rand_b / 65536 % 256), (rand_b / 256 % 256), (rand_b / 1 % 256) ]
+
+abbrev pub v7_layout : ℕ → ℕ → ℕ → Option (List ℕ)
+v7_layout unix_ms rand_a rand_b =
+    cond (ltb unix_ms 281474976710656 && ltb rand_a 4096 && ltb rand_b 4611686018427387904)
+        (Some (v7_octets unix_ms rand_a rand_b)) None
+
+-- Independent weighted reconstruction of the six timestamp octets.
+abbrev pub v7_timestamp : List ℕ → ℕ
+v7_timestamp (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ _) =
+    1099511627776 * a + 4294967296 * b + 16777216 * c + 65536 * d + 256 * e + f
+v7_timestamp _ = 0
+
+abbrev pub v7_random_a : List ℕ → ℕ
+v7_random_a (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ a ∷ b ∷ _) =
+    256 * (a % 16) + b
+v7_random_a _ = 0
+
+abbrev pub v7_random_b : List ℕ → ℕ
+v7_random_b (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) =
+    72057594037927936 * (a % 64) + 281474976710656 * b + 1099511627776 * c + 4294967296 * d
+        + 16777216 * e + 65536 * f + 256 * g + h
+v7_random_b _ = 0
+
+abbrev pub v7_timestamp_checked : List ℕ → Option ℕ
+v7_timestamp_checked bytes =
+    cond (eqb (length bytes) 16 && eqb (version_of bytes) 7 && eqb (variant_of bytes) 1)
+        (Some (v7_timestamp bytes)) None
