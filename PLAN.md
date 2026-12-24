@@ -203,7 +203,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 #### Native profiler sample and totals
 
-**FANG-035 [#367](https://github.com/hvckfy/Rattle-Fang/issues/367): hosted verification pending.** The optional [meter](tools/fang-prof/README.md#explicit-application-stage-timing) binds samples to a live meter. The candidate covers pre-increment selection, saturating counters, missing readings and maximum duration. Record the exact hosted proof, move rejection, unit and fixture results in the [guarantee matrix](docs/GUARANTEES.md) before marking this slice verified. The external observer remains separate.
+**FANG-035 [#367](https://github.com/hvckfy/Rattle-Fang/issues/367): hosted verification pending.** The optional [meter](tools/fang-prof/README.md#explicit-application-stage-timing) binds samples to a live meter. The candidate covers pre-increment selection, saturating counters, missing readings and maximum duration. Record the exact hosted proof, no-fallback test/consumer verdict, double-use and live-meter move/drop rejections, unit and isolated fixture results in the [guarantee matrix](docs/GUARANTEES.md) before marking this slice verified. The external observer remains separate.
 
 #### NATS frames
 

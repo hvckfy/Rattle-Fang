@@ -100,6 +100,11 @@ def require_reuse_rejection(run, line):
     require_action_rejection(run, diagnostic, fixture_owner, {"//:profile_fixture"})
 
 
+def require_live_borrow_rejection(run, line):
+    diagnostic = rf"^error: this is moved while it is borrowed\n +--> fixture\.rt:{line}:\d+$"
+    require_action_rejection(run, diagnostic, fixture_owner, {"//:profile_fixture"})
+
+
 def build(root, name):
     run = bazel_build(root, "//:fang_prof", negative=name is not None)
     if name is None:
@@ -129,6 +134,40 @@ def reject_reuse(root):
         raise RuntimeError("Restored consumer did not build")
 
 
+def reject_live_meter_move_or_drop(root):
+    # The same public consumer must compile when it consumes the sample before
+    # moving or dropping its issuing meter. The invalid order alone must fail.
+    fixture = root / "fixture.rt"
+    original = fixture.read_text()
+    anchor = "fn main() -> io::Result<()> {\n"
+    if original.count(anchor) != 1:
+        raise RuntimeError("Expected one real fixture entry point")
+    prefix = ("    let issuing_meter = Meter::new();\n"
+              "    let recipient_meter = Meter::new();\n"
+              "    let live_sample = issuing_meter.begin();\n")
+    finish = "    recipient_meter.finish(live_sample, 0);\n"
+    cases = (
+        ("move", "    let moved_meter = issuing_meter;\n", "    drop(moved_meter);\n"),
+        ("drop", "    drop(issuing_meter);\n", ""),
+    )
+    try:
+        for name, consume, cleanup in cases:
+            valid = prefix + finish + consume + cleanup
+            invalid = prefix + consume + finish + cleanup
+            fixture.write_text(original.replace(anchor, anchor + valid, 1))
+            if bazel_build(root, "//:profile_fixture").returncode != 0:
+                raise RuntimeError(f"Equivalent consuming-before-{name} consumer did not build")
+            line = (original[:original.index(anchor) + len(anchor)] + prefix).count("\n") + 1
+            fixture.write_text(original.replace(anchor, anchor + invalid, 1))
+            require_live_borrow_rejection(
+                bazel_build(root, "//:profile_fixture", negative=True), line)
+            print(f"Public fixture rejects {name} of the issuing meter while its sample is live", flush=True)
+    finally:
+        fixture.write_text(original)
+    if bazel_build(root, "//:profile_fixture").returncode != 0:
+        raise RuntimeError("Restored consumer after live meter controls did not build")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="fang-meter-proofs-") as directory:
         root = Path(directory)
@@ -147,6 +186,7 @@ def main():
             source.write_text(original)
             build(root, None)
             reject_reuse(root)
+            reject_live_meter_move_or_drop(root)
         finally:
             subprocess.run(["bazel", "shutdown"], cwd=root, check=False, timeout=60)
 

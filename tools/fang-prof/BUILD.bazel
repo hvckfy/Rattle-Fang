@@ -19,4 +19,5 @@ rattle_binary(
     proofs = [],
     deps = [":fang_prof", "@fang//:fang", "@rattle//library/std"],
     o3 = True,
+    fallback = False,
 )

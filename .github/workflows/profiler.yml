@@ -95,7 +95,37 @@ jobs:
         run: |
           bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false --test_output=errors //:meter_test
+          # Bind the actual executable verdict action to the checked native
+          # profiler theorem. Retain the fully expanded graph for exact review.
+          mkdir "$RUNNER_TEMP/fang-prof-verdicts"
+          for fixture in meter_test_harness meter_test_io_harness profile_fixture; do
+            case "$fixture" in
+              profile_fixture)
+                target=profile_fixture; theorem='fang_prof[.]typing'
+                library=fang_prof; step=RattleTyping ;;
+              *)
+                target=meter_test; theorem='fang_prof[.]tests[.]linked-theorem'
+                library=fang_prof.tests; step=RattleTheorem ;;
+            esac
+            # Include the producer actions themselves, not just paths with
+            # matching basenames among the verdict's declared inputs.
+            native="mnemonic(\"RattleVerdict\", outputs(\".*/${fixture}[.]verdict$\", inputs(\".*/${theorem}$\", inputs(\".*/${fixture}[.]theorem$\", deps(//:${target})))))"
+            shared="mnemonic(\"${step}\", outputs(\".*/${theorem}$\", //:${library}))"
+            own="mnemonic(\"RattleTheorem\", outputs(\".*/${fixture}[.]theorem$\", //:${fixture}))"
+            bazel --batch aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+              --sandbox_default_allow_network=false --output=jsonproto \
+              --include_commandline=true --include_artifacts=true --include_param_files=true \
+              "${native} union ${shared} union ${own}" \
+              > "$RUNNER_TEMP/fang-prof-verdicts/${fixture}.json"
+            python3 -I check_meter_verdict.py "$fixture" "$RUNNER_TEMP/fang-prof-verdicts/${fixture}.json"
+            test ! -e "bazel-bin/${fixture}.verdict.axioms"
+            test ! -L "bazel-bin/${fixture}.verdict.axioms"
+          done
+          for fixture in meter_test_harness meter_test_io_harness profile_fixture; do
+            test -s "$RUNNER_TEMP/fang-prof-verdicts/${fixture}.json"
+          done
           python3 -I -m unittest discover -s . -p 'test_meter_proof_controls.py'
+          python3 -I -m unittest discover -s . -p 'test_meter_verdict.py'
           python3 -I check_meter_proofs.py
       - name: Materialize isolated core instrumentation
         run: |
@@ -181,6 +211,17 @@ jobs:
           python3 -I exercise_grpc.py --binary "$GITHUB_WORKSPACE/packages/fang-grpc/server/bazel-bin/fixture" \
             --core-binary "$RUNNER_TEMP/fang-prof-core/packages/fang-grpc/server/bazel-bin/fixture" \
             --output "$RUNNER_TEMP/fang-prof-output/grpc"
+      - name: Retain exact native verdict graphs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-prof-verdicts-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/fang-prof-verdicts/meter_test_harness.json
+            ${{ runner.temp }}/fang-prof-verdicts/meter_test_io_harness.json
+            ${{ runner.temp }}/fang-prof-verdicts/profile_fixture.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Retain structured profiles
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

@@ -989,6 +989,12 @@ LOGICAL_COUNTERS = {
 }
 
 
+def add_meter_proof_import(text):
+    anchor = "from Rattle.core.specs.Lemmas.Auto use auto\n"
+    return replace_once(text, anchor,
+                        anchor + "pub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n")
+
+
 def transform(root, sample_rate=16, capacity=16384):
     trace_config(sample_rate, capacity)
     stages = []
@@ -1093,8 +1099,8 @@ def transform(root, sample_rate=16, capacity=16384):
     steps.parent.mkdir()
     steps.write_bytes((native / "src/accumulator.rt").read_bytes())
     proofs = root / "proofs/Lib.antt"
-    with proofs.open("a") as out:
-        out.write("\npub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n")
+    # AnTT imports must precede declarations, including proof definitions.
+    proofs.write_text(add_meter_proof_import(proofs.read_text()))
     meter_source = replace_once(meter_source, "#![dialect(Rust)]\n\n", "")
     meter_source += "\n" + "\n".join(f"pub(super) static {name}: Meter = Meter::new();" for name in stages)
     meter_source += "\n" + "\n".join(f"pub(super) const ID_{name}: usize = {index};" for index, name in enumerate(stages))

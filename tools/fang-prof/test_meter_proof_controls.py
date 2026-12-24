@@ -58,6 +58,19 @@ class ProofControls(unittest.TestCase):
             with self.subTest(log=log), self.assertRaises(RuntimeError):
                 checks.require_reuse_rejection(result(log), 123)
 
+    def test_live_borrow_error_is_distinct_and_bound_to_fixture_action(self):
+        borrowed = "error: this is moved while it is borrowed\n  --> fixture.rt:123:25\n"
+        fixture = action("Running the bodies step of", "//:profile_fixture",
+                         "RattleBodies", "_binary", borrowed)
+        test = action("Checking the theorem of", "//:profile_fixture.tests",
+                      "RattleTheorem", "_library", borrowed)
+        checks.require_live_borrow_rejection(result(fixture + test), 123)
+        for log in (test, fixture.replace(borrowed, MOVE_DIAGNOSTIC),
+                    fixture.replace(":123:", ":122:"),
+                    fixture + "ERROR: unrelated compilation failure\n"):
+            with self.subTest(log=log), self.assertRaises(RuntimeError):
+                checks.require_live_borrow_rejection(result(log), 123)
+
 
 if __name__ == "__main__":
     unittest.main()
