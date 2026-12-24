@@ -94,8 +94,15 @@ pub(crate) fn field(scope: Scope, key: &[u8]) -> Field
 #[total]
 fn limit(old: Option<usize>, value: Value<'_>) -> Result<Option<usize>, Error>
     ensures { result ≡ specs.payload_limit old value }
-    ensures { elim result [ Ok n ↦ elim n [
-        Some m ↦ (0 < m) × (m ≤ types.protocol-MAX_PAYLOAD_BYTES) | None ↦ ⊥ ] | Err _ ↦ ⊤ ] }
+    ensures {
+        elim result [
+            Ok n ↦ elim n [
+                Some m ↦ (0 < m) × (m ≤ types.protocol-MAX_PAYLOAD_BYTES)
+                | None ↦ ⊥
+            ]
+            | Err _ ↦ ⊤
+        ]
+    }
 {
     if old.is_some() { return Err(Error::Protocol); }
     let Value::Number(raw) = value else { return Err(Error::Protocol); };

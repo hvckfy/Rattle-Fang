@@ -10,6 +10,7 @@ mod credentials;
 mod lex;
 mod metadata;
 mod info;
+#[cfg(test)]
 mod info_tests;
 mod client;
 pub use crate::client::{Client, Connection, Credentials, LocalTransport, Options, SecureConnector, Subscription, Transport, MAX_SUBSCRIPTIONS, MAX_QUEUED_MESSAGES, MAX_QUEUED_BYTES};
