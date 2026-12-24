@@ -111,20 +111,22 @@ It measures keep-alive plaintext and JSON with 16, 256 and 1,024 clients. Client
 
 The report records when each sample started and ended. From those times it derives the position, the copy and cell that ran just before, and whether that sample was a lead-in. `coverage` counts the predecessors within a cell, from another cell and from a lead-in separately. The run fails if that order is not complete and balanced, or if any sample fails or lacks a value. A failed run prints no comparison.
 
-**Reading the result.** Every change is a ratio within one cell and repetition.
+**Reading the result.** Every change is a ratio within one cell and repetition. The harness averages the logarithms of these ratios, so every mean below is a geometric mean, not an arithmetic one.
 
-- **A/B** compares the mean of both head copies with the mean of both base copies.
+- **A/B** compares the geometric mean of both head copies with that of both base copies.
 - **A/A** compares the two copies of one build. It shows what the measurement does without any change. It compares single samples, so at equal noise its interval is about 1.4 times as wide.
-- **Intervals** are 95% t intervals over 16 values, one for each repetition. For the change over all cells, that value is the mean of the repetition's six cells. The 384 samples share one machine and are not independent observations, so an interval covers the spread within that run only. About one in twenty misses zero by chance.
+- **Intervals** are 95% t intervals over 16 values, one for each repetition. For the change over all cells, that value is the mean log ratio of the repetition's six cells. The 384 samples share one machine and are not independent observations, so an interval covers the spread within that run only. About one in twenty misses zero by chance.
 - **The A/B change over all cells** in throughput and server CPU per request is the primary result, chosen before any run. An interval that includes both no change and a loss of 1% is reported as **inconclusive**. It is not proof that nothing changed. The other metrics and the single cells help to find a cause; with that many intervals, some miss zero by chance.
 - **CPU shares** show how much of all CPUs the server and the client use while the requests run. Together they keep the CPUs mostly busy, so a change in server cost moves throughput by less than its own size. Server CPU per request is the clearer measure of that cost.
 - **Requests ≥1 s** counts stalled requests over all samples of a build. One stalled connection can move its whole cell.
 
-One run says nothing about the spread between runs, so repeat it before you rely on a small change, even when its interval misses zero. `combine` lists several runs of the same executables, and adds the mean and spread between the runs on one processor, each run as one value. It does not pool runs on different processors. It accepts other commits if they built the same executables, lists the commits of every run, and says so when the runs used different versions of the harness:
+One run says nothing about the spread between runs, so repeat it before you rely on a small change, even when its interval misses zero. `combine` lists several runs of the same executables. For runs on the same kind of machine it adds their geometric mean and the spread between them, each run as one value. It does not pool different processors or CPU counts, or hosted runners with other machines. It accepts other commits if they built the same executables, lists the commits of every run, and says so when the runs used different versions of the harness:
 
 ```sh
 python3 -I benchmarks/controlled.py combine <first>/controlled-results.json <second>/controlled-results.json
 ```
+
+`combine` takes no result from a file on trust. It checks that all 400 samples are there in the scheduled order, derives the metrics, the order and the comparison from the raw measurements again, and stops if a saved value differs. It also stops if a run and attempt is listed twice, or if two runs share a sample. That finds incomplete, edited and repeated files. It can't tell whether the raw measurements themselves are genuine, so compare the file with the artifact of its hosted run.
 
 `fang-controlled-comparison-<attempt>` contains `controlled-results.json` with the digests, processor and topology, the order, every per-repetition change and all values, plus the raw latency of every request per sample. A run that was stopped early leaves its samples in `progress.jsonl`.
 

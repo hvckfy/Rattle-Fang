@@ -42,6 +42,7 @@ CONTRASTS = {"head_base": "A/B: head against base", "base_copies": "A/A: base co
 # Two-sided 95% quantiles of Student's t, by degrees of freedom: up to ten runs, and sixteen repetitions.
 T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 15: 2.131}
 RUN_LIMIT = 10
+SCHEMA = 1
 SHARES = ("server_cpu_share", "client_cpu_share")
 HARNESS = ("controlled.py", "run.py")
 IDENTICAL = "**Base and head are the same executable, byte for byte.** Every comparison below is an A/A control."
@@ -49,6 +50,17 @@ IDENTICAL = "**Base and head are the same executable, byte for byte.** Every com
 
 def build_of(arm):
     return arm.partition("-")[0]
+
+
+def settings():
+    """The design, as every report states it."""
+    return dict(arms=list(ARMS), square=[list(row) for row in SQUARE], cells=[list(cell) for cell in CELLS],
+                repetitions=REPETITIONS, requests_per_sample=REQUESTS, mode="keep-alive", requests_per_connection=16,
+                copies="new files before each repetition", primary=dict(contrast="head_base", metrics=list(PRIMARY), loss_percent=LOSS))
+
+
+def options_of(lead_in):
+    return dict(variant="lead-in" if lead_in else "controlled", requests=REQUESTS, stagger_ms=0, trace=False)
 
 
 def schedule():
@@ -159,6 +171,10 @@ def analyze(row, cpus):
             raise ValueError(f"{name} is not a positive number: {value}")
     if measurement["successes"] != REQUESTS or measurement["errors"] or measurement["unattempted"]:
         raise ValueError("wrong number of requests")
+    if not math.isclose(metrics["requests_per_second"] * measurement["elapsed_seconds"], REQUESTS, rel_tol=1e-9):
+        raise ValueError("the throughput is not that of the elapsed time")
+    if not metrics["p50_ms"] <= metrics["p95_ms"] <= metrics["p99_ms"]:
+        raise ValueError("the latency percentiles are out of order")
     row["metrics"] = metrics
 
 
@@ -167,7 +183,7 @@ def percent(logarithm):
 
 
 def estimate(values):
-    """Mean of log ratios with a 95% interval, as percent changes."""
+    """Mean of log ratios with a 95% interval, as percent changes. In percent, that mean is a geometric one."""
     mean, deviation = statistics.mean(values), statistics.stdev(values)
     half = T95[len(values) - 1] * deviation / math.sqrt(len(values))
     return dict(count=len(values), higher=sum(value > 0 for value in values), mean_log_ratio=mean,
@@ -264,8 +280,8 @@ def summary(report):
     metrics = [name for name in METRICS if name != "client_cpu_us_per_request"]
     lines += [
         "### All cells", "",
-        f"Mean change with its 95% interval over {REPETITIONS} repetitions. Each repetition gives one value, the mean over its "
-        f"{len(CELLS)} cells.", "",
+        f"Geometric mean of the change with its 95% interval over {REPETITIONS} repetitions. Each repetition gives one value, "
+        f"the mean log ratio of its {len(CELLS)} cells.", "",
         "| Metric | " + " | ".join(CONTRASTS.values()) + " |", "| --- |" + " ---: |" * len(CONTRASTS),
         *(f"| {title} | " + " | ".join(show(comparison["overall"][metric][name]) for name in CONTRASTS) + " |"
           for metric, title in METRICS.items()), "",
@@ -274,7 +290,7 @@ def summary(report):
         lines += ["What the A/B change over all cells says about this run alone. Repeat the run before you rely on it, because these "
                   "intervals leave out the spread between runs:", "", *readings(comparison["overall"]), ""]
     lines += [
-        "### Each cell", "",
+        "### Each cell", "", f"Geometric mean of the {REPETITIONS} paired changes with its 95% interval.", "",
         "| Payload | Clients | Comparison | " + " | ".join(METRICS[metric] for metric in metrics) + " |",
         "| --- | ---: | --- |" + " ---: |" * len(metrics),
     ]
@@ -303,7 +319,8 @@ def summary(report):
         f"- Within a cell every copy took each position and directly followed each other copy {REPETITIONS // len(SQUARE)} times. "
         "Between cells the order is not balanced: the first sample of a cell always followed the other copy of its own build, "
         "on the cell before it or on a lead-in.",
-        "- An A/A column compares single samples and the A/B column means of two, so at equal noise an A/A interval is about 1.4 times as wide.",
+        "- Every change is computed from logarithms of ratios, so all means of changes and of copies are geometric, not arithmetic.",
+        "- An A/A column compares single samples and the A/B column geometric means of two, so at equal noise an A/A interval is about 1.4 times as wide.",
         "- About one in twenty of these intervals misses zero by chance alone, even between identical executables. Read the A/B change next to both A/A columns.",
         "- The server and the client share all CPUs and keep them busy together, so a change in server cost moves throughput by less than its own size.",
         "- The last column counts requests that took 1 s or more, over all samples of a build. One stalled connection can move its whole cell.",
@@ -336,9 +353,8 @@ def measure(report, binaries, output, sample=run.sample, clock=time.monotonic, r
                 renew()
             except (OSError, ValueError) as error:
                 return fail(f"repetition {repetition}: {error}")
-        options = dict(variant="lead-in" if lead_in else "controlled", requests=REQUESTS, stagger_ms=0, trace=False)
         started = clock() - begin
-        row = sample(arm, workload, clients, "keep-alive", repetition, binaries, output, env, options)
+        row = sample(arm, workload, clients, "keep-alive", repetition, binaries, output, env, options_of(lead_in))
         row.update(lead_in=lead_in, started_seconds=started, finished_seconds=clock() - begin)
         report["samples"].append(row)
         if row["status"] == "passed":
@@ -398,29 +414,84 @@ def topology(cpus, root=Path("/sys/devices/system/cpu")):
                   for name in ("physical_package_id", "core_id", "thread_siblings_list")} for cpu in cpus}
 
 
+def agrees(saved, value):
+    """Whether a saved value is the recomputed one. Another Python or C library may round the last digits differently."""
+    if isinstance(value, float):
+        return isinstance(saved, float) and math.isclose(saved, value, rel_tol=1e-9, abs_tol=1e-9)
+    if isinstance(value, dict):
+        return isinstance(saved, dict) and saved.keys() == value.keys() and all(agrees(saved[name], value[name]) for name in value)
+    if isinstance(value, (list, tuple)):
+        return isinstance(saved, (list, tuple)) and len(saved) == len(value) and all(map(agrees, saved, value))
+    return type(saved) is type(value) and saved == value
+
+
+def recompute(report):
+    """Compare a saved run again from its raw samples. Each value that the file derives from them must agree: the
+    metrics, the order, its coverage and the comparison."""
+    metadata = report["metadata"]
+    if (report["matrix"], report["schema_version"], report["status"], report["reason"]) != ("controlled", SCHEMA, "passed", None):
+        raise ValueError("only complete controlled runs can be combined")
+    if report["settings"] != settings():
+        raise ValueError("the run has another design than this harness")
+    images = metadata["binaries"]
+    if any(images[arm] != images[f"{build_of(arm)}-1"] for arm in ARMS):
+        raise ValueError("the copies of a build differ")
+    if metadata["identical_builds"] is not (images["base-1"]["sha256"] == images["head-1"]["sha256"]):
+        raise ValueError("the run says wrongly whether its builds are identical")
+    rows = []
+    for saved in report["samples"]:
+        row = {name: value for name, value in saved.items() if name not in ("metrics", "order")}
+        if (row["status"], row["measurement"]["status"], row["mode"]) != ("passed", "passed", "keep-alive") \
+                or row["diagnostic"] != options_of(row["lead_in"]):
+            raise ValueError(f"{row['logs']} is not a passed sample of this design")
+        analyze(row, len(metadata["cpu_affinity"]))
+        taken = row["finished_seconds"] - row["started_seconds"]
+        if not (row["started_seconds"] >= 0 and row["measurement"]["elapsed_seconds"] <= taken < math.inf):
+            raise ValueError(f"{row['logs']} has impossible times")
+        rows.append(row)
+    ordered = record_order(rows)
+    if [(row["framework"], row["workload"], row["clients"], row["repetition"], row["lead_in"]) for row in ordered] != list(schedule()):
+        raise ValueError("the samples are not the whole schedule in its order")
+    counts, comparison = check_order(rows), compare(rows)
+    for saved, row in zip(report["samples"], rows):
+        for name in ("metrics", "order"):
+            if not agrees(saved[name], row[name]):
+                raise ValueError(f"{row['logs']}: the saved {name} do not match its measurement")
+    if not agrees(report["coverage"], counts) or not agrees(report["comparison"], comparison):
+        raise ValueError("the saved comparison does not follow from the samples")
+    return comparison
+
+
 def combine(reports):
-    """Compare whole runs of the same executables. Runs on different processors stay apart."""
-    identities, versions, processors = [], [], {}
+    """Compare whole runs of the same executables, each recomputed from its samples. Runs on different processors, or on
+    hosted runners and other machines, stay apart."""
+    identities, versions, processors, names, samples = [], [], {}, set(), set()
     if len(reports) > RUN_LIMIT:
         raise ValueError(f"combine at most {RUN_LIMIT} runs")
     lines = ["## Controlled runs", "", "| Run | Base | Head | Processor |", "| --- | --- | --- | --- |"]
     for index, report in enumerate(reports, 1):
+        comparison = recompute(report)
         metadata = report["metadata"]
-        if report.get("matrix") != "controlled" or report["status"] != "passed" or not report["comparison"]:
-            raise ValueError("only complete controlled runs can be combined")
-        images = {name: metadata["binaries"][name]["sha256"] for name in ("base-1", "head-1", "client")}
-        identities.append((images, report["settings"]))
+        identities.append({name: metadata["binaries"][name]["sha256"] for name in ("base-1", "head-1", "client")})
         versions.append(metadata["harness"])
-        if any(report["samples"] == other["samples"] for other in reports[:index - 1]):
-            raise ValueError("a run is listed twice")
         name = f"{metadata['run_id']} attempt {metadata['run_attempt']}" if metadata["run_id"] else f"local {index}"
-        processors.setdefault(metadata["cpu_model"], []).append((name, report))
+        if name in names:
+            raise ValueError(f"run {name} is listed twice")
+        names.add(name)
+        # No clock and no measurement repeats to the last digit, so a sample found in two runs was copied.
+        for row in report["samples"]:
+            sample = json.dumps([row["started_seconds"], row["finished_seconds"], row["measurement"]], sort_keys=True)
+            if sample in samples:
+                raise ValueError(f"run {name} repeats a sample: {row['logs']}")
+            samples.add(sample)
+        machine = "hosted runner" if metadata["runner_image"] else "another machine"
+        processors.setdefault(f"{metadata['cpu_model']}, {len(metadata['cpu_affinity'])} CPUs, {machine}", []).append((name, comparison))
         lines.append(f"| {name} | `{metadata['revisions']['base']}` | `{metadata['revisions']['head']}` | {metadata['cpu_model']} |")
     if not reports:
         raise ValueError("no run is given")
     if any(identity != identities[0] for identity in identities):
-        raise ValueError("the runs compare different executables or settings")
-    identical = identities[0][0]["base-1"] == identities[0][0]["head-1"]
+        raise ValueError("the runs compare different executables")
+    identical = identities[0]["base-1"] == identities[0]["head-1"]
     lines.append("")
     if identical:
         lines += [IDENTICAL, ""]
@@ -430,11 +501,11 @@ def combine(reports):
         lines += [f"### {processor}", "", "| Run | Metric | " + " | ".join(CONTRASTS.values()) + " |",
                   "| --- | --- |" + " ---: |" * len(CONTRASTS)]
         between = {} if len(group) == 1 else {metric: {name: estimate(
-            [report["comparison"]["overall"][metric][name]["mean_log_ratio"] for _, report in group])
+            [comparison["overall"][metric][name]["mean_log_ratio"] for _, comparison in group])
             for name in CONTRASTS} for metric in METRICS}
         for metric, title in METRICS.items():
-            for run_name, report in group:
-                values = report["comparison"]["overall"][metric]
+            for run_name, comparison in group:
+                values = comparison["overall"][metric]
                 lines.append(f"| {run_name} | {title} | " + " | ".join(show(values[name]) for name in CONTRASTS) + " |")
             if between:
                 lines.append(f"| **Between {len(group)} runs** | {title} | " + " | ".join(
@@ -442,8 +513,9 @@ def combine(reports):
         if between and not identical:
             lines += ["", "What the A/B change between these runs says:", "", *readings(between)]
         lines += ["", "One run gives no spread between runs." if not between else
-                  "A run's own interval covers the spread within it. The row between runs treats each run as one value.", ""]
-    lines.append("Runs on different processors are not pooled.")
+                  "A run's own interval covers the spread within it. The row between runs is the geometric mean of the runs' changes, "
+                  "each run as one value.", ""]
+    lines.append("Runs on different processors are not pooled, and neither are hosted runners and other machines.")
     return "\n".join(lines) + "\n"
 
 
@@ -489,11 +561,8 @@ def main(arguments=None):
         revisions=revisions, binaries=images, connection_tracking=tracking, topology=topology(cpus),
         identical_builds=images["base-1"]["sha256"] == images["head-1"]["sha256"])
     report = dict(
-        schema_version=1, matrix="controlled", status="incomplete", reason=None, metadata=metadata,
-        settings=dict(arms=list(ARMS), square=[list(row) for row in SQUARE], cells=[list(cell) for cell in CELLS],
-                      repetitions=REPETITIONS, requests_per_sample=REQUESTS, mode="keep-alive", requests_per_connection=16,
-                      copies="new files before each repetition", primary=dict(contrast="head_base", metrics=list(PRIMARY), loss_percent=LOSS)),
-        samples=[], coverage=None, comparison=None)
+        schema_version=SCHEMA, matrix="controlled", status="incomplete", reason=None, metadata=metadata,
+        settings=settings(), samples=[], coverage=None, comparison=None)
 
     def sample(*case):
         row = run.sample(*case)
