@@ -75,7 +75,7 @@ Registries are a separate distribution channel. Fang 0.1.0 is listed in the unof
 
 ## Changelog
 
-The [changelog](../CHANGELOG.md) lists the user-visible changes of each version, newest first. Its `Unreleased` section holds the changes on `master` that have yet to move into a numbered section. A pull request adds an entry to `Unreleased` for each of these changes.
+The [changelog](../CHANGELOG.md) lists the user-visible changes of each version, newest first. Its `Unreleased` section holds the changes on `master` that have yet to move into a numbered section. Use `Unreleased` for ordinary pull requests. A release pull request records its own changes in the new numbered section. The following changes require an entry.
 
 - a new, removed or renamed crate-root export, or a change to its signature, contract clauses, fields, variants or trait obligations
 - documented behavior, such as status codes, header fields, framing, connection handling, limits, defaults, error classes, documented error text and timing
@@ -89,7 +89,7 @@ A difference confined to an internal origin path, a binding record or the setup 
 
 Tests, proofs, benchmarks, CI and documentation that change none of these need no entry. Neither do the consumer, example and fixture modules of a package, a build or verification pilot that offers nothing to depend on or run, or a tool that only this repository's CI runs, such as the API inventory. A change in verification scope alone belongs in the [guarantee and evidence matrix](GUARANTEES.md). The pull request description says which case applies, and the reviewer checks it.
 
-Write one present-tense entry per `- ` list item under a group heading. Indent continuations by at least two spaces. An entry can start with a code fence or put it on a continuation line indented by two spaces. Indent the closing fence by two spaces. Keep related entries together by module or public item. Name the exact public items, link the reference documentation or pull request and describe the difference from the previous version. If the same item changes again while its entry is under `Unreleased`, update that entry. Once it moves into a numbered section, record subsequent changes under `Unreleased`. Choose one group per entry.
+Write one present-tense entry per `- ` list item under a group heading. Indent continuations by at least two spaces. An entry can start with a code fence or put it on a continuation line indented by two spaces. Indent the closing fence by two spaces. Keep related entries together by module or public item. Name the exact public items, link the reference documentation or pull request and describe the difference from the previous version. If the same item changes again while its entry is under `Unreleased`, update that entry. After the release pull request merges, record subsequent changes under `Unreleased`. Choose one group per entry.
 
 | Group | Contents |
 | --- | --- |
@@ -101,7 +101,7 @@ Write one present-tense entry per `- ` list item under a group heading. Indent c
 | Security | Fixes with a security effect. |
 | Optional packages and tools | All changes to the optional packages and tools, which do not share the version of the `fang` module. An entry names the module and its declared version (or the absence of one), and says when a change is breaking or a security fix. |
 
-A release pull request renames `Unreleased` to the new version and starts an empty `Unreleased` above it. Copy the single release line from the previous version using the new version, the canonical Fang release URL and the exact Rattle and Bazel pins from the proposed release. Link repository files in released entries to that version’s tag. The heading and links describe the proposed release. The tag and release page can still be pending. Verify publication and independent reproduction separately in [release status](STATUS.md#release-and-installation). Change a published section only to correct an error.
+A release pull request renames `Unreleased` to the new version and starts an empty `Unreleased` above it. For example, if the release pull request updates the Fang version required by an optional module, record that requirement in the numbered section. Copy the single release line from the previous version using the new version, the canonical Fang release URL and the exact Rattle and Bazel pins from the proposed release. Link repository files in released entries to that version’s tag. The heading and links describe the proposed release. The tag and release page can still be pending. Verify publication and independent reproduction separately in [release status](STATUS.md#release-and-installation). Change a published section only to correct an error.
 
 The [documentation workflow](../.github/workflows/docs.yml) runs the [structure check](../scripts/check-changelog.py) on PRs and pushes to `master`. It validates section and group order, canonical versions, release line format and the newest version against `MODULE.bazel`. It requires both backfilled sections, `0.1.0` and `0.2.0`, with their original toolchain pins. It works offline. Reviewers check that every published section remains present, including later versions, and verify entry completeness, group choice and future toolchain values. The tag workflow checks the module version independently and does not run this changelog check.
 
