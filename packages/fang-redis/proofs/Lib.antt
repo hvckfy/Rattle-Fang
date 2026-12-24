@@ -1,20 +1,21 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use max
+from Prim.Native.Nat use max, ℕ, ◌≤◌
+from RattleOwnership.References use RefValue
 from RattleGenerated.Prelude use List, Some, length, take, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌∷◌, []
 from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.fang_redis.types use resp-Reply
-from Rattle.fang_redis.specs use forest_height, forest_nodes, height, nodes
-from native.List use get_elem?, take-append-drop, take_of_length-le
+from Rattle.fang_redis.specs use arguments, bulk, forest_height, forest_nodes, height, nodes
+from native.List use drop-drop, get_elem?, length-drop, lengths, take-append-drop, take_of_length-le
 from std.Path use sym, ◌∙◌
 pub from Rattle.core.specs.Lemmas.Auto use auto as slots-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as decimal-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use with_lists as decimal-length-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as command-default_tactic
-pub from Rattle.core.specs.Lemmas.Auto use auto as resp-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as client-impl-Source-for-Wire-T-take-default_tactic
 
 pub popped : {A : Type 0} (xs : List A) (x : A)
     → get_elem? xs (length xs - 1) ≡ Some x
@@ -26,6 +27,7 @@ popped xs x hit =
 pub ruleset slots-impl-Slots-T-acquire-default_tactic = (auto, popped)
 
 pub ruleset framing-take-default_tactic = (auto, take-append-drop)
+pub ruleset resp-default_tactic = (auto, drop-drop, length-drop)
 
 pub nodes_push : (xs : List resp-Reply) (x : resp-Reply)
     → forest_nodes (xs ++ [ x ]) ≡ forest_nodes xs + nodes x
@@ -38,3 +40,11 @@ height_push [] x = omega
 height_push (_ ∷ xs) x = omega (height_push xs x)
 
 pub ruleset framing-impl-Pending-push-default_tactic = (auto, nodes_push, height_push)
+
+pub arguments_grow : (out : List ℕ) (fields : List (RefValue (List ℕ)))
+    → length out ≤ length (arguments out fields)
+arguments_grow out [] = omega
+arguments_grow out (arg ∷ rest) =
+    omega (lengths, arguments_grow (bulk out arg.now) rest)
+
+pub ruleset command-append_command-default_tactic = (auto, arguments_grow)

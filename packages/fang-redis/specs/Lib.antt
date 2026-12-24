@@ -1,13 +1,21 @@
-from Prim.Native.Nat use max, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use max, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.core.specs.Numbers.Decimal use of_natural
 from RattleOwnership.References use RefValue
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
 use Rattle.fang_redis.types as types
 from native.Bool use eqb, ltb
-from native.List use length
+from native.List use drop, length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- A finite source has a known unread suffix. A socket need not have
+-- the next bytes in memory, even if a header declared their length.
+abbrev pub advanced : Bool → ℕ → List ℕ → List ℕ → Type 0
+advanced finite count before after =
+    finite ≡ true → (length after + count ≡ length before) × (after ≡ drop count before)
 
 -- Evaluate a decimal prefix in the naturals. Only the first failing byte
 -- determines the error, even if the remaining bytes contain other faults.
@@ -55,6 +63,18 @@ abbrev pub valid_command : ℕ → List (RefValue (List ℕ)) → Bool
 valid_command _ [] = false
 valid_command limit (verb ∷ rest) =
     cond (ltb limit (length (verb ∷ rest))) false (ltb 0 (length verb.now))
+
+abbrev pub largest : List (RefValue (List ℕ)) → ℕ
+largest [] = 0
+largest (arg ∷ rest) = max (length arg.now) (largest rest)
+
+abbrev pub command_error : List ℕ → List (RefValue (List ℕ)) → types.resp-Error → Type 0
+command_error out fields reason =
+    cond (valid_command types.resp-MAX_COMMAND_ARGS fields)
+      ((reason ≡ types.resp-Error.Limit)
+        × ((types.resp-MAX_VALUE_BYTES < largest fields)
+          ⊎ (types.resp-MAX_FRAME_BYTES < length (command out fields))))
+      (reason ≡ types.resp-Error.InvalidInput)
 
 -- The recursive option and vector use the compiler's copies of Option
 -- and List. Every value spends one node. Only arrays add to the height.

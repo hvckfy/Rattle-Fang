@@ -32,6 +32,8 @@ CASES = [
     ("resp", "impl-Decoder-S-value", "self.budget.node(depth)?;", ""),
     ("resp", "impl-Decoder-S-value", "self.value(next)?", "self.value(depth)?"),
     ("resp", "read_reply_bounded", "decoder.budget.used()", "0"),
+    ("resp", "read_reply_bounded", "decoder.budget.used()", "limit.min(MAX_FRAME_BYTES)"),
+    ("resp", "decode", "framing::exact(source.bytes)?;", ""),
     ("decimal", "digits", "byte > b'9'", "byte > b':'"),
     ("decimal", "digits", "10 * value as u128", "9 * value as u128"),
     ("decimal", "digits", "next > limit as u128", "next >= limit as u128"),
@@ -42,8 +44,11 @@ CASES = [
     ("command", "header", 'count.to_string().as_bytes())?;\n    append(out, b"\\r\\n")',
                           'count.to_string().as_bytes())?;\n    append(out, b"\\n\\r")'),
     ("command", "bulk", "header(out, b'$', bytes.len())?;", "header(out, b'$', 0)?;"),
+    ("command", "bulk", "bytes.len() > MAX_VALUE_BYTES", "bytes.len() >= MAX_VALUE_BYTES"),
     ("command", "valid", "fields.len() > MAX_COMMAND_ARGS", "fields.len() >= MAX_COMMAND_ARGS"),
     ("command", "append_command", "header(out, b'*', fields.len())?;", "header(out, b'*', 0)?;"),
+    ("command", "append_command", "header(out, b'*', fields.len())?;",
+        "if fields.len() == 1 { return Err(Error::Limit); }\n    header(out, b'*', fields.len())?;"),
     ("command", "encode_command", "Ok(out)", "Ok(Vec::new())"),
 ]
 

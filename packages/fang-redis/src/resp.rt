@@ -39,7 +39,19 @@ pub enum Reply {
 }
 
 pub(crate) trait Source {
-    fn take(&mut self, out: &mut [u8]) -> Result<(), Error>;
+    // Only a source with the whole input in memory can expose its suffix.
+    // A transport may prefetch or block while filling a single request.
+    ghost finite: { Bool } = { false };
+    ghost unread: { Self → List ℕ } = { λ _. [] };
+
+    fn take(&mut self, out: &mut [u8]) -> Result<(), Error>
+        ensures {
+            elim result [
+                Ok _ ↦ (specs.advanced finite (length out.old) (unread self.old) (unread self.new))
+                    × (finite ≡ true → out.new ++ unread self.new ≡ unread self.old)
+              | Err _ ↦ ⊤
+            ]
+        };
 }
 
 struct SliceSource<'a> {
@@ -47,6 +59,9 @@ struct SliceSource<'a> {
 }
 
 impl Source for SliceSource<'_> {
+    ghost finite = { true };
+    ghost unread = { λ s. s.bytes.now };
+
     fn take(&mut self, out: &mut [u8]) -> Result<(), Error> {
         framing::take(&mut self.bytes, out)
     }
@@ -64,6 +79,9 @@ impl<S: Source> Decoder<'_, S> {
                 Ok _ ↦ (self.new.budget.nodes ≡ self.old.budget.nodes)
                     × (self.new.budget.limit ≡ self.old.budget.limit)
                     × (self.new.budget.left + length out.old ≡ self.old.budget.left)
+                    × (self.new.source.new ≡ self.old.source.new)
+                    × specs.advanced S-Source.finite (length out.old)
+                        (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
               | Err _ ↦ ⊤
             ]
         }
@@ -80,6 +98,9 @@ impl<S: Source> Decoder<'_, S> {
                 Ok _ ↦ (self.new.budget.nodes ≡ self.old.budget.nodes)
                     × (self.new.budget.limit ≡ self.old.budget.limit)
                     × (self.new.budget.left + 1 ≡ self.old.budget.left)
+                    × (self.new.source.new ≡ self.old.source.new)
+                    × specs.advanced S-Source.finite 1
+                        (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
               | Err _ ↦ ⊤
             ]
         }
@@ -96,6 +117,9 @@ impl<S: Source> Decoder<'_, S> {
                     × (self.new.budget.limit ≡ self.old.budget.limit)
                     × (self.new.budget.left + length bytes + 2 ≡ self.old.budget.left)
                     × (length bytes ≤ types.resp-MAX_LINE_BYTES)
+                    × (self.new.source.new ≡ self.old.source.new)
+                    × specs.advanced S-Source.finite (length bytes + 2)
+                        (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
               | Err _ ↦ ⊤
             ]
         }
@@ -119,6 +143,9 @@ impl<S: Source> Decoder<'_, S> {
                     × (depth + specs.height reply ≤ types.resp-MAX_NESTING)
                     × (self.new.budget.limit ≡ self.old.budget.limit)
                     × (self.new.budget.left + 3 * specs.nodes reply ≤ self.old.budget.left)
+                    × (self.new.source.new ≡ self.old.source.new)
+                    × specs.advanced S-Source.finite (self.old.budget.left - self.new.budget.left)
+                        (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
               | Err _ ↦ ⊤
             ]
         }
@@ -163,18 +190,6 @@ impl<S: Source> Decoder<'_, S> {
     }
 }
 
-pub(crate) fn read_reply<S: Source>(source: &mut S) -> Result<Reply, Error>
-    ensures {
-        elim result [
-            Ok reply ↦ (specs.nodes reply ≤ types.resp-MAX_ARRAY_ITEMS)
-                × (specs.height reply ≤ types.resp-MAX_NESTING)
-          | Err _ ↦ ⊤
-        ]
-    }
-{
-    Ok(read_reply_bounded(source, MAX_FRAME_BYTES)?.0)
-}
-
 pub(crate) fn read_reply_bounded<S: Source>(source: &mut S, limit: usize) -> Result<(Reply, usize), Error>
     ensures {
         elim result [
@@ -182,6 +197,7 @@ pub(crate) fn read_reply_bounded<S: Source>(source: &mut S, limit: usize) -> Res
                 × (specs.height pair.0 ≤ types.resp-MAX_NESTING)
                 × (3 * specs.nodes pair.0 ≤ pair.1)
                 × (pair.1 ≤ limit) × (pair.1 ≤ types.resp-MAX_FRAME_BYTES)
+                × specs.advanced S-Source.finite pair.1 (S-Source.unread source.old) (S-Source.unread source.new)
           | Err _ ↦ ⊤
         ]
     }
@@ -197,6 +213,7 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error>
         elim result [
             Ok reply ↦ (specs.nodes reply ≤ types.resp-MAX_ARRAY_ITEMS)
                 × (specs.height reply ≤ types.resp-MAX_NESTING)
+                × (3 * specs.nodes reply ≤ length frame.now)
                 × (length frame.now ≤ types.resp-MAX_FRAME_BYTES)
           | Err _ ↦ ⊤
         ]
@@ -206,8 +223,9 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error>
         return Err(Error::Limit);
     }
     let mut source = SliceSource { bytes: frame };
-    let value = read_reply(&mut source)?;
+    let (value, used) = read_reply_bounded(&mut source, MAX_FRAME_BYTES)?;
     framing::exact(source.bytes)?;
+    prove! { used ≡ length frame.now };
     Ok(value)
 }
 
@@ -388,6 +406,14 @@ impl Source for ShortSource<'_> {
 fn streamed_reply_leaves_the_next_frame_untouched() {
     let wire = b"*3\r\n$5\r\n\x00\r\n*\xff\r\n*-1\r\n-ERR private\r\n$0\r\n\r\n+OK\r\n";
     let suffix = b"$0\r\n\r\n+OK\r\n";
+    let mut slice = SliceSource { bytes: wire };
+    let (_, taken) = read_reply_bounded(&mut slice, wire.len()).unwrap();
+    assert_eq!(taken, wire.len() - suffix.len());
+    assert_eq!(slice.bytes, suffix);
+    let mut too_long = [0xff; 12];
+    assert_eq!(slice.take(&mut too_long), Err(Error::Protocol));
+    assert_eq!(too_long, [0xff; 12]);
+    assert_eq!(slice.bytes, suffix);
     let mut source = ShortSource { rest: wire };
     let (reply, used) = read_reply_bounded(&mut source, wire.len()).unwrap();
     assert_eq!(used, wire.len() - suffix.len());

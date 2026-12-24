@@ -103,7 +103,7 @@ jobs:
         run: |
           if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
               packages/fang-redis/{BUILD.bazel,MODULE.bazel*,.bazelversion} \
-              packages/fang-redis/src/{lib,resp,framing,decimal,command}.rt \
+              packages/fang-redis/src/{lib,resp,framing,decimal,command,client}.rt \
               packages/fang-redis/{specs,proofs} packages/fang-redis/tests/check_resp_proofs.py \
               .github/workflows/fang-redis.yml; then
             echo "No RESP2 proof changes"
