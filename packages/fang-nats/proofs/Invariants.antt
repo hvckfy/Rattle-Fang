@@ -1,0 +1,71 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌<◌, ◌≤◌
+use Rattle.fang_nats.crate.given as given
+from Rattle.fang_nats.crate.given use
+    headers-description-given, headers-valid_fields-given, tokens-number-given, tokens-subject_valid-given
+from Rattle.fang_nats.specs use
+    decimal_fold, description, equals_op, extent, field_scan, fields, number, run, scan, subject,
+    subject_bytes, subject_scan
+from Rattle.fang_nats.types use headers-Field, protocol-MAX_LINE_BYTES, protocol-MAX_SUBJECT_BYTES
+from native.List use length
+from std.Bool use cond, false
+from std.Path use ◌≡◌
+
+abbrev pub tokens-subject_valid {𝓁} : tokens-subject_valid-given {𝓁, _}
+tokens-subject_valid = record {
+  loop-byte = λ now.
+      (subject_scan now.wildcard now.part now.byte-iterator ≡ subject now.wildcard now.value.now)
+      × (subject_bytes now.wildcard now.byte-iterator ≡ subject_bytes now.wildcard now.value.now)
+      × (0 < length now.value.now) × (length now.value.now ≤ protocol-MAX_SUBJECT_BYTES);
+}
+
+abbrev pub tokens-number {𝓁} : tokens-number-given {𝓁, _}
+tokens-number = record {
+  loop-byte = λ now. decimal_fold now.n now.byte-iterator ≡ number now.value.now;
+}
+
+-- When CR is pending it belongs to the delimiter, not the count.
+abbrev pub lines-end {𝓁} : given.lines-end-given {𝓁, _}
+lines-end = record {
+  loop-byte = λ now.
+      (scan now.count now.pending now.byte-iterator ≡ scan 0 false now.input.now)
+      × (now.count ≤ protocol-MAX_LINE_BYTES)
+      × (now.count + cond now.pending 1 0 + length now.byte-iterator ≡ length now.input.now);
+}
+
+abbrev pub lines-run {𝓁} : given.lines-run-given {𝓁, _}
+lines-run = record {
+  loop-byte = λ now.
+      (run now.spaces now.count now.byte-iterator ≡ run now.spaces 0 now.bytes.now)
+      × (now.count + length now.byte-iterator ≡ length now.bytes.now);
+}
+
+abbrev pub lines-fields {𝓁} : given.lines-fields-given {𝓁, _}
+lines-fields = record {
+  loop-byte = λ now. fields now.byte-iterator ≡ fields now.bytes.now;
+}
+
+abbrev pub lines-equals_op {𝓁} : given.lines-equals_op-given {𝓁, _}
+lines-equals_op = record {
+  loop-byte = λ now.
+      equals_op now.byte-iterator now.tail.now ≡ equals_op now.value.now now.expected.now;
+}
+
+abbrev pub lines-trim_end {𝓁} : given.lines-trim_end-given {𝓁, _}
+lines-trim_end = record {
+  loop-byte = λ now.
+      (extent now.count now.used now.byte-iterator ≡ extent 0 0 now.bytes.now)
+      × (now.used ≤ now.count) × (now.count + length now.byte-iterator ≡ length now.bytes.now);
+}
+
+abbrev pub headers-description {𝓁} : headers-description-given {𝓁, _}
+headers-description = record {
+  loop-byte = λ now. description now.byte-iterator ≡ description now.bytes.now;
+}
+
+abbrev pub headers-valid_fields {𝓁} : headers-valid_fields-given {𝓁, _}
+headers-valid_fields = record {
+  loop-byte = λ now. field_scan now.field now.byte-iterator ≡ field_scan headers-Field.Start now.bytes.now;
+}
