@@ -132,7 +132,7 @@ impl Startup {
                 Ok reply ↦ (self.old.authenticated ≡ false) × (self.new.authenticated ≡ ok)
                     × elim response [
                         types.connection-AuthResponse.Complete ↦ (ok ≡ true) × (reply ≡ None)
-                      | types.connection-AuthResponse.Reply data ↦ (ok ≡ false) × (reply ≡ Some data)
+                      | types.connection-AuthResponse.Reply payload ↦ (ok ≡ false) × (reply ≡ Some payload)
                       | types.connection-AuthResponse.AwaitNext ↦ (ok ≡ false) × (reply ≡ None)
                     ]
               | Err reason ↦ (reason ≡ types.Error.Protocol) × (self.new ≡ self.old)

@@ -39,8 +39,8 @@ The [independent Fang application consumer](tests/fang-consumer/app_example.rt) 
 | Resource | Bound |
 | --- | ---: |
 | Incoming frame length, including its length word | 1 MiB |
-| Total startup reply | 64 messages within 1 MiB |
-| Total query reply | 1,152 messages within 4 MiB |
+| Admitted startup frames | 64 messages within 1 MiB |
+| Admitted query frames | 1,152 messages within 4 MiB |
 | Result rows | 1024 |
 | Columns and parameters | 128 |
 | SQL bytes | 64 KiB |
@@ -48,13 +48,13 @@ The [independent Fang application consumer](tests/fang-consumer/app_example.rt) 
 | Operation and checkout timeouts | greater than zero, at most 60 s |
 | Pool slots | 1–32 |
 
-The deadline covers all partial I/O in one operation. Connection startup also has a total message and byte limit. The row limit caps both the server Execute request and the accumulated rows. The reply limit is a wire-byte bound, not an exact allocator-residency guarantee.
+The deadline covers all partial I/O in one operation. Message admission precedes the header read. Each admitted frame is charged for its tag, length word and body before allocating the body. Rejecting a frame can cost one more five-byte header. The byte cap does not bound allocator overhead. Execute requests 1,025 rows so the client can detect a result larger than 1,024 rows.
 
 ## Build and verification
 
 This module declares version 0.1.0 independently of Fang. The hosted workflow uses the official prebuilt Rattle compiler at `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1, and standard Ubuntu 24.04. It validates protocol boundaries, exercises [malformed peers and deadlines](tests/peer.rt), and runs the [executable integration](tests/backend.rt) against disposable PostgreSQL 17.6 services on loopback, with the workflow pinning the observed image digest. The scoped native and secure package checks passed in hosted CI; wider server compatibility and production readiness are not claimed.
 
-The [first session build](https://github.com/hvckfy/Rattle-Fang/actions/runs/51480507201/job/159091642315) stopped before tests at `6255e10` because a startup variant shadowed the error type in AnTT. Verification of the renamed variant and stricter error handling is pending. The [session controls](tests/check_session_proofs.py) require an equivalent change to pass and each isolated defect to fail at its intended theorem. The earlier pool evidence below covers a different revision.
+The [first session build](https://github.com/hvckfy/Rattle-Fang/actions/runs/51480507201/job/159091642315) stopped before tests at `6255e10` because a startup variant shadowed the error type in AnTT. The [next build](https://github.com/hvckfy/Rattle-Fang/actions/runs/51483103643/job/159100261383) stopped at `1e05770` on a reserved AnTT pattern name in the authentication contract. Both names have been corrected. Hosted verification is pending. The [session controls](tests/check_session_proofs.py) require an equivalent change to pass and each isolated defect to fail at its intended theorem. The earlier pool evidence below covers a different revision.
 
 At `a1d5cf6d176d3a1dc23d1e68b7e315f3ca6f7cf1`, the [PostgreSQL job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51462503339/job/159031110796) in [attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51462503339/attempts/1) checked `//:fang_postgres` and passed `//:protocol_test`. Both integration binaries retained their verdict actions. The [negative controls](tests/check_pool_proofs.py) accepted an equivalent guard and rejected fourteen defects and a missing parametricity proof. The peer, real PostgreSQL 17.6 backend and independent `//:app_example` ran successfully. The [secure adapter](https://github.com/hvckfy/Rattle-Fang/actions/runs/51462503484/attempts/1) passed with both OpenSSL providers under the existing foreign-function assumptions.
 
