@@ -1,10 +1,10 @@
 # Fang
 
-[Documentation website](https://hvckfy.github.io/Rattle-Fang/) · [Source release v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) · [Roadmap](PLAN.md)
+[Documentation website](https://hvckfy.github.io/Rattle-Fang/) · [Source release v0.2.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0) · [Roadmap](PLAN.md)
 
 Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle), an experimental language with machine-checked contracts and proofs. Fang implements bounded HTTP/1 serving and application development helpers, with explicit resource limits and a proof-enabled hosted Linux build. Fang is not production-ready and its API is unstable; Rattle itself warns against production use. The [guarantee and evidence matrix](docs/GUARANTEES.md) separates machine-checked contracts, tested behavior and trusted assumptions; see also [status](docs/STATUS.md) and the [design reference](docs/DESIGN.md).
 
-The descriptions below cover the current default branch. The published `v0.1.0` is a reproducible **source-only** MVP at its own tagged commit, not a release of every newer feature on `master`. Download the archive and SHA-256 manifest from the release page, or resolve the same source through the [unofficial community Rattle Registry](https://rattle.onle.gs/). [Versions and compatibility](docs/VERSIONING.md) defines what a version promises.
+The descriptions below cover `master`. Download the `v0.2.0` source archive and SHA-256 manifest from the release page. [Release status](docs/STATUS.md#release-and-installation) distinguishes publication from independent reproduction. The [community registry example](docs/GETTING_STARTED.md#installation) uses `v0.1.0`. [Versions and compatibility](docs/VERSIONING.md) defines what a version promises, and the [changelog](CHANGELOG.md) lists what changed in each version and what is unreleased.
 
 ## Current capabilities on master
 
