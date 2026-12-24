@@ -182,7 +182,9 @@ def main():
             write(RULE, replace_one(originals[RULE], *EQUIVALENT_RULE, RULE))
             if build(work).returncode != 0:
                 raise AssertionError("equivalent decision did not prove")
-            print("equivalent decision accepted", flush=True)
+            # Proved, and the same named unit tests pass with it as with the original.
+            passed = require_passed_tests(run_tests(work), "equivalent decision")
+            print(f"equivalent decision accepted; it passes all {passed} tests", flush=True)
             restore()
 
             for name, old, new in CONTRACTS:
