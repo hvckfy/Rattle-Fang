@@ -9,6 +9,12 @@ from pathlib import Path
 import subprocess
 import tarfile
 
+# Both decoder layouts meet at this production caller. The error mapping is
+# deliberately outside the measured HPACK invocation.
+HPACK_PUSH_ERROR = (".map_err(|error| Fatal(if matches!(error, hpack::Error::Limit) "
+                    "{ ENHANCE } else { COMPRESSION }))?;")
+HPACK_PUSH_CALL = "        let result = self.hpack.push(fragment, end)" + HPACK_PUSH_ERROR
+
 # These spans intentionally overlap; each measures elapsed, not exclusive CPU.
 INJECTIONS = {
     "src/lib.rt": [
@@ -81,7 +87,8 @@ INJECTIONS = {
         ("pub(super) fn update_send_credit(&mut self, id: u32, increment: u32) -> Result<(), Error> {", "H2_WINDOW_UPDATE", "increment as usize"),
     ],
     "src/hpack.rt": [
-        ("pub(crate) fn push(&mut self, fragment: &[u8], end_headers: bool) -> Result<Option<Vec<Header>>, Error> {", "H2_HPACK_PUSH", "fragment.len()"),
+        # Register at the original position; inject only in H2_SESSION.
+        (HPACK_PUSH_CALL, "H2_HPACK_PUSH", "fragment.len()"),
         ("pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {", "H2_HPACK_ENCODE", "0"),
     ],
     "src/suspend.rt": [],
@@ -365,6 +372,11 @@ H2_SERVER = {
 }
 
 H2_SESSION = {
+    HPACK_PUSH_CALL:
+        "        let result = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::H2_HPACK_PUSH, fragment.len());\n"
+        "            self.hpack.push(fragment, end)\n"
+        "        }" + HPACK_PUSH_ERROR,
     "pub(super) struct Work<'a> {\n    pub(super) identity: Identity,":
         "pub(super) struct Work<'a> {\n"
         "    pub(super) profile_generation: Option<u64>,\n"
@@ -1002,6 +1014,12 @@ def transform(root, sample_rate=16, capacity=16384):
         source = root / path
         text = source.read_text()
         for anchor, stage, size in injections:
+            if stage == "H2_HPACK_PUSH":
+                # The single Rust-dialect caller has already been instrumented
+                # by H2_SESSION. Preserve the historical numeric stage order
+                # without inserting any effects into the checked decoder.
+                stages.append(stage)
+                continue
             if stage == "READINESS":
                 anchor = readiness_anchor(text, anchor)
             if stage in SPECIAL:

@@ -375,6 +375,29 @@ class ProfileTests(unittest.TestCase):
                          + len(prepare_core.INJECTIONS["src/http2_state.rt"])
                          + len(prepare_core.INJECTIONS["src/hpack.rt"]), len(exercise.H2_NAMES))
 
+    def test_hpack_push_scope_is_only_the_call_and_keeps_stage_order(self):
+        stages = prepare_core.INJECTIONS["src/hpack.rt"]
+        self.assertEqual([stage for _, stage, _ in stages], ["H2_HPACK_PUSH", "H2_HPACK_ENCODE"])
+        self.assertNotIn("H2_HPACK_PUSH", prepare_core.H2_SESSION_STAGES)
+        anchor, stage, size = stages[0]
+        self.assertEqual((anchor, stage, size), (prepare_core.HPACK_PUSH_CALL, "H2_HPACK_PUSH", "fragment.len()"))
+        tail = (".map_err(|error| Fatal(if matches!(error, hpack::Error::Limit) "
+                "{ ENHANCE } else { COMPRESSION }))?;")
+        self.assertEqual(anchor, "        let result = self.hpack.push(fragment, end)" + tail)
+        replacement = prepare_core.H2_SESSION[anchor]
+        expected = ("        let result = {\n"
+                    "            let _profile = crate::profile_meter::span(&crate::profile_meter::H2_HPACK_PUSH, fragment.len());\n"
+                    "            self.hpack.push(fragment, end)\n"
+                    "        }" + tail)
+        self.assertEqual(replacement, expected)
+        self.assertEqual(replacement.count("self.hpack.push(fragment, end)"), 1)
+        self.assertEqual(prepare_core.number_spans(replacement).count(
+            "crate::profile_meter::ID_H2_HPACK_PUSH, fragment.len()"), 1)
+        self.assertEqual(prepare_core.replace_once(anchor, anchor, replacement), replacement)
+        for text in ("missing", anchor + "\n" + anchor):
+            with self.assertRaises(ValueError):
+                prepare_core.replace_once(text, anchor, replacement)
+
     def test_matched_websocket_zero_retained_session_pairs(self):
         stages = {name: {"calls": 0} for name in exercise.CORE_NAMES}
         for name in ("ws_session", "ws_release", "ws_upgrade_write", "ws_turn", "ws_decoder_feed",
