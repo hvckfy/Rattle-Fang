@@ -10,6 +10,8 @@ on:
       - 'src/readiness.rt'
       - 'src/pool.rt'
       - 'src/protocol.rt'
+      - 'src/protocol/edges.rt'
+      - 'src/protocol/line_bytes.rt'
       - 'src/routing.rt'
       - 'src/lib.rt'
       - 'src/app.rt'

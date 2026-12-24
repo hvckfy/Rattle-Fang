@@ -1554,9 +1554,10 @@ fn chunk_sizes_and_delimiters_are_strict() {
     assert!(matches!(decode_chunks(b"10001\r\n", BODY_LIMIT), Err(ChunkError::TooLarge)));
 }
 
-/// The line reader that `protocol::chunks` replaced, kept as an independent reference for the tests.
+/// A second reader of chunk lines for the tests. It walks a cursor over the grammar instead of one state per byte.
+/// Both readers share `hex`, `ows`, `token` and `chunk_size::step`, which have tests of their own.
 #[cfg(test)]
-fn former_chunk_size(line: &[u8], left: usize) -> Result<usize, ChunkError> {
+fn reference_chunk_size(line: &[u8], left: usize) -> Result<usize, ChunkError> {
     let mut c = WireCursor { bytes: line, pos: 0 };
     let mut size = Some(0);
     while let Some(digit) = hex(c.peek()) {
@@ -1600,8 +1601,21 @@ fn decoded_chunk_size(line: &[u8], left: usize) -> Result<usize, ChunkError> {
 }
 
 #[test]
-fn every_short_chunk_line_is_read_like_before() {
-    // One byte of each kind that the grammar tells apart, and one that it never allows outside quotes.
+fn hex_digits_token_bytes_and_optional_whitespace_are_the_listed_ones() {
+    let tokens = b"!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~";
+    for byte in 0..=u8::MAX {
+        let digit = b"0123456789abcdef".iter().position(|other| *other == byte)
+            .or(b"0123456789ABCDEF".iter().position(|other| *other == byte));
+        assert_eq!(hex(byte), digit.map(|value| value as u8));
+        assert_eq!(token(byte), tokens.contains(&byte));
+        assert_eq!(ows(byte), b" \t".contains(&byte));
+    }
+}
+
+#[test]
+fn every_short_chunk_line_is_read_the_same_by_both_readers() {
+    // One byte of each kind that the grammar tells apart, and one that it never allows outside quotes. The next test
+    // covers control bytes, which it doesn't allow in quotes either.
     let alphabet = b"1c ;=x\"\\,";
     let (mut sizes, mut malformed, mut large) = (0, 0, 0);
     for length in 0..=6 {
@@ -1609,8 +1623,8 @@ fn every_short_chunk_line_is_read_like_before() {
         loop {
             let line: Vec<u8> = picks.iter().map(|pick| alphabet[*pick]).collect();
             for left in [0x1c, 0x1b] {
-                match (decoded_chunk_size(&line, left), former_chunk_size(&line, left)) {
-                    (Ok(size), Ok(former)) if size == former => sizes += 1,
+                match (decoded_chunk_size(&line, left), reference_chunk_size(&line, left)) {
+                    (Ok(size), Ok(reference)) if size == reference => sizes += 1,
                     (Err(ChunkError::Malformed), Err(ChunkError::Malformed)) => malformed += 1,
                     (Err(ChunkError::TooLarge), Err(ChunkError::TooLarge)) => large += 1,
                     _ => panic!("another answer to {:?} with {} bytes left", line, left),
@@ -1625,7 +1639,7 @@ fn every_short_chunk_line_is_read_like_before() {
 }
 
 #[test]
-fn every_byte_at_every_place_of_a_chunk_line_is_read_like_before() {
+fn every_byte_at_every_place_of_a_chunk_line_is_read_the_same_by_both_readers() {
     let line = b"0A \t;\tname \t=\t \"q\\\"\\\\\xff\" ; b = c;d";
     for place in 0..=line.len() {
         for byte in 0..=u8::MAX {
@@ -1637,8 +1651,8 @@ fn every_byte_at_every_place_of_a_chunk_line_is_read_like_before() {
                 changed.push(byte);
                 changed.extend_from_slice(&line[if replace { place + 1 } else { place }..]);
                 for left in [9, 10, 4096] {
-                    let same = match (decoded_chunk_size(&changed, left), former_chunk_size(&changed, left)) {
-                        (Ok(size), Ok(former)) => size == former,
+                    let same = match (decoded_chunk_size(&changed, left), reference_chunk_size(&changed, left)) {
+                        (Ok(size), Ok(reference)) => size == reference,
                         (Err(ChunkError::Malformed), Err(ChunkError::Malformed)) => true,
                         (Err(ChunkError::TooLarge), Err(ChunkError::TooLarge)) => true,
                         _ => false,
@@ -1673,7 +1687,7 @@ fn a_size_over_the_budget_is_malformed_when_the_rest_of_its_line_is() {
 
 #[test]
 fn both_ways_to_store_a_body_end_at_the_same_byte_with_the_same_payload() {
-    // The sizes of the chunks, and the bytes that follow the body on the same connection.
+    // The sizes of the chunks.
     let bodies: &[&[usize]] = &[&[], &[1], &[2, 1], &[1, 1, 1], &[17], &[3, 16, 2]];
     for &sizes in bodies {
         let mut wire = Vec::new();

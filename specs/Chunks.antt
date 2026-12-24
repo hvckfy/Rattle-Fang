@@ -107,10 +107,22 @@ line left text = read left Place.Start (Some 0) text
 abbrev pub returned : List ℕ → Bool
 returned text = elim (get_elem? text (length text - 1)) [ none ↦ false | some b ↦ eqb b 13 ]
 
+-- The most bytes in a chunk line, with its line ending.
+abbrev pub line_limit : ℕ
+line_limit = 1024
+
+-- The framing bytes that every body may use, and the body bytes for which a larger one may use a further framing byte.
+abbrev pub least_overhead_limit : ℕ
+least_overhead_limit = 65536
+
+abbrev pub bytes_per_overhead : ℕ
+bytes_per_overhead = 16
+
 abbrev pub start : ℕ → Chunks
 start limit = record {
     state = State.Size; line = []; overhead = 0;
-    overhead_limit = cond (ltb 65536 (limit / 16)) (limit / 16) 65536 }
+    overhead_limit = cond (ltb least_overhead_limit (limit / bytes_per_overhead)) (limit / bytes_per_overhead)
+        least_overhead_limit }
 
 -- The decoder after a byte, and whether that byte was the last one of the body.
 abbrev pub Next : Type 0
@@ -125,7 +137,7 @@ opened c (Ok size) = Ok (record c { state = cond (eqb size 0) State.FinalCr (Sta
 
 abbrev pub line_byte : Chunks → ℕ → ℕ → Next
 line_byte c b left =
-    cond (leb 1024 (length c.line)) (Err Error.TooLarge)
+    cond (leb line_limit (length c.line)) (Err Error.TooLarge)
         (cond (eqb b 10)
             (cond (returned c.line) (opened c (line left (take (length c.line - 1) c.line))) (Err Error.Malformed))
             (cond (returned c.line) (Err Error.Malformed) (Ok (record c { line = c.line ++ (b ∷ []) }, false))))
@@ -226,8 +238,8 @@ joined (chunk ∷ more) = chunk.1 ++ joined more
 -- Whether a body is correct and fits: every size line gives the length of its data, which isn't empty. The last
 -- line gives zero. `left` limits the payload that is still to come, and `room` the framing bytes.
 abbrev pub admitted : ℕ → ℕ → Encoded → List ℕ → Type 0
-admitted left room [] last = (line left last ≡ Ok 0) × (length last + 2 ≤ 1024) × (length last + 4 ≤ room)
+admitted left room [] last = (line left last ≡ Ok 0) × (length last + 2 ≤ line_limit) × (length last + 4 ≤ room)
 admitted left room (chunk ∷ more) last =
-    (line left chunk.0 ≡ Ok (length chunk.1)) × (0 < length chunk.1) × (length chunk.0 + 2 ≤ 1024)
+    (line left chunk.0 ≡ Ok (length chunk.1)) × (0 < length chunk.1) × (length chunk.0 + 2 ≤ line_limit)
         × (length chunk.0 + 4 ≤ room)
         × admitted (left - length chunk.1) (room - (length chunk.0 + 4)) more last

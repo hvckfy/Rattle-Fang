@@ -1,7 +1,7 @@
 -- The decoder completes exactly the correctly encoded bodies within its limits, each at its last line feed.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.fang.crate.proofs.Chunks use size_fits
-from Rattle.fang.specs.Chunks use Decoded, Encoded, Next, admitted, complete, encoded, joined, line, plain,
+from Rattle.fang.specs.Chunks use Decoded, Encoded, Next, admitted, complete, encoded, joined, line, line_limit, plain,
     push, read, returned, sized, start, step, with_payload
 from Rattle.fang.types use protocol-ChunkError as Error, protocol-ChunkState as State, protocol-Chunks as Chunks,
     protocol-chunks-Place as Place
@@ -57,7 +57,7 @@ a_line_is_plain (b ∷ rest) left p size n read_well =
 -- The bytes of a line are kept until its ending.
 line_kept : (text before wire : List ℕ) (used budget left : ℕ)
     → plain text ≡ true → returned before ≡ false
-    → length before + length text + 2 ≤ 1024 → used + length text ≤ budget
+    → length before + length text + 2 ≤ line_limit → used + length text ≤ budget
     → complete (at_line before used budget) left (text ++ wire)
     ≡ complete (at_line (before ++ text) (used + length text) budget) left wire
 line_kept [] before wire used budget left even unended short within = grind (append-nil before)
@@ -71,14 +71,14 @@ still_open (b ∷ text) before even unended =
     grind (last_byte before b, append_assoc before (b ∷ []) text, still_open text (before ++ (b ∷ [])))
 
 line_ended : (text wire : List ℕ) (used budget left n : ℕ)
-    → returned text ≡ false → length text + 2 ≤ 1024 → used + 2 ≤ budget → line left text ≡ Ok n
+    → returned text ≡ false → length text + 2 ≤ line_limit → used + 2 ≤ budget → line left text ≡ Ok n
     → complete (at_line text used budget) left (13 ∷ 10 ∷ wire)
     ≡ complete (in_state (cond (eqb n 0) State.FinalCr (State.Data n)) (used + 2) budget) left wire
 line_ended text wire used budget left n unended short within read_well =
     grind (last_byte text 13, length-append text (13 ∷ []), take_left text (13 ∷ []))
 
 whole_line : (text wire : List ℕ) (used budget left n : ℕ) (state : State)
-    → length text + 2 ≤ 1024 → used + length text + 2 ≤ budget → line left text ≡ Ok n
+    → length text + 2 ≤ line_limit → used + length text + 2 ≤ budget → line left text ≡ Ok n
     → cond (eqb n 0) State.FinalCr (State.Data n) ≡ state
     → complete (at_line [] used budget) left (text ++ (13 ∷ 10 ∷ wire))
     ≡ complete (in_state state (used + length text + 2) budget) left wire
@@ -184,7 +184,7 @@ return_is_last (a ∷ c ∷ text) ends = grind (return_is_last (c ∷ text))
 
 -- The last line and the end of the body after it.
 last_line_closes : (front : List ℕ) (used budget left : ℕ) (wire payload rest : List ℕ)
-    → length front + 2 ≤ 1024 → length front + 2 ≤ used → line left front ≡ Ok 0
+    → length front + 2 ≤ line_limit → length front + 2 ≤ used → line left front ≡ Ok 0
     → Says State.FinalCr [] used budget left wire payload rest
     → Whole left (budget - used + (length front + 2)) (front ++ (13 ∷ 10 ∷ wire)) payload rest
 last_line_closes front used budget left wire payload rest short kept read_well (then, none, within) =
@@ -192,7 +192,7 @@ last_line_closes front used budget left wire payload rest short kept read_well (
 
 -- A size line, its data and what the bytes after them say.
 chunk_line_closes : (front : List ℕ) (used budget left : ℕ) (wire payload rest : List ℕ) (n : ℕ)
-    → 0 < n → length front + 2 ≤ 1024 → length front + 2 ≤ used → line left front ≡ Ok n
+    → 0 < n → length front + 2 ≤ line_limit → length front + 2 ≤ used → line left front ≡ Ok n
     → Says (State.Data n) [] used budget left wire payload rest
     → Whole left (budget - used + (length front + 2)) (front ++ (13 ∷ 10 ∷ wire)) payload rest
 chunk_line_closes front used budget left wire payload rest n some short kept read_well
@@ -206,7 +206,7 @@ chunk_line_closes front used budget left wire payload rest n some short kept rea
 -- What a call says when it takes a byte of a size line.
 abbrev LineTaken : List ℕ → ℕ → ℕ → ℕ → ℕ → Chunks → Bool → Type 0
 LineTaken text b used budget left next done =
-    (used < budget) × (length text < 1024) × (done ≡ false)
+    (used < budget) × (length text < line_limit) × (done ≡ false)
         × ((next ≡ at_line (text ++ (b ∷ [])) (used + 1) budget)
             ⊎ ((n : ℕ) × (b ≡ 10) × (returned text ≡ true) × (line left (take (length text - 1) text) ≡ Ok n)
                 × (next ≡ in_state (cond (eqb n 0) State.FinalCr (State.Data n)) (used + 1) budget)))
@@ -263,7 +263,7 @@ line_goes_on text b used budget left wire payload rest later kept within went =
         (later State.Size (text ++ (b ∷ [])) (used + 1) budget left payload (omega only (longer, kept)) went)
 
 line_is_read : (front : List ℕ) (used budget left : ℕ) (wire payload rest : List ℕ) (n : ℕ) → Told wire rest
-    → length front + 2 ≤ 1024 → length front + 2 ≤ used → line left front ≡ Ok n
+    → length front + 2 ≤ line_limit → length front + 2 ≤ used → line left front ≡ Ok n
     → complete (in_state (cond (eqb n 0) State.FinalCr (State.Data n)) used budget) left wire ≡ Some (payload, rest)
     → Whole left (budget - used + (length front + 2)) (front ++ (13 ∷ 10 ∷ wire)) payload rest
 line_is_read front used budget left wire payload rest zero later short kept read_well went =
@@ -274,7 +274,7 @@ line_is_read front used budget left wire payload rest (suc n) later short kept r
         (later (State.Data (suc n)) [] used budget left payload (omega) (grind only went))
 
 line_ends : (text : List ℕ) (b used budget left : ℕ) (wire payload rest : List ℕ) (n : ℕ) → Told wire rest
-    → length text ≤ used → used < budget → length text < 1024
+    → length text ≤ used → used < budget → length text < line_limit
     → b ≡ 10 → returned text ≡ true → line left (take (length text - 1) text) ≡ Ok n
     → complete (in_state (cond (eqb n 0) State.FinalCr (State.Data n)) (used + 1) budget) left wire
     ≡ Some (payload, rest)

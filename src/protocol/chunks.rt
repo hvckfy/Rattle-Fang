@@ -138,8 +138,6 @@ fn grown(size: Option<usize>, digit: u8, left: usize) -> Option<usize>
 
 /// The size that a chunk line without its line ending declares. The whole line is checked before a size
 /// of more than `left` is refused, so a line that is wrong as well is malformed.
-/// It runs once for each line. Inlined, it would slow down the step for every byte of a line.
-#[inline(never)]
 #[total]
 fn read_line(line: &[u8], left: usize) -> Result<usize, ChunkError>
     ensures { result ≡ specs.chunks.line left line.now }
@@ -209,8 +207,8 @@ impl Chunks {
     }
 
     /// Take one byte of a chunked body. `limit` covers `body` and the chunks to come. True means that the
-    /// byte was the last one of the body, so the next byte belongs to another message. After an error the
-    /// decoder must not be used again.
+    /// byte was the last one of the body, so the next byte belongs to another message. A `body` that is already
+    /// longer than `limit` gets no more payload. After an error the decoder must not be used again.
     #[total]
     pub(crate) fn push(&mut self, byte: u8, body: &mut Vec<u8>, limit: usize) -> Result<bool, ChunkError>
         ensures { specs.chunks.Answers (specs.chunks.push self.old byte (limit - length body.old)) result self.new }
