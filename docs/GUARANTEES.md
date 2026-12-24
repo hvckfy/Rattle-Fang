@@ -42,7 +42,7 @@ The decoder answers `TooLarge` at the first byte past the 1,024 bytes of a size 
 
 The theorems count down the payload that is still allowed. `BodyReader` does the same. `read_chunks` keeps the whole body and a fixed limit, and `one_body_leaves_the_room` shows that this leaves the same number after each byte. That the callers pass each byte once and in order, stop at the first error and leave the bytes after the body in place is tested, not proved. The [protocol tests](../src/protocol.rt) compare the size lines with a second, test-only reader and run both ways of storing a body with every limit around its size.
 
-[check_chunk_proofs.py](../tests/check_chunk_proofs.py) plants mistakes in a copy of the decoder and requires the contract of each changed function to refuse its own, and nothing else to fail. It also plants some in the code and the specification alike, one at a time, and requires a theorem to refuse those. It also requires the build to accept an equivalent decoder and the unchanged one. The exchange workflow runs it when the decoder or a proof changes.
+[check_chunk_proofs.py](../tests/check_chunk_proofs.py) plants mistakes in a copy of the decoder and requires the contract of each changed function to refuse its own, and nothing else to fail. It also plants some in the code and the specification alike, one at a time, and requires a theorem to refuse those. It also requires the build to accept an equivalent decoder and the unchanged one. The exchange workflow runs it when the decoder, a proof or the build configuration changes.
 
 These proofs and tests need the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate them.
 

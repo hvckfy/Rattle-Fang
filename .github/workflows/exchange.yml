@@ -80,7 +80,7 @@ jobs:
           # The checkout holds only the head. Without the base, run the controls.
           if git fetch --quiet --no-tags --depth=1 origin "$BASE_SHA" && git diff --quiet "$BASE_SHA" HEAD -- \
               src/protocol/{chunks,chunk_data,edges,line_bytes}.rt src/chunk_size.rt specs proofs \
-              tests/check_chunk_proofs.py .github/workflows/exchange.yml; then
+              BUILD.bazel MODULE.bazel .bazelversion tests/check_chunk_proofs.py .github/workflows/exchange.yml; then
             echo "No chunk decoder changes"
             exit 0
           fi
