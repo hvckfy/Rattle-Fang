@@ -1,8 +1,60 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.fang_redis.crate.given use slots-Slots-is_parametric-goal
-from native.List use length-map
+from Prim.Native.Nat use max, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+use Rattle.fang_redis.crate.given as given
+from Rattle.fang_redis.crate.given use command-append_command-given, decimal-digits-given, slots-Slots-is_parametric-goal
+from Rattle.fang_redis.specs use
+    advanced, arguments, collected, command, decimal_digits, decimal_fold, forest_height, forest_nodes,
+    largest, valid_command
+from Rattle.fang_redis.types use
+    resp-MAX_COMMAND_ARGS, resp-MAX_FRAME_BYTES, resp-MAX_LINE_BYTES, resp-MAX_NESTING, resp-MAX_VALUE_BYTES
+from native.List use length, length-map
+from std.Bool use true
+from std.Path use ◌≡◌
 
 pub slots-Slots-is_parametric {𝓁} : slots-Slots-is_parametric-goal {𝓁}
 slots-Slots-is_parametric = grind length-map
+
+abbrev pub decimal-digits {𝓁} : decimal-digits-given {𝓁, _}
+decimal-digits = record {
+  loop-byte = λ now. (now.value ≤ now.limit)
+      × (decimal_fold now.limit now.value now.byte-iterator ≡ decimal_digits now.limit now.text.now);
+}
+
+abbrev pub command-append_command {𝓁} : command-append_command-given {𝓁, _}
+command-append_command = record {
+  loop-arg = λ now.
+      (length now.out.old ≤ resp-MAX_FRAME_BYTES)
+      × (valid_command resp-MAX_COMMAND_ARGS now.fields.now ≡ true)
+      × (max resp-MAX_VALUE_BYTES (largest now.arg-iterator)
+          ≡ max resp-MAX_VALUE_BYTES (largest now.fields.now))
+      × (arguments now.out.old now.arg-iterator ≡ command now.args.out.old now.fields.now);
+}
+
+abbrev pub resp-impl-Decoder-S-line {𝓁} : (g : _) → given.resp-impl-Decoder-S-line-given {𝓁, _} g
+resp-impl-Decoder-S-line g = record {
+  scan = λ now.
+      (now.self.old.budget.nodes ≡ now.args.self.old.budget.nodes)
+      × (now.self.old.budget.limit ≡ now.args.self.old.budget.limit)
+      × (now.self.old.budget.left + length now.line ≡ now.args.self.old.budget.left)
+      × (length now.line ≤ resp-MAX_LINE_BYTES)
+      × (now.self.old.source.new ≡ now.args.self.old.source.new)
+      × advanced g.S-Source.finite (length now.line)
+          (g.S-Source.unread now.args.self.old.source.old) (g.S-Source.unread now.self.old.source.old);
+}
+
+abbrev pub resp-impl-Decoder-S-value {𝓁} : (g : _) → given.resp-impl-Decoder-S-value-given {𝓁, _} g
+resp-impl-Decoder-S-value g = record {
+  items = λ now.
+      (now.self.old.budget.nodes + forest_nodes (collected now.children) + 1
+          ≡ now.args.self.old.budget.nodes)
+      × (now.args.depth + 1 + forest_height (collected now.children) ≤ resp-MAX_NESTING)
+      × (now.next ≡ now.args.depth + 1)
+      × (now.self.old.budget.limit ≡ now.args.self.old.budget.limit)
+      × (now.self.old.budget.left + 3 * (1 + forest_nodes (collected now.children))
+          ≤ now.args.self.old.budget.left)
+      × (now.self.old.source.new ≡ now.args.self.old.source.new)
+      × advanced g.S-Source.finite (now.args.self.old.budget.left - now.self.old.budget.left)
+          (g.S-Source.unread now.args.self.old.source.old) (g.S-Source.unread now.self.old.source.old);
+}

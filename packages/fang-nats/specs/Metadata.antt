@@ -1,0 +1,147 @@
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.fang_nats.specs.Tokens use number
+from Rattle.fang_nats.types use
+    metadata-Field as Field, metadata-Scope as Scope, metadata-Seen as Seen, metadata-Value as Value,
+    protocol-Error as Error, protocol-MAX_PAYLOAD_BYTES
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, ltb, true, ℕ, ◌&&◌, ◌∷◌
+
+abbrev pub empty_metadata : Seen
+empty_metadata = record {
+    info = record { max_payload = None; headers = None; auth_required = None; tls_required = None; tls_verify = None };
+    kind = false; stream = false; name = false; config = false; config_name = false;
+    durable = false; ack = false; deliver = false; group = false; bound = false;
+}
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same x y = list_eq (λ a b. is_eq (nat_cmp a b)) x y
+
+abbrev pub field : Scope → List ℕ → Field
+field Scope.Server key =
+    cond (same key [ b'm', b'a', b'x', b'_', b'p', b'a', b'y', b'l', b'o', b'a', b'd' ]) Field.MaxPayload
+    (cond (same key [ b'h', b'e', b'a', b'd', b'e', b'r', b's' ]) Field.Headers
+    (cond (same key [ b'a', b'u', b't', b'h', b'_', b'r', b'e', b'q', b'u', b'i', b'r', b'e', b'd' ]) Field.AuthRequired
+    (cond (same key [ b't', b'l', b's', b'_', b'r', b'e', b'q', b'u', b'i', b'r', b'e', b'd' ]) Field.TlsRequired
+    (cond (same key [ b't', b'l', b's', b'_', b'v', b'e', b'r', b'i', b'f', b'y' ]) Field.TlsVerify
+    Field.Ignore))))
+field Scope.Consumer key =
+    cond (same key [ b'e', b'r', b'r', b'o', b'r' ]) Field.ServerError
+    (cond (same key [ b't', b'y', b'p', b'e' ]) Field.Kind
+    (cond (same key [ b's', b't', b'r', b'e', b'a', b'm', b'_', b'n', b'a', b'm', b'e' ]) Field.Stream
+    (cond (same key [ b'n', b'a', b'm', b'e' ]) Field.Name
+    (cond (same key [ b'c', b'o', b'n', b'f', b'i', b'g' ]) Field.ConfigObject
+    (cond (same key [ b'p', b'u', b's', b'h', b'_', b'b', b'o', b'u', b'n', b'd' ]) Field.PushBound
+    Field.Ignore)))))
+field Scope.Config key =
+    cond (same key [ b'd', b'u', b'r', b'a', b'b', b'l', b'e', b'_', b'n', b'a', b'm', b'e' ]) Field.Durable
+    (cond (same key [ b'n', b'a', b'm', b'e' ]) Field.ConfigName
+    (cond (same key [ b'a', b'c', b'k', b'_', b'p', b'o', b'l', b'i', b'c', b'y' ]) Field.Ack
+    (cond (same key [ b'd', b'e', b'l', b'i', b'v', b'e', b'r', b'_', b's', b'u', b'b', b'j', b'e', b'c', b't' ]) Field.Deliver
+    (cond (same key [ b'd', b'e', b'l', b'i', b'v', b'e', b'r', b'_', b'g', b'r', b'o', b'u', b'p' ]) Field.Group
+    Field.Ignore))))
+field Scope.Object _ = Field.Ignore
+field Scope.Array _ = Field.Ignore
+
+-- The wire decimal fold determines representability before applying
+-- the local payload cap. Negative, fractional and exponent forms fail.
+abbrev pub payload_limit : Option ℕ → Value → Result (Option ℕ) Error
+payload_limit None (Value.Number raw) =
+    elim (number raw.now) [
+        Err reason ↦ Err reason
+      | Ok n ↦ cond (eqb n 0) (Err Error.Protocol)
+            (Ok (Some (cond (ltb protocol-MAX_PAYLOAD_BYTES n) protocol-MAX_PAYLOAD_BYTES n)))
+    ]
+payload_limit _ _ = Err Error.Protocol
+
+abbrev pub flag : Option Bool → Value → Result (Option Bool) Error
+flag None (Value.Flag b) = Ok (Some b)
+flag _ _ = Err Error.Protocol
+
+abbrev pub exact : Bool → Value → List ℕ → Error → Result Bool Error
+exact false (Value.Text raw) expected mismatch =
+    cond (same raw.now expected) (Ok true) (Err mismatch)
+exact _ _ _ _ = Err Error.Protocol
+
+abbrev pub response_kind : List ℕ
+response_kind = [ b'i', b'o', b'.', b'n', b'a', b't', b's', b'.', b'j', b'e', b't', b's', b't', b'r', b'e', b'a', b'm', b'.', b'a', b'p', b'i', b'.', b'v', b'1', b'.', b'c', b'o', b'n', b's', b'u', b'm', b'e', b'r', b'_', b'i', b'n', b'f', b'o', b'_', b'r', b'e', b's', b'p', b'o', b'n', b's', b'e' ]
+
+-- A present false flag counts as present. The first successful update
+-- of any identity field reserves that slot for the entire document.
+abbrev pub update : Seen → Field → Value → List ℕ → List ℕ → Result Seen Error
+update before Field.Ignore _ _ _ = Ok before
+update _ Field.ServerError _ _ _ = Err Error.Server
+update before Field.MaxPayload value stream name =
+    elim (payload_limit before.info.max_payload value) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { info.max_payload = accepted })
+    ]
+update before Field.Headers value stream name =
+    elim (flag before.info.headers value) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { info.headers = accepted })
+    ]
+update before Field.AuthRequired value stream name =
+    elim (flag before.info.auth_required value) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { info.auth_required = accepted })
+    ]
+update before Field.TlsRequired value stream name =
+    elim (flag before.info.tls_required value) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { info.tls_required = accepted })
+    ]
+update before Field.TlsVerify value stream name =
+    elim (flag before.info.tls_verify value) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { info.tls_verify = accepted })
+    ]
+update before Field.Kind value stream name =
+    elim (exact before.kind value response_kind Error.Protocol) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { kind = accepted })
+    ]
+update before Field.Stream value stream name =
+    elim (exact before.stream value stream Error.Protocol) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { stream = accepted })
+    ]
+update before Field.Name value stream name =
+    elim (exact before.name value name Error.Protocol) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { name = accepted })
+    ]
+update before Field.ConfigName value stream name =
+    elim (exact before.config_name value name Error.Protocol) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { config_name = accepted })
+    ]
+update before Field.Durable value stream name =
+    elim (exact before.durable value name Error.Protocol) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { durable = accepted })
+    ]
+update before Field.Ack value stream name =
+    elim (exact before.ack value [ b'e', b'x', b'p', b'l', b'i', b'c', b'i', b't' ] Error.UnsupportedEndpoint) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { ack = accepted })
+    ]
+update before Field.Deliver value stream name =
+    elim (exact before.deliver value [] Error.UnsupportedEndpoint) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { deliver = accepted })
+    ]
+update before Field.Group value stream name =
+    elim (exact before.group value [] Error.UnsupportedEndpoint) [
+        Err reason ↦ Err reason
+      | Ok accepted ↦ Ok (record before { group = accepted })
+    ]
+update before Field.ConfigObject Value.Object _ _ =
+    cond before.config (Err Error.Protocol) (Ok (record before { config = true }))
+update _ Field.ConfigObject _ _ _ = Err Error.Protocol
+update before Field.PushBound (Value.Flag push) _ _ =
+    cond before.bound (Err Error.Protocol)
+        (cond push (Err Error.UnsupportedEndpoint) (Ok (record before { bound = true })))
+update _ Field.PushBound _ _ _ = Err Error.Protocol
+
+abbrev pub complete : Seen → Bool
+complete s = s.kind && s.stream && s.name && s.config && s.durable && s.ack
