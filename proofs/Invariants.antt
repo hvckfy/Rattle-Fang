@@ -2,8 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌
-from Rattle.fang.crate.given use content_length-decode-given, protocol-chunks-read_line-given
-from Rattle.fang.specs use capped_decimal
+from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given, protocol-chunks-read_line-given
+from Rattle.fang.specs use capped_decimal, hpack_trim
 from Rattle.fang.specs.Chunks use line, read
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from std.Path use ◌≡◌
@@ -21,4 +21,16 @@ abbrev pub protocol-chunks-read_line {𝓁} : protocol-chunks-read_line-given {�
 protocol-chunks-read_line = record {
   loop-byte = λ now.
       read now.left now.place now.size now.byte-iterator ≡ line now.left now.line.now;
+}
+
+-- Removing the oldest field leaves the same first fitting suffix. Positive
+-- per-entry charges strictly decrease the actual remaining byte count.
+abbrev pub hpack_context-impl-Table-evict_to {𝓁} : hpack_context-impl-Table-evict_to-given {𝓁, _}
+hpack_context-impl-Table-evict_to = record {
+  evict = λ now.
+      (hpack_trim now.budget now.self.old.bytes now.self.old.entries
+          ≡ hpack_trim now.budget now.args.self.old.bytes now.args.self.old.entries)
+      × (now.self.old.max ≡ now.args.self.old.max)
+      × (now.self.old.allowed ≡ now.args.self.old.allowed);
+  evict-measure = λ now. now.self.bytes;
 }
