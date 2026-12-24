@@ -1,0 +1,281 @@
+#![dialect(Rattle)]
+
+// Operations on fixed arrays avoid input-dependent indexing or allocation.
+
+#[total]
+fn decode_digit(byte: u8) -> Option<u8>
+    ensures { result ≡ specs.decode_digit byte }
+    ensures bounded { elim result [ None ↦ Unit | Some n ↦ n < 16 ] }
+{
+    if byte >= b'0' && byte <= b'9' { return Some(byte - b'0'); }
+    if byte >= b'a' && byte <= b'f' { return Some(byte - b'a' + 10); }
+    if byte >= b'A' && byte <= b'F' { return Some(byte - b'A' + 10); }
+    None
+}
+
+#[total]
+fn encode_digit(digit: u8) -> u8
+    requires { digit < 16 }
+    ensures { result ≡ specs.lower_digit digit }
+    ensures inverse { specs.decode_digit result ≡ Some digit }
+{
+    if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }
+}
+
+#[total]
+fn decode_pair(high: u8, low: u8) -> Option<u8>
+    ensures { result ≡ specs.decode_pair high low }
+{
+    let Some(high_value) = decode_digit(high) else { return None };
+    let Some(low_value) = decode_digit(low) else { return None };
+    let value = (high_value as u16) * 16 + (low_value as u16);
+    prove! { value < 256 };
+    Some(value as u8)
+}
+
+#[total]
+fn encode_pair(byte: u8) -> (u8, u8)
+    ensures { (result.0 ≡ specs.lower_digit (byte / 16)) × (result.1 ≡ specs.lower_digit (byte % 16)) }
+    ensures inverse { specs.decode_pair result.0 result.1 ≡ Some byte }
+{
+    let high = byte / 16;
+    let low = byte % 16;
+    prove! { high < 16 × low < 16 × (16 * high + low ≡ byte) };
+    (encode_digit(high), encode_digit(low))
+}
+
+#[total]
+fn decode_2_octets(text: [u8; 4]) -> Option<[u8; 2]>
+    ensures { result ≡ specs.decode_octets text }
+{
+    let [digit_0, digit_1, digit_2, digit_3] = text;
+    let Some(octet_0) = decode_pair(digit_0, digit_1) else { return None };
+    let Some(octet_1) = decode_pair(digit_2, digit_3) else { return None };
+    Some([octet_0, octet_1])
+}
+
+#[total]
+fn encode_2_octets(bytes: [u8; 2]) -> [u8; 4]
+    ensures { result ≡ specs.encode_octets bytes }
+    ensures roundtrip { specs.decode_octets result ≡ Some bytes }
+{
+    let [octet_0, octet_1] = bytes;
+    let (digit_0, digit_1) = encode_pair(octet_0);
+    let (digit_2, digit_3) = encode_pair(octet_1);
+    [digit_0, digit_1, digit_2, digit_3]
+}
+
+#[total]
+fn decode_4_octets(text: [u8; 8]) -> Option<[u8; 4]>
+    ensures { result ≡ specs.decode_octets text }
+{
+    let [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7] = text;
+    let Some(octet_0) = decode_pair(digit_0, digit_1) else { return None };
+    let Some(octet_1) = decode_pair(digit_2, digit_3) else { return None };
+    let Some(octet_2) = decode_pair(digit_4, digit_5) else { return None };
+    let Some(octet_3) = decode_pair(digit_6, digit_7) else { return None };
+    Some([octet_0, octet_1, octet_2, octet_3])
+}
+
+#[total]
+fn encode_4_octets(bytes: [u8; 4]) -> [u8; 8]
+    ensures { result ≡ specs.encode_octets bytes }
+    ensures roundtrip { specs.decode_octets result ≡ Some bytes }
+{
+    let [octet_0, octet_1, octet_2, octet_3] = bytes;
+    let (digit_0, digit_1) = encode_pair(octet_0);
+    let (digit_2, digit_3) = encode_pair(octet_1);
+    let (digit_4, digit_5) = encode_pair(octet_2);
+    let (digit_6, digit_7) = encode_pair(octet_3);
+    [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7]
+}
+
+#[total]
+fn decode_6_octets(text: [u8; 12]) -> Option<[u8; 6]>
+    ensures { result ≡ specs.decode_octets text }
+{
+    let [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7, digit_8, digit_9, digit_10, digit_11] = text;
+    let Some(octet_0) = decode_pair(digit_0, digit_1) else { return None };
+    let Some(octet_1) = decode_pair(digit_2, digit_3) else { return None };
+    let Some(octet_2) = decode_pair(digit_4, digit_5) else { return None };
+    let Some(octet_3) = decode_pair(digit_6, digit_7) else { return None };
+    let Some(octet_4) = decode_pair(digit_8, digit_9) else { return None };
+    let Some(octet_5) = decode_pair(digit_10, digit_11) else { return None };
+    Some([octet_0, octet_1, octet_2, octet_3, octet_4, octet_5])
+}
+
+#[total]
+fn encode_6_octets(bytes: [u8; 6]) -> [u8; 12]
+    ensures { result ≡ specs.encode_octets bytes }
+    ensures roundtrip { specs.decode_octets result ≡ Some bytes }
+{
+    let [octet_0, octet_1, octet_2, octet_3, octet_4, octet_5] = bytes;
+    let (digit_0, digit_1) = encode_pair(octet_0);
+    let (digit_2, digit_3) = encode_pair(octet_1);
+    let (digit_4, digit_5) = encode_pair(octet_2);
+    let (digit_6, digit_7) = encode_pair(octet_3);
+    let (digit_8, digit_9) = encode_pair(octet_4);
+    let (digit_10, digit_11) = encode_pair(octet_5);
+    [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7, digit_8, digit_9, digit_10, digit_11]
+}
+
+#[total]
+fn parse_fixed(text: [u8; 36]) -> Option<[u8; 16]>
+    ensures { result ≡ specs.decode_uuid text }
+{
+    let [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7, separator_1,
+        digit_8, digit_9, digit_10, digit_11, separator_2,
+        digit_12, digit_13, digit_14, digit_15, separator_3,
+        digit_16, digit_17, digit_18, digit_19, separator_4,
+        digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31] = text;
+    if separator_1 != b'-' || separator_2 != b'-' || separator_3 != b'-' || separator_4 != b'-' {
+        return None;
+    }
+    let Some([octet_0, octet_1, octet_2, octet_3]) = decode_4_octets([digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7])
+        else { return None };
+    let Some([octet_4, octet_5]) = decode_2_octets([digit_8, digit_9, digit_10, digit_11])
+        else { return None };
+    let Some([octet_6, octet_7]) = decode_2_octets([digit_12, digit_13, digit_14, digit_15])
+        else { return None };
+    let Some([octet_8, octet_9]) = decode_2_octets([digit_16, digit_17, digit_18, digit_19])
+        else { return None };
+    let Some([octet_10, octet_11, octet_12, octet_13, octet_14, octet_15]) = decode_6_octets([digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31])
+        else { return None };
+    Some([octet_0, octet_1, octet_2, octet_3, octet_4, octet_5, octet_6, octet_7, octet_8, octet_9, octet_10, octet_11, octet_12, octet_13, octet_14, octet_15])
+}
+
+#[total]
+pub(crate) fn parse_text(input: &[u8]) -> Option<[u8; 16]>
+    ensures { result ≡ cond (eqb (length input.now) 36) (specs.decode_uuid input.now) None }
+{
+    let Ok(fixed) = <[u8; 36]>::try_from(input) else { return None };
+    parse_fixed(fixed)
+}
+
+// Normalize an admitted compact spelling to the existing hyphenated decoder.
+#[total]
+fn parse_compact_fixed(text: [u8; 32]) -> Option<[u8; 16]>
+    ensures { result ≡ specs.decode_compact text }
+{
+    let [compact_0, compact_1, compact_2, compact_3, compact_4, compact_5, compact_6, compact_7,
+        compact_8, compact_9, compact_10, compact_11, compact_12, compact_13, compact_14, compact_15,
+        compact_16, compact_17, compact_18, compact_19, compact_20, compact_21, compact_22, compact_23,
+        compact_24, compact_25, compact_26, compact_27, compact_28, compact_29, compact_30, compact_31] = text;
+    parse_fixed([compact_0, compact_1, compact_2, compact_3, compact_4, compact_5, compact_6, compact_7,
+        b'-', compact_8, compact_9, compact_10, compact_11, b'-', compact_12, compact_13,
+        compact_14, compact_15, b'-', compact_16, compact_17, compact_18, compact_19, b'-',
+        compact_20, compact_21, compact_22, compact_23, compact_24, compact_25, compact_26, compact_27,
+        compact_28, compact_29, compact_30, compact_31])
+}
+
+// Braces wrap the complete hyphenated grammar, not compact or arbitrary text.
+#[total]
+fn parse_braced_fixed(text: [u8; 38]) -> Option<[u8; 16]>
+    ensures { result ≡ specs.decode_braced text }
+{
+    let [open_brace, body_0, body_1, body_2, body_3, body_4, body_5, body_6,
+        body_7, body_8, body_9, body_10, body_11, body_12, body_13, body_14,
+        body_15, body_16, body_17, body_18, body_19, body_20, body_21, body_22,
+        body_23, body_24, body_25, body_26, body_27, body_28, body_29, body_30,
+        body_31, body_32, body_33, body_34, body_35, close_brace] = text;
+    if open_brace != b'{' || close_brace != b'}' { return None; }
+    parse_fixed([body_0, body_1, body_2, body_3, body_4, body_5, body_6, body_7,
+        body_8, body_9, body_10, body_11, body_12, body_13, body_14, body_15,
+        body_16, body_17, body_18, body_19, body_20, body_21, body_22, body_23,
+        body_24, body_25, body_26, body_27, body_28, body_29, body_30, body_31,
+        body_32, body_33, body_34, body_35])
+}
+
+// UUID 1.26.1 accepts this exact lowercase prefix even when hex is uppercase.
+#[total]
+fn parse_urn_fixed(text: [u8; 45]) -> Option<[u8; 16]>
+    ensures { result ≡ specs.decode_urn text }
+{
+    let [prefix_0, prefix_1, prefix_2, prefix_3, prefix_4, prefix_5, prefix_6, prefix_7,
+        prefix_8, body_0, body_1, body_2, body_3, body_4, body_5, body_6,
+        body_7, body_8, body_9, body_10, body_11, body_12, body_13, body_14,
+        body_15, body_16, body_17, body_18, body_19, body_20, body_21, body_22,
+        body_23, body_24, body_25, body_26, body_27, body_28, body_29, body_30,
+        body_31, body_32, body_33, body_34, body_35] = text;
+    if prefix_0 != b'u' || prefix_1 != b'r' || prefix_2 != b'n'
+        || prefix_3 != b':' || prefix_4 != b'u' || prefix_5 != b'u'
+        || prefix_6 != b'i' || prefix_7 != b'd' || prefix_8 != b':' { return None; }
+    parse_fixed([body_0, body_1, body_2, body_3, body_4, body_5, body_6, body_7,
+        body_8, body_9, body_10, body_11, body_12, body_13, body_14, body_15,
+        body_16, body_17, body_18, body_19, body_20, body_21, body_22, body_23,
+        body_24, body_25, body_26, body_27, body_28, body_29, body_30, body_31,
+        body_32, body_33, body_34, body_35])
+}
+
+
+// Only four fixed input widths are admitted. No unbounded copy or allocation.
+#[total]
+pub(crate) fn parse_compatible(input: &[u8]) -> Option<[u8; 16]>
+    ensures { result ≡ specs.decode_compatible input.now }
+    ensures bounded { elim result [ None ↦ ⊤ | Some bytes ↦ length bytes ≡ 16 ] }
+{
+    match input.len() {
+        32 => {
+            let Ok(fixed) = <[u8; 32]>::try_from(input) else { return None };
+            parse_compact_fixed(fixed)
+        }
+        36 => parse_text(input),
+        38 => {
+            let Ok(fixed) = <[u8; 38]>::try_from(input) else { return None };
+            parse_braced_fixed(fixed)
+        }
+        45 => {
+            let Ok(fixed) = <[u8; 45]>::try_from(input) else { return None };
+            parse_urn_fixed(fixed)
+        }
+        _ => None,
+    }
+}
+
+#[total]
+pub(crate) fn format_uuid(bytes: [u8; 16]) -> [u8; 36]
+    ensures { result ≡ specs.encode_uuid bytes }
+    ensures roundtrip { specs.decode_uuid result ≡ Some bytes }
+    ensures size { length result ≡ 36 }
+{
+    let [octet_0, octet_1, octet_2, octet_3, octet_4, octet_5, octet_6, octet_7, octet_8, octet_9, octet_10, octet_11, octet_12, octet_13, octet_14, octet_15] = bytes;
+    let [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7] = encode_4_octets([octet_0, octet_1, octet_2, octet_3]);
+    let [digit_8, digit_9, digit_10, digit_11] = encode_2_octets([octet_4, octet_5]);
+    let [digit_12, digit_13, digit_14, digit_15] = encode_2_octets([octet_6, octet_7]);
+    let [digit_16, digit_17, digit_18, digit_19] = encode_2_octets([octet_8, octet_9]);
+    let [digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31] = encode_6_octets([octet_10, octet_11, octet_12, octet_13, octet_14, octet_15]);
+    [digit_0, digit_1, digit_2, digit_3, digit_4, digit_5, digit_6, digit_7, b'-',
+        digit_8, digit_9, digit_10, digit_11, b'-',
+        digit_12, digit_13, digit_14, digit_15, b'-',
+        digit_16, digit_17, digit_18, digit_19, b'-',
+        digit_20, digit_21, digit_22, digit_23, digit_24, digit_25, digit_26, digit_27, digit_28, digit_29, digit_30, digit_31]
+}
+
+#[total]
+pub(crate) fn copy_uuid_bytes(input: &[u8]) -> Option<[u8; 16]>
+    ensures { result ≡ cond (eqb (length input.now) 16) (Some input.now) None }
+{
+    let Ok(bytes) = <[u8; 16]>::try_from(input) else { return None };
+    Some(bytes)
+}
+
+#[total]
+pub(crate) fn version_nibble(bytes: [u8; 16]) -> u8
+    ensures { result ≡ specs.version_of bytes }
+    ensures bounded { result < 16 }
+{
+    let [_, _, _, _, _, _, octet, ..] = bytes;
+    octet / 16
+}
+
+#[total]
+pub(crate) fn variant_class(bytes: [u8; 16]) -> u8
+    ensures { result ≡ specs.variant_of bytes }
+    ensures bounded { result < 4 }
+{
+    let [_, _, _, _, _, _, _, _, octet, ..] = bytes;
+    if octet < 128 { return 0; }
+    if octet < 192 { return 1; }
+    if octet < 224 { return 2; }
+    3
+}

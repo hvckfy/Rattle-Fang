@@ -1,0 +1,206 @@
+#![dialect(Rust)]
+
+use super::{Error, Uuid, Variant, UUID_BYTES, TEXT_BYTES};
+
+const V4_TEXT: &[u8; TEXT_BYTES] = b"919108f7-52d1-4320-9bac-f847db4148a8";
+const V4_BYTES: [u8; UUID_BYTES] = [
+    0x91, 0x91, 0x08, 0xf7, 0x52, 0xd1, 0x43, 0x20,
+    0x9b, 0xac, 0xf8, 0x47, 0xdb, 0x41, 0x48, 0xa8,
+];
+
+#[test]
+fn rfc9562_examples() {
+    // RFC 9562 Appendix A.3 and A.6. Byte order comes from the displayed fields.
+    let v4 = Uuid::parse(V4_TEXT).unwrap();
+    assert_eq!(v4.into_bytes(), V4_BYTES);
+    assert_eq!(v4.format(), *V4_TEXT);
+    assert_eq!(v4.version(), Some(4));
+    assert_eq!(v4.variant(), Variant::Rfc9562);
+
+    let v7 = Uuid::parse_str("017f22e2-79b0-7cc3-98c4-dc0c0c07398f").unwrap();
+    assert_eq!(v7.into_bytes(), [
+        0x01, 0x7f, 0x22, 0xe2, 0x79, 0xb0, 0x7c, 0xc3,
+        0x98, 0xc4, 0xdc, 0x0c, 0x0c, 0x07, 0x39, 0x8f,
+    ]);
+    assert_eq!(v7.version(), Some(7));
+    assert_eq!(v7.format(), *b"017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
+}
+
+#[test]
+fn explicit_forms_and_invalid_lengths() {
+    let v4 = Uuid::from_bytes(V4_BYTES);
+    assert_eq!(Uuid::parse_canonical(V4_TEXT), Ok(v4));
+    assert_eq!(Uuid::parse_str("919108F7-52D1-4320-9BAC-F847DB4148A8"), Ok(v4));
+    assert_eq!(Uuid::parse_str("919108f7-52D1-4320-9bAc-f847DB4148a8"), Ok(v4));
+    assert_eq!(Uuid::parse_canonical(b"919108F7-52d1-4320-9bac-f847db4148a8"),
+        Err(Error::NonCanonical));
+    assert_eq!(Uuid::parse(b""), Err(Error::Length));
+    assert_eq!(Uuid::parse(b"919108f752d143209bacf847db4148a8"), Err(Error::Length));
+    assert_eq!(Uuid::parse(b"{919108f7-52d1-4320-9bac-f847db4148a8}"), Err(Error::Length));
+    assert_eq!(Uuid::parse(b"urn:uuid:919108f7-52d1-4320-9bac-f847db4148a8"), Err(Error::Length));
+    assert_eq!(Uuid::parse(b"919108f7-52d1-4320-9bac-f847db4148a8\n"), Err(Error::Length));
+    assert_eq!(Uuid::parse(b" 919108f7-52d1-4320-9bac-f847db4148a8"), Err(Error::Length));
+    assert_eq!(Uuid::parse(b"919108f7_52d1-4320-9bac-f847db4148a8"), Err(Error::Syntax));
+    assert_eq!(Uuid::parse(b"919108f7-52d1-4320-9bac-f847db4148a\0"), Err(Error::Syntax));
+    assert_eq!(Uuid::try_from_bytes(&[0; 15]), Err(Error::Length));
+    assert_eq!(Uuid::try_from_bytes(&[0; 17]), Err(Error::Length));
+    assert_eq!(Uuid::try_from_bytes(&V4_BYTES), Ok(v4));
+    assert_eq!(v4.as_bytes(), &V4_BYTES);
+}
+
+#[test]
+fn every_text_position_accepts_only_its_allowed_ascii_class() {
+    for index in 0..TEXT_BYTES {
+        for number in 0u16..=255 {
+            let byte = number as u8;
+            let separator = index == 8 || index == 13 || index == 18 || index == 23;
+            let digit = byte >= b'0' && byte <= b'9';
+            let lower = byte >= b'a' && byte <= b'f';
+            let upper = byte >= b'A' && byte <= b'F';
+            let mut input = *V4_TEXT;
+            input[index] = byte;
+            let expected = if separator { byte == b'-' } else { digit || lower || upper };
+            let canonical = if separator { byte == b'-' } else { digit || lower };
+            let parsed = Uuid::parse(&input);
+            assert_eq!(parsed.is_ok(), expected);
+            assert_eq!(Uuid::parse_canonical(&input).is_ok(), canonical);
+            if let Ok(value) = parsed {
+                let mut expected_text = input;
+                if upper { expected_text[index] = byte + 32; }
+                assert_eq!(value.format(), expected_text);
+                assert_eq!(Uuid::parse_canonical(&value.format()), Ok(value));
+            }
+        }
+    }
+}
+
+#[test]
+fn all_variant_and_version_field_values() {
+    for number in 0u16..=255 {
+        let byte = number as u8;
+        let mut raw = [0; UUID_BYTES];
+        raw[6] = byte;
+        raw[8] = byte;
+        let expected = if byte & 0x80 == 0 { Variant::Ncs }
+            else if byte & 0xc0 == 0x80 { Variant::Rfc9562 }
+            else if byte & 0xe0 == 0xc0 { Variant::Microsoft }
+            else { Variant::Reserved };
+        let value = Uuid::from_bytes(raw);
+        assert_eq!(value.variant(), expected);
+        assert_eq!(value.version_nibble(), byte >> 4);
+        let version = if expected == Variant::Rfc9562 { Some(byte >> 4) } else { None };
+        assert_eq!(value.version(), version);
+        assert_eq!(Uuid::parse_canonical(&value.format()).unwrap().into_bytes(), raw);
+    }
+    // A version need not be a known assigned version, and is never rewritten.
+    let reserved = Uuid::parse_str("ffffffff-ffff-ffff-bfff-ffffffffffff").unwrap();
+    assert_eq!(reserved.version(), Some(15));
+}
+
+#[test]
+fn nil_max_and_raw_identity() {
+    let nil = Uuid::from_bytes([0; UUID_BYTES]);
+    let max = Uuid::from_bytes([255; UUID_BYTES]);
+    assert!(nil.is_nil() && !nil.is_max());
+    assert!(max.is_max() && !max.is_nil());
+    assert_eq!(nil.format(), *b"00000000-0000-0000-0000-000000000000");
+    assert_eq!(max.format(), *b"ffffffff-ffff-ffff-ffff-ffffffffffff");
+    assert_eq!(nil.variant(), Variant::Ncs);
+    assert_eq!(max.variant(), Variant::Reserved);
+    assert_eq!(nil.version(), None);
+    assert_eq!(max.version(), None);
+    assert_eq!(Uuid::parse_canonical(&nil.format()), Ok(nil));
+    assert_eq!(Uuid::parse_canonical(&max.format()), Ok(max));
+}
+
+#[test]
+fn explicit_compatibility_profile() {
+    // All accepted forms correspond to the same RFC 9562 example, with
+    // case-tolerant hexadecimal digits but literal wrappers.
+    let v4 = Uuid::from_bytes(V4_BYTES);
+    for input in [
+        b"919108F752d143209BACf847db4148a8".as_slice(),
+        b"919108F7-52d1-4320-9BAC-f847db4148a8".as_slice(),
+        b"{919108F7-52d1-4320-9BAC-f847db4148a8}".as_slice(),
+        b"urn:uuid:919108F7-52d1-4320-9BAC-f847db4148a8".as_slice(),
+    ] {
+        let value = Uuid::parse_compatible(input).unwrap();
+        assert_eq!(value.into_bytes(), V4_BYTES);
+        assert_eq!(value.format(), *V4_TEXT);
+        assert_eq!(Uuid::parse_canonical(&value.format()), Ok(v4));
+    }
+    assert_eq!(Uuid::parse_compatible_str("urn:uuid:919108F7-52D1-4320-9BAC-F847DB4148A8"), Ok(v4));
+    assert_eq!(Uuid::parse_compatible(b""), Err(Error::Length));
+    assert_eq!(Uuid::parse_compatible(b"{919108f752d143209bacf847db4148a8}"), Err(Error::Length));
+    assert_eq!(Uuid::parse_compatible(b"urn:uuid:919108f752d143209bacf847db4148a8"), Err(Error::Length));
+    assert_eq!(Uuid::parse_compatible(b" 919108f7-52d1-4320-9bac-f847db4148a8"), Err(Error::Length));
+    assert_eq!(Uuid::parse_compatible(b"919108f7-52d1-4320-9bac-f847db4148a8\n"), Err(Error::Length));
+    assert_eq!(Uuid::parse_compatible(b"{919108f7-52d1-4320-9bac-f847db4148a8]"), Err(Error::Syntax));
+    assert_eq!(Uuid::parse_compatible(b"[919108f7-52d1-4320-9bac-f847db4148a8}"), Err(Error::Syntax));
+    assert_eq!(Uuid::parse_compatible(b"URN:UUID:919108f7-52d1-4320-9bac-f847db4148a8"), Err(Error::Syntax));
+    assert_eq!(Uuid::parse_compatible(b"urn:UUID:919108f7-52d1-4320-9bac-f847db4148a8"), Err(Error::Syntax));
+    assert_eq!(Uuid::parse_compatible(b"urn/uuid:919108f7-52d1-4320-9bac-f847db4148a8"), Err(Error::Syntax));
+    assert_eq!(Uuid::parse_compatible(b"919108f7_52d1-4320-9bac-f847db4148a8"), Err(Error::Syntax));
+    assert_eq!(Uuid::parse_compatible(b"919108f752d143209bacf847db4148a\0"), Err(Error::Syntax));
+    assert_eq!(Uuid::parse_compatible_str("919108f752d143209bacf847db4148é"), Err(Error::Syntax));
+    assert_eq!(Uuid::parse_compatible(b"{{919108f7-52d1-4320-9bac-f847db4148a8}"), Err(Error::Length));
+
+    // The widened grammar is never the default parse or canonical parser.
+    assert_eq!(Uuid::parse_canonical(b"919108f752d143209bacf847db4148a8"), Err(Error::Length));
+    assert_eq!(Uuid::parse(b"{919108f7-52d1-4320-9bac-f847db4148a8}"), Err(Error::Length));
+    assert_eq!(Uuid::parse_str("urn:uuid:919108f7-52d1-4320-9bac-f847db4148a8"), Err(Error::Length));
+    let nil = Uuid::parse_compatible(b"00000000000000000000000000000000").unwrap();
+    let max = Uuid::parse_compatible(b"urn:uuid:FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF").unwrap();
+    assert!(nil.is_nil() && max.is_max());
+}
+
+fn check_compatibility_positions(input: &[u8], payload_start: usize, hyphenated: bool) {
+    let payload_length = if hyphenated { 36 } else { 32 };
+    for index in 0..input.len() {
+        for number in 0u16..=255 {
+            let byte = number as u8;
+            let mut probe = input.to_vec();
+            probe[index] = byte;
+            let wrapper = index < payload_start || index >= payload_start + payload_length;
+            let relative = if wrapper { 0 } else { index - payload_start };
+            let separator = hyphenated && (relative == 8 || relative == 13 || relative == 18 || relative == 23);
+            let digit = if byte >= b'0' && byte <= b'9' { Some(byte - b'0') }
+                else if byte >= b'A' && byte <= b'F' { Some(byte - b'A' + 10) }
+                else if byte >= b'a' && byte <= b'f' { Some(byte - b'a' + 10) }
+                else { None };
+            let expected = if wrapper { byte == input[index] }
+                else if separator { byte == b'-' }
+                else { digit.is_some() };
+            let parsed = Uuid::parse_compatible(&probe);
+            assert_eq!(parsed.is_ok(), expected);
+            if let Ok(value) = parsed {
+                let mut raw = V4_BYTES;
+                if !wrapper && !separator {
+                    let mut nibble = relative;
+                    if hyphenated {
+                        if relative > 8 { nibble -= 1; }
+                        if relative > 13 { nibble -= 1; }
+                        if relative > 18 { nibble -= 1; }
+                        if relative > 23 { nibble -= 1; }
+                    }
+                    let octet = nibble / 2;
+                    let digit_value = digit.unwrap();
+                    // Independent nibble arithmetic, not another call to the
+                    // production parser, determines the expected exact bytes.
+                    if nibble % 2 == 0 { raw[octet] = (raw[octet] & 15) | (digit_value << 4); }
+                    else { raw[octet] = (raw[octet] & 240) | digit_value; }
+                }
+                assert_eq!(value.into_bytes(), raw);
+                assert_eq!(Uuid::parse_canonical(&value.format()).unwrap().into_bytes(), raw);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_compatibility_position_and_octet_class() {
+    check_compatibility_positions(b"919108f752d143209bacf847db4148a8", 0, false);
+    check_compatibility_positions(V4_TEXT, 0, true);
+    check_compatibility_positions(b"{919108f7-52d1-4320-9bac-f847db4148a8}", 1, true);
+    check_compatibility_positions(b"urn:uuid:919108f7-52d1-4320-9bac-f847db4148a8", 9, true);
+}

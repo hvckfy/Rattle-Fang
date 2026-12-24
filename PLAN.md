@@ -263,6 +263,11 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
   - **Dependencies:** FANG-012, FANG-013.
   - **Acceptance:** Proof-enabled downstream hosted tests bind an ephemeral loopback port, handle multiple distinct clients through one server instance, verify exact responses and close-after-one behavior, lower request/response cap behavior and invalid configs, occupied-port/startup errors, timeout lower/upper validation boundaries, idle and total read/write budget arithmetic, a trickled incomplete request that remains below idle intervals but exceeds the total-read budget, idle client timeout followed by a successful next request, idle stop without a wake-up client, and stop after an admitted controlled callback returns. Keep time budgets monotonic and separate; progress never restarts total read/write budgets. Do not claim kernel write-timeout coverage without controlled backpressure. Record cooperative stop/handler limitations; check all socket assumptions on the pinned runner.
 
+- [ ] **Typed UUID value codec and integrations** ([#464](https://github.com/hvckfy/Rattle-Fang/issues/464)) — Native value-stage candidate; hosted verification pending
+  - **Objective:** Share reusable fixed-width UUID values across independent applications without adding default Fang dependencies.
+  - **Scope:** Optional [fang-uuid](packages/fang-uuid/README.md), exact 16-octet value, strict and case-tolerant hyphenated ASCII, separate compact/braced/URN compatibility admission matching uuid 1.26.1 spelling, byte order, variant/version reporting, production-linked AnTT grammar and roundtrip obligations. Dedicated path-filtered native proof/fixture, independent consumer and planted-defect checks.
+  - **Remaining:** Explicit optional approved-provider v4 generation, explicit UUIDv7 layout and approved entropy adapter ([#470](https://github.com/hvckfy/Rattle-Fang/issues/470)), typed JSON helpers, and coordinated lossless PostgreSQL/MySQL/SQLite adapters (#389, #463); no monotonic/unique guarantee, implicit storage normalization or new crypto/FFI dependency.
+
 ### Phase 7: Application state and server lifecycle
 
 - [x] **FANG-017: Add request-scoped state and application errors** — Complete; hosted checks passed
