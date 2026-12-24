@@ -1,0 +1,94 @@
+from Prim.Native.Nat use suc, suc-le-suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.fang.specs.WsHeader use HeaderPart, header_done, header_resume, header_scan, header_write
+from native.List use
+    drop, drop-eq-get_or-cons, drop-set_of_lt, get_or, get_or-set_same, length, length-append,
+    length-set, length-take_of_le, take, take-set_of_le, take-suc
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A successful append moves exactly the next input byte to the end of
+-- the live prefix. The unused part of the fixed array stays untouched.
+pub header_prefix : (buffer : List ℕ) (count : ℕ) (input : List ℕ) (used : ℕ)
+    → count < length buffer → used < length input
+    → let updated = header_write buffer count input used in
+      let byte = get_or input used 0 in
+      (take (suc count) updated ≡ take count buffer ++ [ byte ])
+      × (drop (suc count) updated ≡ drop (suc count) buffer)
+      × (drop used input ≡ byte ∷ drop (suc used) input)
+      × (take (suc used) input ≡ take used input ++ [ byte ])
+header_prefix buffer count input used room available =
+    let byte = get_or input used 0 in
+    let updated = header_write buffer count input used in
+    let fits : count < length updated = omega only (room, length-set buffer count byte) in
+    (take-suc updated count 0 fits
+        ∙ ap (λ prefix. prefix ++ [ get_or updated count 0 ]) (take-set_of_le count buffer count byte omega)
+        ∙ ap (λ next. take count buffer ++ [ next ]) (get_or-set_same buffer count byte 0 room),
+     drop-set_of_lt (suc count) buffer count byte omega,
+     drop-eq-get_or-cons input used 0 available,
+     take-suc input used 0 available)
+
+-- The stop test observes the accumulated bytes, independent of the input
+-- window. One production store preserves the outcome of the remaining scan.
+pub header_step : (stop : List ℕ → Bool) (buffer : List ℕ) (count : ℕ) (input : List ℕ) (used : ℕ)
+    → length buffer ≡ 14 → count < 14 → used < length input → stop (take count buffer) ≡ false
+    → header_scan stop (take count buffer) (drop used input)
+      ≡ header_scan stop (take (suc count) (header_write buffer count input used)) (drop (suc used) input)
+header_step stop buffer count input used size room available pending =
+    let prefix = take count buffer in
+    let byte = get_or input used 0 in
+    let rest = drop (suc used) input in
+    let partition = header_prefix buffer count input used (omega only (size, room)) available in
+    let same = length-take_of_le count buffer (omega only (size, room)) in
+    let more : header_done stop prefix ≡ false = grind only (same, room, pending) in
+    let before : HeaderPart = (prefix, byte ∷ rest) in
+    let after = header_scan stop (prefix ++ [ byte ]) rest in
+    ap (header_scan stop prefix) partition.2
+        ∙ ap (λ done. cond done before after) more
+        ∙ ap (λ p. header_scan stop p rest) (sym partition.0)
+
+pub header_bound : (stop : List ℕ → Bool) (prefix input : List ℕ)
+    → length prefix ≤ 14 → length (header_scan stop prefix input).0 ≤ 14
+header_bound _ _ [] small = small
+header_bound stop prefix (byte ∷ rest) small =
+    step (header_done stop prefix) refl (header_bound stop (prefix ++ [ byte ]) rest)
+  where
+    step : (done : Bool) → header_done stop prefix ≡ done
+        → (length (prefix ++ [ byte ]) ≤ 14 → length (header_scan stop (prefix ++ [ byte ]) rest).0 ≤ 14)
+        → length (cond {A = HeaderPart} done (prefix, byte ∷ rest) (header_scan stop (prefix ++ [ byte ]) rest)).0 ≤ 14
+    step true _ _ = small
+    step false more later = later (grind only (more, length-append prefix [ byte ]))
+
+abbrev pub HeaderPartition : (prefix input : List ℕ) → HeaderPart → Type 0
+HeaderPartition prefix input result =
+    (used : ℕ) × (used ≤ length input)
+    × (result.0 ≡ prefix ++ take used input)
+    × (result.1 ≡ drop used input)
+
+pub header_partition : (stop : List ℕ → Bool) (prefix input : List ℕ)
+    → HeaderPartition prefix input (header_scan stop prefix input)
+header_partition _ prefix [] = (0, omega, sym (append-nil prefix), refl)
+header_partition stop prefix (byte ∷ rest) =
+    step (header_done stop prefix) (header_scan stop (prefix ++ [ byte ]) rest)
+        (header_partition stop (prefix ++ [ byte ]) rest)
+  where
+    step : (done : Bool) (later : HeaderPart) → HeaderPartition (prefix ++ [ byte ]) rest later
+        → HeaderPartition prefix (byte ∷ rest) (cond done (prefix, byte ∷ rest) later)
+    step true _ _ = (0, omega, sym (append-nil prefix), refl)
+    step false _ (n, fits, front, back) =
+        (suc n, suc-le-suc fits, front ∙ append_assoc prefix [ byte ] (take n rest), back)
+
+-- This includes a stop exactly at the split and a stop before the split.
+-- In the latter case the preserved suffix precedes all of the new input.
+pub header_split : (stop : List ℕ → Bool) (prefix front back : List ℕ)
+    → header_scan stop prefix (front ++ back) ≡ header_resume stop (header_scan stop prefix front) back
+header_split _ _ [] _ = refl
+header_split stop prefix (byte ∷ rest) back =
+    step (header_done stop prefix) (header_scan stop (prefix ++ [ byte ]) (rest ++ back))
+        (header_scan stop (prefix ++ [ byte ]) rest) (header_split stop (prefix ++ [ byte ]) rest back)
+  where
+    step : (done : Bool) (whole first : HeaderPart) → whole ≡ header_resume stop first back
+        → cond {A = HeaderPart} done (prefix, byte ∷ (rest ++ back)) whole
+          ≡ header_resume stop (cond done (prefix, byte ∷ rest) first) back
+    step true _ _ _ = refl
+    step false _ _ same = same

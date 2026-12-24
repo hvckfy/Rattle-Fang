@@ -1,3 +1,13 @@
+pub mod WsHeader
+pub mod WsMessages
+pub mod WsPayload
+pub mod WsUtf8
+
+pub from Rattle.fang.specs.WsHeader use header_write
+pub from Rattle.fang.specs.WsMessages use ws_begin, ws_complete, ws_push, ws_rejected
+pub from Rattle.fang.specs.WsPayload use ws_byte, ws_collect, ws_plain
+
+pub from Rattle.fang.specs.WsUtf8 use utf8_complete, utf8_continuation, utf8_scan, utf8_start, utf8_step
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
 from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use ltb

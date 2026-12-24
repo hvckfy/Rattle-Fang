@@ -69,7 +69,7 @@ INJECTIONS = {
         ("            let served = lease.connection.served;\n            let start = lease.connection.since;", "EXCHANGE", "0"),
     ],
     "src/websocket.rt": [
-        ("pub(super) fn feed(&mut self, input: &[u8]) -> Result<(usize, Option<FrameEvent>), FrameError> {", "WS_DECODER_FEED", "input.len()"),
+        ("        if let Some(header) = self.header.take() {", "WS_DECODER_FEED", "input.len()"),
         ("fn flush(&mut self, stream: &TcpStream, config: &ServerConfig) -> Result<bool, WebSocketError> {", "WS_FLUSH", "self.pending.pending().len()"),
         ("fn frame_event(&mut self, event: FrameEvent) -> Result<(), WebSocketError> {", "WS_FRAME_DISPATCH", "0"),
         ("pub(super) fn abort(&mut self, stream: &TcpStream, error: &WebSocketError) {", "WS_ABORT", "0"),
@@ -92,6 +92,10 @@ INJECTIONS = {
 
 # A scope around the parsed-buffer loop, not around every parsed byte.
 SPECIAL = {
+    "WS_DECODER_FEED": (
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::WS_DECODER_FEED, input.len());\n"
+        "        if let Some(header) = self.header.take() {"
+    ),
     "DEFERRED_BUFFER_COPY": (
         "        let source = active.fd();\n"
         "        let buffered = {\n"
@@ -271,11 +275,15 @@ WS_SESSION = {
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::WS_CALLBACK, 0);\n"
         "            (self.handler)(event, &mut WebSocketWriter { pending: &mut self.pending, closing: &mut self.closing })?;\n"
         "        }",
-    "        self.payload.extend_from_slice(&input[used..used + count]);":
-        "        {\n"
-        "            let _profile = crate::profile_meter::span(&crate::profile_meter::WS_PAYLOAD_COPY, count);\n"
-        "            self.payload.extend_from_slice(&input[used..used + count]);\n"
-        "        }",
+    "        if !ws_payload::append(&mut self.payload, header.mask, bytes, self.text_frame, &mut self.utf8) {":
+        "        let appended = {\n"
+        "            let before = self.payload.len();\n"
+        "            let mut profile = crate::profile_meter::span(&crate::profile_meter::WS_PAYLOAD_COPY, 0);\n"
+        "            let ok = ws_payload::append(&mut self.payload, header.mask, bytes, self.text_frame, &mut self.utf8);\n"
+        "            profile.set_bytes(self.payload.len() - before);\n"
+        "            ok\n"
+        "        };\n"
+        "        if !appended {",
     "        if length > WRITE_QUEUE_LIMIT - self.pending().len() { return Err(WebSocketError::Backpressure); }":
         "        if length > WRITE_QUEUE_LIMIT - self.pending().len() {\n"
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::WS_QUEUE_REJECT, length);\n"
@@ -1145,6 +1153,7 @@ pub(super) fn span(meter: &'static Meter, stage: usize, bytes: usize) -> Scope {
 }
 
 impl Scope {
+    pub(super) fn set_bytes(&mut self, bytes: usize) { self.bytes = bytes; }
     pub(super) fn set_completion(&mut self, completion: Completion) { self.completion = completion; }
 }
 

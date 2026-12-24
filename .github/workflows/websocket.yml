@@ -3,7 +3,15 @@ name: Fang WebSocket conformance
 on:
   pull_request:
     paths:
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazel*'
       - 'src/websocket.rt'
+      - 'src/websocket/**'
+      - 'src/ws_*.rt'
+      - 'specs/**'
+      - 'proofs/**'
+      - 'tests/consumer/check-websocket-proofs.py'
       - 'src/readiness.rt'
       - 'src/pool.rt'
       - 'src/server.rt'
@@ -71,3 +79,45 @@ jobs:
           path: ${{ runner.temp }}/websocket-results/
           retention-days: 30
           if-no-files-found: ignore
+
+  input-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check whether the input contracts or proof gate changed
+        id: inputs
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          if base=$(git merge-base --all "$BASE_SHA" HEAD) && \
+              [[ "$base" =~ ^[0-9a-f]{40}$ ]] && \
+              git diff --quiet "$base" HEAD -- BUILD.bazel 'MODULE.bazel*' '.bazel*' src/lib.rt \
+                src/websocket.rt 'src/ws_*.rt' src/websocket \
+                specs proofs tests/consumer/check-websocket-proofs.py .github/workflows/websocket.yml; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        if: steps.inputs.outputs.unchanged != 'true'
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: steps.inputs.outputs.unchanged != 'true'
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Check the WebSocket input proofs and negative controls
+        if: steps.inputs.outputs.unchanged != 'true'
+        run: |
+          echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          python3 -I tests/consumer/check-websocket-proofs.py
