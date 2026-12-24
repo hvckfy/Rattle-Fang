@@ -1,0 +1,21 @@
+from Prim.Native.Nat use ℕ
+from Rattle.fang.specs.LineBytes use scan, target, units
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- The scanner can neither skip a literal nor accept an incomplete escape.
+pub scan_consumes_units : (text : List ℕ) → scan 0 text ≡ units text
+scan_consumes_units [] = grind
+scan_consumes_units (b ∷ []) = grind
+scan_consumes_units (b ∷ hi ∷ []) = grind (scan_consumes_units (hi ∷ []))
+scan_consumes_units (b ∷ hi ∷ lo ∷ tail) =
+    grind (scan_consumes_units (hi ∷ lo ∷ tail), scan_consumes_units tail)
+
+pub accepted_target : (text : List ℕ) → target text ≡ true
+    → (tail : List ℕ) × (text ≡ 47 ∷ tail) × (units tail ≡ true)
+accepted_target [] accepted = grind
+accepted_target (b ∷ tail) accepted = grind (scan_consumes_units tail)
+
+pub slash_and_units_are_accepted : (tail : List ℕ) → units tail ≡ true → target (47 ∷ tail) ≡ true
+slash_and_units_are_accepted tail valid = grind (scan_consumes_units tail)

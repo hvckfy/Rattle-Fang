@@ -91,6 +91,24 @@ The contracts tie the specification functions to the scanner. The theorems do no
 
 Verification requires the proof-enabled Fang build and protocol tests on the exact head. The historical jobs above predate these contracts.
 
+### Request-line and field bytes
+
+The [byte predicates](../src/protocol/line_bytes.rt) and [slice operations](../src/protocol/edges.rt) have total contracts for borrowed byte slices. The [scan invariants](../proofs/Invariants.antt) apply to the remainder of the input on each iteration.
+
+| Production helper | Contract |
+| --- | --- |
+| `token`, `method_token`, `routed_method` | An ASCII token byte, a nonempty sequence of those bytes, and the same sequence excluding the exact method `CONNECT`. Field names use the nonempty token rule. |
+| `field_value` | Every byte is HT or lies between space and tilde inclusive. The empty value is valid. |
+| `target` | Starts with slash. Each percent sign introduces exactly two ASCII hexadecimal digits. The remaining literals are the unreserved characters, sub-delimiters, colon, at sign, slash and question mark. No decoding, case folding or normalization. |
+| `split_once` | Returns the exact slices on either side of the first delimiter, or reports that it is absent. No other delimiter is removed. |
+| `trim_ows` | Removes only the maximal leading and trailing runs of space and horizontal tab. All interior bytes are preserved. |
+
+[LineBytes.antt](../specs/LineBytes.antt) specifies the byte alphabets and a scanner that counts missing hex digits. The [target lemmas](../proofs/LineBytes.antt) relate it in both directions to a slash followed by literals and whole escapes. [Edges.antt](../specs/Edges.antt) uses the library’s leading and trailing slice relations. The [reconstruction lemmas](../proofs/Edges.antt) put the original bytes back together after trimming or splitting. Two successful cuts at spaces give the method, target and entire version suffix in order.
+
+The [caller](../src/protocol.rt) compares that suffix with `HTTP/1.0` and `HTTP/1.1`, so trailing spaces and extra words fail. It copies accepted words and appends each admitted field once. These caller decisions and copies have finite test coverage, including all 256 bytes in a method and field name, all 65,536 candidate escape pairs in both a path and a query, malformed words, and duplicate mixed-case field names with different padding. The Host and transfer-coding grammars, allocator and transport remain outside these contracts.
+
+Verification requires a proof-enabled build and protocol and exchange tests at the proposed revision. No earlier run establishes these contracts.
+
 ## Root crate: tested behavior and remaining guarantees
 
 The root [Bazel targets](../BUILD.bazel), [loopback test](../tests/exchange.rt) and [consumer targets](../tests/consumer/BUILD.bazel) execute the supported subset under the pinned compiler; see the exact exchange and consumer jobs above and the independent transport checks below.

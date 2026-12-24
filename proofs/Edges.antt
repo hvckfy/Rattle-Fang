@@ -1,0 +1,35 @@
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.specs.Edges use Cut, Trimmed
+from native.List use drop, take, take-append-drop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub put_back_byte : (bytes : List ℕ) (i byte : ℕ)
+    → HasAt bytes i byte
+    → bytes ≡ take i bytes ++ (byte ∷ drop (suc i) bytes)
+put_back_byte [] i byte found = grind
+put_back_byte (first ∷ rest) zero byte found = grind
+put_back_byte (first ∷ rest) (suc i) byte found =
+    ap (λ part. first ∷ part) (put_back_byte rest i byte found)
+
+pub cut_rejoins : (bytes : List ℕ) (delimiter : ℕ) (front back : List ℕ)
+    → Cut bytes delimiter front back
+    → bytes ≡ front ++ (delimiter ∷ back)
+cut_rejoins bytes delimiter front back cut =
+    grind (put_back_byte bytes cut.0 delimiter cut.3)
+
+pub request_words_rejoin : (line method rest target version : List ℕ)
+    → Cut line 32 method rest → Cut rest 32 target version
+    → line ≡ method ++ (32 ∷ (target ++ (32 ∷ version)))
+request_words_rejoin line method rest target version first second =
+    cut_rejoins line 32 method rest first
+    ∙ ap (λ tail. method ++ (32 ∷ tail)) (cut_rejoins rest 32 target version second)
+
+pub trim_rejoins : (bytes kept : List ℕ) (trimmed : Trimmed bytes kept)
+    → bytes ≡ take trimmed.1.0 bytes ++ (kept ++ drop trimmed.2.0 trimmed.0)
+trim_rejoins bytes kept trimmed =
+    sym (take-append-drop trimmed.1.0 bytes)
+    ∙ ap (λ rest. take trimmed.1.0 bytes ++ rest)
+        (sym trimmed.1.3 ∙ sym (take-append-drop trimmed.2.0 trimmed.0)
+         ∙ ap (λ part. part ++ drop trimmed.2.0 trimmed.0) (sym trimmed.2.4))

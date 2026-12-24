@@ -1,0 +1,58 @@
+-- ASCII token, visible field values with horizontal tabs, and origin-form targets.
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric, is_ascii_hexdigit, is_within
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Prim.Native.Nat use ℕ, ◌-◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- The punctuation ranges are # through apostrophe, * through +, - through .
+-- and ^ through grave accent. The remaining signs are !, | and ~.
+abbrev pub token : ℕ → Bool
+token b = is_ascii_alphanumeric b || eqb b 33 || is_within 35 39 b || is_within 42 43 b
+    || is_within 45 46 b || is_within 94 96 b || eqb b 124 || eqb b 126
+
+abbrev pub token_bytes : List ℕ → Bool
+token_bytes [] = true
+token_bytes (b ∷ rest) = cond (token b) (token_bytes rest) false
+
+abbrev pub method_token : List ℕ → Bool
+method_token text = not (eqb (length text) 0) && token_bytes text
+
+abbrev pub routed_method : List ℕ → Bool
+routed_method text =
+    method_token text && not (list_eq (λ x y. is_eq (nat_cmp x y)) text
+        [ b'C', b'O', b'N', b'N', b'E', b'C', b'T' ])
+
+abbrev pub field_value : List ℕ → Bool
+field_value [] = true
+field_value (b ∷ rest) = cond (eqb b 9 || is_within 32 126 b) (field_value rest) false
+
+-- All URI literals in Fang's path or query, including ?, / and the
+-- sub-delimiters. The percent sign can occur only as part of an escape.
+abbrev pub literal : ℕ → Bool
+literal b = is_ascii_alphanumeric b || eqb b 33 || eqb b 36 || is_within 38 47 b
+    || is_within 58 59 b || eqb b 61 || is_within 63 64 b || eqb b 95 || eqb b 126
+
+abbrev pub scan : ℕ → List ℕ → Bool
+scan digits [] = eqb digits 0
+scan digits (b ∷ rest) =
+    cond (eqb digits 0)
+        (cond (eqb b 37) (scan 2 rest) (cond (literal b) (scan 0 rest) false))
+        (cond (is_ascii_hexdigit b) (scan (digits - 1) rest) false)
+
+abbrev pub target : List ℕ → Bool
+target [] = false
+target (b ∷ rest) = cond (eqb b 47) (scan 0 (b ∷ rest)) false
+
+-- A second description consumes a complete escape or a single literal.
+abbrev pub units : List ℕ → Bool
+units [] = true
+units (b ∷ rest) =
+    cond (eqb b 37)
+        (elim rest [
+            hi ∷ lo ∷ tail ↦ is_ascii_hexdigit hi && is_ascii_hexdigit lo && units tail
+          | _ ↦ false
+        ])
+        (literal b && units rest)

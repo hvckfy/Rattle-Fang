@@ -1,7 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Edges
 pub mod Framing
+pub mod LineBytes
 pub mod HeadLines
 
 use Rattle.fang.crate.needs as needs
@@ -18,7 +20,9 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tacti
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-edges-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-head_lines-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 
