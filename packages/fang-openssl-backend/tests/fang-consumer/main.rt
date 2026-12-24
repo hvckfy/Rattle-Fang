@@ -1,0 +1,102 @@
+#![dialect(Rust)]
+
+//! Independent proved conditional consumer of both OpenSSL shim families,
+//! HMAC and two real TLS-secured drivers, all in one live process.
+use fang::{App, Request, RequestValues, Response, ServerConfig};
+use fang_crypto::HmacSha256Key;
+use fang_https_openssl::{HttpsServer, Outcome};
+use fang_tls_openssl::TlsStream;
+use fang_redis::{Command, Credentials as RedisCredentials, Reply, SessionOptions};
+use fang_redis_tls::TlsConnector as RedisTls;
+use fang_nats::{Credentials as NatsCredentials, Options};
+use fang_nats_tls::TlsConnector as NatsTls;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::SocketAddr;
+use std::thread;
+use std::time::Duration;
+
+fn crypto() {
+    // RFC 4868 AUTH256-1 vector, same approved HMAC key owner as production.
+    let key = HmacSha256Key::import(&[0x0b; 32]).unwrap();
+    let expected = [0x19, 0x8a, 0x60, 0x7e, 0xb4, 0x4b, 0xfb, 0xc6, 0x99, 0x03, 0xa0, 0xf1, 0xcf, 0x2b, 0xbd, 0xc5, 0xba, 0x0a, 0xa3, 0xf3, 0xd9, 0xae, 0x3c, 0x1c, 0x7a, 0x3b, 0x16, 0x96, 0xa0, 0xb6, 0x8c, 0xf7];
+    let actual = key.authenticate(b"Hi There").unwrap();
+    // Independently verify the result and rejection of changed input.
+    assert_eq!(key.verify(b"Hi There", actual.as_bytes()), Ok(true));
+    assert_eq!(key.verify(b"Different", actual.as_bytes()), Ok(false));
+    assert_eq!(actual.as_bytes(), &expected);
+}
+
+fn https(ca: &str, chain_path: &str, key_path: &str) -> io::Result<()> {
+    let chain = fs::read(chain_path)?;
+    let key = fs::read(key_path)?;
+    let timeout = Duration::from_secs(3);
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let server = HttpsServer::bind(bind, ServerConfig::default(), 1, timeout, &chain, &key)?;
+    let address = server.local_addr()?;
+    let mut app = App::new();
+    app.get(b"/health", |_: &Request, _: &mut RequestValues| Response::text("healthy"))?;
+    let router = app.into_router()?;
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| server.serve_one(&router));
+        let mut client = TlsStream::connect(&address, "localhost", ca, timeout)?;
+        let request = b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        let mut sent = 0;
+        while sent < request.len() {
+            sent += client.write_with_timeout(&request[sent..], timeout)?;
+        }
+        let mut response = Vec::<u8>::new();
+        let mut closed = false;
+        for _ in 0..64 {
+            let mut chunk = [0u8; 1024];
+            let length = client.read_with_timeout(&mut chunk, timeout)?;
+            if length == 0 {
+                closed = true;
+                break;
+            }
+            assert!(response.len() + length <= 8192);
+            response.extend_from_slice(&chunk[..length]);
+        }
+        assert!(closed && response.as_slice().ends_with(b"\r\n\r\nhealthy"));
+        assert_eq!(handle.join().unwrap()?, Outcome::Served);
+        Ok(())
+    })
+}
+
+fn redis(ca: &str, password: &[u8]) {
+    let address: SocketAddr = "127.0.0.1:16380".parse().unwrap();
+    let options = SessionOptions::new(Duration::from_secs(3)).unwrap()
+        .with_credentials(RedisCredentials::password(password).unwrap());
+    let connector = RedisTls::new(address, "redis.integration", ca).unwrap();
+    let mut client = connector.connect(&options).unwrap();
+    assert!(matches!(client.execute(Command::Ping), Ok(Reply::Simple(bytes)) if bytes.as_slice() == b"PONG"));
+    client.close();
+}
+
+fn nats(ca: &str, password: &[u8]) {
+    let address: SocketAddr = "127.0.0.1:14223".parse().unwrap();
+    let options = Options::new(Duration::from_secs(3)).unwrap()
+        .with_credentials(NatsCredentials::token(password).unwrap());
+    let connector = NatsTls::new(address, "nats.integration", ca).unwrap();
+    let mut client = connector.connect(&options).unwrap();
+    client.flush().unwrap();
+    client.close();
+}
+
+fn main() -> io::Result<()> {
+    let ca = std::env::var("FANG_SHARED_TEST_CA").expect("missing fixture CA");
+    let chain = std::env::var("FANG_SHARED_TEST_CHAIN").expect("missing fixture chain");
+    let key = std::env::var("FANG_SHARED_TEST_KEY").expect("missing fixture key");
+    let password = std::env::var_bytes(b"FANG_SHARED_TEST_PASSWORD").expect("missing fixture password");
+    crypto();
+    https(ca.as_str(), chain.as_str(), key.as_str())?;
+    redis(ca.as_str(), password);
+    nats(ca.as_str(), password);
+    // Keep the exact exercised process alive for the independent map observer.
+    io::stdout().write_all(b"READY_MAPS\n")?;
+    io::stdout().flush()?;
+    let mut release = [0u8; 1];
+    io::stdin().read_exact(&mut release)?;
+    assert_eq!(release, [b'y']);
+    Ok(())
+}

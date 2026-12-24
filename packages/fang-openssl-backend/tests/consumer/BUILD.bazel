@@ -1,0 +1,32 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# Two independently declared native consumers of the same selected CcInfo.
+cc_library(
+    name = "client_piece",
+    srcs = ["client.c"],
+    hdrs = ["pieces.h"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = ["@fang_openssl_backend//:openssl"],
+)
+cc_library(
+    name = "server_piece",
+    srcs = ["server.c"],
+    hdrs = ["pieces.h"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = ["@fang_openssl_backend//:openssl"],
+)
+cc_binary(
+    name = "combined_probe",
+    srcs = ["combined.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = [":client_piece", ":server_piece", "@fang_openssl_backend//:openssl"],
+    linkstatic = True,
+)
+cc_binary(
+    name = "pq_probe",
+    srcs = ["pq_probe.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = ["@fang_openssl_backend//:openssl"],
+    linkstatic = True,
+)

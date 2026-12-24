@@ -1,0 +1,128 @@
+#![dialect(Rattle)]
+
+use crate::MAX_POOL_CONNECTIONS;
+use std::mem;
+
+// The mutex owns the actual idle connections. Count a dial until its result
+// is published or refunded, and a lease until it returns, even after discard.
+#[derive(Drop)]
+pub(crate) struct Slots<T> {
+    idle: Vec<T>,
+    leased: usize,
+    dialing: usize,
+    capacity: usize,
+    closed: bool,
+    ghost valid: { (0 < capacity) × (capacity ≤ types.pool-MAX_POOL_CONNECTIONS) },
+    ghost bounded: { length idle + leased + dialing ≤ capacity },
+    ghost drained: { closed ≡ true → length idle ≡ 0 },
+}
+
+#[derive(Drop)]
+pub(crate) enum Admission<T> {
+    Closed,
+    Exhausted,
+    Reuse(T),
+    Dial,
+}
+
+impl<T> Slots<T> {
+    #[total]
+    pub(crate) fn new(capacity: usize) -> Option<Self>
+        ensures {
+            elim result [
+                None ↦ (capacity ≡ 0) ⊎ (types.pool-MAX_POOL_CONNECTIONS < capacity)
+              | Some s ↦ (s.capacity ≡ capacity) × (0 < capacity) × (capacity ≤ types.pool-MAX_POOL_CONNECTIONS)
+                  × (s.closed ≡ false) × (s.idle ≡ []) × (s.leased ≡ 0) × (s.dialing ≡ 0)
+            ]
+        }
+    {
+        if capacity == 0 || capacity > MAX_POOL_CONNECTIONS { return None; }
+        Some(Self { idle: Vec::new(), leased: 0, dialing: 0, capacity, closed: false })
+    }
+
+    #[total]
+    fn live(&self) -> usize
+        ensures { result ≡ length self.now.idle + self.now.leased + self.now.dialing }
+        ensures { result ≤ self.now.capacity }
+    {
+        self.idle.len() + self.leased + self.dialing
+    }
+
+    #[total]
+    pub(crate) fn acquire(&mut self) -> Admission<T>
+        ensures {
+            (self.new.capacity ≡ self.old.capacity) × (self.new.closed ≡ self.old.closed)
+        }
+        ensures {
+            elim result [
+                types.slots-Admission.Closed ↦ (self.old.closed ≡ true) × (self.new ≡ self.old)
+              | types.slots-Admission.Exhausted ↦ (self.old.closed ≡ false) × (length self.old.idle ≡ 0)
+                  × (self.old.leased + self.old.dialing ≡ self.old.capacity) × (self.new ≡ self.old)
+              | types.slots-Admission.Reuse client ↦ (self.old.closed ≡ false)
+                  × (self.old.idle ≡ self.new.idle ++ [ client ])
+                  × (self.new.leased ≡ self.old.leased + 1) × (self.new.dialing ≡ self.old.dialing)
+              | types.slots-Admission.Dial ↦ (self.old.closed ≡ false) × (length self.old.idle ≡ 0)
+                  × (self.old.leased + self.old.dialing < self.old.capacity) × (self.new.idle ≡ self.old.idle)
+                  × (self.new.leased ≡ self.old.leased) × (self.new.dialing ≡ self.old.dialing + 1)
+            ]
+        }
+    {
+        if self.closed { return Admission::Closed; }
+        if !self.idle.is_empty() {
+            let client = self.idle.pop().unwrap();
+            self.leased += 1;
+            return Admission::Reuse(client);
+        }
+        if self.live() == self.capacity { return Admission::Exhausted; }
+        self.dialing += 1;
+        Admission::Dial
+    }
+
+    #[total]
+    pub(crate) fn finish_dial(&mut self, connected: bool) -> bool
+        ensures {
+            (self.new.capacity ≡ self.old.capacity) × (self.new.closed ≡ self.old.closed)
+            × (self.new.idle ≡ self.old.idle) × (self.new.dialing ≡ self.old.dialing - 1)
+        }
+        ensures { result ≡ (ltb 0 self.old.dialing && connected && not self.old.closed) }
+        ensures { self.new.leased ≡ self.old.leased + cond result 1 0 }
+    {
+        if self.dialing == 0 { return false; }
+        self.dialing -= 1;
+        if self.closed || !connected { return false; }
+        self.leased += 1;
+        true
+    }
+
+    #[total]
+    pub(crate) fn release(&mut self, client: T, usable: bool) -> Option<T>
+        ensures {
+            (self.new.capacity ≡ self.old.capacity) × (self.new.closed ≡ self.old.closed)
+            × (self.new.dialing ≡ self.old.dialing) × (self.new.leased ≡ self.old.leased - 1)
+        }
+        ensures {
+            cond (ltb 0 self.old.leased && usable && not self.old.closed)
+                ((result ≡ None) × (self.new.idle ≡ self.old.idle ++ [ client ]))
+                ((result ≡ Some client) × (self.new.idle ≡ self.old.idle))
+        }
+    {
+        if self.leased == 0 { return Some(client); }
+        self.leased -= 1;
+        if self.closed || !usable { return Some(client); }
+        self.idle.push(client);
+        None
+    }
+
+    #[total]
+    pub(crate) fn close(&mut self) -> Vec<T>
+        ensures {
+            (self.new.capacity ≡ self.old.capacity) × (self.new.closed ≡ true)
+            × (self.new.leased ≡ self.old.leased) × (self.new.dialing ≡ self.old.dialing)
+            × (result ≡ self.old.idle) × (self.new.idle ≡ [])
+        }
+    {
+        let idle = mem::replace(&mut self.idle, Vec::new());
+        self.closed = true;
+        idle
+    }
+}

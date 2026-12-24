@@ -4,11 +4,23 @@ on:
   pull_request:
     paths:
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/tls-openssl.yml'
   push:
     branches: [master]
     paths:
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/tls-openssl.yml'
 
 permissions:
@@ -20,6 +32,10 @@ concurrency:
 
 jobs:
   openssl-adapter:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -27,7 +43,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: Install pinned Ubuntu OpenSSL 3 security package
+      - name: Install pinned independent peer and system-mode reference
         run: bash packages/fang-tls-openssl/ci/install-openssl.sh
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
@@ -48,14 +64,14 @@ jobs:
         working-directory: packages/fang-tls-openssl
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false \
             //:fang_tls_openssl //:tls_probe
           test -s bazel-bin/tls_probe.verdict.axioms
           cat bazel-bin/tls_probe.verdict.axioms
       - name: Test production context policy against permissive inherited flags
         working-directory: packages/fang-tls-openssl
         run: |
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:tls_policy_test
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false --test_output=errors //:tls_policy_test
       - name: Exercise local TLS peers and crypto vectors
         working-directory: packages/fang-tls-openssl
         run: timeout 120s python3 -I tests/tls_integration.py

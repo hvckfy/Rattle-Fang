@@ -1,0 +1,265 @@
+#![dialect(Rattle)]
+
+use crate::resp::{Error, Reply, MAX_ARRAY_ITEMS, MAX_FRAME_BYTES, MAX_LINE_BYTES, MAX_NESTING, MAX_VALUE_BYTES};
+
+// A slice supplies exactly the requested prefix. A socket can consume
+// bytes before returning an error. Neither decoder retries a failed read.
+#[total]
+pub(crate) fn take(rest: &mut &[u8], out: &mut [u8]) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ (length out.old ≤ length rest.old.now)
+                × (out.new ≡ take (length out.old) rest.old.now)
+                × (rest.new.now ≡ drop (length out.old) rest.old.now)
+                × (out.new ++ rest.new.now ≡ rest.old.now)
+          | Err reason ↦ (length rest.old.now < length out.old) × (reason ≡ types.resp-Error.Protocol)
+                × (rest.new.now ≡ rest.old.now) × (out.new ≡ out.old)
+        ]
+    }
+{
+    if out.len() > rest.len() { return Err(Error::Protocol); }
+    let (source, suffix) = rest.split_at(out.len());
+    out.copy_from_slice(source);
+    *rest = suffix;
+    Ok(())
+}
+
+#[total]
+pub(crate) fn exact(rest: &[u8]) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ length rest.now ≡ 0
+          | Err reason ↦ (0 < length rest.now) × (reason ≡ types.resp-Error.Protocol)
+        ]
+    }
+{
+    if !rest.is_empty() { return Err(Error::Protocol); }
+    Ok(())
+}
+
+// One frame owns both budgets. All descendants spend the same counters.
+#[derive(Drop)]
+pub(crate) struct Budget {
+    limit: usize,
+    left: usize,
+    nodes: usize,
+    ghost bounded: { (left ≤ limit) × (limit ≤ types.resp-MAX_FRAME_BYTES) × (nodes ≤ types.resp-MAX_ARRAY_ITEMS) },
+}
+
+impl Budget {
+    #[total]
+    pub(crate) fn new(limit: usize) -> Self
+        ensures {
+            (result.limit ≡ min limit types.resp-MAX_FRAME_BYTES)
+            × (result.left ≡ result.limit) × (result.nodes ≡ types.resp-MAX_ARRAY_ITEMS)
+        }
+    {
+        let limit = limit.min(MAX_FRAME_BYTES);
+        Self { limit, left: limit, nodes: MAX_ARRAY_ITEMS }
+    }
+
+    #[total]
+    pub(crate) fn used(&self) -> usize
+        ensures { result + self.now.left ≡ self.now.limit }
+    {
+        self.limit - self.left
+    }
+
+    #[total]
+    pub(crate) fn charge(&mut self, count: usize) -> Result<(), Error>
+        ensures {
+            elim result [
+                Ok _ ↦ (self.new.left + count ≡ self.old.left)
+                    × (self.new.limit ≡ self.old.limit) × (self.new.nodes ≡ self.old.nodes)
+              | Err reason ↦ (self.old.left < count) × (reason ≡ types.resp-Error.Limit)
+                    × (self.new ≡ self.old)
+            ]
+        }
+    {
+        if count > self.left { return Err(Error::Limit); }
+        self.left -= count;
+        Ok(())
+    }
+
+    #[total]
+    pub(crate) fn node(&mut self, depth: usize) -> Result<(), Error>
+        ensures {
+            elim result [
+                Ok _ ↦ (depth ≤ types.resp-MAX_NESTING) × (self.new.nodes + 1 ≡ self.old.nodes)
+                    × (self.new.left ≡ self.old.left) × (self.new.limit ≡ self.old.limit)
+              | Err reason ↦ ((types.resp-MAX_NESTING < depth) ⊎ (self.old.nodes ≡ 0))
+                    × (reason ≡ types.resp-Error.Limit) × (self.new ≡ self.old)
+            ]
+        }
+    {
+        if depth > MAX_NESTING || self.nodes == 0 { return Err(Error::Limit); }
+        self.nodes -= 1;
+        Ok(())
+    }
+
+    #[total]
+    fn allocate(&self, count: usize) -> Vec<u8>
+        requires { (count ≤ types.resp-MAX_VALUE_BYTES) × (count + 2 ≤ self.now.left) }
+        ensures { length result ≡ count }
+    {
+        vec![0; count]
+    }
+
+    // Admission covers the declared allocation and the two trailing
+    // bytes. Only Source::take can establish that those bytes arrived.
+    #[total]
+    pub(crate) fn bulk(&self, count: usize) -> Result<Vec<u8>, Error>
+        ensures {
+            elim result [
+                Ok bytes ↦ (length bytes ≡ count) × (count ≤ types.resp-MAX_VALUE_BYTES)
+                    × (count + 2 ≤ self.now.left)
+              | Err reason ↦ ((types.resp-MAX_VALUE_BYTES < count) ⊎ (self.now.left < count + 2))
+                    × (reason ≡ types.resp-Error.Limit)
+            ]
+        }
+    {
+        if count > MAX_VALUE_BYTES || count > self.left || self.left - count < 2 {
+            return Err(Error::Limit);
+        }
+        Ok(self.allocate(count))
+    }
+
+    #[total]
+    pub(crate) fn children(&self, count: usize) -> Result<Array, Error>
+        ensures {
+            elim result [
+                Ok children ↦ (count ≤ self.now.nodes) × (count ≤ types.resp-MAX_ARRAY_ITEMS)
+                    × (specs.collected children ≡ [])
+                    × elim children [
+                        types.framing-Array.Complete values ↦ (count ≡ 0) × (values ≡ [])
+                      | types.framing-Array.More pending ↦ (pending.total ≡ count) × (pending.values ≡ [])
+                    ]
+              | Err reason ↦ (self.now.nodes < count) × (reason ≡ types.resp-Error.Limit)
+            ]
+        }
+    {
+        if count > self.nodes { return Err(Error::Limit); }
+        if count == 0 { return Ok(Array::Complete(Vec::new())); }
+        Ok(Array::More(Pending { total: count, values: Vec::new() }))
+    }
+}
+
+// Arrays spend a level even when null or empty. Scalars at level 16 are legal.
+#[total]
+pub(crate) fn descend(depth: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            Ok next ↦ (next ≡ depth + 1) × (next ≤ types.resp-MAX_NESTING)
+          | Err reason ↦ (types.resp-MAX_NESTING ≤ depth) × (reason ≡ types.resp-Error.Limit)
+        ]
+    }
+{
+    if depth >= MAX_NESTING { return Err(Error::Limit); }
+    Ok(depth + 1)
+}
+
+#[total]
+pub(crate) fn crlf(first: u8, second: u8) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ (first ≡ 13) × (second ≡ 10)
+          | Err reason ↦ ((first ≢ 13) ⊎ (second ≢ 10)) × (reason ≡ types.resp-Error.Protocol)
+        ]
+    }
+{
+    if first != b'\r' || second != b'\n' { return Err(Error::Protocol); }
+    Ok(())
+}
+
+// true means a CR was consumed. The caller must still read and check LF.
+#[total]
+pub(crate) fn line_byte(line: &mut Vec<u8>, byte: u8) -> Result<bool, Error>
+    ensures {
+        elim result [
+            Ok end ↦ cond end
+                ((byte ≡ 13) × (line.new ≡ line.old))
+                ((byte ≢ 13) × (byte ≢ 10) × (line.new ≡ line.old ++ [ byte ])
+                    × (length line.new ≤ types.resp-MAX_LINE_BYTES))
+          | Err reason ↦ (line.new ≡ line.old)
+                × (((byte ≡ 10) × (reason ≡ types.resp-Error.Protocol))
+                    ⊎ ((byte ≢ 13) × (byte ≢ 10) × (types.resp-MAX_LINE_BYTES ≤ length line.old)
+                        × (reason ≡ types.resp-Error.Limit)))
+        ]
+    }
+{
+    if byte == b'\r' { return Ok(true); }
+    if byte == b'\n' { return Err(Error::Protocol); }
+    if line.len() >= MAX_LINE_BYTES { return Err(Error::Limit); }
+    line.push(byte);
+    Ok(false)
+}
+
+// The vector holds completed subtrees in wire order. Only an unfinished
+// parent can accept a child. Each descendant spends its own node as well.
+#[derive(Drop)]
+pub(crate) struct Pending {
+    total: usize,
+    values: Vec<Reply>,
+    ghost incomplete: { (length values < total) × (total ≤ types.resp-MAX_ARRAY_ITEMS) },
+}
+
+#[derive(Drop)]
+pub(crate) enum Array {
+    More(Pending),
+    Complete(Vec<Reply>),
+}
+
+impl Pending {
+    #[total]
+    pub(crate) fn push(self, child: Reply) -> Array
+        ensures {
+            specs.forest_nodes (specs.collected result) ≡ specs.forest_nodes self.values + specs.nodes child
+        }
+        ensures {
+            specs.forest_height (specs.collected result) ≡ max (specs.forest_height self.values) (specs.height child)
+        }
+        ensures {
+            elim result [
+                types.framing-Array.Complete values ↦ (length values ≡ self.total)
+                    × (values ≡ self.values ++ [ child ])
+              | types.framing-Array.More pending ↦ (pending.total ≡ self.total)
+                    × (pending.values ≡ self.values ++ [ child ])
+            ]
+        }
+    {
+        let Self { total, mut values } = self;
+        values.push(child);
+        let complete = values.len() == total;
+        if complete { return Array::Complete(values); }
+        Array::More(Self { total, values })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Kind { Simple, ServerError, Integer, Bulk, Array }
+
+#[total]
+pub(crate) fn kind(byte: u8) -> Result<Kind, Error>
+    ensures {
+        elim result [
+            Ok marker ↦ elim marker [
+                types.framing-Kind.Simple ↦ byte ≡ 43
+              | types.framing-Kind.ServerError ↦ byte ≡ 45
+              | types.framing-Kind.Integer ↦ byte ≡ 58
+              | types.framing-Kind.Bulk ↦ byte ≡ 36
+              | types.framing-Kind.Array ↦ byte ≡ 42
+            ]
+          | Err reason ↦ (reason ≡ types.resp-Error.Protocol) × (byte ≢ 43) × (byte ≢ 45)
+                × (byte ≢ 58) × (byte ≢ 36) × (byte ≢ 42)
+        ]
+    }
+{
+    match byte {
+        b'+' => Ok(Kind::Simple),
+        b'-' => Ok(Kind::ServerError),
+        b':' => Ok(Kind::Integer),
+        b'$' => Ok(Kind::Bulk),
+        b'*' => Ok(Kind::Array),
+        _ => Err(Error::Protocol),
+    }
+}

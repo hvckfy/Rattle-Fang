@@ -1,0 +1,115 @@
+from Prim.Native.Nat use max, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from RattleOwnership.References use RefValue
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
+use Rattle.fang_redis.types as types
+from native.Bool use eqb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- A finite source has a known unread suffix. A socket need not have
+-- the next bytes in memory, even if a header declared their length.
+abbrev pub advanced : Bool → ℕ → List ℕ → List ℕ → Type 0
+advanced finite count before after =
+    finite ≡ true → (length after + count ≡ length before) × (after ≡ drop count before)
+
+-- Evaluate a decimal prefix in the naturals. Only the first failing byte
+-- determines the error, even if the remaining bytes contain other faults.
+abbrev pub decimal_fold : (limit value : ℕ) → List ℕ → Result ℕ types.resp-Error
+decimal_fold _ value [] = Ok value
+decimal_fold limit value (byte ∷ rest) =
+    let next = 10 * value + (byte - 48) in
+    cond (ltb byte 48) (Err types.resp-Error.Protocol)
+      (cond (ltb 57 byte) (Err types.resp-Error.Protocol)
+        (cond (ltb limit next) (Err types.resp-Error.Limit) (decimal_fold limit next rest)))
+
+abbrev pub decimal_digits : ℕ → List ℕ → Result ℕ types.resp-Error
+decimal_digits limit text =
+    cond (eqb (length text) 0) (Err types.resp-Error.Protocol) (decimal_fold limit 0 text)
+
+abbrev pub decimal_signed : Bool → List ℕ → Result ℤ types.resp-Error
+decimal_signed negative text =
+    let limit = cond negative (2 ^ 63) (2 ^ 63 - 1) in
+    elim (decimal_digits limit text) [
+        Ok n ↦ Ok (cond negative (pos 0 -ℤ pos n) (pos n))
+      | Err _ ↦ Err types.resp-Error.Protocol
+    ]
+
+abbrev pub decimal_integer : List ℕ → Result ℤ types.resp-Error
+decimal_integer [] = Err types.resp-Error.Protocol
+decimal_integer (first ∷ rest) =
+    cond (eqb first 45) (decimal_signed true rest)
+      (cond (eqb first 43) (decimal_signed false rest) (decimal_signed false (first ∷ rest)))
+
+-- Commands are RESP arrays of bulk strings. The payload is opaque.
+abbrev pub header : List ℕ → ℕ → ℕ → List ℕ
+header out marker count = ((out ++ [ marker ]) ++ of_natural count) ++ [ 13, 10 ]
+
+abbrev pub bulk : List ℕ → List ℕ → List ℕ
+bulk out bytes = (header out 36 (length bytes) ++ bytes) ++ [ 13, 10 ]
+
+abbrev pub arguments : List ℕ → List (RefValue (List ℕ)) → List ℕ
+arguments out [] = out
+arguments out (arg ∷ rest) = arguments (bulk out arg.now) rest
+
+abbrev pub command : List ℕ → List (RefValue (List ℕ)) → List ℕ
+command out fields = arguments (header out 42 (length fields)) fields
+
+abbrev pub valid_command : ℕ → List (RefValue (List ℕ)) → Bool
+valid_command _ [] = false
+valid_command limit (verb ∷ rest) =
+    cond (ltb limit (length (verb ∷ rest))) false (ltb 0 (length verb.now))
+
+abbrev pub largest : List (RefValue (List ℕ)) → ℕ
+largest [] = 0
+largest (arg ∷ rest) = max (length arg.now) (largest rest)
+
+abbrev pub command_error : List ℕ → List (RefValue (List ℕ)) → types.resp-Error → Type 0
+command_error out fields reason =
+    cond (valid_command types.resp-MAX_COMMAND_ARGS fields)
+      ((reason ≡ types.resp-Error.Limit)
+        × ((types.resp-MAX_VALUE_BYTES < largest fields)
+          ⊎ (types.resp-MAX_FRAME_BYTES < length (command out fields))))
+      (reason ≡ types.resp-Error.InvalidInput)
+
+-- The recursive option and vector use the compiler's copies of Option
+-- and List. Every value spends one node. Only arrays add to the height.
+abbrev mutual
+  pub nodes : types.resp-Reply → ℕ
+  nodes (types.resp-Reply.Array children) = child_nodes children + 1
+  nodes _ = 1
+
+  pub child_nodes : types.resp-Reply-list-option → ℕ
+  child_nodes types.resp-Reply-list-option-none = 0
+  child_nodes (types.resp-Reply-list-option-some xs) = list_nodes xs
+
+  pub list_nodes : types.resp-Reply-list → ℕ
+  list_nodes types.resp-Reply-list-nil = 0
+  list_nodes (types.resp-Reply-list-cons x xs) = nodes x + list_nodes xs
+
+abbrev mutual
+  pub height : types.resp-Reply → ℕ
+  height (types.resp-Reply.Array children) = child_height children + 1
+  height _ = 0
+
+  pub child_height : types.resp-Reply-list-option → ℕ
+  child_height types.resp-Reply-list-option-none = 0
+  child_height (types.resp-Reply-list-option-some xs) = list_height xs
+
+  pub list_height : types.resp-Reply-list → ℕ
+  list_height types.resp-Reply-list-nil = 0
+  list_height (types.resp-Reply-list-cons x xs) = max (height x) (list_height xs)
+
+abbrev pub forest_nodes : List types.resp-Reply → ℕ
+forest_nodes xs = list_nodes (types.resp-Reply-list-back xs)
+
+abbrev pub forest_height : List types.resp-Reply → ℕ
+forest_height xs = list_height (types.resp-Reply-list-back xs)
+
+abbrev pub collected : types.framing-Array → List types.resp-Reply
+collected (types.framing-Array.More pending) = pending.values
+collected (types.framing-Array.Complete values) = values

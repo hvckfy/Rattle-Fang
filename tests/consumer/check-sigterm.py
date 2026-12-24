@@ -6,7 +6,7 @@ import signal
 import socket
 import subprocess
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 
 TIMEOUT = 5
 
@@ -57,18 +57,102 @@ def expect_response(client, body):
                     + str(len(body)).encode() + b"\r\n\r\n" + body), wire
 
 
-def expect_listener_closed(port):
-    end = time.monotonic() + TIMEOUT
-    while time.monotonic() < end:
+def expect_listener_closed(port, *, dial=socket.create_connection,
+                           clock=time.monotonic, pause=time.sleep):
+    end = clock() + TIMEOUT
+    while (left := end - clock()) > 0:
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            with dial(("127.0.0.1", port), timeout=min(0.2, left)):
                 pass
         except ConnectionRefusedError:
-            return
-        except TimeoutError:
+            if clock() <= end:
+                return
+            break
+        except (ConnectionResetError, TimeoutError):
+            # A connection in the listen backlog may reset during teardown.
+            # Neither a reset nor a timeout establishes listener closure.
             pass
-        time.sleep(0.01)
-    raise AssertionError("listener still accepts new TCP connections")
+        left = end - clock()
+        if left > 0:
+            pause(min(0.01, left))
+    raise AssertionError("listener closure not observed before deadline (no TCP refusal)")
+
+
+def test_listener_close_observer():
+    """Deterministic observer cases, independent of kernel scheduling."""
+    class FakeClock:
+        now = 0.0
+
+        def read(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    clock = FakeClock()
+    outcomes = iter((ConnectionResetError(), ConnectionRefusedError()))
+    observed = []
+
+    def reset_then_refused(address, *, timeout):
+        assert address == ("127.0.0.1", 12345)
+        assert 0 < timeout <= 0.2
+        error = next(outcomes)
+        observed.append(type(error))
+        raise error
+
+    expect_listener_closed(12345, dial=reset_then_refused,
+                           clock=clock.read, pause=clock.sleep)
+    assert observed == [ConnectionResetError, ConnectionRefusedError]
+
+    for outcome in ("accept", "reset", "timeout"):
+        clock = FakeClock()
+        calls = []
+
+        def no_refusal(address, *, timeout):
+            assert 0 < timeout <= min(0.2, TIMEOUT - clock.now)
+            calls.append(timeout)
+            if outcome == "reset":
+                raise ConnectionResetError()
+            if outcome == "timeout":
+                raise TimeoutError()
+            return nullcontext()
+
+        try:
+            expect_listener_closed(12345, dial=no_refusal,
+                                   clock=clock.read, pause=clock.sleep)
+        except AssertionError as error:
+            assert str(error) == "listener closure not observed before deadline (no TCP refusal)"
+        else:
+            raise AssertionError(f"{outcome} incorrectly established closure")
+        assert len(calls) > 1 and clock.now == TIMEOUT, (outcome, len(calls), clock.now)
+
+    clock = FakeClock()
+    unrelated = OSError("unrelated connection failure")
+
+    def unexpected(address, *, timeout):
+        raise unrelated
+
+    try:
+        expect_listener_closed(12345, dial=unexpected,
+                               clock=clock.read, pause=clock.sleep)
+    except OSError as error:
+        assert error is unrelated
+    else:
+        raise AssertionError("unrelated socket failure was suppressed")
+
+    clock = FakeClock()
+
+    def late_refusal(address, *, timeout):
+        clock.sleep(TIMEOUT + 0.01)
+        raise ConnectionRefusedError()
+
+    try:
+        expect_listener_closed(12345, dial=late_refusal,
+                               clock=clock.read, pause=clock.sleep)
+    except AssertionError as error:
+        assert str(error) == "listener closure not observed before deadline (no TCP refusal)"
+    else:
+        raise AssertionError("refusal after deadline established closure")
 
 
 def run_case(drain):
@@ -113,5 +197,7 @@ def run_case(drain):
 
 
 if __name__ == "__main__":
+    test_listener_close_observer()
+    print("SIGTERM listener observer regression: passed", flush=True)
     run_case(drain=True)
     run_case(drain=False)

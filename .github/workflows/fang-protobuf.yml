@@ -61,3 +61,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/protobuf-venv"
           "$RUNNER_TEMP/protobuf-venv/bin/python" -m pip install --no-deps --require-hashes -r tests/requirements.txt
           "$RUNNER_TEMP/protobuf-venv/bin/python" tests/interop.py bazel-bin/interop
+      - name: Check Protobuf bounds proof rejection
+        if: github.event_name != 'push'
+        working-directory: packages/fang-protobuf
+        run: python3 -I tests/check_bounds_proofs.py
