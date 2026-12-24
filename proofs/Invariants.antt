@@ -38,7 +38,7 @@ ws_payload-append = record {
 
 abbrev pub websocket-impl-Decoder-feed {𝓁} : websocket-impl-Decoder-feed-given {𝓁, _}
 websocket-impl-Decoder-feed = record {
-  loop-headers = λ now.
+  headers = λ now.
       (now.args.self.old.header ≡ None)
       × (now.used ≤ length now.input.now)
       × (now.self.old.header ≡ None)
