@@ -77,6 +77,10 @@ On an issue, the label means that the work is expected to provide benchmark evid
 
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
 
+## HTTP/1 JSON startup controls
+
+The [startup diagnostic](../benchmarks/diagnostics.md#json-keep-alive-startup-diagnostic) compares the original [#462](https://github.com/hvckfy/Rattle-Fang/pull/462) images after two full runs showed higher keep-alive P99 at 1,024 clients. Its synchronized, staggered, traced and fixed-rate samples have their own [workflow](../.github/workflows/json-startup.yml). Keep them separate from the latency and rate matrices.
+
 ## Latency matrix
 
 Select `matrix=latency` to judge a scheduling change. On a pull request, the `benchmark-regression` label instead compares its head with the event's exact base commit on the same runner. It runs both payloads and connection modes at 16, 64, 256 and 1,024 clients with 65,536 requests per sample, 16 times the routine volume. `revisions` lists other Fang commits by full hash, separated by spaces. One job builds the dispatched commit and every listed commit with the same proof-enabled target, then runs all of them, Gin and Axum on the same runner:

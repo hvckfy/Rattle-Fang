@@ -133,3 +133,40 @@ The independent [backlog run 50703336477, attempt 1](https://github.com/hvckfy/R
 | 16,384 | 50 ms | 2 | 13,194 | 218 | 43,689 | 0 |
 
 This replication again observed at least one 100 ms tail in every 128-backlog cell except one, and none in the 4096-backlog arm. However, the 128-backlog 4,096-request synchronized control varied sharply between repetitions (3,867 and 37,029 requests/s, with 132 and zero tails), demonstrating substantial run-to-run variation. Across both runs, this is repeated workload-specific evidence consistent with a backlog effect on connection-establishment tails, not proof of a universal causal mechanism, a stable throughput gain, or a capacity limit. Namespace-wide overflow, drop, and retransmission deltas are recorded as context only; they do not identify which listener caused an event.
+
+## JSON keep-alive startup diagnostic
+
+[Issue #473](https://github.com/hvckfy/Rattle-Fang/issues/473) investigates a repeatable increase in the [full latency matrix](../docs/benchmarks.md#latency-matrix). With 1,024 clients the median paired P99 rose 17.72% on [AMD](https://github.com/hvckfy/Rattle-Fang/actions/runs/51482148132/artifacts/17727765088) and 22.94% on [Intel](https://github.com/hvckfy/Rattle-Fang/actions/runs/51491939632/artifacts/17731026033). Five of six pairs rose on each runner. First requests account for 1,024 of the 65,536 observations, enough to change P99. Both full results stand. The controls below test when the difference appears. They do not establish its cause or measure HTTP/2.
+
+The separate [hosted workflow](../.github/workflows/json-startup.yml) runs for changes to this diagnostic and supports manual dispatch on an authorized ref. It checks out the harness at the selected SHA and builds the two original proof-enabled O3 servers plus the original Go 1.26.12 client. The [driver](startup.py) checks all three SHA-256 digests against the original artifacts before measuring. Later integration commits cannot silently replace these images.
+
+| Image | Source commit | SHA-256 |
+| --- | --- | --- |
+| Base | `fb2b9522b1e9998791c0e63225a5e4ee67cbf03e` | `d6a0610a25e18db4f910bf444b4f671dbaefd68a26e24f4fec3fc08edcd47300` |
+| Candidate | `6b3578d4c1df5a8e7ebf19362d2cec868307b78f` | `e784c2ae878362ba579211b0079373c29677c775bc2caf078fafe40aaa113e83` |
+| Client | Base, identical sources on candidate | `235710413c24f734c45eb874392d6f4b465d4e8412e5d59abeb0b348e76fc729` |
+
+### Paired controls
+
+Use the original static JSON route, 64 server workers, an application queue of 1,024 and at most 16 requests per connection. Each process gets separate readiness, untraced warm-up and measurement phases. Use a private loopback namespace. Verify the actual listener Send-Q after warm-up against the calibrated minimum of the requested 4,096 and the namespace cap. Missing identity or a mismatch fails the sample. Both processes share four logical CPUs in one placement. In the other they get two each, with separate affinity masks and topology recorded.
+
+At 16, 64 and 1,024 clients in both placements, run six adjacent pairs per condition. The base goes first in odd repetitions, the other process first in even repetitions. Rotate cell order each pass. Each sample uses a fresh server and 65,536 measured requests.
+
+| Condition | What changes |
+| --- | --- |
+| sync | Untraced, synchronized closed loop with the original connection lengths. |
+| stagger | Spread worker starts across 50 ms. Keep connection lengths and include the spread in elapsed time. |
+| sync-trace and stagger-trace | Repeat the corresponding closed loop with client worker and request timestamps. Compare only within the same instrumentation. |
+| fixed | Preopen one socket per worker. The existing client dephases reconnects and schedules JSON at 65% of the lower arm median synchronized throughput for this client count and placement, rounded down. All six complete untraced sync pairs are required. |
+| listener | At 1,024 only, sample the identified accept queue during synchronized untraced load. Observer CPU is included in client process accounting. |
+| same-image | At 1,024 only, compare two fresh synchronized untraced processes of the base binary to gauge variation. |
+
+The 204 pairs comprise 408 processes. The fixed condition changes connection timing, request pacing and the Go client's GC target together. A preopened dial is outside request time. The first connection carries `16 − floor(worker × 16 / clients)` requests. For 1,024 clients this produces 5,056 connections, 4,032 of them opened during measurement, versus 4,096 timed dials in the synchronized case. The fixed load still retains late and blocked requests. Check achieved rate, client CPU share, actual send lateness and the client's saturation flags even when all responses pass.
+
+### Evidence and limits
+
+The artifact `fang-json-startup-<attempt>` contains raw readiness, warm-up, measurement and process logs, `images.json` with hardware and binary identities, ELF headers, symbols, disassembly and a layout diff. The ordinary build does not request a separate linker map. `startup.json` includes the order, measurements and paired percentage changes. `progress.jsonl` retains completed pairs during the run. Failed samples remain visible and invalidate the run. The summary shows a median of paired changes only for complete six-pair metrics. Timing has no pass threshold.
+
+The [phase analysis](startup_phases.py) partitions successful requests by worker and actual batch boundaries. The first request belongs to initial. A later request opening a connection belongs to reconnect. The remaining requests are last before close or interior reuse. A single-request connection counts at its opening only. In the synchronized 1,024-client case the counts are respectively 1,024, 3,072, 4,096 and 57,344. P50, P95 and P99 use nearest ranks. Tail counts select the slowest 656 requests across the entire sample, with the earlier flattened worker/request index first on ties. They do not remove observations from the reported distribution. The existing fixed-rate time-share diagnostic separately uses 655 requests and breaks ties in reverse index order.
+
+Trace intervals cover dial, exchange through validation, exchange through first response byte, and delay from scheduled worker release to actual start. Fixed-rate intervals cover blocking, late wakeup, reconnect and the remaining time including setup. Absent timings are null. Throughput uses batch elapsed. Server CPU per request uses process ticks bracketing the client process, including output. Peak RSS is process-wide. Server thread counts after measurement, aggregate context switches, TCP counter deltas and separate accept queue readings can reveal pressure. They cannot identify worker handoff time, per-request scheduler delay or application queue occupancy. These measurements are unavailable on the original images. Keep the sampling and tracing conditions separate from the uninstrumented comparison.
