@@ -362,7 +362,12 @@ fn error_fields_are_bounded_and_redacted() {
     assert_eq!(error_response(b"SERROR\0C23\0Mx\0\0"), Err(Error::Protocol));
     assert_eq!(error_response(b"SERROR\0C23505\0Mx\0"), Err(Error::Protocol));
     assert_eq!(error_response(b"SERROR\0C23505\0M\xff\0\0"), Err(Error::Protocol));
-    assert_eq!(error_response(b"SERREUR\0VERROR\0C23505\0Mx\0\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"SERREUR\0VERROR\0C23505\0Mx\0\0"), Ok((*b"23505", false)));
+    assert_eq!(error_response(b"VERROR\0S\xe9\x94\x99\xe8\xaf\xaf\0C23505\0Mx\0\0"), Ok((*b"23505", false)));
+    assert_eq!(error_response(b"SGRAVE\0VFATAL\0C57P01\0Mx\0\0"), Ok((*b"57P01", true)));
+    assert_eq!(error_response(b"SPANIK\0VPANIC\0C57P02\0Mx\0\0"), Ok((*b"57P02", true)));
+    assert_eq!(error_response(b"SFATAL\0VPANIC\0C57P01\0Mx\0\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"SFEHLER\0C23505\0Mx\0\0"), Err(Error::Protocol));
     assert_eq!(authentication(&[0, 0, 0, 0]), Ok(()));
     assert_eq!(authentication(&[0, 0, 0, 10]), Err(Error::AuthenticationRequired));
 }

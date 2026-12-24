@@ -89,7 +89,7 @@ fn rejected_error(fields: &[u8]) -> io::Result<()> {
     rejected_reply(&reply, Error::Protocol)
 }
 
-fn recover_after_error(ready: u8, expected: TransactionStatus) -> io::Result<()> {
+fn recover_after_error(fields: &'static [u8], ready: u8, expected: TransactionStatus) -> io::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let t = thread::spawn(move || -> io::Result<()> {
@@ -99,7 +99,11 @@ fn recover_after_error(ready: u8, expected: TransactionStatus) -> io::Result<()>
             // A deferred constraint can fail at Sync after CommandComplete.
             stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dUPDATE 1\0")?;
         }
-        stream.write_all(b"E\0\0\0\x1dSERROR\0VERROR\0C23503\0Mx\0\0N\0\0\0\x05\0S\0\0\0\x08a\0b\0")?;
+        let mut reply = vec![b'E'];
+        reply.extend_from_slice(&((fields.len() + 4) as u32).to_be_bytes());
+        reply.extend_from_slice(fields);
+        reply.extend_from_slice(b"N\0\0\0\x05\0S\0\0\0\x08a\0b\0");
+        stream.write_all(&reply)?;
         stream.write_all(&[b'Z', 0, 0, 0, 5, ready])?;
         // A second Parse must be the caller's new statement.
         if ready == b'I' {
@@ -160,9 +164,23 @@ fn session_phases() -> io::Result<()> {
     rejected_error(b"SERROR\0C22012\0M\0\0")?;
     rejected_error(b"SERROR\0VERROR\0Mx\0\0")?;
     rejected_error(b"SERROR\0VERROR\0C22!\0Mx\0\0")?;
+    rejected_error(b"SERROR\0VERROR\0C22!12\0Mx\0\0")?;
+    rejected_error(b"SERROR\0VERROR\0C22a12\0Mx\0\0")?;
     rejected_error(b"SERROR\0VERROR\0C22012\0Mx\0")?;
     rejected_error(b"SERROR\0VBOGUS\0C22012\0Mx\0\0")?;
     rejected_error(b"SBOGUS\0C22012\0Mx\0\0")?;
+    rejected_error(b"SGRAVE\0VFATAL\0C57P01\0Mx\0\0")?;
+    rejected_error(b"SPANIK\0VPANIC\0C57P02\0Mx\0\0")?;
+    rejected_error(b"SFEHLER\0VUNKNOWN\0C22012\0Mx\0\0")?;
+    rejected_error(b"SFEHLER\0V\0C22012\0Mx\0\0")?;
+    rejected_error(b"S\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"S\xff\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SWARNING\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SNOTICE\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SINFO\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SDEBUG\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SLOG\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SFEHLER\0VNOTICE\0C22012\0Mx\0\0")?;
     rejected_error(b"SFATAL\0VERROR\0C22012\0Mx\0\0")?;
     rejected_error(b"SERROR\0VFATAL\0C22012\0Mx\0\0")?;
     rejected_error(b"SERROR\0SERROR\0C22012\0Mx\0\0")?;
@@ -171,9 +189,17 @@ fn session_phases() -> io::Result<()> {
     rejected_error(b"SERROR\0C22012\0Mx\0My\0\0")?;
     rejected_error(b"SERROR\0C22012\0Mx\0Da\0Db\0\0")?;
 
-    recover_after_error(b'I', TransactionStatus::Idle)?;
-    recover_after_error(b'T', TransactionStatus::InTransaction)?;
-    recover_after_error(b'E', TransactionStatus::Failed)
+    let ordinary: &[&'static [u8]] = &[
+        b"SERROR\0C23503\0Mx\0\0",
+        b"SERROR\0VERROR\0C23503\0Mx\0\0",
+        b"SFEHLER\0VERROR\0C23503\0Mx\0\0",
+    ];
+    for &fields in ordinary {
+        recover_after_error(fields, b'I', TransactionStatus::Idle)?;
+        recover_after_error(fields, b'T', TransactionStatus::InTransaction)?;
+        recover_after_error(fields, b'E', TransactionStatus::Failed)?;
+    }
+    Ok(())
 }
 
 mod partial_io {

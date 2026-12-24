@@ -1,6 +1,7 @@
 #![dialect(Rattle)]
 
 use crate::{AuthResponse, Error, TransactionStatus};
+use std::str;
 
 #[total]
 pub(crate) fn ready(body: &[u8]) -> Result<TransactionStatus, Error>
@@ -45,28 +46,57 @@ pub(crate) fn authentication_ok(body: &[u8]) -> Result<bool, Error>
     Ok(ok)
 }
 
-// Only the explicit ordinary severity can permit recovery. With no translation
-// table, an unfamiliar localized S cannot establish agreement with V.
+#[derive(Clone, Copy)]
+enum Severity { Ordinary, Fatal, Panic, NoticeOnly, Other }
+
+#[total]
+fn level(text: &[u8]) -> Severity
+    ensures { result ≡ specs.level text.now }
+{
+    if text == b"ERROR".as_slice() { return Severity::Ordinary; }
+    if text == b"FATAL".as_slice() { return Severity::Fatal; }
+    if text == b"PANIC".as_slice() { return Severity::Panic; }
+    if text == b"WARNING".as_slice() || text == b"NOTICE".as_slice()
+        || text == b"DEBUG".as_slice() || text == b"INFO".as_slice() || text == b"LOG".as_slice()
+    {
+        return Severity::NoticeOnly;
+    }
+    Severity::Other
+}
+
+// V is never localized. Known S literals still have to agree with it.
+// Older servers omit V, so an unrecognized S alone cannot authorize reuse.
+#[total]
+fn classify(local: Severity, canonical: Severity) -> Result<bool, Error>
+    ensures { result ≡ specs.classify local canonical }
+{
+    match (local, canonical) {
+        (Severity::Ordinary | Severity::Other, Severity::Ordinary) => Ok(false),
+        (Severity::Fatal | Severity::Other, Severity::Fatal) => Ok(true),
+        (Severity::Panic | Severity::Other, Severity::Panic) => Ok(true),
+        _ => Err(Error::Protocol),
+    }
+}
+
 #[total]
 pub(crate) fn fatal(local: &[u8], canonical: Option<&[u8]>, message: bool) -> Result<bool, Error>
+    ensures { message ≡ false → result ≡ Err types.Error.Protocol }
+    ensures { length local.now ≡ 0 → result ≡ Err types.Error.Protocol }
+    ensures { ¬ (specs.IsUtf8 local.now) → result ≡ Err types.Error.Protocol }
     ensures {
-        elim result [
-            Ok terminal ↦ (message ≡ true)
-                × (elim canonical [ Some level ↦ level.now ≡ local.now | None ↦ ⊤ ])
-                × cond terminal
-                    ((local.now ≡ [ 70, 65, 84, 65, 76 ]) ⊎ (local.now ≡ [ 80, 65, 78, 73, 67 ]))
-                    (local.now ≡ [ 69, 82, 82, 79, 82 ])
-          | Err reason ↦ reason ≡ types.Error.Protocol
-        ]
+        message ≡ true → 0 < length local.now → specs.IsUtf8 local.now →
+            result ≡ specs.classify (specs.level local.now)
+                (elim canonical [ Some v ↦ specs.level v.now | None ↦ specs.level local.now ])
     }
 {
     if !message { return Err(Error::Protocol); }
-    if let Some(level) = canonical {
-        if level != local { return Err(Error::Protocol); }
-    }
-    if local == b"ERROR".as_slice() { return Ok(false); }
-    if local == b"FATAL".as_slice() || local == b"PANIC".as_slice() { return Ok(true); }
-    Err(Error::Protocol)
+    if local.is_empty() || str::from_utf8(local).is_err() { return Err(Error::Protocol); }
+    let supplied = level(local);
+    let effective = match canonical {
+        Some(v) => level(v),
+        None => supplied,
+    };
+    classify(supplied, effective)
 }
 
 #[derive(Drop)]
