@@ -18,7 +18,8 @@ UNDERLINE = re.compile(r" {0,3}(?:=+|-+|(?:[*_-][ \t]*){3,})[ \t]*")
 TOOLCHAIN = re.compile(
     rf", built and checked with Rattle `([0-9a-f]{{40}})` and Bazel `({NUMBER}\.{NUMBER}\.{NUMBER})`\."
 )
-# Both tags predate the changelog. Their pins must survive future changes to the build.
+# Both tags predate the changelog. Keep their sections and their original build pins.
+BACKFILL_VERSIONS = ("0.1.0", "0.2.0")
 BACKFILL_TOOLCHAIN = ("3237c1496bb7566637d2bacf51c67d8c984d4e56", "9.3.1")
 MODULE_CALL = re.compile(r"(?:^|[^A-Za-z0-9_.])module\s*\(")
 MODULE_ARGUMENTS = re.compile(r"(?:^|[^A-Za-z0-9_.])module\s*\(([^)]*)\)")
@@ -49,7 +50,7 @@ def release_error(version, lines):
     pins = TOOLCHAIN.fullmatch(line, len(prefix))
     if not pins:
         return "must end its release line with ', built and checked with Rattle `<40 hex digits>` and Bazel `X.Y.Z`.'"
-    if version in ("0.1.0", "0.2.0") and pins.groups() != BACKFILL_TOOLCHAIN:
+    if version in BACKFILL_VERSIONS and pins.groups() != BACKFILL_TOOLCHAIN:
         return f"must use the toolchain of tag v{version}"
     return None
 
@@ -182,6 +183,12 @@ def check(text, declared):
             f'CHANGELOG.md:{versions[0]["line"]}: the newest version {versions[0]["name"]} '
             f"is not version {declared} of MODULE.bazel"
         )
+    # Check history after parsing succeeds so a malformed heading gets its own diagnostic.
+    if not errors:
+        present = {item["name"] for item in versions}
+        for version in BACKFILL_VERSIONS:
+            if version not in present:
+                errors.append(f"CHANGELOG.md: missing published version {version}")
     return errors, len(versions)
 
 

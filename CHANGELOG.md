@@ -1,6 +1,6 @@
 # Changelog
 
-This file lists the user-visible changes of each version of the `fang` module, newest first. [Versions and compatibility](docs/VERSIONING.md#changelog) defines what needs an entry and what each group contains. The `Unreleased` section covers changes on `master` since the latest release. Before 1.0, a minor version may break the public API.
+This file lists the user-visible changes of each version of the `fang` module, newest first. [Versions and compatibility](docs/VERSIONING.md#changelog) defines what needs an entry and what each group contains. Changes on `master` stay under `Unreleased` until a release pull request moves them into a numbered section. That section can appear before the tag or release exists. Check [release status](docs/STATUS.md#release-and-installation) for publication and verification. Before 1.0, a minor version may break the public API.
 
 ## Unreleased
 

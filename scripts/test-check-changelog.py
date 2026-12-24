@@ -25,36 +25,45 @@ def changelog(*sections, title="# Changelog\n\nIntroduction with a [link](docs/V
 UNRELEASED = "## Unreleased\n\n### Added\n\n- An entry\n  that continues.\n\n  - A nested item.\n"
 EMPTY = "## Unreleased\n"
 BAD_TOOLCHAIN = "must end its release line with ', built and checked with Rattle `<40 hex digits>` and Bazel `X.Y.Z`.'"
+HISTORY = (released("0.2.0"), released("0.1.0"))
 ACCEPTED = [
     # (MODULE.bazel version, changelog)
-    ("0.1.0", changelog(EMPTY, released("0.1.0", "### Added\n\n- The limit is\n  < 64 KiB per call.\n"))),
-    ("0.1.0", changelog(UNRELEASED, released("0.1.0"))),
-    ("0.1.0", changelog(EMPTY, released("0.1.0"))),
+    ("0.2.0", changelog(EMPTY, released("0.2.0", "### Added\n\n- The limit is\n  < 64 KiB per call.\n"), released("0.1.0"))),
+    ("0.2.0", changelog(UNRELEASED, *HISTORY)),
+    ("0.2.0", changelog(EMPTY, *HISTORY)),
     ("0.2.0", changelog(EMPTY, released("0.2.0"), released("0.1.1"), released("0.1.0"))),
     ("0.3.0", changelog(EMPTY, released("0.3.0", rattle="a" * 40, bazel="10.0.0"),
                          released("0.2.0"), released("0.1.0"))),
-    ("10.0.20", changelog(EMPTY, released("10.0.20"), released("9.12.3"))),
-    ("0.1.0", changelog(
+    ("10.0.20", changelog(EMPTY, released("10.0.20"), released("9.12.3"), *HISTORY)),
+    ("0.2.0", changelog(
         "## Unreleased\n\n### Breaking changes\n\n- One.\n\n### Added\n\n- Two.\n\n### Changed\n\n- Three.\n\n"
         "### Deprecated\n\n- Four.\n\n### Fixed\n\n- Five.\n\n### Security\n\n- Six.\n\n"
         "### Optional packages and tools\n\n- Seven.\n",
-        released("0.1.0"))),
-    ("0.1.0", changelog(
+        *HISTORY)),
+    ("0.2.0", changelog(
         "## Unreleased\n\n### Added\n\n- An example:\n\n  ```rattle\n  ## not a section\n  ### Unknown\n  ```\n",
-        released("0.1.0"))),
-    ("0.1.0", changelog(EMPTY, released("0.1.0", "### Fixed\n\n- One.\n- Two.\n"))),
-    ("0.1.0", changelog(
+        *HISTORY)),
+    ("0.2.0", changelog(EMPTY, released("0.2.0", "### Fixed\n\n- One.\n- Two.\n"), released("0.1.0"))),
+    ("0.2.0", changelog(
         "## Unreleased\n\n### Added\n\n- A longer fence:\n\n  ````\n  ```\n  ## 0.0.9\n  ````\n",
-        released("0.1.0"))),
-    ("0.1.0", changelog(
+        *HISTORY)),
+    ("0.2.0", changelog(
         "## Unreleased\n\n### Added\n\n- Another marker:\n\n  ```\n  ~~~\n  ## 0.0.9\n  ```\n",
-        released("0.1.0"))),
-    ("0.1.0", changelog(EMPTY, released("0.1.0", "### Added\n\n- ```rattle``` is inline code.\n"))),
-    ("0.1.0", changelog(EMPTY, released("0.1.0", "### Added\n\n- ```rattle\n  ## Text\n  ````\n- Two.\n"))),
-    ("0.1.0", changelog(EMPTY, released("0.1.0", "### Added\n\n- ~~~\n  <!--\n\n  # Text\n  ~~~\n"))),
+        *HISTORY)),
+    ("0.2.0", changelog(EMPTY, released("0.2.0", "### Added\n\n- ```rattle``` is inline code.\n"), released("0.1.0"))),
+    ("0.2.0", changelog(EMPTY, released("0.2.0", "### Added\n\n- ```rattle\n  ## Text\n  ````\n- Two.\n"), released("0.1.0"))),
+    ("0.2.0", changelog(EMPTY, released("0.2.0", "### Added\n\n- ~~~\n  <!--\n\n  # Text\n  ~~~\n"), released("0.1.0"))),
 ]
 REJECTED = [
     # (MODULE.bazel text or version, changelog, expected diagnostics)
+    ("0.2.0", changelog(EMPTY, released("0.2.0")),
+     ["CHANGELOG.md: missing published version 0.1.0"]),
+    ("0.3.0", changelog(EMPTY, released("0.3.0"), released("0.1.0")),
+     ["CHANGELOG.md: missing published version 0.2.0"]),
+    ("0.3.0", changelog(EMPTY, released("0.3.0")),
+     ["CHANGELOG.md: missing published version 0.1.0", "CHANGELOG.md: missing published version 0.2.0"]),
+    ("0.2.0", changelog("## Unreleased\n\n### Added\n\n- Example\n\n  ```\n  ## 0.1.0\n  ```\n", released("0.2.0")),
+     ["CHANGELOG.md: missing published version 0.1.0"]),
     ("0.1.0", "# Changes\n\n" + EMPTY + "\n" + released("0.1.0"),
      ['CHANGELOG.md:1: the first line must be "# Changelog"']),
     ("0.1.0", "",
@@ -262,14 +271,15 @@ with tempfile.TemporaryDirectory() as directory:
         if result.returncode != 0 or result.stderr:
             failures.append(f"accepted case {index} gave {result.returncode}: {result.stderr.strip()!r}")
     for index, (module, version) in enumerate(MODULE_FORMS):
-        result = run(root, module, changelog(EMPTY, released(version)))
+        sections = HISTORY if version == "0.2.0" else (released(version), *HISTORY)
+        result = run(root, module, changelog(EMPTY, *sections))
         if result.returncode != 0 or result.stderr:
             failures.append(f"module form {index} gave {result.returncode}: {result.stderr.strip()!r}")
     for index, (module, text, diagnostics) in enumerate(REJECTED):
         result = run(root, module, text)
         if result.returncode != 1 or result.stderr.splitlines() != diagnostics:
             failures.append(f"rejected case {index} gave {result.returncode}: {result.stderr.strip()!r}")
-    files = {"CHANGELOG.md": changelog(EMPTY, released("0.1.0")), "MODULE.bazel": MODULE.format("0.1.0")}
+    files = {"CHANGELOG.md": changelog(EMPTY, *HISTORY), "MODULE.bazel": MODULE.format("0.2.0")}
     for name, contents in files.items():
         (root / name).write_text(contents, encoding="utf-8")
     for name, contents in files.items():
