@@ -203,7 +203,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 #### Native profiler sample and totals
 
-**FANG-035 [#367](https://github.com/hvckfy/Rattle-Fang/issues/367): hosted verification pending.** The optional [meter](tools/fang-prof/README.md#explicit-application-stage-timing) binds samples to a live meter. The candidate covers pre-increment selection, saturating counters, missing readings and maximum duration. Record the exact hosted proof, no-fallback test/consumer verdict, double-use and live-meter move/drop rejections, unit and isolated fixture results in the [guarantee matrix](docs/GUARANTEES.md) before marking this slice verified. The external observer remains separate.
+**FANG-035 [#367](https://github.com/hvckfy/Rattle-Fang/issues/367) — Native sample and accumulator slice CI-verified on the exact historical [profiler run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51651849686/job/159659559480), attempt 1, head `9cc2c3db329cffdd0cf4a07351ccfdeccdb95f3b`.** The optional [meter](tools/fang-prof/README.md#explicit-application-stage-timing) binds samples to a live meter and covers pre-increment selection, saturating counters, missing readings and maximum duration. The [guarantee matrix](docs/GUARANTEES.md) records the exact no-fallback test/consumer verdicts, semantic and ownership rejections, positive controls and isolated fixture outcomes. Later merge heads need applicable hosted verification; the external observer remains separate.
 
 #### NATS frames
 
@@ -230,6 +230,8 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 #### PostgreSQL pool
 
 **FANG-035 [#363](https://github.com/hvckfy/Rattle-Fang/issues/363) — Slot transitions CI-verified.** The optional [pool](packages/fang-postgres/src/pool.rt) uses [contracts](packages/fang-postgres/src/slots.rt) for bounded admission, single-use reservation and lease permits, reset eligibility and retirement. The mutex protects the real idle list. A rejected session keeps its charge until drop. See the [guarantee matrix](docs/GUARANTEES.md) for the separate clock, wire and ownership assumptions. [Attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51462503339/attempts/1) at `a1d5cf6d176d3a1dc23d1e68b7e315f3ca6f7cf1` checked `//:fang_postgres`, rejected the planted defects and passed the unit, peer, backend and application checks.
+
+**[#463](https://github.com/hvckfy/Rattle-Fang/issues/463) — Explicit larger PostgreSQL capacity slice.** The original 1–32 constructors stay unchanged. The optional profile admits 1–128 lazily, using the same real slot transitions; the secure adapter exposes the same opt-in. The [capacity, proof and benchmark plan](packages/fang-postgres/README.md#explicit-larger-pool-profile) requires actual 100/128 authenticated held sessions and hostile/failure boundaries in hosted CI, with exact constructor mutation controls. No production database setting change or performance claim; remaining other-driver profiles, comparative workloads and measured FD/RSS/CPU are separate acceptance work.
 
 #### First proof increment
 
