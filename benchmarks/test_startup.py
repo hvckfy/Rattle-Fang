@@ -12,6 +12,16 @@ PLACES = {"shared": dict(server=[0, 1, 2, 3], client=[0, 1, 2, 3]),
 
 
 class PairTests(unittest.TestCase):
+    def test_harness_revision_and_client_placement(self):
+        metadata = dict(fang_commit="harness", go_max_procs=4)
+        startup.identify(metadata, {k: dict(v) for k, v in PLACES.items()}, {})
+        self.assertNotIn("fang_commit", metadata)
+        self.assertNotIn("go_max_procs", metadata)
+        self.assertEqual(metadata["harness_commit"], "harness")
+        self.assertEqual(metadata["revisions"]["control"], startup.REVISIONS["base"])
+        self.assertEqual(metadata["placements"]["shared"]["client_gomaxprocs"], 4)
+        self.assertEqual(metadata["placements"]["split"]["client_gomaxprocs"], 2)
+
     def test_balanced_matrix(self):
         orders = Counter()
         rates = {(place, clients): 12000 + clients for place in PLACES for clients in (16, 64, 1024)}

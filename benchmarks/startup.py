@@ -176,6 +176,14 @@ def measure(report, places, binaries, output, sample=run.sample):
     return int(report["status"] != "passed")
 
 
+def identify(metadata, places, images):
+    metadata["harness_commit"] = metadata.pop("fang_commit")
+    del metadata["go_max_procs"]
+    for placement in places.values():
+        placement["client_gomaxprocs"] = len(placement["client"])
+    metadata.update(revisions=dict(REVISIONS, control=REVISIONS["base"]), binaries=images, placements=places)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path)
@@ -189,10 +197,13 @@ def main():
     binaries["client"] = args.bin_dir / "client"
     binaries["control"] = binaries["base"]
     metadata = run.metadata(cpus, binaries, args.output)
-    metadata.update(revisions=REVISIONS, binaries=run.binary_identity(binaries), placements=places,
-                    topology={cpu: {name: (Path(f"/sys/devices/system/cpu/cpu{cpu}/topology") / name).read_text().strip()
-                                    for name in ("physical_package_id", "core_id", "thread_siblings_list")}
-                              for cpu in cpus})
+    identify(metadata, places, run.binary_identity(binaries))
+    root = Path("/sys/devices/system/cpu")
+    metadata["topology"] = {
+        cpu: {name: (root / f"cpu{cpu}/topology" / name).read_text().strip()
+              for name in ("physical_package_id", "core_id", "thread_siblings_list")}
+        for cpu in cpus
+    }
     (args.output / "images.json").write_text(json.dumps(metadata, indent=2) + "\n")
     for arm, expected in IMAGES.items():
         if metadata["binaries"][arm]["sha256"] != expected:

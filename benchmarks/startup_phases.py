@@ -3,7 +3,7 @@
 from collections import defaultdict
 
 
-PARTS = ("dial", "exchange", "ttfb", "worker_start_late", "blocked", "late", "exchange_residual")
+PARTS = ("dial", "exchange", "ttfb", "worker_start_late", "blocked", "late", "dispatch_delay", "exchange_residual")
 
 
 def _distribution(values):
@@ -119,6 +119,8 @@ def phases(raw, clients, per_client, batch, *, trace, rate, stagger_ms):
                     raise ValueError("scheduled timings disagree with connection or worker order")
                 stats["blocked"].append(blocked)
                 stats["late"].append(late)
+                # schedule.await returns before any dial or HTTP write.
+                stats["dispatch_delay"].append(blocked + late)
                 if name == "reconnect":
                     stats["dial"].append(dial)
                 # Includes setup outside the exchange. The rate client has no first-byte trace.

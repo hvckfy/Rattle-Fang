@@ -77,6 +77,8 @@ class StartupPhasesTests(unittest.TestCase):
         self.assertEqual(result["reconnect"]["exchange_residual"]["p50_ms"], 0.75)
         self.assertEqual(result["interior"]["blocked"]["p99_ms"], 2)
         self.assertEqual(result["interior"]["late"]["p50_ms"], 0.25)
+        self.assertEqual(result["interior"]["dispatch_delay"]["p99_ms"], 2.25)
+        self.assertEqual(result["reconnect"]["dispatch_delay"]["p99_ms"], 0.25)
 
     def test_rejects_partial_and_inconsistent_timelines(self):
         for change in (lambda r: r["workers"].pop(), lambda r: r["latency_ns"].pop(),
