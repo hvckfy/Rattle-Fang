@@ -172,6 +172,8 @@ The [pinned Rattle guide](https://github.com/anthropics/rattle/blob/3237c1496bb7
 
 Every implementation task requires proof-enabled checks on GitHub-hosted `ubuntu-24.04`, explicit affected Fang and consumer targets, regression coverage, and documentation of actual limits. Add an executable example when it demonstrates user-visible behavior. Keep the existing read-only toolchain baseline and do not weaken proofs. Tasks are Planned until work starts.
 
+[Optional resilience policies (#384)](https://github.com/hvckfy/Rattle-Fang/issues/384) are tracked independently from the default HTTP runtime. See the [package and operating limits](packages/fang-resilience/README.md) and [guarantee matrix](docs/GUARANTEES.md) for proof scope and hosted evidence. Do not equate state-machine fixtures with a proof of all transitions.
+
 ### Permanent formal verification track
 
 The [guarantee and evidence matrix](docs/GUARANTEES.md) records current production-linked contracts, finite test coverage and trusted assumptions separately from the acceptance goals below. [#156](https://github.com/hvckfy/Rattle-Fang/issues/156) tracks its initial publication; the contributor workflow requires updates when a contract, verified subset or assumption changes.
