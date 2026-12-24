@@ -1,15 +1,18 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use max, ℕ, ◌≤◌
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌≤◌
 from RattleOwnership.References use RefValue
-from RattleGenerated.Prelude use List, Some, length, take, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌∷◌, []
+from RattleGenerated.Prelude use Err, List, Some, length, take, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌∷◌, []
 from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
-from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.fang_redis.types use resp-Reply
-from Rattle.fang_redis.specs use arguments, bulk, forest_height, forest_nodes, height, nodes
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.fang_redis.types use resp-Error, resp-Reply
+from Rattle.fang_redis.specs use
+    Cursor, arguments, array_reply, bulk, forest_height, forest_nodes, height, nodes, one, parse, scan, start, too_deep
+from native.Bool use eqb
 from native.List use drop-drop, get_elem?, length-drop, lengths, take-append-drop, take_of_length-le
-from std.Path use sym, ◌∙◌
+from std.Bool use cond
+from std.Path use refl, sym, ◌∙◌
 pub from Rattle.core.specs.Lemmas.Auto use auto as slots-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as decimal-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use with_lists as decimal-length-default_tactic
@@ -28,6 +31,49 @@ pub ruleset slots-impl-Slots-T-acquire-default_tactic = (auto, popped)
 
 pub ruleset framing-take-default_tactic = (auto, take-append-drop)
 pub ruleset resp-default_tactic = (auto, drop-drop, length-drop)
+
+-- Slice reads expose a prefix. The caller also needs to know that the
+-- one or two indexed bytes are the entire fixed buffer.
+pub singleton : (xs : List ℕ) (x : ℕ)
+    → length xs ≡ 1 → get_elem? xs 0 ≡ Some x → xs ≡ [ x ]
+singleton [] _ size _ = absurd omega
+singleton (a ∷ []) x _ hit = grind
+singleton (_ ∷ _ ∷ _) _ size _ = absurd omega
+
+pub pair_bytes : (xs : List ℕ) (x y : ℕ)
+    → length xs ≡ 2 → get_elem? xs 0 ≡ Some x → get_elem? xs 1 ≡ Some y → xs ≡ [ x, y ]
+pair_bytes [] _ _ size _ _ = absurd omega
+pair_bytes (_ ∷ []) _ _ size _ _ = absurd omega
+pair_bytes (a ∷ b ∷ []) x y _ first second = grind
+pair_bytes (_ ∷ _ ∷ _ ∷ _) _ _ size _ _ = absurd omega
+
+pub empty_bytes : (xs : List ℕ) → length xs ≡ 0 → xs ≡ []
+empty_bytes [] _ = refl
+empty_bytes (_ ∷ _) size = absurd omega
+
+pub scan_empty_budget : (xs : List ℕ) (available : ℕ) (acc : List ℕ)
+    → scan xs 0 available acc ≡ Err (resp-Error.Limit, xs)
+scan_empty_budget [] _ _ = grind_qf
+scan_empty_budget (_ ∷ _) _ _ = grind_qf
+
+-- The first equation exposes exactly one node. The second relates
+-- recursive calls to the child parser in the pending array invariant.
+pub start_step : (fuel : ℕ) (s : Cursor)
+    → start fuel s ≡ one (cond (eqb fuel 0) too_deep (array_reply (parse (fuel - 1)))) s
+unfolding start parse
+start_step zero _ = grind_qf
+start_step (suc fuel) s = grind_qf
+
+pub start_parse : (fuel : ℕ) (s : Cursor) → start fuel s ≡ parse fuel s
+unfolding start
+start_parse _ _ = refl
+
+pub ruleset resp-impl-Decoder-S-byte-default_tactic =
+    (auto, drop-drop, length-drop, empty_bytes, singleton)
+pub ruleset resp-impl-Decoder-S-line-default_tactic =
+    (auto, drop-drop, length-drop, empty_bytes, scan_empty_budget)
+pub ruleset resp-impl-Decoder-S-value-default_tactic =
+    (with_lists, drop-drop, length-drop, pair_bytes, start_step, start_parse)
 
 pub nodes_push : (xs : List resp-Reply) (x : resp-Reply)
     → forest_nodes (xs ++ [ x ]) ≡ forest_nodes xs + nodes x

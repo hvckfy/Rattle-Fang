@@ -49,7 +49,10 @@ pub(crate) trait Source {
             elim result [
                 Ok _ ↦ (specs.advanced finite (length out.old) (unread self.old) (unread self.new))
                     × (finite ≡ true → out.new ++ unread self.new ≡ unread self.old)
-              | Err _ ↦ ⊤
+                    × (finite ≡ true → out.new ≡ take (length out.old) (unread self.old))
+              | Err reason ↦ finite ≡ true → (unread self.new ≡ unread self.old)
+                    × (out.new ≡ out.old) × (length (unread self.old) < length out.old)
+                    × (reason ≡ types.resp-Error.Protocol)
             ]
         };
 }
@@ -80,10 +83,24 @@ impl<S: Source> Decoder<'_, S> {
                     × (self.new.budget.limit ≡ self.old.budget.limit)
                     × (self.new.budget.left + length out.old ≡ self.old.budget.left)
                     × (self.new.source.new ≡ self.old.source.new)
+                    × (S-Source.finite ≡ true → out.new ++ S-Source.unread self.new.source.old
+                        ≡ S-Source.unread self.old.source.old)
                     × specs.advanced S-Source.finite (length out.old)
                         (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
-              | Err _ ↦ ⊤
+              | Err _ ↦ (self.new.source.new ≡ self.old.source.new)
+                    × specs.failed_read S-Source.finite self.old.budget.left self.new.budget.left
+                        (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
             ]
+        }
+        ensures wire {
+            S-Source.finite ≡ true →
+                specs.block (length out.old)
+                    (specs.cursor (S-Source.unread self.old.source.old) self.old.budget.left self.old.budget.nodes)
+                ≡ elim result [
+                    Ok _ ↦ Ok (out.new, specs.cursor (S-Source.unread self.new.source.old)
+                        self.new.budget.left self.new.budget.nodes)
+                  | Err reason ↦ Err (reason, S-Source.unread self.new.source.old)
+                ]
         }
     {
         // A source failure terminates this decoder. The returned byte
@@ -95,14 +112,25 @@ impl<S: Source> Decoder<'_, S> {
     fn byte(&mut self) -> Result<u8, Error>
         ensures {
             elim result [
-                Ok _ ↦ (self.new.budget.nodes ≡ self.old.budget.nodes)
+                Ok byte ↦ (S-Source.finite ≡ true → S-Source.unread self.old.source.old
+                        ≡ byte ∷ S-Source.unread self.new.source.old)
+                    × (self.new.budget.nodes ≡ self.old.budget.nodes)
                     × (self.new.budget.limit ≡ self.old.budget.limit)
                     × (self.new.budget.left + 1 ≡ self.old.budget.left)
                     × (self.new.source.new ≡ self.old.source.new)
                     × specs.advanced S-Source.finite 1
                         (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
-              | Err _ ↦ ⊤
+              | Err _ ↦ (self.new.source.new ≡ self.old.source.new)
+                    × specs.failed_read S-Source.finite self.old.budget.left self.new.budget.left
+                        (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
             ]
+        }
+        ensures wire {
+            S-Source.finite ≡ true →
+                specs.octet
+                    (specs.cursor (S-Source.unread self.old.source.old) self.old.budget.left self.old.budget.nodes)
+                ≡ specs.observed result
+                    (specs.cursor (S-Source.unread self.new.source.old) self.new.budget.left self.new.budget.nodes)
         }
     {
         let mut b = [0];
@@ -120,8 +148,17 @@ impl<S: Source> Decoder<'_, S> {
                     × (self.new.source.new ≡ self.old.source.new)
                     × specs.advanced S-Source.finite (length bytes + 2)
                         (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
-              | Err _ ↦ ⊤
+              | Err _ ↦ (self.new.source.new ≡ self.old.source.new)
+                    × specs.failed_read S-Source.finite self.old.budget.left self.new.budget.left
+                        (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
             ]
+        }
+        ensures wire {
+            S-Source.finite ≡ true →
+                specs.line
+                    (specs.cursor (S-Source.unread self.old.source.old) self.old.budget.left self.old.budget.nodes)
+                ≡ specs.observed result
+                    (specs.cursor (S-Source.unread self.new.source.old) self.new.budget.left self.new.budget.nodes)
         }
     {
         let mut line = Vec::new();
@@ -146,8 +183,17 @@ impl<S: Source> Decoder<'_, S> {
                     × (self.new.source.new ≡ self.old.source.new)
                     × specs.advanced S-Source.finite (self.old.budget.left - self.new.budget.left)
                         (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
-              | Err _ ↦ ⊤
+              | Err _ ↦ (self.new.source.new ≡ self.old.source.new)
+                    × specs.failed_read S-Source.finite self.old.budget.left self.new.budget.left
+                        (S-Source.unread self.old.source.old) (S-Source.unread self.new.source.old)
             ]
+        }
+        ensures wire {
+            S-Source.finite ≡ true →
+                specs.at_depth depth
+                    (specs.cursor (S-Source.unread self.old.source.old) self.old.budget.left self.old.budget.nodes)
+                ≡ specs.observed result
+                    (specs.cursor (S-Source.unread self.new.source.old) self.new.budget.left self.new.budget.nodes)
         }
     {
         self.budget.node(depth)?;
@@ -198,8 +244,17 @@ pub(crate) fn read_reply_bounded<S: Source>(source: &mut S, limit: usize) -> Res
                 × (3 * specs.nodes pair.0 ≤ pair.1)
                 × (pair.1 ≤ limit) × (pair.1 ≤ types.resp-MAX_FRAME_BYTES)
                 × specs.advanced S-Source.finite pair.1 (S-Source.unread source.old) (S-Source.unread source.new)
-          | Err _ ↦ ⊤
+          | Err _ ↦ specs.failed_read S-Source.finite (min limit types.resp-MAX_FRAME_BYTES) 0
+                (S-Source.unread source.old) (S-Source.unread source.new)
         ]
+    }
+    ensures wire {
+        S-Source.finite ≡ true →
+            specs.bounded (S-Source.unread source.old) limit
+            ≡ elim result [
+                Ok pair ↦ Ok (pair, S-Source.unread source.new)
+              | Err reason ↦ Err (reason, S-Source.unread source.new)
+            ]
     }
 {
     let mut decoder = Decoder { source, budget: Budget::new(limit) };
@@ -218,6 +273,7 @@ pub fn decode(frame: &[u8]) -> Result<Reply, Error>
           | Err _ ↦ ⊤
         ]
     }
+    ensures wire { result ≡ specs.whole frame.now }
 {
     if frame.len() > MAX_FRAME_BYTES {
         return Err(Error::Limit);
@@ -450,6 +506,26 @@ fn frame_budget_and_transport_truncation_are_distinct() {
     let mut source = ShortSource { rest: b"$4\r\nabc" };
     assert!(matches!(read_reply_bounded(&mut source, 10), Err(Error::Disconnected)));
     assert!(source.rest.is_empty());
+}
+
+#[cfg(test)]
+fn rejected_slice(bytes: &[u8], limit: usize, expected: Error, suffix: &[u8]) {
+    let mut source = SliceSource { bytes };
+    assert!(matches!(read_reply_bounded(&mut source, limit), Err(reason) if reason == expected));
+    assert_eq!(source.bytes, suffix);
+    assert!(bytes.len() - source.bytes.len() <= limit);
+}
+
+#[test]
+fn rejected_slice_consumes_only_a_bounded_prefix() {
+    rejected_slice(b"$4\r\nabc", 9, Error::Limit, b"abc");
+    rejected_slice(b"$4\r\nabc", 10, Error::Protocol, b"abc");
+    rejected_slice(b"$1\r\nX\r", 7, Error::Protocol, b"\r");
+    rejected_slice(b"+X\r", 4, Error::Protocol, b"");
+    rejected_slice(b"$1\r\nX\n\r+OK\r\n", 12, Error::Protocol, b"+OK\r\n");
+    rejected_slice(b"*2\r\n+X\r\n:bad\r\n+NEXT\r\n", 32, Error::Protocol, b"+NEXT\r\n");
+    rejected_slice(b"*2\r\n+X\r\n:bad\r\n+NEXT\r\n", 8, Error::Limit, b":bad\r\n+NEXT\r\n");
+    rejected_slice(b"!+OK\r\n", 6, Error::Protocol, b"+OK\r\n");
 }
 
 #[test]
