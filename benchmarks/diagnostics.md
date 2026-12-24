@@ -217,3 +217,50 @@ The same-image range describes six pairs on this machine. It provides no cutoff 
 At 1,024 clients both arms met the fixed rates of 57,769 requests/s shared and 49,768 split without a client saturation flag. Lateness P99 ranged from 1.31 to 1.78 ms shared and 1.71 to 2.85 ms split. Client CPU share was 51–52% and 81–83%. At 16 and 64 clients the shared fixed-rate P99 rose 9.66% and 14.44%, while the split changes were +5.99% and −5.23%. The synchronized changes at those client counts were +0.80% and −2.23% shared, +2.00% and +0.34% split.
 
 Both server executables were 596,104 bytes. The ELF layout shows the same text address and size, a 240-byte increase in BSS and shifted globals including heap slots. These observations and the sensitivity to placement and instrumentation leave the cause of the original increases unresolved. Keep the unfiltered full comparisons when assessing [#462](https://github.com/hvckfy/Rattle-Fang/pull/462).
+
+### Repeat on Intel Xeon 6975P-C
+
+[Attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51504891405) at `b322b74f01712346c8ab7a1108c626eea609845b` repeated all 34 conditions with the original three executable hashes. The [archive](https://github.com/hvckfy/Rattle-Fang/actions/runs/51504891405/artifacts/17736340710) contains all 408 measurement files. Each process completed 65,536 requests, for 26,738,688 successes, zero errors and zero omissions. The split placed the server on CPUs 0 and 2 and the client on 1 and 3, each pair on a separate physical core.
+
+**The 1,024-client split synchronized increase repeated.** Five of six pairs had higher P99 on both machines. The shared diagnostic went the other way on both. Neither diagnostic supersedes the [original four-arm EPYC 9V74 comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/51482148132) or the [original four-arm Xeon 6975P-C comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/51491939632). The latter and this diagnostic report the same CPU model on separate hosted runs.
+
+| Run | Shared P99 | Shared higher | Split P99 | Split higher |
+| --- | ---: | ---: | ---: | ---: |
+| Original EPYC 9V74 | +17.72% | 5/6 | Unmeasured | — |
+| Original Xeon 6975P-C | +22.94% | 5/6 | Unmeasured | — |
+| Diagnostic EPYC 7763 | −8.10% | 1/6 | +9.78% | 5/6 |
+| Diagnostic Xeon 6975P-C | −18.30% | 2/6 | +10.00% | 5/6 |
+
+| Intel diagnostic at 1,024 | Shared | Split |
+| --- | ---: | ---: |
+| Synchronized throughput | +2.48% | −1.20% |
+| P50 | −0.93% | −0.39% |
+| P95 | +1.97% | −3.02% |
+| P99 range across pairs | −31.49% to +25.89% | −3.24% to +19.08% |
+| Server CPU/request | +0.00% | −1.92% |
+| Peak RSS | +0.00% | +0.00% |
+| Initial P99 | +3.06% | +13.54% |
+| Reconnect P99 | −10.61% | +3.03% |
+| Interior P99 | −6.58% | −2.03% |
+| Same-image P99 | +2.37% | −6.76% |
+| Same-image P99 range | −13.38% to +18.24% | −10.69% to +13.27% |
+| Staggered P99 | −1.44% | −3.77% |
+| Synchronized P99 with tracing | −1.69% | −5.26% |
+| Preopened fixed-rate P99 | −12.03% | +4.44% |
+
+All 656 slowest observations in each of the twelve split synchronized processes again came from initial connections and reconnects. The relative contributions differed. The following values are base → candidate in milliseconds, with counts in the last column.
+
+| Split pair | P99 | Initial P99 | Reconnect P99 | Interior P99 | Initial in slowest 656 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 24.40 → 23.60 | 53.84 → 46.05 | 22.97 → 23.73 | 11.07 → 8.72 | 655 → 618 |
+| 2 | 22.28 → 26.32 | 43.68 → 55.00 | 22.73 → 23.94 | 10.28 → 9.69 | 584 → 656 |
+| 3 | 23.63 → 27.33 | 50.01 → 59.05 | 24.17 → 21.94 | 9.26 → 10.93 | 559 → 656 |
+| 4 | 25.35 → 26.40 | 54.18 → 55.69 | 24.59 → 26.51 | 9.01 → 9.17 | 655 → 607 |
+| 5 | 23.04 → 27.44 | 56.36 → 62.01 | 22.98 → 20.08 | 9.17 → 9.90 | 626 → 656 |
+| 6 | 23.36 → 24.38 | 47.16 → 55.20 | 23.00 → 23.64 | 11.70 → 10.59 | 632 → 654 |
+
+Across all conditions the [Intel recount](https://github.com/hvckfy/Rattle-Fang/pull/475#issuecomment-8020129883) puts 48.27% of the tail in opening phases, compared with 50.56% on AMD. These phases cover 6.34% of requests. In the split synchronized runs, initial P99 fell 1.90% on AMD and rose 13.54% on Intel. At fixed rate the split result changed sign across machines. Both Intel arms met the same offered load within each condition, 123,743 requests/s shared and 99,520 split at 1,024 clients. These rates differ from those calibrated on AMD.
+
+At 16 and 64 clients, shared synchronized P99 changed −3.18% and −3.73%, split +1.34% and +3.57%. The shared fixed-rate changes were +48.56% and +5.25%, split +8.42% and +0.47%. At 16 clients and 124,012 requests/s shared, P99 rose in five of six pairs. The base P99 itself climbed from 0.304 to 0.842 ms over those six runs. Interior reuse accounted for 561–576 of each slowest 656. In pair 2 overall P99 moved from 0.442 to 1.015 ms and interior dispatch delay P99 from 0.353 to 0.934 ms. Client CPU share of 49–50% and no saturation flags do not exclude scheduling delay.
+
+The repeat narrows the question to a reproducible split synchronized observation, alongside the earlier shared increases and lower-load variability. It does not establish whether scheduling, admission, binary layout or another mechanism explains the difference.
