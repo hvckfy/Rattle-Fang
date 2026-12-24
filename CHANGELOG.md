@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- `JsonLimits` selects a checked encoded JSON byte ceiling from 2 bytes through 64 MiB. The opt-in `JsonText::parse_with_limits`, `JsonTree::parse_with_limits`, `quote_json_string_with_limits`, `JsonWriter::with_limits` and `JsonArray::with_limits` preserve the existing document grammar, depth and indexed-value limits. All existing default entry points retain 64 KiB. The new explicit `Request::json_with_limits`, `json_object_with_limits`, `json_tree_with_limits`, `Response::json_with_limits` and `json_string_with_limits` also support larger admitted HTTP/1 documents when listener caps permit. No automatic HTTP config change, aggregate allocation promise or larger HTTP/2 bodies; see [#484](https://github.com/hvckfy/Rattle-Fang/issues/484).
+
 - `App::set_request_log_sink` and `RouterBuilder::set_request_log_sink` install an optional synchronous sink for `RequestLogEvent`. The event reports a `RequestLogRoute` and a `RequestLogDraft` after compiled-router dispatch, before serialization or continuation work. Logging is off by default. See [structured dispatch logging](docs/DESIGN.md#structured-dispatch-logging) and [#427](https://github.com/hvckfy/Rattle-Fang/pull/427).
 - This changelog is new. [Versions and compatibility](docs/VERSIONING.md#changelog) defines which changes need an entry and what each group contains, the contribution workflow asks each pull request for the entry or for the reason that none is needed, and the documentation workflow checks the structure of this file against the version that `MODULE.bazel` declares. See [#222](https://github.com/hvckfy/Rattle-Fang/issues/222).
 
