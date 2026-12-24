@@ -1,10 +1,10 @@
 # Fang
 
-[Documentation website](https://hvckfy.github.io/Rattle-Fang/) · [Source release v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) · [Roadmap](PLAN.md)
+[Documentation website](https://hvckfy.github.io/Rattle-Fang/) · [Source release v0.2.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0) · [Roadmap](PLAN.md)
 
 Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle), an experimental language with machine-checked contracts and proofs. Fang implements bounded HTTP/1 serving and application development helpers, with explicit resource limits and a proof-enabled hosted Linux build. Fang is not production-ready and its API is unstable; Rattle itself warns against production use. The [guarantee and evidence matrix](docs/GUARANTEES.md) separates machine-checked contracts, tested behavior and trusted assumptions; see also [status](docs/STATUS.md) and the [design reference](docs/DESIGN.md).
 
-The descriptions below cover the current default branch. The published `v0.1.0` is a reproducible **source-only** MVP at its own tagged commit, not a release of every newer feature on `master`. Download the archive and SHA-256 manifest from the release page, or resolve the same source through the [unofficial community Rattle Registry](https://rattle.onle.gs/). [Versions and compatibility](docs/VERSIONING.md) defines what a version promises.
+The descriptions below cover `master`. Download the `v0.2.0` source archive and SHA-256 manifest from the release page. [Release status](docs/STATUS.md#release-and-installation) distinguishes publication from independent reproduction. The [community registry example](docs/GETTING_STARTED.md#installation) uses `v0.1.0`. [Versions and compatibility](docs/VERSIONING.md) defines what a version promises, and the [changelog](CHANGELOG.md) lists what changed in each version and what is unreleased.
 
 ## Current capabilities on master
 
@@ -38,10 +38,14 @@ The independent experimental modules below are available from the default-branch
 | [Crypto provider](packages/fang-crypto/README.md) | Optional owned bounded HMAC-SHA-256 keys, full-length MAC verification and conditional OpenSSL trust boundary; no JOSE or asymmetric provider yet. |
 | [Shared OpenSSL backend](packages/fang-openssl-backend/README.md) | Optional native provider used only by the secure packages: source-pinned private 3.5.10 by default, explicit system compatibility; one build selection per supported process. Ordinary TLS stays classical. |
 | [Protocol Buffers](packages/fang-protobuf/README.md) | Bounded native scalar, nested and repeated wire codec; independently verified, no HTTP/2 or gRPC serving. |
+| [UUID values](packages/fang-uuid/README.md) | Optional native fixed-octet value and exact ASCII codec with explicit legacy spelling profile; production codec proofs and independent fixtures [verified](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260614/job/159160142115), no generation or database integration. |
 | [Fang protoc](tools/fang-protoc/README.md) | Optional native developer tool generating bounded proto3 codecs and RPC metadata; no generator or gRPC transport in runtime. |
 | [gRPC wire helpers](packages/fang-grpc/README.md) | Independent bounded unary framing, status, timeout and metadata helpers; no listener dependency. |
 | [Unary gRPC server pilot](packages/fang-grpc/server/README.md) | Separate experimental cleartext HTTP/2 unary router, bounded messages, metadata, status trailers and cooperative callback deadlines. [Independent raw-wire, curl and pinned official grpcio client checks](https://github.com/hvckfy/Rattle-Fang/actions/runs/51304117850/job/158486354472) passed for the unary subset; streaming, TLS and hard wire deadlines are not claimed. |
 | [Profiler](tools/fang-prof/README.md) | Independent Linux process measurements, application-stage counters and an isolated bounded HTTP/1 timeline. |
+| [SQL query builder](packages/fang-sql/README.md) | Bounded parameterized CRUD, optional PostgreSQL session adapter; no dependency in Fang core. |
+| [PostgreSQL migration tool](tools/fang-migrate/README.md) | Explicit snapshot plan or locked, transactional apply of bounded additive DDL. No application startup migration or arbitrary SQL. |
+| [SQLx PostgreSQL migration profile](packages/fang-sqlx-profile/README.md) | Bounded SQLx advisory lock ID, digest/manifest/span admission and exact clean ledger-prefix metadata checks; caller-supplied digest provider, no database execution or startup apply. |
 
 ## Performance
 

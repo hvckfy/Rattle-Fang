@@ -63,7 +63,38 @@ The staged internal [HTTP/2 field mapping](../src/http2_fields.rt) validates dec
 
 The staged private [HTTP/2 session engine](../src/http2_session.rt) composes the frame codec, HPACK decoder, stream accounting and message mapping. A bounded global reservation and scheduler slot/generation identity travel with each complete request through the application work/completion handoff; stale or foreign completions cannot publish. The owner retains the socket-independent frame cursor and restores receive credit only after a fully written WINDOW_UPDATE. The stateless outbound HPACK encoder selects table size zero at each response block start, including after a peer table-limit reduction. Early fixed responses count as processed before selection for GOAWAY, and empty DATA consumes the bounded control-work allowance. The engine includes actual buffered Router dispatch on a worker-facing API, reset and GOAWAY accounting, and independently progressing response windows. The engine itself does not own I/O; the separate listener below composes it with a worker mailbox and readiness owner. Independent wire and curl pilot checks passed; broader conformance remains a gate.
 
-The pending [listener identity slice #346](https://github.com/hvckfy/Rattle-Fang/issues/346) adds [scalar contracts](GUARANTEES.md#http2-listener-identity-arithmetic-346-implemented-verification-pending) to the live owner for its existing nonwrapping generations, contiguous peer token encoding and stale-generation guard. The HTTP/2 readiness path uses raw `wait_for` reports, unlike the HTTP/1 lasting/ended interpretation in `wait` and `look`; the full existing 58-bit generation field remains usable, with generation zero and the last generation reserved. Native witnesses include the actual one-shot add/report/rearm boundary at bits 29 and 30. Exact hosted results remain pending; this is not a full mailbox, deadline or OS ownership theorem.
+The [listener identity slice #346](https://github.com/hvckfy/Rattle-Fang/issues/346) adds [scalar contracts](GUARANTEES.md#http2-listener-identity-arithmetic-346-candidate-verification) to the live owner for its existing nonwrapping generations, contiguous peer token encoding and stale-generation guard. The HTTP/2 readiness path uses raw `wait_for` reports, unlike the HTTP/1 lasting/ended interpretation in `wait` and `look`; the full existing 58-bit generation field remains usable, with generation zero and the last generation reserved. Native witnesses include the actual one-shot add/report/rearm boundary at bits 29 and 30. [Hosted native proof and protocol job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51512801247/job/159197997025) passed at exact `40e0bac9365a13ad8e7e2f8e3be062f88fc96dc0`; each of eight planted defects failed its named production clause and the restored source passed. This is not a full mailbox, deadline or OS ownership theorem.
+
+### Listener identity candidate performance
+
+[Full paired ordinary HTTP latency run, attempt 2](https://github.com/hvckfy/Rattle-Fang/actions/runs/51512801474/attempts/2) compared exact candidate `40e0bac9365a13ad8e7e2f8e3be062f88fc96dc0` against `9ccd6440bf47187c1e733286545f7b7471f575f1` with Gin and Axum as additional arms on the same hosted Ubuntu 24.04, Intel Xeon 6975P-C runner (four shared logical CPUs, Bazel 9.3.1, Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`, optimization O3). [Raw artifact 17738743614](https://github.com/hvckfy/Rattle-Fang/actions/runs/51512801474/artifacts/17738743614) has ZIP SHA-256 `d737543217ef81b3e438139b592ed637e3b2f840a9f406b604dbb4047aad4157`. All 384 samples passed: 25,165,824 measured requests, 688,128 warmup requests and 384 readiness probes; no request error or unattempted request. Each of sixteen workload cells has six paired repetitions per arm, 65,536 measured requests per sample. Keep-alive batches are limited to sixteen requests per connection; neither the ordinary load code nor the HTTP/1 handler was changed by this identity slice.
+
+The table reports the median of per-repetition candidate/base percentage changes, not the percentage change between separate arm medians. Negative latency, CPU and RSS changes are favorable; positive throughput is favorable.
+
+| Payload | Mode | Clients | Requests/s % | P50 % | P99 % | Server CPU/request % | Peak RSS % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| plaintext | keep-alive | 16 | -0.319 | +1.820 | -0.698 | -1.087 | 0.000 |
+| plaintext | keep-alive | 64 | -0.991 | -0.437 | +4.322 | 0.000 | 0.000 |
+| plaintext | keep-alive | 256 | -1.929 | +3.506 | -2.399 | +2.381 | 0.000 |
+| plaintext | keep-alive | 1024 | -0.134 | +0.669 | -2.613 | -1.190 | 0.000 |
+| plaintext | new TCP | 16 | -0.590 | +0.235 | +1.261 | +0.881 | 0.000 |
+| plaintext | new TCP | 64 | -0.248 | +0.082 | +1.615 | +0.481 | 0.000 |
+| plaintext | new TCP | 256 | +0.105 | +0.101 | -1.483 | 0.000 | -0.102 |
+| plaintext | new TCP | 1024 | -0.821 | -1.081 | +6.443 | +1.031 | +0.051 |
+| JSON | keep-alive | 16 | -0.838 | +0.446 | -1.086 | +2.222 | 0.000 |
+| JSON | keep-alive | 64 | -0.411 | +0.711 | +3.050 | +1.136 | +0.051 |
+| JSON | keep-alive | 256 | -2.104 | -2.657 | +3.329 | 0.000 | 0.000 |
+| JSON | keep-alive | 1024 | -0.241 | +1.266 | -3.498 | 0.000 | 0.000 |
+| JSON | new TCP | 16 | -0.080 | +0.322 | -0.356 | -0.439 | -0.102 |
+| JSON | new TCP | 64 | +0.132 | +0.400 | -1.289 | 0.000 | -0.153 |
+| JSON | new TCP | 256 | +0.326 | -0.039 | -2.168 | 0.000 | -0.051 |
+| JSON | new TCP | 1024 | +0.617 | +0.692 | -2.323 | 0.000 | 0.000 |
+
+Throughput changes range from -2.104% to +0.617%; P50 from -2.657% to +3.506%; CPU/request from -1.190% to +2.381%; peak RSS from -0.153% to +0.051%. P99 ranges from -3.498% to +6.443%. The largest median increase is plaintext new TCP at 1,024 clients: 42.866 ms versus 44.786 ms as separate base/candidate medians, with paired effects +9.310%, +25.206%, +3.577%, -16.553%, +3.211% and +23.284%. Five of six repetitions have higher P99; five candidate responses in this cell exceeded or equaled 100 ms (393,216 measured requests across six candidate repetitions), versus none in the base arm. Its RPS -0.821%, CPU/request +1.031%, RSS +0.051%, and P50 -1.081% are substantially smaller changes. Plaintext keep-alive at 64 has a +4.322% paired median P99 increase in five of six repetitions. The JSON keep-alive 1,024-client P99 changes by -3.498%; the separate #462 candidate's result is a different implementation and revision pair, not evidence for this change.
+
+This one-host historical sample does not establish that performance is unchanged or that the identity change caused the high-load tail signal. The new helper is in the HTTP/2 path while this is ordinary HTTP/1 traffic; binary layout and scheduler/peer timing remain unisolated. Neither overall success nor a favorable median proves zero regression. A fresh full paired matrix on the exact synchronized candidate/current base is required before merge; reassess the 1,024-client plaintext new-TCP tail signal explicitly, together with the other cells. A green run alone is insufficient. Do not compare this result directly to separate #462 or #476 runs.
+
+The [isolated H2 profiler](https://github.com/hvckfy/Rattle-Fang/actions/runs/51512801434) used the same candidate revision ordinary versus instrumented, not the previous source revision; it validated 768 connections and batches, 6,144 completed multiplexed streams, and targeted queue cancellation including four terminal stream waits without a matching worker/handler/completion. It does not isolate a production effect of the identity change or exercise the maximum generation. Source archive [package and independent reproduction](https://github.com/hvckfy/Rattle-Fang/actions/runs/51512801509) for the named candidate passed byte comparison, extracted documentation and archived runtime/consumer. It was not a published release.
 
 ## Error, deadline and draining rules
 

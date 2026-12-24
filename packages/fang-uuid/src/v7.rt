@@ -1,0 +1,76 @@
+#![dialect(Rattle)]
+
+// Pure UUIDv7 field layout, in network order. The checked constructor is used
+// by the public Uuid wrapper; there is no clock, randomness or FFI here.
+#[total]
+fn split_byte(value: u64) -> (u64, u8)
+    ensures quotient { result.0 ≡ value / 256 }
+    ensures low { result.1 ≡ value % 256 }
+    ensures recombine { result.0 * 256 + result.1 ≡ value }
+{
+    (value / 256, (value % 256) as u8)
+}
+
+#[total]
+fn layout_fields(unix_ms: u64, rand_a: u16, rand_b: u64) -> [u8; 16]
+    requires { unix_ms < 281474976710656 × rand_a < 4096 × rand_b < 4611686018427387904 }
+    ensures layout { result ≡ specs.v7_octets unix_ms rand_a rand_b }
+    ensures version { specs.version_of result ≡ 7 }
+    ensures variant { specs.variant_of result ≡ 1 }
+    ensures timestamp_inverse { specs.v7_timestamp result ≡ unix_ms }
+    ensures random_a_inverse { specs.v7_random_a result ≡ rand_a }
+    ensures random_b_inverse { specs.v7_random_b result ≡ rand_b }
+{
+    let (time_1, time_f) = split_byte(unix_ms);
+    let (time_2, time_e) = split_byte(time_1);
+    let (time_3, time_d) = split_byte(time_2);
+    let (time_4, time_c) = split_byte(time_3);
+    let (time_5, time_b) = split_byte(time_4);
+    prove! { time_5 < 256 };
+    let time_a = time_5 as u8;
+
+    let (random_a_high, random_a_low) = split_byte(rand_a as u64);
+    prove! { random_a_high < 16 };
+    let version_byte = 112 + random_a_high as u8;
+
+    let (random_1, random_b_h) = split_byte(rand_b);
+    let (random_2, random_b_g) = split_byte(random_1);
+    let (random_3, random_b_f) = split_byte(random_2);
+    let (random_4, random_b_e) = split_byte(random_3);
+    let (random_5, random_b_d) = split_byte(random_4);
+    let (random_6, random_b_c) = split_byte(random_5);
+    let (random_7, random_b_b) = split_byte(random_6);
+    prove! { random_7 < 64 };
+    let variant_byte = 128 + random_7 as u8;
+
+    [time_a, time_b, time_c, time_d, time_e, time_f, version_byte, random_a_low,
+        variant_byte, random_b_b, random_b_c, random_b_d, random_b_e, random_b_f,
+        random_b_g, random_b_h]
+}
+
+#[total]
+pub(crate) fn layout(unix_ms: u64, rand_a: u16, rand_b: u64) -> Option<[u8; 16]>
+    ensures exact { result ≡ specs.v7_layout unix_ms rand_a rand_b }
+    ensures timestamp_inverse { elim result [ None ↦ Unit | Some bytes ↦ specs.v7_timestamp bytes ≡ unix_ms ] }
+    ensures random_a_inverse { elim result [ None ↦ Unit | Some bytes ↦ specs.v7_random_a bytes ≡ rand_a ] }
+    ensures random_b_inverse { elim result [ None ↦ Unit | Some bytes ↦ specs.v7_random_b bytes ≡ rand_b ] }
+    ensures header { elim result [ None ↦ Unit | Some bytes ↦ (specs.version_of bytes ≡ 7) × (specs.variant_of bytes ≡ 1) ] }
+{
+    if unix_ms >= 281_474_976_710_656 || rand_a >= 4096 || rand_b >= 4_611_686_018_427_387_904 {
+        return None;
+    }
+    Some(layout_fields(unix_ms, rand_a, rand_b))
+}
+
+#[total]
+pub(crate) fn timestamp(bytes: [u8; 16]) -> Option<u64>
+    ensures exact { result ≡ specs.v7_timestamp_checked bytes }
+    ensures bounded { elim result [ None ↦ Unit | Some unix_ms ↦ unix_ms < 281474976710656 ] }
+{
+    let [time_a, time_b, time_c, time_d, time_e, time_f, version_byte, _, variant_byte, ..] = bytes;
+    if version_byte / 16 != 7 || variant_byte / 64 != 2 { return None; }
+    let unix_ms = (((((time_a as u64) * 256 + time_b as u64) * 256
+        + time_c as u64) * 256 + time_d as u64) * 256
+        + time_e as u64) * 256 + time_f as u64;
+    Some(unix_ms)
+}
