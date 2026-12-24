@@ -38,8 +38,8 @@ def schedule(places):
                 options = dict(variant=f"{placement}-{client}-{label}", placement=placement,
                                cpus=cpus, requests=REQUESTS, batch=16, requested_backlog=4096,
                                fang_only=True, trace=trace, stagger_ms=0, extended_tail=True)
-                if mode:
-                    options["open_phase"] = mode
+                # None selects the original client, with the same result checks.
+                options["open_phase"] = mode
                 cells.append((options, ("base", "control" if same else "candidate")))
     for index in range(REPETITIONS):
         for options, order in cells[index:] + cells[:index]:
@@ -87,15 +87,16 @@ def summary(report):
              "", "Median paired percent change. Brackets show the range. Positive latency means slower.",
              "Each A/A pair compares two instances of the base image. Traced A/B cells are separate.",
              "A dash indicates an incomplete cell or an unavailable metric.", "",
-             "| Cell | Pairs | Req/s | P50 | P95 | P99 | Higher P99 | First P99 | Reconnect P99 | CPU/req | RSS |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+             "| Cell | Pairs | Req/s from release | Req/s including setup | P50 | P95 | P99 | Higher P99 | "
+             "First P99 | Reconnect P99 | CPU/req | RSS |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     cells = {}
     for item in report["pairs"]:
         cells.setdefault(item["variant"], []).append(item["change_percent"])
     for name, pairs in cells.items():
         complete = [p for p in pairs if p is not None]
         fields = []
-        for metric in ("requests_per_second", "p50_ms", "p95_ms", "p99_ms", "initial_p99_ms",
+        for metric in ("requests_per_second", "including_setup_rps", "p50_ms", "p95_ms", "p99_ms", "initial_p99_ms",
                        "reconnect_p99_ms", "server_cpu_us_per_request", "server_peak_rss_mib"):
             values = [p[metric] for p in complete if p[metric] is not None]
             full = len(values) == REPETITIONS
@@ -103,7 +104,8 @@ def summary(report):
             if metric == "p99_ms":
                 fields.append(f"{sum(v > 0 for v in values)}/{REPETITIONS}" if full else "—")
         lines.append(f"| {name} | {len(complete)}/{REPETITIONS} | " + " | ".join(fields) + " |")
-    lines.extend(["", "See pairs.json for every process, phase and pair, including counts strictly above",
+    lines.extend(["", "Setup covers preopening only. See observations.setup_ns in pairs.json for each duration.",
+                  "The file records every process, phase and pair, including counts strictly above",
                   "each base process’s overall P99 and the corresponding phase denominators."])
     return "\n".join(lines) + "\n"
 

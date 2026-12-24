@@ -201,11 +201,28 @@ class TestHarness(unittest.TestCase):
             self.assertEqual(self.exercise(MODES[0], dict(raw, **change))["status"], "failed")
 
     def test_malformed_latency_keeps_logs_and_shutdown(self):
-        raw = sample(MODES[0])
-        raw["latency_ns"][-1] = None
-        row = self.exercise(MODES[0], raw)
-        self.assertEqual(row["status"], "failed")
-        self.assertIn("latency", row["reason"])
+        for mode in (MODES[0], None):
+            raw = sample(MODES[0])
+            if mode is None:
+                raw = {k: raw[k] for k in ("connections", "latency_ns", "elapsed_ns", "errors")}
+            raw["latency_ns"][-1] = None
+            row = self.exercise(mode, raw)
+            self.assertEqual(row["status"], "failed")
+            self.assertIn("latency", row["reason"])
+
+    def test_summary_keeps_both_clocks(self):
+        rows = {}
+        groups = {}
+        for arm, setup, duration in (("base", 100, 9000), ("candidate", 2000, 8000)):
+            raw = dict(sample(MODES[2]), setup_ns=setup, elapsed_ns=duration)
+            row = self.exercise(MODES[2], raw)
+            row["framework"] = arm
+            rows[arm] = row
+            groups[arm] = compare.inspect(row, raw)
+        pair = compare.pair(rows, groups, ("base", "candidate"))
+        text = compare.summary(dict(samples=[], status="passed", pairs=[pair] * 6))
+        self.assertIn("| Req/s from release | Req/s including setup |", text)
+        self.assertIn("| +12.50 [+12.50, +12.50] | -9.00 [-9.00, -9.00] |", text)
 
 
 class TestControls(unittest.TestCase):

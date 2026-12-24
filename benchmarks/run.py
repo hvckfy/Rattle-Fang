@@ -495,6 +495,26 @@ def rate_metrics(raw, offered, client_cpus):
                 connects=sum(connect > 0 for connect in raw["dial_ns"]), slowest_percent_share=tail, client_limits=limits)
 
 
+def check_open_phase_result(raw, mode):
+    """Reject malformed output before sorting so the sample retains its logs and shutdown."""
+    if not isinstance(raw, dict):
+        raise ValueError("invalid connection phase output")
+    counts = ("connections", "elapsed_ns")
+    if mode:
+        counts += ("preopen_errors", "dial_attempts")
+    for field in counts:
+        if type(raw.get(field)) is not int or not 0 <= raw[field] < 2**63:
+            raise ValueError(f"missing or invalid {field} from the connection phase client")
+    if not isinstance(raw.get("errors"), list) or not isinstance(raw.get("latency_ns"), list):
+        raise ValueError("missing connection phase results")
+    if any(type(t) is not int or not 0 < t <= raw["elapsed_ns"] for t in raw["latency_ns"]):
+        raise ValueError("invalid connection phase latency")
+    if mode:
+        closes = raw.get("close_errors", 0)
+        if type(closes) is not int or closes < 0 or raw["preopen_errors"] + closes > len(raw["errors"]):
+            raise ValueError("invalid connection phase errors")
+
+
 def request_phase(client, port, workload, clients, per_client, batch, logs, phase, env, pid=None, diagnostic=None,
                   listener=None, cpus=None):
     stdout = logs / f"{phase}.json"
@@ -506,7 +526,7 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         command.extend(["-stagger", f"{diagnostic['stagger_ms']}ms"])
         if "rate" in diagnostic:
             command.extend(["-rate", str(diagnostic["rate"])])
-        if "open_phase" in diagnostic:
+        if diagnostic.get("open_phase"):
             options = diagnostic["open_phase"]
             command.extend(["-open", options["open"], "-reconnect", options["reconnect"]])
         tcp_before = tcp_snapshot()
@@ -531,19 +551,7 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         tcp_after = listener["tcp_after"] if listener is not None else tcp_snapshot()
     raw = json.loads(stdout.read_text())
     if diagnostic and "open_phase" in diagnostic:
-        if not isinstance(raw, dict):
-            raise ValueError("invalid connection phase output")
-        for field in ("preopen_errors", "dial_attempts", "connections", "elapsed_ns"):
-            if type(raw.get(field)) is not int or raw[field] < 0:
-                raise ValueError(f"missing or invalid {field} from the connection phase client")
-        if type(raw.get("close_errors", 0)) is not int or raw.get("close_errors", 0) < 0:
-            raise ValueError("invalid close_errors from the connection phase client")
-        if not isinstance(raw.get("errors"), list) or not isinstance(raw.get("latency_ns"), list):
-            raise ValueError("missing connection phase results")
-        if any(type(t) is not int or t <= 0 for t in raw["latency_ns"]):
-            raise ValueError("invalid connection phase latency")
-        if raw["preopen_errors"] + raw.get("close_errors", 0) > len(raw["errors"]):
-            raise ValueError("missing connection phase errors")
+        check_open_phase_result(raw, diagnostic["open_phase"])
     times = sorted(raw["latency_ns"])
     expected = clients * per_client
     rated = bool(diagnostic and "rate" in diagnostic)
@@ -580,7 +588,7 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
                if diagnostic and diagnostic.get("extended_tail") else {}),
         } if correct else None,
     }
-    if diagnostic and "open_phase" in diagnostic:
+    if diagnostic and diagnostic.get("open_phase"):
         # Failed preopens and closes are errors outside request attempts.
         result["unattempted"] += raw["preopen_errors"] + raw.get("close_errors", 0)
         result["dial_attempts"] = raw["dial_attempts"]
@@ -685,7 +693,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     report["fang_only_listener"] = listener_context(server.pid, port, calibration)
                     verify_backlog(report["fang_only_listener"], diagnostic["requested_backlog"])
                 client = binaries["client"]
-                if diagnostic and "open_phase" in diagnostic:
+                if diagnostic and diagnostic.get("open_phase"):
                     client = binaries["phase_client"]
                     if diagnostic["open_phase"]["reconnect"] == "shifted":
                         report["max_requests_per_connection"] = 24
