@@ -1,3 +1,4 @@
+pub mod Budget
 pub mod Framing
 
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
@@ -6,6 +7,7 @@ from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use ltb
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
+pub use Rattle.fang.specs.Budget as budget
 pub use Rattle.fang.specs.Framing as framing
 
 abbrev pub all_digits : List ℕ → Bool

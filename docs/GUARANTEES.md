@@ -61,6 +61,45 @@ The state type holds one length or one coding list, so no value of it holds both
 
 The theorems concern the specification functions, which the contracts tie to the production helpers. They do not cover the callers: that `Fields::accept` and `Head::push`, which are in the Rust dialect, apply the helpers once to each field line, in order and under one policy, and act on the result is tested, not proved. Field-line syntax, whitespace trimming, line endings, head limits and body reading are outside these contracts. The protocol test `every_head_of_up_to_three_fields_follows_the_framing_rules` therefore sends every sequence of up to three field lines, drawn from 13 valid and invalid lines, through `Head::push` byte by byte, as routed and unrouted heads, with and without upgrades, as HTTP/1.0 and HTTP/1.1, and with GET, POST and HEAD. It compares each result with the rules stated as counts over the whole head. Three further tests cover letter case and near-miss field names, the line at which each refusal is answered, and the order, spelling and trimming of the admitted fields. These are finite tests. Verification requires the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate these contracts.
 
+### Shared body budget
+
+A concurrent server with `request_body_budget` gives all its connections one [`BodyBudget`](../src/body_budget.rt). Every change to the bytes that are left and to the bytes that one `Reservation` holds is made by a helper of [`body_budget::ledger`](../src/body_budget/ledger.rt), called while the budget's lock is held. Each helper has an exact contract, for every input and without a precondition:
+
+| Helper | Contract |
+| --- | --- |
+| `hold` | A reservation that holds at least the bytes it asks for changes nothing and succeeds. Otherwise it gets the difference exactly when that much is left: what is left falls by the difference and the reservation holds what it asked for. A refusal changes neither number. These are the functions `admits`, `left_after` and `held_after` in [specs/Budget.antt](../specs/Budget.antt). |
+| `raise` | Without a budget, the reservation holds the larger of what it held and what it asks for. |
+| `step` | A growing reservation asks for `min(limit, max(1024, 2 * held))` in unbounded numbers, for every `held` and `limit` of the word size. |
+| `release` | What is left becomes `min(left + held, capacity)` and the reservation holds nothing. |
+
+No helper can overflow: `hold` subtracts only what it has compared, and `step` and `release` compute in 128 bits.
+
+[proofs/Budget.antt](../proofs/Budget.antt) proves the following about the same specification functions, for every capacity and every finite history of events in any order: a reservation opens, a reservation asks to hold some number of bytes, a reservation grows for a body with some limit, a reservation is dropped. Reservations are numbered in the order they open, and there may be any number of them.
+
+| Theorem | Statement |
+| --- | --- |
+| `budget_conserves` | After the history, the bytes that are left and the bytes that all reservations hold together are the capacity. `history_conserves` states the same from any state where they are. |
+| `nothing_exceeds_the_capacity` | No more than the capacity is ever left, and no reservation ever holds more. |
+| `release_returns_all` | In such a state a release returns exactly what the reservation held: the cap in `release` never cuts it. |
+| `all_is_left_when_nothing_is_held` | When no reservation holds anything, the whole capacity is left. |
+| `refusal_changes_nothing` | A refused request leaves what is left and every reservation as they were. |
+| `step_is_within_the_limit` | A growing reservation never asks for more than the limit of its body. |
+
+**What the bytes are.** The numbers are logical charges: the declared length of a fixed-length body, the doubling steps of a chunked body, and 131,072 bytes for each HTTP/2 request stream. They are not allocator or RSS measurements. A body vector may have more capacity than its charge, and request heads, chunk lines, responses, streaming routes, WebSocket messages and HTTP/2 frame and header buffers are not charged.
+
+**What is tested, not proved.** `BodyBudget::take`, `Reservation::hold`, `Reservation::grow` and `Drop` are in the Rust dialect: each locks and calls one helper. That they perform exactly the events of the model is tested: `every_short_history_keeps_the_ledger` runs all 331,776 histories of four events on three reservations against a plain ledger and compares what is left and what each reservation holds after every event, and `threads_never_hold_more_than_the_budget_together` runs four threads on one budget. That the lock excludes other threads, that a poisoned lock stops the server, that `Drop` runs exactly once for each reservation and that a moved reservation is one reservation are properties of Rattle's standard library and language, trusted here.
+
+**Order of reservation and allocation.** The budget is asked at these points:
+
+| Path | Order today | Refusal | Which refusal wins |
+| --- | --- | --- | --- |
+| HTTP/1 fixed length | The limit is checked, the body is sized to the smaller of its declared length and 65,536 bytes, then the whole declared length is reserved. A refused request has therefore sized up to 65,536 bytes outside the budget, until it is answered. | 503 in HTTP/1.0 form, then close | A rejected or unsupported head (400, 501), then the limit (413), then the budget (503). Test: `a_declared_body_meets_its_limit_before_the_budget`. |
+| HTTP/1 chunked | Before each byte of the body, framing included, the reservation must cover one more payload byte than the body holds; it grows by `step`. Nothing is stored before. | the same 503 | At one byte the budget is asked first, so 503 wins over a 413 or a 400 that the same byte would give. An earlier malformed byte gives 400. |
+| HTTP/2 | 131,072 bytes are reserved when a request's HEADERS frame arrives, before its header block is decoded. | `REFUSED_STREAM` | The budget is asked before the request is looked at. |
+| No budget | The default configuration, serial serving, the buffered transport and `testing::exchange` pass no budget: every reservation succeeds and nothing is shared. | none | |
+
+A chunked body of exactly 1,024, 2,048, … bytes below its limit ends with a reservation twice its size, because room for one more byte is asked before the framing that ends it. An empty chunked body holds the first 1,024 bytes.
+
 ## Root crate: tested behavior and remaining guarantees
 
 The root [Bazel targets](../BUILD.bazel), [loopback test](../tests/exchange.rt) and [consumer targets](../tests/consumer/BUILD.bazel) execute the supported subset under the pinned compiler; see the exact exchange and consumer jobs above and the independent transport checks below.
@@ -68,7 +107,7 @@ The root [Bazel targets](../BUILD.bazel), [loopback test](../tests/exchange.rt) 
 | Area | Evidence and tested scope | Stronger property not claimed |
 | --- | --- | --- |
 | HTTP/1 parsing and exchange | [protocol](../src/protocol.rt), [lib](../src/lib.rt), [loopback](../tests/exchange.rt): bounded request line/fields, Host, fixed and chunked framing, malformed/oversize input, splits, suffix reuse, read/write deadlines and pipelining. Narrow contracts and the framing selection theorems above only. | Full grammar equivalence, all-input framing/suffix theorem, protocol conformance or peer progress. |
-| Request metadata, body reading and budgeting | [protocol](../src/protocol.rt), [body reader](../src/body_reader.rt), [body budget](../src/body_budget.rt), [form](../tests/consumer/form_example.rt), [multipart](../tests/consumer/upload_example.rt): checked subsets, limits, typed field failures, reservations and streaming lifetime. | Global memory/RSS bound, aggregate reservation conservation theorem, filesystem upload confinement or application validation. |
+| Request metadata, body reading and budgeting | [protocol](../src/protocol.rt), [body reader](../src/body_reader.rt), [body budget](../src/body_budget.rt), [form](../tests/consumer/form_example.rt), [multipart](../tests/consumer/upload_example.rt): checked subsets, limits, typed field failures, reservations and streaming lifetime. | Global memory/RSS bound, allocation outside the [logical charges](#shared-body-budget), filesystem upload confinement or application validation. |
 | Routing, composition and application context | [routing](../src/routing.rt), [App](../src/app.rt), [context](../src/context.rt), [routing consumer](../tests/consumer/routing.rt), [context probe](../tests/consumer/context_probe.rt): precedence, captures, groups, pre/post order, early/error paths and request-local values. Mounted `Routes` modules: [composition consumer](../tests/consumer/compose_example.rt) and [serving composition consumer](../tests/consumer/compose_serving.rt) cover a finite grid of methods, paths, prefixes and layers that compares mounted and flat registration byte for byte, atomic rejection of a conflicting or invalid mount, layer order and nesting, the module error policy for callback failures on its matched routes (including application and mount layers), and mounted WebSocket and body-reader routes on fixed and adaptive servers. | Universally unique best route, exact callback-trace theorem, a general mounted/flat equivalence theorem beyond the tested grid, authorization completeness or business-logic correctness. |
 | Response serialization and helpers | [protocol](../src/protocol.rt), [status consumer](../tests/consumer/status_example.rt), [HTML](../src/html.rt), [MIME](../src/mime.rt): fixed safe errors, bodyless/HEAD, header grammar, local redirects, content types, attachment names and text escaping. | All possible response/framing/redirect correctness or complete XSS protection. HTML text escaping is not a template/sanitization policy for all contexts. |
 | JSON and typed text | [json](../src/json.rt), [records](../src/json_record.rt), [tree](../src/json_tree.rt), [text input](../src/text_input.rt): bounded subset, UTF-8/escape/number grammar, depth, lookup, typed conversion, writer bounds and failure cases. Unit tests are in the linked modules. | Complete JSON equivalence, quote/decode round trip theorem, numeric conversion/formatting correctness beyond checked library contracts. |
