@@ -327,7 +327,10 @@ class TestControls(unittest.TestCase):
             self.assertEqual(len(saved["samples"]), 2)
             self.assertIn("missing data", saved["samples"][1]["reason"])
             self.assertIsNone(saved["pairs"][0]["change_percent"])
-            self.assertIn("0/6", (Path(tmp) / "summary.md").read_text())
+            summary = (Path(tmp) / "summary.md").read_text()
+            self.assertIn("2 sample records", summary)
+            self.assertNotIn("fresh processes", summary)
+            self.assertIn("0/6", summary)
             with patch.object(compare, "schedule", return_value=[visit, visit]), self.assertRaises(ValueError):
                 compare.measure(report, {}, {}, Path(tmp), fail)
 

@@ -83,7 +83,7 @@ def pair(rows, groups, order):
 
 def summary(report):
     lines = ["# JSON keep-alive at 1,024 clients", "",
-             f"**{report['status']}** · {len(report['samples'])} fresh processes · shared or split 2+2 logical vCPUs",
+             f"**{report['status']}** · {len(report['samples'])} sample records · shared or split 2+2 logical vCPUs",
              "", "Median paired percent change. Brackets show the range. Positive latency means slower.",
              "Each A/A pair compares two instances of the base image. Traced A/B cells are separate.",
              "A dash indicates an incomplete cell or an unavailable metric.", "",
@@ -105,8 +105,8 @@ def summary(report):
                 fields.append(f"{sum(v > 0 for v in values)}/{REPETITIONS}" if full else "—")
         lines.append(f"| {name} | {len(complete)}/{REPETITIONS} | " + " | ".join(fields) + " |")
     lines.extend(["", "Setup covers preopening only. See observations.setup_ns in pairs.json for each duration.",
-                  "The file records every process, phase and pair, including counts strictly above",
-                  "each base process’s overall P99 and the corresponding phase denominators."])
+                  "Sample records include failures before launch. For complete pairs, the file reports counts",
+                  "strictly above the base process’s overall P99 and the corresponding phase denominators."])
     return "\n".join(lines) + "\n"
 
 
