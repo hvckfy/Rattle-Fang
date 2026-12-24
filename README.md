@@ -43,6 +43,7 @@ The independent experimental modules below are available from the default-branch
 | [gRPC wire helpers](packages/fang-grpc/README.md) | Independent bounded unary framing, status, timeout and metadata helpers; no listener dependency. |
 | [Unary gRPC server pilot](packages/fang-grpc/server/README.md) | Separate experimental cleartext HTTP/2 unary router, bounded messages, metadata, status trailers and cooperative callback deadlines. [Independent raw-wire, curl and pinned official grpcio client checks](https://github.com/hvckfy/Rattle-Fang/actions/runs/51304117850/job/158486354472) passed for the unary subset; streaming, TLS and hard wire deadlines are not claimed. |
 | [Profiler](tools/fang-prof/README.md) | Independent Linux process measurements, application-stage counters and an isolated bounded HTTP/1 timeline. |
+| [SQL query builder](packages/fang-sql/README.md) | Bounded parameterized CRUD, optional PostgreSQL session adapter; no dependency in Fang core. |
 | [PostgreSQL migration tool](tools/fang-migrate/README.md) | Explicit snapshot plan or locked, transactional apply of bounded additive DDL. No application startup migration or arbitrary SQL. |
 
 ## Performance
