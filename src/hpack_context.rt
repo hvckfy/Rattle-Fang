@@ -401,8 +401,10 @@ impl Decoder {
 
     #[total]
     fn poison(&mut self)
-        ensures { (self.new.poisoned ≡ true) × (self.new.block ≡ [])
-            × (self.new.table.entries ≡ []) × (self.new.table.bytes ≡ 0) }
+        ensures {
+            (self.new.poisoned ≡ true) × (self.new.block ≡ [])
+            × (self.new.table.entries ≡ []) × (self.new.table.bytes ≡ 0)
+        }
     {
         poison(&mut self.table, &mut self.block, &mut self.poisoned);
     }

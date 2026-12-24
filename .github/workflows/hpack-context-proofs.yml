@@ -10,7 +10,6 @@ on:
       - '.bazelversion'
       - 'MODULE.bazel'
       - 'BUILD.bazel'
-      - 'tests/check_json_bounds_proofs.py'
       - 'tests/check_hpack_context_proofs.py'
       - '.github/workflows/hpack-context-proofs.yml'
 
@@ -83,10 +82,11 @@ jobs:
           bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false --output=jsonproto \
             --include_commandline=true --include_artifacts=true --include_param_files=true \
-            'mnemonic("RattleVerdict", outputs(".*/protocol_test_harness[.]verdict", inputs(".*/fang[.]tests[.]linked-theorem", deps(//:protocol_test))))' > "$RUNNER_TEMP/hpack-verdict.json"
-          python3 -I tests/check_json_bounds_proofs.py --verdict-action "$RUNNER_TEMP/hpack-verdict.json"
-          if test -e bazel-bin/protocol_test_harness.verdict.axioms; then
+            'mnemonic("RattleVerdict|RattleTheorem", outputs(".*/(protocol_test_harness[.]verdict|protocol_test_harness[.]theorem|fang[.]tests[.]linked-theorem)$", deps(//:protocol_test)))' > "$RUNNER_TEMP/hpack-verdict.json"
+          python3 -I tests/check_hpack_context_proofs.py --verdict-action "$RUNNER_TEMP/hpack-verdict.json"
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms || test -L bazel-bin/protocol_test_harness.verdict.axioms; then
             test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -L bazel-bin/protocol_test_harness.verdict.axioms
             test ! -s bazel-bin/protocol_test_harness.verdict.axioms
           fi
       - name: Reject planted production semantic defects
