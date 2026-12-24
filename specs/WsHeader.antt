@@ -1,0 +1,27 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- The cursor contract guarantees both indices are in range on success.
+abbrev pub header_write : List ℕ → ℕ → List ℕ → ℕ → List ℕ
+header_write buffer count input used = set buffer count (get_or input used 0)
+
+-- A parser stops requesting bytes at either a complete header or an error.
+-- The second component retains the entire unread suffix in either case.
+abbrev pub HeaderPart : Type 0
+HeaderPart = List ℕ × List ℕ
+
+abbrev pub header_done : (List ℕ → Bool) → List ℕ → Bool
+header_done stop prefix = leb 14 (length prefix) || stop prefix
+
+abbrev pub header_scan : (List ℕ → Bool) → (prefix input : List ℕ) → HeaderPart
+header_scan _ prefix [] = (prefix, [])
+header_scan stop prefix (byte ∷ rest) =
+    cond (header_done stop prefix) (prefix, byte ∷ rest)
+        (header_scan stop (prefix ++ [ byte ]) rest)
+
+abbrev pub header_resume : (List ℕ → Bool) → HeaderPart → List ℕ → HeaderPart
+header_resume stop (prefix, []) back = header_scan stop prefix back
+header_resume _ (prefix, byte ∷ rest) back = (prefix, byte ∷ (rest ++ back))

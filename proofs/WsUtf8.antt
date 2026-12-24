@@ -1,0 +1,104 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from Rattle.core.specs.Text.Str use highest_after, is_utf8, lowest_after, passes
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.fang.specs.WsUtf8 use utf8_allowed, utf8_complete, utf8_next, utf8_scan, utf8_start, utf8_step
+from Rattle.fang.types use ws_utf8-Utf8State
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, length, refl, true, ℕ, ◌&&◌, ◌++◌, ◌∷◌, ◌↔◌, ◌≡◌, ◌≤◌
+from std.Bool use false≢true
+from std.List use append-nil, flatten, foldl
+from std.Path use ap, sym, ◌∙◌
+
+-- This includes splits inside scalars and either side of the first error.
+pub utf8_split : (state : Option ws_utf8-Utf8State) (front back : List ℕ)
+    → utf8_scan state (front ++ back) ≡ utf8_scan (utf8_scan state front) back
+utf8_split _ [] _ = refl
+utf8_split state (byte ∷ rest) back = utf8_split (utf8_step state byte) rest back
+
+pub utf8_chunks : (state : Option ws_utf8-Utf8State) (chunks : List (List ℕ))
+    → utf8_scan state (flatten chunks) ≡ foldl utf8_scan state chunks
+unfolding flatten
+utf8_chunks _ [] = refl
+utf8_chunks state (chunk ∷ rest) =
+    utf8_split state chunk (flatten rest) ∙ utf8_chunks (utf8_scan state chunk) rest
+
+pub utf8_terminal : (bytes : List ℕ) → utf8_scan None bytes ≡ None
+utf8_terminal [] = refl
+utf8_terminal (_ ∷ rest) = utf8_terminal rest
+
+-- The acceptable suffixes of the prefix consumed so far, expressed in
+-- terms of the same scalar test as core's checked string conversion.
+abbrev pub accepts : Option ws_utf8-Utf8State → List ℕ → Bool
+accepts None _ = false
+accepts (Some state) rest = passes rest state.left state.previous
+
+allowed_step : (allowed : Bool) (next : ws_utf8-Utf8State) (rest : List ℕ)
+    → (allowed && passes rest next.left next.previous) ≡ accepts (cond allowed (Some next) None) rest
+allowed_step false _ _ = refl
+allowed_step true _ _ = refl
+
+one : (state : Option ws_utf8-Utf8State) (byte : ℕ) (rest : List ℕ)
+    → accepts state (byte ∷ rest) ≡ accepts (utf8_step state byte) rest
+one None _ _ = refl
+one (Some state) byte rest = allowed_step (utf8_allowed state byte) (utf8_next state byte) rest
+
+pub utf8_residual : (state : Option ws_utf8-Utf8State) (front back : List ℕ)
+    → accepts state (front ++ back) ≡ accepts (utf8_scan state front) back
+utf8_residual _ [] _ = refl
+utf8_residual state (byte ∷ rest) back =
+    one state byte (rest ++ back) ∙ utf8_residual (utf8_step state byte) rest back
+
+pub utf8_rejected : (front back : List ℕ)
+    → utf8_scan (Some utf8_start) front ≡ None → ¬ (IsUtf8 (front ++ back))
+utf8_rejected front back failed valid =
+    false≢true (sym (utf8_residual (Some utf8_start) front back ∙ ap (λ s. accepts s back) failed) ∙ test_in valid)
+
+pub utf8_end : (bytes : List ℕ) (state : ws_utf8-Utf8State)
+    → utf8_scan (Some utf8_start) bytes ≡ Some state
+    → (utf8_complete state ≡ true) ↔ IsUtf8 bytes
+utf8_end bytes state reached =
+    let same : is_utf8 bytes ≡ utf8_complete state =
+        ap is_utf8 (sym (append-nil bytes))
+        ∙ utf8_residual (Some utf8_start) bytes []
+        ∙ ap (λ s. accepts s []) reached in
+    (λ done. test_out bytes (same ∙ done), λ valid. sym same ∙ test_in valid)
+
+-- A successful scan always leaves a prefix which can be completed.
+-- At each step choose the least legal continuation for the preceding byte.
+completion : (count previous : ℕ) → (tail : List ℕ) × (length tail ≡ count) × (passes tail count previous ≡ true)
+completion zero _ = ([], refl, refl)
+completion (suc count) previous =
+    let byte = lowest_after previous in
+    let later = completion count byte in
+    let fits : byte ≤ highest_after previous = grind in
+    (byte ∷ later.0, ap suc later.1, grind only (fits, later.2))
+
+abbrev missing : Option ws_utf8-Utf8State → ℕ
+missing None = 0
+missing (Some state) = state.left
+
+step_bound : (allowed : Bool) (next : ws_utf8-Utf8State)
+    → next.left ≤ 3 → missing (cond allowed (Some next) None) ≤ 3
+step_bound false _ _ = omega
+step_bound true _ small = small
+
+bounded : (state : Option ws_utf8-Utf8State) (bytes : List ℕ)
+    → missing state ≤ 3 → missing (utf8_scan state bytes) ≤ 3
+bounded _ [] small = small
+bounded state (byte ∷ rest) small = bounded (utf8_step state byte) rest (step state byte small)
+  where
+    step : (s : Option ws_utf8-Utf8State) (b : ℕ) → missing s ≤ 3 → missing (utf8_step s b) ≤ 3
+    step None _ _ = omega
+    step (Some s) b h = step_bound (utf8_allowed s b) (utf8_next s b) (grind only h)
+
+pub utf8_prefix : (front : List ℕ) (state : ws_utf8-Utf8State)
+    → utf8_scan (Some utf8_start) front ≡ Some state
+    → (back : List ℕ) × (length back ≡ state.left) × (state.left ≤ 3) × IsUtf8 (front ++ back)
+utf8_prefix front state reached =
+    let tail = completion state.left state.previous in
+    let small = bounded (Some utf8_start) front omega in
+    let same = ap missing reached in
+    (tail.0, tail.1, omega only (small, same),
+        test_out (front ++ tail.0) (utf8_residual (Some utf8_start) front tail.0
+            ∙ ap (λ s. accepts s tail.0) reached ∙ tail.2))

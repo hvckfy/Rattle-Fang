@@ -1,0 +1,59 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.fang.specs.WsPayload use ws_byte, ws_collect, ws_plain
+from Rattle.fang.types use ws_payload-Mask
+from native.List use drop, length, length-append, take
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Feeding a second read cannot repeat a byte or reset the key position.
+pub payload_split : (key : ws_payload-Mask) (out first next : List ℕ)
+    → ws_collect key out (first ++ next) ≡ ws_collect key (ws_collect key out first) next
+payload_split _ _ [] _ = refl
+payload_split key out (byte ∷ rest) next =
+    payload_split key (out ++ [ ws_byte key (length out) byte ]) rest next
+
+snoc : (out : List ℕ) (byte : ℕ) (rest : List ℕ)
+    → (out ++ [ byte ]) ++ rest ≡ out ++ (byte ∷ rest)
+snoc [] _ _ = refl
+snoc (head ∷ out) byte rest = ap (λ xs. head ∷ xs) (snoc out byte rest)
+
+-- The bytes delivered to assembly are exactly those scanned for UTF-8.
+pub payload_content : (key : ws_payload-Mask) (out wire : List ℕ)
+    → ws_collect key out wire ≡ out ++ ws_plain key (length out) wire
+payload_content _ out [] = sym (append-nil out)
+payload_content key out (byte ∷ rest) =
+    let b = ws_byte key (length out) byte in
+    payload_content key (out ++ [ b ]) rest
+        ∙ ap (λ n. (out ++ [ b ]) ++ ws_plain key n rest) (length-append out [ b ])
+        ∙ snoc out b (ws_plain key (length out + 1) rest)
+
+pub payload_size : (key : ws_payload-Mask) (out wire : List ℕ)
+    → length (ws_collect key out wire) ≡ length out + length wire
+payload_size _ _ [] = omega
+payload_size key out (byte ∷ rest) =
+    let b = ws_byte key (length out) byte in
+    omega only (payload_size key (out ++ [ b ]) rest, length-append out [ b ])
+
+-- Split at any network boundary, including one beyond the end of a
+-- frame. Both the decoded payload and every byte after it must agree.
+pub payload_window : (room : ℕ) (front back : List ℕ)
+    → (take room (front ++ back) ≡ take room front ++ take (room - length front) back)
+    × (drop room (front ++ back) ≡ drop room front ++ drop (room - length front) back)
+payload_window zero front back =
+    let none : 0 - length front ≡ 0 = omega in
+    (ap (λ n. take n back) (sym none), ap (λ n. front ++ drop n back) (sym none))
+payload_window (suc room) [] back =
+    let same : suc room - 0 ≡ suc room = omega in
+    (ap (λ n. take n back) (sym same), ap (λ n. drop n back) (sym same))
+payload_window (suc room) (byte ∷ front) back =
+    let same : suc room - length (byte ∷ front) ≡ room - length front = omega in
+    let parts = payload_window room front back in
+    (ap (λ xs. byte ∷ xs) (parts.0 ∙ ap (λ n. take room front ++ take n back) (sym same)),
+     parts.1 ∙ ap (λ n. drop room front ++ drop n back) (sym same))
+
+pub frame_split : (key : ws_payload-Mask) (out front back : List ℕ) (room : ℕ)
+    → ws_collect key out (take room (front ++ back))
+      ≡ ws_collect key (ws_collect key out (take room front)) (take (room - length front) back)
+frame_split key out front back room =
+    ap (ws_collect key out) (payload_window room front back).0
+        ∙ payload_split key out (take room front) (take (room - length front) back)

@@ -1,13 +1,27 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod WsHeader
+pub mod WsPayload
+pub mod WsUtf8
+
+pub from Rattle.fang.crate.proofs.WsHeader use
+    header_bound, header_partition, header_prefix, header_split, header_step
+pub from Rattle.fang.crate.proofs.WsPayload use frame_split, payload_content, payload_size, payload_split, payload_window
+
 use Rattle.fang.crate.needs as needs
+pub from Rattle.fang.crate.proofs.WsUtf8 use
+    utf8_chunks, utf8_end, utf8_prefix, utf8_rejected, utf8_residual, utf8_split, utf8_terminal
+pub from Rattle.core.specs.Lemmas.Auto use auto as ws_utf8-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_elements as ws_header-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as websocket-default_tactic
 from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
 from native.List use drop, drop-drop, take, take-append-drop
-from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from native.List use length-drop, length-take
 from Rattle.fang.specs use decimal
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
@@ -23,6 +37,11 @@ buffered_partition start count buf =
     ap (λ rest. take count (drop start buf) ++ rest) (sym (drop-drop count start buf))
     ∙ take-append-drop count (drop start buf)
 
+pub ruleset websocket-impl-Decoder-feed-default_tactic =
+    (with_lists, take-append-drop, header_prefix, append-nil, append_assoc)
+pub ruleset ws_payload-default_tactic = (with_lists, utf8_terminal)
+pub ruleset ws_payload-prefix-default_tactic =
+    (with_lists, buffered_partition, take-append-drop, length-drop, length-take)
 pub ruleset buffered_body-copy_buffered-default_tactic = (auto, buffered_partition)
 
 pub decimal_grows : (size : ℕ) (text : List ℕ) → size ≤ decimal size text

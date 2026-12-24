@@ -37,6 +37,9 @@ mod text_input;
 mod trusted_proxies;
 mod worker_policy;
 mod websocket;
+mod ws_header;
+mod ws_payload;
+mod ws_utf8;
 
 pub use crate::app::{App, BoundApp, Routes};
 pub use crate::body_reader::{BodyError, BodyLimits, BodyReader};

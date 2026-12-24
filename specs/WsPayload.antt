@@ -1,0 +1,19 @@
+from Prim.Native.Nat use bit_xor, ◌%◌
+from Rattle.fang.types use ws_payload-Mask
+from RattleGenerated.Prelude use List, [], cond, eqb, length, ℕ, ◌+◌, ◌++◌, ◌∷◌
+
+abbrev pub ws_byte : ws_payload-Mask → (offset byte : ℕ) → ℕ
+ws_byte key offset byte =
+    let i = offset % 4 in
+    bit_xor byte (cond (eqb i 0) key.first
+        (cond (eqb i 1) key.second (cond (eqb i 2) key.third key.fourth)))
+
+-- Each wire byte contributes exactly one byte, independently of chunking.
+abbrev pub ws_plain : ws_payload-Mask → ℕ → List ℕ → List ℕ
+ws_plain _ _ [] = []
+ws_plain key offset (byte ∷ rest) = ws_byte key offset byte ∷ ws_plain key (offset + 1) rest
+
+abbrev pub ws_collect : ws_payload-Mask → List ℕ → List ℕ → List ℕ
+ws_collect _ payload [] = payload
+ws_collect key payload (byte ∷ rest) =
+    ws_collect key (payload ++ [ ws_byte key (length payload) byte ]) rest
