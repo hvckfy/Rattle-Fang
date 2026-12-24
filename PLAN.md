@@ -201,7 +201,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 #### Protobuf wire bounds
 
-**FANG-035 [#365](https://github.com/hvckfy/Rattle-Fang/issues/365) — Cursor and writer transitions implemented.** The optional [wire codec](packages/fang-protobuf/README.md#cursor-and-writer-contracts) uses [contracts](packages/fang-protobuf/src/bounds.rt) for input admission, prefix and suffix splits, checked payload lengths, UTF-8, inherited depth, matching group ends and complete or unchanged appends. Hosted proof, [negative controls](packages/fang-protobuf/tests/check_bounds_proofs.py) and interoperability results are pending. Scalar encoding, schema semantics and transport are separate.
+**FANG-035 [#365](https://github.com/hvckfy/Rattle-Fang/issues/365) — Cursor and writer transitions CI-verified.** The optional [wire codec](packages/fang-protobuf/README.md#cursor-and-writer-contracts) uses [contracts](packages/fang-protobuf/src/bounds.rt) for input admission, prefix and suffix splits, checked payload lengths, UTF-8, inherited depth, matching group ends and complete or unchanged appends. [Hosted attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51468468650/job/159051315219) at `0cf3d730cfdd687c856c18c6ea0a1920844a6691` checked `//:fang_protobuf`, ran `//:wire_test`, rejected all 16 [planted defects](packages/fang-protobuf/tests/check_bounds_proofs.py) in their expected methods and passed two-way interoperability with official Python Protobuf 7.37.1. Scalar encoding, schema semantics and transport are separate.
 
 #### Redis pool
 
