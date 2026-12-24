@@ -6,12 +6,11 @@ from RattleOwnership.References use RefValue
 from RattleGenerated.Prelude use Err, List, Some, length, take, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌∷◌, []
 from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
 from Rattle.core.specs.Lemmas.Auto use auto, with_lists
-from Rattle.fang_redis.crate.needs use resp-impl-Decoder-S-line-returns-in_err-byte-goal
 from Rattle.fang_redis.types use resp-Error, resp-Reply
 from Rattle.fang_redis.specs use
     Cursor, arguments, array_reply, bulk, forest_height, forest_nodes, height, nodes, one, parse, scan, start, too_deep
 from native.Bool use eqb
-from native.List use drop-drop, get_elem?, length-drop, lengths, take-append-drop, take_of_length-le
+from native.List use drop, drop-drop, get_elem?, length-drop, lengths, take-append-drop, take_of_length-le
 from std.Bool use cond
 from std.Path use refl, sym, ◌∙◌
 pub from Rattle.core.specs.Lemmas.Auto use auto as slots-default_tactic
@@ -69,10 +68,16 @@ pub start_parse : (fuel : ℕ) (s : Cursor) → start fuel s ≡ parse fuel s
 unfolding start
 start_parse _ _ = refl
 
+-- If reading LF fails, the scan has consumed the line and one CR.
+-- Compose those two drops when comparing the unread suffix.
+pub drop_cr : (n : ℕ) (xs : List ℕ) → drop 1 (drop n xs) ≡ drop (n + 1) xs
+drop_cr n xs = grind_qf (drop-drop 1 n xs)
+
 pub ruleset resp-impl-Decoder-S-byte-default_tactic =
     (auto, drop-drop, length-drop, empty_bytes, singleton)
+
 pub ruleset resp-impl-Decoder-S-line-default_tactic =
-    (auto, drop-drop, length-drop, empty_bytes, scan_empty_budget)
+    (auto, drop-drop, length-drop, empty_bytes, scan_empty_budget, drop_cr)
 pub ruleset resp-impl-Decoder-S-value-default_tactic =
     (with_lists, drop-drop, length-drop, pair_bytes, start_step, start_parse)
 
@@ -95,9 +100,3 @@ arguments_grow out (arg ∷ rest) =
     omega (lengths, arguments_grow (bulk out arg.now) rest)
 
 pub ruleset command-append_command-default_tactic = (auto, arguments_grow)
-
--- If reading LF fails, the scan already consumed the line and one CR.
--- Compose those two drops before comparing the unread suffix.
-pub resp-impl-Decoder-S-line-returns-in_err-byte {𝓁} : resp-impl-Decoder-S-line-returns-in_err-byte-goal {𝓁}
-resp-impl-Decoder-S-line-returns-in_err-byte generics known =
-    grind_qf (drop-drop 1 (length known.scan.line) (generics.S-Source.unread known.args.self.old.source.old))
