@@ -1,0 +1,166 @@
+#![dialect(Rattle)]
+
+use crate::{Error, MAX_DEPTH, MAX_MESSAGE_BYTES};
+
+ghost { from Rattle.core.specs.Text.Utf8 use IsUtf8 };
+ghost { from native.List use get_elem? };
+
+#[total]
+pub(crate) fn input(bytes: &[u8]) -> Result<&[u8], Error>
+    ensures {
+        elim result [
+            Ok slice ↦ (length bytes.now ≤ types.MAX_MESSAGE_BYTES) × (slice.now ≡ bytes.now)
+          | Err reason ↦ (types.MAX_MESSAGE_BYTES < length bytes.now) × (reason ≡ types.Error.Limit)
+        ]
+    }
+{
+    if bytes.len() > MAX_MESSAGE_BYTES { return Err(Error::Limit); }
+    Ok(bytes)
+}
+
+// This is one read, not a transaction over a whole field. A tag or a
+// length preceding a failed read has already advanced the cursor.
+#[total]
+pub(crate) fn consume<'a>(rest: &mut &'a [u8], count: usize) -> Result<&'a [u8], Error>
+    ensures {
+        elim result [
+            Ok bytes ↦ (count ≤ length rest.old.now) × (length bytes.now ≡ count)
+                × (bytes.now ≡ take count rest.old.now) × (rest.new.now ≡ drop count rest.old.now)
+                × (bytes.now ++ rest.new.now ≡ rest.old.now)
+          | Err reason ↦ (length rest.old.now < count) × (reason ≡ types.Error.Truncated)
+                × (rest.new.now ≡ rest.old.now)
+        ]
+    }
+{
+    if count > rest.len() { return Err(Error::Truncated); }
+    let (bytes, suffix) = rest.split_at(count);
+    *rest = suffix;
+    Ok(bytes)
+}
+
+#[total]
+pub(crate) fn delimited<'a>(rest: &mut &'a [u8], size: u64) -> Result<&'a [u8], Error>
+    ensures {
+        elim result [
+            Ok bytes ↦ (size ≤ types.MAX_MESSAGE_BYTES) × (size ≤ length rest.old.now)
+                × (length bytes.now ≡ size) × (bytes.now ≡ take size rest.old.now)
+                × (rest.new.now ≡ drop size rest.old.now) × (bytes.now ++ rest.new.now ≡ rest.old.now)
+          | Err reason ↦ (rest.new.now ≡ rest.old.now)
+                × (((types.MAX_MESSAGE_BYTES < size) × (reason ≡ types.Error.Limit))
+                    ⊎ ((size ≤ types.MAX_MESSAGE_BYTES) × (length rest.old.now < size) × (reason ≡ types.Error.Truncated)))
+        ]
+    }
+{
+    if size > MAX_MESSAGE_BYTES as u64 { return Err(Error::Limit); }
+    consume(rest, size as usize)
+}
+
+#[total]
+pub(crate) fn text(bytes: &[u8]) -> Result<&str, Error>
+    ensures {
+        elim result [
+            Ok value ↦ IsUtf8 bytes.now × (value.now ≡ bytes.now)
+          | Err reason ↦ (reason ≡ types.Error.Utf8) × (¬ (IsUtf8 bytes.now))
+        ]
+    }
+{
+    match str::from_utf8(bytes) {
+        Ok(value) => Ok(value),
+        Err(_) => Err(Error::Utf8),
+    }
+}
+
+#[total]
+pub(crate) fn child(depth: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            Ok next ↦ (next ≡ depth + 1) × (next ≤ types.MAX_DEPTH)
+          | Err reason ↦ (types.MAX_DEPTH ≤ depth) × (reason ≡ types.Error.Depth)
+        ]
+    }
+{
+    if depth >= MAX_DEPTH { return Err(Error::Depth); }
+    Ok(depth + 1)
+}
+
+// A group is nested in the containing message. Every further group spends
+// the same depth budget, even while skipping an unknown field.
+#[derive(Drop)]
+pub(crate) struct Groups {
+    inherited: usize,
+    stack: Vec<u32>,
+    ghost bounded: { inherited + length stack ≤ types.MAX_DEPTH },
+}
+
+impl Groups {
+    #[total]
+    pub(crate) fn new(depth: usize, number: u32) -> Result<Self, Error>
+        ensures {
+            elim result [
+                Ok groups ↦ (groups.inherited ≡ depth) × (groups.stack ≡ [ number ])
+              | Err reason ↦ (types.MAX_DEPTH ≤ depth) × (reason ≡ types.Error.Depth)
+            ]
+        }
+    {
+        if depth >= MAX_DEPTH { return Err(Error::Depth); }
+        let mut stack = Vec::new();
+        stack.push(number);
+        Ok(Self { inherited: depth, stack })
+    }
+
+    #[total]
+    pub(crate) fn enter(&mut self, number: u32) -> Result<(), Error>
+        ensures {
+            elim result [
+                Ok _ ↦ (self.new.inherited ≡ self.old.inherited) × (self.new.stack ≡ self.old.stack ++ [ number ])
+              | Err reason ↦ (self.old.inherited + length self.old.stack ≡ types.MAX_DEPTH)
+                    × (reason ≡ types.Error.Depth) × (self.new ≡ self.old)
+            ]
+        }
+    {
+        if self.stack.len() >= MAX_DEPTH - self.inherited { return Err(Error::Depth); }
+        self.stack.push(number);
+        Ok(())
+    }
+
+    // A mismatch is terminal. The caller abandons the stack and reader.
+    #[total]
+    pub(crate) fn leave(&mut self, number: u32) -> Result<bool, Error>
+        ensures { self.new.inherited ≡ self.old.inherited }
+        ensures {
+            elim result [
+                Ok done ↦ (self.old.stack ≡ self.new.stack ++ [ number ])
+                    × (done ≡ eqb (length self.new.stack) 0)
+              | Err reason ↦ (reason ≡ types.Error.Group)
+                    × (get_elem? self.old.stack (length self.old.stack - 1) ≢ Some number)
+            ]
+        }
+    {
+        if self.stack.pop() != Some(number) { return Err(Error::Group); }
+        Ok(self.stack.is_empty())
+    }
+}
+
+// The scalar codec supplies the encoded tag and optional length. Packed
+// elements supply neither. Check the entire size before the first write.
+#[total]
+pub(crate) fn append(out: &mut Vec<u8>, tag: &[u8], prefix: &[u8], bytes: &[u8]) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ (out.new ≡ ((out.old ++ tag.now) ++ prefix.now) ++ bytes.now)
+                × (length out.new ≤ types.MAX_MESSAGE_BYTES)
+          | Err reason ↦ (reason ≡ types.Error.Limit) × (out.new ≡ out.old)
+                × (types.MAX_MESSAGE_BYTES < length out.old + length tag.now + length prefix.now + length bytes.now)
+        ]
+    }
+{
+    if out.len() > MAX_MESSAGE_BYTES { return Err(Error::Limit); }
+    let room = MAX_MESSAGE_BYTES - out.len();
+    if tag.len() > room { return Err(Error::Limit); }
+    let room = room - tag.len();
+    if prefix.len() > room || bytes.len() > room - prefix.len() { return Err(Error::Limit); }
+    out.extend_from_bytes(tag);
+    out.extend_from_bytes(prefix);
+    out.extend_from_bytes(bytes);
+    Ok(())
+}
