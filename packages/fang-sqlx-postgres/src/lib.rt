@@ -1,10 +1,12 @@
 #![dialect(Rust)]
 
-//! Read-only first stage of a reusable PostgreSQL SQLx compatibility adapter.
-//! Own and discard one dedicated session; never access application records,
-//! apply SQL, initialize a database, or authorize a later migration.
+//! Optional reusable PostgreSQL SQLx adapter: read-only metadata preflight
+//! and separate explicit trusted immutable migration apply. No default writer,
+//! startup mutation, application-data authorization or runtime SQL builder.
 mod policy;
 mod catalog;
+mod apply;
+pub use apply::{apply, ApplyFailure, ApplyProblem, ApplyReport, CommitStage, DdlCommand, LedgerStart, ReviewedMigration, TrustedPlan};
 
 use fang_postgres::{Field, Parameter, QueryResult, Session, TransactionStatus, Transport};
 use fang_sqlx_profile::{self, Applied, Digest384, DigestProvider, Migration};
@@ -117,8 +119,8 @@ impl<T: Transport> Run<'_, T> {
         Ok(())
     }
 
-    // Only the fixed SQL above can reach this interface. Nothing from the
-    // supplied source/spans is executed as SQL in this slice.
+    // The read-only path uses only fixed queries. The separate apply module
+    // may execute expressly authorized reviewed spans through #490.
     fn identity(&mut self, scope: &Scope<'_>) -> Result<i64, Error> {
         if self.db.transaction_status()!=Some(TransactionStatus::Idle) { return Err(Error::SessionState); }
         let reply = self.query(IDENTITY, &[], TransactionStatus::Idle, false)?;
@@ -176,8 +178,7 @@ impl<T: Transport> Run<'_, T> {
         }
     }
 
-    fn inspect(&mut self, migrations: &[Migration<'_>]) -> Result<usize, Error> {
-        self.configure()?;
+    fn verify_digests(&mut self, migrations: &[Migration<'_>]) -> Result<(), Error> {
         // Execute actual PG-native SHA-384 on every exact source/span byte
         // inside the read-only snapshot, before touching ledger rows.
         let (verified,failure) = {
@@ -186,13 +187,22 @@ impl<T: Transport> Run<'_, T> {
             (verified, provider.failure)
         };
         if let Some(reason)=failure { return Err(reason); }
-        verified.map_err(Error::Profile)?;
+        verified.map_err(Error::Profile)
+    }
+
+    fn read_ledger(&mut self, migrations: &[Migration<'_>]) -> Result<Option<usize>, Error> {
         let present = self.query(PRESENT,&[],TransactionStatus::InTransaction,false)?;
-        if !boolean(&present,b"present")? { return Err(Error::MissingLedger); }
+        if !boolean(&present,b"present")? { return Ok(None); }
         let shape = self.query(catalog::LEDGER_SHAPE,&[],TransactionStatus::InTransaction,false)?;
         if !boolean(&shape,b"admitted")? { return Err(Error::LedgerCatalog); }
         let reply = self.query(LEDGER,&[],TransactionStatus::InTransaction,false)?;
-        validate_prefix(&reply,migrations)
+        Ok(Some(validate_prefix(&reply,migrations)?))
+    }
+
+    fn inspect(&mut self, migrations: &[Migration<'_>]) -> Result<usize, Error> {
+        self.configure()?;
+        self.verify_digests(migrations)?;
+        self.read_ledger(migrations)?.ok_or(Error::MissingLedger)
     }
 }
 
