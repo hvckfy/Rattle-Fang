@@ -90,6 +90,13 @@ jobs:
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:profile_fixture
+      - name: Exercise native meter ownership, saturation and proof rejection
+        working-directory: tools/fang-prof
+        run: |
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --test_output=errors //:meter_test
+          python3 -I -m unittest discover -s . -p 'test_meter_proof_controls.py'
+          python3 -I check_meter_proofs.py
       - name: Materialize isolated core instrumentation
         run: |
           python3 -I tools/fang-prof/prepare_core.py --source "$GITHUB_WORKSPACE" \
