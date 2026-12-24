@@ -164,13 +164,18 @@ pub fn quote_json_string(bytes: &[u8]) -> Result<Vec<u8>, JsonError> {
 
 /// Quote one string with an explicit encoded-byte ceiling, including both quotes and every escape.
 pub fn quote_json_string_with_limits(bytes: &[u8], limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
-    if !json_bounds::fits_append(limits.max_bytes(), 0, 0, bytes.len(), 1) { return Err(JsonError::TooLarge); }
+    let maximum = limits.max_bytes();
+    if !json_bounds::fits_append(maximum, 0, 0, bytes.len(), 1) { return Err(JsonError::TooLarge); }
     std::str::from_utf8(bytes).map_err(|_| JsonError::Invalid)?;
     let digits = b"0123456789abcdef";
     let mut out = vec![b'"'];
+    // Both quotes have already been admitted. Debit only the bytes emitted
+    // inside them: remaining is always maximum - 1 - out.len().
+    let mut remaining = maximum - 2;
     for &b in bytes {
         let size = match b { b'"' | b'\\' => 2, 0..=31 => 6, _ => 1 };
-        if !json_bounds::fits_append(limits.max_bytes(), out.len(), 0, size, 0) { return Err(JsonError::TooLarge); }
+        if !json_bounds::admits(size, remaining) { return Err(JsonError::TooLarge); }
+        remaining -= size;
         match b {
             b'"' | b'\\' => { out.push(b'\\'); out.push(b); }
             0..=31 => {
@@ -631,4 +636,25 @@ fn admission_arithmetic_never_wraps_or_spends_the_closer() {
     assert_eq!(json_bounds::nested_depth(31, 32), Some(32));
     assert_eq!(json_bounds::nested_depth(32, 32), None);
     assert_eq!(json_bounds::nested_depth(usize::MAX, usize::MAX), None);
+}
+
+#[test]
+fn quote_credit_matches_all_escape_widths_and_closer() {
+    let cases: [(&[u8], &[u8]); 6] = [
+        (b"", b"\"\""),
+        (b"x", b"\"x\""),
+        (b"\"", b"\"\\\"\""),
+        (b"\\", b"\"\\\\\""),
+        (b"\x00\x1f", b"\"\\u0000\\u001f\""),
+        (b"x\"\\\x01\xf4\x8f\xbf\xbf", b"\"x\\\"\\\\\\u0001\xf4\x8f\xbf\xbf\""),
+    ];
+    for (raw, expected) in cases {
+        let exact = JsonLimits::new(expected.len()).unwrap();
+        assert_eq!(quote_json_string_with_limits(raw, exact).unwrap().as_slice(), expected);
+        assert_eq!(quote_json_string(raw).unwrap().as_slice(), expected);
+        if expected.len() > 2 {
+            let short = JsonLimits::new(expected.len() - 1).unwrap();
+            assert!(matches!(quote_json_string_with_limits(raw, short), Err(JsonError::TooLarge)));
+        }
+    }
 }
