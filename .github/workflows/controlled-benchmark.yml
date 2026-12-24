@@ -13,6 +13,13 @@ on:
         description: Full commit hash of the head
         type: string
         required: true
+      profile:
+        description: Explicit connection profile (default keeps 16 requests per connection)
+        type: choice
+        options:
+          - keep-alive
+          - new-tcp
+        default: keep-alive
 
 permissions:
   contents: read
@@ -20,12 +27,14 @@ permissions:
 jobs:
   controlled:
     name: Controlled comparison
-    # The label is an explicit request, and another label does not start this job. The concurrency group
-    # belongs to the job, so that a run that skips it leaves a running comparison alone.
+    # Each benchmark label is an explicit request. An unrelated label does not start this job. The concurrency
+    # group belongs to the job, so that a skipped run leaves a running comparison alone.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (contains(github.event.pull_request.labels.*.name, 'benchmark-controlled') &&
-       (github.event.action != 'labeled' || github.event.label.name == 'benchmark-controlled'))
+      ((contains(github.event.pull_request.labels.*.name, 'benchmark-controlled') ||
+        contains(github.event.pull_request.labels.*.name, 'benchmark-controlled-new-tcp')) &&
+       (github.event.action != 'labeled' || github.event.label.name == 'benchmark-controlled' ||
+        github.event.label.name == 'benchmark-controlled-new-tcp'))
     concurrency:
       group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -39,12 +48,20 @@ jobs:
       CGO_ENABLED: '0'
       BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
       CANDIDATE: ${{ inputs.head || github.event.pull_request.head.sha }}
+      KEEP_ALIVE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'benchmark-controlled') }}
+      NEW_TCP_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'benchmark-controlled-new-tcp') }}
+      CONTROLLED_PROFILE: ${{ inputs.profile || (contains(github.event.pull_request.labels.*.name, 'benchmark-controlled-new-tcp') && 'new-tcp') || 'keep-alive' }}
+      CONTROLLED_PAIR_SOURCE: ${{ github.event_name == 'workflow_dispatch' && 'manual-dispatch' || 'pull-request' }}
     defaults:
       run:
         shell: bash
     steps:
       - name: Require two different full commit hashes
         run: |
+          if [[ "$KEEP_ALIVE_LABEL" == true && "$NEW_TCP_LABEL" == true ]]; then
+            echo "::error::Choose only one controlled comparison label."
+            exit 1
+          fi
           for revision in "$BASE" "$CANDIDATE"; do
             if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::Use full lowercase commit hashes."
@@ -55,6 +72,10 @@ jobs:
             echo "::error::Base and head must differ."
             exit 1
           fi
+          case "$CONTROLLED_PROFILE" in
+            keep-alive|new-tcp) ;;
+            *) echo "::error::Unknown controlled profile."; exit 1 ;;
+          esac
       # Only the harness comes from here. On a pull request this is its merge with the base branch, like this
       # workflow, so the harness is there even if the branch is older. Both servers are built from BASE and CANDIDATE.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -66,6 +87,29 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           mkdir -p "$RUNNER_TEMP/controlled-output" "$RUNNER_TEMP/controlled-bin"
           python3 -I -m unittest discover -s benchmarks -p 'test_[cr]*.py'
+      - name: Test the opt-in new-TCP profile
+        if: env.CONTROLLED_PROFILE == 'new-tcp'
+        run: python3 -I -m unittest discover -s benchmarks -p 'test_new_tcp_controlled.py'
+      # Only the new-TCP label can select the branch-only marker. The validator accepts exactly the
+      # reviewed historical #486 pair; no PR comment, external input or arbitrary revision is evaluated.
+      # Manual dispatch keeps its explicit base/head inputs, even on a research branch.
+      - name: Select the reviewed historical pair, if present
+        if: github.event_name == 'pull_request' && env.CONTROLLED_PROFILE == 'new-tcp'
+        run: |
+          pair=benchmarks/controlled_tcp_research_pair.json
+          if [[ -e "$pair" || -L "$pair" ]]; then
+            if [[ ! -f "$pair" || -L "$pair" ]]; then
+              echo "::error::The research pair must be an ordinary file."
+              exit 1
+            fi
+            if (( $(stat -c %s -- "$pair") > 4096 )); then
+              echo "::error::The research pair file exceeds 4096 bytes."
+              exit 1
+            fi
+            retained="$RUNNER_TEMP/controlled-output/research-pair.json"
+            install -m 644 "$pair" "$retained"
+            python3 -I benchmarks/controlled_tcp.py fixed-pair --manifest "$retained" >> "$GITHUB_ENV"
+          fi
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -123,11 +167,15 @@ jobs:
       - name: Run the balanced samples in an isolated loopback namespace
         run: |
           set -o pipefail
+          driver=benchmarks/controlled.py
+          if [[ "$CONTROLLED_PROFILE" == new-tcp ]]; then
+            driver=benchmarks/controlled_tcp.py
+          fi
           sudo ip netns add controlled
           sudo ip -n controlled link set lo up
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/controlled --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/controlled.py measure \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I "$driver" measure \
               --base "$BASE" --head "$CANDIDATE" \
               --bin-dir "$RUNNER_TEMP/controlled-bin" --output "$RUNNER_TEMP/controlled-output" \
               2>&1 | tee "$RUNNER_TEMP/controlled-output/harness.log"
@@ -143,7 +191,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: fang-controlled-comparison-${{ github.run_attempt }}
+          name: ${{ env.CONTROLLED_PROFILE == 'new-tcp' && 'fang-controlled-new-tcp' || 'fang-controlled-comparison' }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/controlled-output/
           retention-days: 30
           if-no-files-found: ignore
