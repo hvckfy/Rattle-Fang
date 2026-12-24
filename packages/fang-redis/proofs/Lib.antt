@@ -6,6 +6,7 @@ from RattleOwnership.References use RefValue
 from RattleGenerated.Prelude use Err, List, Some, length, take, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌∷◌, []
 from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
 from Rattle.core.specs.Lemmas.Auto use auto, with_lists
+from Rattle.fang_redis.crate.needs use resp-impl-Decoder-S-line-returns-in_err-byte-goal
 from Rattle.fang_redis.types use resp-Error, resp-Reply
 from Rattle.fang_redis.specs use
     Cursor, arguments, array_reply, bulk, forest_height, forest_nodes, height, nodes, one, parse, scan, start, too_deep
@@ -94,3 +95,9 @@ arguments_grow out (arg ∷ rest) =
     omega (lengths, arguments_grow (bulk out arg.now) rest)
 
 pub ruleset command-append_command-default_tactic = (auto, arguments_grow)
+
+-- If reading LF fails, the scan already consumed the line and one CR.
+-- Compose those two drops before comparing the unread suffix.
+pub resp-impl-Decoder-S-line-returns-in_err-byte {𝓁} : resp-impl-Decoder-S-line-returns-in_err-byte-goal {𝓁}
+resp-impl-Decoder-S-line-returns-in_err-byte generics known =
+    grind_qf (drop-drop 1 (length known.scan.line) (generics.S-Source.unread known.args.self.old.source.old))
