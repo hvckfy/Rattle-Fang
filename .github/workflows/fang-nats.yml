@@ -110,7 +110,8 @@ jobs:
         working-directory: packages/fang-nats/examples/consumer
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:publish_example
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:publish_example //:metadata_check
+          timeout 30s bazel-bin/metadata_check
       - name: Exercise Core NATS against pinned service
         working-directory: packages/fang-nats
         env:

@@ -50,6 +50,7 @@ fn metadata_starts_with_one_object() {
 
 #[test]
 fn info_fields_are_unique_and_typed() {
+    assert_eq!(MAX_PAYLOAD_BYTES, 1_048_576);
     let invalid: &[&[u8]] = &[
         b"{\"headers\":false,\"headers\":false}", b"{\"auth_required\":false,\"auth_required\":true}",
         b"{\"tls_verify\":true,\"tls_verify\":false}", b"{\"tls_required\":false,\"tls\\u005frequired\":true}",
@@ -226,10 +227,11 @@ fn every_truncation_fails_and_only_whitespace_may_follow() {
 
 #[test]
 fn metadata_byte_limit_includes_whitespace() {
+    assert_eq!(MAX_LINE_BYTES, 16_384);
     let mut info = server_with(b"");
     let mut pull = pull_with(b"", b"");
-    let info_padding = MAX_LINE_BYTES - info.len();
-    let pull_padding = MAX_LINE_BYTES - pull.len();
+    let info_padding = 16_384 - info.len();
+    let pull_padding = 16_384 - pull.len();
     info.extend_from_slice(&vec![b' '; info_padding]);
     pull.extend_from_slice(&vec![b' '; pull_padding]);
     assert!(parse_info(&info).is_ok());

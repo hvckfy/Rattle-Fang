@@ -167,10 +167,10 @@ fn members<'a>(start: Cursor<'a>, scope: Scope, stream: &[u8], name: &[u8], leve
 
 #[total]
 fn document(bytes: &[u8], scope: Scope, stream: &[u8], name: &[u8]) -> Result<Seen, Error>
-    ensures { types.protocol-MAX_LINE_BYTES < length bytes.now → result ≡ Err types.protocol-Error.Limit }
-    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → ¬ (specs.IsUtf8 bytes.now) →
+    ensures { 16384 < length bytes.now → result ≡ Err types.protocol-Error.Limit }
+    ensures { length bytes.now ≤ 16384 → ¬ (specs.IsUtf8 bytes.now) →
         result ≡ Err types.protocol-Error.Protocol }
-    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → specs.IsUtf8 bytes.now →
+    ensures { length bytes.now ≤ 16384 → specs.IsUtf8 bytes.now →
         result ≡ specs.document scope stream.now name.now bytes.now }
 {
     if bytes.len() > MAX_LINE_BYTES { return Err(Error::Limit); }
@@ -185,10 +185,10 @@ fn document(bytes: &[u8], scope: Scope, stream: &[u8], name: &[u8]) -> Result<Se
 
 #[total]
 pub(crate) fn parse_info(bytes: &[u8]) -> Result<Info, Error>
-    ensures { types.protocol-MAX_LINE_BYTES < length bytes.now → result ≡ Err types.protocol-Error.Limit }
-    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → ¬ (specs.IsUtf8 bytes.now) →
+    ensures { 16384 < length bytes.now → result ≡ Err types.protocol-Error.Limit }
+    ensures { length bytes.now ≤ 16384 → ¬ (specs.IsUtf8 bytes.now) →
         result ≡ Err types.protocol-Error.Protocol }
-    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → specs.IsUtf8 bytes.now →
+    ensures { length bytes.now ≤ 16384 → specs.IsUtf8 bytes.now →
         result ≡ specs.server_info bytes.now }
 {
     Ok(document(bytes, Scope::Server, b"", b"")?.info)
@@ -196,10 +196,10 @@ pub(crate) fn parse_info(bytes: &[u8]) -> Result<Info, Error>
 
 #[total]
 pub(crate) fn validate_consumer(bytes: &[u8], stream: &[u8], consumer: &[u8]) -> Result<(), Error>
-    ensures { types.protocol-MAX_LINE_BYTES < length bytes.now → result ≡ Err types.protocol-Error.Limit }
-    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → ¬ (specs.IsUtf8 bytes.now) →
+    ensures { 16384 < length bytes.now → result ≡ Err types.protocol-Error.Limit }
+    ensures { length bytes.now ≤ 16384 → ¬ (specs.IsUtf8 bytes.now) →
         result ≡ Err types.protocol-Error.Protocol }
-    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → specs.IsUtf8 bytes.now →
+    ensures { length bytes.now ≤ 16384 → specs.IsUtf8 bytes.now →
         result ≡ specs.consumer_info stream.now consumer.now bytes.now }
 {
     let seen = document(bytes, Scope::Consumer, stream, consumer)?;
