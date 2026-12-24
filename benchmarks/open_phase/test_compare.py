@@ -115,7 +115,7 @@ class TestObservations(unittest.TestCase):
 class TestHarness(unittest.TestCase):
     """Use the real sample and request paths, with subprocess and Linux counters replaced."""
 
-    def exercise(self, mode, measured, exit_code=0, malformed=None):
+    def exercise(self, mode, measured, exit_code=0, malformed=None, shutdown_timeout=False):
         run = compare.run
         seen = []
         cpus = {"server": [0, 1], "client": [2, 3]}
@@ -142,7 +142,10 @@ class TestHarness(unittest.TestCase):
             binaries = {name: Path(tmp) / name for name in ("base", "client", "phase_client")}
             binaries["base"].touch()
             server = Mock(pid=7)
-            server.wait.return_value = 0
+            if shutdown_timeout:
+                server.wait.side_effect = [run.subprocess.TimeoutExpired("server", run.SERVER_TIMEOUT), 0]
+            else:
+                server.wait.return_value = 0
             popen = stack.enter_context(patch.object(run.subprocess, "Popen", return_value=server))
             stack.enter_context(patch.object(run.subprocess, "run", side_effect=execute))
             listener = dict(identity=run.observed(dict(send_q=4096)),
@@ -155,7 +158,12 @@ class TestHarness(unittest.TestCase):
             row = run.sample("base", "json", 1024, "keep-alive", 1, binaries, Path(tmp), {}, options, {})
             self.assertEqual(popen.call_args.args[0], ["taskset", "-c", "0,1", binaries["base"]])
             server.stdin.close.assert_called_once()
-            self.assertEqual(row["shutdown"], "clean")
+            if shutdown_timeout:
+                server.kill.assert_called_once()
+                self.assertEqual(row["shutdown"], "harness-timeout/forced-kill")
+                self.assertEqual(row["server_exit_code"], 0)
+            else:
+                self.assertEqual(row["shutdown"], "clean")
             if malformed:
                 self.assertEqual(len(seen), 1 if malformed == "readiness" else 2)
                 self.assertTrue((Path(tmp) / row["logs"] / f"{malformed}.json").is_file())
@@ -226,6 +234,29 @@ class TestHarness(unittest.TestCase):
                     self.assertEqual(row["status"], "failed")
                     self.assertIsNone(row["measurement"])
                     self.assertIn("latency", row["reason"])
+
+    def test_timeout_followed_by_zero_exit_invalidates_the_pair(self):
+        raw = sample(MODES[0])
+        timeout = self.exercise(MODES[0], raw, shutdown_timeout=True)
+        clean = self.exercise(MODES[0], raw)
+        visit = (1, clean["diagnostic"], ("base", "candidate"))
+        report = dict(send_q_calibration={}, status="incomplete", samples=[], pairs=[])
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            output = Path(tmp)
+            for arm, row in (("base", clean), ("candidate", timeout)):
+                row.update(framework=arm, logs=arm)
+                (output / arm).mkdir()
+                (output / arm / "measurement.json").write_text(json.dumps(raw))
+            with patch.object(compare, "schedule", return_value=[visit]):
+                result = compare.measure(report, {}, {}, output, Mock(side_effect=[clean, timeout]))
+            saved = json.loads((output / "pairs.json").read_text())
+            self.assertEqual(result, 1)
+            self.assertEqual(saved["samples"][0]["status"], "passed")
+            self.assertEqual(saved["samples"][1]["status"], "failed")
+            self.assertEqual(saved["samples"][1]["logs"], "candidate")
+            self.assertIn("shutdown", saved["samples"][1]["reason"])
+            self.assertIsNone(saved["pairs"][0]["change_percent"])
+            self.assertIsNone(saved["pairs"][0]["common_threshold"])
 
     def test_summary_keeps_both_clocks(self):
         rows = {}

@@ -129,6 +129,8 @@ def measure(report, places, binaries, output, sample=run.sample):
                 row = sample(arm, "json", CLIENTS, "keep-alive", rep, binaries, output, os.environ.copy(),
                              options, report["send_q_calibration"])
                 if row["status"] == "passed":
+                    if row.get("shutdown") != "clean":
+                        raise ValueError(f"unclean shutdown: {row.get('shutdown')}")
                     raw = json.loads((output / row["logs"] / "measurement.json").read_text())
                     groups[arm] = inspect(row, raw)
             except (OSError, KeyError, ValueError, TypeError, IndexError, ArithmeticError) as error:
