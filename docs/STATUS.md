@@ -40,6 +40,8 @@ The opt-in [structured dispatch log sink](DESIGN.md#structured-dispatch-logging)
 
 The optional backend modules use their own version declarations and remain independent of the default Fang target. All optional OpenSSL integrations use one [shared selected provider](../packages/fang-openssl-backend/README.md): isolated signed-source 3.5.10 by default, or explicit system compatibility. Both modes use conditional foreign verdicts and real service fixtures; default Fang does not depend on either. The package checks do not claim cryptographic security proofs or production certification.
 
+The [optional password profile](../packages/fang-password/README.md) is a candidate under [#379](https://github.com/hvckfy/Rattle-Fang/issues/379): fixed Argon2id PHC generation and verification, one selected OpenSSL provider and a bounded per-instance synchronous gate. Exact hosted native proof, independent synthetic interoperability and explicit system unavailability evidence are required before merge. A dedicated worker queue, historical PHC admission, resource measurements and user/session authorization remain separate.
+
 Documentation validation runs on approved GitHub-hosted Ubuntu Linux. It checks [path and fragment fixtures](../scripts/test-check-docs.py), the [CI path classifier](../scripts/test-classify-ci-changes.py), exact-case links, headings, whitespace and final newlines, and the [structure of the changelog](../scripts/check-changelog.py) with its [fixtures](../scripts/test-check-changelog.py). The [website workflow](../.github/workflows/docs-site.yml) stages the canonical Markdown. These checks complement, rather than replace, the proof-enabled executable and archive gates.
 
 ### Historical verification notes
