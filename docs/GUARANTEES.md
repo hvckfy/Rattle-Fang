@@ -32,6 +32,51 @@ After the last payload byte, [`Chunks::push`](../src/protocol.rt) accounts for f
 
 The split-input protocol test retains one decoder across CR and LF and finishes a second nonempty chunk; a separate test supplies each incorrect byte in both positions and checks the body on rejection. These tests exercise caller integration, not a proof of socket delivery, complete framing, final-chunk handling or behavior after an error. Verification requires the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate this contract.
 
+### HTTP/2 fixed-header arithmetic and complete-frame end (candidate; hosted verification pending)
+
+The [production numeric helpers](../src/http2_frame/bounds.rt) are called by
+[the HTTP/2 frame codec](../src/http2_frame.rt): `raw_header` uses `length24`
+and `stream31`, and `complete` and `encode` use `frame_end` before slicing
+input or mutating output. The total candidate contracts specify the exact
+24-bit unsigned big-endian payload length and its bound, the exact 31-bit
+stream identifier after removing only the reserved high bit, and
+`Some(9 + payload)` precisely when the 24-bit payload size and available
+bytes admit that end, otherwise `None`. On success the end is between 9 and
+16,777,224 inclusive and not greater than available. Widened arithmetic or
+a pre-addition cap avoids wrap. These are numeric relations for the
+[RFC 9113 §4.1 frame header](https://www.rfc-editor.org/rfc/rfc9113.html#name-frame-format),
+not negotiated frame-size/stream admission. Existing `FrameLimit`, flag and
+sender validation, field-block sequencing, raw discard accounting, session
+credit and listener paths remain outside the helper contracts. No change
+to caller-visible behavior is intended for admitted wire widths.
+The Rust-dialect wrappers and their byte operations are not separately
+functionally proved by these scalar contracts.
+
+The added deterministic native fixtures compare actual raw-header values
+against independent standard-library big-endian interpretation for every
+first byte and representative trailing byte patterns, all flag values in
+the listed kinds and incomplete header prefixes. They exercise complete and
+incomplete numeric ends at zero, byte carry, the initial limit and the full
+24-bit bound, admit a maximum-length declaration without allocating its
+payload, verify the encoded prefix and payload, preserve a suffix sentinel
+and leave the output unchanged on short rejection. These are finite
+behavior checks, not proofs of the flag mask, typed payload slices, byte
+copy equality, discard accounting, SETTINGS or field-block sequencing.
+The existing independent HTTP/2 wire/conformance fixtures remain mandatory.
+
+The [hosted isolated proof-control harness](../tests/http2_frame/check_proofs.py)
+requests `//:fang` from a temporary source copy, changing one length coefficient,
+retaining the reserved stream bit, rejecting the exact maximum payload and
+accepting a one-byte-short end separately. Only the matching production
+theorem diagnostic and RattleTheorem failure are accepted for each defect;
+an equivalent guard and restored original must both prove. Flag masking,
+exact encoded prefix and suffix sentinel remain finite fixture coverage;
+no fixture-only mutation rejection is claimed. Record actual exact
+hosted proof targets, verdicts, mutation outcomes and independent raw-wire
+results before describing this candidate as verified. [#339](https://github.com/hvckfy/Rattle-Fang/issues/339)
+remains open for broader payload and sequencing obligations; this slice
+does not extend the credit or listener work.
+
 ## Root crate: tested behavior and remaining guarantees
 
 The root [Bazel targets](../BUILD.bazel), [loopback test](../tests/exchange.rt) and [consumer targets](../tests/consumer/BUILD.bazel) execute the supported subset under the pinned compiler; see the exact exchange and consumer jobs above and the independent transport checks below.

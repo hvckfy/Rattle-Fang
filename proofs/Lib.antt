@@ -16,6 +16,9 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-length24-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-stream31-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_frame-bounds-frame_end-default_tactic
 
 pub buffered_partition {ℓ} : {A : Type ℓ} (start count : ℕ) (buf : List A)
     → take count (drop start buf) ++ drop (start + count) buf ≡ drop start buf
