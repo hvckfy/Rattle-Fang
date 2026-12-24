@@ -83,13 +83,22 @@ fn fragmented_success_and_pipeline() {
         assert!(ping[..PING.len()] == *PING);
         assert!(ping[PING.len()..] == *PING);
         socket.write_all(b"+PONG\r\n-ERR fixture\r\n").unwrap();
+        expect_eof(&mut socket);
     });
     let config = Config::new(address, Duration::from_secs(3)).unwrap();
     let mut client = Client::connect(&config).unwrap();
+    // SET fits exactly on its own. The earlier GET leaves too little room.
+    // No part of either command may precede the two PINGs on the wire.
+    let key = vec![0; 48_541];
+    let value = vec![0; 1_000_000];
+    let rejected = [Command::Get(b"key"), Command::Set(&key, &value)];
+    assert!(matches!(client.pipeline(&rejected), Err(Error::Limit)));
+    assert!(client.is_open());
     let replies = client.pipeline(&[Command::Ping, Command::Ping]).unwrap();
     assert_eq!(replies.len(), 2);
     assert!(matches!(&replies[0], Reply::Simple(bytes) if bytes.as_slice() == b"PONG"));
     assert!(matches!(&replies[1], Reply::ServerError));
+    client.close();
     t.join().unwrap();
 }
 

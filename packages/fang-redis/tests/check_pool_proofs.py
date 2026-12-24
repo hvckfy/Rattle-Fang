@@ -68,14 +68,22 @@ def main():
         work = Path(directory)
         for name in (".bazelversion", "BUILD.bazel", "MODULE.bazel"):
             shutil.copyfile(PACKAGE / name, work / name)
-        for name in ("src", "proofs", "tests"):
+        for name in ("src", "specs", "proofs", "tests"):
             shutil.copytree(PACKAGE / name, work / name)
         original = (work / "src/slots.rt").read_text()
         for case in CASES:
             check(work, original, *case)
         (work / "src/slots.rt").write_text(original)
-        print("Omit the library invariant from the temporary copy", flush=True)
-        (work / "proofs/Invariants.antt").rename(work / "omitted.antt")
+        print("Omit only the slots parametricity proof from the temporary copy", flush=True)
+        invariants = work / "proofs/Invariants.antt"
+        proofs = invariants.read_text()
+        parametricity = (
+            "pub slots-Slots-is_parametric {𝓁} : slots-Slots-is_parametric-goal {𝓁}\n"
+            "slots-Slots-is_parametric = grind length-map\n"
+        )
+        if proofs.count(parametricity) != 1:
+            raise SystemExit("Expected one slots parametricity proof")
+        invariants.write_text(proofs.replace(parametricity, ""))
         expect_rejection(
             build(work), "a missing invariant proof",
             "a type whose invariant depends on a type parameter's values needs `slots-Slots-is_parametric`",

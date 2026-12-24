@@ -78,12 +78,26 @@ jobs:
         run: |
           if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
               packages/fang-postgres/BUILD.bazel packages/fang-postgres/src/{slots,pool,connection}.rt \
-              packages/fang-postgres/proofs packages/fang-postgres/tests/check_pool_proofs.py \
+              packages/fang-postgres/{specs,proofs} packages/fang-postgres/tests/check_pool_proofs.py \
               .github/workflows/fang-postgres.yml; then
             echo "No pool proof changes"
             exit 0
           fi
           python3 packages/fang-postgres/tests/check_pool_proofs.py
+      - name: Check PostgreSQL session proof rejection on session changes or manual runs
+        if: github.event_name != 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
+              packages/fang-postgres/{BUILD.bazel,MODULE.bazel*,.bazel*} \
+              packages/fang-postgres/src/{lib,accounting,connection,protocol,wire}.rt \
+              packages/fang-postgres/{specs,proofs} packages/fang-postgres/tests/check_session_proofs.py \
+              .github/workflows/fang-postgres.yml; then
+            echo "No session proof changes"
+            exit 0
+          fi
+          python3 packages/fang-postgres/tests/check_session_proofs.py
       - name: Start isolated PostgreSQL services
         env:
           POSTGRES_IMAGE: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
