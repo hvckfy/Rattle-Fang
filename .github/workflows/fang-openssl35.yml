@@ -1,0 +1,48 @@
+name: Fang OpenSSL 3.5 feasibility
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-openssl35/**'
+      - 'packages/fang-openssl-backend/provenance/source-pin.txt'
+      - '.github/workflows/fang-openssl35.yml'
+      - '.bazelversion'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-openssl35/**'
+      - 'packages/fang-openssl-backend/provenance/source-pin.txt'
+      - '.github/workflows/fang-openssl35.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  isolated-provider:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - name: Verify source provenance, build private static provider, run upstream and independent feature probes
+        run: bash packages/fang-openssl35/verify-provider.sh
+      - name: Retain provenance, test and linker evidence (no private build or key material)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: openssl35-feasibility-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fang-openssl35-evidence
+          if-no-files-found: warn
+          retention-days: 30

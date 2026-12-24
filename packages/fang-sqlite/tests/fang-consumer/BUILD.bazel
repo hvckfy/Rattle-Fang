@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+rattle_binary(
+    name = "app_example",
+    root = "app_example.rt",
+    srcs = ["app_example.rt"],
+    deps = ["@fang//:fang", "@fang_sqlite//:fang_sqlite", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["fang_sqlite::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+)

@@ -1,0 +1,117 @@
+name: Fang RabbitMQ package
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-rabbitmq/**'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-rabbitmq.yml'
+      - 'src/**'
+      - 'proofs/**'
+      - 'MODULE.bazel*'
+      - 'BUILD.bazel'
+      - '.bazel*'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-rabbitmq/**'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-rabbitmq.yml'
+      - 'src/**'
+      - 'proofs/**'
+      - 'MODULE.bazel*'
+      - 'BUILD.bazel'
+      - '.bazel*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+      - name: Install existing pinned Ubuntu OpenSSL 3 security package for optional TLS only
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Proof-enabled native package and fragmented protocol controls
+        working-directory: packages/fang-rabbitmq
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_rabbitmq //:protocol_test //:backend
+          test ! -s bazel-bin/protocol_test.verdict.axioms
+          test ! -s bazel-bin/backend.verdict.axioms
+          timeout 45s bazel-bin/protocol_test
+      - name: Proof-enabled independent Fang consumer
+        working-directory: packages/fang-rabbitmq/tests/fang-consumer
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example
+          test ! -s bazel-bin/app_example.verdict.axioms
+      - name: Conditional proof-enabled optional TLS adapter
+        working-directory: packages/fang-rabbitmq/tls
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false //:fang_rabbitmq_tls //:backend_tls
+          test -s bazel-bin/backend_tls.verdict.axioms
+          awk '/^axiom / { sub(/,$/, "", $2); print $2 }' bazel-bin/backend_tls.verdict.axioms > /tmp/fang-rabbitmq-axioms
+          LC_ALL=C sort -u /tmp/fang-rabbitmq-axioms > /tmp/fang-rabbitmq-actual
+          cat > /tmp/fang-rabbitmq-approved <<'EOF'
+          fang_tls_openssl::ffi::fang_crypto_cleanse
+          fang_tls_openssl::ffi::fang_crypto_constant_time_eq
+          fang_tls_openssl::ffi::fang_crypto_hmac_sha256
+          fang_tls_openssl::ffi::fang_crypto_pbkdf2_sha256
+          fang_tls_openssl::ffi::fang_crypto_random_fill
+          fang_tls_openssl::ffi::fang_crypto_sha256
+          fang_tls_openssl::ffi::fang_tls_close
+          fang_tls_openssl::ffi::fang_tls_open
+          fang_tls_openssl::ffi::fang_tls_read
+          fang_tls_openssl::ffi::fang_tls_write
+          EOF
+          diff -u /tmp/fang-rabbitmq-approved /tmp/fang-rabbitmq-actual
+          cat bazel-bin/backend_tls.verdict.axioms
+      - name: Exercise pinned real RabbitMQ TCP and authenticated TLS broker, plus Fang consumer
+        working-directory: packages/fang-rabbitmq
+        run: bash ci/backend.sh

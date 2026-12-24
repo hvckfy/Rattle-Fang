@@ -57,6 +57,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          fetch-depth: ${{ matrix.backend == '' && '0' || '1' }}
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -82,6 +83,19 @@ jobs:
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:resp_test
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fault_integration
           timeout 30s bazel-bin/fault_integration
+      - name: Check Redis pool proof rejection on pool changes or manual runs
+        if: matrix.backend == '' && github.event_name != 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ] && git diff --quiet "$BASE_SHA...HEAD" -- \
+              packages/fang-redis/BUILD.bazel packages/fang-redis/src/{slots,pool}.rt \
+              packages/fang-redis/proofs \
+              packages/fang-redis/tests/check_pool_proofs.py .github/workflows/fang-redis.yml; then
+            echo "No pool proof changes"
+            exit 0
+          fi
+          python3 packages/fang-redis/tests/check_pool_proofs.py
       - name: Build service integration executable
         if: matrix.backend != ''
         working-directory: packages/fang-redis

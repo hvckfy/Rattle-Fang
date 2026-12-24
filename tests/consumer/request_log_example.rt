@@ -1,0 +1,112 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, Cors, Request, RequestLogDraft, RequestLogEvent,
+    RequestLogRoute, RequestValues, Response, Server, ServerConfig, Status, testing::exchange};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+fn early(req: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+    if req.path() == b"/early" { Ok(Some(Response::new(Status::Accepted, Vec::new()).ok_or(ApplicationError::Internal)?)) }
+    else { Ok(None) }
+}
+
+fn classify(event: &RequestLogEvent<'_>) -> usize {
+    assert!(event.elapsed.is_some(), "hosted monotonic clock must be available");
+    match event.route {
+        RequestLogRoute::Matched { method, pattern } => {
+            assert_eq!(method, b"GET");
+            assert_eq!(event.draft, RequestLogDraft::Buffered);
+            match pattern {
+                b"/items/:id" => { assert_eq!(event.status, Some(200)); 0 }
+                b"/early" => { assert_eq!(event.status, Some(202)); 1 }
+                b"/fail" => { assert_eq!(event.status, Some(500)); 2 }
+                _ => panic!("unexpected registered route label"),
+            }
+        }
+        RequestLogRoute::NotFound => { assert_eq!(event.status, Some(404)); 3 }
+        RequestLogRoute::MethodNotAllowed => { assert_eq!(event.status, Some(405)); 4 }
+        RequestLogRoute::CorsPreflight => { assert_eq!(event.status, Some(204)); 5 }
+        RequestLogRoute::InvalidUpgrade => {
+            assert_eq!(event.status, Some(400));
+            assert_eq!(event.draft, RequestLogDraft::Rejected);
+            6
+        }
+    }
+}
+
+fn do_requests(address: SocketAddr) -> io::Result<()> {
+    let requests: &[(&[u8], &[u8])] = &[
+        (b"GET /items/private-id?secret=private-query HTTP/1.1\r\nHost:x\r\nAuthorization: Bearer private-token\r\nConnection: close\r\n\r\n", b"HTTP/1.1 200 OK\r\n"),
+        (b"GET /early?secret=private-query HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"HTTP/1.1 202 Accepted\r\n"),
+        (b"GET /fail HTTP/1.1\r\nHost:x\r\nX-Private: private-header\r\nConnection: close\r\n\r\n", b"HTTP/1.1 500 Internal Server Error\r\n"),
+        (b"GET /private-miss?private-query HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"HTTP/1.1 404 Not Found\r\n"),
+        (b"PRIVATE /items/private-id HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"HTTP/1.1 405 Method Not Allowed\r\n"),
+        (b"OPTIONS /items/private-id HTTP/1.1\r\nHost:x\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: GET\r\nConnection: close\r\n\r\n", b"HTTP/1.1 204 No Content\r\n"),
+        (b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"HTTP/1.1 400 Bad Request\r\n"),
+    ];
+    let timeout = Duration::from_secs(5);
+    for &(request, status) in requests {
+        let mut client = TcpStream::connect_timeout(&address, timeout)?;
+        client.set_read_timeout(Some(timeout))?;
+        client.set_write_timeout(Some(timeout))?;
+        client.write_all(request)?;
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire)?;
+        assert!(wire.starts_with(status));
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let counts = Arc::new(Mutex::new([0usize; 7]));
+    let captured = counts.clone();
+    let mut app = App::new();
+    app.get(b"/items/:id", |_, _| Response::text("ok"))?;
+    app.get(b"/early", |_, _| panic!("the middleware returns early"))?;
+    app.get(b"/fail", |_, _| Err(ApplicationError::Internal))?;
+    app.websocket(b"/ws", |_, _| panic!("this is not an upgrade request"))?;
+    app.use_middleware(early);
+    app.enable_cors(Cors::new().allow_origin(b"https://app.example").unwrap());
+    app.set_request_log_sink(move |event| {
+        let index = classify(event);
+        captured.lock().unwrap()[index] += 1;
+    });
+    let router = app.into_router()?;
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default())?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let client = scope.spawn(|| {
+            let result = thread::scope(|clients| -> io::Result<()> {
+                let mut handles = Vec::new();
+                for _ in 0..4 { handles.push(clients.spawn(|| do_requests(address))); }
+                let mut result = Ok(());
+                for handle in handles {
+                    if let Err(error) = handle.join().unwrap() { result = Err(error); }
+                }
+                result
+            });
+            stop.store(true, Ordering::Release);
+            result
+        });
+        let result = server.run_concurrent(&router, &stop, ConcurrentConfig {
+            workers: 4, queue_capacity: 16, drain_timeout: Duration::ZERO,
+        });
+        client.join().unwrap()?;
+        result
+    })?;
+    assert_eq!(*counts.lock().unwrap(), [4usize; 7]);
+
+    // An ordinary second router has no sink, and synthetic exchange need not
+    // register or supply observation state.
+    let mut disabled = App::new();
+    disabled.get(b"/items/:id", |_, _| Response::text("ok"))?;
+    let wire = exchange(&disabled.into_router()?, b"GET /items/private-id HTTP/1.0\r\n\r\n").unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+    assert_eq!(*counts.lock().unwrap(), [4usize; 7]);
+    Ok(())
+}

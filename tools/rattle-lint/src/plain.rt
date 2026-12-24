@@ -1,0 +1,207 @@
+#![dialect(Rust)]
+
+// Declaration headers only; deliberately no examination inside bodies. Never infer the effective module dialect, prove a
+// contract, or scan a proof/body's contents for would-be Fang declarations.
+use crate::{lexer::{Failure, Kind, Token}, naming::{self,Scan}, Rule};
+
+fn text<'a>(src:&'a [u8],tokens:&[Token],i:usize)->&'a [u8]{
+    match tokens.get(i){Some(v)=>v.text(src),None=>b""}
+}
+fn name(tokens:&[Token],i:usize)->bool{
+    matches!(tokens.get(i),Some(v) if v.kind==Kind::Name)
+}
+fn unsupported(tokens:&[Token],i:usize)->Failure{
+    let at=match tokens.get(i){Some(v)=>v.start,None=>tokens.last().map(|v|v.end).unwrap_or(0)};
+    Failure{at,limit:false}
+}
+fn literal_marker(src:&[u8],tokens:&[Token],i:usize,dialect:&[u8])->bool{
+    text(src,tokens,i)==b"#"&&text(src,tokens,i+1)==b"!"&&text(src,tokens,i+2)==b"["
+        &&text(src,tokens,i+3)==b"dialect"&&text(src,tokens,i+4)==b"("
+        &&text(src,tokens,i+5)==dialect&&text(src,tokens,i+6)==b")"&&text(src,tokens,i+7)==b"]"
+}
+// Leave explicit Rust and malformed/other dialect headers to the original
+// Rust scanner, which rejects unknown/misplaced attributes. Absent markers
+// select only common surface forms, never Rust-dialect semantics.
+pub(crate) fn candidate(src:&[u8],tokens:&[Token])->bool{
+    let mut i=0;
+    while text(src,tokens,i)==b"#"{
+        let bracket=if text(src,tokens,i+1)==b"!"{i+2}else{i+1};
+        if text(src,tokens,bracket)!=b"["{return false;}
+        if text(src,tokens,bracket+1)==b"dialect"{
+            return i==0&&literal_marker(src,tokens,i,b"Rattle");
+        }
+        i=tokens[bracket].mate+1;
+    }
+    true
+}
+fn path_end(src:&[u8],tokens:&[Token],mut i:usize)->Result<usize,Failure>{
+    if !name(tokens,i){return Err(unsupported(tokens,i));}
+    i+=1;
+    while text(src,tokens,i)==b":"&&text(src,tokens,i+1)==b":"{
+        if !name(tokens,i+2){return Err(unsupported(tokens,i+2));}
+        i+=3;
+    }
+    Ok(i)
+}
+// No wildcard/alias/nested trees: accept paths and a flat group of names.
+fn import_end(src:&[u8],tokens:&[Token],mut i:usize)->Result<usize,Failure>{
+    if !name(tokens,i){return Err(unsupported(tokens,i));}
+    i+=1;
+    while text(src,tokens,i)==b":"&&text(src,tokens,i+1)==b":"{
+        i+=2;
+        if text(src,tokens,i)==b"{"{
+            let end=tokens[i].mate;
+            i+=1;
+            if i==end{return Err(unsupported(tokens,i));}
+            loop{
+                if !name(tokens,i){return Err(unsupported(tokens,i));}
+                i+=1;
+                if i==end{break;}
+                if text(src,tokens,i)!=b","{return Err(unsupported(tokens,i));}
+                i+=1;if i==end{break;}
+            }
+            i=end+1;break;
+        }
+        if !name(tokens,i){return Err(unsupported(tokens,i));}
+        i+=1;
+    }
+    if text(src,tokens,i)!=b";"{return Err(unsupported(tokens,i));}
+    Ok(i+1)
+}
+fn lifetime(src:&[u8],tokens:&[Token],i:usize)->bool{
+    matches!(tokens.get(i),Some(t) if t.kind==Kind::Other&&t.text(src).starts_with(b"'"))
+}
+// Only simple paths/generic path arguments, references, slices, and unit.
+// Fixed nesting bound is independent from the lexer's group/depth bound.
+fn type_end(src:&[u8],tokens:&[Token],mut i:usize,depth:usize)->Result<usize,Failure>{
+    if depth>=16{return Err(unsupported(tokens,i));}
+    if text(src,tokens,i)==b"&"{
+        i+=1;if lifetime(src,tokens,i){i+=1;}
+        if text(src,tokens,i)==b"mut"{i+=1;}
+        return type_end(src,tokens,i,depth+1);
+    }
+    if text(src,tokens,i)==b"["{
+        let end=tokens[i].mate;
+        if type_end(src,tokens,i+1,depth+1)?!=end{return Err(unsupported(tokens,i));}
+        return Ok(end+1);
+    }
+    if text(src,tokens,i)==b"("&&text(src,tokens,i+1)==b")"{return Ok(i+2);}
+    let mut j=path_end(src,tokens,i)?;
+    if text(src,tokens,j)==b"<"{
+        j+=1;
+        loop{
+            if lifetime(src,tokens,j){j+=1;}else{j=type_end(src,tokens,j,depth+1)?;}
+            if text(src,tokens,j)==b">"{return Ok(j+1);}
+            if text(src,tokens,j)!=b","{return Err(unsupported(tokens,j));}
+            j+=1;
+        }
+    }
+    Ok(j)
+}
+fn builtin_derive(value:&[u8])->bool{
+    value==b"Debug"||value==b"Clone"||value==b"Copy"||value==b"Default"||
+    value==b"Eq"||value==b"PartialEq"||value==b"Ord"||value==b"PartialOrd"||value==b"Hash"
+}
+fn attribute_end(src:&[u8],tokens:&[Token],i:usize)->Result<usize,Failure>{
+    if text(src,tokens,i+1)!=b"["{return Err(unsupported(tokens,i));}
+    let end=tokens[i+1].mate;let attr=text(src,tokens,i+2);
+    if end==i+3&&(attr==b"total"||attr==b"partial"||attr==b"never_panics"||attr==b"test"){return Ok(end+1);}
+    if text(src,tokens,i+3)!=b"("||tokens[i+3].mate+1!=end{return Err(unsupported(tokens,i));}
+    if attr==b"cfg"&&end==i+6&&text(src,tokens,i+4)==b"test"{return Ok(end+1);}
+    if attr!=b"derive"{return Err(unsupported(tokens,i));}
+    let mut j=i+4;let tail=tokens[i+3].mate;
+    loop{
+        if !builtin_derive(text(src,tokens,j)){return Err(unsupported(tokens,j));}
+        j+=1;if j==tail{break;}
+        if text(src,tokens,j)!=b","{return Err(unsupported(tokens,j));}
+        j+=1;if j==tail{break;}
+    }
+    Ok(end+1)
+}
+fn literal_end(src:&[u8],tokens:&[Token],i:usize)->Result<usize,Failure>{
+    let numeral=|j:usize|matches!(tokens.get(j),Some(t) if t.kind==Kind::Other && t.text(src).first().is_some_and(|c|c.is_ascii_digit()));
+    if text(src,tokens,i)==b"-"&&numeral(i+1){return Ok(i+2);}
+    if numeral(i)||matches!(tokens.get(i),Some(t) if t.kind==Kind::Literal)||text(src,tokens,i)==b"true"||text(src,tokens,i)==b"false"{return Ok(i+1);}
+    Err(unsupported(tokens,i))
+}
+fn record(scan:&mut Scan,src:&[u8],token:Token,rule:Rule)->Result<(),Failure>{
+    naming::add(scan,src,token,rule).map_err(|at|Failure{at,limit:true})
+}
+pub(crate) fn scan(src:&[u8],tokens:&[Token])->Result<(Scan,usize),Failure>{
+    let mut scan=Scan{findings:Vec::new(),examined:0,skipped:0};
+    let mut opaque=0usize;
+    let mut i=0;
+    if literal_marker(src,tokens,i,b"Rattle"){opaque+=1;i+=8;}
+    while i<tokens.len(){
+        while text(src,tokens,i)==b"#"{
+            i=attribute_end(src,tokens,i)?;opaque+=1;
+        }
+        let visible=text(src,tokens,i)==b"pub";
+        if text(src,tokens,i)==b"pub"{
+            i+=1;
+            if text(src,tokens,i)==b"("{
+                let vis=text(src,tokens,i+1);
+                if text(src,tokens,i+2)!=b")"||!(vis==b"super"||vis==b"crate"||vis==b"self"){
+                    return Err(unsupported(tokens,i));
+                }
+                i+=3;
+            }
+        }
+        let kind=text(src,tokens,i);
+        if kind==b"use"{
+            i=import_end(src,tokens,i+1)?;scan.skipped+=1;continue;
+        }
+        if kind==b"impl"&&!visible{
+            // Inherent path only. Never lint or rename an implementation's
+            // members here. Trait/generic/where forms remain unsupported.
+            i=path_end(src,tokens,i+1)?;
+            if text(src,tokens,i)!=b"{"{return Err(unsupported(tokens,i));}
+            opaque+=1;scan.skipped+=1;i=tokens[i].mate+1;continue;
+        }
+        if kind==b"mod"||kind==b"struct"||kind==b"enum"{
+            if !name(tokens,i+1){return Err(unsupported(tokens,i+1));}
+            let ident=tokens[i+1];i+=2;
+            if text(src,tokens,i)==b"{"{
+                opaque+=1;scan.skipped+=1;i=tokens[i].mate+1;
+            }else if (kind==b"mod"||kind==b"struct")&&text(src,tokens,i)==b";"{i+=1;}
+            else if kind==b"struct"&&text(src,tokens,i)==b"("{
+                opaque+=1;scan.skipped+=1;i=tokens[i].mate+1;
+                if text(src,tokens,i)!=b";"{return Err(unsupported(tokens,i));}
+                i+=1;
+            }else{return Err(unsupported(tokens,i));}
+            record(&mut scan,src,ident,if kind==b"mod"{Rule::Snake}else{Rule::Pascal})?;
+            continue;
+        }
+        if kind==b"const"{
+            if !name(tokens,i+1)||text(src,tokens,i+2)!=b":"{return Err(unsupported(tokens,i));}
+            let ident=tokens[i+1];i=type_end(src,tokens,i+3,0)?;
+            if text(src,tokens,i)!=b"="{return Err(unsupported(tokens,i));}
+            i=literal_end(src,tokens,i+1)?;
+            if text(src,tokens,i)!=b";"{return Err(unsupported(tokens,i));}
+            record(&mut scan,src,ident,Rule::Upper)?;i+=1;continue;
+        }
+        if text(src,tokens,i)!=b"fn"||!name(tokens,i+1)||text(src,tokens,i+2)!=b"("{
+            return Err(unsupported(tokens,i));
+        }
+        let ident=tokens[i+1];let params=i+2;
+        opaque+=1;i=tokens[params].mate+1;
+        if text(src,tokens,i)==b"-"&&text(src,tokens,i+1)==b">"{
+            i=type_end(src,tokens,i+2,0)?;
+        }
+        while text(src,tokens,i)==b"requires"||text(src,tokens,i)==b"ensures"{
+            i+=1;
+            if name(tokens,i){
+                let label=text(src,tokens,i);
+                if label==b"requires"||label==b"ensures"{return Err(unsupported(tokens,i));}
+                i+=1;
+            }
+            if text(src,tokens,i)!=b"{"||tokens[i].mate==i+1{return Err(unsupported(tokens,i));}
+            opaque+=1;i=tokens[i].mate+1;
+        }
+        if text(src,tokens,i)!=b"{"{return Err(unsupported(tokens,i));}
+        record(&mut scan,src,ident,Rule::Snake)?;
+        opaque+=1;scan.skipped+=1;i=tokens[i].mate+1;
+    }
+    if scan.examined==0{return Err(unsupported(tokens,0));}
+    Ok((scan,opaque))
+}

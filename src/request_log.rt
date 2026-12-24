@@ -1,0 +1,54 @@
+use std::time::Duration;
+
+/// Low-cardinality dispatch label. Matched values borrow the registered
+/// method and fully mounted pattern, never the incoming path or method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestLogRoute<'a> {
+    Matched { method: &'a [u8], pattern: &'a [u8] },
+    NotFound,
+    MethodNotAllowed,
+    CorsPreflight,
+    InvalidUpgrade,
+}
+
+/// The kind of response draft returned by routing. A transport may later
+/// reject or replace a draft, or fail before sending it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestLogDraft {
+    Buffered,
+    Stream,
+    Upgrade,
+    Deferred,
+    Rejected,
+}
+
+/// One observed compiled-router dispatch, before transport serialization.
+/// Borrowed labels are valid only during the call to the inline sink.
+pub struct RequestLogEvent<'a> {
+    pub route: RequestLogRoute<'a>,
+    /// Draft HTTP status, not proof of a transmitted response. None means
+    /// the internal draft did not supply a recognizable status.
+    pub status: Option<u16>,
+    pub draft: RequestLogDraft,
+    /// Elapsed dispatch time, excluding the sink. None on clock failure.
+    pub elapsed: Option<Duration>,
+}
+
+pub(super) type RequestLogSink = Box<dyn Fn(&RequestLogEvent<'_>) + Send + Sync + 'static>;
+
+/// This conversion cannot make a diagnostic change the outcome of dispatch.
+pub(super) fn status_number(reason: &[u8]) -> Option<u16> {
+    let digits = reason.get(..3)?;
+    if !digits.iter().all(|d| d.is_ascii_digit()) { return None; }
+    Some(u16::from(digits[0] - b'0') * 100 + u16::from(digits[1] - b'0') * 10 + u16::from(digits[2] - b'0'))
+}
+
+#[test]
+fn status_numbers_do_not_wrap_or_inspect_diagnostic_data() {
+    assert_eq!(status_number(b"200 OK"), Some(200));
+    assert_eq!(status_number(b"101 Switching Protocols"), Some(101));
+    assert_eq!(status_number(b"503 Service Unavailable"), Some(503));
+    assert_eq!(status_number(b""), None);
+    assert_eq!(status_number(b"2a0"), None);
+    assert_eq!(status_number(b"999"), Some(999));
+}

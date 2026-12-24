@@ -1,0 +1,258 @@
+load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# Exact source-tag install headers: static .h plus configured .h.in.
+# Keep this list in sync with the authenticated release, never the system include directory.
+_HEADERS = [
+    "aes.h",
+    "asn1.h",
+    "asn1err.h",
+    "asn1t.h",
+    "async.h",
+    "asyncerr.h",
+    "bio.h",
+    "bioerr.h",
+    "blowfish.h",
+    "bn.h",
+    "bnerr.h",
+    "buffer.h",
+    "buffererr.h",
+    "byteorder.h",
+    "camellia.h",
+    "cast.h",
+    "cmac.h",
+    "cmp.h",
+    "cmp_util.h",
+    "cmperr.h",
+    "cms.h",
+    "cmserr.h",
+    "comp.h",
+    "comperr.h",
+    "conf.h",
+    "conf_api.h",
+    "conferr.h",
+    "configuration.h",
+    "conftypes.h",
+    "core.h",
+    "core_dispatch.h",
+    "core_names.h",
+    "core_object.h",
+    "crmf.h",
+    "crmferr.h",
+    "crypto.h",
+    "cryptoerr.h",
+    "cryptoerr_legacy.h",
+    "ct.h",
+    "cterr.h",
+    "decoder.h",
+    "decodererr.h",
+    "des.h",
+    "dh.h",
+    "dherr.h",
+    "dsa.h",
+    "dsaerr.h",
+    "dtls1.h",
+    "e_os2.h",
+    "e_ostime.h",
+    "ebcdic.h",
+    "ec.h",
+    "ecdh.h",
+    "ecdsa.h",
+    "ecerr.h",
+    "encoder.h",
+    "encodererr.h",
+    "engine.h",
+    "engineerr.h",
+    "err.h",
+    "ess.h",
+    "esserr.h",
+    "evp.h",
+    "evperr.h",
+    "fips_names.h",
+    "fipskey.h",
+    "hmac.h",
+    "hpke.h",
+    "http.h",
+    "httperr.h",
+    "idea.h",
+    "indicator.h",
+    "kdf.h",
+    "kdferr.h",
+    "lhash.h",
+    "macros.h",
+    "md2.h",
+    "md4.h",
+    "md5.h",
+    "mdc2.h",
+    "ml_kem.h",
+    "modes.h",
+    "obj_mac.h",
+    "objects.h",
+    "objectserr.h",
+    "ocsp.h",
+    "ocsperr.h",
+    "opensslconf.h",
+    "opensslv.h",
+    "ossl_typ.h",
+    "param_build.h",
+    "params.h",
+    "pem.h",
+    "pem2.h",
+    "pemerr.h",
+    "pkcs12.h",
+    "pkcs12err.h",
+    "pkcs7.h",
+    "pkcs7err.h",
+    "prov_ssl.h",
+    "proverr.h",
+    "provider.h",
+    "quic.h",
+    "rand.h",
+    "randerr.h",
+    "rc2.h",
+    "rc4.h",
+    "rc5.h",
+    "ripemd.h",
+    "rsa.h",
+    "rsaerr.h",
+    "safestack.h",
+    "seed.h",
+    "self_test.h",
+    "sha.h",
+    "srp.h",
+    "srtp.h",
+    "ssl.h",
+    "ssl2.h",
+    "ssl3.h",
+    "sslerr.h",
+    "sslerr_legacy.h",
+    "stack.h",
+    "store.h",
+    "storeerr.h",
+    "symhacks.h",
+    "thread.h",
+    "tls1.h",
+    "trace.h",
+    "ts.h",
+    "tserr.h",
+    "txt_db.h",
+    "types.h",
+    "ui.h",
+    "uierr.h",
+    "whrlpool.h",
+    "x509.h",
+    "x509_acert.h",
+    "x509_vfy.h",
+    "x509err.h",
+    "x509v3.h",
+    "x509v3err.h",
+]
+_INSTALLED_HEADERS = ["dist/include/openssl/" + header for header in _HEADERS]
+_PLATFORM = ["@platforms//os:linux", "@platforms//cpu:x86_64"]
+
+# This candidate intentionally uses the reviewed Ubuntu-host tools and is not
+# claimed hermetic or reproducible across arbitrary toolchains. Host compiler
+# modeling/clean toolchain replay are still acceptance gates. Do not share a
+# disk/remote cache across machines while host tools are implicit.
+genrule(
+    name = "build_private_provider",
+    srcs = ["@fang_pinned_openssl_source//:source.tar.gz"],
+    tools = ["build-provider.sh"],
+    outs = _INSTALLED_HEADERS + [
+        "dist/lib/libfang_openssl35_ssl.a",
+        "dist/lib/libfang_openssl35_crypto.a",
+        "dist/LICENSE.txt",
+        "dist/build-evidence.txt",
+    ],
+    cmd = "bash $(location build-provider.sh) $(location @fang_pinned_openssl_source//:source.tar.gz) $(RULEDIR)/dist",
+    tags = ["no-cache", "no-remote-exec"],
+    target_compatible_with = _PLATFORM,
+)
+cc_import(
+    name = "crypto_archive",
+    static_library = "dist/lib/libfang_openssl35_crypto.a",
+    visibility = ["//visibility:private"],
+    target_compatible_with = _PLATFORM,
+)
+cc_import(
+    name = "ssl_archive",
+    static_library = "dist/lib/libfang_openssl35_ssl.a",
+    visibility = ["//visibility:private"],
+    target_compatible_with = _PLATFORM,
+)
+# One configuration setting belongs to this canonical module identity.
+# Consuming roots select the mode once, for the entire target graph.
+string_flag(
+    name = "mode",
+    build_setting_default = "isolated",
+    values = ["isolated", "system"],
+    visibility = ["//visibility:public"],
+)
+config_setting(
+    name = "isolated_mode",
+    flag_values = {":mode": "isolated"},
+)
+config_setting(
+    name = "system_mode",
+    flag_values = {":mode": "system"},
+)
+cc_library(
+    name = "selection_header",
+    hdrs = [
+        "include/fang_openssl_backend/selection.h",
+        "include/fang_openssl_backend/tls_profile.h",
+    ],
+    includes = ["include"],
+    visibility = ["//visibility:private"],
+)
+cc_library(
+    name = "isolated_backend",
+    hdrs = _INSTALLED_HEADERS,
+    includes = ["dist/include"],
+    defines = ["FANG_OPENSSL_ISOLATED=1"],
+    deps = [":selection_header", ":ssl_archive", ":crypto_archive"],
+    linkopts = ["-pthread", "-ldl"],
+    visibility = ["//visibility:private"],
+    target_compatible_with = _PLATFORM,
+)
+cc_library(
+    name = "system_backend",
+    defines = ["FANG_OPENSSL_SYSTEM=1"],
+    deps = [":selection_header"],
+    # Preserves the existing legacy system linkage; not a second fallback.
+    linkopts = ["-lssl", "-lcrypto", "-pthread"],
+    visibility = ["//visibility:private"],
+    target_compatible_with = _PLATFORM,
+)
+cc_library(
+    name = "openssl",
+    deps = select({
+        ":isolated_mode": [":isolated_backend"],
+        ":system_mode": [":system_backend"],
+    }, no_match_error = "Select exactly one Fang OpenSSL backend: isolated or system."),
+    visibility = ["//visibility:public"],
+    target_compatible_with = _PLATFORM,
+)
+
+# Analysis-only negative fixture. Intentionally unsupported; CI checks its
+# closure is rejected before any action runs. Never link/run this fixture.
+cc_binary(
+    name = "mixed_provider_graph_rejected",
+    srcs = ["tests/mixed_graph_fixture.c"],
+    deps = [":isolated_backend", ":system_backend"],
+    tags = ["manual"],
+    visibility = ["//visibility:private"],
+    target_compatible_with = _PLATFORM,
+)
+filegroup(
+    name = "license",
+    srcs = ["dist/LICENSE.txt"],
+    visibility = ["//visibility:public"],
+)
+filegroup(
+    name = "build_evidence",
+    srcs = ["dist/build-evidence.txt"],
+    visibility = ["//visibility:public"],
+)

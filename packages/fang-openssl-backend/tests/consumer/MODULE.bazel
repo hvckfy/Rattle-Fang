@@ -1,0 +1,4 @@
+module(name = "fang_openssl_backend_consumer")
+bazel_dep(name = "fang_openssl_backend", version = "0.1.0")
+local_path_override(module_name = "fang_openssl_backend", path = "../..")
+bazel_dep(name = "rules_cc", version = "0.2.18")
