@@ -14,6 +14,16 @@ import exercise_logical
 
 
 class ProfileTests(unittest.TestCase):
+    def test_generated_meter_proof_import_precedes_definitions(self):
+        imports = "from Rattle.core.specs.Lemmas.Auto use auto\n"
+        definitions = "\npub ruleset root-default_tactic = (auto)\n"
+        addition = "pub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n"
+        self.assertEqual(prepare_core.add_meter_proof_import(imports + definitions),
+                         imports + addition + definitions)
+        for text in (definitions, imports + imports + definitions):
+            with self.assertRaises(ValueError):
+                prepare_core.add_meter_proof_import(text)
+
     def test_logical_counter_anchors_observe_actual_mutation(self):
         self.assertEqual(tuple(name.lower() for name in prepare_core.LOGICAL_NAMES), exercise.LOGICAL_NAMES)
         take, hold, release = [new for _, new in prepare_core.LOGICAL_COUNTERS["src/body_budget.rt"]]
