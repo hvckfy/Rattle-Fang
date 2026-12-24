@@ -564,8 +564,8 @@ impl<'a> Session<'a> {
                 body.extend_from_slice(bytes);
             }
             // An early bounded rejection is already responding. Discard
-            // received DATA, credit the connection only and cancel it after
-            // the response. No extra body is collected.
+            // received DATA, credit only the connection and cancel any
+            // unfinished upload after the response.
             Phase::Reply(reply) if reply.reset_after => return self.receive_credit(id, wire_bytes, false),
             _ => return Err(Fatal(INTERNAL)),
         }
@@ -1148,21 +1148,25 @@ fn expect_is_answered_without_body_and_then_stream_cancelled() {
 
 #[test]
 fn data_during_early_rejection_restores_only_connection_credit() {
-    let budget = BodyBudget::new(STREAM_BYTES);
-    let mut session = established(&budget);
-    let extra = [hpack::Header { name: b"expect".to_vec(), value: b"100-continue".to_vec(), sensitive: false }];
-    session.receive(&client(Kind::Headers, END_HEADERS, 1, &request_block(b"POST", &extra)), 0).unwrap();
-    session.receive(&client(Kind::Data, 8, 1, &[2,97,0,0]), 0).unwrap();
-    assert_eq!(session.state.receive_available(), 65531);
-    assert_eq!(session.state.stream_receive_available(1), Some(65531));
-    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,8,0,0,0,0,0,0,0,0,4]);
-    assert_eq!(session.state.receive_available(), 65535);
-    assert_eq!(session.state.stream_receive_available(1), Some(65531));
-    assert_eq!(parsed_status(&take_wire(&mut session).unwrap()), b"417");
-    assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,1,0,0,0,0]);
-    assert_eq!(session.state.stream_receive_available(1), None);
-    assert!(session.output().unwrap().is_none());
-    assert!(!session.has_work());
+    for flags in [8, 8 | END_STREAM] {
+        let budget = BodyBudget::new(STREAM_BYTES);
+        let mut session = established(&budget);
+        let extra = [hpack::Header { name: b"expect".to_vec(), value: b"100-continue".to_vec(), sensitive: false }];
+        session.receive(&client(Kind::Headers, END_HEADERS, 1, &request_block(b"POST", &extra)), 0).unwrap();
+        session.receive(&client(Kind::Data, flags, 1, &[2,97,0,0]), 0).unwrap();
+        assert_eq!(session.state.receive_available(), 65531);
+        assert_eq!(session.state.stream_receive_available(1), Some(65531));
+        assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,8,0,0,0,0,0,0,0,0,4]);
+        assert_eq!(session.state.receive_available(), 65535);
+        assert_eq!(session.state.stream_receive_available(1), Some(65531));
+        assert_eq!(parsed_status(&take_wire(&mut session).unwrap()), b"417");
+        if flags & END_STREAM == 0 {
+            assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,1,0,0,0,0]);
+        }
+        assert_eq!(session.state.stream_receive_available(1), None);
+        assert!(session.output().unwrap().is_none());
+        assert!(!session.has_work());
+    }
 }
 
 #[test]
