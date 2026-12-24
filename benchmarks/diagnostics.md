@@ -134,6 +134,137 @@ The independent [backlog run 50703336477, attempt 1](https://github.com/hvckfy/R
 
 This replication again observed at least one 100 ms tail in every 128-backlog cell except one, and none in the 4096-backlog arm. However, the 128-backlog 4,096-request synchronized control varied sharply between repetitions (3,867 and 37,029 requests/s, with 132 and zero tails), demonstrating substantial run-to-run variation. Across both runs, this is repeated workload-specific evidence consistent with a backlog effect on connection-establishment tails, not proof of a universal causal mechanism, a stable throughput gain, or a capacity limit. Namespace-wide overflow, drop, and retransmission deltas are recorded as context only; they do not identify which listener caused an event.
 
+## JSON keep-alive startup diagnostic
+
+[Issue #473](https://github.com/hvckfy/Rattle-Fang/issues/473) investigates an increase seen twice in the [full latency matrix](../docs/benchmarks.md#latency-matrix). With 1,024 clients the median paired P99 rose 17.72% on [AMD](https://github.com/hvckfy/Rattle-Fang/actions/runs/51482148132/artifacts/17727765088) and 22.94% on [Intel](https://github.com/hvckfy/Rattle-Fang/actions/runs/51491939632/artifacts/17731026033). Five of six pairs rose on each runner. AMD used candidate `5603a36` and Intel used `6b3578d`. Only Markdown changed between them, and their candidate executable digests agree. First requests account for 1,024 of the 65,536 observations, enough to change P99. Both full results stand. The controls below test when the difference appears. They do not establish its cause or measure HTTP/2.
+
+The separate [hosted workflow](../.github/workflows/json-startup.yml) runs for changes to this diagnostic and supports manual dispatch on an authorized ref. It checks out the harness at the selected SHA and builds the two original proof-enabled O3 servers plus the original Go 1.26.12 client. The [driver](startup.py) checks all three SHA-256 digests against the original artifacts before measuring. Later integration commits cannot silently replace these images.
+
+| Image | Source commit | SHA-256 |
+| --- | --- | --- |
+| Base | `fb2b9522b1e9998791c0e63225a5e4ee67cbf03e` | `d6a0610a25e18db4f910bf444b4f671dbaefd68a26e24f4fec3fc08edcd47300` |
+| Candidate | `6b3578d4c1df5a8e7ebf19362d2cec868307b78f` | `e784c2ae878362ba579211b0079373c29677c775bc2caf078fafe40aaa113e83` |
+| Client | Base, identical sources on candidate | `235710413c24f734c45eb874392d6f4b465d4e8412e5d59abeb0b348e76fc729` |
+
+### Paired controls
+
+Use the original static JSON route, 64 server workers, 1,024 additional connection slots (`queue_capacity`, 1,088 total) and at most 16 requests per connection. Each process gets separate readiness, untraced warm-up and measurement phases. Use a private loopback namespace. Verify the actual listener Send-Q after warm-up against the calibrated minimum of the requested 4,096 and the namespace cap. Missing identity or a mismatch fails the sample. Both processes share four logical CPUs in one placement. In the other they get two each, with separate affinity masks and topology recorded. The client uses four logical processors in the shared placement and two in the split placement (GOMAXPROCS).
+
+At 16, 64 and 1,024 clients in both placements, run six adjacent pairs per condition. The base goes first in odd repetitions, the other process first in even repetitions. Rotate cell order each pass. Each sample uses a fresh server and 65,536 measured requests.
+
+| Condition | What changes |
+| --- | --- |
+| sync | Untraced, synchronized closed loop with the original connection lengths. |
+| stagger | Spread worker starts across 50 ms. Keep connection lengths and include the spread in elapsed time. |
+| sync-trace and stagger-trace | Repeat the corresponding closed loop with client worker and request timestamps. Compare only within the same instrumentation. |
+| fixed | Preopen one socket per worker. The existing client dephases reconnects and schedules JSON at 65% of the lower arm median synchronized throughput for this client count and placement, rounded down. All six complete untraced sync pairs are required. |
+| listener | At 1,024 only, sample the identified accept queue during synchronized untraced load. Observer CPU is included in client process accounting. |
+| same-image | At 1,024 only, compare two fresh synchronized untraced processes of the base binary to gauge variation. |
+
+The 204 pairs comprise 408 processes. The fixed condition changes connection timing, request pacing and the Go client's GC target together. A preopened dial is outside request time. The first connection carries `16 − floor(worker × 16 / clients)` requests. For 1,024 clients this produces 5,056 connections, 4,032 of them opened during measurement, versus 4,096 timed dials in the synchronized case. The fixed load still retains late and blocked requests. Check achieved rate, client CPU share, dispatch delay and the client's saturation flags even when all responses pass.
+
+### Evidence and limits
+
+The artifact `fang-json-startup-<attempt>` contains raw readiness, warm-up, measurement and process logs, `images.json` with hardware and binary identities, ELF headers, symbols, disassembly and a layout diff. The ordinary build does not request a separate linker map. `startup.json` includes the order, measurements and paired percentage changes. `progress.jsonl` retains completed pairs during the run. Failed samples remain visible and invalidate the run. The summary shows a median of paired changes only for complete six-pair metrics. Timing has no pass threshold.
+
+The [phase analysis](startup_phases.py) partitions successful requests by worker and actual batch boundaries. The first request belongs to initial. A later request opening a connection belongs to reconnect. The remaining requests are last before close or interior reuse. A single-request connection counts at its opening only. In the synchronized 1,024-client case the counts are respectively 1,024, 3,072, 4,096 and 57,344. P50, P95 and P99 use nearest ranks. Tail counts select the slowest 656 requests across the entire sample, with the earlier flattened worker/request index first on ties. They do not remove observations from the reported distribution. The existing fixed-rate time-share diagnostic separately uses 655 requests and breaks ties in reverse index order.
+
+Trace intervals cover dial, exchange through validation, exchange through first response byte, and delay from scheduled worker release to actual start. For fixed-rate requests the client records when a worker is free before closing its previous connection. The blocked interval ends at that recorded time if the previous request ran past the next due time. The remaining delay through the schedule wait can include the previous socket close, setup and scheduling. Their sum measures dispatch delay from the scheduled time, before any reconnect. Treat the `late-sends` saturation flag as a heuristic. The residual after dispatch and dial includes setup. The client records no socket-write timestamp. Absent timings are null. Throughput uses batch elapsed. Server CPU per request uses process ticks bracketing the client process, including output. Peak RSS is process-wide. Server thread counts after measurement, aggregate context switches, TCP counter deltas and separate accept queue readings can reveal pressure. They cannot identify worker handoff time, per-request scheduler delay or connection slot occupancy. These measurements are unavailable on the original images. Keep the sampling and tracing conditions separate from the uninstrumented comparison.
+
+### Results on AMD EPYC 7763
+
+The [first diagnostic](https://github.com/hvckfy/Rattle-Fang/actions/runs/51500675559) at `9312fea557838fc1e2047f764f77d76c1e6822b3`, attempt 1, used Ubuntu 24.04, Bazel 9.3.1 and Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The [raw archive](https://github.com/hvckfy/Rattle-Fang/actions/runs/51500675559/artifacts/17733517944) retains 408 process records and their measurement files. All 204 pairs across 34 conditions passed, with 26,738,688 successful requests, zero errors and no omissions. All three executable hashes matched the original comparisons.
+
+Keep the three machines separate. For synchronized JSON keep-alive at 1,024 clients on four shared logical CPUs, P99 rose on the EPYC 9V74 (+17.72%) and Xeon 6975P-C (+22.94%) in the full comparisons. It fell on the EPYC 7763 (−8.10%) in this diagnostic. Each percentage is the median of six paired percentage changes. The original runs rotated four arms. This diagnostic uses two arms and alternates which one runs first.
+
+On the 7763, the shared placement used CPUs 0–3 for both processes. The split gave both siblings of one core to the server and both siblings of the other to the client. Client GOMAXPROCS changed from four to two. The server used 64 workers and a queue capacity of 1,024.
+
+| Synchronized placement | Req/s | P50 | P95 | P99 | Server CPU/request | Peak RSS | Higher P99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared | +0.49% | −1.91% | +6.02% | −8.10% | −0.47% | +0.00% | 1/6 |
+| Split | −1.70% | +1.66% | +5.20% | +9.78% | +2.60% | −0.05% | 5/6 |
+
+The next table gives untraced P99 in milliseconds for base → candidate. The final column counts initial and reconnect requests together among each process's 656 slowest observations. The phase P99s use all observations in each phase, so their changes alone do not identify the requests in the overall tail.
+
+| Placement and pair | All | Initial | Reconnect | Interior | Last before close | Opening in slowest 656 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Shared 1 | 44.45 → 36.40 | 63.62 → 48.51 | 47.39 → 46.48 | 37.99 → 29.44 | 36.46 → 33.70 | 312 → 552 |
+| Shared 2 | 38.67 → 35.22 | 84.63 → 57.26 | 53.80 → 42.44 | 27.33 → 27.65 | 34.71 → 28.33 | 601 → 645 |
+| Shared 3 | 42.72 → 39.78 | 64.52 → 54.48 | 49.66 → 51.55 | 36.65 → 33.92 | 34.93 → 36.70 | 510 → 553 |
+| Shared 4 | 39.71 → 47.27 | 77.95 → 91.60 | 44.09 → 46.64 | 30.52 → 33.88 | 32.56 → 34.27 | 567 → 581 |
+| Shared 5 | 40.88 → 30.52 | 92.26 → 48.78 | 48.51 → 36.32 | 26.60 → 26.14 | 31.06 → 24.56 | 586 → 438 |
+| Shared 6 | 36.52 → 33.87 | 106.06 → 59.06 | 32.59 → 36.77 | 26.84 → 29.01 | 24.13 → 27.97 | 637 → 581 |
+| Split 1 | 55.48 → 62.52 | 80.00 → 81.81 | 57.99 → 74.90 | 21.56 → 23.72 | 35.32 → 52.23 | 656 → 656 |
+| Split 2 | 54.98 → 60.32 | 76.02 → 84.88 | 58.98 → 63.73 | 21.10 → 21.62 | 38.84 → 39.72 | 656 → 656 |
+| Split 3 | 57.82 → 59.05 | 90.06 → 87.28 | 62.40 → 65.60 | 25.81 → 18.17 | 38.04 → 41.13 | 656 → 656 |
+| Split 4 | 51.66 → 57.12 | 88.99 → 86.82 | 50.88 → 59.60 | 23.95 → 21.96 | 29.77 → 37.63 | 656 → 656 |
+| Split 5 | 54.12 → 52.13 | 81.00 → 77.37 | 57.79 → 57.06 | 20.36 → 22.39 | 35.05 → 33.20 | 656 → 656 |
+| Split 6 | 52.85 → 58.05 | 79.82 → 78.74 | 57.75 → 62.16 | 23.85 → 21.51 | 32.84 → 37.73 | 656 → 656 |
+
+In the split runs all 656 opened a connection. Initial P99 fell 1.90% at the median, reconnect P99 rose 7.85% and interior P99 fell 2.92%. The corresponding shared changes were −28.05%, +0.94% and −0.30%. The [independent recount](https://github.com/hvckfy/Rattle-Fang/pull/475#issuecomment-8019574866) across all 34 conditions placed 50.56% of the slowest observations in the two opening phases, which account for 6.34% of requests.
+
+| P99 comparison at 1,024 | Shared | Split |
+| --- | ---: | ---: |
+| Synchronized pair range | −25.33% to +19.05% | −3.68% to +12.69% |
+| Same-image median | −6.46% | −0.88% |
+| Same-image pair range | −28.22% to +19.61% | −5.40% to +8.21% |
+| Staggered median | +0.99% | +3.51% |
+| Synchronized with tracing | +10.28% | −3.17% |
+| Preopened fixed-rate median | −3.28% | −3.52% |
+
+The same-image range describes six pairs on this machine. It provides no cutoff for dismissing a regression. In shared traced pair 4, reconnect dial P99 rose from 22.78 to 63.09 ms, exchange from 27.74 to 43.02 ms and time to first byte from 27.73 to 43.02 ms. Do not sum quantiles from different distributions. The separate listener samples saw Send-Q 4,096 and Recv-Q up to 113 shared and 19 split. No listen overflow or drop was recorded. Sampling can miss peaks.
+
+At 1,024 clients both arms met the fixed rates of 57,769 requests/s shared and 49,768 split without a client saturation flag. Lateness P99 ranged from 1.31 to 1.78 ms shared and 1.71 to 2.85 ms split. Client CPU share was 51–52% and 81–83%. At 16 and 64 clients the shared fixed-rate P99 rose 9.66% and 14.44%, while the split changes were +5.99% and −5.23%. The synchronized changes at those client counts were +0.80% and −2.23% shared, +2.00% and +0.34% split.
+
+Both server executables were 596,104 bytes. The ELF layout shows the same text address and size, a 240-byte increase in BSS and shifted globals including heap slots. These observations and the sensitivity to placement and instrumentation leave the cause of the original increases unresolved. Keep the unfiltered full comparisons when assessing [#462](https://github.com/hvckfy/Rattle-Fang/pull/462).
+
+### Repeat on Intel Xeon 6975P-C
+
+[Attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51504891405) at `b322b74f01712346c8ab7a1108c626eea609845b` repeated all 34 conditions with the original three executable hashes. The [archive](https://github.com/hvckfy/Rattle-Fang/actions/runs/51504891405/artifacts/17736340710) contains all 408 measurement files. Each process completed 65,536 requests, for 26,738,688 successes, zero errors and zero omissions. The split placed the server on CPUs 0 and 2 and the client on 1 and 3, each pair on a separate physical core.
+
+**The 1,024-client split synchronized increase repeated.** On each machine, five of six pairs had higher P99. The shared diagnostic went the other way on both. Neither diagnostic supersedes the [original four-arm EPYC 9V74 comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/51482148132) or the [original four-arm Xeon 6975P-C comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/51491939632). The latter and this diagnostic report the same CPU model on separate hosted runs.
+
+| Run | Shared P99 | Shared higher | Split P99 | Split higher |
+| --- | ---: | ---: | ---: | ---: |
+| Original EPYC 9V74 | +17.72% | 5/6 | Unmeasured | — |
+| Original Xeon 6975P-C | +22.94% | 5/6 | Unmeasured | — |
+| Diagnostic EPYC 7763 | −8.10% | 1/6 | +9.78% | 5/6 |
+| Diagnostic Xeon 6975P-C | −18.30% | 2/6 | +10.00% | 5/6 |
+
+| Intel diagnostic at 1,024 | Shared | Split |
+| --- | ---: | ---: |
+| Synchronized throughput | +2.48% | −1.20% |
+| P50 | −0.93% | −0.39% |
+| P95 | +1.97% | −3.02% |
+| P99 range across pairs | −31.49% to +25.89% | −3.24% to +19.08% |
+| Server CPU/request | +0.00% | −1.92% |
+| Peak RSS | +0.00% | +0.00% |
+| Initial P99 | +3.06% | +13.54% |
+| Reconnect P99 | −10.61% | +3.03% |
+| Interior P99 | −6.58% | −2.03% |
+| Same-image P99 | +2.37% | −6.76% |
+| Same-image P99 range | −13.38% to +18.24% | −10.69% to +13.27% |
+| Staggered P99 | −1.44% | −3.77% |
+| Synchronized P99 with tracing | −1.69% | −5.26% |
+| Preopened fixed-rate P99 | −12.03% | +4.44% |
+
+All 656 slowest observations in each of the twelve split synchronized processes again came from initial connections and reconnects. The relative contributions differed. The following values are base → candidate in milliseconds, with counts in the last column.
+
+| Split pair | P99 | Initial P99 | Reconnect P99 | Interior P99 | Initial in slowest 656 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 24.40 → 23.60 | 53.84 → 46.05 | 22.97 → 23.73 | 11.07 → 8.72 | 655 → 618 |
+| 2 | 22.28 → 26.32 | 43.68 → 55.00 | 22.73 → 23.94 | 10.28 → 9.69 | 584 → 656 |
+| 3 | 23.63 → 27.33 | 50.01 → 59.05 | 24.17 → 21.94 | 9.26 → 10.93 | 559 → 656 |
+| 4 | 25.35 → 26.40 | 54.18 → 55.69 | 24.59 → 26.51 | 9.01 → 9.17 | 655 → 607 |
+| 5 | 23.04 → 27.44 | 56.36 → 62.01 | 22.98 → 20.08 | 9.17 → 9.90 | 626 → 656 |
+| 6 | 23.36 → 24.38 | 47.16 → 55.20 | 23.00 → 23.64 | 11.70 → 10.59 | 632 → 654 |
+
+Across all conditions the [Intel recount](https://github.com/hvckfy/Rattle-Fang/pull/475#issuecomment-8020129883) puts 48.27% of the tail in opening phases, compared with 50.56% on AMD. These phases cover 6.34% of requests. In the split synchronized runs, initial P99 fell 1.90% on AMD and rose 13.54% on Intel. At fixed rate the split result changed sign across machines. Both Intel arms met the same offered load within each condition, 123,743 requests/s shared and 99,520 split at 1,024 clients. Lateness P99 ranged from 0.655 to 1.339 ms shared and 0.773 to 1.333 ms split, with no client saturation flags. These rates differ from those calibrated on AMD.
+
+At 16 and 64 clients, shared synchronized P99 changed −3.18% and −3.73%, split +1.34% and +3.57%. The shared fixed-rate changes were +48.56% and +5.25%, split +8.42% and +0.47%. At 16 clients and 124,012 requests/s shared, P99 rose in five of six pairs. The base P99 itself climbed from 0.304 to 0.842 ms over those six runs. Interior reuse accounted for 561–576 of each slowest 656. In pair 2 overall P99 moved from 0.442 to 1.015 ms and interior dispatch delay P99 from 0.353 to 0.934 ms. Client CPU share of 49–50% and no saturation flags do not exclude scheduling delay.
+
+The repeat narrows the question to a reproducible split synchronized observation, alongside the earlier shared increases and lower-load variability. It does not establish whether scheduling, admission, binary layout or another mechanism explains the difference.
+
 ## JSON connection phases
 
 The [connection phase diagnostic](../.github/workflows/json-open-phase.yml)
@@ -226,5 +357,13 @@ reported −8.10% and −18.30% shared, and +9.78% and +10.00% split.
 The [common-threshold recount](https://github.com/hvckfy/Rattle-Fang/issues/478#issuecomment-8023005568)
 found the extra split exceedances concentrated in reconnects on AMD
 and first opens on Intel. Each side of the split used two sibling
-threads of one guest-visible core. These comparisons leave the mechanism
-open. Verification of the new schedule requires a separate hosted run.
+threads of one guest-visible core.
+
+The [third startup run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51539261702/artifacts/17749067729)
+on EPYC 9V74 reported −11.55% shared and +2.32% split. The
+[corresponding recount](https://github.com/hvckfy/Rattle-Fang/issues/478#issuecomment-8026097815)
+found 413 more initial requests and 1,005 more reconnects above the six
+split baseline thresholds. Two pairs accounted for 907 of those extra
+reconnects. The separate shared fixed-rate P99 rose 19.13% with increases
+on reused connections. These comparisons leave the mechanism open.
+Verification of the new schedule requires a separate hosted run.

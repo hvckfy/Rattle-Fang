@@ -24,6 +24,7 @@ rattle_binary(
 
 rattle_binary(
     name = "peer_test",
+    const_eval = True,
     # Keep the binary verdict without importing library-specific generated goals.
     proofs = [],
     root = "tests/peer.rt",
