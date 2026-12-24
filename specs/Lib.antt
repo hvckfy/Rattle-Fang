@@ -1,4 +1,7 @@
+pub mod Framing
+
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.fang.types use MAX_STREAM_LIMIT
 from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use leb, ltb
 from native.List use length
@@ -7,6 +10,7 @@ from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
+pub use Rattle.fang.specs.Framing as framing
 
 abbrev pub all_digits : List ℕ → Bool
 all_digits [] = true
@@ -20,6 +24,11 @@ decimal size (byte ∷ rest) = decimal (10 * size + (byte - 48)) rest
 -- Every value from `cap` up reads as `cap`. A byte that is not a digit has no value, wherever it is.
 abbrev pub capped_decimal : (cap size : ℕ) → List ℕ → Option ℕ
 capped_decimal cap size text = cond (all_digits text) (Some (min (decimal size text) cap)) None
+
+-- The length that a Content-Length value declares. An empty value declares none.
+abbrev pub declared_length : List ℕ → Option ℕ
+declared_length [] = None
+declared_length (byte ∷ rest) = capped_decimal (MAX_STREAM_LIMIT + 1) 0 (byte ∷ rest)
 
 -- Charge the actual stored fields in their oldest-first order.
 abbrev pub hpack_sum {ℓ} : {A : Type ℓ} → (A → ℕ) → List A → ℕ
