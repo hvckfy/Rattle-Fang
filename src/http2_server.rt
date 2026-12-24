@@ -14,6 +14,9 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod slot_identity;
+use self::slot_identity::MAX_GENERATION;
+
 const MAX_CONNECTIONS: usize = 64;
 const MAX_WORKERS: usize = 16;
 const WAITING: usize = 32;
@@ -27,7 +30,6 @@ const ACCEPT_TURN: usize = 8;
 const LISTENER: u64 = 1;
 const MAILBOX: u64 = 2;
 const SLOT_BITS: u32 = 6;
-const MAX_GENERATION: u64 = (u64::MAX >> SLOT_BITS) - 1;
 
 /// Experimental HTTP/2 listener limits. This is separate from the existing
 /// HTTP/1 server and cannot change its defaults. The initial prototype uses
@@ -428,7 +430,27 @@ struct Slot<'a> {
     peer: Option<Peer<'a>>,
 }
 
-fn token(index: usize, generation: u64) -> u64 { (generation << SLOT_BITS) | index as u64 }
+/// HTTP/2 consumes raw one-shot readiness reports through wait_for. It does
+/// not use the HTTP/1 lasting/ended marker interpretation in wait or look.
+fn token(index: usize, generation: u64) -> io::Result<u64> {
+    slot_identity::pack(index, generation).ok_or(io::ErrorKind::InvalidData.into())
+}
+
+fn decode_token(event: u64) -> Option<(usize, u64)> {
+    let index = (event & ((1 << SLOT_BITS) - 1)) as usize;
+    let generation = event >> SLOT_BITS;
+    if slot_identity::pack(index, generation) != Some(event) { return None; }
+    Some((index, generation))
+}
+
+// Both a socket report and a worker completion must refer to the current
+// slot generation. The caller still checks for a live peer before using it.
+fn current_slot(slots: &[Slot<'_>], index: usize, generation: u64) -> bool {
+    match slots.get(index) {
+        Some(slot) => slot_identity::same_generation(slot.generation, generation),
+        None => false,
+    }
+}
 
 fn retire(slot: &mut Slot<'_>) {
     // Dropping the owned socket removes epoll registration; dropping its
@@ -448,11 +470,12 @@ fn accept_peers<'a>(listener: &TcpListener, slots: &mut [Slot<'a>], readiness: &
         };
         let Some(index) = slots.iter().position(|slot| slot.peer.is_none() && slot.generation < MAX_GENERATION) else { continue; };
         let slot = &mut slots[index];
-        slot.generation += 1;
+        let Some(generation) = slot_identity::next_generation(slot.generation) else { continue; };
+        slot.generation = generation;
         if socket.set_nonblocking(true).is_err() || socket.set_nodelay(true).is_err() { continue; }
         let identity = Identity::new(index, slot.generation);
         let peer = match Peer::new(socket, address, identity, budget, time) { Ok(peer) => peer, Err(_) => continue };
-        readiness.add(peer.fd(), token(index, slot.generation))?;
+        readiness.add(peer.fd(), token(index, slot.generation)?)?;
         slot.peer = Some(peer);
     }
     Ok(true)
@@ -462,14 +485,14 @@ fn complete<'a>(slots: &mut [Slot<'a>], mailbox: &Mailbox<'a>, readiness: &Readi
     while let Some(completion) = mailbox.take() {
         let index = completion.identity.slot();
         let generation = completion.identity.generation();
-        if index >= slots.len() || slots[index].generation != generation { continue; }
+        if !current_slot(slots, index, generation) { continue; }
         let slot = &mut slots[index];
         let keep = if let Some(peer) = &mut slot.peer {
             let keep = match peer.session.complete_at(completion, time) {
                 Ok(()) => true,
                 Err(error) => peer.handle(PeerError::Fatal(error)),
             };
-            keep && peer.arm(readiness, token(index, generation), time)?
+            keep && peer.arm(readiness, token(index, generation)?, time)?
         } else { false };
         if !keep { retire(slot); }
     }
@@ -498,7 +521,7 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
                     let keep = match peer.session.begin_drain() {
                         Ok(()) => true, Err(error) => peer.handle(PeerError::Fatal(error)),
                     };
-                    keep && peer.arm(readiness, token(index, generation), time)?
+                    keep && peer.arm(readiness, token(index, generation)?, time)?
                 } else { false };
                 if !keep { retire(slot); }
             }
@@ -523,7 +546,7 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
                     let keep = match peer.tick(time).and_then(|_| peer.submit(mailbox, time)) {
                         Ok(()) => true, Err(error) => peer.handle(error),
                     };
-                    keep && peer.arm(readiness, token(index, generation), time)?
+                    keep && peer.arm(readiness, token(index, generation)?, time)?
                 } else { false };
                 if !keep { retire(slot); }
             }
@@ -547,9 +570,8 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
             complete(&mut slots, mailbox, readiness, time)?;
             readiness.arm(wake.fd(), MAILBOX)?;
         } else {
-            let index = (event & ((1 << SLOT_BITS) - 1)) as usize;
-            let generation = event >> SLOT_BITS;
-            if index >= slots.len() || slots[index].generation != generation { continue; }
+            let Some((index, generation)) = decode_token(event) else { continue; };
+            if !current_slot(&slots, index, generation) { continue; }
             let slot = &mut slots[index];
             let keep = if let Some(peer) = &mut slot.peer {
                 peer.armed = false;
@@ -557,7 +579,7 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
                     .and_then(|_| peer.submit(mailbox, time)).and_then(|_| peer.write_turn(time)) {
                     Ok(()) => true, Err(error) => peer.handle(error),
                 };
-                keep && peer.arm(readiness, token(index, generation), time)?
+                keep && peer.arm(readiness, token(index, generation)?, time)?
             } else { false };
             if !keep { retire(slot); }
             mailbox.prune_cancelled();
@@ -572,13 +594,77 @@ fn http2_listener_configuration_and_generation_tokens_are_bounded() {
     assert!(Http2Config { connections: 65, workers: 4, drain_timeout: Duration::ZERO }.validate().is_err());
     assert!(Http2Config { connections: 1, workers: 0, drain_timeout: Duration::ZERO }.validate().is_err());
     assert!(Http2Config { connections: 1, workers: 1, drain_timeout: Duration::from_secs(61) }.validate().is_err());
-    let last = token(63, MAX_GENERATION);
+    let last = token(63, MAX_GENERATION).unwrap();
     assert_ne!(last, LISTENER);
     assert_ne!(last, MAILBOX);
     assert_ne!(last, crate::readiness::BELL);
     assert_eq!(last >> SLOT_BITS, MAX_GENERATION);
     assert_eq!(last & 63, 63);
-    assert_ne!(token(0, 1), token(0, 2));
+    assert_ne!(token(0, 1).unwrap(), token(0, 2).unwrap());
+}
+
+#[test]
+fn http2_peer_identity_bounds_and_stale_generation() {
+    // Preserve all 58 generation bits except the reserved final generation.
+    assert_eq!(MAX_GENERATION, (u64::MAX >> SLOT_BITS) - 1);
+    assert_eq!(slot_identity::next_generation(0), Some(1));
+    assert_eq!(slot_identity::next_generation(MAX_GENERATION - 1), Some(MAX_GENERATION));
+    assert_eq!(slot_identity::next_generation(MAX_GENERATION), None);
+    assert_eq!(slot_identity::next_generation(u64::MAX), None);
+    assert!(token(0, 0).is_err());
+    assert!(token(64, 1).is_err());
+    assert!(token(usize::MAX, 1).is_err());
+    assert!(token(63, MAX_GENERATION + 1).is_err());
+    assert!(token(63, u64::MAX).is_err());
+    for generation in [1, 2, (1 << 23) - 1, 1 << 23, 1 << 24,
+        (1 << 23) | (1 << 24), MAX_GENERATION - 1, MAX_GENERATION] {
+        for index in 0..MAX_CONNECTIONS {
+            let encoded = token(index, generation).unwrap();
+            assert_eq!(encoded, (generation << SLOT_BITS) | index as u64);
+            assert_eq!(decode_token(encoded), Some((index, generation)));
+            assert_ne!(encoded, LISTENER);
+            assert_ne!(encoded, MAILBOX);
+            assert_ne!(encoded, crate::readiness::BELL);
+        }
+    }
+    assert_eq!(token(0, 1 << 23).unwrap(), 1 << 29);
+    assert_eq!(token(0, 1 << 24).unwrap(), 1 << 30);
+    for event in 0..64 { assert_eq!(decode_token(event), None); }
+    for offset in 0..64 { assert_eq!(decode_token(u64::MAX - offset), None); }
+    // A report/completion for an old occupant cannot match its replacement.
+    // These are the same slot-admission predicates used by both owner paths.
+    let mut slots = [Slot { generation: 1, peer: None }, Slot { generation: 0, peer: None }];
+    let report = token(0, 1).unwrap();
+    let (index, generation) = decode_token(report).unwrap();
+    assert!(current_slot(&slots, index, generation));
+    slots[0].generation = slot_identity::next_generation(generation).unwrap();
+    assert!(!current_slot(&slots, index, generation));
+    assert!(current_slot(&slots, 0, 2));
+    assert!(!current_slot(&slots, 0, 3));
+    assert!(!current_slot(&slots, 1, 0));
+    assert!(!current_slot(&slots, 2, 1));
+    assert!(!slot_identity::same_generation(u64::MAX, u64::MAX));
+}
+
+#[test]
+fn http2_raw_one_shot_reports_preserve_http1_marker_bits() {
+    // No collision is present: the production owner uses wait_for, which
+    // returns a raw token instead of applying the HTTP/1 mark transform.
+    for generation in [1, 1 << 23, 1 << 24, (1 << 23) | (1 << 24), MAX_GENERATION] {
+        let readiness = Readiness::new().unwrap();
+        let wake = Wake::new().unwrap();
+        let encoded = token(7, generation).unwrap();
+        readiness.add(wake.fd(), encoded).unwrap();
+        wake.ring().unwrap();
+        let event = readiness.wait_for(1000).unwrap().unwrap();
+        assert_eq!(event, encoded);
+        assert_eq!(decode_token(event), Some((7, generation)));
+        wake.drain().unwrap();
+        readiness.arm(wake.fd(), encoded).unwrap();
+        wake.ring().unwrap();
+        assert_eq!(readiness.wait_for(1000).unwrap(), Some(encoded));
+        wake.drain().unwrap();
+    }
 }
 
 #[test]

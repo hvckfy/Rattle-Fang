@@ -32,6 +32,14 @@ After the last payload byte, [`Chunks::push`](../src/protocol.rt) accounts for f
 
 The split-input protocol test retains one decoder across CR and LF and finishes a second nonempty chunk; a separate test supplies each incorrect byte in both positions and checks the body on rejection. These tests exercise caller integration, not a proof of socket delivery, complete framing, final-chunk handling or behavior after an error. Verification requires the proof-enabled Fang build and protocol tests on the exact head; the historical jobs above predate this contract.
 
+### HTTP/2 listener identity arithmetic (#346, implemented; verification pending)
+
+The actual [HTTP/2 owner](../src/http2_server.rt) calls the total [slot identity helpers](../src/http2_server/slot_identity.rt). The next generation advances once only below the inclusive cap of 288,230,376,151,711,742 (2^58 − 2); exhausted slots stop being reused. Peer tokens retain the existing contiguous encoding, generation × 64 + slot, with a six-bit slot and positive generation. The exact range excludes the 64 tokens in generation zero (including the owner listener and mailbox signals) and the final generation (including the reserved readiness bell). The owner uses a checked encoding for registration and rearm, rechecks decoded reports against that encoding, and uses the same generation predicate for socket reports and worker completions before looking at a live peer.
+
+The separate [readiness layer](../src/readiness.rt) returns the raw token from `wait_for`; only `wait` and `look` interpret the HTTP/1 lasting/ended markers. There is no marker collision on the current HTTP/2 owner path; bits 29 and 30 remain usable in that raw token. Native fixtures cover actual one-shot registration, report and rearm at the marker boundaries, all slot indices at selected generations, the retirement cap and reserved values, and the shared stale-generation guard. The bit split, actual slot membership, peer lifetime and Linux/epoll delivery remain caller and runtime assumptions; the scalar contracts do not prove the full inverse mapping, global mailbox ledger, callback ownership, cancellation/deadline state machine, fairness or liveness.
+
+Exact-head hosted proof, native wrapper and prior independent protocol checks remain pending. The [planted defect checks](../tests/h2spec/check_listener_identity_proofs.py) must accept the equivalent guard, reject eight isolated semantic defects at named production clauses, and accept the restored source. This is the identity slice only; #346 remains open for mailbox, turn, deadline and lifecycle proofs.
+
 ## Root crate: tested behavior and remaining guarantees
 
 The root [Bazel targets](../BUILD.bazel), [loopback test](../tests/exchange.rt) and [consumer targets](../tests/consumer/BUILD.bazel) execute the supported subset under the pinned compiler; see the exact exchange and consumer jobs above and the independent transport checks below.
