@@ -1,357 +1,208 @@
-#![dialect(Rust)]
+#![dialect(Rattle)]
 
-use crate::{Error, MAX_LINE_BYTES, MAX_PAYLOAD_BYTES};
-use crate::protocol::number;
+use std::str;
+use crate::{Error, MAX_LINE_BYTES};
+use crate::lex;
+use crate::metadata::{self, Field, Info, Scope, Seen, Value};
 
 const MAX_JSON_DEPTH: usize = 16;
 const MAX_JSON_VALUES: usize = 1024;
 
-pub(crate) struct Info {
-    pub max_payload: Option<usize>,
-    pub headers: Option<bool>,
-    pub auth_required: Option<bool>,
-    pub tls_required: Option<bool>,
-    pub tls_verify: Option<bool>,
+// The remaining slice always belongs to the original document. Count
+// values on entry, including the root and every ignored container.
+#[derive(Clone, Copy)]
+struct Cursor<'a> {
+    rest: &'a [u8],
+    left: usize,
+    seen: Seen,
 }
 
-struct Json<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    values: usize,
+#[derive(Clone, Copy)]
+enum Step<'a> {
+    Closed(Cursor<'a>),
+    Next(Cursor<'a>, Option<Scope>),
 }
 
-impl Json<'_> {
-    fn ws(&mut self) {
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b != b' ' && b != b'\n' && b != b'\r' && b != b'\t' { break; }
-            self.pos += 1;
-        }
-    }
+#[total]
+fn trim(bytes: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.trim bytes.now }
+    ensures { length result.now ≤ length bytes.now }
+{
+    bytes.split_at(lex::whitespace(bytes)).1
+}
 
-    fn next(&mut self) -> Result<u8, Error> {
-        self.ws();
-        if self.pos >= self.bytes.len() { return Err(Error::Protocol); }
-        Ok(self.bytes[self.pos])
-    }
+#[total]
+fn text(bytes: &[u8], plain: bool) -> Result<(&[u8], &[u8]), Error>
+    ensures { result ≡ specs.text plain bytes.now }
+    ensures { elim result [ Ok parts ↦ length parts.1.now < length bytes.now | Err _ ↦ ⊤ ] }
+{
+    let n = lex::string(bytes, plain)?;
+    let (token, tail) = bytes.split_at(n);
+    Ok((token.split_at(1).1.split_at(n - 2).0, tail))
+}
 
-    fn take(&mut self, b: u8) -> Result<(), Error> {
-        if self.next()? != b { return Err(Error::Protocol); }
-        self.pos += 1;
-        Ok(())
-    }
+#[total]
+fn literal<'a>(bytes: &'a [u8], word: &[u8]) -> Result<&'a [u8], Error>
+    requires { 0 < length word.now }
+    ensures { result ≡ specs.literal bytes.now word.now }
+    ensures { elim result [ Ok tail ↦ length tail.now < length bytes.now | Err _ ↦ ⊤ ] }
+{
+    if word.len() > bytes.len() { return Err(Error::Protocol); }
+    let (prefix, rest) = bytes.split_at(word.len());
+    if prefix != word { return Err(Error::Protocol); }
+    Ok(rest)
+}
 
-    fn literal(&mut self, value: &[u8]) -> Result<(), Error> {
-        self.ws();
-        if value.len() > self.bytes.len()-self.pos
-            || &self.bytes[self.pos..self.pos+value.len()] != value {
-            return Err(Error::Protocol);
+// A structural token consumes only its opener. The child parser then
+// owns the matching closer. Separators are checked by the parent.
+#[total]
+fn atom(bytes: &[u8], plain: bool) -> Result<(Value<'_>, &[u8]), Error>
+    ensures { result ≡ specs.atom plain bytes.now }
+    ensures { elim result [ Ok pair ↦ length pair.1.now < length bytes.now | Err _ ↦ ⊤ ] }
+{
+    let Some((&first, tail)) = bytes.split_first() else { return Err(Error::Protocol); };
+    match first {
+        b'{' => Ok((Value::Object, tail)),
+        b'[' => Ok((Value::Array, tail)),
+        b'"' => {
+            let (s, rest) = text(bytes, plain)?;
+            Ok((Value::Text(s), rest))
         }
-        self.pos += value.len();
-        Ok(())
-    }
-
-    fn string(&mut self, plain_key: bool) -> Result<(usize, usize), Error> {
-        self.take(b'"')?;
-        let start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            if b == b'"' { return Ok((start, self.pos-1)); }
-            if b < 32 { return Err(Error::Protocol); }
-            if b == b'\\' {
-                if plain_key || self.pos >= self.bytes.len() { return Err(Error::Protocol); }
-                let escaped = self.bytes[self.pos];
-                self.pos += 1;
-                if escaped == b'u' {
-                    for _ in 0..4 {
-                        if self.pos >= self.bytes.len() { return Err(Error::Protocol); }
-                        let h = self.bytes[self.pos];
-                        if !(h >= b'0' && h <= b'9') && !(h >= b'a' && h <= b'f')
-                            && !(h >= b'A' && h <= b'F') { return Err(Error::Protocol); }
-                        self.pos += 1;
-                    }
-                } else if escaped != b'"' && escaped != b'\\' && escaped != b'/'
-                    && escaped != b'b' && escaped != b'f' && escaped != b'n'
-                    && escaped != b'r' && escaped != b't' {
-                    return Err(Error::Protocol);
-                }
-            }
+        b't' => Ok((Value::Flag(true), literal(bytes, b"true")?)),
+        b'f' => Ok((Value::Flag(false), literal(bytes, b"false")?)),
+        b'n' => Ok((Value::Null, literal(bytes, b"null")?)),
+        _ => {
+            let (raw, rest) = bytes.split_at(lex::numeric(bytes)?);
+            Ok((Value::Number(raw), rest))
         }
-        Err(Error::Protocol)
-    }
-
-    fn digits(&mut self) -> Result<(), Error> {
-        let start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos] >= b'0' && self.bytes[self.pos] <= b'9' {
-            self.pos += 1;
-        }
-        if self.pos == start { return Err(Error::Protocol); }
-        Ok(())
-    }
-
-    fn numeric(&mut self) -> Result<(usize, usize), Error> {
-        self.ws();
-        let start = self.pos;
-        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'-' { self.pos += 1; }
-        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'0' {
-            self.pos += 1;
-        } else {
-            self.digits()?;
-        }
-        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
-            self.pos += 1;
-            self.digits()?;
-        }
-        if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E') {
-            self.pos += 1;
-            if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-') { self.pos += 1; }
-            self.digits()?;
-        }
-        Ok((start, self.pos))
-    }
-
-    fn boolean(&mut self) -> Result<bool, Error> {
-        if self.next()? == b't' {
-            self.literal(b"true")?;
-            Ok(true)
-        } else {
-            self.literal(b"false")?;
-            Ok(false)
-        }
-    }
-
-    fn count(&mut self) -> Result<(), Error> {
-        if self.values == MAX_JSON_VALUES { return Err(Error::Limit); }
-        self.values += 1;
-        Ok(())
-    }
-
-    fn skip(&mut self, depth: usize) -> Result<(), Error> {
-        self.count()?;
-        match self.next()? {
-            b'{' => {
-                if depth >= MAX_JSON_DEPTH { return Err(Error::Limit); }
-                self.take(b'{')?;
-                if self.next()? != b'}' {
-                    loop {
-                        self.string(false)?;
-                        self.take(b':')?;
-                        self.skip(depth+1)?;
-                        if self.next()? == b'}' { break; }
-                        self.take(b',')?;
-                    }
-                }
-                self.take(b'}')?;
-            }
-            b'[' => {
-                if depth >= MAX_JSON_DEPTH { return Err(Error::Limit); }
-                self.take(b'[')?;
-                if self.next()? != b']' {
-                    loop {
-                        self.skip(depth+1)?;
-                        if self.next()? == b']' { break; }
-                        self.take(b',')?;
-                    }
-                }
-                self.take(b']')?;
-            }
-            b'"' => { self.string(false)?; }
-            b't' => { self.literal(b"true")?; }
-            b'f' => { self.literal(b"false")?; }
-            b'n' => { self.literal(b"null")?; }
-            _ => { self.numeric()?; }
-        }
-        Ok(())
     }
 }
 
-pub(crate) fn parse_info(bytes: &[u8]) -> Result<Info, Error> {
+#[total]
+fn key(scope: Scope, bytes: &[u8]) -> Result<(Field, &[u8]), Error>
+    ensures { result ≡ specs.key scope bytes.now }
+    ensures {
+        elim result [
+            Ok pair ↦ (length pair.1.now ≤ length bytes.now)
+                × (specs.ignored scope ≡ true → pair.0 ≡ types.metadata-Field.Ignore)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if matches!(scope, Scope::Array) { return Ok((Field::Ignore, bytes)); }
+    let (name, suffix) = text(bytes, !matches!(scope, Scope::Object))?;
+    let Some((&colon, rest)) = trim(suffix).split_first() else { return Err(Error::Protocol); };
+    if colon != b':' { return Err(Error::Protocol); }
+    Ok((metadata::field(scope, name), trim(rest)))
+}
+
+#[total]
+fn child(key: Field, value: Value<'_>) -> Option<Scope>
+    ensures { result ≡ specs.child key value }
+    ensures { key ≡ types.metadata-Field.Ignore → specs.safe_child result }
+{
+    match value {
+        Value::Object => {
+            if matches!(key, Field::ConfigObject) { Some(Scope::Config) } else { Some(Scope::Object) }
+        }
+        Value::Array => Some(Scope::Array),
+        _ => None,
+    }
+}
+
+// Accept the closer before a comma, never immediately after one.
+#[total]
+fn step<'a>(cursor: Cursor<'a>, first: bool, scope: Scope, stream: &[u8], name: &[u8])
+    -> Result<Step<'a>, Error>
+    ensures { result ≡ specs.item cursor first scope stream.now name.now }
+    ensures { specs.progress cursor scope result }
+{
+    let bytes = trim(cursor.rest);
+    let Some((&b, tail)) = bytes.split_first() else { return Err(Error::Protocol); };
+    let close = if matches!(scope, Scope::Array) { b']' } else { b'}' };
+    if b == close {
+        return Ok(Step::Closed(Cursor { rest: tail, left: cursor.left, seen: cursor.seen }));
+    }
+    if !first && b != b',' { return Err(Error::Protocol); }
+    let input = if first { bytes } else { trim(tail) };
+    let (field, raw) = key(scope, input)?;
+    if cursor.left == 0 { return Err(Error::Limit); }
+    let (value, rest) = atom(raw, !matches!(field, Field::Ignore))?;
+    let seen = metadata::update(cursor.seen, field, value, stream, name)?;
+    let next = Cursor { rest, left: cursor.left - 1, seen };
+    Ok(Step::Next(next, child(field, value)))
+}
+
+// Each iteration consumes at least one byte or returns. The iterator
+// bounds lateral progress even on malformed input. A recursive call
+// spends one nesting level and returns the unused document budget.
+#[total]
+fn members<'a>(start: Cursor<'a>, scope: Scope, stream: &[u8], name: &[u8], levels: usize)
+    -> Result<Cursor<'a>, Error>
+    ensures { result ≡ specs.members levels scope stream.now name.now start }
+    ensures {
+        elim result [
+            Ok end ↦ (length end.rest.now < length start.rest.now) × (end.left ≤ start.left)
+                × (specs.ignored scope ≡ true → end.seen ≡ start.seen)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut cursor = start;
+    let mut first = true;
+    for &turn in start.rest {
+        let _ = turn;
+        match step(cursor, first, scope, stream, name)? {
+            Step::Closed(end) => return Ok(end),
+            Step::Next(next, None) => cursor = next,
+            Step::Next(next, Some(inner)) => {
+                if levels == 0 { return Err(Error::Limit); }
+                cursor = members(next, inner, stream, name, levels - 1)?;
+            }
+        }
+        first = false;
+    }
+    Err(Error::Protocol)
+}
+
+#[total]
+fn document(bytes: &[u8], scope: Scope, stream: &[u8], name: &[u8]) -> Result<Seen, Error>
+    ensures { types.protocol-MAX_LINE_BYTES < length bytes.now → result ≡ Err types.protocol-Error.Limit }
+    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → ¬ (specs.IsUtf8 bytes.now) →
+        result ≡ Err types.protocol-Error.Protocol }
+    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → specs.IsUtf8 bytes.now →
+        result ≡ specs.document scope stream.now name.now bytes.now }
+{
     if bytes.len() > MAX_LINE_BYTES { return Err(Error::Limit); }
-    let mut json = Json { bytes, pos: 0, values: 1 };
-    let mut info = Info { max_payload: None, headers: None, auth_required: None, tls_required: None, tls_verify: None };
-    json.take(b'{')?;
-    if json.next()? != b'}' {
-        loop {
-            let (start,end) = json.string(true)?;
-            json.take(b':')?;
-            match &bytes[start..end] {
-                b"max_payload" => {
-                    json.count()?;
-                    if info.max_payload.is_some() { return Err(Error::Protocol); }
-                    let (a,b) = json.numeric()?;
-                    let n = number(&bytes[a..b])?;
-                    if n == 0 { return Err(Error::Protocol); }
-                    info.max_payload = Some(n.min(MAX_PAYLOAD_BYTES as u64) as usize);
-                }
-                b"headers" => {
-                    json.count()?;
-                    if info.headers.is_some() { return Err(Error::Protocol); }
-                    info.headers = Some(json.boolean()?);
-                }
-                b"auth_required" => {
-                    json.count()?;
-                    if info.auth_required.is_some() { return Err(Error::Protocol); }
-                    info.auth_required = Some(json.boolean()?);
-                }
-                b"tls_required" => {
-                    json.count()?;
-                    if info.tls_required.is_some() { return Err(Error::Protocol); }
-                    info.tls_required = Some(json.boolean()?);
-                }
-                b"tls_verify" => {
-                    json.count()?;
-                    if info.tls_verify.is_some() { return Err(Error::Protocol); }
-                    info.tls_verify = Some(json.boolean()?);
-                }
-                _ => json.skip(1)?,
-            }
-            if json.next()? == b'}' { break; }
-            json.take(b',')?;
-        }
-    }
-    json.take(b'}')?;
-    json.ws();
-    if json.pos != bytes.len() { return Err(Error::Protocol); }
-    Ok(info)
+    if str::from_utf8(bytes).is_err() { return Err(Error::Protocol); }
+    let Some((&open, rest)) = trim(bytes).split_first() else { return Err(Error::Protocol); };
+    if open != b'{' { return Err(Error::Protocol); }
+    let root = Cursor { rest, left: MAX_JSON_VALUES - 1, seen: metadata::empty() };
+    let end = members(root, scope, stream, name, MAX_JSON_DEPTH - 1)?;
+    if !trim(end.rest).is_empty() { return Err(Error::Protocol); }
+    Ok(end.seen)
 }
 
-/// Write a bounded JSON string from printable ASCII credentials. Control
-/// characters are rejected before this helper; quotes and slashes are escaped.
-pub(crate) fn quote(out: &mut Vec<u8>, value: &[u8]) {
-    out.push(b'"');
-    for b in value {
-        if *b == b'"' || *b == b'\\' { out.push(b'\\'); }
-        out.push(*b);
-    }
-    out.push(b'"');
+#[total]
+pub(crate) fn parse_info(bytes: &[u8]) -> Result<Info, Error>
+    ensures { types.protocol-MAX_LINE_BYTES < length bytes.now → result ≡ Err types.protocol-Error.Limit }
+    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → ¬ (specs.IsUtf8 bytes.now) →
+        result ≡ Err types.protocol-Error.Protocol }
+    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → specs.IsUtf8 bytes.now →
+        result ≡ specs.server_info bytes.now }
+{
+    Ok(document(bytes, Scope::Server, b"", b"")?.info)
 }
 
-#[test]
-fn metadata_limits() {
-    let a = parse_info(b"{\"max_payload\":9999999,\"headers\":true,\"tls_required\":false,\"unknown\":[{\"x\":-1.2e+3},null,\"a\\u0020b\"]}").unwrap();
-    assert_eq!(a.max_payload, Some(MAX_PAYLOAD_BYTES));
-    assert_eq!(a.headers, Some(true));
-    assert_eq!(a.tls_required, Some(false));
-    assert!(parse_info(b"{\"max_payload\":1,\"max_payload\":2}").is_err());
-    assert!(parse_info(b"{\"tls_required\":true,\"tls_required\":false}").is_err());
-    assert!(parse_info(b"{\"tls\\u005frequired\":true}").is_err());
-    assert!(parse_info(b"{\"max_payload\":01}").is_err());
-    assert!(parse_info(b"{\"max_payload\":0}").is_err());
-    assert!(parse_info(b"{\"max_payload\":1,}").is_err());
-    assert!(parse_info(b"{\"unknown\":[1,]}").is_err());
-    assert!(parse_info(b"{}{}").is_err());
-}
-
-fn consumer_config(json: &mut Json<'_>, expected: &[u8]) -> Result<(), Error> {
-    json.count()?;
-    json.take(b'{')?;
-    let mut durable = false;
-    let mut ack = false;
-    let mut deliver = false;
-    let mut group = false;
-    if json.next()? != b'}' {
-        loop {
-            let (start,end) = json.string(true)?;
-            json.take(b':')?;
-            match &json.bytes[start..end] {
-                b"durable_name" => {
-                    if durable { return Err(Error::Protocol); }
-                    json.count()?;
-                    let (a,b) = json.string(true)?;
-                    if &json.bytes[a..b] != expected { return Err(Error::Protocol); }
-                    durable = true;
-                }
-                b"ack_policy" => {
-                    if ack { return Err(Error::Protocol); }
-                    json.count()?;
-                    let (a,b) = json.string(true)?;
-                    if &json.bytes[a..b] != b"explicit" { return Err(Error::UnsupportedEndpoint); }
-                    ack = true;
-                }
-                b"deliver_subject" => {
-                    if deliver { return Err(Error::Protocol); }
-                    json.count()?;
-                    let (a,b) = json.string(true)?;
-                    if a != b { return Err(Error::UnsupportedEndpoint); }
-                    deliver = true;
-                }
-                b"deliver_group" => {
-                    if group { return Err(Error::Protocol); }
-                    json.count()?;
-                    let (a,b) = json.string(true)?;
-                    if a != b { return Err(Error::UnsupportedEndpoint); }
-                    group = true;
-                }
-                _ => json.skip(2)?,
-            }
-            if json.next()? == b'}' { break; }
-            json.take(b',')?;
-        }
-    }
-    json.take(b'}')?;
-    if !durable || !ack { return Err(Error::Protocol); }
+#[total]
+pub(crate) fn validate_consumer(bytes: &[u8], stream: &[u8], consumer: &[u8]) -> Result<(), Error>
+    ensures { types.protocol-MAX_LINE_BYTES < length bytes.now → result ≡ Err types.protocol-Error.Limit }
+    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → ¬ (specs.IsUtf8 bytes.now) →
+        result ≡ Err types.protocol-Error.Protocol }
+    ensures { length bytes.now ≤ types.protocol-MAX_LINE_BYTES → specs.IsUtf8 bytes.now →
+        result ≡ specs.consumer_info stream.now consumer.now bytes.now }
+{
+    let seen = document(bytes, Scope::Consumer, stream, consumer)?;
+    if !metadata::complete(seen) { return Err(Error::Protocol); }
     Ok(())
-}
-
-pub(crate) fn validate_consumer(bytes: &[u8], stream: &[u8], consumer: &[u8]) -> Result<(), Error> {
-    if bytes.len() > MAX_LINE_BYTES { return Err(Error::Limit); }
-    let mut json = Json { bytes, pos: 0, values: 1 };
-    let mut kind = false;
-    let mut stream_found = false;
-    let mut name = false;
-    let mut config = false;
-    json.take(b'{')?;
-    if json.next()? != b'}' {
-        loop {
-            let (start,end) = json.string(true)?;
-            json.take(b':')?;
-            match &bytes[start..end] {
-                b"error" => return Err(Error::Server),
-                b"type" => {
-                    if kind { return Err(Error::Protocol); }
-                    json.count()?;
-                    let (a,b) = json.string(true)?;
-                    if &bytes[a..b] != b"io.nats.jetstream.api.v1.consumer_info_response" { return Err(Error::Protocol); }
-                    kind = true;
-                }
-                b"stream_name" => {
-                    if stream_found { return Err(Error::Protocol); }
-                    json.count()?;
-                    let (a,b) = json.string(true)?;
-                    if &bytes[a..b] != stream { return Err(Error::Protocol); }
-                    stream_found = true;
-                }
-                b"name" => {
-                    if name { return Err(Error::Protocol); }
-                    json.count()?;
-                    let (a,b) = json.string(true)?;
-                    if &bytes[a..b] != consumer { return Err(Error::Protocol); }
-                    name = true;
-                }
-                b"config" => {
-                    if config { return Err(Error::Protocol); }
-                    consumer_config(&mut json, consumer)?;
-                    config = true;
-                }
-                _ => json.skip(1)?,
-            }
-            if json.next()? == b'}' { break; }
-            json.take(b',')?;
-        }
-    }
-    json.take(b'}')?;
-    json.ws();
-    if json.pos != bytes.len() || !kind || !stream_found || !name || !config { return Err(Error::Protocol); }
-    Ok(())
-}
-
-#[test]
-fn durable_config_requires_explicit_pull_ack() {
-    let good = b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}";
-    assert!(validate_consumer(good, b"orders", b"worker").is_ok());
-    assert!(validate_consumer(good, b"orders", b"other").is_err());
-    assert!(validate_consumer(b"{\"error\":{\"code\":404}}", b"orders", b"worker").is_err());
-    assert!(validate_consumer(b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"all\"}}", b"orders", b"worker").is_err());
-    assert!(validate_consumer(b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\",\"deliver_subject\":\"push\"}}", b"orders", b"worker").is_err());
 }

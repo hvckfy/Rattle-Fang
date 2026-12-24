@@ -34,8 +34,22 @@ Each operation uses an absolute monotonic deadline from 1 ns to 60 s; connect in
 
 - Printable ASCII subjects at most 256 bytes; wildcard tokens are accepted for subscriptions only. Credentials are printable ASCII of at most 128 bytes per field.
 - Incoming and outgoing payloads at most 1 MiB, including incoming headers; outgoing payloads also respect the advertised server limit. Header sections and control lines at most 16 KiB.
-- INFO metadata parser: at most 16 object/array levels, 1024 values; duplicate recognized keys and escaped top-level keys are rejected.
+- Each INFO or consumer metadata document holds at most 16 KiB, 16 object or array levels and 1,024 values. The root counts toward both structural limits.
 - At most 32 subscriptions, 64 queued messages, and 4 MiB of queued subject/reply/header/payload bytes. Object overhead and one incoming transient frame are additional. A full queue closes the connection and returns explicit backpressure rather than allowing unbounded growth or silently dropping data.
+
+## INFO and consumer metadata
+
+The [document parser](src/info.rt) accepts one UTF-8 object with optional JSON whitespace on either side. A second value, a trailing comma or any other suffix fails. Every object, array, string, number, Boolean and null consumes one value. Keys do not consume a value. The depth limit counts only containers. [Loop invariants](proofs/Invariants.antt) relate the remaining slice and shared value budget to the [document grammar](specs/Info.antt). Every successful step consumes bytes, and each recursive call uses one fewer available nesting level.
+
+The [scanner](src/lex.rt) checks the integer part, fraction and exponent without converting ignored numbers. Only zero may begin an integer with a zero digit, and a decimal point or exponent needs following digits. Strings reject raw bytes below 32. Ignored strings and keys within ignored subtrees allow JSON escapes, with a high surrogate escape immediately followed by a low surrogate escape. Keys at either root and in the direct consumer configuration must be unescaped. This also rejects an escaped spelling of a recognized name alongside its literal spelling. All recognized string values are compared byte for byte without escapes.
+
+- The [field rules](specs/Metadata.antt) require a unique Boolean for each present `headers`, `auth_required`, `tls_required` or `tls_verify` field. A present `max_payload` must be a positive integer accepted by the [wire decimal parser](src/tokens.rt). The stored value is capped at 1 MiB. The initial handshake also requires this field to be present.
+- A consumer response must have the consumer-info response type, the requested stream and consumer names, and one configuration with a matching durable name and explicit acknowledgement policy. A configuration name, if supplied, must match. Delivery subject and group must be absent or empty. An error field or true `push_bound` rejects the response. Duplicate recognized fields fail even when the values agree.
+- Unknown fields may repeat. A skipped subtree still has to parse within the shared limits and cannot supply or overwrite any recognized value. Earlier versions could ignore malformed UTF-8, an unpaired surrogate escape, a contradictory configuration name or a true push binding.
+
+[Credentials](src/credentials.rt) are checked again at CONNECT assembly, including variants constructed directly. Each value needs 1–128 bytes from space through tilde. Double quotes and backslashes receive a single leading backslash. The private append reserves 532 bytes for two maximally escaped fields and one more for the closing brace. Failure leaves the existing buffer unchanged. This limit excludes the final command delimiter.
+
+[Boundary cases](src/info_tests.rt), [socket peers](tests/faults.rt) and [proof controls](tests/check_frame_proofs.py) exercise these contracts. Hosted verification is pending. The contracts assume the pinned compiler, library, runtime and sufficient memory. Consumer identity concerns the response received at bind time. The broker may change later. Session ownership, message acknowledgement, transport security and credential erasure are outside these contracts.
 
 ## Single-frame contracts
 

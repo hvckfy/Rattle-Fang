@@ -1,0 +1,335 @@
+#![dialect(Rust)]
+
+use crate::{Credentials, Error, MAX_LINE_BYTES, MAX_PAYLOAD_BYTES};
+use crate::info::{parse_info, validate_consumer};
+
+#[test]
+fn metadata_limits() {
+    let a = parse_info(b"{\"max_payload\":9999999,\"headers\":true,\"tls_required\":false,\"unknown\":[{\"x\":-1.2e+3},null,\"a\\u0020b\"]}").unwrap();
+    assert_eq!(a.max_payload, Some(MAX_PAYLOAD_BYTES));
+    assert_eq!(a.headers, Some(true));
+    assert_eq!(a.tls_required, Some(false));
+    assert!(parse_info(b"{\"max_payload\":1,\"max_payload\":2}").is_err());
+    assert!(parse_info(b"{\"tls_required\":true,\"tls_required\":false}").is_err());
+    assert!(parse_info(b"{\"tls\\u005frequired\":true}").is_err());
+    assert!(parse_info(b"{\"max_payload\":01}").is_err());
+    assert!(parse_info(b"{\"max_payload\":0}").is_err());
+    assert!(parse_info(b"{\"max_payload\":1,}").is_err());
+    assert!(parse_info(b"{\"unknown\":[1,]}").is_err());
+    assert!(parse_info(b"{}{}").is_err());
+}
+
+#[test]
+fn durable_config_requires_explicit_pull_ack() {
+    let good = b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}";
+    assert!(validate_consumer(good, b"orders", b"worker").is_ok());
+    assert!(validate_consumer(good, b"orders", b"other").is_err());
+    assert!(validate_consumer(b"{\"error\":{\"code\":404}}", b"orders", b"worker").is_err());
+    assert!(validate_consumer(b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"all\"}}", b"orders", b"worker").is_err());
+    assert!(validate_consumer(b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\",\"deliver_subject\":\"push\"}}", b"orders", b"worker").is_err());
+}
+
+#[test]
+fn metadata_starts_with_one_object() {
+    let invalid: &[&[u8]] = &[
+        b" \r\n\t", b"null", b"[]", b"[{}]", b"\"{}\"", b"true", b"0", b"{true:false}",
+        b"{\"x\":{]", b"{\"x\":[0}", b"{\"x\":[]]", b"{\"x\":0 \"y\":1}",
+    ];
+    for &input in invalid {
+        assert!(matches!(parse_info(input), Err(Error::Protocol)));
+    }
+    assert!(parse_info(b"{}").is_ok());
+    assert!(matches!(check_pull(b"{}"), Err(Error::Protocol)));
+    let reordered = b"{\"config\":{\"ack_policy\":\"explicit\",\"durable_name\":\"worker\"},\"name\":\"worker\",\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\"}";
+    assert!(check_pull(reordered).is_ok());
+    let mut wrapped = b"[".to_vec();
+    wrapped.extend_from_slice(reordered);
+    wrapped.push(b']');
+    assert!(matches!(check_pull(&wrapped), Err(Error::Protocol)));
+}
+
+#[test]
+fn info_fields_are_unique_and_typed() {
+    let invalid: &[&[u8]] = &[
+        b"{\"headers\":false,\"headers\":false}", b"{\"auth_required\":false,\"auth_required\":true}",
+        b"{\"tls_verify\":true,\"tls_verify\":false}", b"{\"tls_required\":false,\"tls\\u005frequired\":true}",
+        b"{\"headers\":true,\"\\u0068eaders\":false}", b"{\"x\\u0079\":0}",
+        b"{\"headers\":\"false\"}", b"{\"auth_required\":0}", b"{\"tls_required\":null}",
+        b"{\"tls_verify\":{}}", b"{\"max_payload\":\"1\"}", b"{\"max_payload\":true}",
+        b"{\"max_payload\":-1}", b"{\"max_payload\":1.0}", b"{\"max_payload\":1e0}",
+        b"{\"max_payload\":100000000000000000000}",
+    ];
+    for &input in invalid {
+        assert!(matches!(parse_info(input), Err(Error::Protocol)));
+    }
+    assert_eq!(parse_info(b"{\"max_payload\":1}").unwrap().max_payload, Some(1));
+    assert_eq!(parse_info(b"{\"max_payload\":1048575}").unwrap().max_payload, Some(1048575));
+    assert_eq!(parse_info(b"{\"max_payload\":1048576}").unwrap().max_payload, Some(MAX_PAYLOAD_BYTES));
+    assert_eq!(parse_info(b"{\"max_payload\":1048577}").unwrap().max_payload, Some(MAX_PAYLOAD_BYTES));
+    assert_eq!(parse_info(b"{\"max_payload\":18446744073709551615}").unwrap().max_payload, Some(MAX_PAYLOAD_BYTES));
+    assert!(matches!(parse_info(b"{\"max_payload\":18446744073709551616}"), Err(Error::Limit)));
+}
+
+fn consumer(config: &[u8], extra: &[u8]) -> Vec<u8> {
+    let mut bytes = b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":".to_vec();
+    bytes.extend_from_slice(config);
+    bytes.extend_from_slice(extra);
+    bytes.push(b'}');
+    bytes
+}
+
+fn pull_with(root_extra: &[u8], config_extra: &[u8]) -> Vec<u8> {
+    let mut config = b"{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"".to_vec();
+    config.extend_from_slice(config_extra);
+    config.push(b'}');
+    consumer(&config, root_extra)
+}
+
+fn check_pull(bytes: &[u8]) -> Result<(), Error> {
+    validate_consumer(bytes, b"orders", b"worker")
+}
+
+#[test]
+fn consumer_requires_the_complete_root_identity() {
+    let invalid: &[&[u8]] = &[
+        b"{\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}",
+        b"{\"type\":\"other\",\"stream_name\":\"orders\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}",
+        b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"name\":\"worker\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}",
+        b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"config\":{\"name\":\"worker\",\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}",
+        b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"other\",\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}",
+        b"{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\",\"stream_name\":\"orders\",\"name\":\"worker\",\"x\":{\"config\":{\"durable_name\":\"worker\",\"ack_policy\":\"explicit\"}}}",
+    ];
+    for &input in invalid {
+        assert!(matches!(check_pull(input), Err(Error::Protocol)));
+    }
+    let good = pull_with(b"", b"");
+    assert!(check_pull(&good).is_ok());
+    assert!(matches!(validate_consumer(&good, b"order", b"worker"), Err(Error::Protocol)));
+    let extra: &[&[u8]] = &[
+        b",\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\"", b",\"stream_name\":\"orders\"",
+        b",\"name\":\"worker\"", b",\"n\\u0061me\":\"other\"", b",\"config\":{}", b",\"\\u0078\":0",
+        b",\"push_bound\":false,\"push_bound\":false", b",\"push_bound\":\"false\"",
+    ];
+    for &fields in extra {
+        assert!(matches!(check_pull(&pull_with(fields, b"")), Err(Error::Protocol)));
+    }
+    assert!(matches!(check_pull(&pull_with(b",\"error\":{\"code\":404}", b"")), Err(Error::Server)));
+    assert!(matches!(check_pull(&pull_with(b",\"push_bound\":true", b"")), Err(Error::UnsupportedEndpoint)));
+}
+
+#[test]
+fn only_a_matching_durable_pull_config_can_bind() {
+    let invalid: &[&[u8]] = &[
+        b"null", b"[]", b"{}", b"{\"name\":\"worker\",\"ack_policy\":\"explicit\"}",
+        b"{\"durable_name\":\"worker\",\"extra\":{\"ack_policy\":\"explicit\"}}",
+        b"{\"durable_name\":\"other\",\"ack_policy\":\"explicit\"}",
+        b"{\"durable_name\":\"work\\u0065r\",\"ack_policy\":\"explicit\"}",
+        b"{\"durable_name\":\"worker\",\"ack_policy\":\"explic\\u0069t\"}",
+        b"{\"durable_name\":\"worker\",\"ack_policy\":null}",
+    ];
+    for &config in invalid {
+        assert!(matches!(check_pull(&consumer(config, b"")), Err(Error::Protocol)));
+    }
+    let extra: &[&[u8]] = &[
+        b",\"durable_name\":\"worker\"", b",\"ack_policy\":\"explicit\"",
+        b",\"ack\\u005fpolicy\":\"explicit\"", b",\"\\u0078\":0", b",\"name\":\"other\"", b",\"name\":null",
+        b",\"name\":\"worker\",\"name\":\"worker\"", b",\"deliver_group\":false",
+        b",\"deliver_group\":\"\",\"deliver_group\":\"\"", b",\"deliver_subject\":\"\",\"deliver_subject\":\"\"",
+    ];
+    for &fields in extra {
+        assert!(matches!(check_pull(&pull_with(b"", fields)), Err(Error::Protocol)));
+    }
+    let implicit = consumer(b"{\"durable_name\":\"worker\",\"ack_policy\":\"none\"}", b"");
+    assert!(matches!(check_pull(&implicit), Err(Error::UnsupportedEndpoint)));
+    assert!(matches!(check_pull(&pull_with(b"", b",\"deliver_group\":\"jobs\"")), Err(Error::UnsupportedEndpoint)));
+    assert!(check_pull(&pull_with(b",\"push_bound\":false", b",\"name\":\"worker\",\"deliver_group\":\"\",\"deliver_subject\":\"\"")).is_ok());
+}
+
+#[test]
+fn skipped_subtrees_cannot_set_or_override_metadata() {
+    let empty = parse_info(b"{\"x\":[{\"max_payload\":7,\"headers\":true,\"auth_required\":false,\"tls_required\":true,\"tls_verify\":false}]}").unwrap();
+    assert_eq!(empty.max_payload, None);
+    assert_eq!(empty.headers, None);
+    assert_eq!(empty.auth_required, None);
+    assert_eq!(empty.tls_required, None);
+    assert_eq!(empty.tls_verify, None);
+    let info = parse_info(b" \t{\r\"max_payload\":9,\"headers\":false,\"x\":{\"headers\":null,\"tls_required\":false},\"auth_required\":true,\"tls_required\":true,\"tls_verify\":false}\n").unwrap();
+    assert_eq!(info.max_payload, Some(9));
+    assert_eq!(info.headers, Some(false));
+    assert_eq!(info.auth_required, Some(true));
+    assert_eq!(info.tls_required, Some(true));
+    assert_eq!(info.tls_verify, Some(false));
+    let sparse = parse_info(b"{\"tls_verify\":true,\"auth_required\":false,\"headers\":true}").unwrap();
+    assert_eq!(sparse.tls_verify, Some(true));
+    assert_eq!(sparse.auth_required, Some(false));
+    assert_eq!(sparse.headers, Some(true));
+    assert_eq!(sparse.tls_required, None);
+    let root = b",\"extra\":{\"error\":{},\"name\":null,\"push_bound\":true,\"config\":{\"ack_policy\":\"all\"}}";
+    let config = b",\"extra\":[{\"durable_name\":\"other\",\"deliver_group\":\"jobs\",\"ack\\u005fpolicy\":0}]";
+    assert!(check_pull(&pull_with(root, config)).is_ok());
+}
+
+fn server_with(extra: &[u8]) -> Vec<u8> {
+    let mut bytes = b"{\"max_payload\":9".to_vec();
+    bytes.extend_from_slice(extra);
+    bytes.push(b'}');
+    bytes
+}
+
+#[test]
+fn ignored_values_still_require_complete_json_and_unicode() {
+    let valid: &[&[u8]] = &[
+        b"[null,true,false,{},[],0,-0,-0.12e+3,14E-9,1e0,18446744073709551616]",
+        b"{\"x\\u0061\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0000\"}",
+        b"\"\\uD7ff\\ud800\\udc00\\uDBFF\\uDfff\\uE000\"", b"\"\xc2\xa2\xe2\x82\xac\xf0\x90\x80\x80\"",
+    ];
+    for &value in valid {
+        let mut field = b",\"x\":".to_vec();
+        field.extend_from_slice(value);
+        assert!(parse_info(&server_with(&field)).is_ok());
+        assert!(check_pull(&pull_with(b"", &field)).is_ok());
+    }
+    let invalid: &[&[u8]] = &[
+        b"", b"nul", b"truex", b"False", b"NaN", b"+1", b"-", b"-01", b".1", b"1.", b"1e",
+        b"1e+", b"1e--1", b"1 0", b"[1 2]", b"[1,]", b"[,1]", b"{\"k\" 1}", b"{\"k\":2,}",
+        b"\"a\x00b\"", b"\"a\nb\"", b"\"\\a\"", b"\"\\u123\"", b"\"\\u0Z00\"",
+        b"\"\\ud800\"", b"\"\\uDC00\"", b"\"\\uD800\\ud800\"", b"\"\\uDBFF\\uE000\"",
+        b"\"\\ud800x\\udc00\"", b"\"\\ud800\\udc0z\"", b"\"\\ud800\\n\"",
+        b"\"\xc0\x80\"", b"\"\xed\xa0\x80\"", b"\"\xf4\x90\x80\x80\"", b"{\"\xff\":0}",
+    ];
+    for &value in invalid {
+        let mut field = b",\"x\":".to_vec();
+        field.extend_from_slice(value);
+        assert!(matches!(parse_info(&server_with(&field)), Err(Error::Protocol)));
+        assert!(matches!(check_pull(&pull_with(b"", &field)), Err(Error::Protocol)));
+    }
+}
+
+#[test]
+fn every_truncation_fails_and_only_whitespace_may_follow() {
+    let extra = b",\"x\":[null,{\"k\":\"\\uD834\\uDD1E\"},-0.8E+2,true,false]";
+    let mut info = server_with(extra);
+    let mut pull = pull_with(b"", extra);
+    assert!(parse_info(&info).is_ok());
+    assert!(check_pull(&pull).is_ok());
+    for cut in 0..info.len() { assert!(parse_info(&info[..cut]).is_err()); }
+    for cut in 0..pull.len() { assert!(check_pull(&pull[..cut]).is_err()); }
+    info.extend_from_slice(b"\r\n\t ");
+    pull.extend_from_slice(b"\r\n\t ");
+    assert!(parse_info(&info).is_ok());
+    assert!(check_pull(&pull).is_ok());
+    info.push(0x0b);
+    pull.extend_from_slice(b"{}");
+    assert!(matches!(parse_info(&info), Err(Error::Protocol)));
+    assert!(matches!(check_pull(&pull), Err(Error::Protocol)));
+}
+
+#[test]
+fn metadata_byte_limit_includes_whitespace() {
+    let mut info = server_with(b"");
+    let mut pull = pull_with(b"", b"");
+    let info_padding = MAX_LINE_BYTES - info.len();
+    let pull_padding = MAX_LINE_BYTES - pull.len();
+    info.extend_from_slice(&vec![b' '; info_padding]);
+    pull.extend_from_slice(&vec![b' '; pull_padding]);
+    assert!(parse_info(&info).is_ok());
+    assert!(check_pull(&pull).is_ok());
+    info.push(b' ');
+    pull.push(b' ');
+    assert!(matches!(parse_info(&info), Err(Error::Limit)));
+    assert!(matches!(check_pull(&pull), Err(Error::Limit)));
+}
+
+fn nested_field(arrays: usize) -> Vec<u8> {
+    let mut field = b",\"x\":".to_vec();
+    field.extend_from_slice(&vec![b'['; arrays]);
+    field.extend_from_slice(b"{\"k\":0}");
+    field.extend_from_slice(&vec![b']'; arrays]);
+    field
+}
+
+#[test]
+fn depth_includes_root_and_config_but_excludes_scalars() {
+    assert!(parse_info(&server_with(&nested_field(14))).is_ok());
+    assert!(matches!(parse_info(&server_with(&nested_field(15))), Err(Error::Limit)));
+    assert!(check_pull(&pull_with(&nested_field(14), b"")).is_ok());
+    assert!(matches!(check_pull(&pull_with(&nested_field(15), b"")), Err(Error::Limit)));
+    assert!(check_pull(&pull_with(b"", &nested_field(13))).is_ok());
+    assert!(matches!(check_pull(&pull_with(b"", &nested_field(14))), Err(Error::Limit)));
+}
+
+fn array_field(items: usize) -> Vec<u8> {
+    let mut field = b",\"x\":[".to_vec();
+    for i in 0..items {
+        if i != 0 { field.push(b','); }
+        field.push(b'0');
+    }
+    field.push(b']');
+    field
+}
+
+#[test]
+fn value_budget_counts_containers_and_recognized_values_once() {
+    // Server root, payload, array. Consumer root, three identity strings,
+    // config, two config strings and two arrays share a single budget.
+    assert!(parse_info(&server_with(&array_field(1021))).is_ok());
+    assert!(matches!(parse_info(&server_with(&array_field(1022))), Err(Error::Limit)));
+    assert!(check_pull(&pull_with(&array_field(500), &array_field(515))).is_ok());
+    assert!(matches!(check_pull(&pull_with(&array_field(500), &array_field(516))), Err(Error::Limit)));
+}
+
+fn rejects_without_output(credentials: Credentials) {
+    let mut out = b"CONNECT {\"verbose\":false".to_vec();
+    assert!(matches!(credentials.append(&mut out), Err(Error::InvalidInput)));
+    assert_eq!(out.as_slice(), b"CONNECT {\"verbose\":false");
+}
+
+#[test]
+fn direct_credential_variants_cannot_bypass_validation() {
+    let long = vec![b'a'; 129];
+    let invalid: &[&[u8]] = &[
+        b"", b"a\r", b"b\n", b"x\r\nPING\r\n", b"\x00", b"\x1f", b"\x7f", b"\xc3\xa9", long.as_slice(),
+    ];
+    for &value in invalid {
+        assert!(matches!(Credentials::token(value), Err(Error::InvalidInput)));
+        assert!(matches!(Credentials::user_password(value, b"p"), Err(Error::InvalidInput)));
+        assert!(matches!(Credentials::user_password(b"u", value), Err(Error::InvalidInput)));
+        rejects_without_output(Credentials::Token(value.to_vec()));
+        rejects_without_output(Credentials::UserPassword(value.to_vec(), b"p".to_vec()));
+        rejects_without_output(Credentials::UserPassword(b"u".to_vec(), value.to_vec()));
+    }
+}
+
+#[test]
+fn credential_fields_escape_only_quote_and_backslash() {
+    assert!(Credentials::token(b" ").is_ok());
+    assert!(Credentials::token(&vec![b'~'; 128]).is_ok());
+    assert!(Credentials::user_password(b"u", b"p").is_ok());
+    let mut out = b"CONNECT {\"verbose\":false".to_vec();
+    Credentials::token(b" ~a\"b\\c/d").unwrap().append(&mut out).unwrap();
+    assert_eq!(out.as_slice(), b"CONNECT {\"verbose\":false,\"auth_token\":\" ~a\\\"b\\\\c/d\"");
+
+    let mut pair = b"CONNECT {\"verbose\":false".to_vec();
+    Credentials::UserPassword(b"u\\\"".to_vec(), b"/ p~".to_vec()).append(&mut pair).unwrap();
+    assert_eq!(pair.as_slice(), b"CONNECT {\"verbose\":false,\"user\":\"u\\\\\\\"\",\"pass\":\"/ p~\"");
+}
+
+#[test]
+fn fully_escaped_pair_leaves_room_for_the_closing_brace() {
+    let credentials = Credentials::user_password(&vec![b'"'; 128], &vec![b'\\'; 128]).unwrap();
+    // Each field uses eight bytes through the colon and 258 for the quoted value.
+    let prefix = MAX_LINE_BYTES - 2 * 266 - 1;
+    let mut out = vec![b' '; prefix];
+    credentials.append(&mut out).unwrap();
+    let mut expected = vec![b' '; prefix];
+    expected.extend_from_slice(b",\"user\":\"");
+    for _ in 0..128 { expected.extend_from_slice(b"\\\""); }
+    expected.extend_from_slice(b"\",\"pass\":\"");
+    expected.extend_from_slice(&vec![b'\\'; 256]);
+    expected.push(b'"');
+    assert!(out == expected);
+    assert_eq!(out.len() + 1, MAX_LINE_BYTES);
+    let mut full = vec![b' '; prefix + 1];
+    assert!(matches!(credentials.append(&mut full), Err(Error::Limit)));
+    assert!(full == vec![b' '; prefix + 1]);
+}

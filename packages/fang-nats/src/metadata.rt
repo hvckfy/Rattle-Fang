@@ -1,0 +1,170 @@
+#![dialect(Rattle)]
+
+use crate::{Error, MAX_PAYLOAD_BYTES};
+use crate::tokens::number;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Info {
+    pub max_payload: Option<usize>,
+    pub headers: Option<bool>,
+    pub auth_required: Option<bool>,
+    pub tls_required: Option<bool>,
+    pub tls_verify: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Seen {
+    pub info: Info,
+    kind: bool,
+    stream: bool,
+    name: bool,
+    config: bool,
+    config_name: bool,
+    durable: bool,
+    ack: bool,
+    deliver: bool,
+    group: bool,
+    bound: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scope { Server, Consumer, Config, Object, Array }
+
+#[derive(Clone, Copy)]
+pub(crate) enum Field {
+    Ignore, MaxPayload, Headers, AuthRequired, TlsRequired, TlsVerify,
+    Kind, Stream, Name, ConfigObject, PushBound, ServerError,
+    ConfigName, Durable, Ack, Deliver, Group,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Value<'a> {
+    Text(&'a [u8]),
+    Number(&'a [u8]),
+    Flag(bool),
+    Null,
+    Object,
+    Array,
+}
+
+#[total]
+pub(crate) fn empty() -> Seen
+    ensures { result ≡ specs.empty_metadata }
+{
+    let info = Info { max_payload: None, headers: None, auth_required: None,
+        tls_required: None, tls_verify: None };
+    Seen { info, kind: false, stream: false, name: false, config: false, config_name: false,
+        durable: false, ack: false, deliver: false, group: false, bound: false }
+}
+
+// Only the root and its direct config object can contribute recognized
+// values. The same spelling in an ignored child has no effect.
+#[total]
+pub(crate) fn field(scope: Scope, key: &[u8]) -> Field
+    ensures { result ≡ specs.field scope key.now }
+{
+    match scope {
+        Scope::Server => {
+            if key == b"max_payload".as_slice() { return Field::MaxPayload; }
+            if key == b"headers".as_slice() { return Field::Headers; }
+            if key == b"auth_required".as_slice() { return Field::AuthRequired; }
+            if key == b"tls_required".as_slice() { return Field::TlsRequired; }
+            if key == b"tls_verify".as_slice() { return Field::TlsVerify; }
+        }
+        Scope::Consumer => {
+            if key == b"error".as_slice() { return Field::ServerError; }
+            if key == b"type".as_slice() { return Field::Kind; }
+            if key == b"stream_name".as_slice() { return Field::Stream; }
+            if key == b"name".as_slice() { return Field::Name; }
+            if key == b"config".as_slice() { return Field::ConfigObject; }
+            if key == b"push_bound".as_slice() { return Field::PushBound; }
+        }
+        Scope::Config => {
+            if key == b"durable_name".as_slice() { return Field::Durable; }
+            if key == b"name".as_slice() { return Field::ConfigName; }
+            if key == b"ack_policy".as_slice() { return Field::Ack; }
+            if key == b"deliver_subject".as_slice() { return Field::Deliver; }
+            if key == b"deliver_group".as_slice() { return Field::Group; }
+        }
+        Scope::Object | Scope::Array => (),
+    }
+    Field::Ignore
+}
+
+#[total]
+fn limit(old: Option<usize>, value: Value<'_>) -> Result<Option<usize>, Error>
+    ensures { result ≡ specs.payload_limit old value }
+    ensures { elim result [ Ok n ↦ elim n [
+        Some m ↦ (0 < m) × (m ≤ types.protocol-MAX_PAYLOAD_BYTES) | None ↦ ⊥ ] | Err _ ↦ ⊤ ] }
+{
+    if old.is_some() { return Err(Error::Protocol); }
+    let Value::Number(raw) = value else { return Err(Error::Protocol); };
+    let n = number(raw)?;
+    if n == 0 { return Err(Error::Protocol); }
+    if n > MAX_PAYLOAD_BYTES as u64 { return Ok(Some(MAX_PAYLOAD_BYTES)); }
+    Ok(Some(n as usize))
+}
+
+#[total]
+fn flag(old: Option<bool>, value: Value<'_>) -> Result<Option<bool>, Error>
+    ensures { result ≡ specs.flag old value }
+{
+    if old.is_some() { return Err(Error::Protocol); }
+    let Value::Flag(b) = value else { return Err(Error::Protocol); };
+    Ok(Some(b))
+}
+
+#[total]
+fn exact(seen: bool, value: Value<'_>, expected: &[u8], mismatch: Error) -> Result<bool, Error>
+    ensures { result ≡ specs.exact seen value expected.now mismatch }
+{
+    if seen { return Err(Error::Protocol); }
+    let Value::Text(text) = value else { return Err(Error::Protocol); };
+    if text != expected { return Err(mismatch); }
+    Ok(true)
+}
+
+#[total]
+pub(crate) fn update(before: Seen, key: Field, value: Value<'_>, stream: &[u8], name: &[u8])
+    -> Result<Seen, Error>
+    ensures { result ≡ specs.update before key value stream.now name.now }
+    ensures { key ≡ types.metadata-Field.Ignore → result ≡ Ok before }
+{
+    let mut next = before;
+    match key {
+        Field::Ignore => return Ok(before),
+        Field::MaxPayload => next.info.max_payload = limit(before.info.max_payload, value)?,
+        Field::Headers => next.info.headers = flag(before.info.headers, value)?,
+        Field::AuthRequired => next.info.auth_required = flag(before.info.auth_required, value)?,
+        Field::TlsRequired => next.info.tls_required = flag(before.info.tls_required, value)?,
+        Field::TlsVerify => next.info.tls_verify = flag(before.info.tls_verify, value)?,
+        Field::ServerError => return Err(Error::Server),
+        Field::Kind => next.kind = exact(before.kind, value,
+            b"io.nats.jetstream.api.v1.consumer_info_response", Error::Protocol)?,
+        Field::Stream => next.stream = exact(before.stream, value, stream, Error::Protocol)?,
+        Field::Name => next.name = exact(before.name, value, name, Error::Protocol)?,
+        Field::ConfigName => next.config_name = exact(before.config_name, value, name, Error::Protocol)?,
+        Field::Durable => next.durable = exact(before.durable, value, name, Error::Protocol)?,
+        Field::Ack => next.ack = exact(before.ack, value, b"explicit", Error::UnsupportedEndpoint)?,
+        Field::Deliver => next.deliver = exact(before.deliver, value, b"", Error::UnsupportedEndpoint)?,
+        Field::Group => next.group = exact(before.group, value, b"", Error::UnsupportedEndpoint)?,
+        Field::ConfigObject => {
+            if before.config || !matches!(value, Value::Object) { return Err(Error::Protocol); }
+            next.config = true;
+        }
+        Field::PushBound => {
+            if before.bound { return Err(Error::Protocol); }
+            let Value::Flag(push) = value else { return Err(Error::Protocol); };
+            if push { return Err(Error::UnsupportedEndpoint); }
+            next.bound = true;
+        }
+    }
+    Ok(next)
+}
+
+#[total]
+pub(crate) fn complete(seen: Seen) -> bool
+    ensures { result ≡ specs.complete seen }
+{
+    seen.kind && seen.stream && seen.name && seen.config && seen.durable && seen.ack
+}
