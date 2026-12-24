@@ -86,6 +86,14 @@ impl Deadline {
         Ok(self.timeout - spent)
     }
 
+    // Preserve the absolute checkout deadline, even after a condition wait.
+    // The connector's own operation limit may only shorten it.
+    pub(crate) fn for_connect(&self, limit: Duration) -> Result<Self, Error> {
+        let spent = self.start.elapsed();
+        if spent >= self.timeout { return Err(Error::Timeout); }
+        Ok(Self { start: self.start, timeout: self.timeout.min(spent + limit) })
+    }
+
     fn read<T: Transport>(&self, stream: &mut T, mut buffer: &mut [u8]) -> Result<(), Error> {
         while !buffer.is_empty() {
             match stream.read_with_timeout(buffer, self.remaining()?) {
@@ -219,14 +227,26 @@ impl<T: Transport> Session<T> {
 
     /// Override this operation's timeout without changing the configured default.
     pub fn query_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration) -> Result<QueryResult, Error> {
-        let deadline = Deadline::new(timeout)?;
+        let (result, _) = self.query_until(sql, parameters, &Deadline::new(timeout)?)?;
+        Ok(result)
+    }
+
+    // A synchronized query alone does not confirm a reset. Require NoData
+    // (even a zero-column RowDescription is different) and the exact tag.
+    pub(crate) fn discard_all(&mut self, deadline: &Deadline) -> Result<bool, Error> {
+        let (answer, described_rows) = self.query_until("DISCARD ALL", &[], deadline)?;
+        Ok(!described_rows && answer.command.as_slice() == b"DISCARD ALL")
+    }
+
+    fn query_until(&mut self, sql: &str, parameters: &[Parameter<'_>], deadline: &Deadline)
+        -> Result<(QueryResult, bool), Error> {
         let request = wire::request(sql, parameters)?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
         // Restore the owned stream only after an entire successful or SQL-error cycle.
-        let (answer, status) = cycle(&mut stream, &deadline, &request)?;
+        let (answer, status, described_rows) = cycle(&mut stream, deadline, &request)?;
         self.status = status;
         self.stream = Some(stream);
-        answer
+        Ok((answer?, described_rows))
     }
 
     pub fn begin(&mut self) -> Result<(), Error> {
@@ -267,7 +287,7 @@ impl<T: Transport> Session<T> {
 }
 
 fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8])
-    -> Result<(Result<QueryResult, Error>, TransactionStatus), Error> {
+    -> Result<(Result<QueryResult, Error>, TransactionStatus, bool), Error> {
     deadline.write(stream, request)?;
     let mut result = QueryResult::new();
     let mut phase = 0;
@@ -282,9 +302,9 @@ fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8])
             b'E' if error.is_none() => { error = Some(wire::sql_state(&body)?); continue; }
             b'Z' => {
                 let status = ready(&body)?;
-                if let Some(code) = error { return Ok((Err(Error::Database(code)), status)); }
+                if let Some(code) = error { return Ok((Err(Error::Database(code)), status, described_rows)); }
                 if phase != 4 { return Err(Error::Protocol); }
-                return Ok((Ok(result), status));
+                return Ok((Ok(result), status, described_rows));
             }
             _ => (),
         }

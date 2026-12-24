@@ -1,0 +1,18 @@
+#![dialect(Rust)]
+
+//! Optional verified-TLS-only MySQL/MariaDB client.
+mod wire;
+mod client;
+mod pool;
+
+pub use crate::wire::{Column, Done, Parameter, Reply, ResultSet, Type, Value,
+    MAX_COLUMNS, MAX_PACKET, MAX_PARAMETERS, MAX_RESULT, MAX_ROWS, MAX_SQL, MAX_VALUE};
+pub use crate::client::{Config, Connection};
+pub use crate::pool::{Lease, Pool, MAX_CONNECTIONS};
+
+/// No credentials, SQL text, server free-form messages or I/O diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidInput, Limit, Protocol, Unsupported, Authentication, TransportSecurity,
+    Timeout, Io, Closed, Server(u16),
+}

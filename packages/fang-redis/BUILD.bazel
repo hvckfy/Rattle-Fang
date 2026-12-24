@@ -8,10 +8,13 @@ rattle_library(
 
 rattle_test(name = "resp_test", crate = ":fang_redis")
 
+# The authored proofs refer to fang_redis's generated goals. The two binary
+# crates depend on that checked library and have no authored proof files.
 rattle_binary(
     name = "backend_integration",
     root = "tests/backend.rt",
     srcs = ["tests/backend.rt"],
+    proofs = [],
     deps = [":fang_redis", "@rattle//library/std"],
 )
 
@@ -19,5 +22,6 @@ rattle_binary(
     name = "fault_integration",
     root = "tests/faults.rt",
     srcs = ["tests/faults.rt"],
+    proofs = [],
     deps = [":fang_redis", "@rattle//library/std"],
 )

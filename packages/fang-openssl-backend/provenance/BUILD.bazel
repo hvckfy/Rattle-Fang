@@ -1,0 +1,2 @@
+# Only immutable source provenance inputs; no dependency on generated provider artifacts.
+exports_files(["source-pin.txt", "verify-source.sh"])

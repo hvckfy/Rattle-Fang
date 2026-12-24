@@ -1,0 +1,36 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
+
+exports_files(["sqlite.BUILD.bazel"])
+
+cc_library(
+    name = "sqlite_shim",
+    srcs = ["shim.c"],
+    hdrs = ["shim.h"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"],
+    deps = ["@sqlite_source//:sqlite"],
+    visibility = ["//visibility:private"],
+)
+rattle_library(
+    name = "fang_sqlite",
+    deps = ["@rattle//library/std"],
+    cc_deps = [":sqlite_shim"],
+    visibility = ["//visibility:public"],
+)
+rattle_binary(
+    name = "sqlite_probe",
+    root = "tests/probe.rt",
+    srcs = ["tests/probe.rt"],
+    deps = [":fang_sqlite", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = ["fang_sqlite::ffi::*"],
+    foreign_stack = 524288,
+    fallback = False,
+)
+cc_test(
+    name = "shim_test",
+    srcs = ["tests/shim_test.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = [":sqlite_shim"],
+)

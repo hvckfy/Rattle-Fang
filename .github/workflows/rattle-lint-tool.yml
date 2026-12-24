@@ -1,0 +1,100 @@
+name: Standalone rattle-lint tool
+
+on:
+  pull_request:
+    paths:
+      - 'tools/rattle-lint/**'
+      - '.github/workflows/rattle-lint-tool.yml'
+      - '.github/workflows/lint-trusted-review.yml'
+      - 'tools/api/trusted_review.py'
+  push:
+    branches: [master]
+    paths:
+      - 'tools/rattle-lint/**'
+      - '.github/workflows/rattle-lint-tool.yml'
+      - '.github/workflows/lint-trusted-review.yml'
+      - 'tools/api/trusted_review.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact candidate checkout
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Proof-enabled standalone library, CLI and finite unit fixtures
+        working-directory: tools/rattle-lint
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:rattle_lint //:rattle_lint_cli //:lint_test
+          test ! -s bazel-bin/rattle_lint_cli.verdict.axioms
+          test ! -s bazel-bin/lint_test.verdict.axioms
+          timeout 45s bazel-bin/lint_test
+      - name: Verify actual CLI status, deterministic diagnostics and path bounds
+        working-directory: tools/rattle-lint
+        run: bash ci/cli-check.sh
+      - name: Check delta identity, proof-policy classification and inert Git handling
+        run: |
+          python3 -I tools/rattle-lint/ci/test_ratchet.py
+          python3 -I tools/rattle-lint/ci/test_trusted_lint.py
+      - name: Check native inventory fixtures and scan the exact tracked source revisions
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+          TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          tool="$GITHUB_WORKSPACE/tools/rattle-lint/bazel-bin/rattle_lint_cli"
+          report="$RUNNER_TEMP/rattle-lint-inventory"
+          mkdir -p "$report"
+          python3 -I tools/rattle-lint/ci/test_inventory.py "$tool" "$TOOL_SHA"
+          python3 -I tools/rattle-lint/ci/inventory.py --repo . --tool "$tool" --source-sha "$SOURCE_SHA" --tool-sha "$TOOL_SHA" --report "$report/base.json"
+          if test "$SOURCE_SHA" != "$TOOL_SHA"; then
+            python3 -I tools/rattle-lint/ci/inventory.py --repo . --tool "$tool" --source-sha "$TOOL_SHA" --tool-sha "$TOOL_SHA" --report "$report/head.json"
+          fi
+      - name: Measure coverage on the frozen first-census corpus
+        env:
+          TOOL_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          reference=842636c2476fdaa7f242b3a47d85b183e95873bf
+          tool="$GITHUB_WORKSPACE/tools/rattle-lint/bazel-bin/rattle_lint_cli"
+          python3 -I tools/rattle-lint/ci/inventory.py --repo . --tool "$tool" \
+            --source-sha "$reference" --tool-sha "$TOOL_SHA" \
+            --report "$RUNNER_TEMP/rattle-lint-inventory/reference-842636c2.json"
+      - name: Retain complete source inventory and explicit coverage
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rattle-lint-inventory-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rattle-lint-inventory
+          if-no-files-found: error
+          retention-days: 30

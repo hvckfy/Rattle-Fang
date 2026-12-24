@@ -1,0 +1,20 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_binary")
+rattle_library(
+    name = "rattle_lint",
+    deps = ["@rattle//library/std"],
+    visibility = ["//visibility:public"],
+)
+rattle_binary(
+    name = "rattle_lint_cli",
+    root = "cli/main.rt",
+    srcs = ["cli/main.rt"],
+    deps = [":rattle_lint", "@rattle//library/std"],
+    fallback = False,
+)
+rattle_binary(
+    name = "lint_test",
+    root = "tests/lint_test.rt",
+    srcs = ["tests/lint_test.rt"],
+    deps = [":rattle_lint", "@rattle//library/std"],
+    fallback = False,
+)
