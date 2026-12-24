@@ -46,7 +46,7 @@ CASES = [
         "let marker = framing::kind(self.byte()?); if marker.is_err() { let _ = self.byte(); } match marker? {"),
     ("resp", "read_reply_bounded", "let value = decoder.value(0)?;",
         "let value = match decoder.value(0) { Ok(value) => value, Err(_) => return Err(Error::Protocol) };",
-        "returns-clause-wire"),
+        "returns-in-Err-clause-wire"),
     ("resp", "read_reply_bounded", "decoder.budget.used()", "0"),
     ("resp", "read_reply_bounded", "decoder.budget.used()", "limit.min(MAX_FRAME_BYTES)"),
     ("resp", "decode", "framing::exact(source.bytes)?;", ""),
@@ -91,8 +91,11 @@ def check(work, module, method, goal=None):
         )
         failures = [line for line in run.stdout.splitlines()
                     if line.startswith("ERROR: ") and line != "ERROR: Build did NOT complete successfully"]
+        # A goal mentioned before the first error or in another diagnostic
+        # cannot establish why this method was rejected.
+        reports = re.split(r"^error: ", run.stdout, flags=re.MULTILINE)[1:]
         if (matches and len(matches) == len(errors) and failures
-                and (goal is None or goal in run.stdout)
+                and (goal is None or all(goal in report for report in reports))
                 and all("error executing RattleTheorem command" in line for line in failures)):
             print(matches[0])
             if goal is not None:
