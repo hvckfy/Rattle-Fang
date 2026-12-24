@@ -19,6 +19,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Design direction](DESIGN.md) | Current unstable API reference, implemented features, limits, and non-goals, including the opt-in structured dispatch log sink. |
 | [Choosing between HTTP statuses and application errors](ERROR_HANDLING.md) | Decision guide for typed errors, redaction and explicit 401 challenges. |
 | [Versions and compatibility](VERSIONING.md) | Version numbers, what the public API covers, the toolchain of each version, and how to upgrade. |
+| [Changelog](../CHANGELOG.md) | User-visible changes of each published version, and the unreleased changes on the default branch. |
 | [Owned HTTP continuations](ASYNC_HANDLERS.md) | Experimental timer and readable-socket continuation contract and pinned runtime inventory. |
 | [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Experimental cleartext HTTP/2 and unary gRPC pilots, stream ownership, resource limits and remaining gates. |
 | [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | Verified buffered/persistent HTTP/1 HTTPS, transport choices, ownership and remaining security gates. |
