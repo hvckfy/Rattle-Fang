@@ -175,6 +175,9 @@ def analyze(row, cpus):
         raise ValueError("the throughput is not that of the elapsed time")
     if not metrics["p50_ms"] <= metrics["p95_ms"] <= metrics["p99_ms"]:
         raise ValueError("the latency percentiles are out of order")
+    stalls = measurement["requests_ge_1s"]
+    if type(stalls) is not int or not 0 <= stalls <= REQUESTS:
+        raise ValueError(f"the number of stalled requests is impossible: {stalls}")
     row["metrics"] = metrics
 
 
@@ -428,14 +431,24 @@ def agrees(saved, value):
     return type(saved) is type(value) and saved == value
 
 
+def phases(clients):
+    """What run.sample asks for in each phase: the clients, and the requests for each client and on each connection."""
+    return dict(readiness=(1, 1, 1), warmup=(clients, max(4, 1024 // clients), 16), measurement=(clients, REQUESTS // clients, 16))
+
+
 def check_sample(row):
     """Require everything that a passed sample of this design records about its own success."""
     measurement, window = row["measurement"], row["measurement"]["server_cpu_window"]
-    connections = REQUESTS // row["max_requests_per_connection"]
-    found = (row["status"], row["reason"], row["server_exit_code"], row["mode"], row["max_requests_per_connection"], row["diagnostic"],
-             *(measurement[name] for name in ("status", "client_exit_code", "expected_requests", "connections", "expected_connections")))
-    if found != ("passed", None, 0, "keep-alive", 16, options_of(row["lead_in"]), "passed", 0, REQUESTS, connections, connections):
+    design = dict(status="passed", reason=None, server_exit_code=0, mode="keep-alive", max_requests_per_connection=16,
+                  diagnostic=options_of(row["lead_in"]))
+    if not agrees({name: row[name] for name in design}, design):
         raise ValueError("not a passed sample of this design")
+    for phase, (clients, requests, batch) in phases(row["clients"]).items():
+        connections = clients * math.ceil(requests / batch)
+        counts = dict(status="passed", client_exit_code=0, expected_requests=clients * requests, successes=clients * requests,
+                      errors=0, unattempted=0, connections=connections, expected_connections=connections)
+        if not agrees({name: row[phase][name] for name in counts}, counts):
+            raise ValueError(f"the {phase} did not pass with its exact counts")
     cpu = run.observed(100 * window["delta_ticks"] / window["ticks_per_second"] / window["seconds"])
     if not agrees(row["server_cpu_percent"], cpu):
         raise ValueError("the saved server CPU percentage does not match its ticks")
@@ -511,9 +524,10 @@ def combine(reports, labels=None):
         if name in names:
             raise ValueError(f"{label}: run {name} is listed twice")
         names.add(name)
-        # A duration in nanoseconds and four latencies never repeat together, so a sample found twice was copied.
+        # Three percentiles in nanoseconds never repeat together, so a sample found twice was copied. Nothing else takes
+        # part, because a copy could change it and keep these metrics.
         for row in report["samples"]:
-            sample = json.dumps([row["measurement"]["elapsed_seconds"], row["measurement"]["latency_ms"]], sort_keys=True)
+            sample = tuple(round(1e6 * row["measurement"]["latency_ms"][name]) for name in ("p50", "p95", "p99"))
             if sample in samples:
                 raise ValueError(f"{label}: run {name} repeats a sample: {row['logs']}")
             samples.add(sample)
