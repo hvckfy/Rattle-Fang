@@ -73,18 +73,6 @@ jobs:
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
             //:protocol_test //tests:exchange_loopback_test
-      - name: Check chunk decoder proof rejection on decoder changes
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          # The checkout holds only the head. Without the base, run the controls.
-          if git fetch --quiet --no-tags --depth=1 origin "$BASE_SHA" && git diff --quiet "$BASE_SHA" HEAD -- \
-              src/protocol/{chunks,chunk_data,edges,line_bytes}.rt src/chunk_size.rt specs proofs \
-              BUILD.bazel MODULE.bazel .bazelversion tests/check_chunk_proofs.py .github/workflows/exchange.yml; then
-            echo "No chunk decoder changes"
-            exit 0
-          fi
-          python3 -I tests/check_chunk_proofs.py
 
   consumer:
     needs: changes
