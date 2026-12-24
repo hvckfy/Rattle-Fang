@@ -1,7 +1,9 @@
 use crate::cors::{self, Cors};
 use crate::protocol::{self, Request, Response, Status};
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
+use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// An application failure label. Fang never serializes this label.
 pub type RequestError = &'static str;
@@ -343,6 +345,7 @@ pub struct RouterBuilder {
     cors: Option<Cors>,
     proxies: Option<TrustedProxies>,
     request_id: bool,
+    request_log: Option<RequestLogSink>,
 }
 
 impl RouterBuilder {
@@ -351,7 +354,7 @@ impl RouterBuilder {
         let mut steps = Vec::new();
         append_legacy(&mut steps, middleware);
         Self { entries: Vec::new(), middleware: steps, global_layers: Vec::new(), policies: ErrorHandlers::default(),
-            nosniff: false, referrer_policy: None, cors: None, proxies: None, request_id: false }
+            nosniff: false, referrer_policy: None, cors: None, proxies: None, request_id: false, request_log: None }
     }
 
     /// Append X-Content-Type-Options: nosniff after all matched-route posts, including on early responses.
@@ -374,6 +377,13 @@ impl RouterBuilder {
 
     /// Append a router-local decimal X-Request-ID after posts and nosniff, with the same failure behavior.
     pub fn enable_request_id(&mut self) { self.request_id = true; }
+
+    /// Replace the opt-in inline dispatch log sink. It may be called on multiple workers.
+    /// Keep it fast and nonpanicking; Fang does not queue, format or write records.
+    pub fn set_request_log_sink<F>(&mut self, sink: F)
+    where F: Fn(&RequestLogEvent<'_>) + Send + Sync + 'static {
+        self.request_log = Some(Box::new(sink));
+    }
 
     /// Replace the router-wide matched-route layers, including for previously added routes.
     pub fn set_global_layers(&mut self, layers: &[ContextLayer]) { self.global_layers = layers.to_vec(); }
@@ -501,9 +511,11 @@ impl RouterBuilder {
         routes.sort_unstable_by(|a, b| a.0.method.as_slice().cmp(&b.0.method.as_slice()));
         let mut entries = Vec::with_capacity(routes.len());
         let mut route_policies = Vec::with_capacity(routes.len());
+        let mut log_patterns = self.request_log.as_ref().map(|_| Vec::with_capacity(routes.len()));
         for (entry, origin) in routes {
             entries.push(entry);
             route_policies.push(origin.on_error);
+            if let Some(patterns) = &mut log_patterns { patterns.push(origin.path); }
         }
         let mut size = 0;
         for i in 0..entries.len() {
@@ -518,7 +530,10 @@ impl RouterBuilder {
         let next_request_id = if self.request_id { Some(AtomicUsize::new(1)) } else { None };
         let websocket = entries.iter().any(|entry| entry.websocket);
         Ok(Router { entries, route_policies, has_readers, websocket, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
-            referrer_policy: self.referrer_policy, cors: self.cors, proxies: self.proxies, next_request_id })
+            referrer_policy: self.referrer_policy, cors: self.cors, proxies: self.proxies, next_request_id,
+            request_log: match (self.request_log, log_patterns) {
+                (Some(sink), Some(patterns)) => Some((sink, patterns)), _ => None,
+            } })
     }
 }
 
@@ -536,6 +551,8 @@ pub struct Router {
     cors: Option<Cors>,
     proxies: Option<TrustedProxies>,
     next_request_id: Option<AtomicUsize>,
+    // Patterns are kept only for the enabled sink, outside the hot route table.
+    request_log: Option<(RequestLogSink, Vec<Vec<u8>>)>,
 }
 
 pub(super) enum Outcome {
@@ -614,7 +631,55 @@ impl Router {
         }
     }
 
+    // Use the same winner and route-shape uniqueness rule as dispatch. This
+    // extra lookup is performed only for an explicitly enabled observer.
+    fn request_log_route<'a>(&'a self, request: &Request, patterns: &'a [Vec<u8>]) -> RequestLogRoute<'a> {
+        if self.cors.is_some() && cors::is_preflight(request)
+            && self.entries.iter().any(|entry| entry.matches(request.path(), None)) {
+            return RequestLogRoute::CorsPreflight;
+        }
+        if let Some(selected) = self.winner(request) {
+            if selected.websocket != request.upgrade { return RequestLogRoute::InvalidUpgrade; }
+            for (index, entry) in self.entries.iter().enumerate() {
+                if entry.method == selected.method && same_shape(&entry.segments, &selected.segments) {
+                    if let Some(pattern) = patterns.get(index) {
+                        return RequestLogRoute::Matched { method: entry.method.as_slice(), pattern: pattern.as_slice() };
+                    }
+                }
+            }
+        }
+        if request.upgrade { return RequestLogRoute::InvalidUpgrade; }
+        if self.entries.iter().any(|entry| entry.matches(request.path(), None)) {
+            RequestLogRoute::MethodNotAllowed
+        } else { RequestLogRoute::NotFound }
+    }
+
     pub(super) fn dispatch(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize) -> Result<Outcome, ApplicationError> {
+        let Some((sink, patterns)) = &self.request_log else {
+            return self.dispatch_unobserved(request, body, response_limit);
+        };
+        let started = Instant::try_now().ok();
+        let route = self.request_log_route(request, patterns);
+        let result = self.dispatch_unobserved(request, body, response_limit);
+        let elapsed = match (started, Instant::try_now().ok()) {
+            (Some(start), Some(end)) if end >= start => Some(end.duration_since(start)),
+            _ => None,
+        };
+        let (status, draft) = match &result {
+            Ok(Outcome::Normal(response)) | Ok(Outcome::Terminal(response)) => {
+                let draft = if response.upgrade.is_some() { RequestLogDraft::Upgrade }
+                    else if response.deferred.is_some() { RequestLogDraft::Deferred }
+                    else if response.producer.is_some() { RequestLogDraft::Stream }
+                    else { RequestLogDraft::Buffered };
+                (response.request_log_status(), draft)
+            }
+            Err(error) => (protocol::request_log_error_status(error), RequestLogDraft::Rejected),
+        };
+        sink(&RequestLogEvent { route, status, draft, elapsed });
+        result
+    }
+
+    fn dispatch_unobserved(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize) -> Result<Outcome, ApplicationError> {
         if let (Some(policy), Some(peer)) = (&self.proxies, request.peer_addr()) {
             request.client = policy.client_ip(peer.ip(), &request.header_values(b"X-Forwarded-For"));
         }

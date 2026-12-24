@@ -16,7 +16,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Getting started](GETTING_STARTED.md) | Run the checkout-based health endpoint example in hosted CI. |
 | [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
-| [Design direction](DESIGN.md) | Current unstable API reference, implemented features, limits, and non-goals. |
+| [Design direction](DESIGN.md) | Current unstable API reference, implemented features, limits, and non-goals, including the opt-in structured dispatch log sink. |
 | [Choosing between HTTP statuses and application errors](ERROR_HANDLING.md) | Decision guide for typed errors, redaction and explicit 401 challenges. |
 | [Versions and compatibility](VERSIONING.md) | Version numbers, what the public API covers, the toolchain of each version, and how to upgrade. |
 | [Owned HTTP continuations](ASYNC_HANDLERS.md) | Experimental timer and readable-socket continuation contract and pinned runtime inventory. |
