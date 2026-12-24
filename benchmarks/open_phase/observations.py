@@ -122,6 +122,10 @@ def analyze(raw, mode, trace):
     values = vector(raw["latency_ns"], REQUESTS)
     if any(not 0 < integer(t) <= elapsed for t in values):
         raise ValueError("invalid latency")
+    # A worker never overlaps its own requests, even when a dial occurs inside one.
+    for start in range(0, REQUESTS, PER_CLIENT):
+        if sum(values[start:start + PER_CLIENT]) > elapsed:
+            raise ValueError("worker latencies exceed the measurement window")
     labels = phases(shifted)
     # Stable sorting breaks ties by the lower flat worker/request index.
     slowest = sorted(range(REQUESTS), key=values.__getitem__, reverse=True)[:(REQUESTS + 99) // 100]

@@ -159,7 +159,8 @@ retry or deliberate delay. The new client varies two factors independently.
 | First connection | Dial inside the first timed request after common release | Release the dials first. Wait for all to return, including errors, then release HTTP work together. |
 | Reconnects | Four batches of 16 | Send 16 + d, 16, 16 and 16 − d requests on the four sockets. |
 
-The shifted schedule moves all three reconnect boundaries for each worker.
+The shifted schedule applies the same offset to a worker’s three reconnect
+boundaries. For 64 of the 1,024 workers, the offset is zero.
 For worker index `w` starting at zero, `d = (w % 16) - 8`, except when
 `w % 32 == 16`, which gives +8. Each residue modulo 16 has 64 workers.
 Each extreme shift has 32 workers and the mean shift is zero. The first

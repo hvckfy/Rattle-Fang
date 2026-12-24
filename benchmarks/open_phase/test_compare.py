@@ -50,13 +50,14 @@ class TestObservations(unittest.TestCase):
             row = obs.phases(True)[worker*64:worker*64+64]
             boundaries.update(i for i, phase in enumerate(row) if phase == "reconnect")
         self.assertEqual(boundaries, {i: 32 if i in (8, 56) else 64 for i in range(8, 57)})
+        self.assertEqual(sum(obs.lengths(i, True) == [16] * 4 for i in range(1024)), 64)
         for shifted in (True, False):
             self.assertEqual(Counter(obs.phases(shifted)), obs.DENOMINATORS)
 
     def test_raw_p99_and_strict_counts(self):
         raw = sample(MODES[0])
         raw["latency_ns"] = list(range(1, 65537))
-        raw["elapsed_ns"] = 70000
+        raw["elapsed_ns"] = 65536 * 64
         data, groups = obs.analyze(raw, MODES[0], False)
         self.assertEqual(data["p99_ns"], 64881)
         self.assertEqual(sum(v["tail_count"] for v in data["phases"].values()), 656)
@@ -65,6 +66,14 @@ class TestObservations(unittest.TestCase):
         self.assertEqual(sum(c["equal"] for c in counts.values()), 1)
         raw = {k: raw[k] for k in ("connections", "latency_ns", "elapsed_ns", "errors")}
         self.assertEqual(obs.analyze(raw, None, False)[0], data)
+
+    def test_impossible_sequential_timings(self):
+        raw = sample(MODES[0])
+        raw["elapsed_ns"] = 6400
+        obs.analyze(raw, MODES[0], False)
+        raw["latency_ns"][-1] += 1
+        with self.assertRaisesRegex(ValueError, "worker"):
+            obs.analyze(raw, MODES[0], False)
 
     def test_fail_closed(self):
         mode = MODES[-1]
@@ -190,6 +199,13 @@ class TestHarness(unittest.TestCase):
         for change in (dict(preopen_errors=1, dial_attempts=4096), dict(preopen_errors=0),
                        dict(preopen_errors=0, dial_attempts=4096, close_errors=-1)):
             self.assertEqual(self.exercise(MODES[0], dict(raw, **change))["status"], "failed")
+
+    def test_malformed_latency_keeps_logs_and_shutdown(self):
+        raw = sample(MODES[0])
+        raw["latency_ns"][-1] = None
+        row = self.exercise(MODES[0], raw)
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("latency", row["reason"])
 
 
 class TestControls(unittest.TestCase):

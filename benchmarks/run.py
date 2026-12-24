@@ -540,6 +540,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
             raise ValueError("invalid close_errors from the connection phase client")
         if not isinstance(raw.get("errors"), list) or not isinstance(raw.get("latency_ns"), list):
             raise ValueError("missing connection phase results")
+        if any(type(t) is not int or t <= 0 for t in raw["latency_ns"]):
+            raise ValueError("invalid connection phase latency")
         if raw["preopen_errors"] + raw.get("close_errors", 0) > len(raw["errors"]):
             raise ValueError("missing connection phase errors")
     times = sorted(raw["latency_ns"])

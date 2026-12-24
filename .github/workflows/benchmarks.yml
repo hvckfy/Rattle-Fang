@@ -221,7 +221,9 @@ jobs:
           go-version-file: benchmarks/gin/go.mod
           cache: false
       - name: Test the harness
-        run: python3 -I -m unittest discover -s benchmarks -p 'test_run.py'
+        run: |
+          python3 -I -m unittest discover -s benchmarks -p 'test_run.py'
+          python3 -I benchmarks/open_phase/test_compare.py
       - name: Test and build the Go request generator
         run: |
           log="$RUNNER_TEMP/benchmark-output/go-build.log"
