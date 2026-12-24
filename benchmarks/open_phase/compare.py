@@ -22,7 +22,11 @@ IMAGES = {
     "candidate": "e784c2ae878362ba579211b0079373c29677c775bc2caf078fafe40aaa113e83",
     "client": "235710413c24f734c45eb874392d6f4b465d4e8412e5d59abeb0b348e76fc729",
 }
-REPETITIONS = 6
+# Pair each rotation with its reversal. Passes 1 and 3 are base-first,
+# 4 and 6 are other-first, and 2 and 5 use opposite arm orders.
+# Thus each setting precedes every other three times, under both arm orders.
+PASSES = ((0, False), (1, True), (0, True), (2, False), (1, False), (2, True))
+REPETITIONS = len(PASSES)
 
 
 def schedule(places):
@@ -41,8 +45,12 @@ def schedule(places):
                 # None selects the original client, with the same result checks.
                 options["open_phase"] = mode
                 cells.append((options, ("base", "control" if same else "candidate")))
-    for index in range(REPETITIONS):
-        for options, order in cells[index:] + cells[:index]:
+    for index, (third, reverse) in enumerate(PASSES):
+        start = len(cells) * third // 3
+        sequence = cells[start:] + cells[:start]
+        if reverse:
+            sequence.reverse()
+        for options, order in sequence:
             yield index + 1, options, order[::-1] if index % 2 else order
 
 

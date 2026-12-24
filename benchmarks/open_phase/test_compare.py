@@ -286,6 +286,21 @@ class TestControls(unittest.TestCase):
             arms = ("base", "control" if name.endswith("-aa") else "candidate")
             self.assertEqual(rows, [(i, arms if i % 2 else arms[::-1]) for i in range(1, 7)])
 
+    def test_balance_settings_across_passes(self):
+        positions = defaultdict(dict)
+        for rep, options, _ in compare.schedule(dict(shared={}, split={})):
+            cells = positions[rep]
+            cells[options["variant"]] = len(cells)
+        self.assertEqual(len(positions), 6)
+        for a in positions[1]:
+            for b in positions[1]:
+                if a == b:
+                    continue
+                first = [rep for rep, cells in positions.items() if cells[a] < cells[b]]
+                self.assertEqual(len(first), 3, (a, b, first))
+                # Both arm orders must occur when a precedes b.
+                self.assertEqual({rep % 2 for rep in first}, {0, 1}, (a, b, first))
+
     def test_identity(self):
         images = {k: dict(sha256=v) for k, v in compare.IMAGES.items()}
         images.update(control=images["base"], phase_client=dict(sha256="x"))

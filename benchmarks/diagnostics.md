@@ -175,7 +175,10 @@ sibling sets. Neither placement establishes physical host isolation.
 For each placement the original client and four new settings each run
 six A/B pairs and six A/A pairs on the base image. The four new settings
 also run six traced A/B pairs each. Each pair uses adjacent fresh processes.
-The first arm alternates and the starting cell rotates on each pass.
+The first arm alternates. Each of three rotations of the settings also
+runs in reverse. Any two settings appear in each relative order on three
+passes, including at least one pass with each arm first. This balances
+position within a pass. A host can still change speed during a run.
 Together the 28 cells comprise 168 pairs and 336 processes. Compare the
 new inline, aligned control with the original before interpreting either
 factor. A/A variation and the effect of tracing remain visible separately.
@@ -193,7 +196,11 @@ establish application admission. Server timeouts can run during setup.
 Server CPU covers the full client subprocess including setup and output.
 TCP counters cover the network namespace. Scheduling gaps include client
 work and descheduling. Traces use a common monotonic origin at HTTP
-release, with negative offsets for preopened sockets.
+release, with negative offsets for preopened sockets. For a complete
+ordinary sample, the counts on each side of release follow from the
+schedule and total connection count. The new client also counts dial
+attempts. Check the separate traces for actual dial times before drawing
+conclusions about reconnect spacing.
 
 The [phase analysis](open_phase/observations.py) keeps all 65,536 requests
 in the overall nearest-rank P99. Each complete sample has 1,024 first
