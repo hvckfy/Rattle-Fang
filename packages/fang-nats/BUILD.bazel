@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "fang_nats",
@@ -9,36 +9,28 @@ rattle_library(
 
 rattle_test(name = "protocol_test", crate = ":fang_nats")
 
-# The authored proof files refer to the library's generated goals. Each
-# fixture still builds its own verdict and depends on the checked library.
-rattle_binary(
+# Preserve the original build labels. The fixtures use their own package
+# so the default proof and specification globs are local to each package.
+alias(
     name = "backend_integration",
-    root = "tests/backend.rt",
-    srcs = ["tests/backend.rt"],
-    proofs = [],
-    deps = [":fang_nats", "@rattle//library/std"],
+    actual = "//tests:backend_integration",
+    visibility = ["//visibility:public"],
 )
 
-rattle_binary(
+alias(
     name = "fault_integration",
-    root = "tests/faults.rt",
-    srcs = ["tests/faults.rt"],
-    proofs = [],
-    deps = [":fang_nats", "@rattle//library/std"],
+    actual = "//tests:fault_integration",
+    visibility = ["//visibility:public"],
 )
 
-rattle_binary(
+alias(
     name = "token_integration",
-    root = "tests/token.rt",
-    srcs = ["tests/token.rt"],
-    proofs = [],
-    deps = [":fang_nats", "@rattle//library/std"],
+    actual = "//tests:token_integration",
+    visibility = ["//visibility:public"],
 )
 
-rattle_binary(
+alias(
     name = "jetstream_integration",
-    root = "tests/jetstream.rt",
-    srcs = ["tests/jetstream.rt"],
-    proofs = [],
-    deps = [":fang_nats", "@rattle//library/std"],
+    actual = "//tests:jetstream_integration",
+    visibility = ["//visibility:public"],
 )

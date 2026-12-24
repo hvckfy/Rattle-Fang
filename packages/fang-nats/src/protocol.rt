@@ -280,6 +280,10 @@ fn control_line_limit_excludes_the_delimiter() {
     assert!(matches!(decode(&line), Err(Error::Incomplete)));
     line.push(b'\n');
     assert!(matches!(decode(&line), Ok((Frame::ServerError, n)) if n == MAX_LINE_BYTES + 2));
+    line[MAX_LINE_BYTES + 1] = b'x';
+    assert!(matches!(decode(&line), Err(Error::Protocol)));
+    line[MAX_LINE_BYTES] = b'\n';
+    assert!(matches!(decode(&line), Err(Error::Protocol)));
     line[MAX_LINE_BYTES] = b'x';
     assert!(matches!(decode(&line[..MAX_LINE_BYTES + 1]), Err(Error::Limit)));
     assert!(matches!(decode(b"PING\n"), Err(Error::Protocol)));

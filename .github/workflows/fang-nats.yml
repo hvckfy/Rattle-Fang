@@ -66,13 +66,28 @@ jobs:
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_nats
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:protocol_test
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fault_integration //:backend_integration //:token_integration //:jetstream_integration
-          # The four integration binaries still require their own compiler verdicts.
-          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" --output=text \
-            'mnemonic("RattleVerdict", //:fault_integration + //:backend_integration + //:token_integration + //:jetstream_integration)' > "$RUNNER_TEMP/nats-verdicts.txt"
+          # Match each theorem's artifact to the next action's input. The
+          # library is unsliced, so its checked typing feeds every verdict.
+          check_rattle_action() {
+            local label="$1" kind="$2" filter="$3"
+            local query="mnemonic(\"$kind\", $filter)"
+            echo "$query"
+            bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" --output=text \
+              "$query" > "$RUNNER_TEMP/nats-action.txt"
+            grep -E "^[[:space:]]*Target: ${label}$" "$RUNNER_TEMP/nats-action.txt"
+          }
+          check_rattle_action //:fang_nats RattleTheorem \
+            'outputs(".*/fang_nats[.]theorem", //:fang_nats)'
+          check_rattle_action //:fang_nats RattleTyping \
+            'outputs(".*/fang_nats[.]typing", inputs(".*/fang_nats[.]theorem", //:fang_nats))'
           for target in fault_integration backend_integration token_integration jetstream_integration; do
-            grep -E "^[[:space:]]*Target: //:${target}$" "$RUNNER_TEMP/nats-verdicts.txt"
+            label="//tests:$target"
+            theorem=".*/tests/$target[.]theorem"
+            check_rattle_action "$label" RattleTheorem "outputs(\"$theorem\", $label)"
+            check_rattle_action "$label" RattleVerdict \
+              "inputs(\"$theorem\", inputs(\".*/fang_nats[.]typing\", $label))"
           done
-          timeout 45s bazel-bin/fault_integration
+          timeout 45s bazel-bin/tests/fault_integration
       - name: Check NATS frame proof rejection on package changes or manual runs
         if: github.event_name != 'push'
         env:
@@ -126,8 +141,8 @@ jobs:
               assert info["max_payload"] == 65536 and info.get("auth_required")
               print("Independent fixture INFO verified, trailing spaces:", len(line[:-2])-len(line[:-2].rstrip()))
           PY
-          timeout 60s bazel-bin/backend_integration
-          timeout 45s bazel-bin/jetstream_integration
+          timeout 60s bazel-bin/tests/backend_integration
+          timeout 45s bazel-bin/tests/jetstream_integration
           timeout 45s examples/consumer/bazel-bin/publish_example
           docker rm -f fang-nats-fixture
           token=$(printf '%s%s' "$password" '\\"')
@@ -141,4 +156,4 @@ jobs:
             sleep 1
           done
           timeout 1s bash -c '</dev/tcp/127.0.0.1/14222'
-          timeout 45s bazel-bin/token_integration
+          timeout 45s bazel-bin/tests/token_integration

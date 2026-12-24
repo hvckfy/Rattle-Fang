@@ -78,10 +78,11 @@ CASES = [
 ]
 
 
-def check(work, module, method):
+def check(work, module, method, target):
+    print(f"Requesting only {target}", flush=True)
     run = subprocess.run(
         ["bazel", "build", "--color=no", "--sandbox_default_allow_network=false",
-         "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"], "//:fang_nats"],
+         "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"], target],
         cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     if run.returncode == 0:
@@ -102,10 +103,15 @@ def check(work, module, method):
                     if line.startswith("ERROR: ") and line != "ERROR: Build did NOT complete successfully"]
         # A return in a branch can include the arm name before the clause.
         wire = re.search(r"\breturns\S*-clause-wire\b", run.stdout)
+        library_failed = "Checking the theorem of //:fang_nats failed:" in run.stdout
+        blocked = f"Target {target} failed to build" in run.stdout
         if (matches and len(matches) == len(errors) and failures
+                and (target == "//:fang_nats" or (library_failed and blocked))
                 and (method != "decode" or wire)
                 and all("error executing RattleTheorem command" in line for line in failures)):
             print(matches[0])
+            if target != "//:fang_nats":
+                print(f"Library theorem failure blocked {target}")
             if method == "decode":
                 print(f"Rejected at {wire.group()}")
             return
@@ -119,7 +125,11 @@ def edit(work, source, module, method, before, after):
         raise SystemExit(f"Expected one occurrence of {before!r} in {source.name}")
     print(f"{module}-{method or 'control'}: {before!r} -> {after!r}", flush=True)
     source.write_text(original.replace(before, after))
-    check(work, module, method)
+    check(work, module, method, "//:fang_nats")
+    # Repeat the equivalent change and the weakened invariant through
+    # the fixture alone. A direct library request cannot cause this failure.
+    if method is None or source.name == "Invariants.antt":
+        check(work, module, method, "//tests:fault_integration")
     source.write_text(original)
 
 
