@@ -56,13 +56,15 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_sqlx_postgres //:preflight_fixture
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_sqlx_postgres //:preflight_fixture //:apply_fixture
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all //:preflight_test
           bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --output=jsonproto --include_commandline=true --include_artifacts=true --include_param_files=true 'mnemonic("RattleVerdict", outputs(".*/preflight_test_harness[.]verdict", inputs(".*/fang_sqlx_postgres[.]tests[.]linked-theorem", deps(//:preflight_test))))' > "$RUNNER_TEMP/sqlx-pg-test-verdict.json"
           python3 -I tests/check_verdict.py test "$RUNNER_TEMP/sqlx-pg-test-verdict.json"
           bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --output=jsonproto --include_commandline=true --include_artifacts=true --include_param_files=true 'mnemonic("RattleVerdict", outputs(".*/preflight_fixture[.]verdict", inputs(".*/fang_sqlx_postgres[.]typing", deps(//:preflight_fixture))))' > "$RUNNER_TEMP/sqlx-pg-fixture-verdict.json"
           python3 -I tests/check_verdict.py fixture "$RUNNER_TEMP/sqlx-pg-fixture-verdict.json"
-          for ledger in bazel-bin/preflight_test_harness.verdict.axioms bazel-bin/preflight_fixture.verdict.axioms; do
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --output=jsonproto --include_commandline=true --include_artifacts=true --include_param_files=true 'mnemonic("RattleVerdict", outputs(".*/apply_fixture[.]verdict", inputs(".*/fang_sqlx_postgres[.]typing", deps(//:apply_fixture))))' > "$RUNNER_TEMP/sqlx-pg-apply-verdict.json"
+          python3 -I tests/check_verdict.py apply "$RUNNER_TEMP/sqlx-pg-apply-verdict.json"
+          for ledger in bazel-bin/preflight_test_harness.verdict.axioms bazel-bin/preflight_fixture.verdict.axioms bazel-bin/apply_fixture.verdict.axioms; do
             if test -e "$ledger" || test -L "$ledger"; then test -f "$ledger"; test ! -s "$ledger"; fi
           done
       - name: Named scalar proof mutations and restored package
@@ -80,6 +82,7 @@ jobs:
           docker run --detach --cidfile "$cidfile" --name fang-sqlx-preflight-pg --publish 127.0.0.1:15435:5432 -e POSTGRES_USER=fang_sqlx -e POSTGRES_DB=fang_sqlx -e POSTGRES_HOST_AUTH_METHOD=trust "$POSTGRES_IMAGE"
           timeout 90 bash -c 'until docker exec fang-sqlx-preflight-pg pg_isready -h 127.0.0.1 -U fang_sqlx -d fang_sqlx; do sleep 1; done'
           test "$(docker exec fang-sqlx-preflight-pg psql -X -U fang_sqlx -d fang_sqlx -Atc 'SHOW server_version_num')" = 170006
+          docker exec fang-sqlx-preflight-pg createdb -U fang_sqlx fang_sqlx_apply
       - name: Real digest, prefix, lock and no-execution fixture
         working-directory: packages/fang-sqlx-postgres
         run: |
@@ -87,6 +90,13 @@ jobs:
           python3 -I tests/check_constants.py
           timeout 120 bazel-bin/preflight_fixture --disposable-ci
           test "$(docker exec fang-sqlx-preflight-pg psql -X -U fang_sqlx -d fang_sqlx -Atc "SELECT pg_catalog.to_regclass('public.should_not_exist') IS NULL AND pg_catalog.to_regnamespace('fixture_shadow_sqlx') IS NULL AND (SELECT count(*)=2 AND bool_and(success) FROM public._sqlx_migrations)")" = t
+      - name: Real isolated trusted migration transaction and fault witnesses
+        working-directory: packages/fang-sqlx-postgres
+        run: |
+          set -euo pipefail
+          python3 -I tests/check_apply_constants.py
+          timeout 240 bazel-bin/apply_fixture --disposable-ci
+          test "$(docker exec fang-sqlx-preflight-pg psql -X -U fang_sqlx -d fang_sqlx_apply -Atc "SELECT pg_catalog.to_regclass('public.done_witness') IS NOT NULL AND pg_catalog.to_regclass('public.rollback_witness') IS NULL AND pg_catalog.to_regclass('public.forbidden_multi') IS NULL AND pg_catalog.to_regclass('public.shadow_witness') IS NOT NULL AND pg_catalog.to_regprocedure('public.fixture_eq_int2array(smallint[],smallint[])') IS NULL AND (SELECT count(*)=4 AND bool_and(success) FROM public._sqlx_migrations) AND (SELECT execution_time=-1 FROM public._sqlx_migrations WHERE version=3) AND (SELECT count(*)=1 AND bool_and(id=9 AND label='synthetic retained' AND flag IS NULL) FROM public.apply_rows)")" = t
       - name: Delete only this run's disposable backend
         if: always()
         run: |

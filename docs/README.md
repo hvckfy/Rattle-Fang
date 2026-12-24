@@ -47,6 +47,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling, explicit application-stage counters and an isolated bounded HTTP/1 timeline. |
 | [SQL query builder](../packages/fang-sql/README.md) | Immutable parameterized CRUD and optional PostgreSQL adapter; driver and core remain independent. |
 | [PostgreSQL migration tool](../tools/fang-migrate/README.md) | Standalone bounded additive manifest, read-only plan, explicit locked transaction apply and SHA-256 history checks. |
+| [SQLx PostgreSQL adapter](../packages/fang-sqlx-postgres/README.md) | Separate read-only strict ledger preflight and explicitly authorized reviewed transactional apply; actual digest, held session lock, distinct acknowledged/unknown commit and timing outcomes; no startup apply. |
 | [In-memory attachments](ATTACHMENT.md) | Recipe and specification for returning in-memory attachment responses. |
 | [Middleware order in route groups](ROUTE_GROUPS.md) | Tracing middleware execution order and short-circuiting in route groups. |
 | [Project standards](../AGENTS.md) | Engineering, review, and CI standards. |
