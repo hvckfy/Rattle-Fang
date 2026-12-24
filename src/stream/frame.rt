@@ -1,0 +1,163 @@
+#![dialect(Rattle)]
+
+//! What a response stream offers to the socket: the size line of a chunk, the pieces of a server-sent event, and
+//! what a failure leaves possible. The writer in the parent module owns the socket, the clock and the producer.
+
+/// The character of the last hexadecimal digit of a number.
+#[total]
+fn digit(value: usize) -> u8
+    ensures { result ≡ specs.stream_frame.hex_digit value }
+{
+    let low = (value % 16) as u8;
+    if low < 10 { b'0' + low } else { b'a' + (low - 10) }
+}
+
+/// The size line of a chunk of `length` bytes: seven digits and the line ending, and how many of the digits are
+/// leading zeros that the line does not have. Refuses an empty chunk, one of more than `limit` bytes, and a
+/// length of more than seven digits.
+#[total]
+pub(super) fn size_line(length: usize, limit: usize) -> Option<([u8; 9], usize)>
+    ensures { result ≡ specs.stream_frame.size_line length limit }
+{
+    if length == 0 || length > limit || length > 0xfffffff { return None; }
+    let line = [digit(length / 0x1000000), digit(length / 0x100000), digit(length / 0x10000), digit(length / 0x1000),
+        digit(length / 0x100), digit(length / 0x10), digit(length), b'\r', b'\n'];
+    let start = if length >= 0x1000000 { 0 } else if length >= 0x100000 { 1 } else if length >= 0x10000 { 2 }
+        else if length >= 0x1000 { 3 } else if length >= 0x100 { 4 } else if length >= 0x10 { 5 } else { 6 };
+    Some((line, start))
+}
+
+/// What a server-sent event with this text takes in a chunk: `data: ` and a line feed for each line, the lines,
+/// and one more line feed. None when that is more than `limit`. The budget only goes down, so nothing overflows.
+#[total]
+pub(super) fn event_size(text: &[u8], limit: usize) -> Option<usize>
+    ensures { result ≡ specs.stream_frame.event_size limit text.now }
+{
+    if limit < 8 { return None; }
+    let mut left = limit - 8;
+    let mut returned = false;
+    for &byte in text {
+        let cost = if byte == b'\r' { 7 } else if byte == b'\n' { if returned { 0 } else { 7 } } else { 1 };
+        if left < cost { return None; }
+        left -= cost;
+        returned = byte == b'\r';
+    }
+    Some(limit - left)
+}
+
+/// What an event offers next.
+#[derive(Clone, Copy, Drop)]
+pub(super) enum Part {
+    /// `data: ` before a line.
+    Label,
+    /// A line of the text, which may be empty.
+    Text,
+    /// The line feed after a line that a separator ended.
+    Break,
+    /// The line feed after the last line.
+    Last,
+    /// The line feed that ends the event, with the end of the chunk.
+    Tail,
+    Done,
+}
+
+/// How many bytes come before the first carriage return or line feed.
+#[total]
+fn plain(text: &[u8]) -> usize
+    ensures { result ≡ specs.stream_frame.plain text.now }
+{
+    let mut count = 0;
+    for &byte in text {
+        if byte == b'\r' || byte == b'\n' { return count; }
+        count += 1;
+    }
+    count
+}
+
+/// The next piece of an event, and what follows it. `rest` is the text from the line that `part` belongs to.
+#[total]
+pub(super) fn piece(part: Part, rest: &[u8]) -> (&[u8], Part, &[u8])
+    ensures {
+        result.0.now ++ specs.stream_frame.coming result.1 result.2.now ≡ specs.stream_frame.coming part rest.now
+    }
+    ensures shrinks { specs.stream_frame.Shrinks part rest.now result.1 result.2.now }
+{
+    match part {
+        Part::Label => (b"data: ", Part::Text, rest),
+        Part::Text => {
+            let (line, tail) = rest.split_at(plain(rest));
+            let Some((&first, after)) = tail.split_first() else { return (line, Part::Last, tail); };
+            if first == b'\r' {
+                if let Some((&second, more)) = after.split_first() {
+                    if second == b'\n' { return (line, Part::Break, more); }
+                }
+            }
+            (line, Part::Break, after)
+        }
+        Part::Break => (b"\n", Part::Label, rest),
+        Part::Last => (b"\n", Part::Tail, rest),
+        Part::Tail => (b"\n\r\n", Part::Done, rest),
+        Part::Done => (rest.split_at(0).0, Part::Done, rest),
+    }
+}
+
+/// Whether a stream may still offer bytes. Nothing opens it again.
+#[derive(Drop)]
+pub(super) struct Latch {
+    shut: bool,
+}
+
+/// What `send` does after the head.
+#[derive(Drop)]
+pub(super) enum Ending {
+    /// A HEAD request gets the head only.
+    HeadOnly,
+    /// The body ends with the last chunk.
+    Terminal,
+    /// Nothing more is offered, so the client sees that the body did not end.
+    Abandoned,
+}
+
+impl Latch {
+    #[total]
+    pub(super) fn open() -> Latch
+        ensures { result ≡ specs.stream_frame.unlatched }
+    {
+        Latch { shut: false }
+    }
+
+    #[total]
+    pub(super) fn is_shut(&self) -> bool
+        ensures { result ≡ specs.stream_frame.is_shut self.now }
+    {
+        self.shut
+    }
+
+    #[total]
+    pub(super) fn close(&mut self)
+        ensures { self.new ≡ specs.stream_frame.latched }
+    {
+        self.shut = true;
+    }
+
+    /// How far a write of `offered` bytes got, from what the socket reported (None for an error). A report of
+    /// no bytes or of more than were offered shuts the stream, and so does any report once it is shut.
+    #[total]
+    pub(super) fn took(&mut self, offered: usize, report: Option<usize>) -> Option<usize>
+        ensures { specs.stream_frame.Took self.old offered report result self.new }
+    {
+        if self.shut { return None; }
+        let Some(count) = report else { self.shut = true; return None; };
+        if count == 0 || count > offered { self.shut = true; return None; }
+        Some(count)
+    }
+
+    /// `produced` says that the producer ran and returned without an error.
+    #[total]
+    pub(super) fn ending(&self, is_head: bool, produced: bool) -> Ending
+        ensures { result ≡ specs.stream_frame.ending is_head produced self.now }
+    {
+        if is_head { return Ending::HeadOnly; }
+        if produced && !self.shut { Ending::Terminal } else { Ending::Abandoned }
+    }
+}

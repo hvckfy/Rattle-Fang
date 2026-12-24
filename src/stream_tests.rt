@@ -176,3 +176,127 @@ fn client_observes_first_chunk_while_producer_is_gated() {
         });
     }
 }
+
+const STREAM_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+const END: &[u8] = b"0\r\n\r\n";
+
+/// Everything a client receives for one request of a stream with this producer and response limit.
+fn streamed(method: &str, limit: usize, produce: fn(&mut StreamWriter) -> Result<(), RequestError>) -> Vec<u8> {
+    let mut request = method.as_bytes().to_vec();
+    request.extend_from_slice(b" / HTTP/1.1\r\nHost:x\r\n\r\n");
+    let (mut client, stream) = pair(&request);
+    let handler = move |_: &Request, _: &mut RequestValues| Ok(Response::stream(produce));
+    let routes = [Route::with_context(b"GET", b"/", handler, &[]).unwrap(),
+        Route::with_context(b"HEAD", b"/", handler, &[]).unwrap()];
+    let mut config = ServerConfig::default();
+    config.response_body_limit = limit;
+    // The reader runs beside the writer, so a body that does not fit the socket's buffers arrives too.
+    let reader = thread::spawn(move || {
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        wire
+    });
+    let _ = exchange_bounded(stream, None, Instant::now(), &Service::Exact(&routes, &[]), &config, 2, || true);
+    reader.join().unwrap()
+}
+
+fn after_head(wire: &[u8]) -> &[u8] {
+    assert!(wire.starts_with(STREAM_HEAD), "{:?}", String::from_utf8_lossy(&wire[..wire.len().min(120)]));
+    &wire[STREAM_HEAD.len()..]
+}
+
+#[test]
+fn raw_units_carry_their_exact_size_line_up_to_the_limit() {
+    let wire = streamed("GET", 16, |writer| {
+        writer.write(b"a")?;
+        writer.write(b"")?;
+        writer.write(b"0123456789abcde")?;
+        writer.write(b"0123456789abcdef")
+    });
+    assert_eq!(after_head(&wire), b"1\r\na\r\nf\r\n0123456789abcde\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n");
+    // One byte over the limit: nothing of that unit, nothing after it, and no end of the body.
+    let wire = streamed("GET", 16, |writer| {
+        writer.write(b"0123456789abcdef")?;
+        assert!(writer.write(b"0123456789abcdefg").is_err());
+        assert!(writer.write(b"a").is_err());
+        assert!(writer.write(b"").is_err());
+        assert!(writer.flush().is_err());
+        assert!(writer.send_data("").is_err());
+        Ok(())
+    });
+    assert_eq!(after_head(&wire), b"10\r\n0123456789abcdef\r\n");
+}
+
+#[test]
+fn an_empty_write_offers_nothing_and_the_body_still_ends() {
+    let wire = streamed("GET", 16, |writer| { writer.write(b"")?; writer.write(b"") });
+    assert_eq!(after_head(&wire), END);
+}
+
+const TEXTS: [(&str, &str); 12] = [("", "data: \n\n"), ("x", "data: x\n\n"), ("\n", "data: \ndata: \n\n"),
+    ("\r", "data: \ndata: \n\n"), ("\r\n", "data: \ndata: \n\n"), ("a\r\nb", "data: a\ndata: b\n\n"),
+    ("\n\n", "data: \ndata: \ndata: \n\n"), ("a\r", "data: a\ndata: \n\n"), ("\r\r\n", "data: \ndata: \ndata: \n\n"),
+    ("\n\r", "data: \ndata: \ndata: \n\n"), ("event: x\nid: 1\n: note\n\nretry: 1",
+        "data: event: x\ndata: id: 1\ndata: : note\ndata: \ndata: retry: 1\n\n"),
+    ("one\r\ntwo\n\n\u{e9}\r", "data: one\ndata: two\ndata: \ndata: \u{e9}\ndata: \n\n")];
+
+#[test]
+fn each_event_is_one_chunk_of_data_fields_with_its_exact_size() {
+    let wire = streamed("GET", 65536, |writer| {
+        for (text, _) in TEXTS { writer.send_data(text)?; }
+        Ok(())
+    });
+    let mut expected = Vec::new();
+    for (_, event) in TEXTS {
+        expected.extend_from_slice(format!("{:x}\r\n", event.len()).as_bytes());
+        expected.extend_from_slice(event.as_bytes());
+        expected.extend_from_slice(b"\r\n");
+    }
+    expected.extend_from_slice(END);
+    assert_eq!(String::from_utf8_lossy(after_head(&wire)), String::from_utf8_lossy(&expected));
+}
+
+#[test]
+fn an_event_fits_exactly_or_offers_nothing() {
+    // "\r\n" gives two fields: 15 bytes with the last line feed. "ab" gives 10.
+    let wire = streamed("GET", 15, |writer| { writer.send_data("\r\n")?; writer.send_data("ab") });
+    assert_eq!(after_head(&wire), b"f\r\ndata: \ndata: \n\n\r\na\r\ndata: ab\n\n\r\n0\r\n\r\n");
+    let wire = streamed("GET", 14, |writer| {
+        writer.send_data("ab")?;
+        assert!(writer.send_data("\r\n").is_err());
+        assert!(writer.send_data("").is_err());
+        assert!(writer.write(b"a").is_err());
+        Ok(())
+    });
+    assert_eq!(after_head(&wire), b"a\r\ndata: ab\n\n\r\n");
+    // A text that is itself over the limit, and one whose text fits but whose event does not.
+    let wire = streamed("GET", 9, |writer| { assert!(writer.send_data("0123456789").is_err()); Ok(()) });
+    assert_eq!(after_head(&wire), b"");
+    let wire = streamed("GET", 9, |writer| { assert!(writer.send_data("ab").is_err()); Ok(()) });
+    assert_eq!(after_head(&wire), b"");
+    let wire = streamed("GET", 9, |writer| writer.send_data("a"));
+    assert_eq!(after_head(&wire), b"9\r\ndata: a\n\n\r\n0\r\n\r\n");
+}
+
+#[test]
+fn a_producer_error_after_a_whole_unit_leaves_the_body_unended() {
+    let wire = streamed("GET", 16, |writer| { writer.write(b"whole")?; writer.send_data("x")?; Err("private label") });
+    assert_eq!(after_head(&wire), b"5\r\nwhole\r\n9\r\ndata: x\n\n\r\n");
+}
+
+#[test]
+fn head_gets_the_head_of_a_stream_and_the_producer_does_not_run() {
+    let wire = streamed("HEAD", 16, |_| panic!("the producer ran for HEAD"));
+    assert_eq!(wire, b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+}
+
+#[test]
+fn a_unit_larger_than_the_socket_buffers_arrives_whole_in_one_chunk() {
+    fn unit() -> Vec<u8> { (0..4usize << 20).map(|index| (index % 251) as u8).collect() }
+    let wire = streamed("GET", 4 << 20, |writer| { writer.write(&unit())?; writer.send_data("after") });
+    let body = after_head(&wire);
+    assert!(body.starts_with(b"400000\r\n"));
+    let (data, rest) = body[8..].split_at(4 << 20);
+    assert!(data == unit().as_slice(), "the unit arrived changed");
+    assert_eq!(rest, b"\r\nd\r\ndata: after\n\n\r\n0\r\n\r\n");
+}

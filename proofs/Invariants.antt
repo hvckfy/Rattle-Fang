@@ -1,9 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌+◌
-from Rattle.fang.crate.given use content_length-decode-given
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
+from Rattle.fang.crate.given use content_length-decode-given, stream-frame-event_size-given, stream-frame-plain-given
 from Rattle.fang.specs use capped_decimal
+from Rattle.fang.specs.StreamFrame use plain, spend
+from native.List use length
+from std.Bool use false
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from std.Path use ◌≡◌
 
@@ -13,4 +16,20 @@ content_length-decode = record {
   loop-byte = λ now.
       capped_decimal (MAX_STREAM_LIMIT + 1) now.size now.byte-iterator
       ≡ capped_decimal (MAX_STREAM_LIMIT + 1) 0 now.field.now;
+}
+
+-- Spending on the rest from what is left gives what spending on the whole text from the start does.
+abbrev pub stream-frame-event_size {𝓁} : stream-frame-event_size-given {𝓁, _}
+stream-frame-event_size = record {
+  loop-byte = λ now.
+      (spend now.left now.returned now.byte-iterator ≡ spend (now.limit - 8) false now.text.now)
+      × now.left ≤ now.limit;
+}
+
+-- The bytes so far were all plain, so the first separator of the rest is that of the text.
+abbrev pub stream-frame-plain {𝓁} : stream-frame-plain-given {𝓁, _}
+stream-frame-plain = record {
+  loop-byte = λ now.
+      (now.count + plain now.byte-iterator ≡ plain now.text.now)
+      × (now.count + length now.byte-iterator ≡ length now.text.now);
 }

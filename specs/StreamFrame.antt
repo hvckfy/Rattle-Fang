@@ -1,0 +1,130 @@
+-- What a response stream offers to the socket: the size line of a chunk, a server-sent event, and the latch.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Rattle.fang.types use stream-frame-Ending as Ending, stream-frame-Latch as Latch, stream-frame-Part as Part
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- The character of the last hexadecimal digit of a number, in lower case.
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit value = cond (ltb (value % 16) 10) (48 + value % 16) (87 + value % 16)
+
+-- Seven digits, most significant first, and the line ending.
+abbrev pub digits : ℕ → List ℕ
+digits size =
+    hex_digit (size / 16777216) ∷ hex_digit (size / 1048576) ∷ hex_digit (size / 65536) ∷ hex_digit (size / 4096)
+    ∷ hex_digit (size / 256) ∷ hex_digit (size / 16) ∷ hex_digit size ∷ 13 ∷ 10 ∷ []
+
+-- How many of the seven digits are leading zeros.
+abbrev pub leading : ℕ → ℕ
+leading size =
+    cond (leb 16777216 size) 0
+        (cond (leb 1048576 size) 1
+            (cond (leb 65536 size) 2 (cond (leb 4096 size) 3 (cond (leb 256 size) 4 (cond (leb 16 size) 5 6)))))
+
+-- No size line for an empty chunk, for one over the limit, or for a size of more than seven digits.
+abbrev pub size_line : (size limit : ℕ) → Option (List ℕ × ℕ)
+size_line size limit =
+    cond (eqb size 0 || ltb limit size || ltb 268435455 size) None (Some (digits size, leading size))
+
+-- "data: "
+abbrev pub label : List ℕ
+label = 100 ∷ 97 ∷ 116 ∷ 97 ∷ 58 ∷ 32 ∷ []
+
+-- An event after its first label, byte by byte: a carriage return, a line feed, or the two together end a line,
+-- and the next line starts with the label. After the last line come its line feed and the one that ends the
+-- event. `returned` says that the byte before was a carriage return.
+abbrev pub lines : (returned : Bool) → List ℕ → List ℕ
+lines _ [] = 10 ∷ 10 ∷ []
+lines returned (byte ∷ rest) =
+    cond (eqb byte 13) (10 ∷ label ++ lines true rest)
+        (cond (eqb byte 10) (cond returned (lines false rest) (10 ∷ label ++ lines false rest))
+            (byte ∷ lines false rest))
+
+-- The event that carries a text.
+abbrev pub event : List ℕ → List ℕ
+event text = label ++ lines false text
+
+-- What one byte of the text adds to the event.
+abbrev pub cost : (returned : Bool) → ℕ → ℕ
+cost returned byte = cond (eqb byte 13) 7 (cond (eqb byte 10) (cond returned 0 7) 1)
+
+-- What is left of a budget after the bytes of a text. None when it does not reach.
+abbrev pub spend : (left : ℕ) (returned : Bool) → List ℕ → Option ℕ
+spend left _ [] = Some left
+spend left returned (byte ∷ rest) =
+    cond (ltb left (cost returned byte)) None (spend (left - cost returned byte) (eqb byte 13) rest)
+
+abbrev pub spent : (limit : ℕ) → Option ℕ → Option ℕ
+spent _ None = None
+spent limit (Some left) = Some (limit - left)
+
+-- The size of the event of a text when that is within the limit.
+abbrev pub event_size : (limit : ℕ) → List ℕ → Option ℕ
+event_size limit text = cond (ltb limit 8) None (spent limit (spend (limit - 8) false text))
+
+-- How many bytes come before the first carriage return or line feed.
+abbrev pub plain : List ℕ → ℕ
+plain [] = 0
+plain (byte ∷ rest) = cond (eqb byte 13 || eqb byte 10) 0 (suc (plain rest))
+
+-- The rest of a chunk from inside a line: as `lines`, and then the end of the chunk.
+abbrev pub flow : (returned : Bool) → List ℕ → List ℕ
+flow _ [] = 10 ∷ 10 ∷ 13 ∷ 10 ∷ []
+flow returned (byte ∷ rest) =
+    cond (eqb byte 13) (10 ∷ label ++ flow true rest)
+        (cond (eqb byte 10) (cond returned (flow false rest) (10 ∷ label ++ flow false rest))
+            (byte ∷ flow false rest))
+
+-- What is still to offer from a part of an event, with the text from the line of that part.
+abbrev pub coming : Part → List ℕ → List ℕ
+coming Part.Label rest = label ++ flow false rest
+coming Part.Text rest = flow false rest
+coming Part.Break rest = 10 ∷ label ++ flow false rest
+coming Part.Last _ = 10 ∷ 10 ∷ 13 ∷ 10 ∷ []
+coming Part.Tail _ = 10 ∷ 13 ∷ 10 ∷ []
+coming Part.Done _ = []
+
+-- A bound on the pieces still to come.
+abbrev pub weight : Part → List ℕ → ℕ
+weight Part.Label rest = 3 * length rest + 5
+weight Part.Text rest = 3 * length rest + 4
+weight Part.Break rest = 3 * length rest + 6
+weight Part.Last _ = 2
+weight Part.Tail _ = 1
+weight Part.Done _ = 0
+
+abbrev pub is_done : Part → Bool
+is_done Part.Done = true
+is_done _ = false
+
+-- Every piece but the last brings the end nearer.
+abbrev pub Shrinks : Part → List ℕ → Part → List ℕ → Type 0
+Shrinks part rest next left = cond (is_done part) (is_done next ≡ true) (weight next left < weight part rest)
+
+abbrev pub unlatched : Latch
+unlatched = record { shut = false; }
+
+abbrev pub latched : Latch
+latched = record { shut = true; }
+
+abbrev pub is_shut : Latch → Bool
+is_shut latch = latch.shut
+
+-- A write goes on by the reported count when the latch is open and the count is one of the offered bytes.
+abbrev pub advance : Latch → (offered : ℕ) → Option ℕ → Option ℕ
+advance latch offered None = None
+advance latch offered (Some count) =
+    cond (latch.shut || eqb count 0 || ltb offered count) None (Some count)
+
+abbrev pub Took : Latch → (offered : ℕ) → Option ℕ → Option ℕ → Latch → Type 0
+Took before offered report result after =
+    (result ≡ advance before offered report)
+    × (after ≡ elim result [ None ↦ latched | Some _ ↦ before ])
+
+abbrev pub ending : (is_head produced : Bool) → Latch → Ending
+ending is_head produced latch =
+    cond is_head Ending.HeadOnly (cond (produced && not latch.shut) Ending.Terminal Ending.Abandoned)
