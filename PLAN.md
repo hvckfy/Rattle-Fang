@@ -267,7 +267,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 - [x] **FANG-015: Add bounded JSON handling** — Complete; hosted checks passed
   - **Objective:** Support common JSON APIs with explicit size and failure behavior.
-  - **Scope:** Dependency-free [JSON validation and string helpers](docs/DESIGN.md#bounded-json-implemented-hosted-verification-passed) for UTF-8 documents up to 65,536 bytes and 32 container levels. Borrow validated request text, validate owned responses, and quote or decode string roots. No reflection or object binding. XML remains excluded: the pinned library has no XML codec and no compatible maintained alternative or consumer requirement has been established.
+  - **Scope:** Dependency-free [JSON validation and string helpers](docs/DESIGN.md#bounded-json-implemented-hosted-verification-passed) for UTF-8 documents up to 65,536 bytes by default and 32 container levels. [#484](https://github.com/hvckfy/Rattle-Fang/issues/484) adds explicit codec and buffered HTTP/1 JSON ceilings up to 64 MiB; retain the open gate for exact hosted proof/integration, independent performance and memory evidence. HTTP/2 pilot limits remain unchanged. Borrow validated request text, validate owned responses, and quote or decode string roots. No reflection or object binding. XML remains excluded: the pinned library has no XML codec and no compatible maintained alternative or consumer requirement has been established.
   - **Dependencies:** FANG-012, FANG-013.
   - **Acceptance:** Hosted consumer tests execute valid and malformed JSON requests, wrong content types, boundary sizes, serialization round trips, and redacted errors. Any dependency requires a pinned-source/toolchain/license review before adoption.
 
