@@ -209,7 +209,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 #### PostgreSQL session
 
-**FANG-035 [#360](https://github.com/hvckfy/Rattle-Fang/issues/360) — Hosted verification pending.** The [driver](packages/fang-postgres/src/connection.rt) uses [phase transitions](packages/fang-postgres/src/protocol.rt) for startup and query recovery and [accounting](packages/fang-postgres/src/accounting.rt) for partial I/O, message limits and the fixed deadline. A query SQLSTATE requires a complete terminal ReadyForQuery before the session can be reused. See the [guarantee matrix](docs/GUARANTEES.md) for the separate proof and test boundaries. The wire codec, secure authentication and pool accounting retain their own scopes.
+**FANG-035 [#360](https://github.com/hvckfy/Rattle-Fang/issues/360) — Session transitions [CI-verified](https://github.com/hvckfy/Rattle-Fang/actions/runs/51485281851/job/159107480320).** The [driver](packages/fang-postgres/src/connection.rt) uses [phase transitions](packages/fang-postgres/src/protocol.rt) for startup and query recovery and [accounting](packages/fang-postgres/src/accounting.rt) for partial I/O, message limits and the fixed deadline. A query SQLSTATE requires a complete terminal ReadyForQuery before the session can be reused. See the [guarantee matrix](docs/GUARANTEES.md) for the separate proof and test boundaries. The wire codec, secure authentication and pool accounting retain their own scopes.
 
 #### PostgreSQL pool
 
