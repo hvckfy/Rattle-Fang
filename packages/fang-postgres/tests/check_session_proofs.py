@@ -1,0 +1,92 @@
+"""Exercise the PostgreSQL session contracts in a temporary package."""
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+PACKAGE = Path(__file__).resolve().parents[1]
+
+# Each edit starts from pristine source. Only the first should build.
+CASES = [
+    ("accounting", None, "count > total - offset", "total - offset < count"),
+    ("accounting", "validate", "timeout.is_zero() || ", ""),
+    ("accounting", "remaining", "elapsed.as_nanos() >=", "elapsed.as_nanos() >"),
+    ("accounting", "remaining", "Ok(timeout - elapsed)", "Ok(timeout)"),
+    ("accounting", "advance", "return Err(Error::Io);", "return Ok(offset);"),
+    ("accounting", "advance", "count > total - offset", "count > total"),
+    ("accounting", "advance", "Ok(offset + count)", "Ok(count)"),
+    ("accounting", "impl-Budget-startup", "bytes: MAX_FRAME_BYTES", "bytes: MAX_RESULT_BYTES"),
+    ("accounting", "impl-Budget-query", "messages: QUERY_MESSAGES", "messages: QUERY_MESSAGES + 1"),
+    ("accounting", "impl-Budget-begin", "self.messages -= 1;", "self.messages -= 0;"),
+    ("accounting", "impl-Budget-body", "size > MAX_FRAME_BYTES - 4", "size > MAX_FRAME_BYTES - 3"),
+    ("accounting", "impl-Budget-body", "self.bytes -= size + 5;", "self.bytes -= size + 4;"),
+    ("accounting", "admit_row", "rows >= MAX_ROWS", "rows > MAX_ROWS"),
+    ("protocol", "ready", "!rest.is_empty()", "rest.len() > 1"),
+    ("protocol", "ready", "Ok(TransactionStatus::Failed)", "Ok(TransactionStatus::Idle)"),
+    ("protocol", "impl-Startup-receive", "b'Z' if self.authenticated", "b'Z'"),
+    ("protocol", "impl-Startup-receive", "&& !self.key_seen &&", "&&"),
+    ("protocol", "impl-Startup-accept", "AuthResponse::Complete if ok", "AuthResponse::Complete"),
+    ("protocol", "authentication_ok", "if ok && body.len() != 4", "if ok && body.len() > 5"),
+    ("protocol", "impl-Phase-next", "Self::Parse if tag == b'1'", "Self::Parse if tag == b'2'"),
+    ("protocol", "impl-Phase-next", "Self::Rows if tag == b'D'", "Self::NoData if tag == b'D'"),
+    ("protocol", "impl-Phase-next", "Ok(Self::Done(true))", "Ok(Self::Done(false))"),
+    ("protocol", "impl-Phase-fail", "Self::Recover(_) => Err(Error::Protocol)", "Self::Recover(_) => Ok(Self::Recover(code))"),
+    ("protocol", "impl-Phase-finish", "_ => return Err(Error::Protocol),", "_ => Ok(false),"),
+    ("protocol", "impl-Phase-finish", "Self::Recover(code) => Err(code)", "Self::Recover(_) => Ok(false)"),
+    ("protocol", "impl-Complete-restore", "*status = self.status;", "*status = TransactionStatus::Idle;"),
+]
+
+
+def check(work, module, method):
+    run = subprocess.run(
+        ["bazel", "build", "--color=no", "--sandbox_default_allow_network=false",
+         "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"], "//:fang_postgres"],
+        cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if run.returncode == 0:
+        if method is not None:
+            raise SystemExit(f"Accepted the defect in {module}-{method}")
+        print("Equivalent guard accepted")
+        return
+    if method is not None and run.returncode == 1:
+        # The library and its test build can report the same failed proof.
+        # Every diagnostic must name the intended theorem and source file.
+        expected = f"error: `{module}-{method}` has goals that its tactic doesn't prove"
+        errors = re.findall(r"^error: .*", run.stdout, re.MULTILINE)
+        matches = re.findall(
+            "^" + re.escape(expected) + r"\n +--> src/" + re.escape(module) + r"\.rt:\d+:\d+$",
+            run.stdout, re.MULTILINE,
+        )
+        failures = [line for line in run.stdout.splitlines()
+                    if line.startswith("ERROR: ") and line != "ERROR: Build did NOT complete successfully"]
+        if (matches and len(matches) == len(errors) and failures
+                and all("error executing RattleTheorem command" in line for line in failures)):
+            print(matches[0])
+            return
+    print(run.stdout)
+    raise SystemExit("Unexpected build failure")
+
+
+def main():
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        for name in (".bazelversion", "BUILD.bazel", "MODULE.bazel"):
+            shutil.copyfile(PACKAGE / name, work / name)
+        for name in ("src", "specs", "proofs", "tests"):
+            shutil.copytree(PACKAGE / name, work / name)
+        for module, method, before, after in CASES:
+            source = work / f"src/{module}.rt"
+            original = source.read_text()
+            if original.count(before) != 1:
+                raise SystemExit(f"Expected one occurrence of {before!r} in {module}.rt")
+            print(f"{module}-{method or 'control'}: {before!r} -> {after!r}", flush=True)
+            source.write_text(original.replace(before, after))
+            check(work, module, method)
+            source.write_text(original)
+
+
+if __name__ == "__main__":
+    main()

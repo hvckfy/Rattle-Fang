@@ -10,6 +10,18 @@ The client executes a single extended-query statement with typed binary paramete
 
 Transactions expose explicit begin, commit and rollback methods. ReadyForQuery reports whether the session is idle, active or failed. A SQL error retains only its SQLSTATE; a synchronized session can still be used. Invalid wire messages, limits, timeout or transport failure drop the socket. There is no automatic statement retry or reconnection; timeout or a disconnect can leave the database outcome unknown. Closing the socket is not a server-side cancellation guarantee. A bounded lazy `Pool` admits up to 32 simultaneous sessions or connection attempts. `checkout` waits on a condition variable under a monotonic deadline; it never holds the mutex during network I/O. A lease is exclusive and offers the same query and transaction operations without exposing the underlying socket or session ownership. Explicit `Lease::release` returns only an idle session after `DISCARD ALL` succeeds; an unreleased lease closes its socket without performing a blocking query. Active or failed sessions and reset failures are discarded. No statement is retried. A `Session<T>` accepts an independently established transport and explicit authentication state machine; these are trusted extension boundaries, not a way to silently enable plaintext remote connections. `SessionPool<T>` accepts a caller-owned connector for that transport. No pipelining, COPY, notifications or remote plaintext connection is supported. The independent [secure PostgreSQL adapter](../fang-postgres-secure/README.md) provides authenticated TLS and SCRAM-SHA-256; it does not change this native loopback-only transport. [#261](https://github.com/hvckfy/Rattle-Fang/issues/261) is complete for its scoped driver acceptance.
 
+## Session synchronization
+
+Startup accepts AuthenticationOk only when its body is exactly four zero bytes and the authenticator reports completion. ParameterStatus and the optional eight-byte BackendKeyData require authentication. A second key fails. The session starts only at an idle ReadyForQuery. The caller still owns security policy and mechanism-specific stage checks.
+
+The [driver](src/connection.rt) builds one request before taking the transport. Rejected local inputs leave the previous status and stream intact. Once sent, a normal response needs ParseComplete, BindComplete, a portal description and completion. Only RowDescription admits rows, even when it describes zero columns. Only NoData permits an empty query response. Notices and parameter updates are checked without advancing the statement. A nonfatal ErrorResponse discards the result and waits for synchronization. This can happen even after CommandComplete when a deferred constraint fails at [Sync](https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY).
+
+Only a complete ReadyForQuery with exactly one byte (`I`, `T` or `E`) permits reuse and delivery of a query SQLSTATE. A repeated error, an unexpected response after an error, or an invalid ReadyForQuery closes the session. The driver checks [severity](https://www.postgresql.org/docs/17/protocol-error-fields.html) when present. A query severity other than `ERROR` in the untranslated field, an explicit fatal or panic in the localized field, or repeated severity fields cause a protocol error. Without the untranslated field only an absent severity or literal `ERROR` can recover. Minimal code-only responses remain supported. Startup errors can report a SQLSTATE but never return a session.
+
+The [phase contracts](src/protocol.rt) check the [ordinary response table](specs/Lib.antt), startup actions, error transition, terminal outcome, and restoration of the supplied stream and status into an empty slot. [Accounting](src/accounting.rt) checks positive progress within the offered suffix, the frame and message charges, row admission and the exact remaining duration. For nondecreasing readings from one monotonic origin the remaining budget cannot increase. Interrupted calls retain the cursor. Zero counts fail with `Io`, excess counts with `Protocol`. A final time check catches late successful calls.
+
+The [evidence matrix](../../docs/GUARANTEES.md) separates these contracts from the peer and backend checks. The driver must dispatch the actual tags and validated fields, pass the measured elapsed time from the same clock and send each request once. The transport must honor buffer and count semantics and return control. A timeout cannot interrupt arbitrary code or guarantee server cancellation.
+
 ## Pool accounting and reset
 
 The [mutex-protected state](src/slots.rt) holds the idle sessions. Its live count is the length of that list plus leases plus outstanding connection attempts. A checkout either takes the last idle session, reserves one of the 1–32 slots or waits. The same checkout deadline covers every wait, connection startup and the decision to grant the lease. The configured operation timeout can shorten the connector budget. The pool does not hold the mutex across connector calls or queries.
@@ -27,7 +39,8 @@ The [independent Fang application consumer](tests/fang-consumer/app_example.rt) 
 | Resource | Bound |
 | --- | ---: |
 | Incoming frame length, including its length word | 1 MiB |
-| Total reply wire bytes per query | 4 MiB |
+| Total startup reply | 64 messages within 1 MiB |
+| Total query reply | 1,152 messages within 4 MiB |
 | Result rows | 1024 |
 | Columns and parameters | 128 |
 | SQL bytes | 64 KiB |
@@ -40,6 +53,8 @@ The deadline covers all partial I/O in one operation. Connection startup also ha
 ## Build and verification
 
 This module declares version 0.1.0 independently of Fang. The hosted workflow uses the official prebuilt Rattle compiler at `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1, and standard Ubuntu 24.04. It validates protocol boundaries, exercises [malformed peers and deadlines](tests/peer.rt), and runs the [executable integration](tests/backend.rt) against disposable PostgreSQL 17.6 services on loopback, with the workflow pinning the observed image digest. The scoped native and secure package checks passed in hosted CI; wider server compatibility and production readiness are not claimed.
+
+Hosted verification of the session changes is pending. The [session controls](tests/check_session_proofs.py) require an equivalent change to pass and each isolated defect to fail at its intended theorem. The earlier pool evidence below covers a different revision.
 
 At `a1d5cf6d176d3a1dc23d1e68b7e315f3ca6f7cf1`, the [PostgreSQL job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51462503339/job/159031110796) in [attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51462503339/attempts/1) checked `//:fang_postgres` and passed `//:protocol_test`. Both integration binaries retained their verdict actions. The [negative controls](tests/check_pool_proofs.py) accepted an equivalent guard and rejected fourteen defects and a missing parametricity proof. The peer, real PostgreSQL 17.6 backend and independent `//:app_example` ran successfully. The [secure adapter](https://github.com/hvckfy/Rattle-Fang/actions/runs/51462503484/attempts/1) passed with both OpenSSL providers under the existing foreign-function assumptions.
 

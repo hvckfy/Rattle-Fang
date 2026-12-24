@@ -231,14 +231,24 @@ pub(crate) fn parameter_status(body: &[u8]) -> Result<(), Error> {
     c.finish()
 }
 
-pub(crate) fn sql_state(body: &[u8]) -> Result<[u8; 5], Error> {
+// Keep only the SQLSTATE and whether this response terminates the session.
+// V is untranslated. S may be localized, so use it alone only as a fallback.
+pub(crate) fn error_response(body: &[u8]) -> Result<([u8; 5], bool), Error> {
     let mut c = Cursor::new(body);
     let mut code = None;
+    let mut severity = None;
+    let mut localized = None;
     loop {
         let tag = c.byte()?;
         if tag == 0 { break; }
         let value = c.cstring()?;
-        if tag == b'C' {
+        if tag == b'V' {
+            if severity.is_some() { return Err(Error::Protocol); }
+            severity = Some(value);
+        } else if tag == b'S' {
+            if localized.is_some() { return Err(Error::Protocol); }
+            localized = Some(value);
+        } else if tag == b'C' {
             if code.is_some() || value.len() != 5 { return Err(Error::Protocol); }
             for b in value {
                 if !b.is_ascii_digit() && !b.is_ascii_uppercase() { return Err(Error::Protocol); }
@@ -247,7 +257,12 @@ pub(crate) fn sql_state(body: &[u8]) -> Result<[u8; 5], Error> {
         }
     }
     c.finish()?;
-    code.ok_or(Error::Protocol)
+    let fatal = match severity.or(localized) {
+        None | Some(b"ERROR") => false,
+        Some(_) => true,
+    };
+    if !fatal && matches!(localized, Some(b"FATAL") | Some(b"PANIC")) { return Err(Error::Protocol); }
+    Ok((code.ok_or(Error::Protocol)?, fatal))
 }
 
 pub(crate) fn notice(body: &[u8]) -> Result<(), Error> {
@@ -338,10 +353,14 @@ fn lengths_and_nulls() {
 
 #[test]
 fn error_fields_are_bounded_and_redacted() {
-    assert_eq!(sql_state(b"Msecret database error\0C23505\0\0"), Ok(*b"23505"));
-    assert_eq!(sql_state(b"C23505\0C12345\0\0"), Err(Error::Protocol));
-    assert_eq!(sql_state(b"C23\0\0"), Err(Error::Protocol));
-    assert_eq!(sql_state(b"C23505\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"Msecret database error\0C23505\0\0"), Ok((*b"23505", false)));
+    assert_eq!(error_response(b"SERROR\0VFATAL\0C57P01\0\0"), Ok((*b"57P01", true)));
+    assert_eq!(error_response(b"SERREUR\0VERROR\0C23505\0\0"), Ok((*b"23505", false)));
+    assert_eq!(error_response(b"SFATAL\0VERROR\0C23505\0\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"VERROR\0VERROR\0C23505\0\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"C23505\0C12345\0\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"C23\0\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"C23505\0"), Err(Error::Protocol));
     assert_eq!(authentication(&[0, 0, 0, 0]), Ok(()));
     assert_eq!(authentication(&[0, 0, 0, 10]), Err(Error::AuthenticationRequired));
 }

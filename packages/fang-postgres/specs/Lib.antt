@@ -1,0 +1,36 @@
+pub from Rattle.core.specs.Numbers.Int.Duration use nanos
+from Prim.Native.Nat use ℕ
+pub from Rattle.core.specs.Sequences.Search use starts_with
+from RattleGenerated.Prelude use Err, Ok, Result
+use Rattle.fang_postgres.types as types
+from native.Bool use eqb
+from std.Bool use cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+-- The complete body of a ReadyForQuery message.
+abbrev pub ready : List ℕ → Result types.connection-TransactionStatus types.Error
+ready (b ∷ []) =
+    cond (eqb b 73) (Ok types.connection-TransactionStatus.Idle)
+        (cond (eqb b 84) (Ok types.connection-TransactionStatus.InTransaction)
+            (cond (eqb b 69) (Ok types.connection-TransactionStatus.Failed) (Err types.Error.Protocol)))
+ready _ = Err types.Error.Protocol
+
+-- Ordinary responses to Parse, Bind, portal Describe and Execute.
+-- ErrorResponse and ReadyForQuery have their own transitions at Sync.
+abbrev pub next : types.protocol-Phase → ℕ → ℕ → Result types.protocol-Phase types.Error
+next types.protocol-Phase.Parse tag size =
+    cond (eqb tag 49 && eqb size 0) (Ok types.protocol-Phase.Bind) (Err types.Error.Protocol)
+next types.protocol-Phase.Bind tag size =
+    cond (eqb tag 50 && eqb size 0) (Ok types.protocol-Phase.Describe) (Err types.Error.Protocol)
+next types.protocol-Phase.Describe tag size =
+    cond (eqb tag 84) (Ok types.protocol-Phase.Rows)
+        (cond (eqb tag 110 && eqb size 0) (Ok types.protocol-Phase.NoData) (Err types.Error.Protocol))
+next types.protocol-Phase.Rows tag _ =
+    cond (eqb tag 68) (Ok types.protocol-Phase.Rows)
+        (cond (eqb tag 67) (Ok (types.protocol-Phase.Done true))
+            (cond (eqb tag 115) (Err types.Error.Limit) (Err types.Error.Protocol)))
+next types.protocol-Phase.NoData tag size =
+    cond (eqb tag 67) (Ok (types.protocol-Phase.Done false))
+        (cond (eqb tag 73 && eqb size 0) (Ok (types.protocol-Phase.Done false))
+            (cond (eqb tag 115) (Err types.Error.Limit) (Err types.Error.Protocol)))
+next _ _ _ = Err types.Error.Protocol

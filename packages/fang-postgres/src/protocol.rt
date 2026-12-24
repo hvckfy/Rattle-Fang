@@ -1,0 +1,233 @@
+#![dialect(Rattle)]
+
+use crate::{AuthResponse, Error, TransactionStatus};
+
+#[total]
+pub(crate) fn ready(body: &[u8]) -> Result<TransactionStatus, Error>
+    ensures { result ≡ specs.ready body.now }
+    ensures { elim result [ Ok _ ↦ ⊤ | Err reason ↦ reason ≡ types.Error.Protocol ] }
+{
+    let Some((&status, rest)) = body.split_first() else { return Err(Error::Protocol); };
+    if !rest.is_empty() { return Err(Error::Protocol); }
+    match status {
+        b'I' => Ok(TransactionStatus::Idle),
+        b'T' => Ok(TransactionStatus::InTransaction),
+        b'E' => Ok(TransactionStatus::Failed),
+        _ => Err(Error::Protocol),
+    }
+}
+
+#[total]
+pub(crate) fn same_status(actual: TransactionStatus, expected: TransactionStatus) -> bool
+    ensures { cond result (actual ≡ expected) (actual ≢ expected) }
+{
+    matches!((actual, expected),
+        (TransactionStatus::Idle, TransactionStatus::Idle)
+        | (TransactionStatus::InTransaction, TransactionStatus::InTransaction)
+        | (TransactionStatus::Failed, TransactionStatus::Failed))
+}
+
+// The authenticator still decides which nonzero mechanisms and stages are valid.
+#[total]
+pub(crate) fn authentication_ok(body: &[u8]) -> Result<bool, Error>
+    ensures {
+        elim result [
+            Ok ok ↦ (4 ≤ length body.now) × (ok ≡ specs.starts_with eqb body.now [ 0, 0, 0, 0 ])
+                × (ok ≡ true → length body.now ≡ 4)
+          | Err reason ↦ (reason ≡ types.Error.Protocol) × ((length body.now < 4)
+                ⊎ ((4 < length body.now) × (specs.starts_with eqb body.now [ 0, 0, 0, 0 ] ≡ true)))
+        ]
+    }
+{
+    if body.len() < 4 { return Err(Error::Protocol); }
+    let ok = body.starts_with(&[0, 0, 0, 0]);
+    if ok && body.len() != 4 { return Err(Error::Protocol); }
+    Ok(ok)
+}
+
+#[derive(Drop)]
+pub(crate) struct Startup {
+    authenticated: bool,
+    key_seen: bool,
+}
+
+#[derive(Drop)]
+pub(crate) enum StartupAction { Authenticate, Parameter, Key, Notice, Error, Ready }
+
+impl Startup {
+    #[total]
+    pub(crate) fn new() -> Self
+        ensures { (result.authenticated ≡ false) × (result.key_seen ≡ false) }
+    {
+        Self { authenticated: false, key_seen: false }
+    }
+
+    #[total]
+    pub(crate) fn receive(&mut self, tag: u8, size: usize) -> Result<StartupAction, Error>
+        ensures { self.new.authenticated ≡ self.old.authenticated }
+        ensures { self.new.key_seen ≡ (self.old.key_seen || (eqb tag 75 && self.old.authenticated && eqb size 8)) }
+        ensures {
+            elim result [
+                Ok action ↦ elim action [
+                    types.protocol-StartupAction.Authenticate ↦ (tag ≡ 82) × (self.old.authenticated ≡ false) × (4 ≤ size)
+                  | types.protocol-StartupAction.Parameter ↦ (tag ≡ 83) × (self.old.authenticated ≡ true)
+                  | types.protocol-StartupAction.Key ↦ (tag ≡ 75) × (size ≡ 8)
+                        × (self.old.authenticated ≡ true) × (self.old.key_seen ≡ false)
+                  | types.protocol-StartupAction.Notice ↦ tag ≡ 78
+                  | types.protocol-StartupAction.Error ↦ tag ≡ 69
+                  | types.protocol-StartupAction.Ready ↦ (tag ≡ 90) × (self.old.authenticated ≡ true)
+                ]
+              | Err reason ↦ (reason ≡ types.Error.Protocol) × (self.new ≡ self.old)
+                  × (tag ≢ 78) × (tag ≢ 69)
+                  × (tag ≡ 82 → (self.old.authenticated ≡ true) ⊎ (size < 4))
+                  × (tag ≡ 75 → (self.old.authenticated ≡ false) ⊎ (self.old.key_seen ≡ true) ⊎ (size ≢ 8))
+                  × (tag ≡ 83 → self.old.authenticated ≡ false)
+                  × (tag ≡ 90 → self.old.authenticated ≡ false)
+            ]
+        }
+    {
+        match tag {
+            b'R' if !self.authenticated && size >= 4 => Ok(StartupAction::Authenticate),
+            b'S' if self.authenticated => Ok(StartupAction::Parameter),
+            b'K' if self.authenticated && !self.key_seen && size == 8 => {
+                self.key_seen = true;
+                Ok(StartupAction::Key)
+            }
+            b'N' => Ok(StartupAction::Notice),
+            b'E' => Ok(StartupAction::Error),
+            b'Z' if self.authenticated => Ok(StartupAction::Ready),
+            _ => Err(Error::Protocol),
+        }
+    }
+
+    #[total]
+    pub(crate) fn accept(&mut self, ok: bool, response: AuthResponse) -> Result<Option<Vec<u8>>, Error>
+        ensures { self.new.key_seen ≡ self.old.key_seen }
+        ensures {
+            elim result [
+                Ok reply ↦ (self.old.authenticated ≡ false) × (self.new.authenticated ≡ ok)
+                    × elim response [
+                        types.connection-AuthResponse.Complete ↦ (ok ≡ true) × (reply ≡ None)
+                      | types.connection-AuthResponse.Reply data ↦ (ok ≡ false) × (reply ≡ Some data)
+                      | types.connection-AuthResponse.AwaitNext ↦ (ok ≡ false) × (reply ≡ None)
+                    ]
+              | Err reason ↦ (reason ≡ types.Error.Protocol) × (self.new ≡ self.old)
+                    × ((self.old.authenticated ≡ true) ⊎ elim response [
+                        types.connection-AuthResponse.Complete ↦ ok ≡ false
+                      | _ ↦ ok ≡ true
+                    ])
+            ]
+        }
+    {
+        if self.authenticated { return Err(Error::Protocol); }
+        match response {
+            AuthResponse::Complete if ok => {
+                self.authenticated = true;
+                Ok(None)
+            }
+            AuthResponse::Reply(payload) if !ok => Ok(Some(payload)),
+            AuthResponse::AwaitNext if !ok => Ok(None),
+            _ => Err(Error::Protocol),
+        }
+    }
+}
+
+// Retain the difference between NoData and an empty RowDescription through
+// CommandComplete. DISCARD ALL needs this distinction at publication.
+#[derive(Drop)]
+pub(crate) enum Phase { Parse, Bind, Describe, Rows, NoData, Done(bool), Recover([u8; 5]) }
+
+// Only a terminal transition can construct the permission to restore a stream.
+#[derive(Drop)]
+pub(crate) struct Complete {
+    status: TransactionStatus,
+    outcome: Result<bool, [u8; 5]>,
+}
+
+impl Phase {
+    #[total]
+    pub(crate) fn next(self, tag: u8, size: usize) -> Result<Self, Error>
+        ensures { result ≡ specs.next self tag size }
+    {
+        match self {
+            Self::Parse if tag == b'1' && size == 0 => Ok(Self::Bind),
+            Self::Bind if tag == b'2' && size == 0 => Ok(Self::Describe),
+            Self::Describe if tag == b'T' => Ok(Self::Rows),
+            Self::Describe if tag == b'n' && size == 0 => Ok(Self::NoData),
+            Self::Rows if tag == b'D' => Ok(Self::Rows),
+            Self::Rows if tag == b'C' => Ok(Self::Done(true)),
+            Self::NoData if tag == b'C' => Ok(Self::Done(false)),
+            Self::NoData if tag == b'I' && size == 0 => Ok(Self::Done(false)),
+            Self::Rows | Self::NoData if tag == b's' => Err(Error::Limit),
+            _ => Err(Error::Protocol),
+        }
+    }
+
+    // Sync may fail even after CommandComplete, for example on a deferred constraint.
+    #[total]
+    pub(crate) fn fail(self, code: [u8; 5]) -> Result<Self, Error>
+        ensures {
+            elim self [
+                types.protocol-Phase.Recover _ ↦ result ≡ Err types.Error.Protocol
+              | _ ↦ result ≡ Ok (types.protocol-Phase.Recover code)
+            ]
+        }
+    {
+        match self {
+            Self::Recover(_) => Err(Error::Protocol),
+            _ => Ok(Self::Recover(code)),
+        }
+    }
+
+    #[total]
+    pub(crate) fn finish(self, body: &[u8]) -> Result<Complete, Error>
+        ensures {
+            elim result [
+                Ok done ↦ (specs.ready body.now ≡ Ok done.status) × elim self [
+                    types.protocol-Phase.Done rows ↦ done.outcome ≡ Ok rows
+                  | types.protocol-Phase.Recover code ↦ done.outcome ≡ Err code
+                  | _ ↦ ⊥
+                ]
+              | Err reason ↦ (reason ≡ types.Error.Protocol) × elim self [
+                    types.protocol-Phase.Done _ ↦ specs.ready body.now ≡ Err types.Error.Protocol
+                  | types.protocol-Phase.Recover _ ↦ specs.ready body.now ≡ Err types.Error.Protocol
+                  | _ ↦ ⊤
+                ]
+            ]
+        }
+    {
+        let status = ready(body)?;
+        let outcome = match self {
+            Self::Done(rows) => Ok(rows),
+            Self::Recover(code) => Err(code),
+            _ => return Err(Error::Protocol),
+        };
+        Ok(Complete { status, outcome })
+    }
+}
+
+impl Complete {
+    #[total]
+    pub(crate) fn restore<T>(self, slot: &mut Option<T>, stream: T, status: &mut TransactionStatus)
+        -> (Option<T>, Result<bool, Error>)
+        requires { slot.old ≡ None }
+        ensures { (slot.new ≡ Some stream) × (result.0 ≡ None) × (status.new ≡ self.status) }
+        ensures {
+            elim result.1 [
+                Ok rows ↦ self.outcome ≡ Ok rows
+              | Err reason ↦ elim reason [
+                    types.Error.Database code ↦ self.outcome ≡ Err code
+                  | _ ↦ ⊥
+                ]
+            ]
+        }
+    {
+        let previous = slot.replace(stream);
+        *status = self.status;
+        let outcome = match self.outcome {
+            Ok(rows) => Ok(rows),
+            Err(code) => Err(Error::Database(code)),
+        };
+        (previous, outcome)
+    }
+}
