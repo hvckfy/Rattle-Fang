@@ -1,0 +1,117 @@
+name: Sweep variants
+
+on:
+  push:
+    branches: [chore/425-sweep]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GOTOOLCHAIN: local
+  CGO_ENABLED: '0'
+
+jobs:
+  others:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: benchmarks/gin/go.mod
+          cache: false
+      - run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          go build -trimpath -o "$RUNNER_TEMP/bin/client" benchmarks/client/main.go
+          cd benchmarks/axum
+          rustup toolchain install "$(awk -F '"' '$1 == "channel = " {print $2}' rust-toolchain.toml)" --profile minimal
+          cargo build --release --locked
+          install -m 755 target/release/axum-server "$RUNNER_TEMP/bin/axum"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bin-others
+          path: ${{ runner.temp }}/bin/
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        include:
+          - { arm: fang, file: '', edit: '' }
+          # The same pass over all slots every 200 ms instead of every 10 ms, and three passes every 10 ms.
+          - { arm: rare, file: src/server.rt, edit: 's/>= Duration::from_millis(POLL_MILLIS),/>= Duration::from_millis(200),/' }
+          - { arm: often, file: src/server.rt, edit: 's/= pool.sweep(now) {/= pool.sweep(now).and_then(|_| pool.sweep(now)).and_then(|_| pool.sweep(now)) {/' }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Build the proof-enabled O3 server
+        env:
+          FILE: ${{ matrix.file }}
+          EDIT: ${{ matrix.edit }}
+          ARM: ${{ matrix.arm }}
+        run: |
+          echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+          if [[ -n "$FILE" ]]; then sed -i "$EDIT" "$FILE"; git diff; if git diff --quiet; then exit 1; fi; fi
+          cd benchmarks
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/$ARM"
+          sha256sum "$RUNNER_TEMP/bin/$ARM"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bin-${{ matrix.arm }}
+          path: ${{ runner.temp }}/bin/
+
+  measure:
+    needs: [others, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [sweep]
+        sample: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - name: Prepare
+        run: |
+          chmod +x "$RUNNER_TEMP"/bin/*
+          cp "$RUNNER_TEMP/bin/fang" "$RUNNER_TEMP/bin/same"
+          sha256sum "$RUNNER_TEMP"/bin/*
+      - name: Measure in a separate network namespace
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; uname -r
+          names=(fang same rare often axum)
+          servers=(); for name in "${names[@]}"; do servers+=("$name=$RUNNER_TEMP/bin/$name"); done
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" \
+            python3 -I ".github/side/${{ matrix.kind }}.py" "$RUNNER_TEMP/bin/client" "${servers[@]}"
