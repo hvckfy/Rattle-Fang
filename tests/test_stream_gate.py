@@ -693,8 +693,8 @@ def graph_controls(text):
 
     def made_source(path, times=1):
         """Actions of another target make this source."""
-        return lambda edit: edit.raw["actions"].extend([{"targetId": edit.target("@@evil+//:evil"), "mnemonic": "FileWrite", "arguments": ["other"],
-                                                         "inputDepSetIds": [], "outputIds": [edit.artifact(path)]}] * times)
+        return lambda edit: edit.raw["actions"].extend({"targetId": edit.target("@@evil+//:evil"), "mnemonic": "FileWrite", "arguments": ["other"],
+                                                        "inputDepSetIds": [], "outputIds": [edit.artifact(path)]} for _ in range(times))
 
     setup, hasher = "external/bazel_tools/tools/genrule/genrule-setup.sh", f"{guard.RATTLE}/bazel/hash_library.sh"
     for name, output, path in (("the compiler", guard.COMPILER, setup), ("the compiler", guard.COMPILER, f"{guard.RATTLE}/build/rattle"),
@@ -712,8 +712,11 @@ def graph_controls(text):
     # Only the pinned links have two makers, and those are one action twice. Two like actions of any other kind, target or
     # path are refused, and so is one of the links with one maker, with three, or with two that differ.
     def twice(label, mnemonic, path, times=2):
-        return lambda edit: edit.raw["actions"].extend([{"targetId": edit.target(label), "mnemonic": mnemonic, "arguments": ["other"], "inputDepSetIds": [],
-                                                         "outputIds": [edit.new(path)]}] * times)
+        def change(edit):
+            made = edit.new(path)
+            edit.raw["actions"].extend({"targetId": edit.target(label), "mnemonic": mnemonic, "arguments": ["other"], "inputDepSetIds": [],
+                                        "outputIds": [made]} for _ in range(times))
+        return change
 
     links = sorted((whole.paths[item], whole.owner(makers[0]), makers[0]["mnemonic"]) for item, makers in whole.producers.items() if len(makers) > 1)
     toolchain, kind = links[0][1:]
