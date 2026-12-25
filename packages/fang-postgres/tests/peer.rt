@@ -1,10 +1,13 @@
 #![dialect(Rust)]
 
-use fang_postgres::{Connection, Error, MAX_FRAME_BYTES};
+use fang_postgres::{CommandResult, Connection, Error, Pool, SessionOperations, TransactionStatus, MAX_FRAME_BYTES};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
+
+const AUTHENTICATED_IDLE: &[u8] = b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I";
 
 fn consume_startup(stream: &mut TcpStream) -> io::Result<()> {
     let mut length = [0; 4];
@@ -14,14 +17,16 @@ fn consume_startup(stream: &mut TcpStream) -> io::Result<()> {
     stream.read_exact(&mut vec![0; n - 4])
 }
 
-fn consume_query(stream: &mut TcpStream) -> io::Result<()> {
+fn consume_query(stream: &mut TcpStream, parse: &[u8]) -> io::Result<()> {
     for tag in [b'P', b'B', b'D', b'E', b'S'] {
         let mut header = [0; 5];
         stream.read_exact(&mut header)?;
         assert_eq!(header[0], tag);
         let n = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
         assert!(n >= 4 && n <= MAX_FRAME_BYTES);
-        stream.read_exact(&mut vec![0; n - 4])?;
+        let mut body = vec![0; n - 4];
+        stream.read_exact(&mut body)?;
+        if tag == b'P' { assert_eq!(body.as_slice(), parse); }
     }
     Ok(())
 }
@@ -49,23 +54,471 @@ fn refuse(startup: &'static [u8], expected: Error) -> io::Result<()> {
     t.join().unwrap()
 }
 
-fn malformed_query() -> io::Result<()> {
+fn rejected_reply(reply: &[u8], expected: Error) -> io::Result<()> {
+    let reply = reply.to_vec();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let t = thread::spawn(move || -> io::Result<()> {
-        let mut stream = peer(listener, b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")?;
-        consume_query(&mut stream)?;
-        // A data row before ParseComplete/BindComplete/RowDescription.
-        stream.write_all(b"D\0\0\0\x06\0\0")?;
+        let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
+        consume_query(&mut stream, b"\0SELECT 1\0\0\0")?;
+        stream.write_all(&reply)?;
+        if expected == Error::Io { stream.shutdown(std::net::Shutdown::Write)?; }
+        // No replay, follow-up statement or Terminate. Rejecting a fatal
+        // error with unread ReadyForQuery bytes can reset the socket.
         let mut byte = [0; 1];
-        assert_eq!(stream.read(&mut byte)?, 0);
+        match stream.read(&mut byte) {
+            Ok(n) => assert_eq!(n, 0),
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset && reply.ends_with(b"Z\0\0\0\x05I") => (),
+            Err(error) => return Err(error),
+        }
         Ok(())
     });
     let mut conn = Connection::connect_loopback_trust(port, "fang", "fang", Duration::from_secs(1)).unwrap();
-    assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Protocol));
+    assert_eq!(conn.query("SELECT 1", &[]), Err(expected));
     assert_eq!(conn.transaction_status(), None);
-    assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Closed));
+    assert_eq!(conn.query("SELECT 2", &[]), Err(Error::Closed));
+    assert_eq!(conn.close(), Ok(()));
     t.join().unwrap()
+}
+
+fn rejected_error(fields: &[u8]) -> io::Result<()> {
+    let mut reply = vec![b'E'];
+    reply.extend_from_slice(&((fields.len() + 4) as u32).to_be_bytes());
+    reply.extend_from_slice(fields);
+    reply.extend_from_slice(b"Z\0\0\0\x05I");
+    rejected_reply(&reply, Error::Protocol)
+}
+
+fn recover_after_error(fields: &'static [u8], ready: u8, expected: TransactionStatus) -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let t = thread::spawn(move || -> io::Result<()> {
+        let mut stream = peer(listener, b"R\0\0\0\x08\0\0\0\0S\0\0\0\x08a\0b\0K\0\0\0\x0c12345678Z\0\0\0\x05I")?;
+        consume_query(&mut stream, b"\0UPDATE items SET n = 1\0\0\0")?;
+        if ready == b'I' {
+            // A deferred constraint can fail at Sync after CommandComplete.
+            stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dUPDATE 1\0")?;
+        }
+        let mut reply = vec![b'E'];
+        reply.extend_from_slice(&((fields.len() + 4) as u32).to_be_bytes());
+        reply.extend_from_slice(fields);
+        reply.extend_from_slice(b"N\0\0\0\x05\0S\0\0\0\x08a\0b\0");
+        stream.write_all(&reply)?;
+        stream.write_all(&[b'Z', 0, 0, 0, 5, ready])?;
+        // A second Parse must be the caller's new statement.
+        if ready == b'I' {
+            consume_query(&mut stream, b"\0BEGIN\0\0\0")?;
+            stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T")?;
+        }
+        consume_query(&mut stream, b"\0ROLLBACK\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I")?;
+        let mut end = [0; 5];
+        stream.read_exact(&mut end)?;
+        assert_eq!(&end, b"X\0\0\0\x04");
+        assert_eq!(stream.read(&mut end)?, 0);
+        Ok(())
+    });
+    let mut conn = Connection::connect_loopback_trust(port, "fang", "fang", Duration::from_secs(1)).unwrap();
+    assert_eq!(conn.query("UPDATE items SET n = 1", &[]), Err(Error::Database(*b"23503")));
+    assert_eq!(conn.transaction_status(), Some(expected));
+    if expected == TransactionStatus::Idle { assert_eq!(conn.begin(), Ok(())); }
+    assert_eq!(conn.rollback(), Ok(()));
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::Idle));
+    assert_eq!(conn.close(), Ok(()));
+    t.join().unwrap()
+}
+
+fn session_phases() -> io::Result<()> {
+    refuse(b"S\0\0\0\x08a\0b\0", Error::Protocol)?;
+    refuse(b"K\0\0\0\x0c12345678", Error::Protocol)?;
+    refuse(b"R\0\0\0\x08\0\0\0\0R\0\0\0\x08\0\0\0\0", Error::Protocol)?;
+    refuse(b"R\0\0\0\x08\0\0\0\0K\0\0\0\x0c12345678K\0\0\0\x0c12345678", Error::Protocol)?;
+    refuse(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05T", Error::Protocol)?;
+    refuse(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05E", Error::Protocol)?;
+
+    // Bind before Parse, premature Ready, DataRow after NoData and
+    // EmptyQueryResponse after a zero-column RowDescription.
+    rejected_reply(b"D\0\0\0\x06\0\0", Error::Protocol)?;
+    rejected_reply(b"2\0\0\0\x04", Error::Protocol)?;
+    rejected_reply(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04Z\0\0\0\x05I", Error::Protocol)?;
+    rejected_reply(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04D\0\0\0\x06\0\0", Error::Protocol)?;
+    rejected_reply(b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x06\0\0I\0\0\0\x04", Error::Protocol)?;
+
+    // A SQLSTATE alone never makes a stream reusable.
+    rejected_reply(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0E\0\0\0\x16SERROR\0C22012\0Mx\0\0", Error::Protocol)?;
+    rejected_reply(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0C\0\0\0\x0dSELECT 1\0", Error::Protocol)?;
+    rejected_reply(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0Z\0\0\0\x04", Error::Protocol)?;
+    rejected_reply(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0Z\0\0\0\x05X", Error::Protocol)?;
+    rejected_reply(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0Z\0\0\0\x06I\0", Error::Protocol)?;
+    rejected_reply(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0", Error::Io)?;
+    rejected_reply(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0Z\0\0", Error::Io)?;
+    rejected_reply(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0Z\0\0\0\x05", Error::Io)?;
+    // Even a valid terminal Ready cannot rescue a fatal or malformed error.
+    rejected_error(b"SFATAL\0VFATAL\0C57P01\0Mx\0\0")?;
+    rejected_error(b"SPANIC\0VPANIC\0C57P02\0Mx\0\0")?;
+    rejected_error(b"SFATAL\0C57P01\0Mx\0\0")?;
+    rejected_error(b"C57P01\0\0")?;
+    rejected_error(b"C57P01\0Mx\0\0")?;
+    rejected_error(b"VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SERROR\0VERROR\0C22012\0\0")?;
+    rejected_error(b"SERROR\0C22012\0M\0\0")?;
+    rejected_error(b"SERROR\0VERROR\0Mx\0\0")?;
+    rejected_error(b"SERROR\0VERROR\0C22!\0Mx\0\0")?;
+    rejected_error(b"SERROR\0VERROR\0C22!12\0Mx\0\0")?;
+    rejected_error(b"SERROR\0VERROR\0C22a12\0Mx\0\0")?;
+    rejected_error(b"SERROR\0VERROR\0C22012\0Mx\0")?;
+    rejected_error(b"SERROR\0VBOGUS\0C22012\0Mx\0\0")?;
+    rejected_error(b"SBOGUS\0C22012\0Mx\0\0")?;
+    rejected_error(b"SGRAVE\0VFATAL\0C57P01\0Mx\0\0")?;
+    rejected_error(b"SPANIK\0VPANIC\0C57P02\0Mx\0\0")?;
+    rejected_error(b"SFEHLER\0VUNKNOWN\0C22012\0Mx\0\0")?;
+    rejected_error(b"SFEHLER\0V\0C22012\0Mx\0\0")?;
+    rejected_error(b"S\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"S\xff\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SWARNING\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SNOTICE\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SINFO\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SDEBUG\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SLOG\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SFEHLER\0VNOTICE\0C22012\0Mx\0\0")?;
+    rejected_error(b"SFATAL\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SERROR\0VFATAL\0C22012\0Mx\0\0")?;
+    rejected_error(b"SERROR\0SERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SERROR\0VERROR\0VERROR\0C22012\0Mx\0\0")?;
+    rejected_error(b"SERROR\0C22012\0C22012\0Mx\0\0")?;
+    rejected_error(b"SERROR\0C22012\0Mx\0My\0\0")?;
+    rejected_error(b"SERROR\0C22012\0Mx\0Da\0Db\0\0")?;
+
+    let ordinary: &[&'static [u8]] = &[
+        b"SERROR\0C23503\0Mx\0\0",
+        b"SERROR\0VERROR\0C23503\0Mx\0\0",
+        b"SFEHLER\0VERROR\0C23503\0Mx\0\0",
+    ];
+    for &fields in ordinary {
+        recover_after_error(fields, b'I', TransactionStatus::Idle)?;
+        recover_after_error(fields, b'T', TransactionStatus::InTransaction)?;
+        recover_after_error(fields, b'E', TransactionStatus::Failed)?;
+    }
+    Ok(())
+}
+
+mod partial_io {
+    use super::{io, thread, Duration, Error, TransactionStatus, AUTHENTICATED_IDLE};
+    use fang_postgres::{AuthResponse, Authenticator, Parameter, Session, Transport};
+    use std::sync::Mutex;
+
+    const BUDGET: Duration = Duration::from_secs(5);
+    // One BEGIN, including the unnamed Bind, portal Describe, Execute and Sync.
+    const REQUEST: &[u8] = b"P\0\0\0\x0d\0BEGIN\0\0\0B\0\0\0\x0e\0\0\0\0\0\0\0\x01\0\x01D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\x04\x01S\0\0\0\x04";
+    const BEGUN: &[u8] = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T";
+    const CANCELLED: &[u8] = b"E\0\0\0\x16SERROR\0C57014\0Mx\0\0Z\0\0\0\x05I";
+
+    struct Auth;
+    impl Authenticator for Auth {
+        fn respond(&mut self, body: &[u8]) -> Result<AuthResponse, Error> {
+            assert_eq!(body, b"\0\0\0\0");
+            Ok(AuthResponse::Complete)
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Direction { Read, Write }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Fault { Zero, Excess, Disconnect, Blocked, Late, LateClose }
+
+    struct Exchange {
+        input: &'static [u8],
+        output: Vec<u8>,
+        reads: usize,
+        writes: usize,
+        remaining: Duration,
+        fault: Option<(Direction, Fault)>,
+        stopped: bool,
+        dropped: bool,
+    }
+
+    impl Exchange {
+        fn new(input: &'static [u8], remaining: Duration) -> Self {
+            Self { input, output: Vec::new(), remaining, reads: 0, writes: 0,
+                fault: None, stopped: false, dropped: false }
+        }
+
+        fn step(&mut self, direction: Direction, offered: usize, timeout: Duration) -> io::Result<usize> {
+            assert!(!self.stopped && offered > 0);
+            assert!(timeout > Duration::ZERO && timeout <= self.remaining);
+            self.remaining = timeout;
+            let calls = if direction == Direction::Read { &mut self.reads } else { &mut self.writes };
+            *calls += 1;
+            if *calls == 2 {
+                // Interrupt after one byte. Even the retry must spend the same budget.
+                thread::sleep(Duration::from_millis(2));
+                self.remaining = timeout - Duration::from_millis(1);
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+            }
+            if let Some((at, fault)) = self.fault {
+                // Fail inside the request or on the last Ready byte after SQLSTATE.
+                let target = if fault == Fault::LateClose { offered == 1 }
+                    else if at == Direction::Write { *calls == 3 }
+                    else { self.input.len() == 1 };
+                if direction == at && target {
+                    self.stopped = true;
+                    return match fault {
+                        Fault::Zero => Ok(0),
+                        Fault::Excess => Ok(offered + 1),
+                        Fault::Disconnect => Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset")),
+                        Fault::Blocked => Err(io::Error::new(io::ErrorKind::WouldBlock, "blocked")),
+                        Fault::Late | Fault::LateClose => { thread::sleep(timeout); Ok(1) }
+                    };
+                }
+            }
+            Ok(1)
+        }
+    }
+
+    struct Peer<'a>(&'a Mutex<Exchange>);
+    impl Transport for Peer<'_> {
+        fn read_with_timeout(&mut self, bytes: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            let mut trace = self.0.lock().unwrap();
+            let n = trace.step(Direction::Read, bytes.len(), timeout)?;
+            if n == 1 {
+                bytes[0] = trace.input[0];
+                trace.input = &trace.input[1..];
+            }
+            Ok(n)
+        }
+
+        fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> io::Result<usize> {
+            let mut trace = self.0.lock().unwrap();
+            let n = trace.step(Direction::Write, bytes.len(), timeout)?;
+            if n == 1 { trace.output.push(bytes[0]); }
+            Ok(n)
+        }
+    }
+
+    impl Drop for Peer<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut trace) = self.0.lock() { trace.dropped = true; }
+        }
+    }
+
+    fn open(log: &Mutex<Exchange>, timeout: Duration) -> Session<Peer<'_>> {
+        let session = Session::authenticate(Peer(log), "u", "d", &mut Auth, BUDGET, timeout).unwrap();
+        assert!(log.lock().unwrap().input.is_empty());
+        session
+    }
+
+    fn fail(at: Direction, fault: Fault, expected: Error) {
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        let budget = if fault == Fault::Late { Duration::from_secs(1) } else { BUDGET };
+        let mut exchange = Exchange::new(CANCELLED, budget);
+        exchange.fault = Some((at, fault));
+        *log.lock().unwrap() = exchange;
+        assert_eq!(session.query_with_timeout("BEGIN", &[], budget), Err(expected));
+        assert_eq!(session.transaction_status(), None);
+        assert!(log.lock().unwrap().dropped);
+        assert_eq!(session.query("BEGIN", &[]), Err(Error::Closed));
+        session.close().unwrap();
+        let trace = log.lock().unwrap();
+        assert!(trace.stopped);
+        let sent = if at == Direction::Read { REQUEST.len() } else if fault == Fault::Late { 2 } else { 1 };
+        assert_eq!(trace.output.as_slice(), &REQUEST[..sent]);
+    }
+
+    fn command_reject(reply: &'static [u8], expected: Error, fault: Option<(Direction, Fault)>) {
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        let budget = if fault == Some((Direction::Read, Fault::Late)) { Duration::from_secs(1) } else { BUDGET };
+        let mut exchange = Exchange::new(reply, budget);
+        exchange.fault = fault;
+        *log.lock().unwrap() = exchange;
+        assert_eq!(session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, budget),
+            Err(expected));
+        assert_eq!(session.transaction_status(), None);
+        assert!(log.lock().unwrap().dropped);
+        assert_eq!(session.query("BEGIN", &[]), Err(Error::Closed));
+        assert_eq!(session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, budget),
+            Err(Error::Closed));
+        session.close().unwrap();
+        let trace = log.lock().unwrap();
+        let sent = if fault == Some((Direction::Write, Fault::Zero)) { 1 } else { REQUEST.len() };
+        assert_eq!(trace.output.as_slice(), &REQUEST[..sent]);
+    }
+
+    fn command_error(reply: &'static [u8], status: TransactionStatus, code: [u8; 5]) {
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        *log.lock().unwrap() = Exchange::new(reply, BUDGET);
+        assert_eq!(session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, BUDGET),
+            Err(Error::Database(code)));
+        assert_eq!(session.transaction_status(), Some(status));
+        {
+            let trace = log.lock().unwrap();
+            assert!(trace.input.is_empty() && !trace.dropped);
+            assert_eq!(trace.output.as_slice(), REQUEST);
+        }
+        // A synchronized SQLSTATE is not a successful command result. An
+        // explicit subsequent rollback is a separate exchange (no replay).
+        *log.lock().unwrap() = Exchange::new(
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0dROLLBACK\0Z\0\0\0\x05I", BUDGET);
+        let rollback = session.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, BUDGET).unwrap();
+        assert_eq!(rollback.command.as_slice(), b"ROLLBACK");
+        assert_eq!(rollback.status, TransactionStatus::Idle);
+        {
+            let trace = log.lock().unwrap();
+            assert!(trace.input.is_empty());
+            assert_eq!(trace.output.as_slice(),
+                b"P\0\0\0\x10\0ROLLBACK\0\0\0B\0\0\0\x0e\0\0\0\0\0\0\0\x01\0\x01D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\x04\x01S\0\0\0\x04");
+        }
+        // Terminate is a new timed operation, with its own deadline.
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
+        session.close().unwrap();
+        let trace = log.lock().unwrap();
+        assert_eq!(trace.output.as_slice(), b"X\0\0\0\x04");
+        assert!(trace.dropped);
+    }
+
+    pub fn check_commands() {
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
+        for tag in [b"".as_slice(), b"begin", b"BEGIN ", b" BEGIN", b"BE  GIN", b"1 BEGIN",
+            b"BEGIN\0", b"BE\xffGIN", &[b'A'; 64]]
+        {
+            assert_eq!(session.query_command_with_timeout("BEGIN", &[], tag, TransactionStatus::InTransaction, BUDGET),
+                Err(Error::InvalidInput));
+        }
+        assert_eq!(session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::Failed, BUDGET),
+            Err(Error::InvalidInput));
+        assert_eq!(session.query_command_with_timeout("bad\0sql", &[], b"BEGIN", TransactionStatus::InTransaction, BUDGET),
+            Err(Error::InvalidInput));
+        assert_eq!(session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, Duration::ZERO),
+            Err(Error::InvalidInput));
+        assert_eq!(session.transaction_status(), Some(TransactionStatus::Idle));
+        {
+            let trace = log.lock().unwrap();
+            assert!(!trace.dropped && trace.reads == 0 && trace.writes == 0);
+        }
+        *log.lock().unwrap() = Exchange::new(BEGUN, BUDGET);
+        let answer = session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, BUDGET).unwrap();
+        assert_eq!(answer.command.as_slice(), b"BEGIN");
+        assert_eq!(answer.status, TransactionStatus::InTransaction);
+        assert_eq!(session.transaction_status(), Some(TransactionStatus::InTransaction));
+        {
+            let trace = log.lock().unwrap();
+            assert!(trace.input.is_empty() && !trace.dropped);
+            assert_eq!(trace.output.as_slice(), REQUEST);
+        }
+        // The successful command's trace was checked above; close starts
+        // a separate operation rather than extending that command's deadline.
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
+        session.close().unwrap();
+        {
+            let trace = log.lock().unwrap();
+            assert_eq!(trace.output.as_slice(), b"X\0\0\0\x04");
+            assert!(trace.dropped);
+        }
+
+        // Independent, fragmented backend transcripts. A trailing command
+        // before Ready, even one with the same tag, is not a second result.
+        let malformed: [&'static [u8]; 14] = [
+            b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x06\0\0C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04T\0\0\0\x06\0\0D\0\0\0\x06\0\0C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04D\0\0\0\x06\0\0",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04I\0\0\0\x04Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x05\0",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x09BEGIN",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0bBEGIN\0\0",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aWRONG\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aWRONG\0E\0\0\0\x16SERROR\0C23505\0Mx\0\0Z\0\0\0\x05I",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05I",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05E",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x06T\0",
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04Z\0\0\0\x05T",
+        ];
+        for reply in malformed { command_reject(reply, Error::Protocol, None); }
+        command_reject(BEGUN, Error::Io, Some((Direction::Read, Fault::Zero)));
+        command_reject(BEGUN, Error::Timeout, Some((Direction::Read, Fault::Blocked)));
+        command_reject(BEGUN, Error::Timeout, Some((Direction::Read, Fault::Late)));
+        command_reject(BEGUN, Error::Io, Some((Direction::Write, Fault::Zero)));
+
+        // A COMMIT which sent CommandComplete but lost its final Ready byte
+        // is not acknowledged. The actual request is sent once, then dropped.
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        *log.lock().unwrap() = Exchange::new(BEGUN, BUDGET);
+        session.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, BUDGET).unwrap();
+        let mut committed = Exchange::new(
+            b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0bCOMMIT\0Z\0\0\0\x05I", BUDGET);
+        committed.fault = Some((Direction::Read, Fault::Zero));
+        *log.lock().unwrap() = committed;
+        assert_eq!(session.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, BUDGET),
+            Err(Error::Io));
+        assert_eq!(session.transaction_status(), None);
+        assert!(log.lock().unwrap().dropped);
+        assert_eq!(session.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, BUDGET),
+            Err(Error::Closed));
+        session.close().unwrap();
+        assert_eq!(log.lock().unwrap().output.as_slice(),
+            b"P\0\0\0\x0e\0COMMIT\0\0\0B\0\0\0\x0e\0\0\0\0\0\0\0\x01\0\x01D\0\0\0\x06P\0E\0\0\0\x09\0\0\0\x04\x01S\0\0\0\x04");
+
+        command_error(CANCELLED, TransactionStatus::Idle, *b"57014");
+        command_error(b"E\0\0\0\x16SERROR\0C57014\0Mx\0\0Z\0\0\0\x05T",
+            TransactionStatus::InTransaction, *b"57014");
+        command_error(b"E\0\0\0\x16SERROR\0C57014\0Mx\0\0Z\0\0\0\x05E",
+            TransactionStatus::Failed, *b"57014");
+        command_error(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0E\0\0\0\x16SERROR\0C23505\0Mx\0\0Z\0\0\0\x05I",
+            TransactionStatus::Idle, *b"23505");
+    }
+
+    pub fn check() {
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let mut session = open(&log, BUDGET);
+        *log.lock().unwrap() = Exchange::new(BEGUN, BUDGET);
+        session.begin().unwrap();
+        {
+            let trace = log.lock().unwrap();
+            assert_eq!(trace.output.as_slice(), REQUEST);
+            assert!(trace.input.is_empty());
+        }
+        *log.lock().unwrap() = Exchange::new(b"", BUDGET);
+        assert_eq!(session.begin(), Err(Error::TransactionState));
+        assert_eq!(session.query("", &[]), Err(Error::Limit));
+        assert_eq!(session.query("bad\0sql", &[]), Err(Error::InvalidInput));
+        assert_eq!(session.query("SELECT $1", &[Parameter::Text("bad\0value")]), Err(Error::InvalidInput));
+        for limit in [Duration::ZERO, Duration::from_secs(61)] {
+            assert_eq!(session.query_with_timeout("BEGIN", &[], limit), Err(Error::InvalidInput));
+        }
+        assert_eq!(session.transaction_status(), Some(TransactionStatus::InTransaction));
+        {
+            let trace = log.lock().unwrap();
+            assert!(!trace.dropped && trace.reads == 0 && trace.writes == 0);
+        }
+        session.close().unwrap();
+        assert_eq!(log.lock().unwrap().output.as_slice(), b"X\0\0\0\x04");
+        assert!(log.lock().unwrap().dropped);
+
+        // Terminate has no subsequent read that could mask a missing deadline
+        // check after successful delivery of the final byte.
+        let log = Mutex::new(Exchange::new(AUTHENTICATED_IDLE, BUDGET));
+        let timeout = Duration::from_secs(1);
+        let session = open(&log, timeout);
+        let mut close = Exchange::new(b"", timeout);
+        close.fault = Some((Direction::Write, Fault::LateClose));
+        *log.lock().unwrap() = close;
+        assert_eq!(session.close(), Err(Error::Timeout));
+        assert_eq!(log.lock().unwrap().output.as_slice(), b"X\0\0\0\x04");
+        assert!(log.lock().unwrap().dropped);
+
+        for at in [Direction::Write, Direction::Read] {
+            fail(at, Fault::Zero, Error::Io);
+            fail(at, Fault::Excess, Error::Protocol);
+            fail(at, Fault::Disconnect, Error::Io);
+            fail(at, Fault::Blocked, Error::Timeout);
+            fail(at, Fault::Late, Error::Timeout);
+        }
+    }
 }
 
 fn partial_header() -> io::Result<()> {
@@ -81,13 +534,104 @@ fn partial_header() -> io::Result<()> {
     t.join().unwrap()
 }
 
+fn pool_reset(after_bind: &'static [u8], expected: Result<(), Error>) -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let truncated = expected == Err(Error::Io);
+    let t = thread::spawn(move || -> io::Result<()> {
+        let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
+        consume_query(&mut stream, b"\0DISCARD ALL\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04")?; // ParseComplete and BindComplete
+        stream.write_all(after_bind)?;
+        if !truncated {
+            // After a rejected reset or an unreleased lease, Drop must send no SQL.
+            let mut byte = [0; 1];
+            assert_eq!(stream.read(&mut byte)?, 0);
+        }
+        Ok(())
+    });
+
+    // A distinct connector error distinguishes a refunded slot from a stale
+    // idle session or a leaked reservation, without waiting for another accept.
+    let first = AtomicBool::new(true);
+    let timeout = Duration::from_secs(2);
+    let pool = Pool::with_connector(1, timeout, move |remaining| {
+        if !first.swap(false, Ordering::SeqCst) { return Err(Error::AuthenticationRequired); }
+        Connection::connect_loopback_trust(port, "fang", "fang", remaining)
+    }).unwrap();
+    assert_eq!(pool.checkout(timeout).unwrap().release(), expected);
+    if expected.is_ok() {
+        let reused = pool.checkout(timeout).unwrap();
+        assert_eq!(reused.transaction_status(), Some(TransactionStatus::Idle));
+        drop(reused);
+    }
+    assert!(matches!(pool.checkout(timeout), Err(Error::AuthenticationRequired)));
+    t.join().unwrap()
+}
+
+fn reset_replies() -> io::Result<()> {
+    // An idle status alone cannot establish that the reset ran.
+    pool_reset(b"n\0\0\0\x04C\0\0\0\x0dSELECT 1\0Z\0\0\0\x05I", Err(Error::Protocol))?;
+    pool_reset(b"n\0\0\0\x04I\0\0\0\x04Z\0\0\0\x05I", Err(Error::Protocol))?;
+    // Even a zero-column RowDescription differs from NoData.
+    pool_reset(b"T\0\0\0\x06\0\0C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I", Err(Error::Protocol))?;
+    pool_reset(b"n\0\0\0\x04E\0\0\0\x16SERROR\0C22023\0Mx\0\0Z\0\0\0\x05I", Err(Error::Database(*b"22023")))?;
+    pool_reset(b"n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05T", Err(Error::Protocol))?;
+    pool_reset(b"n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05E", Err(Error::Protocol))?;
+    pool_reset(b"n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05", Err(Error::Io))?;
+    pool_reset(b"n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I", Ok(()))
+}
+
+fn commit_through_scope<S: SessionOperations>(db: &mut S, timeout: Duration) -> Result<CommandResult, Error> {
+    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
+    db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, timeout)
+}
+
+// Even CommandComplete without ReadyForQuery is not acknowledgement. The
+// exact peer observes one BEGIN and one COMMIT, then no replay/reset/Terminate.
+fn leased_commit_without_ready() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let t = thread::spawn(move || -> io::Result<()> {
+        let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
+        consume_query(&mut stream, b"\0BEGIN\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T")?;
+        consume_query(&mut stream, b"\0COMMIT\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0bCOMMIT\0")?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut byte = [0; 1];
+        assert_eq!(stream.read(&mut byte)?, 0);
+        Ok(())
+    });
+    let first = AtomicBool::new(true);
+    let timeout = Duration::from_secs(2);
+    let pool = Pool::with_connector(1, timeout, move |remaining| {
+        if !first.swap(false, Ordering::SeqCst) { return Err(Error::AuthenticationRequired); }
+        Connection::connect_loopback_trust(port, "fang", "fang", remaining)
+    }).unwrap();
+    let mut lease = pool.checkout(timeout).unwrap();
+    assert_eq!(commit_through_scope(&mut lease, timeout), Err(Error::Io));
+    assert_eq!(lease.transaction_status(), None);
+    assert_eq!(lease.query("SELECT 1", &[]), Err(Error::Closed));
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    assert_eq!(lease.release(), Err(Error::TransactionState));
+    assert!(matches!(pool.checkout(timeout), Err(Error::AuthenticationRequired)));
+    t.join().unwrap()?;
+    println!("Exact scoped COMMIT truncation: no replay, no reset, charge retained until disposal");
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     refuse(b"R\0\0\0\x08\0\0\0\x03", Error::AuthenticationRequired)?;
     refuse(b"R\xff\xff\xff\xff", Error::Limit)?;
     refuse(b"R\0\0\0\x03", Error::Protocol)?;
     refuse(b"Z\0\0\0\x05I", Error::Protocol)?;
-    malformed_query()?;
+    session_phases()?;
+    partial_io::check();
+    partial_io::check_commands();
     partial_header()?;
-    println!("Malformed peer and deadline tests passed");
+    reset_replies()?;
+    leased_commit_without_ready()?;
+    println!("Malformed peer, deadline and pool reset tests passed");
     Ok(())
 }

@@ -65,7 +65,7 @@ Benchmark a change that can affect work done on every request or connection.
 | `benchmark` label required | Changes to request parsing, route dispatch, middleware execution, response serialization, buffering, workers, queueing, admission or timeouts outside the automatic paths; opt-in features that run on each request, to check that the disabled path adds no noticeable cost; proof work that changes production code on these paths; any pull request that claims a performance effect. |
 | Not needed | Documentation, tests, proofs that leave production code unchanged, and helpers that run only when a handler calls them. |
 
-The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect. On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
+The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect on this workload; `benchmark-controlled` starts the separate [controlled comparison](#controlled-comparison) and `benchmark-http2` the [HTTP/2 comparison](#http2-comparison). On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
 
 On an issue, the label means that the work is expected to provide benchmark evidence. By roadmap item:
 
@@ -76,6 +76,113 @@ On an issue, the label means that the work is expected to provide benchmark evid
 - **FANG-010:** one manual `extended` run before a release, for information and not as a release gate.
 
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
+
+## HTTP/1 JSON startup controls
+
+The [startup diagnostic](../benchmarks/diagnostics.md#json-keep-alive-startup-diagnostic) compares the original [#462](https://github.com/hvckfy/Rattle-Fang/pull/462) images after two full runs showed higher keep-alive P99 at 1,024 clients. Its synchronized, staggered, traced and fixed-rate samples have their own [workflow](../.github/workflows/json-startup.yml). Keep them separate from the latency and rate matrices.
+
+The [JSON codec profile](../benchmarks/json-codec/README.md) is a separate matched default request-decoding/response-writing diagnostic, plus candidate-only opt-in 1 MiB buffered HTTP/1 profiles. It does not replace the ordinary latency matrix, imply large-payload baseline support, or constitute verified evidence before the exact hosted run is reviewed. The [historical original candidate and isolated quote-loop results](../benchmarks/json-codec/README.md#historical-484-candidate-and-quote-loop-isolation) retain both the adverse original comparison and the targeted improvements; they do not establish current-base parity.
+
+## Controlled comparison
+
+Use the [controlled comparison](../.github/workflows/controlled-benchmark.yml) when a change of about 1% matters, or when the latency matrix shows a small change that might come from the measurement itself. It is opt-in and separate from every matrix on this page. Do not mix its samples with theirs.
+
+- On a pull request, the `benchmark-controlled` label compares the exact head with the event's exact base commit. The label starts the run at once, and each later push starts a new one until the label is removed. The harness comes from the pull request's merge with its base branch, so an older branch works too. GitHub starts no run while the branch has a merge conflict. If someone adds another label, GitHub lists a skipped run for the same commit; the results stay in the run before it.
+- For a fixed pair, give two full commit hashes to a manual run. The harness then comes from the selected branch and both servers from the given commits:
+
+```sh
+gh workflow run controlled-benchmark.yml --repo hvckfy/Rattle-Fang --ref <branch> -f base=<full-commit> -f head=<full-commit>
+```
+
+One job builds both commits with the proof-enabled O3 target of the latency matrix and copies each executable twice. The copies `base-1`, `base-2`, `head-1` and `head-2` are separate files. The [driver](../benchmarks/controlled.py) replaces all four by new files before each repetition, so that a lasting difference between two equal files shows up in the spread, and it stops unless every copy has the SHA-256 digest of its build. If base and head are the same executable, the report says so and the whole run is an A/A control.
+
+It measures keep-alive plaintext and JSON with 16, 256 and 1,024 clients. Client, request count, server settings and network namespace are those of the latency matrix. Sixteen repetitions of six cells and four copies give 384 measured samples.
+
+**Order.** The latency matrix rotates its servers. That moves each server through every position but keeps its neighbors: with one reference commit, 94 of the reference's 96 samples directly follow the head. Here the order is a Latin square that is also balanced for predecessors, after [Williams (1949)](https://doi.org/10.1071/CH9490149):
+
+| Repetition | First | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| 1, 5, 9, 13 | `base-1` | `head-1` | `head-2` | `base-2` |
+| 2, 6, 10, 14 | `head-1` | `base-2` | `base-1` | `head-2` |
+| 3, 7, 11, 15 | `base-2` | `head-2` | `head-1` | `base-1` |
+| 4, 8, 12, 16 | `head-2` | `base-1` | `base-2` | `head-1` |
+
+**Within a cell** the order is balanced: in every four repetitions each copy takes each position once and directly follows each other copy once.
+
+**Between cells** it is not. All cells of a repetition use the same row, so the first sample of a cell always follows the other copy of its own build, on the cell before it. That covers four of the twelve ordered pairs of copies, and each cell always comes after the same other cell. The design keeps the direction even, because each build follows the base as often as the head, but it can't separate what a copy leaves behind from what the previous cell leaves behind. One lead-in sample before each repetition does the same for its first cell. The 16 lead-in samples stay in the results with their mark and take no part in any comparison.
+
+The report records when each sample started and ended. From those times it derives the position, the copy and cell that ran just before, and whether that sample was a lead-in. `coverage` counts the predecessors within a cell, from another cell and from a lead-in separately. The run fails if that order is not complete and balanced, or if any sample fails, lacks a value or contradicts itself: its throughput must fit its elapsed time, its latency percentiles must rise, and it can't have more stalled requests than requests. A failed run prints no comparison.
+
+**Reading the result.** Every change is a ratio within one cell and repetition. The harness averages the logarithms of these ratios, so every mean below is a geometric mean, not an arithmetic one.
+
+- **A/B** compares the geometric mean of both head copies with that of both base copies.
+- **A/A** compares the two copies of one build. It shows what the measurement does without any change. It compares single samples, so at equal noise its interval is about 1.4 times as wide.
+- **Intervals** are 95% t intervals over 16 values, one for each repetition. For the change over all cells, that value is the mean log ratio of the repetition's six cells. The 384 samples share one machine and are not independent observations, so an interval covers the spread within that run only. About one in twenty misses zero by chance.
+- **The A/B change over all cells** in throughput and server CPU per request is the primary result, chosen before any run. An interval that includes both no change and a loss of 1% is reported as **inconclusive**. It is not proof that nothing changed. The other metrics and the single cells help to find a cause; with that many intervals, some miss zero by chance.
+- **CPU shares** show how much of all CPUs the server and the client use while the requests run. Together they keep the CPUs mostly busy, so a change in server cost moves throughput by less than its own size. Server CPU per request is the clearer measure of that cost.
+- **Requests ≥1 s** counts stalled requests over all samples of a build. One stalled connection can move its whole cell.
+
+One run says nothing about the spread between runs, so repeat it before you rely on a small change, even when its interval misses zero. `combine` lists several runs of the same executables. For runs on the same kind of machine it adds their geometric mean and the spread between them, each run as one value. It does not pool different processors or CPU counts, or hosted runners with other machines. It knows a processor only by the name that the machine reports, and some virtual machines report a generic one. It accepts other commits if they built the same executables, and lists the commits, runner image and kernel of every run. It says so when pooled runs used different images or kernels, or when any runs used different versions of the harness:
+
+```sh
+python3 -I benchmarks/controlled.py combine <first>/controlled-results.json <second>/controlled-results.json
+```
+
+`combine` doesn't rely on the comparison that a file already holds. It checks that all 400 samples are there in the scheduled order, and that the readiness check, warm-up and measurement of each one passed with their exact numbers of requests and connections. From the raw measurements it derives the metrics, the order and the comparison again, and it stops if a saved value differs. It also stops if a run and attempt is listed twice, or if two samples, of one run or of two, have the same P50, P95 and P99 to the nanosecond. Those are most likely copies, whatever else differs. Two genuine samples that happen to agree in all three would be refused as well. That finds incomplete and repeated files, and edits that leave a derived value behind.
+
+It can't tell whether the raw measurements are genuine. It also reads the run's description as written: the processor, runner, commits, run number and digests. So compare a file with the artifact of its hosted run before you rely on it.
+
+It accepts only runs with the report format and design of its own harness. For an older run with another design, use the harness that wrote it: `metadata.harness` holds the digests of its files and `metadata.harness_commit` its commit, which on a pull request is GitHub's temporary merge commit.
+
+`fang-controlled-comparison-<attempt>` contains `controlled-results.json` with the digests, processor and topology, the order, every per-repetition change and all values, plus the raw latency of every request per sample. A run that was stopped early leaves its samples in `progress.jsonl`.
+
+## HTTP/2 comparison
+
+Use the [HTTP/2 comparison](../.github/workflows/http2-comparison.yml) when a change touches the experimental [cleartext HTTP/2 listener](HTTP2_EVALUATION.md#experimental-cleartext-listener-implementation). Every other matrix on this page drives HTTP/1 only. It is opt-in, and its samples do not mix with those of another matrix.
+
+- On a pull request, the `benchmark-http2` label compares the exact head with the event's exact base commit. The label starts the run at once, and each later push starts a new one until the label is removed.
+- For a fixed pair, give two full commit hashes to a manual run:
+
+```sh
+gh workflow run http2-comparison.yml --repo hvckfy/Rattle-Fang --ref <branch> -f base=<full-commit> -f head=<full-commit>
+```
+
+The workflow compares a pull request's own base and head, or a dispatched pair. The summary says where the pair came from.
+
+One job on one runner builds the same small [server](../benchmarks/h2_server.rt) with the proof-enabled O3 rule against the library of each commit, and stops unless Bazel took the library from that commit's tree. The server's target sets `fallback = False`, and the job reads Bazel's action graph of each build: the one action that proves and links the server must have `--no-fallback` exactly once, no `--fallback`, no `--axiom` and no list of axioms. Of that graph the results keep one line, with the count and SHA-256 of the action's arguments. The server allows 64 connections and uses four workers. The [driver](../benchmarks/h2_pair.py) is a Python program that writes HTTP/2 frames itself and uses only the standard library. It runs each executable as two arms, `base-1` and `base-2`, `head-1` and `head-2`, in the order of the [controlled comparison](#controlled-comparison), with a new server process for every sample. Unlike there, both arms of a build run the same file. Four short warm-up samples, one for each arm, run first. They stay in `results.json` under `warm_ups` with their place in the order, and no comparison uses them. Eight repetitions of nine cases and four arms then give 288 measured samples.
+
+| Case | What the client does |
+| --- | --- |
+| `streams-sequential` | Four threads, each with 64 connections one after another and 32 `GET /health` streams on each, one at a time. |
+| `streams-multiplexed` | The same number of streams, eight at a time. Each latency starts when its batch is sent. |
+| `idle-admission-32`, `idle-admission-60` | `streams-sequential` beside 32 or 60 connections that stay silent after their SETTINGS exchange. |
+| `active-admission` | Four threads, each with 250 connections of one request. The client closes first and sends no GOAWAY. |
+| `slot-boundary` | 63 silent connections stay open. In each of 20 rounds one more connection sends a request and ends, then a silent one takes the last slot and another connection tries the same. |
+| `close-after-error` | 200 connections in sequence. The client sends a PING on stream 3, which is a connection error, then 8 more bytes, and reads to the end. |
+| `close-held` | 64 connections in sequence with the same error. The client then neither sends nor closes until the server has closed its socket. |
+| `closing-slots` | 20 rounds. All 64 connections make the error and stay open. Once each has its GOAWAY or its end, a new connection sends one request. |
+
+**A connection carries 32 streams**, because Fang admits 32 new streams on a connection as an initial burst. After those it admits 64 a second, and 1,024 over its lifetime. These limit how many streams are opened, and a stream beyond either of them ends the whole connection with ENHANCE_YOUR_CALM. How many may be open together on a connection is a separate limit of 16. A stream beyond that one is refused alone, with a RST_STREAM of REFUSED_STREAM, and the connection goes on. `streams-multiplexed` stays below it with eight. The limits are in [http2_state](../src/http2_state.rt). So the client opens a new connection after 32 streams. In the stream and idle cases it ends each one with GOAWAY and waits for the server's end. The summary labels the throughput and server CPU of these cases connection-inclusive, because they include opening and ending the connections. Latency is reported per stream, without the connection.
+
+**At the limit of 64 connections** Fang still accepts the next one from the kernel and then closes it without reading it or sending a GOAWAY. The client sees a reset or an EOF, depending on whether its first bytes had arrived. This holds while every slot has a live connection, silent or not. `slot-boundary` records what the last free slot and one connection more get, and `closing-slots` what a new connection gets after 64 ended ones. The idle cases record the slots that the server really holds before and after the work, counted by its open sockets without the listener, next to the number requested.
+
+Each sample records operations per second, P50, P95, P99 and the maximum latency with the number of observations, server CPU per operation, client CPU, peak and final RSS, errors by kind, and changes of kernel counters: `TCPAbortOnData`, `TCPAbortOnClose`, `OutRsts` and `EstabResets` for resets, `ListenOverflows` and `ListenDrops` for the listen queue. They cover both ends of each connection, because client and server share the run's network namespace. A counter that cannot be read is `null` in the results and "unavailable" in the summary, never 0, and does not make the sample invalid. The close cases also record for each connection whether the GOAWAY arrived whole and how the connection ended.
+
+The results also hold the source of the pair, the Git tree of each commit, the Bazel options of each build, the harness commit, the SHA-256 digests of both executables, the harness, the server source and its build file, the runner's processor, CPU, core and socket counts, CPU affinity, descriptor limit, `somaxconn` and `tcp_max_syn_backlog`. `server_limits` lists the limits of the server's source, which the run does not observe, with one exception: each sample records the limit of the listen queue that `ss` reports for its server, or `null` when `ss` gives none.
+
+In the stream, idle and active cases any error, missing response or wrong body makes the sample invalid. In `slot-boundary` and the close cases a reset, an EOF, a missing GOAWAY and a refused new connection are results. Such a sample is invalid only if the server ended, a wrong answer came, another step of the client failed or five connections timed out. The run continues after an invalid sample, then fails and prints no comparison.
+
+**Reading the result.**
+
+- **A/B** compares the medians over both arms of head and base. **A/A** compares the two arms of one build and stands beside it. An A/B change no larger than the A/A changes shows nothing.
+- There is no pass or fail threshold. One run on a shared runner is not a performance claim and shows no cause.
+- **Client-limited cases.** The client is one Python process with four threads. It runs Python code on one core at a time, and the kernel's part of its work may add to that. The summary counts the samples in which it used more than 0.85 cores. With one such sample in a case, the client sets the pace: each thread waits for an answer before it sends again. Such a closed loop can't show how much the server could serve or which build serves more, so the summary prints its throughput but "client-limited" in place of every change. It still compares server CPU, memory and latency at the load that this client produced. That latency includes the client's own delays.
+- **The close cases can differ by design**, for example between a base that closes at once and a head that first waits for the client. Their times are not a regression signal by themselves. A client can read an EOF while the server still holds the socket, so `close-held` takes the closed socket from the server's list of open descriptors.
+- **P99** needs 1,000 observations, P95 200 and P50 20. With fewer the summary says n/a and keeps the maximum.
+- **Server CPU** comes in clock ticks, usually of 10 ms, and is coarse in the short cases.
+- In `closing-slots`, a head that holds a connection for a limited time may have closed some before the new one comes. "Open at the server" shows how many it still held, and "First error to new connection" how long that took.
+
+**Limitations.** It covers plain HTTP/2 only: not TLS, dynamic-table stress, flow-control stalls, or more load than this generator is known to produce. `fang-http2-comparison-<attempt>` contains `summary.md`, `results.json` with the order, every latency, ending and counter, `hashes.txt` with the digests of both, and the server's standard error for each sample. A run that was stopped early leaves its samples in `progress.jsonl`.
 
 ## Latency matrix
 
@@ -576,6 +683,44 @@ Gin and Axum are comparison targets and add no dependency to Fang itself. The lo
 - **Server CPU and peak RSS:** CPU is the server process user+system tick delta during the load-generator process window (`100%` is one logical CPU). It excludes the client and may exceed `100%`; sub-tick deltas are unavailable. Peak RSS is Linux `VmHWM` from server startup through the end of measurement, including warm-up. It is not a measurement of client or total machine memory.
 - **Executable size:** file size in bytes as built, without extra stripping; it reflects compiler, runtime, dependencies, and file-format differences.
 - **Missing metrics:** JSON `null` with a status or reason, not a measured zero. Short samples are particularly sensitive to scheduler timing and CPU tick resolution.
+
+## Structured dispatch log overhead
+
+The [dedicated request-log diagnostic](../.github/workflows/request-log-diagnostic.yml) uses one proof-enabled O3 native server executable, the canonical Go request generator and the existing [measurement helpers](../benchmarks/run.py). It alternates disabled and enabled arms for each plaintext/JSON, keep-alive/new-TCP and 16/64/256-client cell, with four repetitions and 16,384 successful measured requests per sample. Both arms share the same runner, limits, route definitions, backlog calibration and build. The enabled arm invokes a minimal inline counting sink (one relaxed counter increment per event, plus missing-clock accounting when necessary); it performs no formatting or storage I/O. Both arms allocate its counter handles at setup to keep setup comparable. A final fixture witness checks the exact number of events including readiness and warmup and requires no missing-clock observations. This measures the cost of the selected counting sink plus observation, not an arbitrary production logger.
+
+The retained raw samples record throughput, nearest-rank P95/P99, server CPU time per successful request, and peak RSS. The comparison pairs each arm with the same repetition; it does not claim that enabling observation is free or that a synchronous storage sink has bounded latency. The ordinary base/head regression matrix independently checks the default disabled path. No queued writer comparison is included; #138 tracks it.
+
+Historical paired evidence on one shared four-vCPU runner, not a prediction for every machine or sink:
+
+- [Opt-in counting sink vs. disabled, same `fdbd534a` binary](https://github.com/hvckfy/Rattle-Fang/actions/runs/51343552814): 96/96 samples, 1,572,864 measured requests, no request errors, unattempted requests or missing clocks. Across cells, paired median changes were −2.005% to +2.239% RPS, −3.947% to +4.418% P95, −8.594% to +17.443% P99, 0% to +5.296% CPU per request, and −0.466% to +0.522% peak RSS. Plaintext keep-alive at 64 clients had **+17.443% P99 and −2.005% RPS**; all four pairs moved in those directions. JSON new TCP at 64 clients had −8.594% P99 but +5.296% CPU per request. Artifact `17667107213`, archive SHA-256 `85bbb78c7a0c829eede39c0e0b9e7d551820cfcd7467d15dc27eeb6da3e066dc`.
+- [Default disabled vs. base `6da37f60`](https://github.com/hvckfy/Rattle-Fang/actions/runs/51343552864): 384/384 samples, 25,165,824 measured requests, zero errors or unattempted requests. Across 16 cells, paired medians ranged from −1.723% to +1.369% RPS, −2.337% to +6.669% P95, −8.558% to +6.959% P99, −0.424% to +1.163% CPU per request and +0.102% to +0.256% peak RSS. Plaintext keep-alive at 1,024 clients had **+5.677% P99**; all six pairs were higher (+2.131% to +25.834%). This signal is not explained by the opt-in counting sink, which was disabled in both arms. Artifact `17669765217`, archive SHA-256 `a7fccacc45af7f1351f6cf8284677cdae9606ca3da23e7887449024b7049905b`.
+
+Both runs used GitHub-hosted shared cores. They do not measure writing, formatting, or a queued sink and do not establish the performance of later source revisions.
+
+## Worked example: reading latency and throughput together
+
+The numbers below are illustrative, not measured Fang results. They describe the ordinary unpaced routine workload, not the [fixed-rate matrix](#fixed-rate-matrix), whose scheduled start times and reconnect policy differ. Each case uses the same plaintext response, 16 sequential clients, and 4,096 successful measured requests. Only the connection mode or the illustrated connection delay changes.
+
+| Case | Mode | Clients | Elapsed (s) | Requests/s | P50 (ms) | P95 (ms) | P99 (ms) | Maximum (ms) | Longest dial (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | Keep-alive | 16 | 0.054 | 75,852 | 0.12 | 0.28 | 0.55 | 0.90 | 0.30 |
+| B | New TCP | 16 | 0.108 | 37,926 | 0.30 | 0.72 | 1.20 | 2.80 | 1.00 |
+| C | New TCP, one delayed dial | 16 | 1.078 | 3,800 | 0.30 | 0.72 | 1.21 | 1,000 | 999.50 |
+
+### Read sample duration and latency percentiles separately
+
+Throughput is successful requests divided by the total measured wall-clock duration. In case B, 4,096 / 0.108 is about 37,926 requests/s. In case C, a single delayed dial extends the completion of the slowest client; 4,096 / 1.078 is about 3,800 requests/s. Other clients can continue while one is delayed, so a one-second delay does not always add one full second to the measurement.
+
+A sample's P99 is the nearest-rank 99th percentile of successful request durations. For 4,096 requests, it is the 4,056th value in ascending order. One one-second request is only about 0.024% of the sample and cannot itself become P99; at least 41 requests would need that delay for P99 to reach one second. A single such request changes the maximum and may change total elapsed time and throughput without materially shifting P99. Read the maximum, P95/P99, total duration, success counts and repeated samples together instead of attributing a throughput drop to slow server code from one tail value.
+
+Dial time is the time to establish a TCP connection, not the time to complete a request. The longest-dial column is an illustrative diagnostic observation, not a separate metric in the routine benchmark table. A SYN retransmission or client scheduling delay can produce a late dial. A dropped SYN sometimes leads to an initial retry around one second, but the timing and cause are not guaranteed. Inspect actual connection and namespace TCP counters, observed backlog and client/server CPU before attributing a delay to listen-queue overflow; the counters are not per-request evidence. The load generator does not perform application retries.
+
+### Compare the connection modes separately
+
+- **Keep-alive:** sequential requests reuse the connection for up to 16 requests. The first request on each new connection includes the TCP dial in its latency, as do the first requests after subsequent reconnects. Requests reusing an existing socket do not include a new dial.
+- **New TCP:** each request opens a fresh TCP connection, so its timed duration includes the dial, request/response and body validation. Final socket close is outside the individual request latency but is part of the measured sample's total wall-clock duration.
+
+Both modes exercise HTTP parsing, routing and response handling; new TCP additionally emphasizes connection setup and teardown. Compare like-for-like payload, client count, mode and runner conditions across repeated samples. Cases A and B therefore illustrate different modes, not a universal performance ranking. Cases B and C illustrate why one delayed connection can change total throughput without demonstrating a sustained server capacity limit.
 
 ## Reproduce on hosted Linux
 

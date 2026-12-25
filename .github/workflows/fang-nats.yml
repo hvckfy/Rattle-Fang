@@ -39,6 +39,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -56,18 +57,61 @@ jobs:
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Build and verify independent package
         working-directory: packages/fang-nats
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_nats
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:protocol_test
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fault_integration //:backend_integration //:token_integration //:jetstream_integration
-          timeout 45s bazel-bin/fault_integration
+          # Match each theorem's artifact to the next action's input. The
+          # library is unsliced, so its checked typing feeds every verdict.
+          check_rattle_action() {
+            local label="$1" kind="$2" filter="$3"
+            local query="mnemonic(\"$kind\", $filter)"
+            echo "$query"
+            bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" --output=text \
+              "$query" > "$RUNNER_TEMP/nats-action.txt"
+            grep -E "^[[:space:]]*Target: ${label}$" "$RUNNER_TEMP/nats-action.txt"
+          }
+          check_rattle_action //:fang_nats RattleTheorem \
+            'outputs(".*/fang_nats[.]theorem", //:fang_nats)'
+          check_rattle_action //:fang_nats RattleTyping \
+            'outputs(".*/fang_nats[.]typing", inputs(".*/fang_nats[.]theorem", //:fang_nats))'
+          for target in fault_integration backend_integration token_integration jetstream_integration; do
+            label="//tests:$target"
+            theorem=".*/tests/$target[.]theorem"
+            check_rattle_action "$label" RattleTheorem "outputs(\"$theorem\", $label)"
+            # Repeated inputs filters match a single file. Check the
+            # two inputs separately against the same verdict output.
+            verdict=".*/tests/$target[.]verdict"
+            for input in "$theorem" '.*/fang_nats[.]typing'; do
+              check_rattle_action "$label" RattleVerdict \
+                "outputs(\"$verdict\", inputs(\"$input\", $label))"
+            done
+          done
+          timeout 45s bazel-bin/tests/fault_integration
+      - name: Check NATS frame and metadata proof rejection on package changes or manual runs
+        if: github.event_name != 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ] && base=$(git merge-base --all "$BASE_SHA" HEAD) && \
+              git diff --quiet --no-renames "$base" HEAD -- \
+              packages/fang-nats/{BUILD.bazel,'MODULE.bazel*','.bazel*',src,specs,proofs,tests} \
+              .github/workflows/fang-nats.yml; then
+            echo "No NATS frame or metadata proof changes"
+            exit 0
+          fi
+          python3 -I packages/fang-nats/tests/check_frame_proofs.py
       - name: Build independent Fang application consumer
         working-directory: packages/fang-nats/examples/consumer
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:publish_example
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:publish_example //:metadata_check
+          timeout 30s bazel-bin/metadata_check
       - name: Exercise Core NATS against pinned service
         working-directory: packages/fang-nats
         env:
@@ -103,8 +147,8 @@ jobs:
               assert info["max_payload"] == 65536 and info.get("auth_required")
               print("Independent fixture INFO verified, trailing spaces:", len(line[:-2])-len(line[:-2].rstrip()))
           PY
-          timeout 60s bazel-bin/backend_integration
-          timeout 45s bazel-bin/jetstream_integration
+          timeout 60s bazel-bin/tests/backend_integration
+          timeout 45s bazel-bin/tests/jetstream_integration
           timeout 45s examples/consumer/bazel-bin/publish_example
           docker rm -f fang-nats-fixture
           token=$(printf '%s%s' "$password" '\\"')
@@ -118,4 +162,4 @@ jobs:
             sleep 1
           done
           timeout 1s bash -c '</dev/tcp/127.0.0.1/14222'
-          timeout 45s bazel-bin/token_integration
+          timeout 45s bazel-bin/tests/token_integration

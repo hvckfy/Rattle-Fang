@@ -1,10 +1,14 @@
 mod chunk_data;
+mod framing;
+mod head_lines;
 mod multipart;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
-use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonObject, JsonRecordError, JsonText, JsonTree,
-    RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
+use self::framing::{Coding, Field, Fields, Name, Verdict};
+use self::head_lines::{Lines, Step};
+use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonLimits, JsonObject, JsonRecordError,
+    JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
 use crate::{BodyReader, MAX_STREAM_LIMIT};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -13,9 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub(super) const LINE_LIMIT: usize = 2048;
-const HEAD_LIMIT: usize = 8192;
-const HEADER_LIMIT: usize = 32;
+pub(super) use self::head_lines::LINE_LIMIT;
 const PAIR_LIMIT: usize = 32;
 const COOKIE_LIMIT: usize = 64;
 const METADATA_LINES: usize = 32;
@@ -242,6 +244,25 @@ impl Request {
     pub fn json_tree(&self) -> Result<JsonTree<'_>, InputError> {
         if !self.has_media_type(b"application/json") { return Err(unreadable()); }
         JsonTree::parse(self.body()).map_err(|_| unreadable())
+    }
+
+    /// Validate the admitted buffered JSON body with an explicit document byte ceiling.
+    /// This does not change the listener's request body cap or transport reservation budget.
+    pub fn json_with_limits(&self, limits: JsonLimits) -> Result<JsonText<'_>, JsonError> {
+        if !self.has_media_type(b"application/json") { return Err(JsonError::MediaType); }
+        JsonText::parse_with_limits(self.body(), limits)
+    }
+
+    /// The flat object helper with an explicit document byte ceiling.
+    pub fn json_object_with_limits(&self, limits: JsonLimits) -> Result<JsonObject<'_>, JsonRecordError> {
+        Ok(JsonObject::new(self.json_with_limits(limits).map_err(|_| JsonRecordError::Document)?))
+    }
+
+    /// Index the admitted buffered JSON body once under an explicit document byte ceiling.
+    /// Media type, depth, value count and document-error behavior are unchanged.
+    pub fn json_tree_with_limits(&self, limits: JsonLimits) -> Result<JsonTree<'_>, InputError> {
+        if !self.has_media_type(b"application/json") { return Err(unreadable()); }
+        JsonTree::parse_with_limits(self.body(), limits).map_err(|_| unreadable())
     }
 
     fn has_media_type(&self, expected: &[u8]) -> bool {
@@ -526,6 +547,8 @@ struct Http2Trailers {
 }
 
 impl Response {
+    pub(super) fn request_log_status(&self) -> Option<u16> { crate::request_log::status_number(self.reason) }
+
     /// Accept an opted-in WebSocket route with an exact expected Origin. None
     /// is for non-browser clients that send no Origin. The callback runs on
     /// readiness events; an idle upgraded connection retains no worker.
@@ -696,6 +719,22 @@ impl Response {
     pub fn json_string(status: Status, value: &[u8]) -> Result<Self, JsonError> {
         if status.forbids_content() { return Err(JsonError::NoContent); }
         Self::json(status, crate::quote_json_string(value)?)
+    }
+
+    /// Validate owned JSON bytes under an explicit document byte ceiling. The listener still
+    /// applies its configured application response body cap independently.
+    pub fn json_with_limits(status: Status, body: Vec<u8>, limits: JsonLimits) -> Result<Self, JsonError> {
+        if status.forbids_content() { return Err(JsonError::NoContent); }
+        JsonText::parse_with_limits(&body, limits)?;
+        let mut response = Self::new(status, body).ok_or(JsonError::TooLarge)?;
+        response.insert(b"Content-Type", b"application/json".to_vec());
+        Ok(response)
+    }
+
+    /// Quote a UTF-8 string using an explicit encoded-document byte ceiling.
+    pub fn json_string_with_limits(status: Status, value: &[u8], limits: JsonLimits) -> Result<Self, JsonError> {
+        if status.forbids_content() { return Err(JsonError::NoContent); }
+        Self::json_with_limits(status, crate::quote_json_string_with_limits(value, limits)?, limits)
     }
 
     /// Reject bodies above 64 MiB and nonempty bodies for 204, 205 and 304. The server applies its own,
@@ -959,16 +998,6 @@ fn request_line(line: &[u8]) -> Option<(Version, Request)> {
     Some((version, Request::from_line(method, raw)))
 }
 
-#[derive(Default)]
-struct Fields {
-    host: bool,
-    length: Option<usize>,
-    transfer: Option<Coding>,
-    upgrade: bool,
-}
-
-enum Coding { Chunked, Unsupported }
-
 // Both grammars use token names and token or quoted-string values. Keep
 // delimiters inside quoted strings opaque, including escaped quotes.
 struct WireCursor<'a> {
@@ -1109,8 +1138,9 @@ impl Chunks {
                     self.line.push(b);
                 }
             }
-            ChunkState::DataCr if b == b'\r' => self.state = ChunkState::DataLf,
-            ChunkState::DataLf if b == b'\n' => self.state = ChunkState::Size,
+            ChunkState::DataCr | ChunkState::DataLf => {
+                if !chunk_data::delimiter(&mut self.state, b) { return Err(ChunkError::Malformed); }
+            }
             ChunkState::FinalCr if b == b'\r' => self.state = ChunkState::FinalLf,
             ChunkState::FinalLf if b == b'\n' => return Ok(true),
             _ => return Err(ChunkError::Malformed),
@@ -1191,27 +1221,16 @@ impl Fields {
             || !value.iter().all(|b| *b == b'\t' || (*b >= b' ' && *b <= b'~')) {
             return false;
         }
-        if name.eq_ignore_ascii_case(b"host") {
-            if self.host || !valid_host(value) { return false; }
-            self.host = true;
-        } else if name.eq_ignore_ascii_case(b"content-length") {
-            let value = trim_ows(value);
-            if self.length.is_some() || self.transfer.is_some() || value.is_empty() { return false; }
-            let Some(length) = crate::content_length::decode(value) else { return false };
-            self.length = Some(length);
-        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            if !routed || matches!(version, Version::V10) || self.transfer.is_some() || self.length.is_some() {
-                return false;
-            }
-            let Some(coding) = transfer_coding(value) else { return false };
-            self.transfer = Some(coding);
-        } else if name.eq_ignore_ascii_case(b"upgrade") {
-            if !allow_upgrade || !routed || matches!(version, Version::V10) || self.upgrade
-                || !trim_ows(value).eq_ignore_ascii_case(b"websocket") { return false; }
-            self.upgrade = true;
-        } else if (routed && name.eq_ignore_ascii_case(b"trailer")) || name.eq_ignore_ascii_case(b"expect") {
-            return false;
-        }
+        let field = match framing::classify(name) {
+            Name::Host => Field::Host(valid_host(value)),
+            Name::ContentLength => framing::content_length(trim_ows(value)),
+            Name::TransferEncoding => Field::TransferEncoding(transfer_coding(value)),
+            Name::Upgrade => framing::upgrade(trim_ows(value)),
+            Name::Trailer => Field::Trailer,
+            Name::Expect => Field::Expect,
+            Name::Other => Field::Other,
+        };
+        if !self.admit(field, routed, matches!(version, Version::V11), allow_upgrade) { return false; }
         headers.push((name.to_vec(), trim_ows(value).to_vec()));
         true
     }
@@ -1228,8 +1247,8 @@ pub(super) enum Progress {
 }
 
 pub(super) struct Head {
+    lines: Lines,
     line: Vec<u8>,
-    bytes: usize,
     request: Option<(Version, Request)>,
     routed: bool,
     fields: Fields,
@@ -1237,12 +1256,10 @@ pub(super) struct Head {
 }
 
 impl Head {
-    pub(super) fn chunked(&self) -> bool {
-        matches!(self.fields.transfer, Some(Coding::Chunked))
-    }
+    pub(super) fn chunked(&self) -> bool { self.fields.chunked() }
 
     /// The declared length of a body that is not chunked.
-    pub(super) fn length(&self) -> usize { self.fields.length.unwrap_or(0) }
+    pub(super) fn length(&self) -> usize { self.fields.length() }
 
     pub(super) fn has_body(&self) -> bool { self.chunked() || self.length() != 0 }
 
@@ -1257,60 +1274,55 @@ impl Head {
     }
 
     pub(super) fn new(routed: bool) -> Self {
-        Self { line: Vec::new(), bytes: 0, request: None, routed, fields: Fields::default(), allow_upgrade: false }
+        Self { lines: Lines::new(), line: Vec::new(), request: None, routed, fields: Fields::new(), allow_upgrade: false }
     }
 
     pub(super) fn enable_upgrade(&mut self) { self.allow_upgrade = true; }
 
-    fn reject(&self) -> Progress {
+    fn reject(&mut self) -> Progress {
+        self.lines.stop();
         let is_head = self.request.as_ref()
             .map(|(_, request)| request.method() == b"HEAD")
             .unwrap_or(false);
         Progress::Reject(is_head)
     }
 
+    /// Take the ordinary bytes that `bytes` starts with at once, and say how many. The caller pushes the next one.
+    pub(super) fn run(&mut self, bytes: &[u8]) -> usize { self.lines.run(&mut self.line, bytes) }
+
+    /// Only `More` asks for another byte. After a decision, further pushes reject.
     pub(super) fn push(&mut self, b: u8) -> Progress {
-        self.bytes += 1;
-        if self.bytes > HEAD_LIMIT || (self.request.is_none() && self.line.len() >= LINE_LIMIT) {
-            return self.reject();
-        }
-        if b != b'\n' {
-            if self.line.ends_with(b"\r") { return self.reject(); }
-            self.line.push(b);
-            return Progress::More;
-        }
-        if self.line.pop() != Some(b'\r') { return self.reject(); }
-        if self.line.is_empty() {
-            let Some((version, mut request)) = self.request.take() else { return self.reject() };
-            if matches!(version, Version::V11) && !self.fields.host {
-                return Progress::Reject(request.method() == b"HEAD");
-            }
-            if self.fields.upgrade {
-                if request.method() != b"GET" || self.has_body() || self.fields.transfer.is_some() {
-                    return Progress::Reject(request.method() == b"HEAD");
+        match self.lines.step(&mut self.line, b) {
+            Step::Keep | Step::Hold => Progress::More,
+            Step::RequestLine => {
+                let Some(request) = request_line(&self.line) else { return self.reject() };
+                if !self.routed && request.1.method() != b"GET" {
+                    self.lines.stop();
+                    return Progress::Reject(request.1.method() == b"HEAD");
                 }
-                request.upgrade = true;
+                self.request = Some(request);
+                Progress::More
             }
-            if matches!(self.fields.transfer, Some(Coding::Unsupported)) {
-                return Progress::Unsupported(request.method() == b"HEAD");
+            Step::Field => {
+                let Some((version, request)) = self.request.as_mut() else { return self.reject() };
+                if !self.fields.accept(&self.line, &mut request.headers, self.routed, *version, self.allow_upgrade) {
+                    return self.reject();
+                }
+                Progress::More
             }
-            return Progress::Complete(version, request);
+            Step::End => {
+                self.lines.stop();
+                let Some((version, mut request)) = self.request.take() else { return self.reject() };
+                match self.fields.finish(matches!(version, Version::V11), request.method() == b"GET") {
+                    Verdict::Reject => return Progress::Reject(request.method() == b"HEAD"),
+                    Verdict::Unsupported => return Progress::Unsupported(request.method() == b"HEAD"),
+                    Verdict::Upgrade => request.upgrade = true,
+                    Verdict::Proceed => {}
+                }
+                Progress::Complete(version, request)
+            }
+            Step::Reject => self.reject(),
         }
-        if let Some((version, request)) = self.request.as_mut() {
-            if request.headers.len() == HEADER_LIMIT
-                || !self.fields.accept(&self.line, &mut request.headers, self.routed, *version, self.allow_upgrade) {
-                return Progress::Reject(request.method() == b"HEAD");
-            }
-        } else if let Some(request) = request_line(&self.line) {
-            if !self.routed && request.1.method() != b"GET" {
-                return Progress::Reject(request.1.method() == b"HEAD");
-            }
-            self.request = Some(request);
-        } else {
-            return self.reject();
-        }
-        self.line.clear();
-        Progress::More
     }
 }
 
@@ -1402,6 +1414,10 @@ pub(super) fn application_error(version: Version, error: ApplicationError, is_he
 pub(super) fn error_draft(error: &ApplicationError) -> Response {
     let (reason, body) = error_parts(error);
     Response::empty_headers(reason, body.to_vec())
+}
+
+pub(super) fn request_log_error_status(error: &ApplicationError) -> Option<u16> {
+    crate::request_log::status_number(error_parts(error).0)
 }
 
 fn error_parts(error: &ApplicationError) -> (&'static [u8], &'static [u8]) {
@@ -1506,6 +1522,19 @@ fn parse_with_limit(input: &[u8], limit: usize) -> Progress {
     Progress::More
 }
 
+#[cfg(test)]
+fn parse_head(input: &[u8], routed: bool, allow_upgrade: bool) -> (Progress, Head) {
+    let mut head = Head::new(routed);
+    if allow_upgrade { head.enable_upgrade(); }
+    for &byte in input {
+        match head.push(byte) {
+            Progress::More => (),
+            decision => return (decision, head),
+        }
+    }
+    (Progress::More, head)
+}
+
 #[test]
 fn configured_cap_follows_head_validation_and_precedes_body_read() {
     assert!(matches!(parse_with_limit(b"GET / HTTP/1.1\r\nContent-Length: 3\r\n\r\n", 2),
@@ -1551,6 +1580,39 @@ fn chunk_data_byte_updates_body_and_remaining_together() {
         let mut body = b"a".to_vec();
         assert_eq!(chunk_data::consume(&mut body, left, b'x'), Some(next));
         assert_eq!(body.as_slice(), b"ax");
+    }
+}
+
+#[test]
+fn chunk_payload_delimiter_resumes_between_cr_and_lf() {
+    let mut chunks = Chunks::new(2);
+    let mut body = Vec::new();
+    for &byte in b"1\r\na\r" {
+        assert!(matches!(chunks.push(byte, &mut body, 2), Ok(false)));
+    }
+    assert_eq!(body.as_slice(), b"a");
+    // The second input starts at LF and contains another nonempty chunk.
+    for &byte in b"\n1\r\nb\r\n0\r\n\r" {
+        assert!(matches!(chunks.push(byte, &mut body, 2), Ok(false)));
+    }
+    assert!(matches!(chunks.push(b'\n', &mut body, 2), Ok(true)));
+    assert_eq!(body.as_slice(), b"ab");
+}
+
+#[test]
+fn wrong_payload_delimiter_bytes_are_malformed_without_appending() {
+    let prefixes: &[(&[u8], u8)] = &[(b"1\r\na", b'\r'), (b"1\r\na\r", b'\n')];
+    for &(prefix, expected) in prefixes {
+        for byte in 0..=u8::MAX {
+            if byte == expected { continue; }
+            let mut chunks = Chunks::new(1);
+            let mut body = Vec::new();
+            for &b in prefix {
+                assert!(matches!(chunks.push(b, &mut body, 1), Ok(false)));
+            }
+            assert!(matches!(chunks.push(byte, &mut body, 1), Err(ChunkError::Malformed)));
+            assert_eq!(body.as_slice(), b"a");
+        }
     }
 }
 
@@ -1644,6 +1706,7 @@ fn rejected_fields_and_framing() {
         b"Host:a\r\nContent-Length:", b"Host:a\r\nContent-Length:-1",
         b"Host:a\r\nContent-Length:99999999999999999999x",
         b"Host:a\r\nContent-Length:0,0", b"Host:a\r\nContent-Length:+0",
+        b"Host:a\r\nContent-Length: \t", b"Host:a\r\nContent-Length:5, 5",
         b"Host:a\r\nContent-Length:0\r\ncontent-length:0",
         b"Host:a\r\nTRANSFER-ENCODING:", b"Host:a\r\nExpect:", b"Host:a\r\nUpgrade:"];
     for field in fields {
@@ -1657,6 +1720,437 @@ fn rejected_fields_and_framing() {
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nHost:a\r\nHost:b\r\n\r\n"), Progress::Reject(_)));
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nContent-Length:\t000 \r\n\r\n"),
         Progress::Complete(Version::V10, _)));
+}
+
+/// What one field line of a generated head says.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum Says { Host, BadHost, Length(usize), BadLength, Chunked, OtherThenChunked, BadCoding, WebSocket, OtherProtocol,
+    Trailer, Expect, Plain }
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ruling { Reject, Unsupported, Complete { upgrade: bool, chunked: bool, length: usize } }
+
+/// The framing rules stated over a whole head: what each field says and how many fields of a kind there are.
+#[cfg(test)]
+fn ruling(fields: &[Says], routed: bool, allow_upgrade: bool, http11: bool, get: bool) -> Ruling {
+    let (mut hosts, mut lengths, mut codings, mut upgrades) = (0, 0, 0, 0);
+    let mut length = 0;
+    let mut other_coding = false;
+    for &says in fields {
+        match says {
+            Says::Host => hosts += 1,
+            Says::Length(declared) => { lengths += 1; length = declared; }
+            Says::Chunked => codings += 1,
+            Says::OtherThenChunked => { codings += 1; other_coding = true; }
+            Says::WebSocket => upgrades += 1,
+            Says::Trailer => { if routed { return Ruling::Reject; } }
+            Says::Plain => (),
+            Says::BadHost | Says::BadLength | Says::BadCoding | Says::OtherProtocol | Says::Expect => return Ruling::Reject,
+        }
+    }
+    if hosts > 1 || lengths + codings > 1 || upgrades > 1 || (http11 && hosts == 0) { return Ruling::Reject; }
+    if codings == 1 && !(routed && http11) { return Ruling::Reject; }
+    if upgrades == 1 {
+        if !(allow_upgrade && routed && http11 && get) || codings == 1 || length != 0 { return Ruling::Reject; }
+        return Ruling::Complete { upgrade: true, chunked: false, length: 0 };
+    }
+    if other_coding { return Ruling::Unsupported; }
+    Ruling::Complete { upgrade: false, chunked: codings == 1, length }
+}
+
+#[test]
+fn every_head_of_up_to_three_fields_follows_the_framing_rules() {
+    let lines: &[(&[u8], Says)] = &[(b"Host: a", Says::Host), (b"host:-a", Says::BadHost),
+        (b"Content-Length: 0", Says::Length(0)), (b"content-length:5", Says::Length(5)),
+        (b"Content-Length: 5x", Says::BadLength), (b"Transfer-Encoding: chunked", Says::Chunked),
+        (b"transfer-encoding:gzip, chunked", Says::OtherThenChunked), (b"Transfer-Encoding: gzip", Says::BadCoding),
+        (b"Upgrade: WebSocket", Says::WebSocket), (b"upgrade:h2c", Says::OtherProtocol),
+        (b"Trailer: X-Sum", Says::Trailer), (b"Expect: 100-continue", Says::Expect), (b"X-Plain: 1", Says::Plain)];
+    let methods: &[&[u8]] = &[b"GET", b"POST", b"HEAD"];
+    let (mut rejected, mut unsupported, mut upgraded, mut chunked) = (0, 0, 0, 0);
+    let mut combinations = 1;
+    for count in 0..=3 {
+        for combination in 0..combinations {
+            let mut chosen = Vec::new();
+            let mut fields = Vec::new();
+            let mut rest = combination;
+            for _ in 0..count {
+                let (line, says) = lines[rest % lines.len()];
+                chosen.push(line);
+                fields.push(says);
+                rest /= lines.len();
+            }
+            for routed in [false, true] {
+                for allow_upgrade in [false, true] {
+                    for http11 in [false, true] {
+                        for &method in methods {
+                            let mut wire = method.to_vec();
+                            wire.extend_from_slice(if http11 { b" / HTTP/1.1\r\n" } else { b" / HTTP/1.0\r\n" });
+                            for &line in &chosen {
+                                wire.extend_from_slice(line);
+                                wire.extend_from_slice(b"\r\n");
+                            }
+                            wire.extend_from_slice(b"\r\n");
+                            // A head that is not routed serves GET only.
+                            let wanted = if !routed && method != b"GET" { Ruling::Reject }
+                                else { ruling(&fields, routed, allow_upgrade, http11, method == b"GET") };
+                            let (progress, head) = parse_head(&wire, routed, allow_upgrade);
+                            let actual = match progress {
+                                Progress::Reject(is_head) => {
+                                    assert_eq!(is_head, method == b"HEAD");
+                                    Ruling::Reject
+                                }
+                                Progress::Unsupported(is_head) => {
+                                    assert_eq!(is_head, method == b"HEAD");
+                                    Ruling::Unsupported
+                                }
+                                Progress::Complete(version, request) => {
+                                    assert_eq!(matches!(version, Version::V11), http11);
+                                    assert_eq!(request.headers.len(), count);
+                                    Ruling::Complete { upgrade: request.upgrade, chunked: head.chunked(),
+                                        length: head.length() }
+                                }
+                                _ => panic!("the head ends with an empty line"),
+                            };
+                            match actual {
+                                Ruling::Reject => rejected += 1,
+                                Ruling::Unsupported => unsupported += 1,
+                                Ruling::Complete { upgrade: true, .. } => upgraded += 1,
+                                Ruling::Complete { chunked: true, .. } => chunked += 1,
+                                Ruling::Complete { .. } => (),
+                            }
+                            assert_eq!((actual, routed, allow_upgrade, wire.as_slice()),
+                                (wanted, routed, allow_upgrade, wire.as_slice()));
+                        }
+                    }
+                }
+            }
+        }
+        combinations *= lines.len();
+    }
+    // Every kind of outcome occurs, so the comparison above is not vacuous.
+    assert!(rejected > 0 && unsupported > 0 && upgraded > 0 && chunked > 0);
+}
+
+#[test]
+fn framing_rules_follow_exact_field_names_in_any_letter_case() {
+    let framing: &[&[u8]] = &[b"host", b"HOST", b"hOsT", b"content-length", b"CONTENT-LENGTH", b"cOnTeNt-lEnGtH",
+        b"transfer-encoding", b"TRANSFER-ENCODING", b"tRaNsFeR-eNcOdInG", b"upgrade", b"UPGRADE", b"uPgRaDe",
+        b"trailer", b"TRAILER", b"tRaIlEr", b"expect", b"EXPECT", b"eXpEcT"];
+    let ordinary: &[&[u8]] = &[b"hos", b"hostt", b"x-host", b"content_length", b"content-lengt", b"content-length2",
+        b"x-content-length", b"transfer_encoding", b"transfer-encodin", b"transfer-encodings", b"upgrad",
+        b"upgrades", b"traile", b"trailers", b"expec", b"expect1", b"expect-ct"];
+    // After `Host: a`, every framing rule of a routed head refuses the value `-`, and an ordinary field keeps it.
+    for (names, refused) in [(framing, true), (ordinary, false)] {
+        for &name in names {
+            let mut wire = b"GET / HTTP/1.1\r\nHost: a\r\n".to_vec();
+            wire.extend_from_slice(name);
+            wire.extend_from_slice(b": -\r\n\r\n");
+            match parse_head(&wire, true, true).0 {
+                Progress::Reject(false) => assert!(refused),
+                Progress::Complete(_, request) => {
+                    assert!(!refused);
+                    assert_eq!(request.headers[1].0.as_slice(), name);
+                    assert_eq!(request.headers[1].1.as_slice(), b"-");
+                }
+                _ => panic!("the head is rejected or complete"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_field_ends_the_head_at_its_line_and_an_unsupported_coding_at_the_empty_line() {
+    let refused: &[&[u8]] = &[b"Expect: 100-continue", b"Trailer: X-Sum", b"Host: b",
+        b"Content-Length: 1\r\nContent-Length: 1", b"Content-Length: 1\r\nTransfer-Encoding: chunked",
+        b"Transfer-Encoding: gzip, chunked\r\nContent-Length: 1",
+        b"Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", b"Upgrade: websocket\r\nUpgrade: websocket"];
+    for &lines in refused {
+        let mut wire = b"POST / HTTP/1.1\r\nHost: a\r\n".to_vec();
+        wire.extend_from_slice(lines);
+        assert!(matches!(parse_head(&wire, true, true).0, Progress::More));
+        wire.extend_from_slice(b"\r\n");
+        assert!(matches!(parse_head(&wire, true, true).0, Progress::Reject(false)));
+    }
+    let unsupported = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n";
+    assert!(matches!(parse_head(unsupported, true, true).0, Progress::More));
+    let mut wire = unsupported.to_vec();
+    wire.extend_from_slice(b"\r\n");
+    assert!(matches!(parse_head(&wire, true, true).0, Progress::Unsupported(false)));
+}
+
+#[test]
+fn admitted_fields_keep_their_order_spelling_and_inner_whitespace() {
+    let (progress, head) = parse_head(
+        b"POST / HTTP/1.1\r\nhOsT:\ta \r\nX-One: 1  2\t\r\ncOnTeNt-LeNgTh: 0003\r\nx-two:\r\nTransfer:chunked\r\n\r\n",
+        true, false);
+    let Progress::Complete(_, request) = progress else { panic!("expected a request") };
+    let fields: &[(&[u8], &[u8])] = &[(b"hOsT", b"a"), (b"X-One", b"1  2"), (b"cOnTeNt-LeNgTh", b"0003"),
+        (b"x-two", b""), (b"Transfer", b"chunked")];
+    assert_eq!(request.headers.len(), fields.len());
+    for index in 0..fields.len() {
+        assert_eq!(request.headers[index].0.as_slice(), fields[index].0);
+        assert_eq!(request.headers[index].1.as_slice(), fields[index].1);
+    }
+    assert!(!head.chunked());
+    assert_eq!(head.length(), 3);
+}
+
+#[test]
+fn a_decided_head_refuses_further_bytes() {
+    let refused: &[&[u8]] = &[b"GET / HTTP/1.0\n", b"GET / HTTP/1.0\rX", b"GET /\r\n",
+        b"POST / HTTP/1.1\r\nHost:a\r\nContent-Length:1\r\nContent-Length:2\r\n",
+        b"GET / HTTP/1.1\r\n\r\n"];
+    for &wire in refused {
+        let (decision, mut head) = parse_head(wire, true, false);
+        assert!(matches!(decision, Progress::Reject(false)), "{:?}", wire);
+        for &byte in b"\r\n\r\nGET / HTTP/1.0\r\n\r\n" {
+            assert!(matches!(head.push(byte), Progress::Reject(_)), "{:?}", wire);
+        }
+    }
+    let (decision, mut head) = parse_head(b"HEAD / HTTP/1.0\r\n", false, false);
+    assert!(matches!(decision, Progress::Reject(true)));
+    assert!(matches!(head.push(b'\r'), Progress::Reject(_)));
+
+    let (decision, mut head) = parse_head(b"GET / HTTP/1.0\r\n\r\n", true, false);
+    assert!(matches!(decision, Progress::Complete(_, _)));
+    assert!(matches!(head.push(b'G'), Progress::Reject(_)));
+
+    let unsupported = b"POST / HTTP/1.1\r\nHost:a\r\nTransfer-Encoding:gzip, chunked\r\n\r\n";
+    let (decision, mut head) = parse_head(unsupported, true, false);
+    assert!(matches!(decision, Progress::Unsupported(false)));
+    assert!(matches!(head.push(b'G'), Progress::Reject(_)));
+}
+
+#[test]
+fn line_errors_preserve_a_recognized_head_method() {
+    let router = crate::RouterBuilder::new(&[]).build().unwrap();
+    let unrecognized: &[&[u8]] = &[b"HEAD / HTTP/1.1\n", b"\r\nHEAD / HTTP/1.0\r\n\r\n"];
+    for &wire in unrecognized {
+        assert!(matches!(parse_head(wire, true, false).0, Progress::Reject(false)));
+        assert_eq!(crate::testing::exchange(&router, wire).unwrap().as_slice(),
+            b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n");
+    }
+
+    let mut fields = b"HEAD / HTTP/1.0\r\n".to_vec();
+    for _ in 0..=head_lines::HEADER_LIMIT { fields.extend_from_slice(b"X:\r\n"); }
+    let mut overlong = b"HEAD / HTTP/1.0\r\nX:".to_vec();
+    overlong.resize(head_lines::HEAD_LIMIT + 1, b'a');
+    let malformed: &[&[u8]] = &[b"HEAD / HTTP/1.1\r\nHost:x\n", b"HEAD / HTTP/1.1\r\nHost:x\rX",
+        fields.as_slice(), overlong.as_slice()];
+    for &wire in malformed {
+        assert!(matches!(parse_head(wire, true, false).0, Progress::Reject(true)), "{:?}", wire);
+        assert_eq!(crate::testing::exchange(&router, wire).unwrap().as_slice(),
+            b"HTTP/1.0 400 Bad Request\r\nConnection: close\r\n\r\n");
+    }
+}
+
+/// The first decision about `input` as an unrouted head, and the index of the byte that it is made at.
+/// Reading it in pieces, with runs, decides the same at the same byte.
+#[cfg(test)]
+fn decide(input: &[u8]) -> (usize, Progress) {
+    let bytewise = decide_in_pieces(input, 0);
+    for piece in [1, 2, 3, 7, 1024, input.len() + 1] {
+        assert_eq!(outcome(&decide_in_pieces(input, piece)), outcome(&bytewise), "{:?} in pieces of {}", input, piece);
+    }
+    bytewise
+}
+
+/// Read `input` byte by byte, or in pieces of `piece` bytes with a run before each byte if `piece` is not zero.
+#[cfg(test)]
+fn decide_in_pieces(input: &[u8], piece: usize) -> (usize, Progress) {
+    let mut head = Head::new(false);
+    let mut at = 0;
+    while at < input.len() {
+        if piece != 0 {
+            let end = input.len().min((at / piece + 1) * piece);
+            at += head.run(&input[at..end]);
+            if at == end { continue; }
+        }
+        match head.push(input[at]) {
+            Progress::More => at += 1,
+            decision => return (at, decision),
+        }
+    }
+    (at, Progress::More)
+}
+
+/// Where a head was decided, which decision it was, and the request of a complete head.
+#[cfg(test)]
+fn outcome(decided: &(usize, Progress)) -> (usize, usize, Option<(Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>)>) {
+    let (kind, request) = match &decided.1 {
+        Progress::More => (0, None),
+        Progress::Complete(version, request) => (if matches!(version, Version::V11) { 1 } else { 2 },
+            Some((request.target().to_vec(), request.headers.clone()))),
+        Progress::Reject(head) => (if *head { 3 } else { 4 }, None),
+        _ => (5, None),
+    };
+    (decided.0, kind, request)
+}
+
+/// The line rules stated over whole lines, for a head of `tokens` after `prefix`: a line is some tokens `x`,
+/// then a carriage return, then a line feed. The result is the token that decides the head, with the number
+/// of `x` in each field line when the head ends there and `None` when the head is rejected there. It is `None`
+/// when the tokens decide nothing.
+#[cfg(test)]
+fn line_ruling(prefix: &[u8], tokens: &[u8]) -> Option<(usize, Option<Vec<usize>>)> {
+    let mut fields = Vec::new();
+    let mut first = 0;
+    let mut request_line = !prefix.ends_with(b"\r\n");
+    loop {
+        let content = tokens[first..].iter().take_while(|&&token| token == b'x').count();
+        let ending = first + content;
+        if ending == tokens.len() { return None; }
+        if tokens[ending] == b'\n' { return Some((ending, None)); }
+        if ending + 1 == tokens.len() { return None; }
+        if tokens[ending + 1] != b'\n' { return Some((ending + 1, None)); }
+        if request_line {
+            if prefix.is_empty() || content != 0 { return Some((ending + 1, None)); }
+            request_line = false;
+        } else if content == 0 {
+            return Some((ending + 1, Some(fields)));
+        } else {
+            fields.push(content);
+        }
+        first = ending + 2;
+    }
+}
+
+#[test]
+fn every_short_run_of_line_bytes_follows_the_line_rules() {
+    let alphabet = [b'x', b'\r', b'\n'];
+    let (mut two_fields, mut rejected, mut open) = (0, 0, 0);
+    let prefixes: &[&[u8]] = &[b"", b"GET / HTTP/1.0", b"GET / HTTP/1.0\r\n"];
+    for &prefix in prefixes {
+        for length in 0..10 {
+            let mut tokens = vec![b'x'; length];
+            for mut code in 0..3usize.pow(length as u32) {
+                for token in tokens.iter_mut() {
+                    *token = alphabet[code % 3];
+                    code /= 3;
+                }
+                let mut wire = prefix.to_vec();
+                let mut starts = Vec::new();
+                for &token in &tokens {
+                    starts.push(wire.len());
+                    if token == b'x' { wire.extend_from_slice(b"x:"); } else { wire.push(token); }
+                }
+                let (at, decision) = decide(&wire);
+                match (line_ruling(prefix, &tokens), decision) {
+                    (None, Progress::More) => open += 1,
+                    (Some((token, None)), Progress::Reject(false)) => {
+                        assert_eq!(at, starts[token], "{:?}", wire);
+                        rejected += 1;
+                    }
+                    (Some((token, Some(fields))), Progress::Complete(Version::V10, request)) => {
+                        assert_eq!(at, starts[token], "{:?}", wire);
+                        assert_eq!(request.headers.len(), fields.len());
+                        for (header, &content) in request.headers.iter().zip(&fields) {
+                            assert_eq!(header.0.as_slice(), b"x");
+                            assert_eq!(header.1, b"x:".repeat(content - 1));
+                        }
+                        if fields.len() == 2 { two_fields += 1; }
+                    }
+                    _ => panic!("unexpected decision for {:?}", wire),
+                }
+            }
+        }
+    }
+    assert!(two_fields > 0 && rejected > 0 && open > 0);
+}
+
+#[test]
+fn head_limits_count_every_byte() {
+    for (start, limit) in [(b"GET /".as_slice(), LINE_LIMIT), (b"GET / HTTP/1.0\r\nX:".as_slice(), head_lines::HEAD_LIMIT)] {
+        let mut wire = start.to_vec();
+        wire.resize(limit + 1, b'a');
+        let (at, decision) = decide(&wire);
+        assert_eq!(at, limit);
+        assert!(matches!(decision, Progress::Reject(false)));
+    }
+
+    for extra in 0..2 {
+        let mut wire = b"GET / HTTP/1.0\r\nX:".to_vec();
+        wire.resize(head_lines::HEAD_LIMIT - 4 + extra, b'a');
+        wire.extend_from_slice(b"\r\n\r\n");
+        let (at, decision) = decide(&wire);
+        if extra == 0 {
+            assert_eq!(at, head_lines::HEAD_LIMIT - 1);
+            let Progress::Complete(_, request) = decision else { panic!("expected the largest head") };
+            assert_eq!(request.headers[0].1.len(), head_lines::HEAD_LIMIT - 4 - b"GET / HTTP/1.0\r\nX:".len());
+        } else {
+            assert_eq!(at, head_lines::HEAD_LIMIT);
+            assert!(matches!(decision, Progress::Reject(false)));
+        }
+
+        let mut wire = b"GET /".to_vec();
+        wire.resize(LINE_LIMIT - b" HTTP/1.0\r\n".len() + extra, b'a');
+        wire.extend_from_slice(b" HTTP/1.0\r\n\r\n");
+        let (at, decision) = decide(&wire);
+        if extra == 0 {
+            assert_eq!(at, LINE_LIMIT + 1);
+            assert!(matches!(decision, Progress::Complete(Version::V10, _)));
+        } else {
+            assert_eq!(at, LINE_LIMIT);
+            assert!(matches!(decision, Progress::Reject(false)));
+        }
+
+        let mut wire = b"GET / HTTP/1.0\r\n".to_vec();
+        for _ in 0..head_lines::HEADER_LIMIT + extra { wire.extend_from_slice(b"X:\r\n"); }
+        let fields_end = wire.len();
+        wire.extend_from_slice(b"\r\n");
+        let (at, decision) = decide(&wire);
+        if extra == 0 {
+            assert_eq!(at, fields_end + 1);
+            let Progress::Complete(_, request) = decision else { panic!("expected the most fields") };
+            assert_eq!(request.headers.len(), head_lines::HEADER_LIMIT);
+        } else {
+            assert_eq!(at, fields_end - 1);
+            assert!(matches!(decision, Progress::Reject(false)));
+        }
+    }
+}
+
+#[test]
+fn every_non_delimiter_byte_is_checked_in_a_target_and_a_field_value() {
+    for byte in 0..=u8::MAX {
+        if byte == b'\r' || byte == b'\n' { continue; }
+        // A single '%' cannot form an escape. A '?' starts the query.
+        let allowed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!$&'()*+,-./:;=?@_~".contains(&byte);
+        let mut wire = b"GET /".to_vec();
+        wire.push(byte);
+        wire.extend_from_slice(b" HTTP/1.0\r\n\r\n");
+        match decide(&wire) {
+            (at, Progress::Complete(Version::V10, request)) if allowed => {
+                assert_eq!(at, wire.len() - 1);
+                assert_eq!(request.target(), &[b'/', byte]);
+            }
+            (at, Progress::Reject(false)) if !allowed => assert_eq!(at, wire.len() - 3),
+            _ => panic!("unexpected target decision for {:?}", wire),
+        }
+
+        // A lone space or tab is trimmed. Between visible characters it must survive.
+        let allowed = byte == b'\t' || (byte >= b' ' && byte <= b'~');
+        let alone = [byte];
+        let inside = [b'l', byte, b'r'];
+        for value in [alone.as_slice(), inside.as_slice()] {
+            let mut wire = b"GET / HTTP/1.0\r\nX:".to_vec();
+            wire.extend_from_slice(value);
+            wire.extend_from_slice(b"\r\n\r\n");
+            match decide(&wire) {
+                (at, Progress::Complete(Version::V10, request)) if allowed => {
+                    assert_eq!(at, wire.len() - 1);
+                    assert_eq!(request.headers.len(), 1);
+                    let trimmed: &[u8] = if value.len() == 1 && (byte == b' ' || byte == b'\t') { b"" } else { value };
+                    assert_eq!(request.headers[0].1.as_slice(), trimmed);
+                }
+                (at, Progress::Reject(false)) if !allowed => assert_eq!(at, wire.len() - 3),
+                _ => panic!("unexpected field decision for {:?}", wire),
+            }
+        }
+    }
 }
 
 #[test]
@@ -1693,13 +2187,13 @@ fn head_accepts_bounded_length_declarations() {
     let prefix = b"GET / HTTP/1.0\r\nContent-Length:";
     let suffix = b"65536\r\n\r\n";
     let mut head = prefix.to_vec();
-    head.resize(HEAD_LIMIT - suffix.len(), b'0');
+    head.resize(head_lines::HEAD_LIMIT - suffix.len(), b'0');
     head.extend_from_slice(suffix);
     assert!(matches!(parse(&head), Progress::Complete(Version::V10, _)));
 
     let mut oversized = prefix.to_vec();
     oversized.extend_from_slice(b"65536");
-    oversized.resize(HEAD_LIMIT - 4, b'9');
+    oversized.resize(head_lines::HEAD_LIMIT - 4, b'9');
     oversized.extend_from_slice(b"\r\n\r\n");
     assert!(matches!(parse(&oversized), Progress::TooLarge(false)));
     assert!(matches!(parse(b"GET / HTTP/1.0\r\nContent-Length:65537\r\n\r\n"),
@@ -1711,7 +2205,7 @@ fn head_accepts_bounded_length_declarations() {
 #[test]
 fn field_value_bytes() {
     for byte in 0u8..=255 {
-        let mut fields = Fields::default();
+        let mut fields = Fields::new();
         let line = [b'X', b':', b'a', byte, b'z'];
         assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10, false), byte == 9 || (byte >= 32 && byte < 127));
     }
@@ -2023,6 +2517,55 @@ fn json_string_response_limits_and_head() {
     assert!(matches!(Response::json_string(Status::Ok, &value), Err(JsonError::TooLarge)));
     assert!(matches!(Response::json_string(Status::Ok, b"\xff"), Err(JsonError::Invalid)));
     assert!(matches!(Response::json_string(Status::NoContent, b"\xff"), Err(JsonError::NoContent)));
+}
+
+#[test]
+fn explicit_json_request_limits_preserve_media_grammar_and_default() {
+    let limits = JsonLimits::new(131072).unwrap();
+    let mut request = Request::from_line(b"POST", b"/");
+    request.body = b"{\"text\":\"".to_vec();
+    request.body.resize(limits.max_bytes() - 2, b'x');
+    request.body.extend_from_slice(b"\"}");
+    assert!(matches!(request.json_with_limits(limits), Err(JsonError::MediaType)));
+    request.headers.push((b"Content-Type".to_vec(), b"application/json; charset=utf-8".to_vec()));
+    assert!(matches!(request.json(), Err(JsonError::TooLarge)));
+    assert!(request.json_tree().is_err());
+    assert!(matches!(request.json_object(), Err(JsonRecordError::Document)));
+    let value = request.json_with_limits(limits).unwrap().field("text").unwrap().unwrap().decode_string().unwrap();
+    assert_eq!(value.len(), limits.max_bytes() - 11);
+    assert_eq!(request.json_object_with_limits(limits).unwrap().string("text").unwrap(), value);
+    let tree = request.json_tree_with_limits(limits).unwrap();
+    assert_eq!(tree.root().field("text").unwrap().string().unwrap(), value);
+    assert!(matches!(request.json_with_limits(JsonLimits::new(limits.max_bytes() - 1).unwrap()), Err(JsonError::TooLarge)));
+    request.headers.push((b"content-type".to_vec(), b"application/json".to_vec()));
+    assert!(matches!(request.json_with_limits(limits), Err(JsonError::MediaType)));
+    assert!(matches!(request.json_object_with_limits(limits), Err(JsonRecordError::Document)));
+    assert!(request.json_tree_with_limits(limits).is_err());
+    request.headers.pop();
+    request.body = b"\"\\ud800\"".to_vec();
+    assert!(matches!(request.json_with_limits(limits), Err(JsonError::Invalid)));
+    assert!(request.json_tree_with_limits(limits).is_err());
+}
+
+#[test]
+fn explicit_json_responses_preserve_body_status_and_head() {
+    let limits = JsonLimits::new(131072).unwrap();
+    let mut value = vec![b'x'; limits.max_bytes() - 8];
+    value.push(0);
+    let mut response = Response::json_string_with_limits(Status::Ok, &value, limits).unwrap();
+    assert_eq!(response.body.len(), limits.max_bytes());
+    assert!(response.body.ends_with(b"\\u0000\""));
+    assert!(response.content_type(b"text/plain").is_err());
+    assert_eq!(handler_response(Version::V11, &response, b"HEAD", false).unwrap().as_slice(),
+        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n");
+    assert!(matches!(Response::json(Status::Ok, response.body.clone()), Err(JsonError::TooLarge)));
+    assert!(response.within_limit(limits.max_bytes() - 1).is_err());
+    value.push(b'x');
+    assert!(matches!(Response::json_string_with_limits(Status::Ok, &value, limits), Err(JsonError::TooLarge)));
+    assert!(matches!(Response::json_with_limits(Status::Ok, b"\"\\ud800\"".to_vec(), limits), Err(JsonError::Invalid)));
+    assert!(matches!(Response::json_with_limits(Status::NoContent, b"\xff".to_vec(), limits), Err(JsonError::NoContent)));
+    assert!(matches!(Response::json_string_with_limits(Status::ResetContent, b"\xff", limits), Err(JsonError::NoContent)));
+    assert!(matches!(Response::json_string_with_limits(Status::NotModified, b"\xff", limits), Err(JsonError::NoContent)));
 }
 
 #[test]

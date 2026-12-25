@@ -4,6 +4,12 @@ on:
   pull_request:
     paths:
       - 'packages/fang-https-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - 'packages/fang-tls-openssl/ci/**'
       - '.github/workflows/fang-https-openssl.yml'
       - 'src/**'
@@ -15,6 +21,12 @@ on:
     branches: [master]
     paths:
       - 'packages/fang-https-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - 'packages/fang-tls-openssl/ci/**'
       - '.github/workflows/fang-https-openssl.yml'
       - 'src/**'
@@ -33,7 +45,11 @@ concurrency:
 
 jobs:
   https:
-    name: Optional HTTPS server and independent client
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+    name: Optional HTTPS server and independent client (${{ matrix.provider }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -56,7 +72,7 @@ jobs:
       - name: Reuse checked standard library proofs
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Install reviewed OpenSSL pin
+      - name: Install pinned independent peer and system-mode reference
         run: bash packages/fang-tls-openssl/ci/install-openssl.sh
       - name: Verify the independent conditional HTTPS build
         working-directory: packages/fang-https-openssl
@@ -64,10 +80,10 @@ jobs:
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:https_fixture
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false //:https_fixture
           test -s bazel-bin/https_fixture.verdict.axioms
           cat bazel-bin/https_fixture.verdict.axioms
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false --test_output=errors //:https_unit_test
       - name: Check real loopback TLS and HTTP behavior using independent TLS client
         working-directory: packages/fang-https-openssl
         run: timeout 120 python3 tests/https_integration.py ./bazel-bin/https_fixture

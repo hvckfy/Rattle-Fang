@@ -6,7 +6,18 @@ on:
       - 'packages/fang-jose/**'
       - 'packages/fang-crypto/**'
       - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-jose.yml'
       - '.bazelversion'
   push:
@@ -15,7 +26,18 @@ on:
       - 'packages/fang-jose/**'
       - 'packages/fang-crypto/**'
       - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-jose.yml'
       - '.bazelversion'
   workflow_dispatch:
@@ -29,6 +51,10 @@ concurrency:
 
 jobs:
   jose:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -55,24 +81,43 @@ jobs:
       - name: Reuse checked standard library proofs
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Install existing reviewed OpenSSL adapter dependency
+      - name: Install pinned independent peer and system-mode reference
         run: bash packages/fang-tls-openssl/ci/install-openssl.sh
-      - name: Check production admission/time helpers, RFC vector and bounded profile fixtures
+      - name: Validate finite exact-graph checker controls
         working-directory: packages/fang-jose
+        run: python3 -I -m unittest discover -s ci -p 'test_check_verdict.py'
+      - name: Check exact native conditional verdict, provider graph and tests
+        working-directory: packages/fang-jose
+        env:
+          MODE: ${{ matrix.provider }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
         run: |
-          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --test_output=all //:jose_test
-      - name: Build and verify independent version-pinned consumer conditional verdict
+          set -euo pipefail
+          bash ci/check-provider.sh "$MODE" jose_test_harness
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=$MODE" \
+            --sandbox_default_allow_network=false --strip=never --nocache_test_results --test_output=all //:jose_test
+      - name: Targeted dual-owner semantic proof mutations and restored positive
+        if: matrix.provider == 'isolated'
+        run: python3 -I packages/fang-jose/tests/check_policy_proofs.py
+      - name: Check exact independent Fang consumer conditional verdict and provider graph
         working-directory: packages/fang-jose/consumer
+        env:
+          MODE: ${{ matrix.provider }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
         run: |
-          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false //:consumer
-          test -s bazel-bin/consumer.verdict.axioms
-          cat bazel-bin/consumer.verdict.axioms
-          awk '/^axiom / { sub(/,$/, "", $2); print $2 }' bazel-bin/consumer.verdict.axioms | LC_ALL=C sort > "$RUNNER_TEMP/actual-jose-axioms.txt"
-          diff -u ../expected-axioms.txt "$RUNNER_TEMP/actual-jose-axioms.txt"
+          set -euo pipefail
+          bash ../ci/check-provider.sh "$MODE" consumer
+          cmp <(grep '^axiom ' "$RUNNER_TEMP/fang-jose-$MODE-jose_test_harness/verdict.axioms" | LC_ALL=C sort) \
+              <(grep '^axiom ' "$RUNNER_TEMP/fang-jose-$MODE-consumer/verdict.axioms" | LC_ALL=C sort)
+      - name: Retain exact conditional proof/provider/ELF evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-jose-${{ matrix.provider }}-${{ github.run_attempt }}-proof-evidence
+          path: |
+            ${{ runner.temp }}/fang-jose-${{ matrix.provider }}-jose_test_harness/
+            ${{ runner.temp }}/fang-jose-${{ matrix.provider }}-consumer/
+          if-no-files-found: error
+          retention-days: 30
       - name: Run independent stdlib interoperability and actual Fang application example
         working-directory: packages/fang-jose/consumer
-        run: python3 ../ci/interop.py bazel-bin/consumer
+        run: python3 -I ../ci/interop.py bazel-bin/consumer

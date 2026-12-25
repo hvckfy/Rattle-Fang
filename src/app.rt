@@ -1,6 +1,6 @@
 use crate::{AdaptiveConfig, ApplicationError, BodyLimits, BodyReader, ConcurrentConfig, ContextLayer, ContextMiddleware, Cors,
     ErrorHandlers, ErrorPolicy, ReferrerPolicy, Request, RequestError, RequestValues, Response, RouteGroup, Router, RouterBuilder,
-    Server, ServerConfig, TrustedProxies};
+    RequestLogEvent, Server, ServerConfig, TrustedProxies};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::AtomicBool;
@@ -111,6 +111,12 @@ impl App {
 
     /// Generate a router-local X-Request-ID response field after matched-route post-handlers.
     pub fn enable_request_id(&mut self) { self.builder.enable_request_id(); }
+
+    /// Opt in to the compiled router's inline dispatch log sink.
+    pub fn set_request_log_sink<F>(&mut self, sink: F)
+    where F: Fn(&RequestLogEvent<'_>) + Send + Sync + 'static {
+        self.builder.set_request_log_sink(sink);
+    }
 
     /// Replace the compiled router's CORS policy; see `RouterBuilder::enable_cors`.
     pub fn enable_cors(&mut self, policy: Cors) { self.builder.enable_cors(policy); }

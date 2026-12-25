@@ -1,0 +1,75 @@
+name: Trusted lint review
+
+on:
+  workflow_run:
+    workflows: [Public API inventory]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open PR number
+        required: true
+        type: string
+      base:
+        description: Exact current master commit
+        required: true
+        type: string
+      head:
+        description: Exact current PR head commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  reviewed-ratchet:
+    if: github.repository == 'hvckfy/Rattle-Fang' && github.ref == 'refs/heads/master' && (github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Associate exact PR and classify the inert diff
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I tools/rattle-lint/ci/trusted_lint.py plan --out "$RUNNER_TEMP/lint-trusted"
+      - name: Set up the pinned compiler only when this diff needs native lint
+        if: steps.plan.outputs.native == 'true'
+        uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build only the reviewed default-branch native tool
+        if: steps.plan.outputs.native == 'true'
+        working-directory: tools/rattle-lint
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:rattle_lint_cli
+          test ! -s bazel-bin/rattle_lint_cli.verdict.axioms
+      - name: Compare selected inert regular blobs and revalidate the live pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I tools/rattle-lint/ci/trusted_lint.py finish --out "$RUNNER_TEMP/lint-trusted" \
+            --binary "$GITHUB_WORKSPACE/tools/rattle-lint/bazel-bin/rattle_lint_cli"
+      - name: Retain exact scope, snapshots, rule deltas and manual reviews
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          path: ${{ runner.temp }}/lint-trusted
+          name: lint-trusted-${{ github.run_attempt }}
+          retention-days: 30
+          if-no-files-found: warn

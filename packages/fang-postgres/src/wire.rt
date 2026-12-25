@@ -4,6 +4,8 @@ use std::str;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_RESULT_BYTES: usize = 4 * MAX_FRAME_BYTES;
 pub const MAX_ROWS: usize = 1024;
+/// Maximum command tag bytes accepted by the opt-in PostgreSQL 17 command API.
+pub const MAX_COMMAND_TAG_BYTES: usize = 63;
 pub(crate) const MAX_COLUMNS: usize = 128;
 pub(crate) const MAX_PARAMETERS: usize = 128;
 pub(crate) const MAX_SQL_BYTES: usize = 64 * 1024;
@@ -231,15 +233,29 @@ pub(crate) fn parameter_status(body: &[u8]) -> Result<(), Error> {
     c.finish()
 }
 
-pub(crate) fn sql_state(body: &[u8]) -> Result<[u8; 5], Error> {
+// Keep only the SQLSTATE and whether this response terminates the session.
+// The mandatory severity, SQLSTATE and message must be present exactly once.
+pub(crate) fn error_response(body: &[u8]) -> Result<([u8; 5], bool), Error> {
     let mut c = Cursor::new(body);
+    let mut seen = [false; 256];
     let mut code = None;
+    let mut severity = None;
+    let mut localized = None;
+    let mut message = false;
     loop {
         let tag = c.byte()?;
         if tag == 0 { break; }
+        if seen[tag as usize] { return Err(Error::Protocol); }
+        seen[tag as usize] = true;
         let value = c.cstring()?;
-        if tag == b'C' {
-            if code.is_some() || value.len() != 5 { return Err(Error::Protocol); }
+        if tag == b'V' {
+            severity = Some(value);
+        } else if tag == b'S' {
+            localized = Some(value);
+        } else if tag == b'M' {
+            message = !value.is_empty() && str::from_utf8(value).is_ok();
+        } else if tag == b'C' {
+            if value.len() != 5 { return Err(Error::Protocol); }
             for b in value {
                 if !b.is_ascii_digit() && !b.is_ascii_uppercase() { return Err(Error::Protocol); }
             }
@@ -247,7 +263,9 @@ pub(crate) fn sql_state(body: &[u8]) -> Result<[u8; 5], Error> {
         }
     }
     c.finish()?;
-    code.ok_or(Error::Protocol)
+    let local = localized.ok_or(Error::Protocol)?;
+    let fatal = crate::protocol::fatal(local, severity, message)?;
+    Ok((code.ok_or(Error::Protocol)?, fatal))
 }
 
 pub(crate) fn notice(body: &[u8]) -> Result<(), Error> {
@@ -338,10 +356,20 @@ fn lengths_and_nulls() {
 
 #[test]
 fn error_fields_are_bounded_and_redacted() {
-    assert_eq!(sql_state(b"Msecret database error\0C23505\0\0"), Ok(*b"23505"));
-    assert_eq!(sql_state(b"C23505\0C12345\0\0"), Err(Error::Protocol));
-    assert_eq!(sql_state(b"C23\0\0"), Err(Error::Protocol));
-    assert_eq!(sql_state(b"C23505\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"Msecret database error\0SERROR\0C23505\0\0"), Ok((*b"23505", false)));
+    assert_eq!(error_response(b"SERROR\0VERROR\0C23505\0Mx\0\0"), Ok((*b"23505", false)));
+    assert_eq!(error_response(b"SFATAL\0VFATAL\0C57P01\0Mx\0\0"), Ok((*b"57P01", true)));
+    assert_eq!(error_response(b"SPANIC\0C57P02\0Mx\0\0"), Ok((*b"57P02", true)));
+    assert_eq!(error_response(b"SERROR\0C23505\0Mx\0C12345\0\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"SERROR\0C23\0Mx\0\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"SERROR\0C23505\0Mx\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"SERROR\0C23505\0M\xff\0\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"SERREUR\0VERROR\0C23505\0Mx\0\0"), Ok((*b"23505", false)));
+    assert_eq!(error_response(b"VERROR\0S\xe9\x94\x99\xe8\xaf\xaf\0C23505\0Mx\0\0"), Ok((*b"23505", false)));
+    assert_eq!(error_response(b"SGRAVE\0VFATAL\0C57P01\0Mx\0\0"), Ok((*b"57P01", true)));
+    assert_eq!(error_response(b"SPANIK\0VPANIC\0C57P02\0Mx\0\0"), Ok((*b"57P02", true)));
+    assert_eq!(error_response(b"SFATAL\0VPANIC\0C57P01\0Mx\0\0"), Err(Error::Protocol));
+    assert_eq!(error_response(b"SFEHLER\0C23505\0Mx\0\0"), Err(Error::Protocol));
     assert_eq!(authentication(&[0, 0, 0, 0]), Ok(()));
     assert_eq!(authentication(&[0, 0, 0, 10]), Err(Error::AuthenticationRequired));
 }
