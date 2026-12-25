@@ -59,14 +59,15 @@ impl<'a> StreamWriter<'a> {
     pub fn flush(&mut self) -> Result<(), RequestError> { self.budget().map(|_| ()) }
 
     /// Offer bytes to the socket until it has taken them all. The deadline is sampled before each write, so a
-    /// write that starts in time may end late. Taken by the socket is not delivered to the peer.
+    /// write that starts in time may end late. Taken by the socket is not delivered to the peer. After a short
+    /// write the rest starts at the reported count.
     fn bytes(&mut self, mut bytes: &[u8]) -> Result<(), RequestError> {
         while !bytes.is_empty() {
             let left = self.budget()?;
             if self.socket.set_write_timeout(Some(left)).is_err() { return self.fail(); }
             let report = self.socket.write(bytes).ok();
             let Some(count) = self.latch.took(bytes.len(), report) else { return Err(CLOSED) };
-            bytes = &bytes[count..];
+            bytes = frame::unsent(bytes, count);
         }
         Ok(())
     }

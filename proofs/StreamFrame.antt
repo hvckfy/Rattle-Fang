@@ -1,11 +1,11 @@
 -- What the checked stream helpers guarantee for every size, every text and every run of writes.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.fang.specs.StreamFrame use advance, coming, cost, digits, ending, event, event_size, flow, hex_digit, is_done,
-    label, latched, leading, lines, plain, spend
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.fang.specs.StreamFrame use Shrinks, advance, coming, cost, digits, ending, event, event_size, flow, hex_digit,
+    is_done, label, latched, leading, lines, plain, spend, unsent, weight
 from Rattle.fang.types use stream-frame-Ending as Ending, stream-frame-Latch as Latch, stream-frame-Part as Part
 from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use eqb, leb, ltb
-from native.List use drop, length, take
+from native.List use drop, length, take, take-append-drop
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use refl, ◌≡◌
@@ -244,6 +244,62 @@ pub pieces_are_the_event : (text : List ℕ) (pieces : List (List ℕ)) → Offe
     → joined pieces ≡ event text ++ 13 ∷ 10 ∷ []
 pieces_are_the_event text pieces offered = grind (pieces_join pieces Part.Label text offered, event_is_coming text)
 
+-- The loop of the writer: it takes a piece, then goes on from what the step names, until the part is done.
+-- `fuel` bounds the steps. The step is any three functions that keep the two promises of `piece`.
+abbrev pub yields : (first : Part → List ℕ → List ℕ) (next : Part → List ℕ → Part) (left : Part → List ℕ → List ℕ)
+    → (fuel : ℕ) → Part → List ℕ → List (List ℕ)
+yields first next left zero part rest = []
+yields first next left (suc fuel) part rest =
+    cond (is_done part) [] (first part rest ∷ yields first next left fuel (next part rest) (left part rest))
+
+no_weight_is_done : (part : Part) (rest : List ℕ) → weight part rest ≤ 0 → is_done part ≡ true
+no_weight_is_done Part.Label rest none = grind
+no_weight_is_done Part.Text rest none = grind
+no_weight_is_done Part.Break rest none = grind
+no_weight_is_done Part.Last rest none = grind
+no_weight_is_done Part.Tail rest none = grind
+no_weight_is_done Part.Done rest none = refl
+
+-- With fuel for the weight of the start, the loop ends at a done part, and its pieces are those that `Offers` asks for.
+pub loop_offers : (first : Part → List ℕ → List ℕ) (next : Part → List ℕ → Part) (left : Part → List ℕ → List ℕ)
+    → ((part : Part) (rest : List ℕ) → first part rest ++ coming (next part rest) (left part rest) ≡ coming part rest)
+    → ((part : Part) (rest : List ℕ) → Shrinks part rest (next part rest) (left part rest))
+    → (fuel : ℕ) (part : Part) (rest : List ℕ) → weight part rest ≤ fuel
+    → Offers part rest (yields first next left fuel part rest)
+loop_offers first next left keeps shrinks zero part rest within = no_weight_is_done part rest within
+loop_offers first next left keeps shrinks (suc fuel) Part.Done rest within = refl
+loop_offers first next left keeps shrinks (suc fuel) Part.Label rest within =
+    (next Part.Label rest, left Part.Label rest, keeps Part.Label rest,
+     loop_offers first next left keeps shrinks fuel (next Part.Label rest) (left Part.Label rest)
+        (grind (shrinks Part.Label rest, within)))
+loop_offers first next left keeps shrinks (suc fuel) Part.Text rest within =
+    (next Part.Text rest, left Part.Text rest, keeps Part.Text rest,
+     loop_offers first next left keeps shrinks fuel (next Part.Text rest) (left Part.Text rest)
+        (grind (shrinks Part.Text rest, within)))
+loop_offers first next left keeps shrinks (suc fuel) Part.Break rest within =
+    (next Part.Break rest, left Part.Break rest, keeps Part.Break rest,
+     loop_offers first next left keeps shrinks fuel (next Part.Break rest) (left Part.Break rest)
+        (grind (shrinks Part.Break rest, within)))
+loop_offers first next left keeps shrinks (suc fuel) Part.Last rest within =
+    (next Part.Last rest, left Part.Last rest, keeps Part.Last rest,
+     loop_offers first next left keeps shrinks fuel (next Part.Last rest) (left Part.Last rest)
+        (grind (shrinks Part.Last rest, within)))
+loop_offers first next left keeps shrinks (suc fuel) Part.Tail rest within =
+    (next Part.Tail rest, left Part.Tail rest, keeps Part.Tail rest,
+     loop_offers first next left keeps shrinks fuel (next Part.Tail rest) (left Part.Tail rest)
+        (grind (shrinks Part.Tail rest, within)))
+
+-- So the loop over any such step, from the label of a text, offers exactly the event and the end of the chunk.
+pub loop_offers_the_event : (first : Part → List ℕ → List ℕ) (next : Part → List ℕ → Part)
+    (left : Part → List ℕ → List ℕ)
+    → ((part : Part) (rest : List ℕ) → first part rest ++ coming (next part rest) (left part rest) ≡ coming part rest)
+    → ((part : Part) (rest : List ℕ) → Shrinks part rest (next part rest) (left part rest))
+    → (text : List ℕ)
+    → joined (yields first next left (3 * length text + 5) Part.Label text) ≡ event text ++ 13 ∷ 10 ∷ []
+loop_offers_the_event first next left keeps shrinks text =
+    pieces_are_the_event text (yields first next left (3 * length text + 5) Part.Label text)
+        (loop_offers first next left keeps shrinks (3 * length text + 5) Part.Label text grind)
+
 -- The latch.
 
 -- A latch after writes, each with what was offered and what the socket reported.
@@ -267,6 +323,13 @@ pub went_on_within : (latch : Latch) (offered : ℕ) (report : Option ℕ) (coun
     → advance latch offered report ≡ Some count → count ≤ offered
 went_on_within latch offered None count went = grind
 went_on_within latch offered (Some reported) count went = grind
+
+-- After a write that goes on, the bytes that the socket took and the bytes still to offer are the bytes that were
+-- offered: none is skipped and none is offered twice.
+pub taken_and_unsent : (latch : Latch) (bytes : List ℕ) (report : Option ℕ) (count : ℕ)
+    → advance latch (length bytes) report ≡ Some count → take count bytes ++ unsent count bytes ≡ bytes
+taken_and_unsent latch bytes None count went = grind
+taken_and_unsent latch bytes (Some reported) count went = grind (went, take-append-drop reported bytes)
 
 -- No report opens it again.
 pub shut_stays_shut : (writes : List (ℕ × Option ℕ)) → after latched writes ≡ latched

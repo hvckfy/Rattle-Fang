@@ -65,6 +65,8 @@ CASES = [
     ("took", " || count > offered", ""),
     ("took", "{ self.shut = true; return None; }\n        Some(count)", "{ return None; }\n        Some(count)"),
     ("took", "\n        Some(count)", "\n        Some(offered)"),
+    ("unsent", "bytes.split_at(count).1", "bytes.split_at(count).0"),
+    ("unsent", "return bytes.split_at(0).0;", "return bytes;"),
     ("ending", "if is_head { return Ending::HeadOnly; }", ""),
     ("ending", "produced && !self.shut", "!self.shut"),
     ("ending", "produced && !self.shut", "produced"),
@@ -92,6 +94,7 @@ NAMED = (
     ("write goes on after the stream was shut", ("took", "if self.shut { return None; }", "")),
     ("report of no bytes goes on", ("took", "count == 0 || ", "")),
     ("report of more bytes than were offered goes on", ("took", " || count > offered", "")),
+    ("bytes that the socket took are offered again", ("unsent", "bytes.split_at(count).1", "bytes.split_at(count).0")),
     ("last chunk for a HEAD request", ("ending", "if is_head { return Ending::HeadOnly; }", "")),
     ("last chunk after the producer failed", ("ending", "produced && !self.shut", "!self.shut")),
     ("last chunk after the stream was shut", ("ending", "produced && !self.shut", "produced")),
@@ -130,6 +133,17 @@ SHARED_CASES = [
     ("went_on_within",
         [("took", " || count > offered", "")],
         [("cond (latch.shut || eqb count 0 || ltb offered count)", "cond (latch.shut || eqb count 0)")]),
+    ("taken_and_unsent",
+        [("unsent", "bytes.split_at(count).1", "bytes.split_at(count).0")],
+        [("from native.List use drop, length\n", "from native.List use drop, length, take\n"),
+         ("cond (ltb (length bytes) count) [] (drop count bytes)", "cond (ltb (length bytes) count) [] (take count bytes)")]),
+    # No code here: a bound on the pieces that is one larger everywhere still decreases with every piece, so the
+    # contract of `piece` holds, but the steps that the lemma allows the loop are then one too few.
+    ("loop_offers_the_event",
+        [],
+        [("weight Part.Label rest = 3 * length rest + 5", "weight Part.Label rest = 3 * length rest + 6"),
+         ("weight Part.Text rest = 3 * length rest + 4", "weight Part.Text rest = 3 * length rest + 5"),
+         ("weight Part.Break rest = 3 * length rest + 6", "weight Part.Break rest = 3 * length rest + 7")]),
     ("head_gets_no_body",
         [("ending", "if is_head { return Ending::HeadOnly; }", "")],
         [("cond is_head Ending.HeadOnly (cond (produced && not latch.shut) Ending.Terminal Ending.Abandoned)",
@@ -143,7 +157,9 @@ SHARED_CASES = [
 EQUIVALENT = ("digit", "if low < 10", "if low <= 9")
 
 # A mistake in the writer's own code, which no contract covers: the helpers are right and the writer uses them wrongly.
-# It builds, the named wire test fails by a panic, and nothing outside the stream's own tests fails.
+# It builds, the named wire test fails by a panic, and nothing outside the stream's own tests fails but the tests
+# that the entry names, which must fail as well. The advance after a short write is not here: a blocking socket
+# reports one only when its timeout or a signal ends the write, so no wire test sees it. It is `unsent` above.
 SIZES = "fang::stream_tests::raw_units_carry_their_exact_size_line_up_to_the_limit"
 EVENTS = "fang::stream_tests::each_event_is_one_chunk_of_data_fields_with_its_exact_size"
 FITS = "fang::stream_tests::an_event_fits_exactly_or_offers_nothing"
@@ -152,21 +168,21 @@ ENDS = "fang::stream_tests::a_producer_error_after_a_whole_unit_leaves_the_body_
 HEAD = "fang::stream_tests::head_gets_the_head_of_a_stream_and_the_producer_does_not_run"
 WIRE_TESTS = (SIZES, EVENTS, FITS, LARGE, ENDS, HEAD)
 STREAM_TESTS = ("fang::stream_tests::", "fang::stream::")
+# A server test that reads one event from the socket, byte for byte.
+SERVER_EVENT = "fang::server::expanded_workers_keep_http_available_and_bound_stream_overload"
 RUNTIME = (
-    ("last chunk after a failed producer", ENDS,
+    ("last chunk after a failed producer", ENDS, (),
         "        Ending::Abandoned => None,\n", '        Ending::Abandoned => writer.bytes(b"0\\r\\n\\r\\n").ok(),\n'),
-    ("producer runs for a HEAD request", HEAD,
+    ("producer runs for a HEAD request", HEAD, (),
         "    let produced = if is_head { false } else {\n", "    let produced = if false { false } else {\n"),
-    ("size line of an event from the length of its text", EVENTS,
+    ("size line of an event from the length of its text", EVENTS, (SERVER_EVENT,),
         "        self.prefix(size)?;\n", "        self.prefix(data.len())?;\n"),
-    ("line feed between two lines not offered", EVENTS,
+    ("line feed between two lines not offered", EVENTS, (),
         "            self.bytes(piece)?;\n", "            if !matches!(part, Part::Break) { self.bytes(piece)?; }\n"),
-    ("size line without the limit", SIZES,
+    ("size line without the limit", SIZES, (),
         "frame::size_line(length, self.limit)", "frame::size_line(length, usize::MAX)"),
-    ("event sized without the limit", FITS,
-        "frame::event_size(data, self.limit)", "frame::event_size(data, usize::MAX)"),
-    ("a partial write taken for a whole one", LARGE,
-        "            bytes = &bytes[count..];\n", "            bytes = &bytes[count.max(bytes.len())..];\n"),
+    ("event that fits exactly refused", FITS, (),
+        "frame::event_size(data, self.limit)", "frame::event_size(data, self.limit - 1)"),
 )
 
 FAILED_TEST = re.compile(r"^FAILED\s+(fang::\S+): (.*)$", re.MULTILINE)
@@ -217,12 +233,14 @@ def test_counts(run, name):
     return tuple(map(int, counts[0]))
 
 
-def require_failed_test(run, name, test):
-    """The mistake builds, every test runs, `test` fails by a panic, and only tests of the stream fail."""
+def require_failed_test(run, name, test, others=()):
+    """The mistake builds, every test runs, `test` and each of `others` fail by a panic, and no further test
+    outside the stream's own fails."""
     passed, failed = test_counts(run, name)
     found = dict(FAILED_TEST.findall(run.stdout))
-    if (run.returncode != 3 or not passed or failed != len(found) or test not in found
-            or not found[test].startswith("panicked") or not all(other.startswith(STREAM_TESTS) for other in found)):
+    if (run.returncode != 3 or not passed or failed != len(found)
+            or not all(found.get(expected, "").startswith("panicked") for expected in (test, *others))
+            or not all(other.startswith(STREAM_TESTS) or other in others for other in found)):
         raise AssertionError(f"{name} must fail {test}: exit code {run.returncode}, {failed} failed, {sorted(found)}")
     return sorted(found)
 
@@ -411,10 +429,10 @@ def main():
                       flush=True)
                 restore()
 
-            for name, test, old, new in RUNTIME:
+            for name, test, others, old, new in RUNTIME:
                 print(f"tests: {name}", flush=True)
                 (work / WRITER).write_bytes(replace_one(originals[WRITER], old, new, WRITER).encode("utf-8"))
-                failing = require_failed_test(run_tests(work), name, test)
+                failing = require_failed_test(run_tests(work), name, test, others)
                 print(f"it builds, and the wire tests catch it: {name}: {', '.join(failing)}", flush=True)
                 restore()
 

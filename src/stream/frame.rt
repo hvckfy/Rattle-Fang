@@ -101,6 +101,15 @@ pub(super) fn piece(part: Part, rest: &[u8]) -> (&[u8], Part, &[u8])
     }
 }
 
+/// What is still to offer after the socket took `count` of the bytes. A count beyond the bytes leaves nothing.
+#[total]
+pub(super) fn unsent(bytes: &[u8], count: usize) -> &[u8]
+    ensures { result.now ≡ specs.stream_frame.unsent count bytes.now }
+{
+    if count > bytes.len() { return bytes.split_at(0).0; }
+    bytes.split_at(count).1
+}
+
 /// Whether a stream may still offer bytes. Nothing opens it again.
 #[derive(Drop)]
 pub(super) struct Latch {

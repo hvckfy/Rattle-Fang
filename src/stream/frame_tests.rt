@@ -1,4 +1,4 @@
-use super::frame::{event_size, piece, size_line, Ending, Latch, Part};
+use super::frame::{event_size, piece, size_line, unsent, Ending, Latch, Part};
 
 /// The size line as the writer offers it.
 fn shown(length: usize, limit: usize) -> Option<Vec<u8>> {
@@ -176,6 +176,27 @@ fn a_write_report_goes_on_only_within_what_was_offered() {
         assert_eq!(shut.took(offered, report), None);
         assert_eq!(shut.took(5, Some(5)), None);
         assert!(shut.is_shut());
+    }
+}
+
+#[test]
+fn after_a_short_write_the_rest_starts_at_the_count() {
+    let bytes = b"abcdef";
+    let cases: [(usize, &[u8]); 7] = [(0, b"abcdef"), (1, b"bcdef"), (2, b"cdef"), (5, b"f"), (6, b""), (7, b""),
+        (usize::MAX, b"")];
+    for (count, rest) in cases { assert_eq!(unsent(bytes, count), rest, "{count}"); }
+    assert_eq!(unsent(b"", 0), b"");
+    assert_eq!(unsent(b"", 1), b"");
+    // Short writes in a row: what the socket took and what is left are always the bytes, in order.
+    let unit: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+    for step in [1usize, 2, 7, 333, 999, 1000] {
+        let (mut left, mut taken, mut latch) = (&unit[..], Vec::new(), Latch::open());
+        while !left.is_empty() {
+            let count = latch.took(left.len(), Some(step.min(left.len()))).unwrap();
+            taken.extend_from_slice(&left[..count]);
+            left = unsent(left, count);
+        }
+        assert_eq!(taken, unit, "{step}");
     }
 }
 
