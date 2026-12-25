@@ -1040,9 +1040,9 @@ fn scripted<'a>(budget: &'a BodyBudget, reads: Vec<Step>, writes: Vec<Step>) -> 
 #[test]
 fn tls_write_retry_owns_direction_range_and_offset_until_positive_result() {
     let budget = BodyBudget::new(APPLICATION_BYTES);
-    let (_client, mut peer) = scripted(&budget, vec![], vec![Step::WantRead, Step::WantWrite, Step::Bytes(27)]);
     let wake = Wake::new().unwrap();
     let mailbox = Mailbox::new(&wake, 1);
+    let (_client, mut peer) = scripted(&budget, vec![], vec![Step::WantRead, Step::WantWrite, Step::Bytes(27)]);
     assert!(peer.io_turn(false, true, false, &mailbox, 1).is_ok());
     assert!(peer.io_turn(false, true, false, &mailbox, 2).is_ok());
     assert_eq!(peer.wire.seen_writes.len(), 1);
@@ -1108,6 +1108,8 @@ fn tls_read_half_close_keeps_bounded_followup_until_authenticated_end() {
     let mut reads = Vec::new();
     for _ in 0..17 { reads.push(Step::Bytes(1)); }
     reads.push(Step::Closed);
+    let wake = Wake::new().unwrap();
+    let mailbox = Mailbox::new(&wake, 1);
     let (_client, mut peer) = scripted(&budget, reads, vec![]);
     // Complete ordinary H2 initial settings without touching the foreign mock.
     assert_eq!(peer.session.output().unwrap().unwrap().len(), 27);
@@ -1117,8 +1119,6 @@ fn tls_read_half_close_keeps_bounded_followup_until_authenticated_end() {
     peer.session.wrote(9).unwrap();
     peer.session.receive(&[0,0,0,4,1,0,0,0,0], 0).unwrap();
     peer.wire.input = vec![0,0,8,6,0,0,0,0,0,1,2,3,4,5,6,7,8];
-    let wake = Wake::new().unwrap();
-    let mailbox = Mailbox::new(&wake, 1);
     // RDHUP is represented as read=true, end=false; do not treat as full HUP.
     assert!(peer.io_turn(true, false, false, &mailbox, 1).is_ok());
     assert_eq!(peer.wire.seen_reads.len(), TLS_STEPS);
@@ -1131,9 +1131,9 @@ fn tls_read_half_close_keeps_bounded_followup_until_authenticated_end() {
 #[test]
 fn tls_full_hup_or_error_never_calls_provider_or_rearms_retry() {
     let budget = BodyBudget::new(APPLICATION_BYTES);
-    let (_client, mut peer) = scripted(&budget, vec![], vec![]);
     let wake = Wake::new().unwrap();
     let mailbox = Mailbox::new(&wake, 1);
+    let (_client, mut peer) = scripted(&budget, vec![], vec![]);
     assert!(peer.io_turn(false, false, true, &mailbox, 1).is_err());
     assert!(peer.wire.seen_reads.is_empty() && peer.wire.seen_writes.is_empty());
     assert!(!peer.ended);
