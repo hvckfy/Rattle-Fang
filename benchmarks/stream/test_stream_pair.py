@@ -79,15 +79,22 @@ def metadata(identical=True):
                 identical_builds=identical, cpu_affinity=[0, 1, 2, 3], ticks_per_second=100)
 
 
-NO_SLOW = dict(available=False, reason="not in this test")
+def slow_rows(full=30, **server):
+    """Perfect runs of slow readers."""
+    slow, design = pair.SLOW, WORKLOADS["slow"]
+    pauses = design["response_bytes"] / slow["read_bytes"] * slow["pause_us"] * 1000 / 30_000_000
+    return [dict(arm=arm, watched=dict(looks=50, seen=50, full=full, most=min(full, 9)), error=None,
+                 measurement=record("slow", slow["requests"], slow["clients"], salt=arm, slower=pauses, read_bytes=8192, pause_ns=1_000_000, receive_buffer=65536),
+                 server=dict(exit_code=0, submitted_units=32 * 8192, peak_rss_kib=20480, before=dict(ticks=0, seconds=0),
+                             after=dict(ticks=32, seconds=1)) | server) for arm in pair.SLOW_ARMS]
 
 
-def run(directory, machine, identical=True):
+def run(directory, machine, identical=True, slow=slow_rows):
     report = dict(schema_version=pair.SCHEMA, status="incomplete", reason=None, metadata=metadata(identical),
                   settings=pair.settings(8, SEED), samples=[], comparison=None, tracing=None, slow_readers=None)
     with contextlib.redirect_stderr(io.StringIO()) as errors:
         code = pair.measure(report, directory, machine.renew, machine.sample,
-                            lambda binaries, output: dict(available=False, reason="strace is not installed"), machine.clock, lambda binaries, output: NO_SLOW)
+                            lambda binaries, output: dict(available=False, reason="strace is not installed"), machine.clock, lambda binaries, output: slow())
     return code, report, errors.getvalue()
 
 
@@ -313,8 +320,8 @@ class Report(SavedRun):
     def test_the_summary_states_what_it_is(self):
         text = (self.directory / "summary.md").read_text()
         for part in ("the same executable, byte for byte", "Unavailable: strace is not installed", "opening and ending", SEED, "512 units of 1,039 bytes",
-                     "Resolution", "1,024 requests in each sample", "256 requests in each sample", "short lines, 1 client\n", "line, 64 clients\n",
-                     "Unavailable: not in this test"):
+                     "Resolution", "1,024 requests in each sample", "320 requests in each sample", "short lines, 1 client\n", "line, 64 clients\n",
+                     "Slow readers, in a separate run", "| 30 of 50 | 9 |"):
             self.assertIn(part, text)
         # A sample of streams does not support P99.9, and one with a single client does not support P99.
         self.assertEqual((text.count("| P99.9 | "), text.count("| P99 | ")), (1, 3))
@@ -352,44 +359,66 @@ class Report(SavedRun):
             with self.assertRaisesRegex(ValueError, reason):
                 pair.recompute(damaged)
 
-    def test_slow_readers_are_checked_shown_and_never_compared(self):
-        slow, broken, calls = pair.SLOW, {}, []
+    def test_slow_readers_run_once_with_each_copy(self):
+        calls, done = [], {row["arm"]: row for row in slow_rows()}
 
         def sampler(binaries, arm, workload, log, plan, clients, tracer, reading, watch):
             calls.append((arm, workload, plan, clients, tracer, reading))
+            if arm == "head-2":
+                return dict(error="Failure: did not start", server={}, measurement=None)
             with watch(77) as watched:
-                watched.looks, watched.full, watched.most = 50, 30, 9
-            measured = record(workload, slow["requests"], clients, salt=arm, read_bytes=4096, pause_ns=1_000_000, receive_buffer=65536)
-            return dict(error=None, measurement=measured, server=dict(
-                exit_code=0, submitted_units=64 * 512, peak_rss_kib=20480, before=dict(ticks=0, seconds=0), after=dict(ticks=64, seconds=1)) | broken)
-
-        class Watcher(mock.Mock):
-            __enter__, __exit__ = lambda self: self, lambda self, *_: None
-        found = pair.slow_readers({}, Path(), sampler, lambda pid: Watcher())
-        self.assertTrue(found["available"], found)
-        self.assertEqual(calls[0], ("base-1", "long", dict(measurement=64), 16, (), ("-read-bytes=4096", "-pause=1000us", "-receive-buffer=65536")))
+                self.assertEqual(watched.tasks, Path("/proc/77/task"))
+                watched.found = done[arm]["watched"]
+            return {name: value for name, value in done[arm].items() if name not in ("arm", "watched")}
+        with mock.patch.object(pair.Watch, "look"):
+            rows = pair.slow_readers({}, Path(), sampler)
         self.assertEqual([call[0] for call in calls], ["base-1", "head-1", "head-2", "base-2"])
-        report = json.loads(json.dumps(dict(self.report, slow_readers=found)))
-        pair.recompute(report)
-        text = pair.summary(report)
-        self.assertIn("| 10,000 | 20.000 | 30 of 50 | 9 |", text)
-        self.assertNotIn("do not show backpressure", text)
-        for row in report["slow_readers"]["results"]:
-            row["watched"].update(full=0, most=0)
-        self.assertIn("do not show backpressure", pair.summary(report))
+        self.assertEqual(calls[0][1:], ("slow", dict(measurement=32), 16, (), ("-read-bytes=8192", "-pause=1000us", "-receive-buffer=65536")))
+        self.assertEqual((rows[0], rows[3]), (done["base-1"], done["base-2"]))
+        self.assertIsNone(rows[2]["watched"])
+        with self.assertRaisesRegex(ValueError, "did not start"):
+            pair.check_slow(rows)
+
+    def test_a_slow_stream_does_not_fit_into_a_send_buffer(self):
+        self.assertGreater(WORKLOADS["slow"]["response_bytes"], 2 * 4 * 1024 * 1024)
+        self.assertNotIn("slow", {cell["workload"] for cell in CELLS.values()})
+
+    def test_slow_readers_are_checked_and_shown(self):
+        report = json.loads(json.dumps(self.report))
+        self.assertIn("| 10,000 | 20.000 | 30 of 50 | 9 |", pair.summary(report))
+        none = pair.summary(report | dict(slow_readers=slow_rows(full=0)))
+        self.assertIn("do not show backpressure", none)
+        for row in report["slow_readers"][:1]:
+            row["watched"].update(seen=0, full=0, most=0)
+        blind = pair.summary(report)
+        self.assertIn("does not show where every server's threads wait", blind)
+        self.assertNotIn("do not show backpressure", blind + pair.summary(self.report))
+        pair.check_slow(report["slow_readers"])
+        look = lambda **values: lambda rows: rows[0]["watched"].update(values)
         for change, reason in (
-                (lambda rows: rows.pop(), "every copy"), (lambda rows: rows[1].update(arm="base-1"), "every copy"),
+                (lambda rows: rows.pop(), "every copy"), (lambda rows: rows.clear(), "every copy"), (lambda rows: rows[1].update(arm="base-1"), "every copy"),
                 (lambda rows: rows[2]["measurement"].update(received_units=1), "received_units"), (lambda rows: rows[2]["measurement"].update(pause_ns=0), "pause_ns"),
-                (lambda rows: rows[0]["server"].update(submitted_units=1), "submitted 1"), (lambda rows: rows[0]["watched"].update(looks=0), "impossible"),
-                (lambda rows: rows[0]["watched"].update(full=51), "impossible"), (lambda rows: rows[0]["watched"].update(most=17), "impossible"),
-                (lambda rows: rows[3].update(error="Failure: no DONE"), "no DONE")):
-            damaged = json.loads(json.dumps(dict(self.report, slow_readers=found)))
-            change(damaged["slow_readers"]["results"])
+                (lambda rows: rows[2]["measurement"].update(workload="long"), "workload"), (lambda rows: rows[2]["measurement"].update(errors=dict(timeout=1)), "timeout"),
+                (lambda rows: rows[2]["measurement"]["latency_ns"].__setitem__(0, 1_000_000), "faster than its pauses"),
+                (lambda rows: rows[2]["measurement"].update(latency_ns=rows[1]["measurement"]["latency_ns"], elapsed_ns=rows[1]["measurement"]["elapsed_ns"]), "copy of another"),
+                (lambda rows: rows[0]["server"].update(submitted_units=1), "submitted 1"), (lambda rows: rows[0]["server"].update(exit_code=1), "ended with 1"),
+                (lambda rows: rows[0]["server"].update(peak_rss_kib=0), "unknown"), (lambda rows: rows[0]["server"]["after"].update(ticks=0), "unknown"),
+                (lambda rows: rows[3].update(error="Failure: no DONE"), "no DONE"),
+                *((look(**values), "impossible") for values in (dict(looks=0), dict(full=51), dict(most=17), dict(seen=29), dict(seen=51), dict(full=True, most=1),
+                                                                dict(full=2.5), dict(most=1.5), dict(most=0), dict(full=0), dict(full=-1)))):
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                damaged = json.loads(json.dumps(self.report))
+                change(damaged["slow_readers"])
                 pair.recompute(damaged)
-        broken = dict(exit_code=1)
-        bad = pair.slow_readers({}, Path(), sampler, lambda pid: Watcher())
-        self.assertEqual((bad["available"], bad["reason"]), (False, "ValueError: the server ended with 1"))
+
+    def test_a_failure_with_slow_readers_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, report, errors = run(Path(folder), Machine(), slow=lambda: slow_rows(exit_code=1))
+            self.assertEqual((code, report["status"], report["comparison"], report["tracing"]), (1, "failed", None, None))
+            self.assertIn("slow readers: the server ended with 1", errors)
+            self.assertIn("slow readers: the server ended with 1", (Path(folder) / "summary.md").read_text())
+            with self.assertRaisesRegex(ValueError, "did not pass"):
+                pair.replay(Path(folder))
 
     def test_the_watch_sees_threads_that_wait_for_room(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -400,15 +429,17 @@ class Report(SavedRun):
             watch.tasks = Path(folder)
             with watch:
                 time.sleep(0.1)
-            self.assertGreater(watch.looks, 2)
-            self.assertEqual((watch.full, watch.most), (watch.looks, 2))
-            (Path(folder) / "0" / "wchan").write_text("0")
-            (Path(folder) / "1" / "wchan").write_text("0")
-            idle = pair.Watch(1)
-            idle.tasks = Path(folder)
-            with idle:
-                time.sleep(0.05)
-            self.assertEqual((idle.full, idle.most), (0, 0))
+            found = watch.found
+            self.assertGreater(found["looks"], 2)
+            self.assertEqual(found, dict(looks=found["looks"], seen=found["looks"], full=found["looks"], most=2))
+            for places, seen in ((("0", "futex_wait_queue"), True), (("0", ""), False)):
+                for number in range(4):
+                    (Path(folder) / str(number) / "wchan").write_text(places[number % 2])
+                idle = pair.Watch(1)
+                idle.tasks = Path(folder)
+                with idle:
+                    time.sleep(0.05)
+                self.assertEqual((idle.found["seen"], idle.found["full"], idle.found["most"]), (idle.found["looks"] if seen else 0, 0, 0))
 
     def test_a_missing_or_failing_tracer_is_unavailable_and_never_zero(self):
         with mock.patch.object(pair.shutil, "which", return_value=None):

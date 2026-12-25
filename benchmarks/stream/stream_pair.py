@@ -36,16 +36,18 @@ WORKLOADS = {
     "raw": dict(batch=1, units=UNITS, unit_bytes=70, response_bytes=66 + 512 * 70 + 5),
     "lines": dict(batch=1, units=UNITS, unit_bytes=59, response_bytes=99 + 512 * 59 + 5),
     "long": dict(batch=1, units=UNITS, unit_bytes=1039, response_bytes=99 + 512 * 1039 + 5),
+    "slow": dict(batch=1, units=8192, unit_bytes=1039, response_bytes=99 + 8192 * 1039 + 5),
     "plaintext": dict(batch=16, units=0, unit_bytes=0, response_bytes=0),
 }
 # What is compared: a workload with a number of clients that each send one request at a time, and the requests of the
-# warm-up and of the measurement. A single client gets fewer, because nothing runs beside it.
-LOADS = {1: dict(warm_up=16, requests=256), 16: dict(warm_up=64, requests=1024), 64: dict(warm_up=64, requests=1024)}
+# warm-up and of the measurement. A single client gets fewer, because nothing runs beside it, but enough for a P99.9 over
+# all samples of a build.
+LOADS = {1: dict(warm_up=16, requests=320), 16: dict(warm_up=64, requests=1024), 64: dict(warm_up=64, requests=1024)}
 CELLS = {f"{workload}-{clients}": dict(workload=workload, clients=clients, **load)
          for workload in ("raw", "lines", "long") for clients, load in LOADS.items()}
 CELLS["plaintext-16"] = dict(workload="plaintext", clients=16, warm_up=1024, requests=65536)
 TITLES = {"raw": "raw 64-byte chunks", "lines": "events of three short lines", "long": "events of one 1,024-byte line",
-          "plaintext": "plain keep-alive (control)"}
+          "slow": "8,192 events of one 1,024-byte line", "plaintext": "plain keep-alive (control)"}
 SERVER = dict(workers=64, queue=1024, requests_per_connection=100, configuration="default")
 PERCENTILES = {"p50_ms": 0.5, "p95_ms": 0.95, "p99_ms": 0.99, "p999_ms": 0.999}
 BEYOND = 10  # So many observations must lie beyond a percentile.
@@ -56,8 +58,11 @@ PACED = ("requests_per_second", *PERCENTILES)
 BUSY = 0.85  # Below this share of all CPUs, something other than the server's cost set the rate of clients that could fill them.
 PHASE_SECONDS = 120
 TRACE = dict(clients=4, requests={"raw": 64, "lines": 64, "long": 64, "plaintext": 1024})
-# Clients that read little at a time and pause, in a run of its own after all timed samples.
-SLOW = dict(workload="long", clients=16, requests=64, read_bytes=4096, pause_us=1000, receive_buffer=65536)
+# Clients that read little at a time and pause, in runs of their own after all timed samples. The response is twice as large
+# as the largest send buffer that Linux gives a socket by itself. With these pauses it takes a little over a second, and
+# the server's own limit for a whole response is five.
+SLOW = dict(workload="slow", clients=16, requests=32, read_bytes=8192, pause_us=1000, receive_buffer=65536)
+SLOW_ARMS = ("base-1", "head-1", "head-2", "base-2")
 FULL = "sk_stream_wait_memory"  # Where Linux lets a thread wait for room in the send buffer of its socket.
 VERDICT = ("//stream:stream_server", "RattleVerdict")
 HERE = Path(__file__).resolve().parent
@@ -330,16 +335,20 @@ class Watch:
     """Look every few milliseconds, from outside, where the threads of a server wait."""
 
     def __init__(self, pid):
-        self.tasks, self.looks, self.full, self.most, self.over = Path(f"/proc/{pid}/task"), 0, 0, 0, threading.Event()
+        self.tasks, self.over = Path(f"/proc/{pid}/task"), threading.Event()
+        # All looks, those that saw where any thread waits, those that saw one wait for room, and the most such threads.
+        self.found = dict(looks=0, seen=0, full=0, most=0)
         self.thread = threading.Thread(target=self.look)
 
     def look(self):
         while not self.over.wait(0.005):
-            found = 0
+            places = []
             for task in self.tasks.glob("*/wchan"):
                 with contextlib.suppress(OSError):  # A thread may end meanwhile.
-                    found += task.read_text().strip() == FULL
-            self.looks, self.full, self.most = self.looks + 1, self.full + (found > 0), max(self.most, found)
+                    places.append(task.read_text().strip())
+            full = places.count(FULL)
+            self.found = dict(looks=self.found["looks"] + 1, seen=self.found["seen"] + any(place not in ("", "0") for place in places),
+                              full=self.found["full"] + (full > 0), most=max(self.found["most"], full))
 
     def __enter__(self):
         self.thread.start()
@@ -350,50 +359,56 @@ class Watch:
         self.thread.join()
 
 
-def check_slow(row):
-    """Require an exact and complete run of slow readers."""
-    if row["error"]:
-        raise ValueError(row["error"])
-    check_client(row["measurement"], SLOW["workload"], SLOW["requests"], SLOW["clients"], *(SLOW[name] for name in ("read_bytes", "pause_us", "receive_buffer")))
-    check_end(row["server"], SLOW["requests"] * WORKLOADS[SLOW["workload"]]["units"])
-    watched = row["watched"]
-    if not whole(watched["looks"], 1) or not 0 <= watched["full"] <= watched["looks"] or not 0 <= watched["most"] <= SLOW["clients"]:
-        raise ValueError("the looks at the server's threads are impossible")
+def check_slow(rows):
+    """Require an exact and complete run of slow readers with every copy."""
+    if [row["arm"] for row in rows] != list(SLOW_ARMS):
+        raise ValueError("the slow readers are not those of every copy")
+    for row in rows:
+        if row["error"]:
+            raise ValueError(row["error"])
+        record, server, watched = row["measurement"], row["server"], row["watched"]
+        check_client(record, SLOW["workload"], SLOW["requests"], SLOW["clients"], SLOW["read_bytes"], SLOW["pause_us"], SLOW["receive_buffer"])
+        check_end(server, SLOW["requests"] * WORKLOADS[SLOW["workload"]]["units"])
+        if min(record["latency_ns"]) < WORKLOADS[SLOW["workload"]]["response_bytes"] // SLOW["read_bytes"] * 1000 * SLOW["pause_us"]:
+            raise ValueError("a slow reader was faster than its pauses")
+        if not whole(server["after"]["ticks"] - server["before"]["ticks"], 1) or not whole(server["peak_rss_kib"], 1):
+            raise ValueError("the server's processor time or memory is unknown")
+        looks, seen, full, most = (watched[name] for name in ("looks", "seen", "full", "most"))
+        if not (whole(looks, 1) and whole(seen, 0) and whole(full, 0) and whole(most, 0)
+                and full <= seen <= looks and most <= SLOW["clients"] and (full == 0) == (most == 0)):
+            raise ValueError(f"the looks at the server's threads are impossible: {watched}")
+    if len({tuple(row["measurement"]["latency_ns"]) for row in rows}) != len(rows):
+        raise ValueError("one run of slow readers is a copy of another")
 
 
 def slow_readers(binaries, output, sampler=sample, watcher=Watch):
-    """Let clients read slowly, once with each copy, or say why that is not possible. Nothing here is compared."""
-    reading = (f"-read-bytes={SLOW['read_bytes']}", f"-pause={SLOW['pause_us']}us", f"-receive-buffer={SLOW['receive_buffer']}")
-    rows = []
-    try:
-        for arm in ("base-1", "head-1", "head-2", "base-2"):
-            watches = []
-            row = sampler(binaries, arm, SLOW["workload"], output / f"slow-{arm}.stderr.log", dict(measurement=SLOW["requests"]), SLOW["clients"],
-                          (), reading, lambda pid: watches.append(watcher(pid)) or watches[-1])
-            watched = watches[0] if watches else None
-            row = dict(arm=arm, watched=dict(looks=getattr(watched, "looks", 0), full=getattr(watched, "full", 0), most=getattr(watched, "most", 0)), **row)
-            check_slow(row)
-            rows.append(row)
-        return dict(available=True, results=rows)
-    except (KeyError, OSError, TypeError, ValueError) as error:
-        return dict(available=False, reason=f"{type(error).__name__}: {error}")
+    """Let clients read slowly, once with each copy."""
+    reading, rows = (f"-read-bytes={SLOW['read_bytes']}", f"-pause={SLOW['pause_us']}us", f"-receive-buffer={SLOW['receive_buffer']}"), []
+    for arm in SLOW_ARMS:
+        watches = []
+        row = sampler(binaries, arm, SLOW["workload"], output / f"slow-{arm}.stderr.log", dict(measurement=SLOW["requests"]), SLOW["clients"],
+                      (), reading, lambda pid: watches.append(watcher(pid)) or watches[-1])
+        rows.append(dict(arm=arm, watched=watches[0].found if watches else None, **row))
+    return rows
 
 
-def slow_summary(found, ticks_per_second):
+def slow_summary(rows, ticks_per_second):
     lines = ["### Slow readers, in a separate run", ""]
-    if not found or not found["available"]:
-        return [*lines, f"Unavailable: {found['reason'] if found else 'not run'}.", ""]
+    if not rows:
+        return [*lines, "Not run.", ""]
     lines += [f"{SLOW['clients']} clients take {SLOW['requests']} streams of {TITLES[SLOW['workload']]}. Each reads at most {SLOW['read_bytes']:,} bytes at once, "
               f"pauses for {SLOW['pause_us'] / 1000:g} ms after it and asks for a receive buffer of {SLOW['receive_buffer']:,} bytes. Every byte is compared as "
               "above. These are single runs with a watcher beside them, so they show how the server waits and compare nothing.", "",
               "| Copy | Median response ms | Longest ms | Server CPU µs/request | Peak MiB | Looks with a thread waiting for room to send | Most such threads |",
               "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
-    for row in found["results"]:
+    for row in rows:
         latency, server, watched = sorted(row["measurement"]["latency_ns"]), row["server"], row["watched"]
         cpu = (server["after"]["ticks"] - server["before"]["ticks"]) / ticks_per_second / SLOW["requests"]
         lines.append(f"| {row['arm']} | {show(statistics.median(latency) / 1e6)} | {show(latency[-1] / 1e6)} | {show(1e6 * cpu)} "
                      f"| {show(server['peak_rss_kib'] / 1024)} | {watched['full']} of {watched['looks']} | {watched['most']} |")
-    if not any(row["watched"]["full"] for row in found["results"]):
+    if not all(row["watched"]["seen"] for row in rows):
+        lines += ["", "This machine does not show where every server's threads wait, so the last two columns say nothing."]
+    elif not any(row["watched"]["full"] for row in rows):
         lines += ["", "No thread was seen waiting for room to send, so these runs do not show backpressure."]
     return [*lines, ""]
 
@@ -561,6 +576,10 @@ def measure(report, output, fresh, sampler=sample, tracer=trace, clock=time.mono
     report["comparison"] = compare(report["samples"], design["repetitions"])
     report["status"] = "passed"
     report["slow_readers"] = slow(binaries, output)
+    try:
+        check_slow(report["slow_readers"])
+    except (KeyError, TypeError, ValueError) as error:
+        return fail(f"slow readers: {error if type(error) is ValueError else repr(error)}")
     report["tracing"] = tracer(binaries, output)
     publish(report, output)
     return 0
@@ -609,11 +628,7 @@ def recompute(report):
         if not all(agrees(row, traced_result(**{name: value for name, value in row.items() if name not in ("calls_per_request", "elapsed_factor")}))
                    for row in results):
             raise ValueError("the saved system calls do not follow from their two traces")
-    if report["slow_readers"]["available"]:
-        if [row["arm"] for row in report["slow_readers"]["results"]] != ["base-1", "head-1", "head-2", "base-2"]:
-            raise ValueError("the slow readers are not those of every copy")
-        for row in report["slow_readers"]["results"]:
-            check_slow(row)
+    check_slow(report["slow_readers"])
     return comparison
 
 

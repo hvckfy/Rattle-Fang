@@ -23,6 +23,9 @@ import (
 // Every stream has this many units. The server has its own constant.
 const units = 512
 
+// The stream for slow readers has more, so that it does not fit into a send buffer.
+const slowUnits = 8192
+
 const digits = "0123456789abcdef"
 
 // A workload is one request and the exact response to it. A response with units ends its connection. One without
@@ -30,7 +33,7 @@ const digits = "0123456789abcdef"
 type workload struct {
 	request, last []byte // The request, and the one that also ends the connection.
 	head          int    // The length of the response head.
-	unit          int    // The length of one framed unit, or zero.
+	unit, units   int    // The length of one framed unit, or zero, and how many of them a response has.
 	want, wantEnd []byte // The response to each of the two requests.
 }
 
@@ -44,7 +47,7 @@ func lookup(name string) (workload, bool) {
 	case "lines":
 		kind = "Content-Type: text/event-stream\r\n"
 		payload = "data: first line\ndata: second line\ndata: third line\n\n"
-	case "long":
+	case "long", "slow":
 		kind = "Content-Type: text/event-stream\r\n"
 		payload = "data: " + strings.Repeat(digits, 64) + "\n\n"
 	case "plaintext":
@@ -58,8 +61,11 @@ func lookup(name string) (workload, bool) {
 	head := "HTTP/1.1 200 OK\r\nConnection: close\r\n" + kind + "Transfer-Encoding: chunked\r\n\r\n"
 	unit := fmt.Sprintf("%x\r\n%s\r\n", len(payload), payload)
 	made.request = made.last
-	made.head, made.unit = len(head), len(unit)
-	made.wantEnd = []byte(head + strings.Repeat(unit, units) + "0\r\n\r\n")
+	made.head, made.unit, made.units = len(head), len(unit), units
+	if name == "slow" {
+		made.units = slowUnits
+	}
+	made.wantEnd = []byte(head + strings.Repeat(unit, made.units) + "0\r\n\r\n")
 	return made, true
 }
 
@@ -68,7 +74,7 @@ func (w workload) received(n int) int {
 	if w.unit == 0 || n < w.head {
 		return 0
 	}
-	return min((n-w.head)/w.unit, units)
+	return min((n-w.head)/w.unit, w.units)
 }
 
 var (
@@ -275,7 +281,7 @@ func measure(address, name string, clients, requests, batch int, timeout time.Du
 	}
 	perRequest := 0
 	if want.unit > 0 {
-		perRequest = units
+		perRequest = want.units
 	}
 	total := result{Workload: name, Clients: clients, RequestsPerConn: batch, UnitsPerRequest: perRequest, BytesPerUnit: want.unit,
 		BytesPerResponse: len(want.wantEnd), OfferedRequests: clients * requests, OfferedUnits: clients * requests * perRequest,

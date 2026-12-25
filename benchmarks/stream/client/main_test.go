@@ -83,7 +83,12 @@ func TestWorkloadsHaveTheDefinedBytes(t *testing.T) {
 		"raw":   "40\r\n" + long + "\r\n",
 		"lines": "35\r\ndata: first line\ndata: second line\ndata: third line\n\n\r\n",
 		"long":  "408\r\ndata: " + strings.Repeat(long, 16) + "\n\n\r\n",
+		"slow":  "408\r\ndata: " + strings.Repeat(long, 16) + "\n\n\r\n",
 	} {
+		count := 512
+		if name == "slow" {
+			count = 8192
+		}
 		got := string(wire(t, name))
 		head, body, _ := strings.Cut(got, "\r\n\r\n")
 		kind := "\r\nContent-Type: text/event-stream"
@@ -94,8 +99,8 @@ func TestWorkloadsHaveTheDefinedBytes(t *testing.T) {
 			t.Errorf("%s: head %q", name, head)
 		}
 		rest, ended := strings.CutSuffix(body, "0\r\n\r\n")
-		if !ended || strings.Count(rest, unit) != 512 || strings.ReplaceAll(rest, unit, "") != "" {
-			t.Errorf("%s: the body is not 512 units and the end", name)
+		if !ended || strings.Count(rest, unit) != count || strings.ReplaceAll(rest, unit, "") != "" {
+			t.Errorf("%s: the body is not %d units and the end", name, count)
 		}
 	}
 	if _, known := lookup("json"); known {
