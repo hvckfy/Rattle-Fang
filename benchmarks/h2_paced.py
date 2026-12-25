@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import statistics
 import struct
@@ -29,6 +30,8 @@ LANES = h.THREADS
 LIFETIME = h.SERVER_LIMITS["lifetime_streams"]
 # The percentiles of the comparison and P99.9, each with at least ten observations beyond it.
 PERCENTILES = {**h.PERCENTILES, 99.9: 10000}
+UNAVAILABLE = "unavailable"
+THROTTLE = ("nr_periods", "nr_throttled", "throttled_usec")
 
 
 @dataclass(frozen=True)
@@ -230,7 +233,50 @@ def counters(pid):
                 server_ns=time.clock_gettime_ns(clock_id), client_ns=time.process_time_ns(), wall_ns=time.monotonic_ns())
 
 
+def known(path):
+    """What a file of the kernel says, or that this host does not show it. Never a zero in its place."""
+    try:
+        return Path(path).read_text().strip() or UNAVAILABLE
+    except OSError:
+        return UNAVAILABLE
+
+
+def control_groups(process=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup")):
+    """The control groups that this process and its servers run in, the own one first and the root last."""
+    own = [line[3:].strip("/") for line in known(process).splitlines() if line.startswith("0::")]
+    if len(own) != 1 or ".." in own[0].split("/"):
+        return []
+    parts = own[0].split("/") if own[0] else []
+    return [root.joinpath(*parts[:length]) for length in range(len(parts), -1, -1)]
+
+
+def cpu_limits(groups):
+    """The quota with its period, and the CPUs that each group may use. The names of the groups stay out."""
+    return [{name: known(group / name) for name in ("cpu.max", "cpuset.cpus.effective")} for group in groups] or UNAVAILABLE
+
+
+def taken(cpus, groups, stat=Path("/proc/stat")):
+    """The ticks that the host has taken from each CPU so far, and how often and how long each control group has been throttled."""
+    lines = {line.split()[0]: line.split()[1:] for line in known(stat).splitlines() if line.strip()}
+    steal = {str(cpu): int(lines[f"cpu{cpu}"][7]) if len(lines.get(f"cpu{cpu}", ())) > 7 else UNAVAILABLE for cpu in sorted(cpus)}
+    throttled = []
+    for group in groups:
+        found = dict(line.split() for line in known(group / "cpu.stat").splitlines() if len(line.split()) == 2)
+        throttled.append({name: int(found[name]) for name in THROTTLE} if set(THROTTLE) <= set(found) else UNAVAILABLE)
+    return dict(steal=steal, throttled=throttled or UNAVAILABLE)
+
+
+def lost(before, after):
+    """The ticks stolen and the periods throttled between two of these observations, or None if the host does not show them all."""
+    steal = [[seen["steal"][cpu] for seen in (before, after)] for cpu in before["steal"]]
+    groups = [] if UNAVAILABLE in (before["throttled"], after["throttled"]) else list(zip(before["throttled"], after["throttled"]))
+    shown = [(first["nr_throttled"], last["nr_throttled"]) for first, last in groups if UNAVAILABLE not in (first, last)]
+    return dict(stolen_ticks=None if any(UNAVAILABLE in pair for pair in steal) else sum(last - first for first, last in steal),
+                throttled_periods=sum(last - first for first, last in shown) if shown else None)
+
+
 def exercise(pid, port, case, data, cpus):
+    groups, used = control_groups(), {*data["server_cpus"], *data["client_cpus"]}
     load = h.Load(port, sockets=lambda: h.open_sockets(pid))
     require(load.listeners == 1, "expected only the listener before the sample")
     with contextlib.ExitStack() as stack:
@@ -240,6 +286,7 @@ def exercise(pid, port, case, data, cpus):
         data.update(occupied=[], streams=[], connections=[], ends=[], cohorts=[])
 
         def begin():
+            data["host"] = [taken(used, groups)]
             before = counters(pid)
             data.update(before=before, origin_ns=before["wall_ns"] + 5_000_000)
 
@@ -255,6 +302,7 @@ def exercise(pid, port, case, data, cpus):
         before, origin = data["before"], data["origin_ns"]
         wait_until(origin + case.window)
         after = counters(pid)
+        data["host"].append(taken(used, groups))
         data.update(after=after, finish_ns=finish)
         require(data["idle_after"] == case.idle and all(c.silent() for c in held), "lost idle connection")
     require(load.settle(0) == 0, "server sockets remain after workload")
@@ -302,9 +350,9 @@ def summarize(case, data):
         launches = {}
         for lane, first, sid, due, sent, end in data["streams"]:
             wave = first + (sid // 2) // case.batch
-            require(due == wave * case.period + case.offset(lane) and due <= sent <= end, "invalid stream schedule")
+            require(0 <= lane < case.lanes and 0 <= wave < case.waves and due == wave * case.period + case.offset(lane) and due <= sent <= end, "invalid stream schedule")
             launches[lane, wave] = sent - due
-        require(len(launches) == case.lanes * case.waves, "missing launch")
+        require(len(launches) == case.lanes * case.waves and len({(row[0], row[1], row[2]) for row in data["streams"]}) == expected, "missing launch")
         lag = list(launches.values())
         series = dict(stream=[r[5] - r[4] for r in data["streams"]],
                       scheduled=[r[5] - r[3] for r in data["streams"]],
@@ -325,7 +373,7 @@ def summarize(case, data):
                 completed_ops_s=completed / seconds, client_cores=client, server_cores=totals["server_ns"] / wall,
                 server_us=totals["server_ns"] / completed / 1000, client_us=totals["client_ns"] / completed / 1000,
                 **spans, late_1ms=sum(delay > 1_000_000 for delay in lag), missed=missed, launches=len(lag), overrun_ns=overrun, client_saturated=client > h.SATURATED,
-                limited=limited, latency_ns={key: distribution(values) for key, values in dict(lag=lag, **series).items()})
+                limited=limited, **lost(*data["host"]), latency_ns={key: distribution(values) for key, values in dict(lag=lag, **series).items()})
 
 
 def topology(cpus):
@@ -334,13 +382,13 @@ def topology(cpus):
     return {cpu: {name: (root / f"cpu{cpu}/topology" / name).read_text().strip() for name in ("physical_package_id", "core_id", "thread_siblings_list")} for cpu in sorted(cpus)}
 
 
-def placements(cpus):
+def placements(found):
+    """The CPUs of server and client for each placement, from the topology of the allowed CPUs."""
+    cpus = set(found)
     require(len(cpus) == 4, "need exactly four allowed logical CPUs")
     groups = {}
     for cpu in sorted(cpus):
-        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-        identity = tuple((topology / name).read_text().strip() for name in ("physical_package_id", "core_id"))
-        groups.setdefault(identity, []).append(cpu)
+        groups.setdefault((found[cpu]["physical_package_id"], found[cpu]["core_id"]), []).append(cpu)
     ordered = [cpu for group in groups.values() for cpu in group]
     require(len(groups) in (2, 4) and all(len(group) == 4 // len(groups) for group in groups.values()),
             "cannot separate two pairs of cores")
@@ -350,7 +398,7 @@ def placements(cpus):
 def sample(binary, case, placement, log):
     case.check()
     original = os.sched_getaffinity(0)
-    server_cpus, client_cpus = placements(original)[placement]
+    server_cpus, client_cpus = placements(topology(original))[placement]
     data = dict(case=asdict(case), placement=placement, server_cpus=sorted(server_cpus),
                 client_cpus=sorted(client_cpus), errors=[])
     before = h.kernel_counters()
@@ -397,26 +445,49 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def run(plan, binaries, directory, declared=None):
+def machine(text):
+    """What /proc/cpuinfo says about the kind of the first processor. It is no identity of a host: many hosts say the same."""
+    found = dict(re.findall(r"^(.*?)\s*: (.*)$", text.split("\n\n")[0], re.MULTILINE))
+    return {name: found.get(name, UNAVAILABLE) for name in ("vendor_id", "cpu family", "model", "model name", "stepping", "microcode")}
+
+
+def digests():
+    return h.digests((*h.HARNESS, "h2_paced.py", *h.FIXTURE))
+
+
+def listed(plan):
+    return [[rep, placement, arm, asdict(case)] for rep, placement, arm, case in plan]
+
+
+def run(plan, binaries, directory, original, declared=None, given=1):
+    """Run the plan with files that are all the original server, before the first sample, around each and after the last."""
+    def unchanged(*arms):
+        for arm in arms:
+            require(sha256(binaries[arm]) == original, f"{arm} is not the original server")
+
+    unchanged(*binaries)
     directory.mkdir()
     meta = dict(binaries={arm: sha256(path) for arm, path in binaries.items()},
-                client=h.digests((*h.HARNESS, "h2_paced.py", *h.FIXTURE)),
-                processor=h.processor(Path("/proc/cpuinfo").read_text()), python=sys.version,
+                original=original, servers_given=given, client=digests(),
+                run={name: os.getenv(name, UNAVAILABLE) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "ImageVersion")},
+                processor=h.processor(Path("/proc/cpuinfo").read_text()), machine=machine(Path("/proc/cpuinfo").read_text()), cpu_limits=cpu_limits(control_groups()), python=sys.version,
                 interpreter=sha256(sys.executable), ticks=os.sysconf("SC_CLK_TCK"), limits=h.kernel_limits(),
                 affinity=sorted(os.sched_getaffinity(0)), topology=topology(os.sched_getaffinity(0)), kernel=[os.uname().release, os.uname().version],
                 declared=declared or {}, server=h.SERVER_LIMITS,
-                plan=[[rep, placement, arm, asdict(case)] for rep, placement, arm, case in plan])
+                plan=listed(plan))
     (directory / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
     with (directory / "samples.jsonl").open("x") as stream:
         for i, (rep, placement, arm, case) in enumerate(plan):
             binary = binaries[arm]
-            require(sha256(binary) == meta["binaries"][arm], "binary changed")
+            unchanged(arm)
             row = sample(binary, case, placement, directory / f"{i}.stderr")
             row.update(sequence=i, repetition=rep, arm=arm)
             print(json.dumps(row, separators=(",", ":")), file=stream, flush=True)
             print(i, rep, placement, arm, case.name, case.hz, row["errors"] or
                   {k: round(v, 4) for k, v in row["metrics"].items() if k != "latency_ns"}, flush=True)
+            unchanged(arm)
             require(not row["errors"], f"invalid sample {i}")
+    unchanged(*binaries)
 
 
 def calibration():
@@ -460,18 +531,21 @@ def summary(rows):
     def tail(series):
         return ", ".join(ms(series[name]) for name in ("p50", "p99", "p99.9", "maximum"))
 
-    lines = ["| Connections | Placement | Copy | Repetition | Offered/s | Sent/s | Answered/s | Late start P50, P99, P99.9, max ms | Late by 1 ms | Late by a period "
-             "| Client cores | Server cores | Send to response P50, P99, P99.9, max ms | Due time to response P50, P99, P99.9, max ms | Limited |", "| --- " * 15 + "|"]
+    def shown(value):
+        return UNAVAILABLE if value is None else value
+
+    lines = ["| Connections | Placement | Copy | Repetition | Offered/s | Sent/s | Answered/s | Answered/s, whole window | Late start P50, P99, P99.9, max ms | Late by 1 ms | Late by a period "
+             "| Client cores | Server cores | Send to response P50, P99, P99.9, max ms | Due time to response P50, P99, P99.9, max ms | Stolen ticks | Throttled periods | Limited |", "| --- " * 18 + "|"]
     rows = [row for row in rows if row["repetition"]]
     for row in rows:
         name = f"| {row['case']['lanes']} | {row['placement']} | {row['arm']} | {row['repetition']} "
         if row["errors"]:
-            lines.append(name + "| " * 10 + f"| failed: {'; '.join(': '.join(error) for error in row['errors'])} |".replace("\n", " "))
+            lines.append(name + "| " * 13 + f"| failed: {'; '.join(': '.join(error) for error in row['errors'])} |".replace("\n", " "))
             continue
         found, latency = row["metrics"], row["metrics"]["latency_ns"]
-        lines.append(f"{name}| {found['requested_ops_s']} | {found['sent_ops_s']:.2f} | {found['answered_ops_s']:.2f} | {tail(latency['lag'])} "
+        lines.append(f"{name}| {found['requested_ops_s']} | {found['sent_ops_s']:.2f} | {found['answered_ops_s']:.2f} | {found['completed_ops_s']:.2f} | {tail(latency['lag'])} "
                      f"| {found['late_1ms']}/{found['launches']} | {found['missed']}/{found['launches']} | {found['client_cores']:.3f} | {found['server_cores']:.3f} "
-                     f"| {tail(latency['stream'])} | {tail(latency['scheduled'])} | {'client CPU' if found['client_saturated'] else 'schedule' if found['limited'] else 'no'} |")
+                     f"| {tail(latency['stream'])} | {tail(latency['scheduled'])} | {shown(found['stolen_ticks'])} | {shown(found['throttled_periods'])} | {'client CPU' if found['client_saturated'] else 'schedule' if found['limited'] else 'no'} |")
     lines += ["", "| Connections | Placement | Measure | The four copies | Largest above smallest | Limited samples of each copy |", "| --- " * 6 + "|"]
     medians = {"send to response P50 ms": lambda found: found["latency_ns"]["stream"]["p50"] / 1e6, "send to response P99 ms": lambda found: found["latency_ns"]["stream"]["p99"] / 1e6,
                "server CPU us/stream": lambda found: found["server_us"]}
@@ -490,27 +564,62 @@ def summary(rows):
     return "\n".join(lines) + "\n"
 
 
+def accept(meta, rows, text):
+    """Compute a run of open connections again from its raw records, and refuse one that is not whole and as planned."""
+    require(meta["client"] == digests(), "the client that measured is not the one that replays")
+    require(meta["plan"] == json.loads(json.dumps(listed(persistent()))), "another plan than that of open connections")
+    images = meta["binaries"]
+    require(list(images) == list(COPIES) and set(images.values()) == {meta["original"]} and re.fullmatch("[0-9a-f]{64}", meta["original"]), "the four servers are not one and the same")
+    require(len(rows) == len(meta["plan"]), f"{len(rows)} of {len(meta['plan'])} samples")
+    places = placements({int(cpu): found for cpu, found in meta["topology"].items()})
+    for number, (row, wanted) in enumerate(zip(rows, meta["plan"])):
+        require(row["sequence"] == number and [row[name] for name in ("repetition", "placement", "arm", "case")] == wanted, f"sample {number} is not that of the plan")
+        require(row["errors"] == [] and row["alive"] is True and row["exit"] == 0, f"sample {number} failed")
+        require([set(row["server_cpus"]), set(row["client_cpus"])] == list(places[row["placement"]])
+                and all(masks and all(mask == row["server_cpus"] for mask in masks) for masks in (row["affinity_before"], row["affinity_after"])), f"sample {number} ran on other CPUs")
+        require(row["interval"] == {name: row["after"][name] - row["before"][name] for name in row["before"]}, f"sample {number} has another interval than its counters")
+        require(json.loads(json.dumps(summarize(Case(**row["case"]), row))) == row["metrics"], f"sample {number} has other metrics than its raw times")
+    require(summary(rows) == text, "another summary than that of the samples")
+    return dict(samples=len(rows), streams=sum(len(row["streams"]) for row in rows if row["repetition"]), server=meta["original"], servers_given=meta["servers_given"], **meta["run"])
+
+
+def replay(directory):
+    rows = [json.loads(line) for line in (directory / "samples.jsonl").read_text().splitlines()]
+    found = accept(json.loads((directory / "metadata.json").read_text()), rows, (directory / "summary.md").read_text())
+    print(json.dumps(dict(found, samples_sha256=sha256(directory / "samples.jsonl"))))
+
+
 def main(arguments=None):
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path)
-    parser.add_argument("directory", type=Path)
-    parser.add_argument("--persistent", action="store_true", help="connections that stay open, with four copies of the server")
+    parser.add_argument("paths", type=Path, nargs="+", metavar="PATH", help="the server and a new directory. With --persistent also four equal servers and the directory")
+    parser.add_argument("--persistent", action="store_true", help="connections that stay open, with four copies of the server or four servers that are the same")
+    parser.add_argument("--replay", action="store_true", help="compute the saved run of open connections in the one directory given again")
     parser.add_argument("--provenance", type=Path, help="lines of name=value about the build, kept as declared and not checked")
     args = parser.parse_args(arguments)
+    *servers, directory = args.paths
+    if len(servers) not in ((0,) if args.replay else (1, len(COPIES)) if args.persistent else (1,)) or args.replay and args.persistent:
+        parser.error("needs one server and a directory, --persistent one or four servers and a directory, --replay a directory")
+    if args.replay:
+        replay(directory)
+        return
     declared = h.provenance(args.provenance.read_text()) if args.provenance else {}
     if not args.persistent:
-        run(list(calibration()), {"ordinary": args.binary.resolve()}, args.directory, declared)
+        run(list(calibration()), {"ordinary": servers[0].resolve()}, directory, sha256(servers[0]), declared)
         return
-    copies = args.directory.with_name(args.directory.name + "-copies")
+    require(len({sha256(path) for path in servers}) == 1, "the four servers are not one and the same")
+    copies = directory.with_name(directory.name + "-copies")
     copies.mkdir()
     try:
-        run(list(persistent()), {arm: Path(shutil.copy(args.binary, copies / arm)).resolve() for arm in COPIES}, args.directory, declared)
+        origins = servers * len(COPIES) if len(servers) == 1 else servers
+        run(list(persistent()), {arm: Path(shutil.copy(path, copies / arm)).resolve() for arm, path in zip(COPIES, origins)}, directory, sha256(servers[0]), declared, len(servers))
     finally:
         # A failed sample ends the run. What was measured until then, and the failure, are still summed up.
-        with (args.directory / "samples.jsonl").open() as stream:
-            (args.directory / "summary.md").write_text(summary(list(map(json.loads, stream))))
+        if (directory / "samples.jsonl").exists():
+            with (directory / "samples.jsonl").open() as stream:
+                (directory / "summary.md").write_text(summary(list(map(json.loads, stream))))
+    replay(directory)
 
 
 if __name__ == "__main__":
