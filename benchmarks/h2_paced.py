@@ -250,8 +250,38 @@ def control_groups(process=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup"
     return [root.joinpath(*parts[:length]) for length in range(len(parts), -1, -1)]
 
 
+def group_of(pid="self"):
+    """The control group of a process, by the hash of its path, which can name a user."""
+    text = known(f"/proc/{pid}/cgroup")
+    return UNAVAILABLE if text == UNAVAILABLE else hashlib.sha256(text.encode()).hexdigest()
+
+
+def process(pid):
+    """What tells a running process from every other one of this boot, the hash of the program that the kernel runs for it, and its group."""
+    fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+    return dict(pid=pid, started=int(fields[19]), image=sha256(f"/proc/{pid}/exe"), group=group_of(pid))
+
+
+def cpus_of(text):
+    """The CPUs of a list such as `0-3,8`."""
+    found = [part.partition("-") for part in text.split(",")]
+    return {cpu for first, _, last in found for cpu in range(int(first), int(last or first) + 1)}
+
+
+def tightest(limits):
+    """The limits that hold in the end: the smallest quota of all groups, as a number of CPUs, and the CPUs of the nearest group that
+    says so, whose list already keeps to those above it. The root of a host has no quota and no file for one. A group above what
+    this process can see is not known at all."""
+    if limits == UNAVAILABLE:
+        return dict(quota_cpus=UNAVAILABLE, cpus=UNAVAILABLE)
+    said = [group["cpu.max"].split() for group in limits[:-1]] + [found.split() for found in (limits[-1]["cpu.max"],) if found != UNAVAILABLE]
+    quotas = [int(quota) / int(period) for quota, period in (words for words in said if len(words) == 2) if quota != "max"]
+    return dict(quota_cpus=UNAVAILABLE if [UNAVAILABLE] in said else min(quotas, default="max"),
+                cpus=next((group["cpuset.cpus.effective"] for group in limits if group["cpuset.cpus.effective"] != UNAVAILABLE), UNAVAILABLE))
+
+
 def cpu_limits(groups):
-    """The quota with its period, and the CPUs that each group may use. The names of the groups stay out."""
+    """The quota with its period, and the CPUs that each group may use."""
     return [{name: known(group / name) for name in ("cpu.max", "cpuset.cpus.effective")} for group in groups] or UNAVAILABLE
 
 
@@ -267,13 +297,22 @@ def taken(cpus, groups, stat=Path("/proc/stat")):
 
 
 def lost(before, after):
-    """The ticks stolen and the periods throttled between two of these observations, or None if the host does not show them all."""
-    steal = [[seen["steal"][cpu] for seen in (before, after)] for cpu in before["steal"]]
-    groups = [] if UNAVAILABLE in (before["throttled"], after["throttled"]) else list(zip(before["throttled"], after["throttled"]))
-    # A group that never shows it, like the root of many hosts, is left out. One that shows it only once leaves the sum unknown.
-    shown = [pair for pair in groups if pair != (UNAVAILABLE, UNAVAILABLE)]
-    return dict(stolen_ticks=None if not steal or any(UNAVAILABLE in pair for pair in steal) else sum(last - first for first, last in steal),
-                throttled_periods=None if not shown or any(UNAVAILABLE in pair for pair in shown) else sum(last["nr_throttled"] - first["nr_throttled"] for first, last in shown))
+    """The ticks stolen between two of these observations, and the periods in which each control group was throttled, the own one first.
+    A period of a group can be one of those above it too, so they are not added up. What the host does not show is `unavailable`
+    and no zero. Both observations must have the same CPUs and groups, and no counter goes back."""
+    def change(first, last):
+        if UNAVAILABLE in (first, last):
+            return UNAVAILABLE
+        require(last >= first, "a counter of the host went back")
+        return last - first
+
+    require(before["steal"].keys() == after["steal"].keys(), "the host was observed for other CPUs")
+    steal = [change(first, after["steal"][cpu]) for cpu, first in before["steal"].items()]
+    pair, throttled = (before["throttled"], after["throttled"]), UNAVAILABLE
+    if UNAVAILABLE not in pair:
+        require(len(pair[0]) == len(pair[1]), "the host was observed for other control groups")
+        throttled = [UNAVAILABLE if UNAVAILABLE in both else [change(both[0][name], both[1][name]) for name in THROTTLE][1] for both in zip(*pair)]
+    return dict(stolen_ticks=sum(steal) if steal and UNAVAILABLE not in steal else UNAVAILABLE, throttled_periods=throttled)
 
 
 def exercise(pid, port, case, data, cpus):
@@ -326,6 +365,37 @@ def rate(times):
     return (len(times) - 1) * SECOND / (max(times) - min(times))
 
 
+def check_streams(case, data):
+    """Exactly the planned streams, each with its odd number on its connection, one wave after the other: a wave is sent when the whole
+    one before it has arrived, and all of it within the life of its connection."""
+    numbers = range(1, 2 * case.length * case.batch, 2)
+    planned = {(lane, first, sid) for lane in range(case.lanes) for first in range(0, case.waves, case.length) for sid in numbers}
+    require(len(data["streams"]) == len(planned) and {tuple(row[:3]) for row in data["streams"]} == planned, "other streams than those of the plan")
+    require(sorted(row[:2] for row in data["connections"]) == [[lane, first] for lane in range(case.lanes) for first in range(0, case.waves, case.length)], "missing stream connection, or another one")
+    lives, waves = {tuple(row[:2]): row[2:] for row in data["connections"]}, {}
+    for lane, first, sid, due, sent, end in data["streams"]:
+        wave = first + sid // 2 // case.batch
+        require(due == wave * case.period + case.offset(lane) and due <= sent <= end, "invalid stream schedule")
+        waves.setdefault((lane, first), {}).setdefault(wave, []).append((sent, end))
+    for lane in range(case.lanes):
+        free = None
+        for first in range(0, case.waves, case.length):
+            opened, established, closed = lives[lane, first]
+            require(opened <= established and (free is None or free <= opened), "a connection opened before the one that it follows had closed")
+            arrived, before = established, None
+            for wave in range(first, first + case.length):
+                sends, ends = zip(*waves[lane, first][wave])
+                require(len(set(sends)) == 1 and sends[0] >= arrived, "a stream was sent before the answer that it had to wait for")
+                # After a stall an open connection catches up at 56 streams a second and no faster.
+                require(not case.persistent or before is None or sends[0] - before >= case.batch * SECOND // 56, "two sends are closer than the pace allows")
+                arrived, before = max(ends), sends[0]
+            require(arrived <= closed, "an answer came after the end of its connection")
+            free = closed
+    # With one stream at a time the records of a lane stand in the order in which they were sent.
+    for lane in range(case.lanes if case.batch == 1 else 0):
+        require([row[1:3] for row in data["streams"] if row[0] == lane] == [[first, sid] for first in range(0, case.waves, case.length) for sid in numbers], "the records of a lane are in another order")
+
+
 def summarize(case, data):
     totals = data["interval"]
     wall = totals["wall_ns"]
@@ -347,13 +417,8 @@ def summarize(case, data):
             goaway=[r[2] - data["origin_ns"] - r[1] for r in data["ends"]],
             eof=[r[3] - data["origin_ns"] - r[1] for r in data["ends"]])
     else:
-        require(len(data["connections"]) == case.lanes * case.waves // case.length, "missing stream connection")
-        launches = {}
-        for lane, first, sid, due, sent, end in data["streams"]:
-            wave = first + (sid // 2) // case.batch
-            require(0 <= lane < case.lanes and 0 <= wave < case.waves and due == wave * case.period + case.offset(lane) and due <= sent <= end, "invalid stream schedule")
-            launches[lane, wave] = sent - due
-        require(len(launches) == case.lanes * case.waves and len({(row[0], row[1], row[2]) for row in data["streams"]}) == expected, "missing launch")
+        check_streams(case, data)
+        launches = {(lane, first + sid // 2 // case.batch): sent - due for lane, first, sid, due, sent, _ in data["streams"]}
         lag = list(launches.values())
         series = dict(stream=[r[5] - r[4] for r in data["streams"]],
                       scheduled=[r[5] - r[3] for r in data["streams"]],
@@ -414,9 +479,12 @@ def sample(binary, case, placement, log):
                 data["port"] = port
                 data["queue"] = h.observed_queue(port)
                 require(data["queue"]["limit"] is not None, "listener backlog unavailable")
+                data["process"] = [process(server.pid)]
                 data["affinity_before"] = observed_affinity(server.pid, server_cpus)
                 exercise(server.pid, port, case, data, client_cpus)
                 data["affinity_after"] = observed_affinity(server.pid, server_cpus)
+                data["process"].append(process(server.pid))
+                require(data["process"][0] == data["process"][1] and data["process"][0]["group"] == group_of(), "the server is another process, or in another control group than the client")
                 data.update(h.memory_kib(Path(f"/proc/{server.pid}/status").read_text()))
                 data["queue_after"] = h.observed_queue(port)
                 require(data["queue_after"] == data["queue"], "listener queue changed")
@@ -452,6 +520,11 @@ def machine(text):
     return {name: found.get(name, UNAVAILABLE) for name in ("vendor_id", "cpu family", "model", "model name", "stepping", "microcode")}
 
 
+def place():
+    """Where the run is: the boot of the host, a random number that no other boot has, the control group, its limits and the allowed CPUs."""
+    return dict(boot=known("/proc/sys/kernel/random/boot_id"), group=group_of(), cpu_limits=cpu_limits(control_groups()), affinity=sorted(os.sched_getaffinity(0)))
+
+
 def digests():
     return h.digests((*h.HARNESS, "h2_paced.py", *h.FIXTURE))
 
@@ -473,10 +546,10 @@ def run(plan, binaries, directory, original, declared=None, given=1):
     directory.mkdir()
     meta = dict(binaries=before,
                 original=original, servers_given=given, client=digests(),
-                run={name: os.getenv(name, UNAVAILABLE) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "ImageVersion")},
-                processor=h.processor(Path("/proc/cpuinfo").read_text()), machine=machine(Path("/proc/cpuinfo").read_text()), cpu_limits=cpu_limits(control_groups()), python=sys.version,
+                run={name: os.getenv(name, UNAVAILABLE) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "RUNNER_NAME", "RUNNER_ENVIRONMENT", "ImageOS", "ImageVersion")},
+                processor=h.processor(Path("/proc/cpuinfo").read_text()), machine=machine(Path("/proc/cpuinfo").read_text()), **place(), python=sys.version,
                 interpreter=sha256(sys.executable), ticks=os.sysconf("SC_CLK_TCK"), limits=h.kernel_limits(),
-                affinity=sorted(os.sched_getaffinity(0)), topology=topology(os.sched_getaffinity(0)), kernel=[os.uname().release, os.uname().version],
+                topology=topology(os.sched_getaffinity(0)), kernel=[os.uname().release, os.uname().version],
                 declared=declared or {}, server=h.SERVER_LIMITS,
                 plan=listed(plan))
     (directory / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
@@ -486,10 +559,11 @@ def run(plan, binaries, directory, original, declared=None, given=1):
             row.update(sequence=i, repetition=rep, arm=arm)
             print(json.dumps(row, separators=(",", ":")), file=stream, flush=True)
             print(i, rep, placement, arm, case.name, case.hz, row["errors"] or
-                  {k: round(v, 4) for k, v in row["metrics"].items() if k != "latency_ns"}, flush=True)
+                  {name: round(value, 4) if type(value) is float else value for name, value in row["metrics"].items() if name != "latency_ns"}, flush=True)
             after = unchanged()
             require(not row["errors"], f"invalid sample {i}")
-    (directory / "end.json").write_text(json.dumps(dict(binaries=after, samples_sha256=sha256(directory / "samples.jsonl"))) + "\n")
+            require(row["process"][0]["image"] == original, f"sample {i} did not run the original server")
+    (directory / "end.json").write_text(json.dumps(dict(place(), binaries=after, samples_sha256=sha256(directory / "samples.jsonl"))) + "\n")
 
 
 def calibration():
@@ -534,10 +608,10 @@ def summary(rows):
         return ", ".join(ms(series[name]) for name in ("p50", "p99", "p99.9", "maximum"))
 
     def shown(value):
-        return UNAVAILABLE if value is None else value
+        return " / ".join(map(str, value)) if isinstance(value, list) else value
 
     lines = ["| Connections | Placement | Copy | Repetition | Offered/s | Sent/s | Answered/s | Answered/s, whole window | Late start P50, P99, P99.9, max ms | Late by 1 ms | Late by a period "
-             "| Client cores | Server cores | Send to response P50, P99, P99.9, max ms | Due time to response P50, P99, P99.9, max ms | Stolen ticks | Throttled periods | Limited |", "| --- " * 18 + "|"]
+             "| Client cores | Server cores | Send to response P50, P99, P99.9, max ms | Due time to response P50, P99, P99.9, max ms | Stolen ticks | Throttled periods of each control group | Limited |", "| --- " * 18 + "|"]
     rows = [row for row in rows if row["repetition"]]
     for row in rows:
         name = f"| {row['case']['lanes']} | {row['placement']} | {row['arm']} | {row['repetition']} "
@@ -573,9 +647,13 @@ def accept(meta, rows, text, end, samples):
     require(meta["plan"] == json.loads(json.dumps(listed(persistent()))), "another plan than that of open connections")
     images = meta["binaries"]
     require(list(images) == list(COPIES) and set(images.values()) == {meta["original"]} and re.fullmatch("[0-9a-f]{64}", meta["original"]), "the four servers are not one and the same")
-    require(end == dict(binaries=images, samples_sha256=samples), "the run did not end with these samples and servers")
+    require(end == dict({name: meta[name] for name in ("boot", "group", "cpu_limits", "affinity")}, binaries=images, samples_sha256=samples), "the run did not end with these samples and servers, in the same place")
+    limits, groups = tightest(meta["cpu_limits"]), 0 if meta["cpu_limits"] == UNAVAILABLE else len(meta["cpu_limits"])
+    require(limits["cpus"] == UNAVAILABLE or set(meta["affinity"]) <= cpus_of(limits["cpus"]), "the run had CPUs that its control group does not")
+    require(meta["affinity"] == sorted(map(int, meta["topology"])), "the topology is not that of the allowed CPUs")
     require(len(rows) == len(meta["plan"]), f"{len(rows)} of {len(meta['plan'])} samples")
     places = placements({int(cpu): found for cpu, found in meta["topology"].items()})
+    before, processes = None, set()
     for number, (row, wanted) in enumerate(zip(rows, meta["plan"])):
         require(row["sequence"] == number and [row[name] for name in ("repetition", "placement", "arm", "case")] == wanted, f"sample {number} is not that of the plan")
         require(row["errors"] == [] and row["alive"] is True and row["exit"] == 0, f"sample {number} failed")
@@ -585,14 +663,23 @@ def accept(meta, rows, text, end, samples):
         case, origin = Case(**row["case"]), row["origin_ns"]
         require(row["queue"] == row["queue_after"] and row["queue"]["limit"] is not None, f"sample {number} has another listener queue at its end")
         require(row["idle_before"] == row["idle_after"] == case.idle and row["occupied"] == [case.idle + case.lanes] * (case.waves // case.length), f"sample {number} did not have its connections open")
-        require(sorted(found[:2] for found in row["connections"]) == [[lane, first] for lane in range(case.lanes) for first in range(0, case.waves, case.length)]
-                and all(found[2] <= found[3] <= found[4] and (found[3] <= 0 or not case.persistent) for found in row["connections"]), f"sample {number} has other connections than the plan")
-        require(origin == row["before"]["wall_ns"] + 5_000_000 and row["finish_ns"] - origin >= max(found[5] for found in row["streams"])
+        require(all(found[3] <= 0 or not case.persistent for found in row["connections"]), f"sample {number} has a connection that was not open when the clocks started")
+        require(len(row["process"]) == 2 and row["process"][0] == row["process"][1] and row["process"][0]["image"] == meta["original"] and row["process"][0]["group"] == meta["group"],
+                f"sample {number} is of another program or process, or of one in another control group")
+        require(origin == row["before"]["wall_ns"] + 5_000_000 and row["finish_ns"] - origin >= max(found[4] for found in row["connections"])
                 and row["after"]["wall_ns"] >= max(row["finish_ns"], origin + case.window), f"sample {number} ended before its streams or its window")
-        require(all(set(seen["steal"]) == set(map(str, {*row["server_cpus"], *row["client_cpus"]})) for seen in row["host"]) and len(row["host"]) == 2, f"sample {number} does not say what the host took")
+        require(all(set(seen["steal"]) == set(map(str, {*row["server_cpus"], *row["client_cpus"]})) for seen in row["host"]) and len(row["host"]) == 2
+                and all((0 if seen["throttled"] == UNAVAILABLE else len(seen["throttled"])) == groups for seen in row["host"]), f"sample {number} does not say what the host took")
+        # One after another on one host: each with a process of its own, and all clocks and counters go on from sample to sample.
+        require((row["process"][0]["pid"], row["process"][0]["started"]) not in processes, f"sample {number} is of one process with another")
+        require(before is None or before["after"]["wall_ns"] <= row["before"]["wall_ns"], f"sample {number} began before the one before it had ended")
+        lost((before or row)["host"][1 if before else 0], row["host"][0])
+        before = row
+        processes.add((row["process"][0]["pid"], row["process"][0]["started"]))
         require(json.loads(json.dumps(summarize(case, row))) == row["metrics"], f"sample {number} has other metrics than its raw times")
     require(summary(rows) == text, "another summary than that of the samples")
-    return dict(samples=len(rows), streams=sum(len(row["streams"]) for row in rows if row["repetition"]), server=meta["original"], servers_given=meta["servers_given"], **meta["run"])
+    hidden = {name: sum(UNAVAILABLE in (row["metrics"][name] if type(row["metrics"][name]) is list else [row["metrics"][name]]) for row in rows) for name in ("stolen_ticks", "throttled_periods")}
+    return dict(boot=meta["boot"], same_control_group=UNAVAILABLE if meta["group"] == UNAVAILABLE else True, tightest_limits=limits, samples_with_something_unavailable=hidden, samples=len(rows), streams=sum(len(row["streams"]) for row in rows if row["repetition"]), server=meta["original"], servers_given=meta["servers_given"], **meta["run"])
 
 
 def replay(directory):
