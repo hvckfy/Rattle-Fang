@@ -249,6 +249,9 @@ class Evidence(unittest.TestCase):
         # The threads that a build has on a machine with four CPUs, for each of the eleven actions but the copy.
         self.assertEqual([build.command_of(key, commit)["--threads"] for key in list(ACTIONS)[:-1]], [["1"]] * 2 + [["12"]] * 4 + [["1"]] + [["12"]] * 3)
         self.assertEqual([step["arguments"][step["arguments"].index("--threads") + 1] for step in PRODUCERS[-2:]], ["12", "12"])
+        for mnemonic, flag, endings in (("RattleInterface", "--codegen-output", ("rti", "rtc")), ("RattleBodies", "--export-output", ("rtb", "rtg"))):
+            command = build.command_of((FANG, mnemonic), commit)
+            self.assertEqual({name: values for name, values in command.items() if name.endswith("output")}, {"--output": [f"bin/external/fang+/fang.{endings[0]}"], flag: [f"bin/external/fang+/fang.{endings[1]}"]})
         self.assertEqual(build.command_of(TESTS, commit), {
             "--crate-name": ["fang"], "--output": ["bin/external/fang+/fang.tests.theorem"], "--threads": ["12"], "--tests": [""], "--untracked": ["external/fang+/src/lib.rt"],
             "--logic-hashes": ["bin/external/rattle+/bazel/logic.hashes"], "--checked-logic": ["bin/external/rattle+/bazel/checked_logic"],
@@ -717,6 +720,7 @@ class Evidence(unittest.TestCase):
             self.assertIs(check(*packed(lambda held: None)), None)
             whole, bare = (next(number for number, row in enumerate(held["actions"]) if ("arguments" in row) is wanted) for wanted in (True, False))
             read = next(iter(held["log"][0]["inputs"]))
+            served, made = (next(number for number, row in enumerate(held["log"]) if ((row["owner"], row["mnemonic"]) in ACTIONS) is wanted) for wanted in (True, False))
 
             def first(change):
                 return lambda held: change(held["log"][0])
@@ -756,6 +760,22 @@ class Evidence(unittest.TestCase):
                     ("an id twice", lambda held: held["artifacts"].update({read: next(value for path, value in held["artifacts"].items() if path != read)}), "strange artifact"),
                     ("a word for true", lambda held: held["artifacts"][read].__setitem__(1, 0), "strange artifact"),
                     ("an output twice", lambda held: held["actions"].append(held["actions"][bare]), "make one file"),
+                    # Each word of an action and of an entry has its form, also where no command or environment is compared.
+                    *((f"an action's {field} as {value!r}", lambda held, field=field, value=value: (held["actions"][bare].update({field: value}), held["actions"].sort(key=lambda row: tuple(map(str, build.order(row))))), "strange action|is malformed")
+                      for field, value in (("owner", "words of somebody"), ("owner", 7), ("mnemonic", "words of somebody"), ("mnemonic", 7), ("mnemonic", ""))),
+                    ("outputs in another order", lambda held: next(row for row in held["actions"] if len(row["outputs"]) > 1)["outputs"].reverse(), "strange action"),
+                    ("an input of an action twice", lambda held: held["actions"][whole]["inputs"].insert(0, held["actions"][whole]["inputs"][0]), "strange action"),
+                    ("inputs that are no list", lambda held: held["actions"][whole].update(inputs=dict.fromkeys(held["actions"][whole]["inputs"], "hidden")), "strange action"),
+                    ("a number in a command", lambda held: held["actions"][whole]["arguments"].append(7), "strange action"),
+                    *((f"a variable of an action with {field} 7", lambda held, field=field: held["actions"][whole]["environment"].append(dict(dict(name="A", value="b"), **{field: 7})), "strange action") for field in ("name", "value")),
+                    *((f"a variable with {field} 7", first(lambda row, field=field: row["environment"].append(dict(dict(name="A", value="b"), **{field: 7}))), "strange words") for field in ("name", "value")),
+                    ("a long path", first(lambda row: row["inputs"].update({"a" * 301: row["inputs"][read]})), "strange paths"),
+                    *((f"a true {what} {field}", lambda held, pick=pick, field=field: pick(held).update({field: True}), "strange|is malformed") for what, pick in (("entry's", lambda held: held["log"][0]), ("action's", lambda held: held["actions"][bare])) for field in ("owner", "outputs")),
+                    *((f"a file that {who} did not read", lambda held, at=at: held["log"][at]["inputs"].pop(next(iter(held["log"][at]["inputs"]))), "did not read exactly") for who, at in (("Fang", served), ("the compiler", made))),
+                    *((f"a file that {who} did not make", lambda held, at=at: held["log"][at]["outputs"].pop(next(iter(held["log"][at]["outputs"]))), "makes other files") for who, at in (("Fang", served), ("the compiler", made))),
+                    *((f"another file of {who}", lambda held, at=at: held["log"][at]["outputs"].update(hidden=next(iter(held["log"][at]["outputs"].values()))), "makes other files") for who, at in (("Fang", served), ("the compiler", made))),
+                    ("a cache less", lambda held: next(row for row in held["log"] if row["caches"])["caches"].clear(), "makes other files"),
+                    ("another cache", lambda held: next(row for row in held["log"] if row["caches"]).update(caches=["hidden.cache"]), "makes other files"),
                     ("an unread output", lambda held: (held["actions"].append(dict(owner="@@evil//:evil", mnemonic="Genrule", outputs=["hidden"])), held["actions"].sort(key=build.order), held["artifacts"].update(hidden=[99999, False])), "makes a file that nobody reads")):
                 with self.subTest(name), self.assertRaisesRegex(build.Refused, reason):
                     check(*packed(change))
