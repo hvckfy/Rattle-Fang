@@ -34,7 +34,7 @@ that belong beside it, in the environment of the pinned rules.
 
 `--if-io-tests` is a word of three of these steps, with three values that are
 also bound as inputs. The pinned test rule builds a second program for tests
-with input or output, which ends at once if there are none. No other step of
+with input or output, which is an empty file if there are none. No other step of
 Fang's in the graph may have that flag, another of the shared checker's
 forbidden list, or one that narrows what is proved.
 
@@ -117,7 +117,7 @@ IO_VALUES = (f"{RATTLE}/library/core/core.rti", "fang.tests.rti", f"{RATTLE}/lib
 
 def roles(code):
     """Every step that is bound, for these sources of the crate. The three with `io` are the only ones in the graph that
-    may have `--if-io-tests`: the program for tests with input or output, which ends at once if there are none."""
+    may have `--if-io-tests`: the program for tests with input or output, which is an empty file if there are none."""
     ends = (f"{RATTLE}/library/core/core.rti", f"{RATTLE}/library/std/std.rti")
     given, spec, proofs = ([(flag, path.split("/", 1)[1], path) for path in paths]
                            for flag, paths in (("--antt", SPECS), ("--spec", SPECS), ("--antt", PROOFS)))

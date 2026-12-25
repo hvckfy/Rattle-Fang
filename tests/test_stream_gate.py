@@ -508,9 +508,22 @@ class Published(unittest.TestCase):
                         self.refused("differs from its verdict")
                     self.write(path, self.bytes)
         self.compare()
-        for path in (self.program, self.verdict):
-            self.write(path, b"")
-        self.refused("is empty")
+
+    def test_only_the_program_for_tests_with_input_or_output_may_be_empty(self):
+        self.assertEqual([row["program"].rpartition("/")[2] for row in self.rows], ["protocol_test_harness", "protocol_test_io_harness", "exchange_loopback"])
+        for at, row in enumerate(self.rows):
+            for name in ("verdict", "program"):
+                self.write(self.root / row[name], b"")
+            with self.subTest(program=row["program"]):
+                if at == 1:
+                    self.assertEqual({key: self.compare()[1][key] for key in ("bytes", "sha256")}, {"bytes": 0, "sha256": hashlib.sha256(b"").hexdigest()})
+                    # Empty on one side only is still a difference.
+                    self.write(self.root / row["program"], b"x")
+                    self.refused("differs from its verdict")
+                else:
+                    self.refused("is empty: " + row["program"].rpartition("/")[2])
+            for name in ("verdict", "program"):
+                self.write(self.root / row[name], self.bytes)
 
     def test_what_is_not_a_file_of_its_own(self):
         for path, what in ((self.program, "the published program"), (self.verdict, "the verdict")):

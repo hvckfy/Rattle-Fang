@@ -363,7 +363,7 @@ def run_tests(directory):
     return completed
 
 
-def same_bytes(verdict, program):
+def same_bytes(verdict, program, may_be_empty=False):
     """The program is a plain file with exactly the bytes of the verdict, and may be run. Returns their count and digest."""
     def opened(path, what):
         try:
@@ -391,8 +391,10 @@ def same_bytes(verdict, program):
                 break
             digest.update(left)
             size += len(left)
-        if not size or before != (state(proved), state(published)):
-            raise AssertionError(f"the published program is empty, or changed while it was read: {program.name}")
+        if before != (state(proved), state(published)):
+            raise AssertionError(f"the published program changed while it was read: {program.name}")
+        if not size and not may_be_empty:
+            raise AssertionError(f"the published program is empty: {program.name}")
     return {"bytes": size, "sha256": digest.hexdigest()}
 
 
@@ -410,7 +412,9 @@ def require_published(directory, rows, tests):
     for row in kept:
         if row["verdict"] != row["program"] + ".verdict" or row["verdict_id"] == row["id"]:
             raise AssertionError(f"the graph's record does not tie {row['program']} to its own verdict")
-        found.append(row | same_bytes(directory / row["verdict"], directory / row["program"]))
+        # Fang has no tests with `io` clauses, and the pinned rules then leave the program for them as an empty file.
+        beside = row["program"].endswith("/" + guard.IO_TARGET.rpartition(":")[2])
+        found.append(row | same_bytes(directory / row["verdict"], directory / row["program"], may_be_empty=beside))
         print(f"{row['program']} (artifact {row['id']}), which {row['test']} runs, is byte for byte its verdict (artifact "
               f"{row['verdict_id']}): {found[-1]['bytes']} bytes, SHA-256 {found[-1]['sha256']}", flush=True)
     return found
