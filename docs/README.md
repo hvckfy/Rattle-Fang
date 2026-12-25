@@ -28,7 +28,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [URL-encoded form input](FORM_INPUT.md) | Implemented URL-encoded form-body decoding, limits and failure cases. |
 | [WebSocket diagnostics](../benchmarks/websocket/README.md) | Matched echo/session measurements and limits. |
 | [Redis/Valkey](../packages/fang-redis/README.md) and [TLS](../packages/fang-redis/tls/README.md) | Bounded RESP2 client, pipeline and pool; optional authenticated TLS. |
-| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed query and pool; optional TLS and SCRAM. |
+| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed query, strict command/count acknowledgement and pool; optional TLS and SCRAM. |
 | [MySQL / MariaDB](../packages/fang-mysql/README.md) | Experimental native prepared statements, typed values, transactions and bounded pool over mandatory verified TLS. |
 | [SQLite](../packages/fang-sqlite/README.md) | Bounded typed prepared statements, transactions and explicit synchronous storage limits; conditional foreign contracts. |
 | [Resilience policies](../packages/fang-resilience/README.md) | Fixed endpoint registration, circuit and bulkhead admission, deadlines, retry budget and health metrics. |
