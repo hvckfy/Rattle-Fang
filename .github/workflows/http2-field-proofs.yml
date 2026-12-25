@@ -1,0 +1,74 @@
+name: Fang HTTP/2 field scalar proofs
+
+on:
+  pull_request:
+    paths:
+      - 'src/http2_fields.rt'
+      - 'src/http2_fields/**'
+      - 'src/hpack*.rt'
+      - 'src/http2_session.rt'
+      - 'src/http2_server.rt'
+      - 'src/protocol.rt'
+      - 'src/lib.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'tests/http2_fields/**'
+      - 'tests/readiness_identity/check_proofs.py'
+      - 'tests/check_proof_graph.py'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazelversion'
+      - '.github/workflows/http2-field-proofs.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  field-scalar-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check the real graph, complete uncached tests and precise dual-owner mutations
+        env:
+          H2_FIELDS_HEAD: ${{ github.event.pull_request.head.sha }}
+          H2_FIELDS_BASE: ${{ github.event.pull_request.base.sha }}
+          H2_FIELDS_EVIDENCE_DIR: ${{ runner.temp }}/h2-fields-proof-evidence
+        run: |
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          python3 -I tests/http2_fields/check_proofs.py
+          test -s "$H2_FIELDS_EVIDENCE_DIR/mutations.json"
+      - name: Retain sanitized graph, proof and native byte witnesses
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http2-field-scalar-proofs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/h2-fields-proof-evidence/mutations.json
+          if-no-files-found: error
+          retention-days: 30
