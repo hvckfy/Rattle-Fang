@@ -29,6 +29,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_fields-bounds-default_tactic
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same

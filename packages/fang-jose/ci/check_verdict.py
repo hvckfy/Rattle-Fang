@@ -2103,6 +2103,7 @@ FANG_SOURCE_PATHS = [
     "src/hpack_table.rt",
     "src/html.rt",
     "src/http2_fields.rt",
+    "src/http2_fields/bounds.rt",
     "src/http2_frame.rt",
     "src/http2_server.rt",
     "src/http2_server/closing.rt",
@@ -3809,6 +3810,19 @@ def controls(value, provider, target, ledger, head):
                 reject("detached-extra-permit-source-" + name + "-" + suffix,
                        inputs_change(idx, lambda ids: ids.remove(identifier)),
                        "detached or ambiguous declared input: " + path)
+        # The private HTTP/2 field scalar helper is a real checked root
+        # input, not a declaration that may be dropped from one role.
+        suffix = "src/http2_fields/bounds.rt"
+        sources = [(p, i) for p, i in fang_inputs.items() if p.endswith(suffix)]
+        require(len(sources) == 1, "missing exact mapped-field source control")
+        path, identifier = sources[0]
+        for name in fang_roles:
+            idx = action_index(name)
+            require(unique_input(idx, path) == identifier,
+                    "inconsistent mapped-field source identity")
+            reject("detached-mapped-field-source-" + name,
+                   inputs_change(idx, lambda ids: ids.remove(identifier)),
+                   "detached or ambiguous declared input: " + path)
         foreign = baseline["producer_records"]["fang_jose.rti"]["checked_inputs"]
         foreign_sources = [(p, i) for p, i in foreign.items() if p.endswith("src/policy.rt")]
         require(len(foreign_sources) == 1, "missing real extra source control")
