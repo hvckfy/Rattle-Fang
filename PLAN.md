@@ -176,6 +176,8 @@ Every implementation task requires proof-enabled checks on GitHub-hosted `ubuntu
 
 [Optional resilience policies (#384)](https://github.com/hvckfy/Rattle-Fang/issues/384) are tracked independently from the default HTTP runtime. See the [package and operating limits](packages/fang-resilience/README.md) and [guarantee matrix](docs/GUARANTEES.md) for proof scope and hosted evidence. Do not equate state-machine fixtures with a proof of all transitions.
 
+[Optional service discovery (#388)](https://github.com/hvckfy/Rattle-Fang/issues/388): the first [independent static endpoint policy candidate](packages/fang-discovery/README.md) covers trusted numerical IPv4/IPv6 configuration, explicit finite capacity, stable unique membership and deterministic Ready-only round robin. Exact hosted proof/native/consumer verification required. DNS A/AAAA/SRV, TTL/refresh and stale bounds, verified endpoint identity, weighted/rendezvous alternatives and integration with [outbound HTTP (#288)](https://github.com/hvckfy/Rattle-Fang/issues/288) remain separate. No implied egress/SSRF protection, authority, retries or automatic default-core overhead. Cloud adapters and new dependencies require separate approval.
+
 ### Permanent formal verification track
 
 The [guarantee and evidence matrix](docs/GUARANTEES.md) records current production-linked contracts, finite test coverage and trusted assumptions separately from the acceptance goals below. [#156](https://github.com/hvckfy/Rattle-Fang/issues/156) tracks its initial publication; the contributor workflow requires updates when a contract, verified subset or assumption changes.
