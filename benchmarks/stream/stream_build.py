@@ -48,7 +48,7 @@ LOGIC = tuple((name, "external/rattle+" + folder) for name, folder in (
     ("RattleReordering", "/logic/reordering/src"), ("RattleLinuxHost", "/logic/linux/host/src"),
 ))
 # How many sources these folders have, and the SHA-256 over all of them: `logic_image`. Another compiler needs new values here.
-LOGIC_IMAGE = (1759, "0bbe1f9e537930b499621864a0ba557136df2e691b5976a519ded5bbe664d86e")
+LOGIC_IMAGE = (1759, "5ece5928df0a0ce15feb30f6c41fc9242866a43dd6710b1e95c27a4c115a46e1")
 LIBRARY = ("core", "os", "access", "global", "alloc", "heap", "std")
 ALONE = ("-O3", "--no-fallback", "--tests")
 THREADS = r"[1-9]\d*"
@@ -330,9 +330,9 @@ def tree_of(images):
 
 
 def logic_image(rows):
-    """How many sources the folders of the logic have together, and the hash over their names, folders and contents."""
-    lines = "".join(f"{row['name']}={row['folder']} {row['files']} {row['bytes']} {row['sha256']}\n" for row in rows)
-    return sum(row["files"] for row in rows), hashlib.sha256(lines.encode()).hexdigest()
+    """How many sources the folders of the logic have together, and the hash over their names and folders and each source's path, size and content."""
+    lines = "".join(f"{row['name']}={row['folder']} {row['files']}\n" + "".join(f"{value['bytes']} {value['sha256']}  {path}\n" for path, value in sorted(row["sources"].items())) for row in rows)
+    return sum(len(row["sources"]) for row in rows), hashlib.sha256(lines.encode()).hexdigest()
 
 
 def checkout_of(fang):
@@ -490,7 +490,7 @@ def check_producers(record, arm):
         what, output = f"{rule['mnemonic']} of {rule['owner']}", rule["output"]
         need(isinstance(row, dict) and set(row) == {"owner", "mnemonic", "runner", "cached", "arguments", "environment", "logic", "inputs", "output"}
              and (row["owner"], row["mnemonic"]) == (rule["owner"], rule["mnemonic"]), f"{arm} does not have {what} in its place")
-        need(type(row["runner"]) is str and row["runner"] and type(row["cached"]) is bool, f"{arm} does not say how {what} ran")
+        need(type(row["runner"]) is str and row["runner"] and row["cached"] is row["runner"].endswith("cache hit"), f"{arm} does not say how {what} ran")
         words = row["arguments"]
         need(len(words) == len(rule["arguments"]) and all(type(word) is str and (word == given if given is not None else re.fullmatch(THREADS, word))
                                                           for word, given in zip(words, rule["arguments"])), f"{arm} has another command of {what}")
@@ -504,7 +504,8 @@ def check_producers(record, arm):
                 need(value["maker"] is None and value["files"] == 1 and type(value["id"]) is int and sources.setdefault(path, value) == value, f"{arm} has {what} with another {name_of(path)}")
                 need(value["sha256"] == SCRIPTS.get(path, value["sha256"]), f"{arm} has another {name_of(path)} than the pinned rules")
         found = dict(row["output"])
-        need(found.pop("path", None) == output and is_image(found, "id", "files") and type(found["id"]) is int and found["bytes"] > 0, f"{arm} does not name what {what} made")
+        need(found.pop("path", None) == output and is_image(found, "id", "files") and type(found["id"]) is int and found["bytes"] > 0
+             and type(found["files"]) is int and (found["files"] > 0 if output in TREES else found["files"] == 1), f"{arm} does not name what {what} made")
         made[output] = found | dict(maker=f"{row['owner']} {row['mnemonic']}")
         need(output not in files or files[output] == made[output], f"{arm} was built with another {name_of(output)} than {what} made")
     numbers = {path: value["id"] for path, value in (files | made | sources).items()}
@@ -525,9 +526,9 @@ def check_record(record, arm):
     need([(row["owner"], row["mnemonic"]) for row in rows] == list(ACTIONS), f"{arm} does not hold every action of Fang and of the server once")
     need(all(is_image({name: value for name, value in row.items() if name not in ("name", "folder", "sources")}, "files") and type(row["files"]) is int and row["files"] > 0 for row in logic)
          and [(row["name"], row["folder"]) for row in logic] == list(LOGIC), f"{arm} does not hold the logic of the pinned compiler")
-    need(logic_image(logic) == LOGIC_IMAGE, f"{arm} has other sources of the logic than the pinned compiler: {logic_image(logic)}")
     need(all(isinstance(row["sources"], dict) and all(map(is_image, row["sources"].values())) and tree_of(row["sources"]) == {name: row[name] for name in ("files", "bytes", "sha256")}
              for row in logic), f"{arm} does not list the sources of its logic")
+    need(logic_image(logic) == LOGIC_IMAGE, f"{arm} has other sources of the logic than the pinned compiler: {logic_image(logic)}")
     check_producers(record, arm)
     paths = {value["id"]: path for path, value in files.items()}
     for row in rows:
@@ -560,7 +561,8 @@ def check_records(records, metadata):
         need(record["files"][COMPILER]["sha256"] == records["base-1"]["files"][COMPILER]["sha256"], "the builds did not have one compiler")
         first, second = (images(found, lambda path, _: path.startswith(RATTLE) or path == FIXTURE) for found in (record, records["base-1"]))
         need(first == second, f"{arm} was built with another library, checked logic or server's source than base-1")
-        first, second = ([(row["arguments"], {path: value["sha256"] for path, value in row["inputs"].items()}, row["output"]["sha256"]) for row in found["producers"]]
+        # What each made is read by a later one or stands among the files above.
+        first, second = ([(row["arguments"], {path: (value["files"], value["bytes"], value["sha256"]) for path, value in row["inputs"].items()}) for row in found["producers"]]
                          for found in (record, records["base-1"]))
         need(first == second, f"the compiler or the logic of {arm} was made in another way than that of base-1")
         twin = records[f"{build}-1"]

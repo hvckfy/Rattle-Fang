@@ -90,7 +90,7 @@ class Build:
             words, part = ["4" if word is None else word.replace("{bin}", BIN) for word in step["arguments"]], self.logic[2 * step["logic"][0]:2 * step["logic"][1]]
             self.entries.append(dict(
                 commandArgs=words, environmentVariables=copy.deepcopy(step["environment"]), inputs=[found for path in step["reads"] for found in files(path)] + [file(path, "logic") for path in part],
-                listedOutputs=[full(step["output"])], mnemonic=step["mnemonic"], runner="disk cache hit" if number else "processwrapper-sandbox", cacheHit=bool(number), status="", exitCode=0,
+                listedOutputs=[full(step["output"])], mnemonic=step["mnemonic"], runner="disk cache hit" if number % 2 else "processwrapper-sandbox", cacheHit=bool(number % 2), status="", exitCode=0,
                 targetLabel=step["owner"], actualOutputs=files(step["output"])))
             self.act(step["owner"], step["mnemonic"], [step["output"]], [*step["reads"], *part], list(words))
             self.graph["actions"][-1]["environmentVariables"] = [dict(key=item["name"], value=item["value"]) for item in step["environment"]]
@@ -208,7 +208,7 @@ def swap(flag, first, second):
 
 # The fixture's folders hold two small sources each.
 REAL_IMAGE = build.LOGIC_IMAGE
-build.LOGIC_IMAGE = build.logic_image([dict(name=name, folder=folder, **build.tree_of({path: build.image(file(path, "logic")) for path in ("A.antt", "B/C.antt")}))
+build.LOGIC_IMAGE = build.logic_image([dict(name=name, folder=folder, sources={path: build.image(file(path, "logic")) for path in ("A.antt", "B/C.antt")}, files=2)
                                        for name, folder in LOGIC])
 
 
@@ -220,8 +220,8 @@ class Evidence(unittest.TestCase):
     def test_a_good_build_leaves_a_record_without_paths_of_the_machine(self):
         found = record("base-1")
         self.assertEqual(found["server"], dict(bytes=6, sha256=hashlib.sha256(b"server").hexdigest()))
-        self.assertEqual((len(found["actions"]), found["library_actions_from_a_cache"], len(found["logic"])), (11, 7, 42))
-        self.assertEqual([(row["owner"], row["cached"]) for row in found["producers"]], [(step["owner"], bool(number)) for number, step in enumerate(PRODUCERS)])
+        self.assertEqual((len(found["actions"]), found["library_actions_from_a_cache"], len(found["logic"])), (11, 4, 42))
+        self.assertEqual([(row["owner"], row["cached"]) for row in found["producers"]], [(step["owner"], bool(number % 2)) for number, step in enumerate(PRODUCERS)])
         self.assertEqual([row["logic"] for row in found["actions"]], [0, 0, 41, 41, 41, 41, 0, 41, 41, 42, 0])
         self.assertEqual((found["started"], found["last_started"]), ("2026-12-25T00:00:00.5Z", "2026-12-25T00:00:10.5Z"))
         self.assertNotIn("bazel-out", json.dumps(found))
@@ -604,14 +604,14 @@ def producer_damage(number):
         return lambda record: change(record["producers"][number])
     path = PRODUCERS[number]["reads"][-1]
     return ((row(lambda found: found.update(more=1)), "in its place"), (row(lambda found: found.pop("cached")), "in its place"), (row(lambda found: found.update(owner="@@evil//:evil")), "in its place"),
-            (row(lambda found: found.update(runner="")), "does not say how"), (row(lambda found: found.update(cached=1)), "does not say how"), (row(lambda found: found["arguments"].append("x")), "another command"),
+            (row(lambda found: found.update(runner="")), "does not say how"), (row(lambda found: found.update(cached=1)), "does not say how"), (row(lambda found: found.update(cached=not found["cached"])), "does not say how"), (row(lambda found: found["arguments"].append("x")), "another command"),
             (row(lambda found: found["arguments"].__setitem__(2, None)), "another command"), (row(lambda found: found["arguments"].__setitem__(-1, "x")), "another command"),
             (row(lambda found: found.update(environment=[dict(name="A", value="b")])), "another environment"), (row(lambda found: found.update(logic=[1, 1])), "another part of the logic"),
             (row(lambda found: found["inputs"].pop(path)), "with other inputs"), (row(lambda found: found["inputs"].update(x=dict(found["inputs"][path]))), "with other inputs"),
             (row(lambda found: found["inputs"][path].update(sha256="x")), "with other inputs"), (row(lambda found: found["inputs"][path].update(id=None)), "the one made before|with another"),
             (row(lambda found: found["inputs"][path].update(maker="@@evil//:evil Genrule")), "the one made before|with another"), (row(lambda found: found["inputs"][path].update(files=9)), "the one made before|with another"),
             (row(lambda found: found["output"].update(path="bin/x")), "does not name what"), (row(lambda found: found["output"].update(bytes=0)), "does not name what"),
-            (row(lambda found: found["output"].update(id=None)), "does not name what"), (row(lambda found: found["output"].update(sha256="5" * 64)), "the one made before|was built with another"))
+            (row(lambda found: found["output"].update(id=None)), "does not name what"), *((row(lambda found, files=files: found["output"].update(files=files)), "does not name what") for files in (0, None, "x")), (row(lambda found: found["output"].update(sha256="5" * 64)), "the one made before|was built with another"))
 
 
 class Records(unittest.TestCase):
@@ -652,14 +652,14 @@ class Records(unittest.TestCase):
         def other(arm, path):
             return lambda records, kept: records[arm]["files"][path].update(sha256="5" * 64)
 
-        def alike(arm, *paths):
-            """A file has another hash wherever the record of a build has it."""
+        def alike(arm, *paths, **new):
+            """A file has another hash, or another size, wherever the record of a build has it."""
             def change(records, kept):
                 for path in paths:
                     found = [records[arm]["files"].get(path, {})] + [row["inputs"].get(path, {}) for row in records[arm]["producers"]] + [
                         row["output"] for row in records[arm]["producers"] if row["output"]["path"] == path]
                     for item in filter(None, found):
-                        item.update(sha256="5" * 64)
+                        item.update(new or dict(sha256="5" * 64))
             return change
         for change, reason in (
                 (lambda records, kept: records.pop("head-2"), "four builds"), (lambda records, kept: records.update(other=records["base-1"]), "four builds"),
@@ -675,9 +675,9 @@ class Records(unittest.TestCase):
                 (alike("head-1", TREES[1]), "another library, checked logic"), (other("head-1", TREES[1]), "another checked_linux_logic than"), (other("head-2", COMPILER), "another rattle than"),
                 (lambda records, kept: records["head-1"]["files"][TREES[0]].update(files=3), "another checked_logic than"),
                 # The two lists that no step of Fang reads.
-                (alike("head-1", LIBRARIES + "bazel/compiler_logic.hashes"), "made in another way"), (alike("base-2", LIBRARIES + "bazel/stated_logic.hashes"), "made in another way"),
+                (alike("head-1", LIBRARIES + "bazel/compiler_logic.hashes", bytes=5), "made in another way"), (alike("head-1", LIBRARIES + "bazel/compiler_logic.hashes"), "made in another way"), (alike("base-2", LIBRARIES + "bazel/stated_logic.hashes"), "made in another way"),
                 (lambda records, kept: [row["arguments"].__setitem__(row["arguments"].index("--threads") + 1, "5") for row in records["head-1"]["producers"] if "--threads" in row["arguments"]], "made in another way"),
-                (other("base-2", LIBRARIES + "library/std/std.theorem"), "another library, checked logic"), (lambda records, kept: records["head-2"]["logic"][7].update(sha256="5" * 64), "other sources of the logic"),
+                (other("base-2", LIBRARIES + "library/std/std.theorem"), "another library, checked logic"), (lambda records, kept: records["head-2"]["logic"][7].update(sha256="5" * 64), "does not list the sources of its logic"),
                 (lambda records, kept: kept["binaries"].update({"head-2": dict(bytes=6, sha256="5" * 64)}), "not the server that its build made")):
             with self.subTest(reason=reason):
                 self.refuse(change, reason)
@@ -729,7 +729,13 @@ class Records(unittest.TestCase):
                 (base(lambda record: record["logic"][5].update(files=True)), "does not hold the logic"),
                 (base(lambda record: record["logic"][5]["sources"].pop("A.antt")), "does not list the sources"), (base(lambda record: record["logic"][5]["sources"].update(x=None)), "does not list the sources"),
                 (base(lambda record: record["logic"][5].update(sources=[])), "does not list the sources"), (top(producers=None), "does not say how its compiler"), (base(lambda record: record["producers"].pop()), "does not say how its compiler"),
-                (base(lambda record: record["producers"].reverse()), "in its place"), *((base(change), reason) for number in range(7) for change, reason in producer_damage(number)), (base(lambda record: record["logic"][5].update(sha256=None)), "does not hold the logic")):
+                (base(lambda record: record["producers"].reverse()), "in its place"), *((base(change), reason) for number in range(7) for change, reason in producer_damage(number)),
+                # A source that takes another artifact's number, and lists that no step of Fang reads with more than one file.
+                *((base(lambda record, path=path: [row["inputs"][path].update(id=record["files"][theorem]["id"]) for row in record["producers"] if path in row["inputs"]]), "one artifact for two files")
+                  for path in (build.SETUP, build.BUILT, build.HASHER)),
+                (base(lambda record: (record["producers"][1]["output"].update(files=2), record["producers"][2]["inputs"][PRODUCERS[1]["output"]].update(files=2))), "does not name what"),
+                # A byte more in one source of the logic and one less in another: their sum stays the same.
+                (base(lambda record: (record["logic"][5]["sources"]["A.antt"].update(bytes=6), record["logic"][5]["sources"]["B/C.antt"].update(bytes=4))), "other sources of the logic"), (base(lambda record: record["logic"][5].update(sha256=None)), "does not hold the logic")):
             with self.subTest(reason=reason):
                 self.refuse(change, reason)
 
