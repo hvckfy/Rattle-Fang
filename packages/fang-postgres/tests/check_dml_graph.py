@@ -735,7 +735,7 @@ def verify(value):
         if step in ("contracts", "theorem", "bodies"):
             if target in (LIB, TEST):
                 root, sources = "src/lib.rt", SOURCE_FILES
-                proof = {"Lib.antt=proofs/Lib.antt"} if step == "theorem" else set()
+                proof = {"Lib.antt=proofs/Lib.antt", "Invariants.antt=proofs/Invariants.antt"} if step == "theorem" else set()
                 spec = {"Lib.antt=specs/Lib.antt"} if name == TEST + ".theorem" else set()
                 if step == "contracts":
                     proof = {"Lib.antt=specs/Lib.antt"}
@@ -1081,6 +1081,13 @@ def controls(value, report):
                           "wrong exact local AnTT selectors"))
     results.append(reject("bare local proof word", change_args(t, lambda words: words.insert(-2, "proofs/Lib.antt")),
                           "wrong exact crate root"))
+    invariant = "Invariants.antt=proofs/Invariants.antt"
+    results.append(reject("missing selected decimal loop invariant", change_args(t, lambda words:
+                          remove_selector(words, "--antt", invariant)), "wrong exact local AnTT selectors"))
+    invariant_id = graph.source(graph.actions[tc], "proofs/Invariants.antt")
+    results.append(reject("detached selected decimal loop invariant source",
+                          change_inputs(tc, lambda ids: ids.remove(invariant_id)),
+                          "missing or competing exact declared input"))
     results.append(reject("detached own linked contracts", change_inputs(t, lambda ids: ids.remove(own_id)),
                           "missing or competing exact declared input"))
     results.append(reject("own contracts output is an input", change_inputs(contract, lambda ids: ids.add(own_id)),
@@ -1250,7 +1257,7 @@ def controls(value, report):
     results.append(reject("repeated pinned standard theorem exclusion",
         change_args(proof, lambda words: words.__setitem__(slice(-2,-2),
                     ["--unproved-module", exclusions[0]])), "repeated flag value"))
-    require(len(results) == 57, "wrong graph control count")
+    require(len(results) == 59, "wrong graph control count")
     require(verify(copy.deepcopy(value)) == report, "equivalent graph copy differs")
     return results
 

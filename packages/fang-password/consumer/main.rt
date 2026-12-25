@@ -40,6 +40,51 @@ fn queued(workers:&PasswordWorkers,password:&[u8],stored:Option<&[u8]>) -> Passw
     }
 }
 
+// Independent fixture runs on a CI thread, not an HTTP worker. Busy
+// attempts dispose their own preparation and never retain decoded bytes.
+fn prepared(workers:&PasswordWorkers,password:&[u8],stored:Option<&[u8]>) -> PasswordCompletion {
+    let admission=Instant::now();
+    let mut ticket=loop {
+        let reservation=match stored {
+            Some(_)=>workers.prepare_verify(password.len()),
+            None=>workers.prepare_hash(password.len()),
+        };
+        let mut grant=match reservation {
+            Ok(grant)=>grant,
+            Err(QueueError::Busy)=>{
+                assert!(admission.elapsed()<Duration::from_secs(30));
+                thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            Err(_)=>panic!("synthetic preparation admission failed"),
+        };
+        grant.password_mut().copy_from_slice(password);
+        if let Some(phc)=stored { grant.stored_mut().unwrap().copy_from_slice(phc); }
+        match grant.commit() {
+            Ok(ticket)=>break ticket,
+            Err(QueueError::Busy)=>{
+                assert!(admission.elapsed()<Duration::from_secs(30));
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(_)=>panic!("synthetic preparation commit failed"),
+        }
+    };
+    let start=Instant::now();
+    loop {
+        match ticket.poll() {
+            TicketPoll::Ready(result)=>{
+                assert!(matches!(ticket.poll(),TicketPoll::Gone));
+                return result;
+            }
+            TicketPoll::Pending=>{
+                assert!(start.elapsed()<Duration::from_secs(30));
+                thread::sleep(Duration::from_millis(1));
+            }
+            TicketPoll::Gone=>panic!("synthetic preparation result missing"),
+        }
+    }
+}
+
 fn main() -> io::Result<()> {
     let mut args = std::env::args();
     let _ = args.next_bytes();
@@ -64,6 +109,10 @@ fn main() -> io::Result<()> {
             // No generated hash or successful verification is permitted.
             assert!(matches!(gate.hash(password), Err(Error::Unavailable) | Err(Error::Backend)));
             assert_eq!(gate.verify(password, phc), Err(Error::Unavailable));
+            assert!(matches!(prepared(&workers,password,Some(phc)),
+                PasswordCompletion::Verify(Err(Error::Unavailable))));
+            assert!(matches!(prepared(&workers,password,None),
+                PasswordCompletion::Hash(Err(Error::Unavailable)) | PasswordCompletion::Hash(Err(Error::Backend))));
             if password == b"synthetic password" {
                 assert!(matches!(queued(&workers,password,Some(phc)),
                     PasswordCompletion::Verify(Err(Error::Unavailable))));
@@ -92,7 +141,16 @@ fn main() -> io::Result<()> {
                 assert_eq!(gate.verify(password,from_worker.as_bytes()),Ok(true));
                 from_worker
             } else { new_hash };
-            output.write_all(new_hash.as_bytes())?;
+            // Retain original synchronous and real direct-queue controls.
+            // Every independent returned row now uses the real prepared
+            // worker path (including NUL/UTF-8, empty and maximum length).
+            assert!(matches!(prepared(&workers,password,Some(phc)),PasswordCompletion::Verify(Ok(true))));
+            assert!(matches!(prepared(&workers,b"wrong",Some(phc)),PasswordCompletion::Verify(Ok(false))));
+            let PasswordCompletion::Hash(Ok(from_prepared)) = prepared(&workers,password,None)
+                else { panic!("synthetic prepared hash failed"); };
+            assert!(from_prepared.as_bytes()!=new_hash.as_bytes());
+            assert_eq!(gate.verify(password,from_prepared.as_bytes()),Ok(true));
+            output.write_all(from_prepared.as_bytes())?;
             output.write_all(b"\n")?;
         }
     }
