@@ -24,6 +24,18 @@ pub(super) fn queue_room(queued:usize,maximum:usize)->bool
     ensures { result ≡ ltb queued maximum }
 { queued < maximum }
 
+// Prepared owners reserve their future queue position as well as a slot.
+#[total]
+pub(super) fn pending_total(queued: usize, preparing: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb (queued + preparing) 64) (Some (queued + preparing)) None
+    }
+{
+    let sum = queued as u128 + preparing as u128;
+    if sum > MAX_QUEUED as u128 { return None; }
+    Some(sum as usize)
+}
+
 #[total]
 pub(super) fn charge(used:usize,offered:usize,limit:usize)->Option<usize>
     ensures { result ≡ cond (leb (used + offered) limit) (Some (used + offered)) None }
