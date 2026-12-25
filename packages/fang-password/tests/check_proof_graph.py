@@ -802,8 +802,15 @@ def controls(value, kind, report):
             "missing or detached same-producer side artifact")
     refused(verdict, lambda a: arguments(a, lambda w: w.__setitem__(w.index("--bodies"), "--different")),
             "bare, repeated or wrong-selector artifact word")
+    # The independent consumer resolves the canonical external package
+    # from this exact shared theorem before checking each role owner.
+    # Replacing its owner with the local verdict is rejected there first;
+    # native uses the direct same-root owner check. Require the exact
+    # first rejection for each graph, not either reason or any failure.
+    owner_rejection = ("unexpected external repository" if kind == "consumer"
+                       else "unexpected actual producer owner or mnemonic")
     refused(theorem, lambda a: a.__setitem__("targetId", action(verdict)["targetId"]),
-            "unexpected actual producer owner or mnemonic")
+            owner_rejection)
     refused(program, lambda a: arguments(a, lambda w: w.__setitem__(-2, "wrong-verdict")),
             "publish detached from conditional verdict")
     for flag in ("--only", "--trial", "--no-callees", "--records", "--mir"):
