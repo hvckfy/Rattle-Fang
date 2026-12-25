@@ -1,10 +1,14 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌+◌
-from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
+from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given,
+    protocol-head_lines-impl-Lines-run-given
 from Rattle.fang.specs use capped_decimal, hpack_trim
+from Rattle.fang.specs.HeadLines use plain
 from Rattle.fang.types use MAX_STREAM_LIMIT
+from native.List use length, take
+from std.Bool use true
 from std.Path use ◌≡◌
 
 -- Reading the rest from the current size gives what reading the whole field from zero does.
@@ -13,6 +17,13 @@ content_length-decode = record {
   loop-byte = λ now.
       capped_decimal (MAX_STREAM_LIMIT + 1) now.size now.byte-iterator
       ≡ capped_decimal (MAX_STREAM_LIMIT + 1) 0 now.field.now;
+}
+
+abbrev pub protocol-head_lines-impl-Lines-run {𝓁} : protocol-head_lines-impl-Lines-run-given {𝓁, _}
+protocol-head_lines-impl-Lines-run = record {
+  loop-count = λ now.
+      now.count ≤ now.most × now.most ≤ length now.bytes.now × plain (take now.count now.bytes.now) ≡ true;
+  loop-count-measure = λ now. now.most - now.count;
 }
 
 -- Removing the oldest field leaves the same first fitting suffix. Positive

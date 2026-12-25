@@ -17,6 +17,28 @@ pub struct CommandResult {
     pub status: TransactionStatus,
 }
 
+/// Synchronous typed operations for a caller-owned session or an exclusive
+/// pool lease. A generic repository borrows its caller's value mutably:
+/// query results own their data, and no method lends or takes a raw Session,
+/// transport, lease, or callback. This is not a trusted authentication trait;
+/// an application must choose its concrete implementation and SQL policy.
+///
+/// Use the strict command method with an explicit COMMIT tag and Idle state
+/// for acknowledged writes. The legacy inherent commit convenience method is
+/// deliberately not included. Session preserves a synchronized SQLSTATE;
+/// SessionLease conservatively closes the transport on any failed declared
+/// COMMIT, keeping the charge until the lease is released or dropped.
+pub trait SessionOperations {
+    fn transaction_status(&self) -> Option<TransactionStatus>;
+    fn query(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<QueryResult, Error>;
+    fn query_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration)
+        -> Result<QueryResult, Error>;
+    fn query_command_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        expected_tag: &[u8], expected_status: TransactionStatus, timeout: Duration) -> Result<CommandResult, Error>;
+    fn begin(&mut self) -> Result<(), Error>;
+    fn rollback(&mut self) -> Result<(), Error>;
+}
+
 fn io_error(error: io::Error) -> Error {
     match error.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout,
@@ -317,6 +339,20 @@ impl<T: Transport> Session<T> {
         Err(Error::Protocol)
     }
 
+    // A failed declared COMMIT cannot authorize pooled reuse, even if an
+    // ordinary SQLSTATE synchronized back to Idle. Keep the Session object
+    // in the lease (and thus the charge); only close its transport.
+    pub(crate) fn finish_leased_command(&mut self, commit: bool, succeeded: bool)
+        ensures { self.new.timeout ≡ self.old.timeout }
+        ensures { self.new.status ≡ self.old.status }
+        ensures { commit ≡ true → succeeded ≡ false → self.new.stream ≡ None }
+        ensures { (commit ≡ false ⊎ succeeded ≡ true) → self.new ≡ self.old }
+    {
+        if commit && !succeeded {
+            self.stream = None;
+        }
+    }
+
     // A synchronized query alone does not confirm a reset. Require NoData
     // (even a zero-column RowDescription is different) and the exact tag.
     pub(crate) fn discard_all(&mut self, deadline: &Deadline) -> Result<bool, Error> {
@@ -395,6 +431,27 @@ impl<T: Transport> Session<T> {
             None => Ok(()),
         }
     }
+}
+
+impl<T: Transport> SessionOperations for Session<T> {
+    fn transaction_status(&self) -> Option<TransactionStatus> { Session::transaction_status(self) }
+
+    fn query(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<QueryResult, Error> {
+        Session::query(self, sql, parameters)
+    }
+
+    fn query_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration)
+        -> Result<QueryResult, Error> {
+        Session::query_with_timeout(self, sql, parameters, timeout)
+    }
+
+    fn query_command_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        expected_tag: &[u8], expected_status: TransactionStatus, timeout: Duration) -> Result<CommandResult, Error> {
+        Session::query_command_with_timeout(self, sql, parameters, expected_tag, expected_status, timeout)
+    }
+
+    fn begin(&mut self) -> Result<(), Error> { Session::begin(self) }
+    fn rollback(&mut self) -> Result<(), Error> { Session::rollback(self) }
 }
 
 fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expected_command: Option<&[u8]>)

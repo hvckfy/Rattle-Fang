@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang_postgres::{Connection, Error, Pool, TransactionStatus, MAX_FRAME_BYTES};
+use fang_postgres::{CommandResult, Connection, Error, Pool, SessionOperations, TransactionStatus, MAX_FRAME_BYTES};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -582,6 +582,45 @@ fn reset_replies() -> io::Result<()> {
     pool_reset(b"n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I", Ok(()))
 }
 
+fn commit_through_scope<S: SessionOperations>(db: &mut S, timeout: Duration) -> Result<CommandResult, Error> {
+    db.query_command_with_timeout("BEGIN", &[], b"BEGIN", TransactionStatus::InTransaction, timeout)?;
+    db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, timeout)
+}
+
+// Even CommandComplete without ReadyForQuery is not acknowledgement. The
+// exact peer observes one BEGIN and one COMMIT, then no replay/reset/Terminate.
+fn leased_commit_without_ready() -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let t = thread::spawn(move || -> io::Result<()> {
+        let mut stream = peer(listener, AUTHENTICATED_IDLE)?;
+        consume_query(&mut stream, b"\0BEGIN\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T")?;
+        consume_query(&mut stream, b"\0COMMIT\0\0\0")?;
+        stream.write_all(b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0bCOMMIT\0")?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut byte = [0; 1];
+        assert_eq!(stream.read(&mut byte)?, 0);
+        Ok(())
+    });
+    let first = AtomicBool::new(true);
+    let timeout = Duration::from_secs(2);
+    let pool = Pool::with_connector(1, timeout, move |remaining| {
+        if !first.swap(false, Ordering::SeqCst) { return Err(Error::AuthenticationRequired); }
+        Connection::connect_loopback_trust(port, "fang", "fang", remaining)
+    }).unwrap();
+    let mut lease = pool.checkout(timeout).unwrap();
+    assert_eq!(commit_through_scope(&mut lease, timeout), Err(Error::Io));
+    assert_eq!(lease.transaction_status(), None);
+    assert_eq!(lease.query("SELECT 1", &[]), Err(Error::Closed));
+    assert!(matches!(pool.checkout(Duration::from_millis(50)), Err(Error::Timeout)));
+    assert_eq!(lease.release(), Err(Error::TransactionState));
+    assert!(matches!(pool.checkout(timeout), Err(Error::AuthenticationRequired)));
+    t.join().unwrap()?;
+    println!("Exact scoped COMMIT truncation: no replay, no reset, charge retained until disposal");
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     refuse(b"R\0\0\0\x08\0\0\0\x03", Error::AuthenticationRequired)?;
     refuse(b"R\xff\xff\xff\xff", Error::Limit)?;
@@ -592,6 +631,7 @@ fn main() -> io::Result<()> {
     partial_io::check_commands();
     partial_header()?;
     reset_replies()?;
+    leased_commit_without_ready()?;
     println!("Malformed peer, deadline and pool reset tests passed");
     Ok(())
 }
