@@ -657,8 +657,15 @@ class Published(unittest.TestCase):
             self.assertEqual([line.partition(": its graph is accepted again")[0] for line in self.replay(folder).splitlines() if "its graph" in line], list(names))
             # Where the compiler's repository isn't at hand, the digest of its files is taken as recorded.
             self.replay(folder, None)
-            with self.assertRaisesRegex(AssertionError, "does not follow from the files"):
-                self.replay(folder, {"files": 3, "sha256": "d" * 64})
+            for other in ({"files": 3, "sha256": "d" * 64}, {"files": 4, "sha256": "c" * 64}):
+                with self.assertRaisesRegex(AssertionError, "the compiler's repository at hand is not the one that .* was built with"):
+                    self.replay(folder, other)
+            # A checkout that no longer has the files of its commit replays nothing, though the runs are the ones it was built from.
+            for name in ("tests/exchange.rt", "BUILD.bazel", gate.FRAME):
+                now = self.worktree()
+                with self.stand_in(), unittest.mock.patch.object(gate, "committed", lambda: now | {name: now[name] + b"#"}), \
+                        self.assertRaisesRegex(AssertionError, re.escape(f"the run is not made from the files of the commit: ['{name}'], 0 more")):
+                    gate.replay(folder)
             # A second run of the same name may not take the place of the first.
             with self.assertRaises(FileExistsError), self.stand_in():
                 gate.keep_run(folder, names[-1], json.dumps({"published": self.rows}), self.rows[:2], self.root / "runs")
@@ -776,7 +783,7 @@ class Published(unittest.TestCase):
         # Without the repository only the other runs show that one of them had another compiler.
         folder = self.kept()
         record(lambda found: found["toolchain"].update(files=4))(folder)
-        with self.assertRaisesRegex(AssertionError, "read other files of the compiler's repository"):
+        with self.assertRaisesRegex(AssertionError, "had other files of the compiler's repository"):
             self.replay(folder, None)
         for path in ("s3cr3t", "s3cr3t/more"):
             folder = self.kept()
@@ -848,6 +855,7 @@ class Published(unittest.TestCase):
                     path.unlink()
                     path.write_bytes(files[name])
                 self.assertEqual(gate.sources_digest(folder), whole)
+            (folder / "tools").mkdir()
             for name in gate.UNKNOWN:
                 (folder / name).write_text("")
                 refused(re.escape(f"['{name}'], 0 more"))
@@ -911,20 +919,37 @@ class Published(unittest.TestCase):
         parents = [0, 1, 2, 3, 4, 5, 0, 7, 8, 9, 8, 11, 0]
         graph = json.dumps({"targets": [], "actions": [], "pathFragments": [{"id": at + 1, "label": part, "parentId": above} for at, (part, above) in enumerate(zip(parts, parents))],
                             "artifacts": [{"id": at, "pathFragmentId": at} for at in (6, 10, 12, 13)]})
-        for name in ("build/rattle", "bazel/run_tests.sh"):
-            (folder / name).parent.mkdir(parents=True)
+        sources = ("BUILD.bazel", "MODULE.bazel", "antt/lib/a.antt", "bazel/run_tests.sh", "library/std/src/lib.rt", "logic/b/c.antt")
+        for name in (*sources, "build/rattle", "build/log", "s3cr3t"):
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
             (folder / name).write_text(name)
         with unittest.mock.patch.dict(os.environ, {"RATTLE_WORKSPACE": str(folder)}):
             found = gate.toolchain(graph)
-            lines = "".join(f"{hashlib.sha256(name.encode()).hexdigest()}  {name}\n" for name in ("bazel/run_tests.sh", "build/rattle"))
-            self.assertEqual(found, {"files": 2, "sha256": hashlib.sha256(lines.encode()).hexdigest()})
-            (folder / "build/rattle").write_text("other")
-            self.assertNotEqual(gate.toolchain(graph), found)
-            (folder / "build/rattle").unlink()
-            with self.assertRaises(FileNotFoundError):
-                gate.toolchain(graph)
+            # All sources, whether the graph names them or not, and of what is built only what it names.
+            lines = "".join(f"{hashlib.sha256(name.encode()).hexdigest()}  {name}\n" for name in sorted((*sources, "build/rattle")))
+            self.assertEqual(found, {"files": 7, "sha256": hashlib.sha256(lines.encode()).hexdigest()})
+            for name in (*sources, "build/rattle"):
+                (folder / name).write_text("other")
+                self.assertNotEqual(gate.toolchain(graph), found)
+                (folder / name).write_text(name)
+            (folder / "library/std/src/more.rt").write_text("")
+            self.assertEqual(gate.toolchain(graph)["files"], 8)
+            (folder / "library/std/src/more.rt").unlink()
+            for name in ("build/rattle", "bazel/run_tests.sh", "MODULE.bazel"):
+                (folder / name).unlink()
+                with self.assertRaisesRegex(AssertionError, "lacks files of this build: 1$"):
+                    gate.toolchain(graph)
+                (folder / name).write_text(name)
+            self.assertEqual(gate.toolchain(graph), found)
             del os.environ["RATTLE_WORKSPACE"]
             self.assertIsNone(gate.toolchain(graph))
+
+    def test_a_replay_knows_every_file_of_the_compiler_that_the_build_read(self):
+        """The kept graph leaves steps out. What only those read must be among the sources that count anyway."""
+        with self.stand_in(), unittest.mock.patch.object(gate, "toolchain", lambda text: {"files": len(text), "sha256": "c" * 64}), \
+                unittest.mock.patch.object(gate.guard, "sources_of", lambda root: []), unittest.mock.patch.object(gate, "sources_digest", lambda *_, **__: "d" * 64), \
+                self.assertRaisesRegex(AssertionError, "that a replay would not know"):
+            gate.keep_run(self.root / "kept", "checkout", json.dumps({"published": self.rows}, indent=1), self.rows, self.root)
 
     def test_no_run_is_accepted_without_its_graph(self):
         with unittest.mock.patch.object(gate, "bazel", lambda *_, **__: types.SimpleNamespace(returncode=1, stdout=json.dumps({"published": self.rows}), stderr="broken")), self.stand_in(), \

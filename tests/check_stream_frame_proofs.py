@@ -11,7 +11,7 @@ With `--keep DIRECTORY` each of them leaves there its verdicts, its programs and
 its action graph, reduced to the steps that `check_stream_graph.py` compares
 whole and the makers of what they read. `--replay DIRECTORY` runs that checker
 again on those graphs and compares the files again, on any machine with this
-checkout. It runs no test and repeats no other check of the job. What it can't see
+checkout. With `RATTLE_WORKSPACE` it also needs the compiler as the job built it. It runs no test and repeats no other check of the job. What it can't see
 are files and records that were all replaced alike: the log of the job has the
 SHA-256 of each program, and GitHub that of the whole artifact.
 """
@@ -46,7 +46,10 @@ INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "spec
 # This names the commit of the compiler and the options of the checkout's own run.
 WORKFLOW = ".github/workflows/stream-frame.yml"
 # With one of these beside them, Bazel would read the same files in another way. The repository has none at its root.
-UNKNOWN = (".bazelrc", ".bazelignore", "BUILD", "REPO.bazel", "WORKSPACE", "WORKSPACE.bazel", "WORKSPACE.bzlmod")
+UNKNOWN = (".bazelrc", ".bazelignore", ".bazeliskrc", "tools/bazel", "BUILD", "REPO.bazel", "WORKSPACE", "WORKSPACE.bazel", "WORKSPACE.bzlmod")
+# The sources of the compiler's repository that a build of Fang can read: the rules, the logic, and the library that is built into
+# each program. What is built there is in the graph by its own path.
+COMPILER = ("BUILD.bazel", "MODULE.bazel", "antt", "bazel", "library", "logic")
 # With a cache Bazel leaves a file that only another step reads out of the output folder. These are kept: each verdict of
 # the two tests, and the program that is published from it.
 DOWNLOAD = "--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness|protocol_test_io_harness|tests/exchange_loopback)([.]verdict)?$"
@@ -488,13 +491,18 @@ def sources_digest(root, equivalent=False):
 
 
 def toolchain(graph):
-    """How many files of the compiler's repository the compared steps of this kept graph read, and one digest over the path and
-    content of each. None where that repository is not at hand."""
+    """How many files the compiler's repository has for a build, and one digest over the path and content of each: all of its sources
+    for one, and what the steps of this graph read there. None where that repository is not at hand."""
     if "RATTLE_WORKSPACE" not in os.environ:
         return None
-    paths, found = guard.toolchain_of(graph), hashlib.sha256()
-    for path in paths:
-        with open(Path(os.environ["RATTLE_WORKSPACE"], path), "rb") as handle:
+    root, found = Path(os.environ["RATTLE_WORKSPACE"]), hashlib.sha256()
+    paths = {path.relative_to(root).as_posix() for name in COMPILER for path in (root / name, *(root / name).rglob("*")) if path.is_file()}
+    paths |= set(guard.toolchain_of(graph))
+    missing = sum(not (root / path).is_file() for path in (*paths, *COMPILER[:2]))
+    if missing:
+        raise AssertionError(f"the compiler's repository at hand lacks files of this build: {missing}")
+    for path in sorted(paths):
+        with open(root / path, "rb") as handle:
             found.update(f"{hashlib.file_digest(handle, 'sha256').hexdigest()}  {path}\n".encode("utf-8"))
     return {"files": len(paths), "sha256": found.hexdigest()}
 
@@ -513,7 +521,9 @@ def keep_run(kept, name, graph, rows, directory):
     text, bound = guard.reduced(json.loads(graph), guard.sources_of(directory))
     if [{key: value for key, value in row.items() if key not in ("bytes", "sha256")} for row in rows] != programs_of(bound["published"], tests_of(name))[0]:
         raise AssertionError(f"the graph of {name} is not the one that its programs were compared by")
-    sources = sources_digest(directory, equivalent=name == SAME)
+    sources, compiler = sources_digest(directory, equivalent=name == SAME), toolchain(text)
+    if compiler != toolchain(graph):
+        raise AssertionError(f"the graph of {name} reads files of the compiler's repository that a replay would not know")
     folder = kept / name.replace(" ", "-")
     folder.mkdir(parents=True)
     (folder / "graph.json.xz").write_bytes(lzma.compress(text.encode("utf-8")))
@@ -521,7 +531,7 @@ def keep_run(kept, name, graph, rows, directory):
         for path in (row["verdict"], row["program"]):
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(directory / path, folder / path)
-    record = {"run": folder.name, "head": head(), "sources_sha256": sources, "toolchain": toolchain(text), "printed_graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(),
+    record = {"run": folder.name, "head": head(), "sources_sha256": sources, "toolchain": compiler, "printed_graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(),
               "graph_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "programs": rows}
     (folder / "record.json").write_text(written(record), encoding="utf-8")
 
@@ -573,17 +583,19 @@ def replay(kept):
         printed, compiler = (json.loads(text).get(key) for key in ("printed_graph_sha256", "toolchain"))
         if type(printed) is not str or not re.fullmatch("[0-9a-f]{64}", printed):
             raise AssertionError(f"{name} does not say which graph Bazel printed")
-        compilers.append(toolchain(graph) or compiler)
         if type(compiler) is not dict or set(compiler) != {"files", "sha256"} or type(compiler["files"]) is not int or not re.fullmatch("[0-9a-f]{64}", str(compiler["sha256"])):
-            raise AssertionError(f"{name} does not say which files of the compiler's repository it read")
-        record = {"run": folder, "head": head(), "sources_sha256": sources[name == SAME], "toolchain": compilers[-1], "printed_graph_sha256": printed,
+            raise AssertionError(f"{name} does not say which files of the compiler's repository it had")
+        if toolchain(graph) not in (None, compiler):
+            raise AssertionError(f"the compiler's repository at hand is not the one that {name} was built with")
+        compilers.append(compiler)
+        record = {"run": folder, "head": head(), "sources_sha256": sources[name == SAME], "toolchain": compiler, "printed_graph_sha256": printed,
                   "graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(), "programs": rows}
         if text != written(record):
             raise AssertionError(f"the record of {name} does not follow from the files that it keeps, at this commit")
         programs[name] = {row["program"]: row["sha256"] for row in rows if row["test"] == "//:protocol_test"}
         print(f"{name}: its graph is accepted again, and {', '.join(row['program'].rpartition('/')[2] + ' ' + row['sha256'] for row in rows)}", flush=True)
     if any(compiler != compilers[0] for compiler in compilers):
-        raise AssertionError("the runs of one job read other files of the compiler's repository")
+        raise AssertionError("the runs of one job had other files of the compiler's repository")
     print("the compiler's files " + ("are those of the repository at hand" if "RATTLE_WORKSPACE" in os.environ else "are taken as recorded") + f": {compilers[0]['files']} with SHA-256 {compilers[0]['sha256']}", flush=True)
     other = programs.pop(SAME, None)
     first, *others = programs.values()

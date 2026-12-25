@@ -788,7 +788,7 @@ def reduced(raw, code, kept=False):
 
 
 def toolchain_of(text):
-    """The files of the compiler's repository that the steps of a kept graph read, by their path in that repository."""
+    """The files of the compiler's repository that a graph names, by their path in that repository."""
     graph = Graph(json.loads(text))
     return sorted(path.removeprefix(RATTLE + "/") for path in graph.paths.values() if path.startswith(RATTLE + "/"))
 
