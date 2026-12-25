@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import types
 import unittest
 import unittest.mock
 
@@ -195,6 +196,27 @@ class Credit(unittest.TestCase):
             list(p.unblock(Client(), [1]))
 
 
+    def client(self, *frames):
+        replies = iter(frames)
+        return types.SimpleNamespace(frame=lambda: next(replies), sock=unittest.mock.Mock())
+
+    def test_only_the_expected_answers_release_and_count(self):
+        """A blocked connection first acknowledges the window, then answers every stream with one header and, after the credit, two octets."""
+        head, data, end = p.h.HEADERS, p.h.DATA, p.h.END_STREAM
+        good = [(head, p.h.END_HEADERS, 1, b"\x20\x88"), (head, p.h.END_HEADERS, 3, b"\x20\x88"), (data, 0, 3, b"o"), (data, end, 3, b"k"), (data, end, 1, b"ok")]
+        self.assertEqual(list(p.unblock(self.client(*good), (1, 3))), [3, 1])
+        for place, wrong, reason in (
+                (0, (data, p.h.END_HEADERS, 1, b"\x20\x88"), "nonterminal 200"), (0, (head, p.h.END_HEADERS | end, 1, b"\x20\x88"), "nonterminal 200"),
+                (0, (head, p.h.END_HEADERS, 5, b"\x20\x88"), "nonterminal 200"), (0, (head, p.h.END_HEADERS, 1, b"\x20\x08\x03500"), "nonterminal 200"),
+                (2, (head, 0, 3, b"o"), "after credit"), (2, (data, 0, 5, b"o"), "after credit"), (2, (data, 8, 3, b"o"), "after credit"),
+                (2, (data, 0, 3, b"oka"), "exceeds credit"), (3, (data, end, 3, b"x"), "wrong body"), (3, (data, end, 3, b""), "wrong body")):
+            with self.subTest(place=place, wrong=wrong), self.assertRaisesRegex(p.h.Failure, reason):
+                list(p.unblock(self.client(*good[:place], wrong, *good[place + 1:]), (1, 3)))
+        p.block_window(self.client((p.h.SETTINGS, p.h.ACK, 0, b"")))
+        with self.assertRaisesRegex(p.h.Failure, "acknowledgement"):
+            p.block_window(self.client((p.h.SETTINGS, 0, 0, b"")))
+
+
 class Clock:
     """A clock of its own for each thread. Sleeping moves it, and nothing waits."""
 
@@ -212,7 +234,7 @@ class Clock:
 class Measuring(unittest.TestCase):
     """The loop that sends and records, against clients that answer after a given time."""
 
-    def run_lanes(self, case, answer, setup=0.02, fail=()):
+    def run_lanes(self, case, answer, setup=0.02, fail=(), seen=0, cpus=None):
         clock, opened = Clock(), itertools.count()
         self.sent = {}
 
@@ -241,7 +263,7 @@ class Measuring(unittest.TestCase):
             def finish(self):
                 pass
 
-        load = unittest.mock.Mock(port=1, settle=lambda count: count)
+        load = unittest.mock.Mock(port=1, settle=lambda count: seen or count)
         data = self.data = dict(host=HOST, occupied=[], streams=[], connections=[], errors=[])
 
         def begin():
@@ -251,7 +273,7 @@ class Measuring(unittest.TestCase):
         if not case.persistent:
             begin()
         with unittest.mock.patch.object(p, "time", clock), unittest.mock.patch.object(p.h, "Client", Client):
-            p.run_streams(case, load, begin, data, os.sched_getaffinity(0))
+            p.run_streams(case, load, begin, data, cpus or os.sched_getaffinity(0))
         finish = max(row[5] for row in data["streams"])
         data.update(finish_ns=data["origin_ns"] + finish, interval=dict(wall_ns=case.window + 5_000_000, server_ns=2 * 10 ** 8, client_ns=10 ** 8))
         return data, p.summarize(case, data)
@@ -322,6 +344,117 @@ class Measuring(unittest.TestCase):
                 unittest.mock.patch.object(p, "run_streams", lambda case, load, begin, data, cpus: begin()):
             p.exercise(1, 2, case, data, {2, 3})
         self.assertEqual((steps, data["host"]), ([[0, 1, 2, 3], "clock", "clock", [0, 1, 2, 3]], [1, 4]))
+
+    def exercised(self, case=None, listeners=1, occupied=None, settle=None, silent=True):
+        """One sample of nothing, with these sockets seen by the server."""
+        case = case or p.Case("idle", 32, 100, idle=2)
+        load = unittest.mock.Mock(listeners=listeners, occupied=lambda: case.idle if occupied is None else occupied, settle=settle or (lambda count: count))
+        client = unittest.mock.MagicMock()
+        client.__enter__.return_value.silent.return_value = silent
+        data, begun = dict(server_cpus=[0], client_cpus=[1]), []
+        with unittest.mock.patch.object(p, "counters", lambda pid: dict(wall_ns=0)), unittest.mock.patch.object(p.h, "Load", lambda *_, **__: load), \
+                unittest.mock.patch.object(p.h, "Client", lambda port: client), unittest.mock.patch.object(p, "taken", lambda *_: 0), \
+                unittest.mock.patch.object(p, "wait_until", lambda due: None), \
+                unittest.mock.patch.object(p, "run_streams", lambda case, load, begin, data, cpus: begun.append("origin_ns" in data) or case.persistent and begin()):
+            p.exercise(1, 2, case, data, {1})
+        return begun
+
+    def test_sockets_that_do_not_belong_to_the_sample(self):
+        """Connections that open anew have their clocks started before the first; those that stay open start them themselves."""
+        self.assertEqual((self.exercised(), self.exercised(self.open())), ([True], [False]))
+        for given, reason in ((dict(listeners=2), "only the listener"), (dict(occupied=1), "initial idle"), (dict(settle=lambda count: count - 1 if count else 0), "lost idle"),
+                              (dict(silent=False), "lost idle"), (dict(settle=lambda count: count or 1), "remain after")):
+            with self.subTest(given), self.assertRaisesRegex(p.h.Failure, reason):
+                self.exercised(**given)
+
+    def closed(self, goaway=p.h.PROTOCOL_ERROR, ending="eof", error=None, occupied=4, settled=0):
+        case = p.Case("closing", 1, 100, closing=4)
+        client = unittest.mock.MagicMock(goaway=goaway, ending=ending, goaway_ns=1, ended_ns=2)
+        client.__enter__.return_value = client
+        client.offend.return_value = (0, error)
+        data = dict(ends=[], occupied=[], cohorts=[])
+        with unittest.mock.patch.object(p.h, "Client", lambda port: client), unittest.mock.patch.object(p, "wait_until", lambda due: 0):
+            p.run_closes(case, unittest.mock.Mock(occupied=lambda: occupied, settle=lambda count: settled), 0, data)
+        return data
+
+    def test_a_cohort_ends_as_it_should(self):
+        self.assertEqual({name: len(found) for name, found in self.closed().items()}, dict(ends=4, occupied=1, cohorts=1))
+        for given, reason in ((dict(goaway=0), "close outcome"), (dict(ending="reset"), "close outcome"), (dict(error="reset"), "close outcome"),
+                              (dict(occupied=3), "closing sockets"), (dict(settled=1), "previous cohort")):
+            with self.subTest(given), self.assertRaisesRegex(p.h.Failure, reason):
+                self.closed(**given)
+
+    def sampled(self, queues=None, code=0, polled=None, mask=None):
+        """The frame of a sample around a stand-in for the server and for what is measured."""
+        queue, now = dict(limit=8, waiting=0), [{0, 1, 2, 3}]
+        queues = iter(queues or (queue, queue))
+        server = unittest.mock.MagicMock(returncode=code, pid=1)
+        server.__enter__.return_value = server
+        server.poll.return_value, server.communicate.return_value = polled, (b"", None)
+        found = {cpu: dict(physical_package_id="0", core_id=str(cpu)) for cpu in range(4)}
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(p.os, "sched_setaffinity", lambda pid, cpus: now.__setitem__(0, set(cpus))), \
+                unittest.mock.patch.object(p.os, "sched_getaffinity", lambda pid: now[0] if len(now[0]) == 4 or mask is None else mask), \
+                unittest.mock.patch.object(p, "topology", lambda cpus: found), unittest.mock.patch.object(p.subprocess, "Popen", lambda *_, **__: server), \
+                unittest.mock.patch.object(p, "observed_affinity", lambda pid, cpus: [sorted(cpus)]), unittest.mock.patch.object(p, "exercise", lambda *_: None), \
+                unittest.mock.patch.object(p, "summarize", lambda *_: {}), unittest.mock.patch.multiple(
+                    p.h, kernel_counters=lambda: {}, kernel_change=lambda *_: {}, ready=lambda server: 1, observed_queue=lambda port: next(queues), memory_kib=lambda text: {}, create=True):
+            return p.sample(Path("server"), self.open(), "split", Path(folder) / "log")["errors"]
+
+    def test_a_sample_says_what_was_wrong_around_it(self):
+        self.assertEqual(self.sampled(), [])
+        full = dict(limit=8, waiting=1)
+        for given, reason in ((dict(queues=[dict(limit=None)] * 2), "backlog unavailable"), (dict(queues=[dict(limit=8, waiting=0), full]), "queue changed"), (dict(mask={0}), "wrong client affinity"),
+                              (dict(code=1), "exit 1, running at the end"), (dict(polled=0), "exit 0, gone at the end")):
+            with self.subTest(given):
+                self.assertRegex(str(self.sampled(**given)), reason)
+
+    def test_a_thread_on_another_cpu(self):
+        with unittest.mock.patch.object(p.Path, "iterdir", lambda path: [Path("7"), Path("8")]), unittest.mock.patch.object(p.os, "sched_getaffinity", {7: {1, 0}, 8: {0, 1}}.get):
+            self.assertEqual(p.observed_affinity(1, {0, 1}), [[0, 1], [0, 1]])
+            with self.assertRaisesRegex(p.h.Failure, "affinity mismatch"):
+                p.observed_affinity(1, {0})
+        with unittest.mock.patch.object(p.Path, "iterdir", lambda path: []), self.assertRaisesRegex(p.h.Failure, "affinity mismatch"):
+            p.observed_affinity(1, {0, 1})
+
+    def test_blocked_connections_wait_for_their_credit(self):
+        used = []
+        with unittest.mock.patch.object(p, "block_window", lambda client: used.append("blocked")), \
+                unittest.mock.patch.object(p, "unblock", lambda client, ids: used.append("credit") or client.responses(ids)):
+            self.run_lanes(p.Case("credit", 32, 50, batch=8, blocked=True), lambda count: 0.001)
+        self.assertEqual((used.count("blocked"), used.count("credit")), (32, 128))
+
+    def test_the_streams_must_be_those_of_the_plan(self):
+        """Each of them once, on its connection, at its due time and in the order of time."""
+        data, _ = self.run_lanes(self.open(), lambda count: 0.001)
+        case, last = self.open(), len(data["streams"]) - 1
+        for change, reason in (
+                (lambda rows: rows[0].__setitem__(0, 4), "schedule"), (lambda rows: rows[0].__setitem__(0, -1), "schedule"), (lambda rows: rows[0].__setitem__(1, 256), "schedule"),
+                (lambda rows: rows[0].__setitem__(3, 1), "schedule"), (lambda rows: rows[last].__setitem__(4, rows[last][3] - 1), "schedule"), (lambda rows: rows[last].__setitem__(5, rows[last][4] - 1), "schedule"),
+                (lambda rows: rows.__setitem__(0, rows[1]), "missing launch"), (lambda rows: rows.pop(), "completed 1023 of 1024")):
+            changed = copy.deepcopy(data)
+            change(changed["streams"])
+            with self.subTest(reason), self.assertRaisesRegex(p.h.Failure, reason):
+                p.summarize(case, changed)
+        changed = copy.deepcopy(data)
+        changed["connections"].pop()
+        with self.assertRaisesRegex(p.h.Failure, "missing stream connection"):
+            p.summarize(case, changed)
+
+    def test_every_cohort_has_its_probe(self):
+        case = p.Case("closing", 2, 100, closing=1)
+        ends = [[wave, 0, 5, 6, None, 1, "eof"] for wave in range(2)]
+        data = dict(host=HOST, interval=dict(wall_ns=case.window, server_ns=1, client_ns=1), origin_ns=0, finish_ns=case.window, ends=ends, cohorts=[[0, 1, 2, 3, 4, 5, 6]] * 2)
+        self.assertEqual(p.summarize(case, data)["latency_ns"]["probe"]["count"], 2)
+        with self.assertRaisesRegex(p.h.Failure, "missing probe"):
+            p.summarize(case, dict(data, cohorts=data["cohorts"][:1]))
+
+    def test_a_lane_needs_its_cpus_and_its_sockets(self):
+        with self.assertRaisesRegex(p.h.Failure, "connections failed"):
+            self.run_lanes(self.open(), lambda count: 0.001, cpus={999})
+        self.assertIn("wrong worker CPU placement", str(self.data["errors"]))
+        with self.assertRaisesRegex(p.h.Failure, "connections failed"):
+            self.run_lanes(self.open(), lambda count: 0.001, seen=3)
+        self.assertIn("expected 4 sockets, saw 3", str(self.data["errors"]))
 
     def test_cpu_is_of_the_right_process(self):
         _, found = self.run_lanes(self.open(), lambda count: 0.001)
@@ -396,8 +529,9 @@ class Host(unittest.TestCase):
         self.assertEqual(p.placements(PLACES), {"shared": ({0, 1, 2, 3},) * 2, "split": ({0, 1}, {2, 3})})
         apart = {cpu: dict(found, core_id=str(cpu % 2)) for cpu, found in PLACES.items()}
         self.assertEqual(p.placements(apart)["split"], ({0, 2}, {1, 3}))
-        for wrong in ({cpu: PLACES[cpu] for cpu in range(3)}, {cpu: dict(found, core_id=str(min(cpu, 1))) for cpu, found in PLACES.items()}):
-            with self.assertRaises(p.h.Failure):
+        for wrong, reason in (({cpu: PLACES[cpu] for cpu in range(3)}, "exactly four"), ({cpu: dict(found, core_id=str(min(cpu, 1))) for cpu, found in PLACES.items()}, "cannot separate"),
+                              ({cpu: dict(found, core_id="0") for cpu, found in PLACES.items()}, "cannot separate")):
+            with self.assertRaisesRegex(p.h.Failure, reason):
                 p.placements(wrong)
 
 
@@ -568,7 +702,7 @@ class Records(unittest.TestCase):
                 *((update(**new), "connections open") for new in (dict(idle_before=1), dict(idle_after=1), dict(occupied=[3]), dict(occupied=[]))),
                 *((row(lambda found, new=new: found["connections"].__setitem__(1, new)), "other connections") for new in ([0, 0, -2, -1, 2], [1, 9, -2, -1, 2], [1, 0, -1, -2, 2], [1, 0, -2, -1, -3], [1, 0, -2, 1, 2])),
                 (row(lambda found: found["connections"].pop()), "other connections"),
-                *((update(**new), "ended before") for new in (dict(finish_ns=0), dict(origin_ns=1))),
+                *((update(**new), "ended before") for new in (dict(finish_ns=0), dict(origin_ns=1), dict(origin_ns=-1))),
                 (row(lambda found: [found[name].update(wall_ns=found[name]["wall_ns"] - 1) for name in ("before", "after")]), "ended before"),
                 (row(lambda found: (found["after"].update(wall_ns=5), found["interval"].update(wall_ns=5_000_005))), "ended before"),
                 (row(lambda found: found["metrics"].update(completed_ops_s=1)), "other metrics"),
