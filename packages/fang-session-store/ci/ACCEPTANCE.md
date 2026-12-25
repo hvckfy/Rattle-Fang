@@ -41,6 +41,35 @@ existing gate. Before any merge or release claim:
    no raw argument disclosure. Thirteen additional corrupt controls run
    on each actual selected image, yielding 84 native and 67 consumer graph
    controls while retaining the original 58 and 54, respectively.
+   The original V9 hosted run reached the subsequent unconditional refusal
+   of a competing arbitrary transitive image prerequisite. No build,
+   theorem, native or provider result was reached. The pinned Bazel 9.3.1
+   action model permits shared actions under explicit equivalence rules,
+   but the retained V9 receipt does not identify which actions are involved.
+   Do not assume that a competing maker is a legitimate shared action.
+   This diagnostic-only revision keeps the existing refusal and all
+   selected producer uniqueness checks. On a conflict, it describes every
+   reachable competing maker in a bounded selected-image diagnostic
+   (up to 20,000 artifact visits, 64 grouped count shapes and 64 maker rows
+   per artifact; any exceeded limit is explicit). It separately describes
+   the other configured native image's reachable shape when that image
+   can be associated with an exact owner/mnemonic, without claiming that
+   its full selected-role checks have run. Receipts contain only fixed
+   target/artifact/owner/mnemonic categories and finite equality-class
+   counts for exact rows, action keys, configurations, platform, inputs,
+   ordered outputs, payload arguments/parameters, environment, execution
+   information, repeated outputs, missing primary roles and invalid/tree/self-input
+   shapes. Unknown categories and truncation remain explicit; neither
+   raw values, paths, graph identifiers nor action-key or payload digests
+   are retained. The twelve finite diagnostic-only shape controls and
+   thirty-four independent retention controls include exact duplicated
+   rows, different makers, row-order equivalence, repeated outputs,
+   invalid inputs, self-input, traversal bounds, related image shapes
+   and private-value/category/count corruptions. These new controls do
+   not replace the nineteen prior failure reporter or the 84/67 actual
+   graph controls. No graph equivalence or shared action acceptance is
+   authorized by these diagnostics: the observed exact shape and pinned
+   toolchain semantics must be reviewed independently first.
 2. Review and then run the new dedicated hosted, path-scoped proof/native/consumer workflow with
    the already approved pinned Rattle source and compiler, Bazel 9.3.1,
    existing system and isolated OpenSSL modes. No new FFI symbols, third-party

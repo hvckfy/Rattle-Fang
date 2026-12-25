@@ -6,6 +6,8 @@ shared read-only with the reviewed dependency. A changed helper is new review.
 import copy
 import hashlib
 import importlib.util
+import json
+import heapq
 from pathlib import Path
 import re
 
@@ -93,6 +95,330 @@ def image_arguments(argv,root,target):
     if not shape["root_name_type_order"]:
         raise ImageArgumentRefusal("wrong selected Rust image argument ordering",shape)
     return shape
+
+# Diagnostic-only bounded receipt for the opaque transitive image closure.
+# Bazel 9.3.1 Actions.canBeShared defines equivalence of actions, but aquery
+# does not identify a shareable/alias flag or the ordered mandatory inputs.
+# Never infer permission to accept a competing producer from these counts.
+PREREQUISITE_ROLES=("local","rattle","fang-session-store","fang-session","fang-api-auth",
+    "fang-postgres","fang-crypto","fang-tls-openssl","fang-openssl-backend",
+    "rules-rust","rust-toolchain","bazel-tool","other-external","other")
+PREREQUISITE_MNEMONICS=("Action","FileWrite","TemplateExpand","Symlink","UnresolvedSymlink",
+    "SourceSymlink","SolibSymlink","RunfilesTree","RunfilesManifest","CppCompile","CppLink",
+    "Genrule","Rustc","RustcLink","RustcMetadata","Rustdoc","RattleObject","RattleImports",
+    "RattleShims","RattleInterface","RattleBodies","RattleContracts","RattleTheorem",
+    "RattleTyping","RattleVerdict","RattlePublish","RattleLogic","RattleLogicHashes",
+    "RattleTestList","other")
+PREREQUISITE_SUFFIXES=("params","runfiles","manifest","rust-archive","rust-metadata","archive",
+    "shared-library","object","rust-source","dependency","json","text","shell","other")
+PREREQUISITE_ROW_COUNTS=("maker_count","inspected_makers","artifact_path_ids",
+    "distinct_action_rows","distinct_owner_ids","distinct_owner_labels","distinct_action_keys",
+    "key_missing_rows","key_hex32_rows","key_hex64_rows","key_other_rows",
+    "distinct_configurations","distinct_execution_platforms","distinct_aspect_descriptors",
+    "distinct_input_dep_sets","valid_input_rows","distinct_input_ids","distinct_input_paths_kinds",
+    "valid_output_rows","distinct_output_ids","distinct_output_paths_kinds","distinct_primary_outputs",
+    "distinct_raw_argv","distinct_param_files","valid_resolved_argv_rows","distinct_resolved_argv",
+    "distinct_environment_rows","distinct_environment_values","distinct_execution_info_rows",
+    "distinct_execution_info_values","duplicate_output_rows","repeated_current_output_rows",
+    "missing_primary_rows","tree_input_rows","self_input_rows","input_discovery_rows",
+    "invalid_owner_rows","unknown_action_fields_rows")
+PREREQUISITE_ACTION_FIELDS=frozenset(("targetId","aspectDescriptorIds","actionKey","mnemonic",
+    "configurationId","arguments","environmentVariables","inputDepSetIds","outputIds",
+    "discoversInputs","executionInfo","paramFiles","primaryOutputId","executionPlatform",
+    "templateContent","substitutions","fileContents","unresolvedSymlinkTarget","isExecutable"))
+PREREQUISITE_TARGET_ROLES={NATIVE[0]:"native-plain",NATIVE[1]:"native-io",CONSUMER[0]:"consumer"}
+
+class ImagePrerequisiteRefusal(AssertionError):
+    def __init__(self,reason,shape,related):
+        super().__init__(reason)
+        self.image_prerequisite_shape=shape
+        self.image_related_prerequisite_shape=related
+
+def prerequisite_repo_role(repo):
+    selected={"rattle+":"rattle","fang_session_store+":"fang-session-store",
+        "fang_session+":"fang-session","fang_api_auth+":"fang-api-auth",
+        "fang_postgres+":"fang-postgres","fang_crypto+":"fang-crypto",
+        "fang_tls_openssl+":"fang-tls-openssl","fang_openssl_backend+":"fang-openssl-backend"}
+    if repo in selected:
+        return selected[repo]
+    if repo=="rules_rust" or repo=="rules_rust+":
+        return "rules-rust"
+    if repo.startswith(("rules_rust++","rust_toolchain","rust_","rust+")):
+        return "rust-toolchain"
+    if repo.startswith(("bazel_tools","local_config_cc","rules_cc","platforms","rules_shell","llvm")):
+        return "bazel-tool"
+    return "other-external"
+
+def prerequisite_path_role(path):
+    relative=re.sub(r"^bazel-out/[^/]+/(?:bin|genfiles)/","",path)
+    if relative.startswith("external/") and "/" in relative.removeprefix("external/"):
+        return prerequisite_repo_role(relative.split("/")[1])
+    if relative.startswith("bazel-out/"):
+        return "other"
+    return "local"
+
+def prerequisite_owner_role(owner):
+    if owner.startswith("@") and "//" in owner:
+        return prerequisite_repo_role(owner.lstrip("@").split("//",1)[0])
+    if owner.startswith("//"):
+        return "local"
+    return "other"
+
+def prerequisite_suffix(path):
+    leaf=path.rsplit("/",1)[-1]
+    if leaf.endswith((".params",".param",".rsp")):
+        return "params"
+    if ".runfiles/" in path or leaf.endswith(".runfiles"):
+        return "runfiles"
+    if leaf in ("MANIFEST","_repo_mapping") or leaf.endswith(("_manifest",".manifest")):
+        return "manifest"
+    if leaf.endswith(".rlib"):
+        return "rust-archive"
+    if leaf.endswith(".rmeta"):
+        return "rust-metadata"
+    if leaf.endswith(".a"):
+        return "archive"
+    if re.search(r"\.so(?:\.[0-9]+)*$",leaf):
+        return "shared-library"
+    for suffix,role in ((".o","object"),(".rs","rust-source"),(".d","dependency"),
+                         (".json","json"),(".txt","text"),(".sh","shell")):
+        if leaf.endswith(suffix):
+            return role
+    return "other"
+
+def prerequisite_row(g,ident,producers,limit):
+    makers=producers[:limit]
+    count=lambda values: min(len(values),10000)
+    def distinct(values):
+        # Equality classes only; never export the values or their digests.
+        return count({json.dumps(x,sort_keys=True,separators=(",",":"),ensure_ascii=True)
+            for x in values})
+    def field(name,default=None):
+        return [a.get(name,default) for a in makers]
+    def categories(values,allowed):
+        result={}
+        for value in values:
+            key=value if type(value) is str and value in allowed else "other"
+            result[key]=result.get(key,0)+1
+        return result
+    def pairs_without_order(rows):
+        return [sorted((json.dumps(x,sort_keys=True,separators=(",",":")) for x in a))
+            for a in rows if type(a) is list]
+    owners,inputs,input_paths,outputs,output_paths,primary,resolved=[],[],[],[],[],[],[]
+    missing_owner=invalid_output=duplicate_output=repeated_current=missing_primary=tree_inputs=self_inputs=0
+    for a in makers:
+        try:
+            owners.append(g.owner(a))
+        except (AssertionError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,RecursionError):
+            missing_owner+=1
+        actual_inputs=None
+        try:
+            ids=g.inputs(a)
+            actual_inputs=ids
+            inputs.append(sorted(ids))
+            input_paths.append(sorted((g.paths[i],g.kinds[i]) for i in ids))
+            tree_inputs+=int(any(g.kinds[i] for i in ids))
+        except (AssertionError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,RecursionError):
+            pass
+        try:
+            ids=[int(i) for i in a.get("outputIds",[])]
+            paths=[(g.paths[i],g.kinds[i]) for i in ids]
+            outputs.append(ids);output_paths.append(paths)
+            duplicate_output+=int(len(ids)!=len(set(ids)))
+            self_inputs+=int(actual_inputs is not None and bool(actual_inputs.intersection(ids)))
+            repeated_current+=int(ids.count(ident)!=1)
+            p=int(a["primaryOutputId"])
+            if p in ids:
+                primary.append(p)
+            else:
+                missing_primary+=1
+        except (AssertionError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,RecursionError):
+            invalid_output+=1
+        try:
+            resolved.append(g.args(a))
+        except (AssertionError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,RecursionError):
+            pass
+    keys=field("actionKey","")
+    key32=sum(type(k) is str and re.fullmatch(r"[a-f0-9]{32}",k) is not None for k in keys)
+    key64=sum(type(k) is str and re.fullmatch(r"[a-f0-9]{64}",k) is not None for k in keys)
+    keymissing=sum(k=="" or k is None for k in keys)
+    env,execution=field("environmentVariables",[]),field("executionInfo",[])
+    return {"artifact_role":prerequisite_path_role(g.paths[ident]),
+        "artifact_kind":"tree" if g.kinds[ident] else "file",
+        "artifact_suffix":prerequisite_suffix(g.paths[ident]),
+        "maker_count":count(producers),"inspected_makers":count(makers),
+        "artifact_path_ids":count(g.ids[g.paths[ident]]),
+        "distinct_action_rows":distinct(makers),
+        "distinct_owner_ids":distinct(field("targetId")),"distinct_owner_labels":distinct(owners),
+        "distinct_action_keys":distinct([k for k in keys if k not in ("",None)]),
+        "key_missing_rows":keymissing,"key_hex32_rows":key32,"key_hex64_rows":key64,
+        "key_other_rows":len(makers)-keymissing-key32-key64,
+        "distinct_configurations":distinct(field("configurationId")),
+        "distinct_execution_platforms":distinct(field("executionPlatform","")),
+        "distinct_aspect_descriptors":distinct(field("aspectDescriptorIds",[])),
+        "distinct_input_dep_sets":distinct(field("inputDepSetIds",[])),
+        "valid_input_rows":len(inputs),"distinct_input_ids":distinct(inputs),
+        "distinct_input_paths_kinds":distinct(input_paths),
+        "valid_output_rows":len(outputs),"distinct_output_ids":distinct(outputs),"distinct_output_paths_kinds":distinct(output_paths),
+        "distinct_primary_outputs":distinct(primary),
+        "distinct_raw_argv":distinct(field("arguments",[])),
+        "distinct_param_files":distinct(field("paramFiles",[])),
+        "valid_resolved_argv_rows":len(resolved),"distinct_resolved_argv":distinct(resolved),
+        "distinct_environment_rows":distinct(env),
+        "distinct_environment_values":distinct(pairs_without_order(env)),
+        "distinct_execution_info_rows":distinct(execution),
+        "distinct_execution_info_values":distinct(pairs_without_order(execution)),
+        "duplicate_output_rows":duplicate_output,"repeated_current_output_rows":repeated_current,
+        "missing_primary_rows":missing_primary+invalid_output,"tree_input_rows":tree_inputs,
+        "self_input_rows":self_inputs,"input_discovery_rows":sum(a.get("discoversInputs") is True for a in makers),
+        "invalid_owner_rows":missing_owner,
+        "unknown_action_fields_rows":sum(bool(set(a)-PREREQUISITE_ACTION_FIELDS) for a in makers),
+        "owner_roles":categories([prerequisite_owner_role(x) for x in owners]+["other"]*missing_owner,
+                                   PREREQUISITE_ROLES),
+        "mnemonics":categories(field("mnemonic"),PREREQUISITE_MNEMONICS)}
+
+def prerequisite_conflicts(g,roots,target,limits=(20000,64,64)):
+    # Follow every reachable alternative only to explain the refusal.
+    # This never selects a producer and cannot grant graph admission.
+    visits,groups_limit,makers_limit=limits
+    require(1<=visits<=20000 and 1<=groups_limit<=64 and 1<=makers_limit<=64
+        and target in PREREQUISITE_TARGET_ROLES,"invalid prerequisite diagnostic scope")
+    visited=set();pending=set(roots);queue=list(pending);heapq.heapify(queue)
+    groups={};total=invalid=0;truncated=False
+    while queue and len(visited)<visits:
+        ident=heapq.heappop(queue);pending.remove(ident)
+        if ident in visited:
+            continue
+        visited.add(ident)
+        makers=g.makers.get(ident,[])
+        if len(makers)>1:
+            total+=1
+            shape=prerequisite_row(g,ident,makers,makers_limit)
+            key=json.dumps(shape,sort_keys=True,separators=(",",":"))
+            if key in groups:
+                groups[key]["occurrences"]+=1
+            elif len(groups)<groups_limit:
+                groups[key]=dict(shape,occurrences=1)
+            else:
+                truncated=True
+        if len(makers)>makers_limit:
+            truncated=True
+        for maker in makers[:makers_limit]:
+            try:
+                added=g.inputs(maker)-visited-pending
+                for item in added:
+                    heapq.heappush(queue,item)
+                pending.update(added)
+            except (AssertionError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,RecursionError):
+                invalid=min(invalid+1,20000)
+    return {"target_role":PREREQUISITE_TARGET_ROLES[target],"visited_count":len(visited),
+        "conflicting_artifact_count":total,"invalid_traversal_rows":invalid,
+        "truncated":bool(queue) or truncated,"groups":[groups[k] for k in sorted(groups)]}
+
+def related_prerequisite_shape(g,directory,mode,target):
+    # Diagnostic association only: the other selected image may not yet have
+    # passed the exact owner/import/shim checks in Checker.image.
+    candidates=[name for name in TARGETS[mode] if name!=target]
+    if not candidates:
+        return None
+    require(len(candidates)==1,"wrong related selected image inventory")
+    name=candidates[0]
+    try:
+        i=g.id(directory+"/"+name+"_image")
+        makers=g.makers.get(i,[])
+        require(len(makers)==1 and g.owner(makers[0])=="//:"+name+"_image"
+            and makers[0].get("mnemonic")=="Rustc" and not g.kinds[i],
+            "unavailable related selected image")
+        return prerequisite_conflicts(g,g.inputs(makers[0]),name)
+    except (AssertionError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,RecursionError):
+        return {"target_role":PREREQUISITE_TARGET_ROLES[name],"unavailable":True}
+
+def prerequisite_diagnostic_controls():
+    # Finite shape-only controls, never synthetic proof/graph acceptance.
+    secret="SYNTHETIC_PRIVATE_PATH_VALUE_LOG_CANARY"
+    labels=("bazel-out/k8-fastbuild/bin/external/rules_rust++rust+tools/first.params",
+        "bazel-out/k8-fastbuild/bin/external/rules_rust++rust+tools/second.rlib",
+        "external/rules_rust+/source.rs","external/"+secret+"/source",
+        "bazel-out/k8-fastbuild/bin/another.rlib")
+    a={"targetId":1,"mnemonic":"FileWrite","actionKey":"a"*64,"configurationId":1,
+        "outputIds":[1],"primaryOutputId":1,"inputDepSetIds":[1]}
+    b={"targetId":1,"mnemonic":"Rustc","actionKey":"b"*64,"configurationId":1,
+        "outputIds":[2],"primaryOutputId":2,"inputDepSetIds":[2],"arguments":["compiler",secret],
+        "environmentVariables":[{"key":"X","value":secret}]}
+    c=dict(b,targetId=2,mnemonic=secret,actionKey="c"*64,configurationId=2,
+        inputDepSetIds=[3],arguments=["different"],environmentVariables=[])
+    raw={"artifacts":[{"id":i+1,"pathFragmentId":i+1,"isTreeArtifact":i==3} for i in range(len(labels))],
+        "pathFragments":[{"id":i+1,"label":p} for i,p in enumerate(labels)],
+        "targets":[{"id":1,"label":"@@rules_rust+//:tools"},{"id":2,"label":"@@"+secret+"//:tools"}],
+        "depSetOfFiles":[{"id":1,"directArtifactIds":[2]},{"id":2,"directArtifactIds":[3]},
+            {"id":3,"directArtifactIds":[4]}],"actions":[a,copy.deepcopy(a),b,c]}
+    def observed(value=raw,limits=(20000,64,64)):
+        result=prerequisite_conflicts(Graph(value),{1},NATIVE[0],limits)
+        require(secret not in json.dumps(result),"private prerequisite diagnostic canary")
+        return result
+    def select(shape,suffix):
+        rows=[x for x in shape["groups"] if x["artifact_suffix"]==suffix]
+        require(len(rows)==1,"wrong diagnostic fixture role count")
+        return rows[0]
+    shape=observed();first=select(shape,"params");second=select(shape,"rust-archive")
+    require(shape["visited_count"]==4 and shape["conflicting_artifact_count"]==2
+        and shape["invalid_traversal_rows"]==0 and not shape["truncated"]
+        and first["maker_count"]==2 and first["inspected_makers"]==2
+        and first["distinct_action_rows"]==first["distinct_action_keys"]==first["distinct_input_ids"]==1
+        and first["key_hex64_rows"]==2 and first["duplicate_output_rows"]==0
+        and first["artifact_role"]=="rust-toolchain" and first["artifact_kind"]=="file"
+        and first["owner_roles"]=={"rules-rust":2} and first["mnemonics"]=={"FileWrite":2},
+        "wrong exact duplicate-row diagnostic")
+    require(second["maker_count"]==2 and second["distinct_action_rows"]==2
+        and second["distinct_action_keys"]==2 and second["distinct_owner_labels"]==2
+        and second["distinct_input_ids"]==second["distinct_input_paths_kinds"]==2
+        and second["distinct_output_ids"]==second["distinct_output_paths_kinds"]==1
+        and second["distinct_raw_argv"]==second["distinct_environment_values"]==2
+        and second["tree_input_rows"]==1 and second["owner_roles"]=={"rules-rust":1,"other-external":1}
+        and second["mnemonics"]=={"Rustc":1,"other":1},"wrong conflicting-row diagnostic")
+    reversed_graph=copy.deepcopy(raw)
+    for field in ("artifacts","pathFragments","targets","depSetOfFiles","actions"):
+        reversed_graph[field].reverse()
+    require(observed(reversed_graph)==shape,"diagnostic row-order equivalence changed")
+    duplicated=copy.deepcopy(raw);duplicated["actions"][0]["outputIds"]=[1,1]
+    result=select(observed(duplicated),"params")
+    require(result["maker_count"]==3 and result["distinct_action_rows"]==2
+        and result["duplicate_output_rows"]==result["repeated_current_output_rows"]==2,
+        "wrong repeated output diagnostic")
+    invalid=copy.deepcopy(raw);invalid["actions"][3]["inputDepSetIds"]=[999]
+    invalid["actions"][3]["arguments"]=["@unresolved"]
+    result=observed(invalid);row=select(result,"rust-archive")
+    require(result["invalid_traversal_rows"]==1 and row["valid_input_rows"]==1
+        and row["valid_resolved_argv_rows"]==1,"wrong invalid input/argument diagnostic")
+    self_input=copy.deepcopy(raw);self_input["depSetOfFiles"][1]["directArtifactIds"]=[2,3]
+    require(select(observed(self_input),"rust-archive")["self_input_rows"]==1,
+        "wrong self-input diagnostic")
+    for limits,conflicts,groups,visited in (((1,64,64),1,1,1),((20000,1,64),2,1,4),
+            ((20000,64,1),2,2,3)):
+        result=observed(limits=limits)
+        require(result["truncated"] and result["conflicting_artifact_count"]==conflicts
+            and len(result["groups"])==groups and result["visited_count"]==visited,
+            "wrong bounded prerequisite diagnostic")
+    # An unvisited related image is not silently described as checked.
+    missing=related_prerequisite_shape(Graph(raw),"bazel-out/k8-fastbuild/bin","native",NATIVE[0])
+    require(missing=={"target_role":"native-io","unavailable":True}
+        and related_prerequisite_shape(Graph(raw),"bazel-out/k8-fastbuild/bin","consumer",CONSUMER[0]) is None,
+        "wrong unavailable/absent related image diagnostic")
+    # A configured sibling Rustc image can be scanned only descriptively.
+    related=copy.deepcopy(raw)
+    related["pathFragments"].append({"id":6,"label":"bazel-out/k8-fastbuild/bin/"+NATIVE[1]+"_image"})
+    related["artifacts"].append({"id":6,"pathFragmentId":6})
+    related["targets"].append({"id":3,"label":"//:"+NATIVE[1]+"_image"})
+    related["depSetOfFiles"].append({"id":4,"directArtifactIds":[1]})
+    related["actions"].append({"targetId":3,"mnemonic":"Rustc","outputIds":[6],"inputDepSetIds":[4]})
+    actual=related_prerequisite_shape(Graph(related),"bazel-out/k8-fastbuild/bin","native",NATIVE[0])
+    require(actual==dict(shape,target_role="native-io") and secret not in json.dumps(actual),
+        "wrong related configured image diagnostic")
+    related["depSetOfFiles"][-1]["directArtifactIds"]=[3]
+    actual=related_prerequisite_shape(Graph(related),"bazel-out/k8-fastbuild/bin","native",NATIVE[0])
+    require(actual=={"target_role":"native-io","visited_count":1,"conflicting_artifact_count":0,
+        "invalid_traversal_rows":0,"truncated":False,"groups":[]},"wrong no-conflict related image diagnostic")
+    return 12
 
 class Checker(base.Checker):
     def __init__(self,value,mode):
@@ -313,7 +639,16 @@ class Checker(base.Checker):
                 continue
             ancestors.add(ident)
             makers=g.makers.get(ident,[])
-            require(len(makers)<=1,"competing selected image prerequisite")
+            if len(makers)>1:
+                # The prior unconditional refusal is unchanged. Record only
+                # finite safe equivalence-class counts of ALL competing
+                # prerequisite makers reachable in this selected image.
+                try:
+                    shape=prerequisite_conflicts(g,present,target)
+                except (AssertionError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,RecursionError):
+                    shape={"target_role":PREREQUISITE_TARGET_ROLES[target],"unavailable":True}
+                related=related_prerequisite_shape(g,self.directory,self.mode,target)
+                raise ImagePrerequisiteRefusal("competing selected image prerequisite",shape,related)
             if makers:
                 stack.extend(g.inputs(makers[0]))
         archives=[]

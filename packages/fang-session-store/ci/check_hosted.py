@@ -29,7 +29,7 @@ VERSION_PREFACE=re.compile(
     r"https://releases\.bazel\.build/9\.3\.1/release/bazel-9\.3\.1-linux-x86_64\.\.\.\n")
 STAGES=("arguments","evidence-directory","identity","tracked","snapshot","load-graph","load-logs",
     "load-material","load-negative","load-oracle","policy-manifest","native-version","consumer-version",
-    "version-controls","aquery-controls","source-receipt","native-aquery-capture","consumer-aquery-capture",
+    "version-controls","aquery-controls","prerequisite-diagnostic-controls","source-receipt","native-aquery-capture","consumer-aquery-capture",
     "negative-aquery-capture","native-aquery-json","consumer-aquery-json","negative-aquery-json",
     "native-graph","consumer-graph","negative-graph","native-build","consumer-build",
     "native-test","native-materialize","consumer-materialize","negative-fixtures","mutations","restored-source")
@@ -64,6 +64,99 @@ def mark_stage(name):
     global CURRENT_STAGE
     require(name in STAGES,"unknown internal assurance stage")
     CURRENT_STAGE=name
+
+# Independently bounded retention schema. The diagnostic checker may compute
+# arbitrary equality classes internally, but never export arbitrary values.
+PREREQUISITE_ROLES=("local","rattle","fang-session-store","fang-session","fang-api-auth",
+    "fang-postgres","fang-crypto","fang-tls-openssl","fang-openssl-backend",
+    "rules-rust","rust-toolchain","bazel-tool","other-external","other")
+PREREQUISITE_MNEMONICS=("Action","FileWrite","TemplateExpand","Symlink","UnresolvedSymlink",
+    "SourceSymlink","SolibSymlink","RunfilesTree","RunfilesManifest","CppCompile","CppLink",
+    "Genrule","Rustc","RustcLink","RustcMetadata","Rustdoc","RattleObject","RattleImports",
+    "RattleShims","RattleInterface","RattleBodies","RattleContracts","RattleTheorem",
+    "RattleTyping","RattleVerdict","RattlePublish","RattleLogic","RattleLogicHashes",
+    "RattleTestList","other")
+PREREQUISITE_SUFFIXES=("params","runfiles","manifest","rust-archive","rust-metadata","archive",
+    "shared-library","object","rust-source","dependency","json","text","shell","other")
+PREREQUISITE_ROW_COUNTS=("maker_count","inspected_makers","artifact_path_ids",
+    "distinct_action_rows","distinct_owner_ids","distinct_owner_labels","distinct_action_keys",
+    "key_missing_rows","key_hex32_rows","key_hex64_rows","key_other_rows",
+    "distinct_configurations","distinct_execution_platforms","distinct_aspect_descriptors",
+    "distinct_input_dep_sets","valid_input_rows","distinct_input_ids","distinct_input_paths_kinds",
+    "valid_output_rows","distinct_output_ids","distinct_output_paths_kinds","distinct_primary_outputs",
+    "distinct_raw_argv","distinct_param_files","valid_resolved_argv_rows","distinct_resolved_argv",
+    "distinct_environment_rows","distinct_environment_values","distinct_execution_info_rows",
+    "distinct_execution_info_values","duplicate_output_rows","repeated_current_output_rows",
+    "missing_primary_rows","tree_input_rows","self_input_rows","input_discovery_rows",
+    "invalid_owner_rows","unknown_action_fields_rows")
+def prerequisite_shape(shape,require_conflict):
+    top={"target_role","visited_count","conflicting_artifact_count","invalid_traversal_rows","truncated","groups"}
+    if type(shape) is not dict:
+        return None
+    if (set(shape)=={"target_role","unavailable"} and type(shape["target_role"]) is str
+            and shape["target_role"] in ("native-plain","native-io","consumer") and shape["unavailable"] is True):
+        return dict(shape)
+    if set(shape)!=top:
+        return None
+    def bounded(value,low,high):
+        return type(value) is int and low<=value<=high
+    def selected(value,choices):
+        return type(value) is str and value in choices
+    def histogram(value,choices,expected):
+        return type(value) is dict and 1<=len(value)<=len(choices) and all(
+            selected(k,choices) and bounded(v,1,expected) for k,v in value.items()
+            ) and sum(value.values())==expected
+    if not (selected(shape["target_role"],("native-plain","native-io","consumer"))
+            and bounded(shape["visited_count"],1,20000)
+            and bounded(shape["conflicting_artifact_count"],1 if require_conflict else 0,shape["visited_count"])
+            and bounded(shape["invalid_traversal_rows"],0,20000)
+            and type(shape["truncated"]) is bool and type(shape["groups"]) is list
+            and 0<=len(shape["groups"])<=64
+            and bool(shape["groups"])==(shape["conflicting_artifact_count"]>0)):
+        return None
+    exact=set(PREREQUISITE_ROW_COUNTS)|{"artifact_role","artifact_kind","artifact_suffix",
+        "owner_roles","mnemonics","occurrences"}
+    groups=[];signatures=set()
+    for row in shape["groups"]:
+        if type(row) is not dict or set(row)!=exact:
+            return None
+        if not (selected(row["artifact_role"],PREREQUISITE_ROLES)
+                and selected(row["artifact_kind"],("tree","file"))
+                and selected(row["artifact_suffix"],PREREQUISITE_SUFFIXES)
+                and bounded(row["maker_count"],2,10000)
+                and bounded(row["inspected_makers"],1,min(row["maker_count"],64))
+                and bounded(row["artifact_path_ids"],1,10000)
+                and bounded(row["occurrences"],1,shape["conflicting_artifact_count"])):
+            return None
+        n=row["inspected_makers"]
+        if not (all(bounded(row[k],0,n) for k in PREREQUISITE_ROW_COUNTS
+                if k not in ("maker_count","artifact_path_ids","inspected_makers"))
+                and histogram(row["owner_roles"],PREREQUISITE_ROLES,n)
+                and histogram(row["mnemonics"],PREREQUISITE_MNEMONICS,n)):
+            return None
+        if (row["key_missing_rows"]+row["key_hex32_rows"]+row["key_hex64_rows"]+row["key_other_rows"]!=n
+                or row["distinct_action_rows"]<1
+                or row["distinct_input_ids"]>row["valid_input_rows"]
+                or row["distinct_input_paths_kinds"]>row["valid_input_rows"]
+                or row["distinct_output_ids"]>row["valid_output_rows"]
+                or row["distinct_output_paths_kinds"]>row["valid_output_rows"]
+                or row["distinct_resolved_argv"]>row["valid_resolved_argv_rows"]
+                or row["distinct_owner_labels"]>n-row["invalid_owner_rows"]
+                or row["distinct_action_keys"]>n-row["key_missing_rows"]
+                or (not shape["truncated"] and n!=row["maker_count"])):
+            return None
+        safe={k:row[k] for k in (*PREREQUISITE_ROW_COUNTS,"artifact_role","artifact_kind",
+            "artifact_suffix","occurrences")}
+        safe["owner_roles"]=dict(row["owner_roles"]);safe["mnemonics"]=dict(row["mnemonics"])
+        signature=json.dumps({k:v for k,v in safe.items() if k!="occurrences"},sort_keys=True,separators=(",",":"))
+        if signature in signatures:
+            return None
+        signatures.add(signature);groups.append(safe)
+    covered=sum(row["occurrences"] for row in groups)
+    if covered>shape["conflicting_artifact_count"] or (not shape["truncated"] and covered!=shape["conflicting_artifact_count"]):
+        return None
+    return {k:shape[k] for k in ("target_role","visited_count","conflicting_artifact_count",
+        "invalid_traversal_rows","truncated")}|{"groups":groups}
 
 def failure_record(error):
     # Never include the exception text, argv, environment, filename, raw
@@ -109,6 +202,14 @@ def failure_record(error):
             and all(type(shape[k]) is int and 0<=shape[k]<=10000 for k in keys)
             and type(shape["root_name_type_order"]) is bool):
         result["image_argument_shape"]={k:shape[k] for k in (*keys,"target_role","root_name_type_order")}
+    prerequisites=prerequisite_shape(getattr(error,"image_prerequisite_shape",None)
+        if isinstance(error,AssertionError) else None,True)
+    if prerequisites is not None:
+        result["image_prerequisite_shape"]=prerequisites
+        related=prerequisite_shape(getattr(error,"image_related_prerequisite_shape",None),False)
+        counterpart={"native-plain":"native-io","native-io":"native-plain"}.get(prerequisites["target_role"])
+        if related is not None and related["target_role"]==counterpart:
+            result["image_related_prerequisite_shape"]=related
     return result
 
 def reporter_controls():
@@ -153,6 +254,67 @@ def reporter_controls():
         require("image_argument_shape" not in actual and token not in json.dumps(actual),
             "unsafe image argument diagnostic shape")
     return len(examples)+1+1+len(invalid)
+
+def prerequisite_reporter_controls(graph):
+    # The allowlists must agree, but privacy validation stays independent
+    # of the error object and of the graph module that produced the counts.
+    require((PREREQUISITE_ROLES,PREREQUISITE_MNEMONICS,PREREQUISITE_SUFFIXES,PREREQUISITE_ROW_COUNTS)==
+        (graph.PREREQUISITE_ROLES,graph.PREREQUISITE_MNEMONICS,graph.PREREQUISITE_SUFFIXES,
+         graph.PREREQUISITE_ROW_COUNTS),"prerequisite diagnostic schema drift")
+    token="SYNTHETIC_PRIVATE_PATH_VALUE_LOG_CANARY"
+    row={k:0 for k in PREREQUISITE_ROW_COUNTS}
+    row.update(maker_count=2,inspected_makers=2,artifact_path_ids=1,distinct_action_rows=1,
+        distinct_owner_ids=1,distinct_owner_labels=1,distinct_action_keys=1,key_hex64_rows=2,
+        valid_input_rows=2,distinct_input_ids=1,distinct_input_paths_kinds=1,valid_output_rows=2,
+        distinct_output_ids=1,distinct_output_paths_kinds=1,distinct_primary_outputs=1,
+        artifact_role="rust-toolchain",artifact_kind="file",artifact_suffix="params",occurrences=1,
+        owner_roles={"rules-rust":2},mnemonics={"FileWrite":2})
+    shape={"target_role":"native-plain","visited_count":4,"conflicting_artifact_count":1,
+        "invalid_traversal_rows":0,"truncated":False,"groups":[row]}
+    def record(value,related=None):
+        error=AssertionError(token)
+        error.image_prerequisite_shape=value
+        error.image_related_prerequisite_shape=related
+        actual=failure_record(error)
+        require(token not in json.dumps(actual),"unsafe prerequisite diagnostic private canary")
+        return actual
+    require(record(shape).get("image_prerequisite_shape")==shape,
+        "wrong fixed prerequisite diagnostic shape")
+    truncated=dict(shape,truncated=True,conflicting_artifact_count=2)
+    require(record(truncated).get("image_prerequisite_shape")==truncated,
+        "wrong bounded prerequisite diagnostic shape")
+    def group(**changes):
+        return dict(shape,groups=[dict(row,**changes)])
+    invalid=(dict(shape,raw=token),dict(shape,target_role=token),dict(shape,visited_count=True),
+        dict(shape,truncated=token),dict(shape,groups=[row]*65),dict(shape,groups=[row,row]),
+        dict(shape,conflicting_artifact_count=2),group(raw=token),group(artifact_role=token),
+        group(artifact_suffix=token),group(artifact_kind=token),group(maker_count=True),
+        group(inspected_makers=0),group(owner_roles={token:2}),group(mnemonics={token:2}),
+        group(mnemonics={"FileWrite":token}),group(key_hex64_rows=1),group(distinct_input_ids=3),
+        group(occurrences=2),group(maker_count=3),group(artifact_path_ids=0))
+    require(len(invalid)==21,"wrong diagnostic rejection inventory")
+    for bad in invalid:
+        require("image_prerequisite_shape" not in record(bad),"unsafe prerequisite diagnostic shape")
+    unavailable={"target_role":"native-plain","unavailable":True}
+    related_unavailable={"target_role":"native-io","unavailable":True}
+    related_clean={"target_role":"native-io","visited_count":1,"conflicting_artifact_count":0,
+        "invalid_traversal_rows":0,"truncated":False,"groups":[]}
+    require(record(unavailable).get("image_prerequisite_shape")==unavailable,
+        "wrong fixed unavailable prerequisite diagnostic")
+    require(record(shape,related_unavailable).get("image_related_prerequisite_shape")==related_unavailable,
+        "wrong fixed unavailable related prerequisite diagnostic")
+    require(record(shape,related_clean).get("image_related_prerequisite_shape")==related_clean,
+        "wrong clean related prerequisite diagnostic")
+    further=((shape,dict(related_clean,target_role="native-plain")),
+        (dict(shape,target_role="consumer"),related_clean),(dict(shape,raw=token),related_clean),
+        (shape,dict(related_unavailable,target_role=token)),(shape,dict(related_unavailable,unavailable=False)),
+        (shape,dict(related_clean,raw=token)),(shape,dict(related_clean,groups=[row])),
+        (shape,dict(related_clean,visited_count=0)))
+    require(len(further)==8,"wrong related diagnostic rejection inventory")
+    for value,related in further:
+        require("image_related_prerequisite_shape" not in record(value,related),
+            "unsafe related prerequisite diagnostic")
+    return 34
 
 def report_failure(error):
     record=failure_record(error)
@@ -644,6 +806,10 @@ def main():
         version_count=version_controls();reporter_count=reporter_controls()
         mark_stage("aquery-controls")
         aquery_count=aquery_controls(logs)
+        mark_stage("prerequisite-diagnostic-controls")
+        prerequisite_count=graph.prerequisite_diagnostic_controls()
+        prerequisite_report_count=prerequisite_reporter_controls(graph)
+        require(prerequisite_count==12 and prerequisite_report_count==34,"wrong exact prerequisite diagnostic control inventory")
         mark_stage("native-version")
         native_version=prepare(work)
         mark_stage("consumer-version")
@@ -653,7 +819,8 @@ def main():
             exact=snapshot_sha(location,rows)
             receipt(evidence/"source-association.json",dict(labels,provider=args.provider,part=args.part,snapshot_sha256=exact,rattle=RATTLE,bazel="9.3.1",tracked_rows=len(rows),selected_dependencies=62,
                 bazel_version_shapes={"native":native_version,"consumer":consumer_version},
-                bazel_version_controls=version_count,failure_report_controls=reporter_count,aquery_stream_controls=aquery_count))
+                bazel_version_controls=version_count,failure_report_controls=reporter_count,aquery_stream_controls=aquery_count,
+                prerequisite_diagnostic_controls=prerequisite_count,prerequisite_reporter_controls=prerequisite_report_count))
             baseline=positive(work,args.provider,"baseline",evidence,graph,logs,material,oracle,labels,exact,controls=args.part=="positive")
             if args.part=="positive":
                 negatives(work,args.provider,graph,logs,diagnostic,evidence,labels)
