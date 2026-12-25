@@ -7,9 +7,11 @@ Where the code must be accepted, the programs that ran are tied to their
 verdicts: the action graph of that very snapshot passes `check_stream_graph.py`,
 and each published program on disk has the bytes of the verdict that the graph
 copies it from. `--published RECORD` does the same for the checkout itself.
-With `--keep DIRECTORY` each of them leaves its whole action graph, its verdicts
-and its programs there, and `--replay DIRECTORY` checks all of it again from
-those files alone, on any machine with this checkout.
+With `--keep DIRECTORY` each of them leaves there its verdicts, its programs and
+its action graph, reduced to what `check_stream_graph.py` compares: no command
+and no environment that was not compared whole. `--replay DIRECTORY` runs that
+checker again on those graphs and compares the files again, on any machine with
+this checkout. It runs no test and repeats no other check of the job.
 """
 import argparse
 import collections
@@ -445,49 +447,97 @@ def head():
     return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, stdout=subprocess.PIPE, text=True, timeout=60, check=True).stdout.strip()
 
 
+def sources_digest(root, equivalent=False):
+    """One digest over the path and content of every source, specification and proof of a folder. `equivalent` puts the
+    equivalent helper in the place of the original one."""
+    paths = sorted(path for top, pattern in (("src", "*.rt"), ("specs", "*.antt"), ("proofs", "*.antt")) for path in (root / top).rglob(pattern))
+    found = hashlib.sha256()
+    for path in paths:
+        content, name = path.read_bytes(), path.relative_to(root).as_posix()
+        if equivalent and name == FRAME:
+            content = changed(content.decode("utf-8"), *EQUIVALENT).encode("utf-8")
+        found.update(f"{hashlib.sha256(content).hexdigest()}  {name}\n".encode("utf-8"))
+    return found.hexdigest()
+
+
+def tests_of(name):
+    return sorted(guard.TESTS) if name == CHECKOUT else ["//:protocol_test"]
+
+
+def written(record):
+    return json.dumps(guard.shared.scrubbed(record), indent=1, sort_keys=True) + "\n"
+
+
 def keep_run(kept, name, graph, rows, directory):
-    """Keep all that ties the programs of one run to their verdicts: the graph as Bazel printed it, and both files of each."""
+    """Keep what ties the programs of one run to their verdicts: the reduced graph, both files of each, and what the run was made
+    from. `graph` is the text that Bazel printed. Only its digest stays, because it can have more than the checker knows."""
+    text, bound = guard.reduced(json.loads(graph), guard.sources_of(directory))
+    if [{key: value for key, value in row.items() if key not in ("bytes", "sha256")} for row in rows] != programs_of(bound["published"], tests_of(name))[0]:
+        raise AssertionError(f"the graph of {name} is not the one that its programs were compared by")
     folder = kept / name.replace(" ", "-")
     folder.mkdir(parents=True)
-    (folder / "graph.json.xz").write_bytes(lzma.compress(graph.encode("utf-8")))
+    (folder / "graph.json.xz").write_bytes(lzma.compress(text.encode("utf-8")))
     for row in rows:
         for path in (row["verdict"], row["program"]):
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(directory / path, folder / path)
-    record = {"head": head(), "graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(), "programs": rows}
-    (folder / "record.json").write_text(json.dumps(guard.shared.scrubbed(record), indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    record = {"run": folder.name, "head": head(), "sources_sha256": sources_digest(directory), "printed_graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(),
+              "graph_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "programs": rows}
+    (folder / "record.json").write_text(written(record), encoding="utf-8")
+
+
+def unpacked(path):
+    """The text of a kept graph: one archive, and nothing behind it."""
+    reader = lzma.LZMADecompressor(lzma.FORMAT_XZ)
+    text = reader.decompress(path.read_bytes(), max_length=200_000_000)
+    if not reader.eof or reader.unused_data:
+        raise AssertionError(f"{path.parent.name} has something behind its graph")
+    return text.decode("utf-8")
 
 
 def replay(kept):
-    """Check what the runs of one job have kept, from its files alone: each graph again as a whole, and both files of each program.
-    The unchanged sources must have given the same programs each time, and the equivalent helper another one."""
+    """Check what the runs of one job have kept, from its files alone: each graph again with the same checker, and both files of
+    each program. Each run names itself and the digest of its sources, which must be those of this checkout, or for the
+    equivalent helper those with it. The same sources must have given the same programs each time, and the equivalent helper
+    another one. The digest of the graph that Bazel printed is taken as recorded: that graph is not kept."""
     names = {name.replace(" ", "-"): name for part in KEPT_RUNS.values() for name in part}
-    found = {path.name for path in kept.iterdir()}
+    found = {path.name for path in kept.iterdir() if not path.is_symlink()}
+    if len(found) != len(list(kept.iterdir())):
+        raise AssertionError("a kept run is a link")
     if found not in [{name.replace(" ", "-") for name in part} for part in KEPT_RUNS.values()]:
         raise AssertionError(f"these are not the kept runs of one job: {sorted(found)}")
     programs = {}
     for folder, name in names.items():
         if folder not in found:
             continue
-        where, tests = kept / folder, sorted(guard.TESTS) if name == CHECKOUT else ["//:protocol_test"]
-        graph = lzma.decompress((where / "graph.json.xz").read_bytes()).decode("utf-8")
-        rows, _ = programs_of(guard.check(json.loads(graph), guard.sources_of(ROOT))["published"], tests)
+        where = kept / folder
+        graph = unpacked(where / "graph.json.xz")
+        again, bound = guard.reduced(json.loads(graph), guard.sources_of(ROOT), kept=True)
+        if again != graph:
+            raise AssertionError(f"the graph of {name} has more than what is kept of one, or is written in another way")
+        rows, _ = programs_of(bound["published"], tests_of(name))
         files = {"graph.json.xz", "record.json", *(row[file] for row in rows for file in ("verdict", "program"))}
-        held = {path.relative_to(where).as_posix() for path in where.rglob("*") if path.is_symlink() or not path.is_dir()}
+        files |= {parent.as_posix() for file in files for parent in Path(file).parents if parent != Path(".")}
+        held = {path.relative_to(where).as_posix() for path in where.rglob("*")}
         if held != files:
             raise AssertionError(f"{name} keeps other files than its graph names: {sorted(held ^ files)}")
         # An artifact that was downloaded has lost the right to run a file. The run itself has checked that.
         rows = [compared(row, where, runnable=False) for row in rows]
-        record = {"head": head(), "graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(), "programs": rows}
-        if json.loads((where / "record.json").read_text(encoding="utf-8")) != record:
+        text = (where / "record.json").read_text(encoding="utf-8")
+        printed = json.loads(text).get("printed_graph_sha256")
+        if type(printed) is not str or not re.fullmatch("[0-9a-f]{64}", printed):
+            raise AssertionError(f"{name} does not say which graph Bazel printed")
+        record = {"run": folder, "head": head(), "sources_sha256": sources_digest(ROOT, equivalent=name == SAME), "printed_graph_sha256": printed,
+                  "graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(), "programs": rows}
+        if text != written(record):
             raise AssertionError(f"the record of {name} does not follow from the files that it keeps, at this commit")
         programs[name] = {row["program"]: row["sha256"] for row in rows if row["test"] == "//:protocol_test"}
         print(f"{name}: its graph is accepted again, and {', '.join(row['program'].rpartition('/')[2] + ' ' + row['sha256'] for row in rows)}", flush=True)
-    changed = programs.pop(SAME, None)
+    other = programs.pop(SAME, None)
     first, *others = programs.values()
-    if any(other != first for other in others):
+    if any(found != first for found in others):
         raise AssertionError("the same sources gave different programs")
-    if changed == first:
+    if other == first:
         raise AssertionError("the equivalent helper gave the program of the unchanged one, so it was not built")
 
 
@@ -617,15 +667,17 @@ def replace_one(source, old, new, where):
 def change(work, function, old, new):
     """Replace text within one function of the helpers, so that an anchor can't match in another."""
     path = work / FRAME
-    text = path.read_bytes().decode("utf-8")
+    path.write_bytes(changed(path.read_bytes().decode("utf-8"), function, old, new).encode("utf-8"))
+    print(f"{function}: {old!r} -> {new!r}", flush=True)
+
+
+def changed(text, function, old, new):
     parts = re.split(rf"(?m)^((?: {{4}})?(?:pub(?:\(\w+\))? )?fn {function}\b.*\n)", text)
     if len(parts) != 3:
         raise AssertionError(f"expected one function {function} in {FRAME}")
     end = "\n    }\n" if parts[1].startswith(" ") else "\n}\n"
     body, rest = parts[2].split(end, 1)
-    changed = parts[0] + parts[1] + replace_one(body, old, new, function) + end + rest
-    path.write_bytes(changed.encode("utf-8"))
-    print(f"{function}: {old!r} -> {new!r}", flush=True)
+    return parts[0] + parts[1] + replace_one(body, old, new, function) + end + rest
 
 
 def rounds():
@@ -918,18 +970,23 @@ def main(part=None, kept=None):
             subprocess.run(["bazel", "shutdown"], cwd=work, check=False, timeout=60)
 
 
-if __name__ == "__main__":
+def command(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--part", choices=("helpers", "writer"), help="only this part (default: both)")
     parser.add_argument("--published", type=Path, metavar="RECORD", help="only compare the programs in this checkout with the verdicts "
                         "that this record of `check_stream_graph.py` ties them to")
     parser.add_argument("--record", type=Path, help="with --published: write what was compared, as JSON")
     parser.add_argument("--graph", type=Path, help="with --published and --keep: the graph that the record was made from")
-    parser.add_argument("--keep", type=Path, metavar="DIRECTORY", help="leave the graph, the verdicts and the programs of each accepted run there")
+    parser.add_argument("--keep", type=Path, metavar="DIRECTORY", help="leave the reduced graph, the verdicts and the programs of each accepted run "
+                        "there; needs --published or --part, because a replay takes the runs of one job")
     parser.add_argument("--replay", type=Path, metavar="DIRECTORY", help="only check what the runs of one job have left there")
-    options = parser.parse_args()
+    options = parser.parse_args(arguments)
     if bool(options.published and options.keep) != bool(options.graph):
         parser.error("--graph belongs to --published with --keep")
+    if options.keep and not (options.published or options.part) or options.replay and (options.keep or options.published or options.part):
+        parser.error("--keep needs --published or --part, and --replay stands alone")
+    if options.keep and options.part == "helpers" and not (options.keep / CHECKOUT).is_dir():
+        parser.error("--part helpers keeps its runs beside that of the checkout, so --published with --keep comes first")
     if options.replay:
         replay(options.replay)
     elif options.published:
@@ -940,3 +997,7 @@ if __name__ == "__main__":
             keep_run(options.keep, CHECKOUT, options.graph.read_text(encoding="utf-8"), rows, ROOT)
     else:
         main(options.part, options.keep)
+
+
+if __name__ == "__main__":
+    command()
