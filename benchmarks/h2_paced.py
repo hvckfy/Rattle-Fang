@@ -270,9 +270,10 @@ def lost(before, after):
     """The ticks stolen and the periods throttled between two of these observations, or None if the host does not show them all."""
     steal = [[seen["steal"][cpu] for seen in (before, after)] for cpu in before["steal"]]
     groups = [] if UNAVAILABLE in (before["throttled"], after["throttled"]) else list(zip(before["throttled"], after["throttled"]))
-    shown = [(first["nr_throttled"], last["nr_throttled"]) for first, last in groups if UNAVAILABLE not in (first, last)]
-    return dict(stolen_ticks=None if any(UNAVAILABLE in pair for pair in steal) else sum(last - first for first, last in steal),
-                throttled_periods=sum(last - first for first, last in shown) if shown else None)
+    # A group that never shows it, like the root of many hosts, is left out. One that shows it only once leaves the sum unknown.
+    shown = [pair for pair in groups if pair != (UNAVAILABLE, UNAVAILABLE)]
+    return dict(stolen_ticks=None if not steal or any(UNAVAILABLE in pair for pair in steal) else sum(last - first for first, last in steal),
+                throttled_periods=None if not shown or any(UNAVAILABLE in pair for pair in shown) else sum(last["nr_throttled"] - first["nr_throttled"] for first, last in shown))
 
 
 def exercise(pid, port, case, data, cpus):
@@ -460,14 +461,17 @@ def listed(plan):
 
 
 def run(plan, binaries, directory, original, declared=None, given=1):
-    """Run the plan with files that are all the original server, before the first sample, around each and after the last."""
-    def unchanged(*arms):
-        for arm in arms:
-            require(sha256(binaries[arm]) == original, f"{arm} is not the original server")
+    """Run the plan with files that are all the original server before the first sample and after each. What is written at the end says
+    so, and without it a replay takes the run for unfinished."""
+    def unchanged():
+        found = {arm: sha256(path) for arm, path in binaries.items()}
+        for arm, image in found.items():
+            require(image == original, f"{arm} is not the original server")
+        return found
 
-    unchanged(*binaries)
+    before = unchanged()
     directory.mkdir()
-    meta = dict(binaries={arm: sha256(path) for arm, path in binaries.items()},
+    meta = dict(binaries=before,
                 original=original, servers_given=given, client=digests(),
                 run={name: os.getenv(name, UNAVAILABLE) for name in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "ImageVersion")},
                 processor=h.processor(Path("/proc/cpuinfo").read_text()), machine=machine(Path("/proc/cpuinfo").read_text()), cpu_limits=cpu_limits(control_groups()), python=sys.version,
@@ -478,16 +482,14 @@ def run(plan, binaries, directory, original, declared=None, given=1):
     (directory / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
     with (directory / "samples.jsonl").open("x") as stream:
         for i, (rep, placement, arm, case) in enumerate(plan):
-            binary = binaries[arm]
-            unchanged(arm)
-            row = sample(binary, case, placement, directory / f"{i}.stderr")
+            row = sample(binaries[arm], case, placement, directory / f"{i}.stderr")
             row.update(sequence=i, repetition=rep, arm=arm)
             print(json.dumps(row, separators=(",", ":")), file=stream, flush=True)
             print(i, rep, placement, arm, case.name, case.hz, row["errors"] or
                   {k: round(v, 4) for k, v in row["metrics"].items() if k != "latency_ns"}, flush=True)
-            unchanged(arm)
+            after = unchanged()
             require(not row["errors"], f"invalid sample {i}")
-    unchanged(*binaries)
+    (directory / "end.json").write_text(json.dumps(dict(binaries=after, samples_sha256=sha256(directory / "samples.jsonl"))) + "\n")
 
 
 def calibration():
@@ -564,12 +566,14 @@ def summary(rows):
     return "\n".join(lines) + "\n"
 
 
-def accept(meta, rows, text):
-    """Compute a run of open connections again from its raw records, and refuse one that is not whole and as planned."""
+def accept(meta, rows, text, end, samples):
+    """Compute a run of open connections again from its raw records, and refuse one that is not whole and as planned. `end` is what the
+    run wrote after its last check, and `samples` the hash of the file with the samples."""
     require(meta["client"] == digests(), "the client that measured is not the one that replays")
     require(meta["plan"] == json.loads(json.dumps(listed(persistent()))), "another plan than that of open connections")
     images = meta["binaries"]
     require(list(images) == list(COPIES) and set(images.values()) == {meta["original"]} and re.fullmatch("[0-9a-f]{64}", meta["original"]), "the four servers are not one and the same")
+    require(end == dict(binaries=images, samples_sha256=samples), "the run did not end with these samples and servers")
     require(len(rows) == len(meta["plan"]), f"{len(rows)} of {len(meta['plan'])} samples")
     places = placements({int(cpu): found for cpu, found in meta["topology"].items()})
     for number, (row, wanted) in enumerate(zip(rows, meta["plan"])):
@@ -578,15 +582,25 @@ def accept(meta, rows, text):
         require([set(row["server_cpus"]), set(row["client_cpus"])] == list(places[row["placement"]])
                 and all(masks and all(mask == row["server_cpus"] for mask in masks) for masks in (row["affinity_before"], row["affinity_after"])), f"sample {number} ran on other CPUs")
         require(row["interval"] == {name: row["after"][name] - row["before"][name] for name in row["before"]}, f"sample {number} has another interval than its counters")
-        require(json.loads(json.dumps(summarize(Case(**row["case"]), row))) == row["metrics"], f"sample {number} has other metrics than its raw times")
+        case, origin = Case(**row["case"]), row["origin_ns"]
+        require(row["queue"] == row["queue_after"] and row["queue"]["limit"] is not None, f"sample {number} has another listener queue at its end")
+        require(row["idle_before"] == row["idle_after"] == case.idle and row["occupied"] == [case.idle + case.lanes] * (case.waves // case.length), f"sample {number} did not have its connections open")
+        require(sorted(found[:2] for found in row["connections"]) == [[lane, first] for lane in range(case.lanes) for first in range(0, case.waves, case.length)]
+                and all(found[2] <= found[3] <= found[4] and (found[3] <= 0 or not case.persistent) for found in row["connections"]), f"sample {number} has other connections than the plan")
+        require(origin == row["before"]["wall_ns"] + 5_000_000 and row["finish_ns"] - origin >= max(found[5] for found in row["streams"])
+                and row["after"]["wall_ns"] >= max(row["finish_ns"], origin + case.window), f"sample {number} ended before its streams or its window")
+        require(all(set(seen["steal"]) == set(map(str, {*row["server_cpus"], *row["client_cpus"]})) for seen in row["host"]) and len(row["host"]) == 2, f"sample {number} does not say what the host took")
+        require(json.loads(json.dumps(summarize(case, row))) == row["metrics"], f"sample {number} has other metrics than its raw times")
     require(summary(rows) == text, "another summary than that of the samples")
     return dict(samples=len(rows), streams=sum(len(row["streams"]) for row in rows if row["repetition"]), server=meta["original"], servers_given=meta["servers_given"], **meta["run"])
 
 
 def replay(directory):
+    require((directory / "end.json").is_file(), "the run did not end")
+    samples = sha256(directory / "samples.jsonl")
     rows = [json.loads(line) for line in (directory / "samples.jsonl").read_text().splitlines()]
-    found = accept(json.loads((directory / "metadata.json").read_text()), rows, (directory / "summary.md").read_text())
-    print(json.dumps(dict(found, samples_sha256=sha256(directory / "samples.jsonl"))))
+    found = accept(json.loads((directory / "metadata.json").read_text()), rows, (directory / "summary.md").read_text(), json.loads((directory / "end.json").read_text()), samples)
+    print(json.dumps(dict(found, samples_sha256=samples)))
 
 
 def main(arguments=None):
@@ -604,6 +618,7 @@ def main(arguments=None):
     if args.replay:
         replay(directory)
         return
+    require(not directory.exists(), f"{directory} exists already")
     declared = h.provenance(args.provenance.read_text()) if args.provenance else {}
     if not args.persistent:
         run(list(calibration()), {"ordinary": servers[0].resolve()}, directory, sha256(servers[0]), declared)
