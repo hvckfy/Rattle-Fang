@@ -27,7 +27,7 @@ The independent experimental modules below are available from the default-branch
 | Module | Scope |
 | --- | --- |
 | [Redis / Valkey](packages/fang-redis/README.md) and [TLS](packages/fang-redis/tls/README.md) | Bounded RESP2 commands, authentication, pipeline, connection pool; optional authenticated TLS. |
-| [PostgreSQL](packages/fang-postgres/README.md) and [secure transport](packages/fang-postgres-secure/README.md) | Typed binary parameters/results, bounded queries and lazy pooling (1–32 original, explicit 1–128); optional TLS and SCRAM-SHA-256. |
+| [PostgreSQL](packages/fang-postgres/README.md) and [secure transport](packages/fang-postgres-secure/README.md) | Typed binary parameters/results, scoped session/lease operations and lazy pooling (1–32 original, explicit 1–128); optional TLS and SCRAM-SHA-256. |
 | [MySQL / MariaDB](packages/fang-mysql/README.md) | Bounded server-prepared binary values/NULLs, transactions and pool; verified TLS required, caching_sha2_password only (MariaDB compatibility plugin opt-in). |
 | [SQLite](packages/fang-sqlite/README.md) | Bounded synchronous typed parameter binding and transactions over a pinned optional SQLite C engine; conditional FFI, no core dependency. |
 | [Resilience policies](packages/fang-resilience/README.md) | Opt-in synchronous circuit breaker, bounded concurrency and idempotent retry admission. The application owns the transport, cancellation and backoff. |
@@ -37,7 +37,7 @@ The independent experimental modules below are available from the default-branch
 | [OpenSSL adapter](packages/fang-tls-openssl/README.md) and [HTTPS serving](packages/fang-https-openssl/README.md) | Optional foreign transport and cryptographic contracts; external OpenSSL code and trust configuration remain assumptions, not proved cryptography. |
 | [Crypto provider](packages/fang-crypto/README.md) | Optional owned bounded HMAC-SHA-256 keys, full-length MAC verification and conditional OpenSSL trust boundary; no JOSE or asymmetric provider yet. |
 | [Opaque token primitives](packages/fang-api-auth/README.md) | Optional fixed-profile CSPRNG issuance, canonical wire admission and keyed API-token digests; no store, session policy or authorization. |
-| [Password profile](packages/fang-password/README.md) | Optional fixed Argon2id PHC profile with bounded synchronous admission; exact hosted verification is required; no login/session or worker queue integration. |
+| [Password profile](packages/fang-password/README.md) | Optional fixed Argon2id PHC profile with bounded synchronous gate and dedicated CPU-worker owner candidate; fresh hosted queue evidence is required; no login/session or HTTP completion integration. |
 | [Shared OpenSSL backend](packages/fang-openssl-backend/README.md) | Optional native provider used only by the secure packages: source-pinned private 3.5.10 by default, explicit system compatibility; one build selection per supported process. Ordinary TLS stays classical. |
 | [Protocol Buffers](packages/fang-protobuf/README.md) | Bounded native scalar, nested and repeated wire codec; independently verified, no HTTP/2 or gRPC serving. |
 | [UUID values](packages/fang-uuid/README.md) | Optional native fixed-octet value and exact ASCII codec with explicit legacy spelling profile; production codec proofs and independent fixtures [verified](https://github.com/hvckfy/Rattle-Fang/actions/runs/51501260614/job/159160142115), no generation or database integration. |

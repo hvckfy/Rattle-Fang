@@ -65,7 +65,7 @@ Benchmark a change that can affect work done on every request or connection.
 | `benchmark` label required | Changes to request parsing, route dispatch, middleware execution, response serialization, buffering, workers, queueing, admission or timeouts outside the automatic paths; opt-in features that run on each request, to check that the disabled path adds no noticeable cost; proof work that changes production code on these paths; any pull request that claims a performance effect. |
 | Not needed | Documentation, tests, proofs that leave production code unchanged, and helpers that run only when a handler calls them. |
 
-The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect on this workload; `benchmark-controlled` starts the separate [controlled comparison](#controlled-comparison). On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
+The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect on this workload; `benchmark-controlled` starts the separate [controlled comparison](#controlled-comparison) and `benchmark-http2` the [HTTP/2 comparison](#http2-comparison). On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
 
 On an issue, the label means that the work is expected to provide benchmark evidence. By roadmap item:
 
@@ -135,6 +135,54 @@ It can't tell whether the raw measurements are genuine. It also reads the run's 
 It accepts only runs with the report format and design of its own harness. For an older run with another design, use the harness that wrote it: `metadata.harness` holds the digests of its files and `metadata.harness_commit` its commit, which on a pull request is GitHub's temporary merge commit.
 
 `fang-controlled-comparison-<attempt>` contains `controlled-results.json` with the digests, processor and topology, the order, every per-repetition change and all values, plus the raw latency of every request per sample. A run that was stopped early leaves its samples in `progress.jsonl`.
+
+## HTTP/2 comparison
+
+Use the [HTTP/2 comparison](../.github/workflows/http2-comparison.yml) when a change touches the experimental [cleartext HTTP/2 listener](HTTP2_EVALUATION.md#experimental-cleartext-listener-implementation). Every other matrix on this page drives HTTP/1 only. It is opt-in, and its samples do not mix with those of another matrix.
+
+- On a pull request, the `benchmark-http2` label compares the exact head with the event's exact base commit. The label starts the run at once, and each later push starts a new one until the label is removed.
+- For a fixed pair, give two full commit hashes to a manual run:
+
+```sh
+gh workflow run http2-comparison.yml --repo hvckfy/Rattle-Fang --ref <branch> -f base=<full-commit> -f head=<full-commit>
+```
+
+The workflow compares a pull request's own base and head, or a dispatched pair. The summary says where the pair came from.
+
+One job on one runner builds the same small [server](../benchmarks/h2_server.rt) with the proof-enabled O3 rule against the library of each commit, and stops unless Bazel took the library from that commit's tree. The server's target sets `fallback = False`, and the job reads Bazel's action graph of each build: the one action that proves and links the server must have `--no-fallback` exactly once, no `--fallback`, no `--axiom` and no list of axioms. Of that graph the results keep one line, with the count and SHA-256 of the action's arguments. The server allows 64 connections and uses four workers. The [driver](../benchmarks/h2_pair.py) is a Python program that writes HTTP/2 frames itself and uses only the standard library. It runs each executable as two arms, `base-1` and `base-2`, `head-1` and `head-2`, in the order of the [controlled comparison](#controlled-comparison), with a new server process for every sample. Unlike there, both arms of a build run the same file. Four short warm-up samples, one for each arm, run first. They stay in `results.json` under `warm_ups` with their place in the order, and no comparison uses them. Eight repetitions of nine cases and four arms then give 288 measured samples.
+
+| Case | What the client does |
+| --- | --- |
+| `streams-sequential` | Four threads, each with 64 connections one after another and 32 `GET /health` streams on each, one at a time. |
+| `streams-multiplexed` | The same number of streams, eight at a time. Each latency starts when its batch is sent. |
+| `idle-admission-32`, `idle-admission-60` | `streams-sequential` beside 32 or 60 connections that stay silent after their SETTINGS exchange. |
+| `active-admission` | Four threads, each with 250 connections of one request. The client closes first and sends no GOAWAY. |
+| `slot-boundary` | 63 silent connections stay open. In each of 20 rounds one more connection sends a request and ends, then a silent one takes the last slot and another connection tries the same. |
+| `close-after-error` | 200 connections in sequence. The client sends a PING on stream 3, which is a connection error, then 8 more bytes, and reads to the end. |
+| `close-held` | 64 connections in sequence with the same error. The client then neither sends nor closes until the server has closed its socket. |
+| `closing-slots` | 20 rounds. All 64 connections make the error and stay open. Once each has its GOAWAY or its end, a new connection sends one request. |
+
+**A connection carries 32 streams**, because Fang admits 32 new streams on a connection as an initial burst. After those it admits 64 a second, and 1,024 over its lifetime. These limit how many streams are opened, and a stream beyond either of them ends the whole connection with ENHANCE_YOUR_CALM. How many may be open together on a connection is a separate limit of 16. A stream beyond that one is refused alone, with a RST_STREAM of REFUSED_STREAM, and the connection goes on. `streams-multiplexed` stays below it with eight. The limits are in [http2_state](../src/http2_state.rt). So the client opens a new connection after 32 streams. In the stream and idle cases it ends each one with GOAWAY and waits for the server's end. The summary labels the throughput and server CPU of these cases connection-inclusive, because they include opening and ending the connections. Latency is reported per stream, without the connection.
+
+**At the limit of 64 connections** Fang still accepts the next one from the kernel and then closes it without reading it or sending a GOAWAY. The client sees a reset or an EOF, depending on whether its first bytes had arrived. This holds while every slot has a live connection, silent or not. `slot-boundary` records what the last free slot and one connection more get, and `closing-slots` what a new connection gets after 64 ended ones. The idle cases record the slots that the server really holds before and after the work, counted by its open sockets without the listener, next to the number requested.
+
+Each sample records operations per second, P50, P95, P99 and the maximum latency with the number of observations, server CPU per operation, client CPU, peak and final RSS, errors by kind, and changes of kernel counters: `TCPAbortOnData`, `TCPAbortOnClose`, `OutRsts` and `EstabResets` for resets, `ListenOverflows` and `ListenDrops` for the listen queue. They cover both ends of each connection, because client and server share the run's network namespace. A counter that cannot be read is `null` in the results and "unavailable" in the summary, never 0, and does not make the sample invalid. The close cases also record for each connection whether the GOAWAY arrived whole and how the connection ended.
+
+The results also hold the source of the pair, the Git tree of each commit, the Bazel options of each build, the harness commit, the SHA-256 digests of both executables, the harness, the server source and its build file, the runner's processor, CPU, core and socket counts, CPU affinity, descriptor limit, `somaxconn` and `tcp_max_syn_backlog`. `server_limits` lists the limits of the server's source, which the run does not observe, with one exception: each sample records the limit of the listen queue that `ss` reports for its server, or `null` when `ss` gives none.
+
+In the stream, idle and active cases any error, missing response or wrong body makes the sample invalid. In `slot-boundary` and the close cases a reset, an EOF, a missing GOAWAY and a refused new connection are results. Such a sample is invalid only if the server ended, a wrong answer came, another step of the client failed or five connections timed out. The run continues after an invalid sample, then fails and prints no comparison.
+
+**Reading the result.**
+
+- **A/B** compares the medians over both arms of head and base. **A/A** compares the two arms of one build and stands beside it. An A/B change no larger than the A/A changes shows nothing.
+- There is no pass or fail threshold. One run on a shared runner is not a performance claim and shows no cause.
+- **Client-limited cases.** The client is one Python process with four threads. It runs Python code on one core at a time, and the kernel's part of its work may add to that. The summary counts the samples in which it used more than 0.85 cores. With one such sample in a case, the client sets the pace: each thread waits for an answer before it sends again. Such a closed loop can't show how much the server could serve or which build serves more, so the summary prints its throughput but "client-limited" in place of every change. It still compares server CPU, memory and latency at the load that this client produced. That latency includes the client's own delays.
+- **The close cases can differ by design**, for example between a base that closes at once and a head that first waits for the client. Their times are not a regression signal by themselves. A client can read an EOF while the server still holds the socket, so `close-held` takes the closed socket from the server's list of open descriptors.
+- **P99** needs 1,000 observations, P95 200 and P50 20. With fewer the summary says n/a and keeps the maximum.
+- **Server CPU** comes in clock ticks, usually of 10 ms, and is coarse in the short cases.
+- In `closing-slots`, a head that holds a connection for a limited time may have closed some before the new one comes. "Open at the server" shows how many it still held, and "First error to new connection" how long that took.
+
+**Limitations.** It covers plain HTTP/2 only: not TLS, dynamic-table stress, flow-control stalls, or more load than this generator is known to produce. `fang-http2-comparison-<attempt>` contains `summary.md`, `results.json` with the order, every latency, ending and counter, `hashes.txt` with the digests of both, and the server's standard error for each sample. A run that was stopped early leaves its samples in `progress.jsonl`.
 
 ## Latency matrix
 
