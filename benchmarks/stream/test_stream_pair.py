@@ -9,12 +9,13 @@ import math
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stream_pair as pair
-from stream_pair import ARMS, WORKLOADS, build_of
+from stream_pair import ARMS, CELLS, WORKLOADS, build_of
 
 SEED = "0123456789abcdef"
 STRACE = """% time     seconds  usecs/call     calls    errors syscall
@@ -26,7 +27,7 @@ STRACE = """% time     seconds  usecs/call     calls    errors syscall
 """
 
 
-def record(workload, requests, clients=pair.CLIENTS, salt="", slower=1.0):
+def record(workload, requests, clients=16, salt="", slower=1.0, **reading):
     """A client's record of a perfect phase. Its latencies depend on the salt."""
     design = WORKLOADS[workload]
     start = int(hashlib.sha256(salt.encode()).hexdigest()[:6], 16) % 100_000
@@ -37,14 +38,14 @@ def record(workload, requests, clients=pair.CLIENTS, salt="", slower=1.0):
         workload=workload, clients=clients, requests_per_connection=design["batch"], units_per_request=design["units"],
         wire_bytes_per_unit=design["unit_bytes"], wire_bytes_per_response=design["response_bytes"] or 116, offered_requests=requests,
         offered_units=requests * design["units"], completed_requests=requests, received_units=requests * design["units"],
-        unattempted_requests=0, connections=requests // design["batch"], errors={}, details=[], elapsed_ns=elapsed,
+        unattempted_requests=0, connections=requests // design["batch"], **(dict(read_bytes=65536, pause_ns=0, receive_buffer=0) | reading), errors={}, details=[], elapsed_ns=elapsed,
         client_cpu_ns=elapsed, latency_ns=latency)
 
 
 class Machine:
     """A stand-in for the runner: a clock, and samples that take time on it."""
 
-    def __init__(self, slower=lambda arm, workload: 1.0, spoil=lambda row, number: None):
+    def __init__(self, slower=lambda arm, cell: 1.0, spoil=lambda row, number: None):
         self.now, self.count, self.fresh, self.slower, self.spoil = 100.0, 0, 0, slower, spoil
 
     def clock(self):
@@ -55,18 +56,18 @@ class Machine:
         self.fresh += 1
         return {name: Path(name) for name in ("client", *ARMS)}
 
-    def sample(self, binaries, arm, workload, log):
+    def sample(self, binaries, arm, workload, log, plan, clients):
         self.count += 1
-        design = WORKLOADS[workload]
-        slower = self.slower(arm, workload)
-        measured = record(workload, design["requests"], salt=f"{self.count}", slower=slower)
+        warm_up, requests = plan["warm_up"], plan["measurement"]
+        slower = self.slower(arm, f"{workload}-{clients}")
+        measured = record(workload, requests, clients, salt=f"{self.count}", slower=slower)
         seconds = measured["elapsed_ns"] / 1e9
         begin = self.clock()
         row = dict(
             server=dict(listen_queue=dict(waiting=0, limit=128), before=dict(ticks=50, seconds=begin),
                         after=dict(ticks=50 + int(250 * seconds * slower), seconds=begin + seconds + 0.001), peak_rss_kib=20480, end_rss_kib=20000,
-                        submitted_units=(design["warm_up"] + design["requests"]) * design["units"], exit_code=0),
-            error=None, warm_up=record(workload, design["warm_up"]), measurement=measured, kernel={})
+                        submitted_units=(warm_up + requests) * WORKLOADS[workload]["units"], exit_code=0),
+            error=None, warm_up=record(workload, warm_up, clients), measurement=measured, kernel={})
         self.now = begin + seconds + 0.01
         self.spoil(row, self.count)
         return row
@@ -78,20 +79,24 @@ def metadata(identical=True):
                 identical_builds=identical, cpu_affinity=[0, 1, 2, 3], ticks_per_second=100)
 
 
-def run(directory, machine, identical=True, tracing=None):
+NO_SLOW = dict(available=False, reason="not in this test")
+
+
+def run(directory, machine, identical=True):
     report = dict(schema_version=pair.SCHEMA, status="incomplete", reason=None, metadata=metadata(identical),
-                  settings=pair.settings(8, SEED), samples=[], comparison=None, tracing=None)
+                  settings=pair.settings(8, SEED), samples=[], comparison=None, tracing=None, slow_readers=None)
     with contextlib.redirect_stderr(io.StringIO()) as errors:
         code = pair.measure(report, directory, machine.renew, machine.sample,
-                            lambda binaries, output: tracing or dict(available=False, reason="strace is not installed"), machine.clock)
+                            lambda binaries, output: dict(available=False, reason="strace is not installed"), machine.clock, lambda binaries, output: NO_SLOW)
     return code, report, errors.getvalue()
 
 
 class SavedRun(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # A small control keeps these tests quick. One sample of it still supports P99.9.
-        cls.small = mock.patch.dict(WORKLOADS, plaintext=WORKLOADS["plaintext"] | dict(requests=10240, warm_up=64))
+        # Four of the cells and a small control keep these tests quick. One sample of the control still supports P99.9.
+        few = {name: CELLS[name] for name in ("raw-16", "lines-1", "long-64")}
+        cls.small = mock.patch.dict(CELLS, few | {"plaintext-16": CELLS["plaintext-16"] | dict(requests=10240, warm_up=256)}, clear=True)
         cls.small.start()
         cls.folder = tempfile.TemporaryDirectory()
         cls.directory = Path(cls.folder.name)
@@ -109,11 +114,11 @@ class Schedule(unittest.TestCase):
     def test_every_block_is_balanced_and_cancels_drift(self):
         for number in range(40):
             order = list(pair.schedule(16, f"{number:016x}"))
-            self.assertEqual(len(order), 16 * 4 * 4)
+            self.assertEqual(len(order), 16 * 4 * 10)
             self.assertEqual(len(set(order)), len(order))
             for block in range(4):
-                for workload in WORKLOADS:
-                    rows = [[arm for repetition, name, arm in order if (repetition, name) == (wanted, workload)]
+                for cell in CELLS:
+                    rows = [[arm for repetition, name, arm in order if (repetition, name) == (wanted, cell)]
                             for wanted in range(block * 4 + 1, block * 4 + 5)]
                     self.assertEqual(sorted((arm, place) for row in rows for place, arm in enumerate(row)), sorted((arm, place) for arm in ARMS for place in range(4)))
                     self.assertEqual(sorted(follow for row in rows for follow in zip(row, row[1:])), sorted((a, b) for a in ARMS for b in ARMS if a != b))
@@ -122,18 +127,28 @@ class Schedule(unittest.TestCase):
                         self.assertEqual((builds[0], builds[1]), (builds[3], builds[2]))
                         self.assertNotEqual(builds[0], builds[1])
 
-    def test_a_workload_runs_in_one_piece(self):
+    def test_a_cell_runs_in_one_piece(self):
         order = list(pair.schedule(8, SEED))
         for index in range(0, len(order), 4):
             self.assertEqual(len({entry[:2] for entry in order[index:index + 4]}), 1)
 
     def test_the_seed_decides_everything_that_is_shuffled(self):
         self.assertEqual(list(pair.schedule(16, SEED)), list(pair.schedule(16, SEED)))
-        orders = [list(pair.schedule(16, f"{number:016x}")) for number in range(60)]
+        orders = [list(pair.schedule(16, f"{number:016x}")) for number in range(150)]
         self.assertEqual({order[0][2] for order in orders}, set(ARMS))
-        self.assertEqual({order[0][1] for order in orders}, set(WORKLOADS))
+        self.assertEqual({order[0][1] for order in orders}, set(CELLS))
         # The order is fixed for good, so that an old run can be replayed.
         self.assertEqual(hashlib.sha256(json.dumps(orders[0]).encode()).hexdigest()[:16], ORDER)
+
+
+class Design(unittest.TestCase):
+    def test_each_stream_runs_with_one_sixteen_and_sixty_four_clients(self):
+        self.assertEqual({(cell["workload"], cell["clients"]) for cell in CELLS.values()},
+                         {(workload, clients) for workload in ("raw", "lines", "long") for clients in (1, 16, 64)} | {("plaintext", 16)})
+        for name, cell in CELLS.items():
+            self.assertEqual(name, f"{cell['workload']}-{cell['clients']}")
+            for requests in (cell["warm_up"], cell["requests"]):
+                self.assertEqual(requests % (cell["clients"] * WORKLOADS[cell["workload"]]["batch"]), 0)
 
 
 class Samples(SavedRun):
@@ -143,8 +158,8 @@ class Samples(SavedRun):
         self.assertEqual(self.machine.fresh, 8)
         self.assertEqual(len((self.directory / "progress.jsonl").read_text().splitlines()), 128)
 
-    def refuse(self, change, reason, workload="raw"):
-        row = copy.deepcopy(next(row for row in self.report["samples"] if row["workload"] == workload))
+    def refuse(self, change, reason, cell="raw-16"):
+        row = copy.deepcopy(next(row for row in self.report["samples"] if row["cell"] == cell))
         pair.check_sample(row)
         change(row)
         with self.assertRaisesRegex((ValueError, KeyError, TypeError), reason):
@@ -170,6 +185,7 @@ class Samples(SavedRun):
             (("measurement", "completed_requests"), less, "completed_requests"), (("measurement", "completed_requests"), 1024.0, "completed_requests"),
             (("measurement", "received_units"), less, "received_units"), (("measurement", "unattempted_requests"), 1, "unattempted"),
             (("measurement", "connections"), less, "connections"), (("measurement", "details"), ["reset"], "details"),
+            (("measurement", "read_bytes"), 4096, "read_bytes"), (("measurement", "pause_ns"), 1000, "pause_ns"), (("warm_up", "receive_buffer"), 4096, "receive_buffer"),
             (("measurement", "latency_ns"), lambda values: values[1:], "latencies"), (("measurement", "latency_ns"), lambda values: [0, *values[1:]], "latencies"),
             (("measurement", "latency_ns"), lambda values: [str(values[0]), *values[1:]], "latencies"),
             (("measurement", "elapsed_ns"), 5, "elapsed time"), (("measurement", "elapsed_ns"), lambda value: value // 2, "do not fit"),
@@ -218,7 +234,7 @@ class Metrics(SavedRun):
         self.assertIsNone(pair.rank([], 0.5))
 
     def test_the_metrics_follow_from_a_known_sample(self):
-        row = copy.deepcopy(next(row for row in self.report["samples"] if row["workload"] == "raw"))
+        row = copy.deepcopy(next(row for row in self.report["samples"] if row["cell"] == "raw-16"))
         row["measurement"].update(elapsed_ns=2_000_000_000, client_cpu_ns=3_000_000_000)
         row["server"].update(before=dict(ticks=100, seconds=0), after=dict(ticks=500, seconds=2), peak_rss_kib=10240)
         found = pair.metrics(row, 4, 100)
@@ -234,9 +250,16 @@ class Metrics(SavedRun):
         # Both used little, so something else set the rate.
         row["measurement"]["client_cpu_ns"] = 2_700_000_000
         self.assertIs(pair.metrics(row, 4, 100)["client_limited"], True)
+        # Sixteen clients cannot fill 17 CPUs and one cannot fill four, so only the client's own share counts for them.
+        self.assertIs(pair.metrics(row, 17, 100)["client_limited"], False)
+        row["cell"] = "lines-1"
+        self.assertIs(pair.metrics(row, 4, 100)["client_limited"], False)
+        self.assertIs(pair.metrics(row, 1, 100)["client_limited"], False)
+        row["measurement"]["client_cpu_ns"] = 4_000_000_001
+        self.assertIs(pair.metrics(row, 4, 100)["client_limited"], True)
 
     def test_a_plain_request_has_no_unit_and_a_supported_tail(self):
-        found = next(row["metrics"] for row in self.report["samples"] if row["workload"] == "plaintext")
+        found = next(row["metrics"] for row in self.report["samples"] if row["cell"] == "plaintext-16")
         self.assertIsNone(found["units_per_second"])
         self.assertIsNone(found["server_cpu_us_per_unit"])
         self.assertGreater(found["p999_ms"], found["p99_ms"])
@@ -246,8 +269,8 @@ class Metrics(SavedRun):
         found = {name: value / math.log(2) for name, value in pair.contrast(block, "p50_ms").items()}
         self.assertEqual({name: round(value, 9) for name, value in found.items()}, dict(head_base=6, base_copies=3, head_copies=5))
 
-    def test_a_slower_head_is_found_in_its_workload_only(self):
-        slower = lambda arm, workload: 1.05 if build_of(arm) == "head" and workload == "lines" else 1.0
+    def test_a_slower_head_is_found_in_its_cell_only(self):
+        slower = lambda arm, cell: 1.05 if build_of(arm) == "head" and cell == "lines-1" else 1.0
         with tempfile.TemporaryDirectory() as folder:
             code, report, _ = run(Path(folder), Machine(slower), identical=False)
             self.assertEqual(code, 0)
@@ -255,14 +278,16 @@ class Metrics(SavedRun):
             with self.assertRaisesRegex(ValueError, "no A/A run"):
                 pair.replay(Path(folder), True)
             self.assertNotIn("same executable", (Path(folder) / "summary.md").read_text())
-        for workload, found in report["comparison"].items():
+        for cell, found in report["comparison"].items():
             change = found["changes"]["p50_ms"]["head_base"]
-            if workload == "lines":
+            if cell == "lines-1":
                 self.assertTrue(4 < change["low"] < change["high"] < 6)
                 self.assertLess(found["changes"]["requests_per_second"]["head_base"]["high"], -4)
                 self.assertGreater(found["changes"]["server_cpu_us_per_request"]["head_base"]["low"], 8)
             else:
-                self.assertTrue(-1 < change["low"] < change["high"] < 1)
+                # The stand-in's latencies vary by up to 0.1 ms, which is more of a plain request than of a stream.
+                band = 2 if cell == "plaintext-16" else 0.5
+                self.assertTrue(-band < change["low"] < change["high"] < band)
             self.assertGreater(found["changes"]["p50_ms"]["resolution_percent"], 0)
 
     def test_a_limited_client_withholds_what_its_pace_decides(self):
@@ -274,9 +299,10 @@ class Metrics(SavedRun):
             text = (Path(folder) / "summary.md").read_text()
         self.assertEqual(code, 0)
         limited = [name for name, found in report["comparison"].items() if found["client_limited_samples"]]
-        self.assertEqual(limited, [report["samples"][2]["workload"]])
+        self.assertEqual(limited, [report["samples"][2]["cell"]])
         self.assertEqual(text.count("The load client limited 1 of 32 samples"), 1)
-        for name in ("Requests/s", "P50", "P95", "P99"):
+        self.assertEqual(text.count("The load client limited none of 32 samples"), 3)
+        for name in ("Requests/s", "P50", "P95"):
             rows = [line for line in text.splitlines() if line.startswith(f"| {name} | ")]
             self.assertEqual((len(rows), sum(line.count("not compared") == 4 for line in rows)), (4, 1), name)
         for name in ("Server CPU/request", "Peak memory"):
@@ -287,10 +313,11 @@ class Report(SavedRun):
     def test_the_summary_states_what_it_is(self):
         text = (self.directory / "summary.md").read_text()
         for part in ("the same executable, byte for byte", "Unavailable: strace is not installed", "opening and ending", SEED, "512 units of 1,039 bytes",
-                     "Resolution", "1,024 requests in each sample"):
+                     "Resolution", "1,024 requests in each sample", "256 requests in each sample", "short lines, 1 client\n", "line, 64 clients\n",
+                     "Unavailable: not in this test"):
             self.assertIn(part, text)
-        # A sample of streams does not support P99.9, so only the control compares it.
-        self.assertEqual(text.count("| P99.9 | "), 1)
+        # A sample of streams does not support P99.9, and one with a single client does not support P99.
+        self.assertEqual((text.count("| P99.9 | "), text.count("| P99 | ")), (1, 3))
 
     def test_system_calls_come_from_the_difference_of_two_traces(self):
         counts, broken = iter(range(100)), {}
@@ -310,7 +337,7 @@ class Report(SavedRun):
                 found = pair.trace({}, Path(folder), sampler, "/usr/bin/strace")
                 for broken in (dict(exit_code=1), dict(submitted_units=1)):
                     bad = pair.trace({}, Path(folder), sampler, "/usr/bin/strace")
-                    self.assertEqual((bad["available"], "exit code and submitted" in bad["reason"]), (False, True))
+                    self.assertEqual((bad["available"], "the server " in bad["reason"]), (False, True))
         self.assertTrue(found["available"], found)
         self.assertEqual(len(calls), 4 * 2 * 3 + 2)
         self.assertEqual(found["results"][0]["calls_per_request"], {"futex": 0, "sendto": 1536})
@@ -324,6 +351,64 @@ class Report(SavedRun):
             change(damaged["tracing"]["results"])
             with self.assertRaisesRegex(ValueError, reason):
                 pair.recompute(damaged)
+
+    def test_slow_readers_are_checked_shown_and_never_compared(self):
+        slow, broken, calls = pair.SLOW, {}, []
+
+        def sampler(binaries, arm, workload, log, plan, clients, tracer, reading, watch):
+            calls.append((arm, workload, plan, clients, tracer, reading))
+            with watch(77) as watched:
+                watched.looks, watched.full, watched.most = 50, 30, 9
+            measured = record(workload, slow["requests"], clients, salt=arm, read_bytes=4096, pause_ns=1_000_000, receive_buffer=65536)
+            return dict(error=None, measurement=measured, server=dict(
+                exit_code=0, submitted_units=64 * 512, peak_rss_kib=20480, before=dict(ticks=0, seconds=0), after=dict(ticks=64, seconds=1)) | broken)
+
+        class Watcher(mock.Mock):
+            __enter__, __exit__ = lambda self: self, lambda self, *_: None
+        found = pair.slow_readers({}, Path(), sampler, lambda pid: Watcher())
+        self.assertTrue(found["available"], found)
+        self.assertEqual(calls[0], ("base-1", "long", dict(measurement=64), 16, (), ("-read-bytes=4096", "-pause=1000us", "-receive-buffer=65536")))
+        self.assertEqual([call[0] for call in calls], ["base-1", "head-1", "head-2", "base-2"])
+        report = json.loads(json.dumps(dict(self.report, slow_readers=found)))
+        pair.recompute(report)
+        text = pair.summary(report)
+        self.assertIn("| 10,000 | 20.000 | 30 of 50 | 9 |", text)
+        self.assertNotIn("do not show backpressure", text)
+        for row in report["slow_readers"]["results"]:
+            row["watched"].update(full=0, most=0)
+        self.assertIn("do not show backpressure", pair.summary(report))
+        for change, reason in (
+                (lambda rows: rows.pop(), "every copy"), (lambda rows: rows[1].update(arm="base-1"), "every copy"),
+                (lambda rows: rows[2]["measurement"].update(received_units=1), "received_units"), (lambda rows: rows[2]["measurement"].update(pause_ns=0), "pause_ns"),
+                (lambda rows: rows[0]["server"].update(submitted_units=1), "submitted 1"), (lambda rows: rows[0]["watched"].update(looks=0), "impossible"),
+                (lambda rows: rows[0]["watched"].update(full=51), "impossible"), (lambda rows: rows[0]["watched"].update(most=17), "impossible"),
+                (lambda rows: rows[3].update(error="Failure: no DONE"), "no DONE")):
+            damaged = json.loads(json.dumps(dict(self.report, slow_readers=found)))
+            change(damaged["slow_readers"]["results"])
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                pair.recompute(damaged)
+        broken = dict(exit_code=1)
+        bad = pair.slow_readers({}, Path(), sampler, lambda pid: Watcher())
+        self.assertEqual((bad["available"], bad["reason"]), (False, "ValueError: the server ended with 1"))
+
+    def test_the_watch_sees_threads_that_wait_for_room(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for number, place in enumerate((pair.FULL, pair.FULL + "\n", "futex_wait_queue", "0")):
+                (Path(folder) / str(number)).mkdir()
+                (Path(folder) / str(number) / "wchan").write_text(place)
+            watch = pair.Watch(1)
+            watch.tasks = Path(folder)
+            with watch:
+                time.sleep(0.1)
+            self.assertGreater(watch.looks, 2)
+            self.assertEqual((watch.full, watch.most), (watch.looks, 2))
+            (Path(folder) / "0" / "wchan").write_text("0")
+            (Path(folder) / "1" / "wchan").write_text("0")
+            idle = pair.Watch(1)
+            idle.tasks = Path(folder)
+            with idle:
+                time.sleep(0.05)
+            self.assertEqual((idle.full, idle.most), (0, 0))
 
     def test_a_missing_or_failing_tracer_is_unavailable_and_never_zero(self):
         with mock.patch.object(pair.shutil, "which", return_value=None):
@@ -366,7 +451,7 @@ class Replay(SavedRun):
             report["samples"][9] = report["samples"][8]
 
         def copied(report):
-            rows = [row for row in report["samples"] if row["workload"] == "raw"][:2]
+            rows = [row for row in report["samples"] if row["cell"] == "raw-16"][:2]
             first, second = sorted(rows, key=lambda row: row["measurement"]["elapsed_ns"])
             second["measurement"]["latency_ns"] = first["measurement"]["latency_ns"]
             second["metrics"] = pair.metrics(second, 4, 100)
@@ -391,12 +476,12 @@ class Replay(SavedRun):
     def test_what_is_derived_must_follow_from_the_samples(self):
         for change, reason in (
             (lambda report: report["samples"][2]["metrics"].update(p50_ms=1), "saved metrics"),
-            (lambda report: report["comparison"]["raw"]["changes"]["p50_ms"]["head_base"].update(percent=-3.0), "saved comparison"),
-            (lambda report: report["comparison"]["raw"].update(client_limited_samples=2), "saved comparison"),
+            (lambda report: report["comparison"]["raw-16"]["changes"]["p50_ms"]["head_base"].update(percent=-3.0), "saved comparison"),
+            (lambda report: report["comparison"]["raw-16"].update(client_limited_samples=2), "saved comparison"),
             (lambda report: report["metadata"].update(identical_builds=False), "wrongly"),
             (lambda report: report["metadata"]["binaries"]["base-2"].update(sha256="d" * 64), "two builds of the base commit differ"),
             (lambda report: report["settings"].update(seed="f" * 16), "whole schedule"),
-            (lambda report: report["settings"].update(clients=8), "another design"), (lambda report: report["settings"].update(repetitions=4), "another design"),
+            (lambda report: report["settings"]["cells"]["raw-16"].update(clients=8), "another design"), (lambda report: report["settings"]["slow_readers"].update(pause_us=0), "another design"), (lambda report: report["settings"].update(repetitions=4), "another design"),
             (lambda report: report.update(schema_version=0), "another report format"),
             (lambda report: report["samples"][0].pop("server"), "server"),
         ):
@@ -496,7 +581,7 @@ class Builds(unittest.TestCase):
 
 
 # The digest of the order for seed 0 and sixteen repetitions.
-ORDER = "792749a9028a522e"
+ORDER = "7364111be56227c6"
 
 if __name__ == "__main__":
     unittest.main()

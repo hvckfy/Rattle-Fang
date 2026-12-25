@@ -58,7 +58,7 @@ func wire(t *testing.T, name string) []byte {
 func run(t *testing.T, address, name string, clients, requests, batch int, timeout time.Duration) result {
 	t.Helper()
 	calls := ""
-	out, err := measure(address, name, clients, requests, batch, timeout, func() { calls += "a" }, func() { calls += "d" })
+	out, err := measure(address, name, clients, requests, batch, timeout, reading{size: 65536}, func() { calls += "a" }, func() { calls += "d" })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,8 +232,33 @@ func TestImpossibleLoadsAreRefused(t *testing.T) {
 		name                     string
 		clients, requests, batch int
 	}{{"json", 1, 1, 1}, {"raw", 0, 1, 1}, {"raw", 1, 0, 1}, {"raw", 1, 1, 0}, {"raw", 1, 2, 2}} {
-		if _, err := measure("127.0.0.1:1", test.name, test.clients, test.requests, test.batch, time.Second, func() {}, func() {}); err == nil {
+		if _, err := measure("127.0.0.1:1", test.name, test.clients, test.requests, test.batch, time.Second, reading{size: 65536}, func() {}, func() {}); err == nil {
 			t.Errorf("%+v is accepted", test)
+		}
+	}
+	for _, how := range []reading{{}, {size: 1, pause: -1}, {size: 1, receive: -1}} {
+		if _, err := measure("127.0.0.1:1", "raw", 1, 1, 1, time.Second, how, func() {}, func() {}); err == nil {
+			t.Errorf("%+v is accepted", how)
+		}
+	}
+}
+
+func TestASlowReaderPausesAndStillComparesEverything(t *testing.T) {
+	want := wire(t, "raw")
+	slow := reading{size: 4096, pause: 2 * time.Millisecond, receive: 8192}
+	for name, test := range map[string]struct {
+		sent      []byte
+		completed int
+	}{"exact": {want, 2}, "extra": {append(bytes.Clone(want), 'x'), 0}} {
+		address := serve(t, func(conn net.Conn, _ int, _ func() bool) { conn.Write(test.sent) })
+		out, err := measure(address, "raw", 2, 1, 1, 5*time.Second, slow, func() {}, func() {})
+		if err != nil || out.Completed != test.completed || out.ReadBytes != 4096 || out.PauseNS != 2000000 || out.ReceiveBuffer != 8192 {
+			t.Errorf("%s: %+v, %v", name, out, err)
+		}
+		// Each read returns at most 4,096 bytes, so the pauses alone take this long.
+		least := time.Duration(len(want)/slow.size) * slow.pause
+		if test.completed > 0 && time.Duration(out.LatencyNS[0]) < least {
+			t.Errorf("%s: %v is less than its pauses, %v", name, time.Duration(out.LatencyNS[0]), least)
 		}
 	}
 }

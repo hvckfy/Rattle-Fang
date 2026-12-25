@@ -195,22 +195,24 @@ Use the [stream comparison](../.github/workflows/stream-comparison.yml) when a c
 gh workflow run stream-comparison.yml --repo hvckfy/Rattle-Fang --ref <branch> -f base=<full-commit> -f head=<full-commit>
 ```
 
-| Workload | One response | Requests in a sample |
-| --- | --- | ---: |
-| `raw` | 512 chunks of 64 bytes, 70 on the wire | 1,024 |
-| `lines` | 512 events of three short lines, 59 bytes each on the wire | 1,024 |
-| `long` | 512 events of one 1,024-byte line, 1,039 bytes each on the wire | 1,024 |
-| `plaintext` | the plain keep-alive response, 16 on each connection, as the ordinary control | 65,536 |
+| Workload | One response | Clients | Requests in a sample |
+| --- | --- | --- | --- |
+| `raw` | 512 chunks of 64 bytes, 70 on the wire | 1, 16 and 64 | 256 with one client, else 1,024 |
+| `lines` | 512 events of three short lines, 59 bytes each on the wire | 1, 16 and 64 | 256 with one client, else 1,024 |
+| `long` | 512 events of one 1,024-byte line, 1,039 bytes each on the wire | 1, 16 and 64 | 256 with one client, else 1,024 |
+| `plaintext` | the plain keep-alive response, 16 on each connection, as the ordinary control | 16 | 65,536 |
 
-Sixteen clients each send one request at a time to a fresh [server](../benchmarks/stream/stream_server.rt) with the settings of the routine one. Fang ends the connection after a stream, so each stream has a connection of its own. The [client](../benchmarks/stream/client/main.go) has its own definition of every response and compares each byte: the head, all units, the terminal chunk, the end of the connection and nothing after it.
+Each client sends one request at a time. Every sample has a fresh [server](../benchmarks/stream/stream_server.rt) with the settings of the routine one, and one number of clients. Fang ends the connection after a stream, so each stream has a connection of its own. The [client](../benchmarks/stream/client/main.go) has its own definition of every response and compares each byte: the head, all units, the terminal chunk, the end of the connection and nothing after it.
 
 **Two independent builds of each commit.** Each of the four builds runs its own compiler and proof actions for Fang and the server. Only the proofs of Rattle's own library may come from a cache, and Bazel's execution log must show that. The two builds of a commit must be identical byte for byte, or the run stops. Every server needs the no-fallback, zero-axiom verdict of the [HTTP/2 comparison](#http2-comparison). Each repetition uses new copies of the four files.
 
-**The order** is balanced as in the [controlled comparison](#controlled-comparison): within a workload one build runs, then the other twice, then the first again. A recorded seed shuffles which copy goes where, and the order of the rows and of the workloads.
+**The order** is balanced as in the [controlled comparison](#controlled-comparison): within a workload and number of clients one build runs, then the other twice, then the first again. A recorded seed shuffles which copy goes where, the order of the rows, and that of the workloads with their numbers of clients.
 
 **Three counts must agree in every sample.** Offered is what the workload asks for. Submitted is how often the writer returned success, counted by the server's own handler, with the warm-up. Received is what the client compared. Any error, timeout, cancelled request or difference makes the sample invalid, and the first invalid sample ends the run.
 
-**System calls** are counted with `strace` after all timed samples, if the runner has it. Otherwise the summary says that they are unavailable. The count of a request is the difference of two runs of different length, so that starting and stopping the server does not take part.
+**Slow readers** run after all timed samples, once with each copy, and are not compared. Sixteen clients take 64 `long` streams, read at most 4,096 bytes at once, pause for 1 ms after each read, and compare every byte as before. Meanwhile the harness looks every few milliseconds in `/proc` whether a thread of the server waits for room in a send buffer. The summary says how often it did, and also if it never did.
+
+**System calls** are counted with `strace` after that, if the runner has it. Otherwise the summary says that they are unavailable. The count of a request is the difference of two runs of different length, so that starting and stopping the server does not take part.
 
 **Start with an A/A run.** Take a pair whose library is the same, for example a pull request that changes no library code. Its `results.json` must pass the gate, which computes everything again from the raw latencies and requires identical servers:
 
@@ -224,9 +226,9 @@ The gate decides whether the run is valid, and not whether it is quiet: about on
 
 - One run on a shared runner is not a performance claim and shows no cause.
 - Client and server share all CPUs over loopback, so a change of the server's cost moves rates and latencies by less than its own size. Server CPU per request is the more direct measure. Per unit, it is that of the whole stream divided by 512.
-- If the client used more CPU time than the server, or both together less than 85% of all CPUs, the summary compares neither rates nor latencies. Each client waits for its answer before it sends again, so with a fixed number of clients both say the same.
+- For each workload the summary says how many samples the client limited: it used more CPU time than the server, or at least as many clients as CPUs left more than 15% of them idle. If there is one, the summary compares neither rates nor latencies. A single client cannot fill the CPUs, so its results show a server without other work. Each client waits for its answer before it sends again, so with a fixed number of clients both say the same.
 - When single units arrive is not measured. One read returns many of them, so that would describe the client. A submitted unit is not a delivered one.
-- P99.9 needs ten observations beyond it. For streams the summary shows it over all samples of a build, without an interval.
+- A percentile needs ten observations beyond it. So a sample with one client has no P99, and no sample of streams has a P99.9. The summary shows P99.9 over all samples of a build, without an interval.
 
 ## Latency matrix
 

@@ -77,9 +77,17 @@ var (
 	errExtra = errors.New("bytes after the end")
 )
 
+// reading is how a client takes its responses: at most size bytes at once, with a pause after each time, through a
+// receive buffer of its own size, or the kernel's if that is zero.
+type reading struct {
+	size    int
+	pause   time.Duration
+	receive int
+}
+
 // read compares what arrives with want and returns how many bytes were right. With end it also requires that the
 // connection ends there, with nothing after the response.
-func read(conn io.Reader, want, buffer []byte, end bool) (int, error) {
+func read(conn io.Reader, want, buffer []byte, end bool, pause time.Duration) (int, error) {
 	n := 0
 	for n < len(want) || end {
 		k, err := conn.Read(buffer)
@@ -93,6 +101,9 @@ func read(conn io.Reader, want, buffer []byte, end bool) (int, error) {
 			return n, errWrong
 		}
 		n += k
+		if pause > 0 && k > 0 {
+			time.Sleep(pause)
+		}
 		if errors.Is(err, io.EOF) {
 			if n < len(want) || !end {
 				return n, errEarly
@@ -119,6 +130,9 @@ type result struct {
 	ReceivedUnits    int            `json:"received_units"`
 	Unattempted      int            `json:"unattempted_requests"`
 	Connections      int            `json:"connections"`
+	ReadBytes        int            `json:"read_bytes"`
+	PauseNS          int64          `json:"pause_ns"`
+	ReceiveBuffer    int            `json:"receive_buffer"`
 	Errors           map[string]int `json:"errors"`
 	Details          []string       `json:"details"`
 	ElapsedNS        int64          `json:"elapsed_ns"`
@@ -151,6 +165,7 @@ type load struct {
 	want    workload
 	batch   int
 	timeout time.Duration
+	reading reading
 	stopped atomic.Bool
 	lock    sync.Mutex
 	open    map[net.Conn]bool
@@ -183,6 +198,21 @@ func (l *load) stop() bool {
 	return before
 }
 
+// dial sets the receive buffer before the connection opens, because the window is agreed on then.
+func (l *load) dial() (net.Conn, error) {
+	dialer := net.Dialer{Timeout: l.timeout}
+	if l.reading.receive > 0 {
+		dialer.Control = func(_, _ string, raw syscall.RawConn) error {
+			var failed error
+			err := raw.Control(func(descriptor uintptr) {
+				failed = syscall.SetsockoptInt(int(descriptor), syscall.SOL_SOCKET, syscall.SO_RCVBUF, l.reading.receive)
+			})
+			return errors.Join(err, failed)
+		}
+	}
+	return dialer.Dial("tcp4", l.address)
+}
+
 // client sends its requests one after the other. The time of the first request on a connection includes opening it,
 // and that of the last one includes its end.
 func (l *load) client(requests int, buffer []byte) (out result, failed error, late bool) {
@@ -192,7 +222,7 @@ func (l *load) client(requests int, buffer []byte) (out result, failed error, la
 			break
 		}
 		start := time.Now()
-		conn, err := net.DialTimeout("tcp4", l.address, l.timeout)
+		conn, err := l.dial()
 		if err != nil {
 			return out, fmt.Errorf("connect: %w", err), l.stop()
 		}
@@ -209,7 +239,7 @@ func (l *load) client(requests int, buffer []byte) (out result, failed error, la
 			}
 			n := 0
 			if _, err = conn.Write(request); err == nil {
-				n, err = read(conn, want, buffer, end)
+				n, err = read(conn, want, buffer, end, l.reading.pause)
 			}
 			out.ReceivedUnits += l.want.received(n)
 			if err != nil {
@@ -235,10 +265,10 @@ func cpuTime() int64 {
 }
 
 // measure lets all clients go at once, after await has returned, and calls done as soon as the last one has ended.
-func measure(address, name string, clients, requests, batch int, timeout time.Duration, await, done func()) (result, error) {
+func measure(address, name string, clients, requests, batch int, timeout time.Duration, how reading, await, done func()) (result, error) {
 	want, known := lookup(name)
-	if !known || clients < 1 || requests < 1 || batch < 1 || timeout <= 0 {
-		return result{}, errors.New("unknown workload, or a count below one")
+	if !known || clients < 1 || requests < 1 || batch < 1 || timeout <= 0 || how.size < 1 || how.pause < 0 || how.receive < 0 {
+		return result{}, errors.New("unknown workload, or an impossible number")
 	}
 	if want.unit > 0 && batch != 1 {
 		return result{}, errors.New("a stream ends its connection, so it takes one request on each")
@@ -249,12 +279,13 @@ func measure(address, name string, clients, requests, batch int, timeout time.Du
 	}
 	total := result{Workload: name, Clients: clients, RequestsPerConn: batch, UnitsPerRequest: perRequest, BytesPerUnit: want.unit,
 		BytesPerResponse: len(want.wantEnd), OfferedRequests: clients * requests, OfferedUnits: clients * requests * perRequest,
+		ReadBytes: how.size, PauseNS: how.pause.Nanoseconds(), ReceiveBuffer: how.receive,
 		Errors: map[string]int{}, Details: []string{}, LatencyNS: make([]int64, 0, clients*requests)}
-	l := &load{address: address, want: want, batch: batch, timeout: timeout, open: map[net.Conn]bool{}}
+	l := &load{address: address, want: want, batch: batch, timeout: timeout, reading: how, open: map[net.Conn]bool{}}
 	results, failures, late := make([]result, clients), make([]error, clients), make([]bool, clients)
 	buffers := make([][]byte, clients)
 	for i := range buffers {
-		buffers[i] = make([]byte, 65536)
+		buffers[i] = make([]byte, how.size)
 	}
 	var ready, finished sync.WaitGroup
 	begin := make(chan struct{})
@@ -298,12 +329,15 @@ func main() {
 	requests := flag.Int("requests", 1, "requests of each client")
 	batch := flag.Int("batch", 1, "requests on each connection")
 	timeout := flag.Duration("timeout", 30*time.Second, "limit for each connection")
+	size := flag.Int("read-bytes", 65536, "most bytes to read at once")
+	pause := flag.Duration("pause", 0, "pause after each read")
+	receive := flag.Int("receive-buffer", 0, "receive buffer to ask for, or 0 for the kernel's own")
 	flag.Parse()
 	if *port < 1 || *port > 65535 || flag.NArg() != 0 {
 		log.Fatal("a port and no other arguments are required")
 	}
 	input := bufio.NewReader(os.Stdin)
-	record, err := measure(fmt.Sprintf("127.0.0.1:%d", *port), *name, *clients, *requests, *batch, *timeout,
+	record, err := measure(fmt.Sprintf("127.0.0.1:%d", *port), *name, *clients, *requests, *batch, *timeout, reading{*size, *pause, *receive},
 		func() {
 			// The harness reads the server's counters between these two lines, and again after DONE.
 			fmt.Println("READY")
