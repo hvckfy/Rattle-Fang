@@ -1,0 +1,18 @@
+/* How long a thread waits for a CPU after a wake or a preemption, by program. */
+BEGIN { printf("READY\n"); }
+tracepoint:sched:sched_wakeup { @ready[args->pid] = nsecs; @kind[args->pid] = 1; }
+tracepoint:sched:sched_switch
+{
+  if (args->prev_state == 0 && args->prev_pid != 0) { @ready[args->prev_pid] = nsecs; @kind[args->prev_pid] = 2; }
+  $since = @ready[args->next_pid];
+  if ($since) {
+    $us = (nsecs - $since) / 1000;
+    $kind = @kind[args->next_pid];
+    @count[args->next_comm, $kind] = count();
+    @total[args->next_comm, $kind] = sum($us);
+    if ($us >= 100) { @over100us[args->next_comm, $kind] = count(); }
+    if ($us >= 1000) { @over1ms[args->next_comm, $kind] = count(); }
+    delete(@ready[args->next_pid]); delete(@kind[args->next_pid]);
+  }
+}
+END { clear(@ready); clear(@kind); }

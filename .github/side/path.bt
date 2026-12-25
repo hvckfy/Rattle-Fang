@@ -1,0 +1,34 @@
+/* One request in 16: when each side of the loopback connection sends, gets and reads the bytes. $1 is the server port. */
+BEGIN { printf("READY\n"); }
+kprobe:tcp_sendmsg
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  $near = $sk->__sk_common.skc_num;
+  if ($far == $1) {
+    if (rand % 16 == 0) { @sent[$near] = nsecs; }
+  } else if ($near == $1 && @claimed[$far] && !@answered[$far]) {
+    @answered[$far] = nsecs;
+  }
+}
+kprobe:sock_def_readable
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  $near = $sk->__sk_common.skc_num;
+  if ($near == $1 && @sent[$far] && !@arrived[$far]) { @arrived[$far] = nsecs; }
+  else if ($far == $1 && @answered[$near] && !@returned[$near]) { @returned[$near] = nsecs; }
+}
+kprobe:tcp_recvmsg
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  $near = $sk->__sk_common.skc_num;
+  if ($near == $1 && @arrived[$far] && !@claimed[$far]) { @claimed[$far] = nsecs; }
+  else if ($far == $1 && @returned[$near]) {
+    printf("R %ld %ld %ld %ld %ld %ld\n", @sent[$near], @arrived[$near] - @sent[$near], @claimed[$near] - @arrived[$near],
+      @answered[$near] - @claimed[$near], @returned[$near] - @answered[$near], nsecs - @returned[$near]);
+    delete(@sent[$near]); delete(@arrived[$near]); delete(@claimed[$near]); delete(@answered[$near]); delete(@returned[$near]);
+  }
+}
+END { clear(@sent); clear(@arrived); clear(@claimed); clear(@answered); clear(@returned); }
