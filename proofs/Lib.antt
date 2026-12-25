@@ -29,6 +29,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_ta
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as stream-frame-default_tactic
 pub ruleset stream-frame-piece-default_tactic = (auto, plain_fits, line_then_rest, separator_follows, ends_here)
