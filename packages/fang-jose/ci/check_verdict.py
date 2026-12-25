@@ -3740,18 +3740,26 @@ def controls(value, provider, target, ledger, head):
     reject("detached-jose-proof-selector", args_change(theorem_index,
            lambda a: a.__setitem__(a.index(proof), "Lib.antt=detached/Lib.antt")),
            "wrong exact proof/spec inventory: --antt")
-    reject("repeated-jose-proof-selector", args_change(theorem_index, lambda a: a.extend(["--antt", proof])),
-           "wrong exact proof/spec inventory: --antt")
-    reject("bare-jose-proof-word", args_change(theorem_index, lambda a: a.append(proof)),
-           "bare or incorrectly selected proof/spec file")
-    reject("extra-jose-spec", args_change(theorem_index, lambda a: a.extend(["--spec", proof])),
-           "wrong exact proof/spec inventory: --spec")
-    reject("ambiguous-jose-proof-equals", args_change(theorem_index, lambda a: a.append("--antt=" + proof)),
-           "ambiguous flag: --antt")
+    # The actual pin's crate root is the final --untracked source pair.
+    # Keep that genuine pair intact in these controls so they exercise
+    # the specified proof/spec selector rejection rather than an earlier
+    # unrelated source-root error (actual V6 CI exposed this ordering).
+    def before_untracked(arguments, *extra):
+        require(len(arguments) >= 2 and arguments[-2] == "--untracked"
+                and arguments.count("--untracked") == 1, "wrong real final crate root control")
+        arguments[-2:-2] = list(extra)
+    reject("repeated-jose-proof-selector", args_change(theorem_index,
+           lambda a: before_untracked(a, "--antt", proof)), "wrong exact proof/spec inventory: --antt")
+    reject("bare-jose-proof-word", args_change(theorem_index,
+           lambda a: before_untracked(a, proof)), "bare or incorrectly selected proof/spec file")
+    reject("extra-jose-spec", args_change(theorem_index,
+           lambda a: before_untracked(a, "--spec", proof)), "wrong exact proof/spec inventory: --spec")
+    reject("ambiguous-jose-proof-equals", args_change(theorem_index,
+           lambda a: before_untracked(a, "--antt=" + proof)), "ambiguous flag: --antt")
     # JOSE has no spec file. The contract action must not acquire even the
     # actual proof file as an invented spec.
-    reject("invented-jose-contract-spec", args_change(contracts_index, lambda a: a.extend(["--antt", proof])),
-           "wrong exact proof/spec inventory: --antt")
+    reject("invented-jose-contract-spec", args_change(contracts_index,
+           lambda a: before_untracked(a, "--antt", proof)), "wrong exact proof/spec inventory: --antt")
     def drop_source(name, suffix):
         r = baseline["producer_records"][name]
         inputs = [(p,i) for p,i in r["checked_inputs"].items() if p.endswith(suffix)]
