@@ -1,4 +1,4 @@
-name: Fang HTTP/1 readiness identity
+name: Fang HTTP/1 readiness identity and extra budget
 
 on:
   pull_request:
@@ -9,6 +9,7 @@ on:
       - 'proofs/**'
       - 'specs/**'
       - 'tests/readiness_identity/**'
+      - 'tests/extra_budget/**'
       - 'BUILD.bazel'
       - 'MODULE.bazel*'
       - '.bazelversion'
@@ -25,7 +26,7 @@ concurrency:
 jobs:
   identity-contracts:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -77,12 +78,15 @@ jobs:
           python3 -I tests/readiness_identity/check_proofs.py --proof-graph "$RUNNER_TEMP/readiness-identity-proof-graph.json" \
             --proof-report "$RUNNER_TEMP/readiness-identity-proof-evidence/graph.json"
           rm -f "$RUNNER_TEMP/readiness-identity-proof-graph.json"
-          if test -e bazel-bin/protocol_test_harness.verdict.axioms; then
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms || test -L bazel-bin/protocol_test_harness.verdict.axioms; then
             test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -L bazel-bin/protocol_test_harness.verdict.axioms
             test ! -s bazel-bin/protocol_test_harness.verdict.axioms
           fi
       - name: Reject each planted readiness identity defect and accept both positive controls
         run: python3 -I tests/readiness_identity/check_proofs.py
+      - name: Reject each planted extra budget defect and accept both positive controls
+        run: python3 -I tests/extra_budget/check_proofs.py
       - name: Retain the scrubbed exact proof graph record
         if: ${{ !cancelled() && steps.graph.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
