@@ -6,8 +6,8 @@ tracepoint:syscalls:sys_enter_epoll_pwait,
 tracepoint:syscalls:sys_enter_futex,
 tracepoint:syscalls:sys_enter_nanosleep
 /comm == "client"/ { @calls[probe] = count(); }
-tracepoint:syscalls:sys_exit_read /comm == "client" && args->ret < 0/ { @calls["read_empty"] = count(); }
+tracepoint:syscalls:sys_exit_read /comm == "client" && args->ret < 0/ { @read_empty = count(); }
 tracepoint:syscalls:sys_exit_epoll_pwait /comm == "client"/ {
-  if (args->ret > 0) { @calls["polls_with_events"] = count(); @events = sum(args->ret); }
+  if (args->ret > 0) { @polls_with_events = count(); @events = sum(args->ret); }
 }
 tracepoint:sched:sched_waking { @wakes[comm, args->comm] = count(); }

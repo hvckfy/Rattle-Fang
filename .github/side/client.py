@@ -29,10 +29,11 @@ def reply(command):
 
 def calls(text):
     out = {name.rsplit("sys_enter_", 1)[-1]: int(value) for name, value in re.findall(r"^@calls\[(.+)\]: (\d+)$", text, re.M)}
-    out.update(events=sum(map(int, re.findall(r"^@events: (\d+)$", text, re.M))))
+    for name in ("events", "read_empty", "polls_with_events"):
+        out[name] = sum(map(int, re.findall(rf"^@{name}: (\d+)$", text, re.M)))
     wakes = sorted(((int(n), f"{a}>{b}") for a, b, n in re.findall(r"^@wakes\[(.+), (.+)\]: (\d+)$", text, re.M)), reverse=True)
     out["wakes"] = {name: n for n, name in wakes[:14]}
-    return out if len(out) > 2 else {"error": text[-1500:]}
+    return out if len(out) > 4 else {"error": text[-1500:]}
 
 
 def main():
@@ -41,6 +42,8 @@ def main():
     places, names = g.layouts(), list(servers)
     for name in names:
         print(json.dumps({"reply": name, "bytes": reply(servers[name])}), flush=True)
+    first = g.measure(client, servers["fang"], places["split"], 64, 64, 20000, watch=t.tracer("calls.bt"))
+    print(json.dumps({"probe": calls(first["trace"])}), flush=True)
     capacity = {(place, clients): min(statistics.median(g.measure(client, servers[name], places[place], clients, 64)["rps"] for _ in range(3))
                                       for name in ("fang", "axum")) for place in ("split", "one") for clients in (64, 256, 1024)}
     print(json.dumps({"capacity": {f"{a}-{b}": most for (a, b), most in capacity.items()}}), flush=True)
