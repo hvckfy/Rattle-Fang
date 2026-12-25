@@ -1,0 +1,69 @@
+#![dialect(Rattle)]
+
+// Scalar observations for a protected digest-only session-store boundary.
+// These relations contain no token, provider, database, clock or commit.
+// The existing fang_session module owns the lifecycle/expiry predicates.
+pub(super) const MAX_CLEANUP_BATCH: u64 = 1024;
+const MAX_BIGINT: u64 = 9223372036854775807;
+
+#[total]
+pub(super) fn fits_bigint(value: u64) -> bool
+    ensures { result ≡ leb value 9223372036854775807 }
+{
+    value <= MAX_BIGINT
+}
+
+#[total]
+pub(super) fn valid_retained(account: u64, total: u64) -> bool
+    ensures { result ≡ (leb account total && leb total 9223372036854775807) }
+{
+    account <= total && total <= MAX_BIGINT
+}
+
+#[total]
+pub(super) fn same_scope(tenant: u64, account: u64, observed_tenant: u64, observed_account: u64) -> bool
+    ensures { result ≡ (eqb tenant observed_tenant && eqb account observed_account) }
+{
+    tenant == observed_tenant && account == observed_account
+}
+
+#[total]
+pub(super) fn same_version(epoch: u64, revision: u64, observed_epoch: u64, observed_revision: u64) -> bool
+    ensures { result ≡ (eqb epoch observed_epoch && eqb revision observed_revision) }
+{
+    epoch == observed_epoch && revision == observed_revision
+}
+
+#[total]
+pub(super) fn accepts_sample(now: u64, floor: u64) -> bool
+    ensures { result ≡ (leb floor now && leb now 9223372036854775807) }
+{
+    now >= floor && now <= MAX_BIGINT
+}
+
+#[total]
+pub(super) fn exact_rows(observed: u64, expected: u64) -> bool
+    ensures { result ≡ eqb observed expected }
+{
+    observed == expected
+}
+
+// A cleanup plan is possible only for a positive, explicitly bounded
+// selection under consistent charged counts. These are arithmetic amounts,
+// not a statement that a scope was locked, selected or physically deleted.
+#[total]
+pub(super) fn refund_counts(account: u64, total: u64, selected: u64, limit: u64)
+    -> Option<(u64, u64)>
+    ensures exact {
+        result ≡ cond (leb account total && leb total 9223372036854775807
+            && ltb 0 selected && leb selected limit && leb limit 1024
+            && leb selected account)
+            (Some (account - selected, total - selected)) None
+    }
+{
+    if account > total || total > MAX_BIGINT { return None; }
+    if selected == 0 || selected > limit || limit > MAX_CLEANUP_BATCH || selected > account { return None; }
+    prove! { selected ≤ account };
+    prove! { selected ≤ total };
+    Some((account - selected, total - selected))
+}

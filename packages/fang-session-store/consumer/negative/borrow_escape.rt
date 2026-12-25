@@ -1,0 +1,8 @@
+#![dialect(Rust)]
+use fang_api_auth::{ApiToken, TokenKey};
+use fang_session_store::{DigestSelector, KeyId};
+
+pub fn negative(key: &TokenKey, token: &ApiToken, key_id: KeyId) -> DigestSelector<'static> {
+    let digest = key.digest(token).unwrap();
+    DigestSelector::api(&digest, key_id)
+}

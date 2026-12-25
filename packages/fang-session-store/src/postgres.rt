@@ -1,0 +1,208 @@
+#![dialect(Rust)]
+
+//! A typed parameter and row-projection boundary for the first numeric
+//! backend profile. Not a database schema, SQL executor or grant.
+use fang_api_auth::{LegacyCliTokenDigest, TokenDigest};
+use fang_postgres::{Field, Parameter, QueryResult};
+use fang_session::ObservedSession;
+use fang_tls_openssl::constant_time_eq;
+
+use crate::{nonnegative, AccountScope, ClockObservation, CredentialStamp, KeyId,
+    ObservationError, ProspectiveIssue};
+
+/// Candidate projection discriminator. Its numeric parameter spelling is
+/// local to this reviewed projection, not a released database schema.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Profile { ApiV1, LegacyCliV1 }
+
+impl Profile {
+    fn code(self) -> i32 {
+        match self { Self::ApiV1 => 1, Self::LegacyCliV1 => 2 }
+    }
+}
+
+enum TypedDigest<'a> {
+    Api(&'a TokenDigest),
+    LegacyCli(&'a LegacyCliTokenDigest),
+}
+
+/// A borrowed full digest of precisely one supported typed issuance profile.
+/// Separate constructors prevent raw CLI bytes (also 32 bytes), a raw bearer,
+/// or a digest of the other profile from being supplied at this boundary.
+/// The numeric key ID is a configuration label, not a key and not a
+/// guarantee that the application actually used the authoritative key.
+/// No public constructor from untyped bytes, no raw-token recovery or debug.
+pub struct DigestSelector<'a> {
+    key_id: KeyId,
+    digest: TypedDigest<'a>,
+}
+
+impl<'a> DigestSelector<'a> {
+    pub fn api(digest: &'a TokenDigest, key_id: KeyId) -> Self {
+        Self { key_id, digest: TypedDigest::Api(digest) }
+    }
+
+    pub fn legacy_cli(digest: &'a LegacyCliTokenDigest, key_id: KeyId) -> Self {
+        Self { key_id, digest: TypedDigest::LegacyCli(digest) }
+    }
+
+    pub fn profile(&self) -> Profile {
+        match &self.digest {
+            TypedDigest::Api(_) => Profile::ApiV1,
+            TypedDigest::LegacyCli(_) => Profile::LegacyCliV1,
+        }
+    }
+
+    pub fn key_id(&self) -> KeyId { self.key_id }
+
+    fn digest_bytes(&self) -> &[u8; 32] {
+        match &self.digest {
+            TypedDigest::Api(digest) => digest.as_bytes(),
+            TypedDigest::LegacyCli(digest) => digest.as_bytes(),
+        }
+    }
+
+    /// The exact ordered PostgreSQL parameter projection: profile I32,
+    /// key ID I64, and the full 32-byte typed digest as Bytes. This is
+    /// the explicit binding boundary, not a general byte accessor or
+    /// permission to run arbitrary SQL. A concrete adapter must bind
+    /// all three to one unique authoritative row, never interpolate them
+    /// or log them. There is intentionally no raw-token parameter.
+    pub fn postgres_parameters(&self) -> [Parameter<'_>; 3] {
+        [Parameter::I32(self.profile().code()), Parameter::I64(self.key_id.as_bigint()),
+         Parameter::Bytes(self.digest_bytes().as_slice())]
+    }
+}
+
+impl ProspectiveIssue<'_> {
+    /// Candidate projection order for a single prepared INSERT:
+    /// profile / key ID / digest / tenant / account / issued time /
+    /// expiry / admitted lifetime bound / issuance epoch / revoked (false).
+    /// The concrete adapter must independently bind these to its own
+    /// reviewed exact schema and SQL and compare all expected counter
+    /// updates in the same transaction. This returns borrowed parameters
+    /// only; no write, reservation or committed response is performed.
+    pub fn postgres_insert_parameters(&self) -> [Parameter<'_>; 10] {
+        // The six unsigned prospective numbers were checked before the
+        // object was constructed; the private fields cannot be changed
+        // by a consumer. All signed metadata and identity parameters
+        // remain in their admitted bigint domain.
+        [Parameter::I32(self.selector.profile().code()),
+         Parameter::I64(self.selector.key_id.as_bigint()),
+         Parameter::Bytes(self.selector.digest_bytes().as_slice()),
+         Parameter::I64(self.scope.tenant()), Parameter::I64(self.scope.account()),
+         Parameter::I64(self.plan.issued_at_seconds() as i64),
+         Parameter::I64(self.plan.expires_at_seconds() as i64),
+         Parameter::I64(self.plan.issued_limit_seconds() as i64),
+         Parameter::I64(self.plan.credential_epoch() as i64),
+         Parameter::Bool(false)]
+    }
+}
+
+/// A scoped, nonsecret observation whose exact typed projection and full
+/// digest matched. This is still NOT a principal or proof of the actual
+/// queried row, authentic source, verifier, lock, time, or authorization.
+/// A sensitive operation must independently re-read and bind all such
+/// conditions in the same actual authoritative transaction.
+pub struct StoredSessionObservation {
+    scope: AccountScope,
+    profile: Profile,
+    key_id: KeyId,
+    lifecycle: ObservedSession,
+}
+
+impl StoredSessionObservation {
+    pub fn scope(&self) -> AccountScope { self.scope }
+
+    /// Prospective eligibility only, delegated to the existing V7 policy
+    /// once the separately supplied active profile/key, scope and clock
+    /// match. The application
+    /// must persist the actual authoritative floor and handle denial safely.
+    pub fn eligible_at(&self, current: &CredentialStamp, clock: &ClockObservation,
+        active_profile: Profile, active_key_id: KeyId) -> bool {
+        self.profile == active_profile && self.key_id == active_key_id
+            && self.scope.matches(&current.scope()) && self.scope.matches(&clock.scope())
+            && self.lifecycle.eligible_at(clock.seconds(), current.epoch())
+    }
+}
+
+fn projection_matches(result: &QueryResult) -> bool {
+    let names: [&[u8]; 10] = [
+        b"session_profile", b"key_id", b"token_digest", b"tenant_id", b"account_id",
+        b"issued_at_seconds", b"expires_at_seconds", b"issued_limit_seconds",
+        b"credential_epoch", b"revoked",
+    ];
+    let oids = [23u32, 20, 17, 20, 20, 20, 20, 20, 20, 16];
+    if result.columns.len() != names.len() { return false; }
+    for i in 0..names.len() {
+        if result.columns[i].name.as_slice() != names[i] || result.columns[i].oid != oids[i] { return false; }
+    }
+    true
+}
+
+fn i32_field(field: &Field) -> Result<i32, ObservationError> {
+    match field { Field::I32(value) => Ok(*value), _ => Err(ObservationError::Shape) }
+}
+
+fn i64_field(field: &Field) -> Result<i64, ObservationError> {
+    match field { Field::I64(value) => Ok(*value), _ => Err(ObservationError::Shape) }
+}
+
+fn bool_field(field: &Field) -> Result<bool, ObservationError> {
+    match field { Field::Bool(value) => Ok(*value), _ => Err(ObservationError::Shape) }
+}
+
+/// Decode the exact ordered SELECT projection whose alias names and OIDs
+/// are fixed below. No dynamic column inference or untyped digest carrier.
+/// SELECT 0 with the exact projection and no rows means no observation;
+/// any duplicate, extra row/column, wrong tag/OID, NULL, type, range,
+/// identity, profile, key or digest mismatch fails closed.
+///
+/// The expected scope is independently obtained from the authoritative
+/// account lock and final row re-read, never from an unlocked preliminary
+/// hint alone. The result is a publicly constructible driver observation,
+/// so this cannot attest database provenance or transaction ownership.
+/// The full observed digest is compared by the existing OpenSSL provider.
+/// There is no raw bearer/key argument and no digest returned or logged.
+pub fn decode_projected_session(selector: &DigestSelector<'_>, expected_scope: &AccountScope,
+    result: &QueryResult) -> Result<Option<StoredSessionObservation>, ObservationError> {
+    if !projection_matches(result) { return Err(ObservationError::Shape); }
+    if result.rows.is_empty() {
+        if result.command.as_slice() != b"SELECT 0" { return Err(ObservationError::Shape); }
+        return Ok(None);
+    }
+    if result.rows.len() != 1 || result.command.as_slice() != b"SELECT 1" {
+        return Err(ObservationError::Shape);
+    }
+    let row = &result.rows[0];
+    if row.len() != 10 { return Err(ObservationError::Shape); }
+
+    let profile = i32_field(&row[0])?;
+    let key_id = KeyId::new(i64_field(&row[1])?).ok_or(ObservationError::Value)?;
+    let digest = match &row[2] {
+        Field::Bytes(value) => value.as_slice(),
+        _ => return Err(ObservationError::Shape),
+    };
+    if digest.len() != 32 { return Err(ObservationError::Value); }
+    let scope = AccountScope::new(i64_field(&row[3])?, i64_field(&row[4])?)
+        .ok_or(ObservationError::Value)?;
+
+    // All nonsecret identity fields must be bound to the exact selector
+    // and scope before making a full equal-length provider comparison.
+    if profile != selector.profile().code() || key_id != selector.key_id
+        || !scope.matches(expected_scope) { return Err(ObservationError::Detached); }
+    if !constant_time_eq(digest, selector.digest_bytes().as_slice()) {
+        return Err(ObservationError::Detached);
+    }
+
+    let issued = nonnegative(i64_field(&row[5])?).ok_or(ObservationError::Value)?;
+    let expiry = nonnegative(i64_field(&row[6])?).ok_or(ObservationError::Value)?;
+    let limit = nonnegative(i64_field(&row[7])?).ok_or(ObservationError::Value)?;
+    let epoch = nonnegative(i64_field(&row[8])?).ok_or(ObservationError::Value)?;
+    let revoked = bool_field(&row[9])?;
+    // V7 checks the exact stored interval and admitted retained issuance
+    // bound. Never substitute a later policy cap for that observation.
+    let lifecycle = ObservedSession::from_observed(issued, expiry, limit, epoch, revoked)
+        .ok_or(ObservationError::Value)?;
+    Ok(Some(StoredSessionObservation { scope, profile: selector.profile(), key_id, lifecycle }))
+}

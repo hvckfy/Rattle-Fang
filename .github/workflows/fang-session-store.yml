@@ -1,0 +1,178 @@
+name: Fang optional protected digest-session observations
+
+on:
+  pull_request:
+    paths:
+      - 'packages/fang-session-store/**'
+      - '.github/workflows/fang-session-store.yml'
+      - '.bazelversion'
+      - 'packages/fang-session/src/**'
+      - 'packages/fang-session/specs/**'
+      - 'packages/fang-session/proofs/**'
+      - 'packages/fang-session/BUILD.bazel'
+      - 'packages/fang-session/MODULE.bazel*'
+      - 'packages/fang-session/.bazelrc'
+      - 'packages/fang-session/.bazelversion'
+      - 'packages/fang-api-auth/src/**'
+      - 'packages/fang-api-auth/specs/**'
+      - 'packages/fang-api-auth/proofs/**'
+      - 'packages/fang-api-auth/BUILD.bazel'
+      - 'packages/fang-api-auth/MODULE.bazel*'
+      - 'packages/fang-api-auth/.bazelrc'
+      - 'packages/fang-api-auth/.bazelversion'
+      - 'packages/fang-postgres/src/**'
+      - 'packages/fang-postgres/specs/**'
+      - 'packages/fang-postgres/proofs/**'
+      - 'packages/fang-postgres/BUILD.bazel'
+      - 'packages/fang-postgres/MODULE.bazel*'
+      - 'packages/fang-postgres/.bazelrc'
+      - 'packages/fang-postgres/.bazelversion'
+      - 'packages/fang-crypto/src/**'
+      - 'packages/fang-crypto/specs/**'
+      - 'packages/fang-crypto/proofs/**'
+      - 'packages/fang-crypto/BUILD.bazel'
+      - 'packages/fang-crypto/MODULE.bazel*'
+      - 'packages/fang-crypto/.bazelrc'
+      - 'packages/fang-crypto/.bazelversion'
+      - 'packages/fang-tls-openssl/src/**'
+      - 'packages/fang-tls-openssl/specs/**'
+      - 'packages/fang-tls-openssl/proofs/**'
+      - 'packages/fang-tls-openssl/BUILD.bazel'
+      - 'packages/fang-tls-openssl/MODULE.bazel*'
+      - 'packages/fang-tls-openssl/.bazelrc'
+      - 'packages/fang-tls-openssl/.bazelversion'
+      - 'packages/fang-session/ci/check_graph.py'
+      - 'packages/fang-session/ci/pins.py'
+      - 'packages/fang-session/ci/materialize.py'
+      - 'packages/fang-api-auth/ci/check_verdict.py'
+      - 'packages/fang-api-auth/expected-axioms.txt'
+      - 'packages/fang-tls-openssl/shim.c'
+      - 'packages/fang-tls-openssl/tls_policy.h'
+      - 'packages/fang-tls-openssl/ci/install-openssl.sh'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+  push:
+    branches: [master]
+    paths:
+      - 'packages/fang-session-store/**'
+      - '.github/workflows/fang-session-store.yml'
+      - '.bazelversion'
+      - 'packages/fang-session/src/**'
+      - 'packages/fang-session/specs/**'
+      - 'packages/fang-session/proofs/**'
+      - 'packages/fang-session/BUILD.bazel'
+      - 'packages/fang-session/MODULE.bazel*'
+      - 'packages/fang-session/.bazelrc'
+      - 'packages/fang-session/.bazelversion'
+      - 'packages/fang-api-auth/src/**'
+      - 'packages/fang-api-auth/specs/**'
+      - 'packages/fang-api-auth/proofs/**'
+      - 'packages/fang-api-auth/BUILD.bazel'
+      - 'packages/fang-api-auth/MODULE.bazel*'
+      - 'packages/fang-api-auth/.bazelrc'
+      - 'packages/fang-api-auth/.bazelversion'
+      - 'packages/fang-postgres/src/**'
+      - 'packages/fang-postgres/specs/**'
+      - 'packages/fang-postgres/proofs/**'
+      - 'packages/fang-postgres/BUILD.bazel'
+      - 'packages/fang-postgres/MODULE.bazel*'
+      - 'packages/fang-postgres/.bazelrc'
+      - 'packages/fang-postgres/.bazelversion'
+      - 'packages/fang-crypto/src/**'
+      - 'packages/fang-crypto/specs/**'
+      - 'packages/fang-crypto/proofs/**'
+      - 'packages/fang-crypto/BUILD.bazel'
+      - 'packages/fang-crypto/MODULE.bazel*'
+      - 'packages/fang-crypto/.bazelrc'
+      - 'packages/fang-crypto/.bazelversion'
+      - 'packages/fang-tls-openssl/src/**'
+      - 'packages/fang-tls-openssl/specs/**'
+      - 'packages/fang-tls-openssl/proofs/**'
+      - 'packages/fang-tls-openssl/BUILD.bazel'
+      - 'packages/fang-tls-openssl/MODULE.bazel*'
+      - 'packages/fang-tls-openssl/.bazelrc'
+      - 'packages/fang-tls-openssl/.bazelversion'
+      - 'packages/fang-session/ci/check_graph.py'
+      - 'packages/fang-session/ci/pins.py'
+      - 'packages/fang-session/ci/materialize.py'
+      - 'packages/fang-api-auth/ci/check_verdict.py'
+      - 'packages/fang-api-auth/expected-axioms.txt'
+      - 'packages/fang-tls-openssl/shim.c'
+      - 'packages/fang-tls-openssl/tls_policy.h'
+      - 'packages/fang-tls-openssl/ci/install-openssl.sh'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  conditional:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+        part: [positive, mutations]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      FANG_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      FANG_BASE: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+      MODE: ${{ matrix.provider }}
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify the exact checked source and reviewed dependency closure
+        working-directory: packages/fang-session-store
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FANG_HEAD"
+          python3 -I ci/check_hosted.py verify
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs, never publish a candidate cache
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Existing pinned independent/system OpenSSL setup (CI only)
+        run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Exact conditional proof graph, provider, publication and native or mutation controls
+        working-directory: packages/fang-session-store
+        run: |
+          set -euo pipefail
+          python3 -I ci/check_hosted.py "$PART" "$MODE" "$RUNNER_TEMP/fang-session-store-$MODE-$PART"
+      - name: Retain sanitized exact source and proof evidence (no raw credential, runtime or compiler output)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-session-store-${{ matrix.provider }}-${{ matrix.part }}-${{ github.run_attempt }}-proof-evidence
+          path: ${{ runner.temp }}/fang-session-store-${{ matrix.provider }}-${{ matrix.part }}/
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,170 @@
+{
+  "schema": 1,
+  "status": "source-only finite planned exact hosted proof controls; no run or result",
+  "source": "src/policy.rt",
+  "source_sha256": "0459e3e086e35a9f925ac7b4f102d134c066d4e4638997575c6b50483a85c292",
+  "owners": [
+    "//:fang_session_store",
+    "//:fang_session_store.tests"
+  ],
+  "mutants": [
+    {
+      "index": 0,
+      "function": "fits_bigint",
+      "old": "value <= MAX_BIGINT",
+      "replacement": "value < MAX_BIGINT",
+      "sha256": "c65c05d10b1c87bfb71a85190027153e2393f6c8fd7c7241de3ab51b9903bff8"
+    },
+    {
+      "index": 1,
+      "function": "fits_bigint",
+      "old": "value <= MAX_BIGINT",
+      "replacement": "value <= MAX_BIGINT + 1",
+      "sha256": "c4f3f52d63211c67f67d025c0a8462dc44e4d57365cb353bebd51bda5ccfb777"
+    },
+    {
+      "index": 2,
+      "function": "valid_retained",
+      "old": "account <= total && total <= MAX_BIGINT",
+      "replacement": "account < total && total <= MAX_BIGINT",
+      "sha256": "f38fcb6e85727fd4fce696db3a1ebfa61c29687f8841c714b6b9b9a53edc7e03"
+    },
+    {
+      "index": 3,
+      "function": "valid_retained",
+      "old": "account <= total && total <= MAX_BIGINT",
+      "replacement": "account <= total && total <= MAX_BIGINT + 1",
+      "sha256": "7512748533e9ecd0580015a7dd83d7d96f89896379ac67c7ac6d0372dbbf4953"
+    },
+    {
+      "index": 4,
+      "function": "same_scope",
+      "old": "tenant == observed_tenant && account == observed_account",
+      "replacement": "account == observed_account",
+      "sha256": "e17650dd91eba160d18d0d9d839a0df7a50121aaa55f8e279792b98809c8a7d5"
+    },
+    {
+      "index": 5,
+      "function": "same_scope",
+      "old": "tenant == observed_tenant && account == observed_account",
+      "replacement": "tenant == observed_tenant",
+      "sha256": "b93f4bf69786fdc57075a6bf905bab73507a94385d84b85391328927f034fb3e"
+    },
+    {
+      "index": 6,
+      "function": "same_version",
+      "old": "epoch == observed_epoch && revision == observed_revision",
+      "replacement": "revision == observed_revision",
+      "sha256": "38d380eaeb3e8c809a76b2b8dc18e0ef1a2ec05af2679a52872665dec152b655"
+    },
+    {
+      "index": 7,
+      "function": "same_version",
+      "old": "epoch == observed_epoch && revision == observed_revision",
+      "replacement": "epoch == observed_epoch",
+      "sha256": "da241024157c99718936c73ef91e25d8f9d3ee91499770170fa5431155c9363f"
+    },
+    {
+      "index": 8,
+      "function": "accepts_sample",
+      "old": "now >= floor && now <= MAX_BIGINT",
+      "replacement": "now > floor && now <= MAX_BIGINT",
+      "sha256": "23e3f191e8281d27cd5f2d65450d0aefe01227a03d9ce737e093b126404501f6"
+    },
+    {
+      "index": 9,
+      "function": "accepts_sample",
+      "old": "now >= floor && now <= MAX_BIGINT",
+      "replacement": "now >= floor && now <= MAX_BIGINT + 1",
+      "sha256": "b54fd9a378cfb4559300cab1db0b10f01b40e3d344ec05c7818ee757451ca1bc"
+    },
+    {
+      "index": 10,
+      "function": "exact_rows",
+      "old": "observed == expected",
+      "replacement": "observed <= expected",
+      "sha256": "19a203339070b0f6b572b21a1e0c300c9262df8d2530951461d9ccb758790424"
+    },
+    {
+      "index": 11,
+      "function": "refund_counts",
+      "old": "if account > total || total > MAX_BIGINT { return None; }",
+      "replacement": "if account >= total || total > MAX_BIGINT { return None; }",
+      "sha256": "315adda2744e3c39522f81bbebba05e2b32e9df6835a309e7c372cc60fd9b4ec"
+    },
+    {
+      "index": 12,
+      "function": "refund_counts",
+      "old": "if account > total || total > MAX_BIGINT { return None; }",
+      "replacement": "if account > total || total > MAX_BIGINT + 1 { return None; }",
+      "sha256": "1a3b8474fdb5d684262a09e8d392f78dd3ceab946c5227ce76b4dd0d8172ac39"
+    },
+    {
+      "index": 13,
+      "function": "refund_counts",
+      "old": "if selected == 0 || selected > limit || limit > MAX_CLEANUP_BATCH || selected > account { return None; }",
+      "replacement": "if selected > limit || limit > MAX_CLEANUP_BATCH || selected > account { return None; }",
+      "sha256": "14e12ea3e5df25bd16a3a78898d78d5ed03c406dd97698824c520a31db2e0195"
+    },
+    {
+      "index": 14,
+      "function": "refund_counts",
+      "old": "if selected == 0 || selected > limit || limit > MAX_CLEANUP_BATCH || selected > account { return None; }",
+      "replacement": "if selected == 0 || selected >= limit || limit > MAX_CLEANUP_BATCH || selected > account { return None; }",
+      "sha256": "be612e868f9cfd4959cb38ddfeeac16036114d716ddbd6154c6ad4099b5085e2"
+    },
+    {
+      "index": 15,
+      "function": "refund_counts",
+      "old": "if selected == 0 || selected > limit || limit > MAX_CLEANUP_BATCH || selected > account { return None; }",
+      "replacement": "if selected == 0 || selected > limit || limit >= MAX_CLEANUP_BATCH || selected > account { return None; }",
+      "sha256": "c41caeb90647580bd79e1e689a3c5dd42bab9e1b71216cb1092b0ff1d1d4c538"
+    },
+    {
+      "index": 16,
+      "function": "refund_counts",
+      "old": "if selected == 0 || selected > limit || limit > MAX_CLEANUP_BATCH || selected > account { return None; }",
+      "replacement": "if selected == 0 || selected > limit || limit > MAX_CLEANUP_BATCH + 1 || selected > account { return None; }",
+      "sha256": "551b16002ee08448a9ec2d20db69d8f7d2dce37b4e576f7d99b5ae7dd3f00277"
+    },
+    {
+      "index": 17,
+      "function": "refund_counts",
+      "old": "if selected == 0 || selected > limit || limit > MAX_CLEANUP_BATCH || selected > account { return None; }",
+      "replacement": "if selected == 0 || selected > limit || limit > MAX_CLEANUP_BATCH || selected >= account { return None; }",
+      "sha256": "e1420077e71aa897b4c26b45ca7149c7dd04c9c519d9791a86b0c61a03f802b3"
+    },
+    {
+      "index": 18,
+      "function": "refund_counts",
+      "old": "Some((account - selected, total - selected))",
+      "replacement": "Some((account, total - selected))",
+      "sha256": "4d5a53c723d59b370c6f1c23c20cc9faec3ce2de0fe294768951c005df6dc067"
+    },
+    {
+      "index": 19,
+      "function": "refund_counts",
+      "old": "Some((account - selected, total - selected))",
+      "replacement": "Some((account - selected, total))",
+      "sha256": "091bb7969515d1c786a09c67ca9f03e6afc1534f75f56548cad834b56447f6f9"
+    }
+  ],
+  "positive_equivalents": [
+    {
+      "index": 0,
+      "function": "accepts_sample",
+      "old": "now >= floor && now <= MAX_BIGINT",
+      "replacement": "now <= MAX_BIGINT && floor <= now",
+      "sha256": "7a73ae99f14f22c574dfbb29d98a848424b86ac681051f5124f8003c948cea6c"
+    },
+    {
+      "index": 1,
+      "function": "refund_counts",
+      "old": "if account > total || total > MAX_BIGINT { return None; }",
+      "replacement": "if total > MAX_BIGINT || account > total { return None; }",
+      "sha256": "ea4a7687e54f36a5b6a602de600ea527ce71808b6a8552b0b15b1b666ad7cd4d"
+    }
+  ],
+  "restored_sha256": "0459e3e086e35a9f925ac7b4f102d134c066d4e4638997575c6b50483a85c292",
+  "hosted_requirements": "For each mutant use exact current source and both actual selected production/with-tests RattleTheorem owners. Require exactly one targeted declaration-specific diagnostic and counted footer per owner, no syntax/build/other/crash/axiom/fallback refusal substitution; build and run exact independent native equivalent/restored positives. Reconstruct the actual conditional native graph, approved 10 imports only, provider modes, materialized verdict/publication and test-list/runner. Do not execute a mutation locally or mark source-only as hosted proof acceptance."
+}

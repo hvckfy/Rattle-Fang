@@ -1,0 +1,347 @@
+"""Hosted-only exact committed snapshot, conditional proof/native/consumer gates."""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+from types import SimpleNamespace
+HERE=Path(__file__).resolve().parent
+PACKAGE=HERE.parent
+REPO=PACKAGE.parent.parent
+PACKAGES=("fang-session-store","fang-session","fang-api-auth","fang-postgres","fang-crypto","fang-tls-openssl","fang-openssl-backend")
+RATTLE="3237c1496bb7566637d2bacf51c67d8c984d4e56"
+MAX_LOG=64*1024*1024
+MAX_GRAPH=256*1024*1024
+FIXED={"PATH":"/usr/bin:/bin","LC_ALL":"C","LANG":"C","TZ":"UTC","GITHUB_ACTIONS":"true"}
+POLICY="src/policy.rt"
+
+def require(ok,message):
+    if not ok:
+        raise AssertionError(message)
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def blob(data):
+    return hashlib.sha1(("blob "+str(len(data))+"\0").encode()+data).hexdigest()
+
+def load(name,file):
+    spec=importlib.util.spec_from_file_location(name,file)
+    obj=importlib.util.module_from_spec(spec);spec.loader.exec_module(obj)
+    return obj
+
+def receipt(path,obj):
+    require(not path.exists(),"duplicate evidence receipt")
+    raw=json.dumps(obj,sort_keys=True,indent=2)+"\n"
+    require(0<len(raw.encode())<=MAX_GRAPH,"receipt size")
+    path.write_text(raw,encoding="utf-8")
+
+def identity():
+    require(os.environ.get("GITHUB_ACTIONS")=="true","hosted only")
+    labels={}
+    for key in ("FANG_HEAD","FANG_BASE","GITHUB_RUN_ID","GITHUB_RUN_ATTEMPT"):
+        value=os.environ.get(key,"")
+        require(re.fullmatch(r"[a-f0-9]{40}" if key.startswith("FANG") else r"[1-9][0-9]*",value),"wrong exact run association")
+        labels[key.lower()]=value
+    head=subprocess.run(["git","rev-parse","HEAD"],cwd=REPO,check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30).stdout.decode("ascii").strip()
+    require(head==labels["fang_head"],"wrong actual checkout")
+    return labels
+
+def selected_pin(path):
+    part=path.split("/");pkg,name=part[1],"/".join(part[2:])
+    common={"BUILD.bazel","MODULE.bazel","MODULE.bazel.lock",".bazelversion",".bazelrc"}
+    if pkg=="fang-openssl-backend":
+        return name in {"BUILD.bazel","MODULE.bazel","MODULE.bazel.lock","build-provider.sh","ci/check_graph.py"} or ("/" not in name and name.endswith(".bzl")) or name.startswith(("include/","provenance/"))
+    if pkg=="fang-session":
+        common|={"ci/check_graph.py","ci/materialize.py","ci/pins.py"}
+    if pkg=="fang-api-auth":
+        common|={"expected-axioms.txt","ci/check_verdict.py"}
+    if pkg=="fang-tls-openssl":
+        common|={"shim.c","tls_policy.h","ci/install-openssl.sh"}
+    return name in common or name.startswith(("src/","proofs/","specs/"))
+
+def tracked():
+    raw=subprocess.run(["git","ls-files","-s","-z","--",*("packages/"+p for p in PACKAGES)],cwd=REPO,
+        stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True,timeout=30).stdout
+    require(raw.endswith(b"\0") and len(raw)<1024*1024,"wrong source inventory")
+    rows=[]
+    for row in raw[:-1].split(b"\0"):
+        meta,name=row.decode("utf-8").split("\t",1);mode,digest,stage=meta.split(" ")
+        require(mode in ("100644","100755") and re.fullmatch(r"[a-f0-9]{40}",digest) and stage=="0"
+            and re.fullmatch(r"packages/[A-Za-z0-9_.+/-]+",name) and ".." not in name.split("/")
+            and name.split("/")[1] in PACKAGES,"wrong committed source identity")
+        path=REPO/name
+        require(path.is_file() and not path.is_symlink() and path.resolve(strict=True).is_relative_to(REPO.resolve(strict=True)),
+                "wrong committed source leaf")
+        require(blob(path.read_bytes())==digest and bool(path.stat().st_mode&stat.S_IXUSR)==(mode=="100755"),
+                "working source differs from committed identity")
+        rows.append({"path":name,"mode":mode,"sha":digest})
+    require(len(rows)==len({x["path"] for x in rows}),"duplicate committed path")
+    manifest=json.loads((HERE/"dependency-roster.json").read_text())
+    require(manifest["schema"]==1 and len(manifest["rows"])==62,"wrong reviewed dependency roster")
+    actual=[r for r in rows if r["path"].split("/")[1]!=PACKAGES[0] and selected_pin(r["path"])]
+    require(sorted(actual,key=lambda x:x["path"])==sorted(manifest["rows"],key=lambda x:x["path"]),
+        "reviewed dependency source closure changed; repin required")
+    require({x["path"].split("/")[1] for x in rows}==set(PACKAGES),"missing package source snapshot")
+    return rows
+
+def snapshot(location,rows):
+    for row in rows:
+        path=Path(row["path"]);dst=location/path;dst.parent.mkdir(parents=True,exist_ok=True)
+        data=(REPO/path).read_bytes();require(blob(data)==row["sha"],"source changed during snapshot")
+        dst.write_bytes(data);dst.chmod(0o755 if row["mode"]=="100755" else 0o644)
+    return location/"packages"/PACKAGES[0]
+
+def snapshot_sha(location,rows,mutable=False):
+    found=[]
+    for row in rows:
+        path=location/row["path"];require(path.is_file() and not path.is_symlink(),"snapshot source lost")
+        data=path.read_bytes()
+        if not (mutable and row["path"]=="packages/"+PACKAGES[0]+"/"+POLICY):
+            require(blob(data)==row["sha"],"snapshot changed outside selected scalar")
+        found.append((row["path"],row["mode"],sha(data)))
+    return sha(json.dumps(found,separators=(",",":"),sort_keys=True).encode())
+
+def capture(cmd,work,limit=MAX_LOG,timeout=3600,env=None):
+    # Raw output stays only in this disposed hosted runner file.
+    with tempfile.TemporaryFile() as output:
+        run=subprocess.run(cmd,cwd=work,stdout=output,stderr=subprocess.STDOUT,timeout=timeout,env=env,
+            stdin=subprocess.DEVNULL,check=False)
+        require(0<=output.tell()<=limit,"bounded hosted output exceeded")
+        output.seek(0);data=output.read(limit+1)
+    return SimpleNamespace(returncode=run.returncode,stdout=data.decode("utf-8",errors="strict"))
+
+def bazel(work,provider,action,*args,limit=MAX_LOG):
+    return capture(["bazel",action,"--override_module=rattle="+os.environ["RATTLE_WORKSPACE"],
+        "--@fang_openssl_backend//:mode="+provider,"--sandbox_default_allow_network=false","--strip=never",
+        "--color=no","--curses=no",*args],work,limit=limit)
+
+def prepare(work):
+    require(os.environ.get("RATTLE_COMMIT")==RATTLE and (work/".bazelversion").read_bytes()==b"9.3.1\n","wrong exact tool setup")
+    release=capture(["bazel","--version"],work,timeout=60)
+    require(release.returncode==0 and release.stdout=="bazel 9.3.1\n","wrong pinned Bazel release")
+
+def collect(work,provider,mode,stage,evidence,graph,labels,source_sha,controls):
+    query="deps(set(//:fang_session_store //:session_store_test))" if mode=="native" else "deps(//:session_store_fixture)"
+    result=bazel(work,provider,"aquery","--include_artifacts","--include_commandline","--include_param_files","--output=jsonproto",query,limit=MAX_GRAPH)
+    require(result.returncode==0,"configured conditional aquery failed")
+    raw=result.stdout;value=json.loads(raw);report=graph.checked(value,mode)
+    report["controls"]=graph.controls(value,mode,report) if controls else []
+    report.update(labels,provider=provider,stage=stage,source_sha256=source_sha,raw_graph_sha256=sha(raw.encode()))
+    receipt(evidence/(stage+"-"+mode+"-graph.json"),report)
+    print(f"{stage} {mode}: {len(report['records'])} exact selected action roles; {len(report['controls'])} corrupt graph controls refused",flush=True)
+    return report
+
+def materialize(work,provider,mode,stage,evidence,report,graph,logs,material,oracle,controls):
+    d=report["directory"];names=graph.TARGETS[mode];selected=[d+"/"+graph.RATTLE+"/rattle"]
+    for name in names:
+        selected.extend(d+"/"+name+suffix for suffix in (".verdict",".verdict.axioms","","_image","_image_root.rs",".imports.o"))
+        selected.extend(report["images"][name]["shims"].values());selected.extend(report["images"][name]["provider_archives"])
+    lib=d+"/"+(graph.ROOT if mode=="native" else "external/"+graph.ROOT+"+/"+graph.ROOT)
+    selected.extend(lib+x for x in (".contracts",".theorem",".typing",".tests.theorem"))
+    if mode=="native":
+        selected.extend((lib+".tests.linked-theorem",lib+".tests.test-list",d+"/session_store_test.sh"))
+    download="--remote_download_regex=^(?:"+"|".join(re.escape(x) for x in selected)+")$"
+    targets=["//:"+name for name in names]+["//:"+name+"_image" for name in names]
+    if mode=="native":
+        targets+=["//:fang_session_store","//:session_store_test"]
+    build=bazel(work,provider,"build",download,*targets)
+    require(build.returncode==0,"conditional proof/publication build failed")
+    facts={}
+    if mode=="native":
+        run=bazel(work,provider,"test",download,"--nocache_test_results","--test_output=all","//:session_store_test")
+        try:
+            roster=logs.require_native(run,graph.TEST_NAMES)
+            count=logs.native_controls(run,graph.TEST_NAMES) if controls else 0
+            shape_controls=logs.native_shape_controls(graph.TEST_NAMES) if controls else {}
+        except AssertionError:
+            raise AssertionError("strict actual native result/terminal rejected") from None
+        facts.update(native_names=sorted(roster),native_log_sha256=sha(run.stdout.encode()),native_log_controls=count,native_shape_controls=shape_controls)
+    facts["materialized"]=material.validate(work,report,provider,graph,controls)
+    leaf=graph.exact_module("store_lifecycle_proof_leaf",graph.SIBLING/"materialize.py",
+        "2d6b4714139d9f6c0968c1a1f12bd63b134cc72bdc3cf30886879c799761bc49")
+    actual_root,alias=work/d,work/"bazel-bin";proofs={}
+    for path in selected:
+        if path.startswith(lib+".") and path.endswith((".contracts",".theorem",".typing",".linked-theorem")):
+            require(path in report["records"],"materialized proof not from actual graph")
+            relative=Path(path.removeprefix(d+"/"))
+            data,_=leaf.leaf(actual_root/relative.parent,alias/relative.parent,relative.name,128*1024*1024)
+            require(bool(data),"empty required selected proof");proofs[path]=sha(data)
+    require(len(proofs)==(5 if mode=="native" else 4),"wrong materialized proof inventory")
+    facts["proof_bytes"]=proofs
+    for target in names:
+        with tempfile.TemporaryDirectory(prefix="store-labels-") as raw:
+            file=Path(raw)/"labels"
+            cmd=["bazel","cquery","--override_module=rattle="+os.environ["RATTLE_WORKSPACE"],
+                "--@fang_openssl_backend//:mode="+provider,"--sandbox_default_allow_network=false","--strip=never",
+                "--output=starlark","--starlark:expr=str(target.label)","deps(//:"+target+")"]
+            with file.open("wb") as out:
+                selected_graph=subprocess.run(cmd,cwd=work,stdout=out,stderr=subprocess.PIPE,timeout=600)
+            require(selected_graph.returncode==0 and 0<file.stat().st_size<=16*1024*1024,"wrong selected provider labels")
+            checker=graph.HERE.parent.parent/"fang-openssl-backend"/"ci"/"check_graph.py"
+            validation=capture(["python3","-I",str(checker),provider,str(file)],work,timeout=60)
+            require(validation.returncode==0,"wrong exclusive provider graph choice")
+            facts.setdefault("provider_graphs",{})[target]=sha(file.read_bytes())
+    if mode=="consumer":
+        oracle.main(work/d/names[0])
+        facts.update(oracle_rows=905,oracle_sha256=sha(("\n".join(oracle.expected())+"\n").encode()),
+            oracle_raw_controls=8,oracle_actual_cap_control=True)
+    facts.update(build_log_sha256=sha(build.stdout.encode()),raw_graph_sha256=report["raw_graph_sha256"],
+        source_sha256=report["source_sha256"],fang_head=report["fang_head"],fang_base=report["fang_base"],
+        github_run_id=report["github_run_id"],github_run_attempt=report["github_run_attempt"],provider=provider,stage=stage)
+    receipt(evidence/(stage+"-"+mode+"-materialized.json"),facts)
+    return facts
+
+def positive(work,provider,stage,evidence,graph,logs,material,oracle,labels,source_sha,controls=False):
+    results={}
+    for mode,directory in (("native",work),("consumer",work/"consumer")):
+        report=collect(directory,provider,mode,stage,evidence,graph,labels,source_sha,controls)
+        results[mode]=materialize(directory,provider,mode,stage,evidence,report,graph,logs,material,oracle,controls)
+    require(results["native"]["materialized"][graph.NATIVE[0]]["ledger_headers"]==results["consumer"]["materialized"][graph.CONSUMER[0]]["ledger_headers"],"native/consumer import scope differs")
+    return results
+
+def negatives(work,provider,graph,diagnostic,evidence,labels):
+    directory=work/"consumer"
+    info=subprocess.run(["bazel","info","execution_root"],cwd=directory,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60,check=False)
+    require(info.returncode==0 and len(info.stdout.splitlines())==1,"wrong consumer execution root")
+    execution=Path(info.stdout.decode("utf-8").strip()).resolve(strict=True)
+    require(execution.is_dir(),"missing actual execution root")
+    results=[]
+    for name in graph.NEGATIVES:
+        query="deps(set(//:session_store_fixture //:negative_"+name+"))"
+        raw=bazel(directory,provider,"aquery","--include_artifacts","--include_commandline","--include_param_files","--output=jsonproto",query,limit=MAX_GRAPH)
+        require(raw.returncode==0,"negative compiler action query failed")
+        graph_data=json.loads(raw.stdout)
+        selected=graph.negative_body(graph_data,name)
+        graph_controls=graph.negative_controls(graph_data,name,selected)
+        source=directory/"negative"/(name+".rt")
+        original=source.read_text(encoding="utf-8")
+        declared=execution/("negative/"+name+".rt")
+        require(declared.samefile(source),"wrong actual negative source")
+        hashes={}
+        for path in selected["inputs"]:
+            leaf=execution/path
+            require(leaf.is_file(),"missing actual negative compile input");hashes[path]=sha(leaf.read_bytes())
+        require(hashes[selected["inputs"][0]]=="f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0","wrong actual negative compiler")
+        outputs=[execution/x for x in selected["outputs"]]
+        require(not any(x.exists() or x.is_symlink() for x in outputs),"stale negative compiler output")
+        repaired=diagnostic.repaired(name,original)
+        require(repaired!=original,"wrong positive negative-fixture counterpart")
+        try:
+            run=capture(selected["words"],execution,limit=65536,timeout=300,env=FIXED|graph.MALLOC)
+            require(not any(x.exists() or x.is_symlink() for x in outputs),"negative compiler left output")
+            try:
+                accepted=diagnostic.validate(run,name,original);corrupt=diagnostic.controls(run,name,original)
+            except AssertionError:
+                lines=run.stdout.splitlines()
+                receipt(evidence/("negative-"+name+"-unclassified.json"),{"fixture":name,"status":run.returncode,"sha256":sha(run.stdout.encode()),
+                    "lines":len(lines),"error_starts":sum(x.startswith("error: ") for x in lines),
+                    "place_frames":sum(bool(diagnostic.PLACE.fullmatch(x)) for x in lines),
+                    "canonical_count_frames":sum(bool(diagnostic.COUNT.fullmatch(x)) for x in lines)})
+                raise AssertionError("strict negative type/lifetime diagnostic not established") from None
+            source.write_text(repaired,encoding="utf-8")
+            positive_run=capture(selected["words"],execution,limit=65536,timeout=300,env=FIXED|graph.MALLOC)
+            require(positive_run.returncode==0 and not positive_run.stdout and all(x.is_file() and not x.is_symlink() and x.stat().st_size>0 for x in outputs),"repaired exact negative fixture did not compile")
+            results.append({"name":name,"body":selected["body"],"source_sha256":sha(original.encode()),"graph_sha256":sha(raw.stdout.encode()),
+                "input_hashes":hashes,"diagnostic_sha256":sha(run.stdout.encode()),"diagnostics":accepted,"corrupt_controls":corrupt,
+                "negative_graph_controls":graph_controls,"repaired_source_sha256":sha(repaired.encode()),
+                "repaired_output_sha256":[sha(x.read_bytes()) for x in outputs]})
+        finally:
+            source.write_text(original,encoding="utf-8")
+            for path in outputs:
+                if path.exists() or path.is_symlink():
+                    path.unlink()
+        for path,digest in hashes.items():
+            require(sha((execution/path).read_bytes())==digest,"negative compile fixture dependency changed")
+        print("exact negative source and repaired compile counterpart: "+name,flush=True)
+    require(len(results)==8 and all(x["corrupt_controls"]==(14 if x["name"]=="raw_bytes" else 13) and len(x["negative_graph_controls"])==4 for x in results),"wrong negative fixture inventory")
+    receipt(evidence/"negative-type-boundaries.json",dict(labels,provider=provider,results=results))
+
+def change(pristine,row):
+    matches=list(re.finditer(r"(?m)^pub\(super\) fn "+row["function"]+r"\b",pristine))
+    require(len(matches)==1,"wrong mutation declaration")
+    start=pristine.index("\n{\n",matches[0].start())+3;end=pristine.index("\n}\n",start)
+    body=pristine[start:end]
+    require(row["old"]!=row["replacement"] and body.count(row["old"])==1,"wrong exact mutation anchor")
+    changed=pristine[:start]+body.replace(row["old"],row["replacement"],1)+pristine[end:]
+    require(sha(changed.encode())==row["sha256"],"wrong sealed mutation byte identity")
+    return changed
+
+def mutations(work,location,rows,provider,manifest,baseline,pristine,evidence,labels,graph,logs,material,oracle):
+    require(sha(pristine.encode())==manifest["source_sha256"]==manifest["restored_sha256"]
+        and len(manifest["mutants"])==20 and len(manifest["positive_equivalents"])==2
+        and manifest["owners"]==["//:fang_session_store","//:fang_session_store.tests"],"wrong proof mutation manifest")
+    selected=manifest["mutants"]
+    require([x["index"] for x in selected]==list(range(20)),"wrong semantic mutation index")
+    result=[]
+    for row in selected:
+        changed=change(pristine,row);(work/POLICY).write_text(changed,encoding="utf-8")
+        try:
+            source=snapshot_sha(location,rows,mutable=True)
+            run=bazel(work,provider,"build","--keep_going","//:fang_session_store")
+            try:
+                owners=logs.require_mutation(run,row["function"],changed);corrupt=logs.mutation_controls(run,row["function"],changed)
+            except AssertionError:
+                receipt(evidence/("mutation-"+str(row["index"])+"-unclassified.json"),{"index":row["index"],"function":row["function"],
+                    "returncode":run.returncode,"log_sha256":sha(run.stdout.encode()),"action_failures":sum(x.startswith("ERROR: ") and "RattleTheorem command" in x for x in run.stdout.splitlines())})
+                raise AssertionError("strict dual theorem owner rejection not established") from None
+            require(corrupt==14,"wrong proof log control inventory")
+            result.append({"index":row["index"],"function":row["function"],"source_sha256":sha(changed.encode()),"snapshot_sha256":source,
+                "owners":owners,"log_sha256":sha(run.stdout.encode()),"corrupt_controls":corrupt})
+        finally:
+            (work/POLICY).write_text(pristine,encoding="utf-8")
+        print("both exact targeted theorem owners refused mutation "+str(row["index"]),flush=True)
+    for row in manifest["positive_equivalents"]:
+        modified=change(pristine,row);(work/POLICY).write_text(modified,encoding="utf-8")
+        try:
+            positive(work,provider,"equivalent-"+str(row["index"]),evidence,graph,logs,material,oracle,labels,snapshot_sha(location,rows,mutable=True))
+        finally:
+            (work/POLICY).write_text(pristine,encoding="utf-8")
+    restored=positive(work,provider,"restored",evidence,graph,logs,material,oracle,labels,snapshot_sha(location,rows))
+    for mode in ("native","consumer"):
+        require(baseline[mode]["source_sha256"]==restored[mode]["source_sha256"]
+            and baseline[mode]["materialized"]==restored[mode]["materialized"] and baseline[mode]["proof_bytes"]==restored[mode]["proof_bytes"],
+            "restored actual proof/verdict/publication byte identity differs")
+    receipt(evidence/"dual-proof-mutations.json",dict(labels,provider=provider,results=result,equivalent_count=2,restored_exact=True))
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("part",choices=("verify","positive","mutations"))
+    parser.add_argument("provider",nargs="?",choices=("isolated","system"))
+    parser.add_argument("evidence",nargs="?",type=Path)
+    args=parser.parse_args();labels=identity();rows=tracked()
+    if args.part=="verify":
+        print("exact committed source and reviewed dependency roster verified",flush=True);return
+    require(args.provider is not None and args.evidence is not None,"missing hosted scope")
+    evidence=args.evidence.resolve();evidence.mkdir(parents=True,exist_ok=False)
+    with tempfile.TemporaryDirectory(prefix="fang-session-store-source-") as raw:
+        location=Path(raw);work=snapshot(location,rows);ci=work/"ci"
+        graph=load("store_graph",ci/"check_graph.py");logs=load("store_logs",ci/"check_logs.py")
+        material=load("store_material",ci/"materialize.py");diagnostic=load("store_negative",ci/"check_negative.py")
+        oracle=load("store_oracle",work/"tests"/"independent.py")
+        pristine=(work/POLICY).read_text(encoding="utf-8");manifest=json.loads((ci/"proof-mutations.json").read_text())
+        prepare(work);prepare(work/"consumer")
+        try:
+            exact=snapshot_sha(location,rows)
+            receipt(evidence/"source-association.json",dict(labels,provider=args.provider,part=args.part,snapshot_sha256=exact,rattle=RATTLE,bazel="9.3.1",tracked_rows=len(rows),selected_dependencies=62))
+            baseline=positive(work,args.provider,"baseline",evidence,graph,logs,material,oracle,labels,exact,controls=args.part=="positive")
+            if args.part=="positive":
+                negatives(work,args.provider,graph,diagnostic,evidence,labels)
+                require(snapshot_sha(location,rows)==exact,"negative counterpart source snapshot not restored")
+            else:
+                mutations(work,location,rows,args.provider,manifest,baseline,pristine,evidence,labels,graph,logs,material,oracle)
+        finally:
+            (work/POLICY).write_text(pristine,encoding="utf-8")
+            for directory in (work/"consumer",work):
+                subprocess.run(["bazel","shutdown"],cwd=directory,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=False,timeout=60)
+
+if __name__=="__main__":
+    try:
+        main()
+    except (AssertionError,OSError,UnicodeError,ValueError,KeyError,subprocess.SubprocessError):
+        raise SystemExit("session-store hosted assurance refused; inspect sanitized stage evidence") from None
