@@ -62,6 +62,8 @@ The minimum viable product is released as the experimental source-only `v0.1.0` 
 
 ### Phase 1: Remote Linux CI baseline
 
+**CI optimization [#532](https://github.com/hvckfy/Rattle-Fang/issues/532), in progress.** The first combined CI change introduces the [affected-gate routing policy](docs/CI_IMPACT.md), independent [readiness and extra-budget proof shards](docs/ci-proof-sharding.md) and a [trusted standard-proof cache pilot](docs/ci-cache-pilot.md). Routing preserves the required root checks and exact native/proof/independent package evidence, classifies the four codec roots through their actual dependency closure, and runs full on uncertain or shared inputs. Both original mutation suites and exact proof/native receipts remain required by the established owner gate. The master-only cache pilot preserves an independent cold witness and fresh lint build, and does not add a remote cache service or OCI image. Independent source review, actual hosted results and controlled before/after timing for all three scopes are required. Broader routing, a complete explicit release matrix and any wider root/tool action cache remain open. No timing improvement is claimed from source alone.
+
 Complete this phase before adding any Fang source or build configuration. The baseline workflow must not depend on either.
 
 - [x] **FANG-011: Validate repository documentation on Linux** — Done
