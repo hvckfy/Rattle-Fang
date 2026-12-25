@@ -434,7 +434,8 @@ def graph_controls(text):
         """The step reads another artifact with the path of this source."""
         def change(edit):
             inputs = edit.inputs(output)
-            inputs[inputs.index(edit.artifact(path))] = edit.new(path)
+            place = inputs.index(edit.artifact(path))
+            inputs[place] = edit.new(path)
         return change
 
     def another_verdict(edit):
@@ -515,7 +516,8 @@ def graph_controls(text):
         cases += [(lost, made_by(product, "@@evil+//:evil", mnemonic)), (lost, made_by(product, label, "FileWrite")),
                   ("producer of " + product, made_by(product, label, mnemonic, beside=True))]
     # The same omission in every step, and in the step that makes the checked logic: only the pinned list shows it.
-    cases += [("the logic that", without_logic("RattleContracts", [*bound, *checked])),
+    cases += [("the logic that", without_logic("RattleContracts", [
+                  *(output for output, role in bound.items() if role.command not in guard.SECOND), *checked])),
               ("was made from", without_logic("RattleContracts", checked[:1])),
               ("was made from", unread(checked[1], f"{guard.RATTLE}/logic/contracts/src/Lib.antt"))]
     # Steps of Fang's that no verdict here rests on may not prove less either.
@@ -526,7 +528,10 @@ def graph_controls(text):
     def outcome(number):
         reason, change = cases[number]
         edit = graphs.Edit(text)
-        change(edit)
+        try:
+            change(edit)
+        except (AssertionError, LookupError, StopIteration, ValueError) as broken:
+            return f"case {number}, for {reason!r}, does not find what it should alter: {broken!r}"
         try:
             guard.check(edit.raw, code)
         except AssertionError as refusal:

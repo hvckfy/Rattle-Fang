@@ -85,10 +85,10 @@ jobs:
           # for its own reason, and equivalent graphs accepted. Then what the
           # record keeps: no command, and no value that the checker did not compare.
           python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/stream-frame-graph.json" "${sources[@]}"
-          # What the checker above does not refuse: a proof, a specification, a
-          # contract or a product of Fang beside those of the slice, in any of
-          # Fang's five proof steps, and every verdict of the graph. Then the
-          # same graph with one thing altered at a time.
+          # What the checker above does not refuse: anything more or less in the
+          # command or the inputs of the twenty steps that the three verdicts
+          # rest on, and a file that another action makes. Then the same graph
+          # with one thing altered at a time.
           python3 -I tests/check_stream_graph.py "$RUNNER_TEMP/stream-frame-graph.json" \
             --record "$RUNNER_TEMP/stream-frame-inputs.json"
           python3 -I tests/test_stream_gate.py "$RUNNER_TEMP/stream-frame-graph.json"
