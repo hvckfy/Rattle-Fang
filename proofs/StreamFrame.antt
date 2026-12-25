@@ -300,6 +300,37 @@ loop_offers_the_event first next left keeps shrinks text =
     pieces_are_the_event text (yields first next left (3 * length text + 5) Part.Label text)
         (loop_offers first next left keeps shrinks (3 * length text + 5) Part.Label text grind)
 
+-- Where the loop stands when it stops: at a done part, or where its steps ran out.
+abbrev pub lands : (next : Part → List ℕ → Part) (left : Part → List ℕ → List ℕ) → (fuel : ℕ) → Part → List ℕ → Part
+lands next left zero part rest = part
+lands next left (suc fuel) part rest =
+    cond (is_done part) part (lands next left fuel (next part rest) (left part rest))
+
+-- With fuel for the weight of the start, the steps do not run out: the loop stops at a done part.
+pub loop_ends : (next : Part → List ℕ → Part) (left : Part → List ℕ → List ℕ)
+    → ((part : Part) (rest : List ℕ) → Shrinks part rest (next part rest) (left part rest))
+    → (fuel : ℕ) (part : Part) (rest : List ℕ) → weight part rest ≤ fuel
+    → is_done (lands next left fuel part rest) ≡ true
+loop_ends next left shrinks zero part rest within = no_weight_is_done part rest within
+loop_ends next left shrinks (suc fuel) Part.Done rest within = refl
+loop_ends next left shrinks (suc fuel) Part.Label rest within =
+    loop_ends next left shrinks fuel (next Part.Label rest) (left Part.Label rest) (grind (shrinks Part.Label rest, within))
+loop_ends next left shrinks (suc fuel) Part.Text rest within =
+    loop_ends next left shrinks fuel (next Part.Text rest) (left Part.Text rest) (grind (shrinks Part.Text rest, within))
+loop_ends next left shrinks (suc fuel) Part.Break rest within =
+    loop_ends next left shrinks fuel (next Part.Break rest) (left Part.Break rest) (grind (shrinks Part.Break rest, within))
+loop_ends next left shrinks (suc fuel) Part.Last rest within =
+    loop_ends next left shrinks fuel (next Part.Last rest) (left Part.Last rest) (grind (shrinks Part.Last rest, within))
+loop_ends next left shrinks (suc fuel) Part.Tail rest within =
+    loop_ends next left shrinks fuel (next Part.Tail rest) (left Part.Tail rest) (grind (shrinks Part.Tail rest, within))
+
+-- So from the label of a text the loop is done within `3 * length text + 5` steps.
+pub loop_ends_for_the_event : (next : Part → List ℕ → Part) (left : Part → List ℕ → List ℕ)
+    → ((part : Part) (rest : List ℕ) → Shrinks part rest (next part rest) (left part rest))
+    → (text : List ℕ) → is_done (lands next left (3 * length text + 5) Part.Label text) ≡ true
+loop_ends_for_the_event next left shrinks text =
+    loop_ends next left shrinks (3 * length text + 5) Part.Label text grind
+
 -- The latch.
 
 -- A latch after writes, each with what was offered and what the socket reported.

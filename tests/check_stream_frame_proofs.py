@@ -24,6 +24,11 @@ METHODS = ("open", "is_shut", "close", "took", "ending")
 
 # The broad check: wrong production decisions, with the specification unchanged. The contract of the named function
 # must reject each one in the checker's quick trial.
+# A step that offers nothing and stays where it is. It keeps what is still to come, so only the second contract of
+# `piece` refuses it: every step brings the end nearer. `SHRINKS` is that contract's line.
+STALL = ("piece", 'Part::Label => (b"data: ", Part::Text, rest)', 'Part::Label => (rest.split_at(0).0, Part::Label, rest)')
+SHRINKS = "    ensures shrinks { specs.stream_frame.Shrinks part rest.now result.1 result.2.now }\n"
+
 CASES = [
     ("digit", "if low < 10", "if low < 11"),
     ("digit", "b'a' + (low - 10)", "b'A' + (low - 10)"),
@@ -48,6 +53,7 @@ CASES = [
     ("plain", "count += 1;", ""),
 
     ("piece", 'b"data: "', 'b"data:"'),
+    STALL,
     ("piece", r"if second == b'\n' { return (line, Part::Break, more); }", ""),
     ("piece", r'Part::Break => (b"\n", Part::Label, rest)', r'Part::Break => (b"\r\n", Part::Label, rest)'),
     ("piece", r'Part::Break => (b"\n", Part::Label, rest)', r'Part::Break => (b"\n", Part::Text, rest)'),
@@ -94,6 +100,7 @@ NAMED = (
     ("write goes on after the stream was shut", ("took", "if self.shut { return None; }", "")),
     ("report of no bytes goes on", ("took", "count == 0 || ", "")),
     ("report of more bytes than were offered goes on", ("took", " || count > offered", "")),
+    ("step that offers nothing and stays in place", STALL),
     ("bytes that the socket took are offered again", ("unsent", "bytes.split_at(count).1", "bytes.split_at(count).0")),
     ("last chunk for a HEAD request", ("ending", "if is_head { return Ending::HeadOnly; }", "")),
     ("last chunk after the producer failed", ("ending", "produced && !self.shut", "!self.shut")),
@@ -140,6 +147,11 @@ SHARED_CASES = [
     # No code here: a bound on the pieces that is one larger everywhere still decreases with every piece, so the
     # contract of `piece` holds, but the steps that the lemma allows the loop are then one too few.
     ("loop_offers_the_event",
+        [],
+        [("weight Part.Label rest = 3 * length rest + 5", "weight Part.Label rest = 3 * length rest + 6"),
+         ("weight Part.Text rest = 3 * length rest + 4", "weight Part.Text rest = 3 * length rest + 5"),
+         ("weight Part.Break rest = 3 * length rest + 6", "weight Part.Break rest = 3 * length rest + 7")]),
+    ("loop_ends_for_the_event",
         [],
         [("weight Part.Label rest = 3 * length rest + 5", "weight Part.Label rest = 3 * length rest + 6"),
          ("weight Part.Text rest = 3 * length rest + 4", "weight Part.Text rest = 3 * length rest + 5"),
@@ -407,6 +419,16 @@ def main():
             if build(work).returncode != 0:
                 raise AssertionError("equivalent helper did not prove")
             print("equivalent helper accepted", flush=True)
+            restore()
+
+            # Only the second contract of `piece` refuses a step that stays in place: without it the same step proves.
+            change(work, *STALL)
+            (work / FRAME).write_bytes(replace_one(read(FRAME), SHRINKS, "", FRAME).encode("utf-8"))
+            run = trial(work)
+            if run.returncode != 0:
+                print(run.stdout, flush=True)
+                raise AssertionError("a step in place is rejected without the contract that every step shrinks")
+            print("without its second contract, piece is accepted with a step in place", flush=True)
             restore()
 
             for description, (function, old, new) in NAMED:
