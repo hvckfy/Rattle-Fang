@@ -1,0 +1,83 @@
+#![dialect(Rattle)]
+
+use std::vec::Vec;
+use super::lists::{has, has_name, member_length};
+use super::WILDCARD;
+use crate::protocol::trim_ows;
+
+pub(super) const LIST_LIMIT: usize = 1024;
+
+/// A configured list and its precomputed `a, b` field value.
+#[derive(Drop)]
+pub(super) struct FieldList {
+    pub(super) items: Vec<Vec<u8>>,
+    pub(super) line: Vec<u8>,
+    fold_case: bool,
+    ghost spelled: { line ≡ specs.cors.joined items },
+    ghost bounded: { length line ≤ 1024 },
+    ghost distinct: { specs.cors.distinct fold_case items ≡ true },
+    ghost explicit: { specs.cors.has items specs.cors.wildcard ≡ false },
+}
+
+impl FieldList {
+    /// An empty list, which compares its items without case if `fold_case` is set.
+    #[total]
+    pub(super) fn new(fold_case: bool) -> Self
+        ensures { (result.items ≡ []) × (result.fold_case ≡ fold_case) }
+    {
+        Self { items: Vec::new(), line: Vec::new(), fold_case }
+    }
+
+    #[total]
+    fn contains(&self, item: &[u8]) -> bool
+        ensures { result ≡ specs.cors.contains self.now.fold_case self.now.items item.now }
+    {
+        if self.fold_case { has_name(&self.items, item) } else { has(&self.items, item) }
+    }
+
+    /// Append `item`, unless it is the wildcard, a duplicate or too long for the field value.
+    #[total]
+    pub(super) fn push(&mut self, item: &[u8]) -> bool
+        ensures {
+            result ≡ (not (specs.cors.same_bytes item.now specs.cors.wildcard)
+                && not (specs.cors.contains self.old.fold_case self.old.items item.now)
+                && leb (length (specs.cors.joined (self.old.items ++ [ item.now ]))) 1024)
+        }
+        ensures items { self.new.items ≡ cond result (self.old.items ++ [ item.now ]) self.old.items }
+        ensures fold_case { self.new.fold_case ≡ self.old.fold_case }
+    {
+        let separator = if self.items.is_empty() { 0 } else { 2 };
+        let room = LIST_LIMIT - self.line.len();
+        if item == WILDCARD || self.contains(item) || room < separator || item.len() > room - separator {
+            return false;
+        }
+        if separator != 0 { self.line.extend_from_bytes(b", "); }
+        self.line.extend_from_bytes(item);
+        self.items.push(item.to_vec());
+        true
+    }
+
+    /// Whether every nonempty member of these comma-separated field values is in the list.
+    #[total]
+    pub(super) fn contains_all(&self, fields: &[&[u8]]) -> bool
+        ensures { result ≡ specs.cors.permits_all self.now.fold_case self.now.items fields.now }
+    {
+        for &field in fields {
+            if !self.contains_members(field) { return false; }
+        }
+        true
+    }
+
+    #[total]
+    fn contains_members(&self, mut field: &[u8]) -> bool
+        ensures { result ≡ specs.cors.permits self.now.fold_case self.now.items (specs.cors.members field.now) }
+    {
+        'requested: loop {
+            let (member, rest) = field.split_at(member_length(field));
+            let name = trim_ows(member);
+            if !name.is_empty() && !self.contains(name) { return false; }
+            if rest.is_empty() { return true; }
+            field = &rest[1..];
+        }
+    }
+}

@@ -1,0 +1,90 @@
+#![dialect(Rattle)]
+
+use std::vec::Vec;
+use super::allow_origin::select;
+use super::lists::{has, has_sole};
+use super::WILDCARD;
+
+pub(super) const ORIGIN_LIMIT: usize = 512;
+pub(super) const ORIGIN_COUNT_LIMIT: usize = 64;
+
+/// The origins that a policy answers: listed ones, any origin without credentials, or none.
+#[derive(Drop)]
+pub(super) struct Origins {
+    listed: Vec<Vec<u8>>,
+    pub(super) any_origin: bool,
+    pub(super) credentials: bool,
+    ghost exclusive: { any_origin ≡ true → (listed ≡ []) × (credentials ≡ false) },
+    ghost bounded: { (length listed ≤ 64) × (specs.cors.any_oversized listed ≡ false) },
+    ghost distinct: { specs.cors.distinct false listed ≡ true },
+}
+
+impl Origins {
+    #[total]
+    pub(super) fn new() -> Self
+        ensures { (result.listed ≡ []) × (result.any_origin ≡ false) × (result.credentials ≡ false) }
+    {
+        Self { listed: Vec::new(), any_origin: false, credentials: false }
+    }
+
+    /// List one more origin, unless any origin is allowed or it is a duplicate or over a limit.
+    #[total]
+    pub(super) fn allow(&mut self, origin: &[u8]) -> bool
+        ensures {
+            result ≡ (not self.old.any_origin && leb (length origin.now) 512 && ltb (length self.old.listed) 64
+                && not (specs.cors.has self.old.listed origin.now))
+        }
+        ensures listed { self.new.listed ≡ cond result (self.old.listed ++ [ origin.now ]) self.old.listed }
+        ensures rest {
+            (self.new.any_origin ≡ self.old.any_origin) × (self.new.credentials ≡ self.old.credentials)
+        }
+    {
+        if self.any_origin || origin.len() > ORIGIN_LIMIT || self.listed.len() >= ORIGIN_COUNT_LIMIT
+            || has(&self.listed, origin) {
+            return false;
+        }
+        self.listed.push(origin.to_vec());
+        true
+    }
+
+    /// Allow any origin, unless one is listed or credentials are allowed.
+    #[total]
+    pub(super) fn allow_any(&mut self) -> bool
+        ensures { result ≡ (not self.old.credentials && eqb (length self.old.listed) 0) }
+        ensures any { self.new.any_origin ≡ (result || self.old.any_origin) }
+        ensures rest { (self.new.listed ≡ self.old.listed) × (self.new.credentials ≡ self.old.credentials) }
+    {
+        if self.credentials || !self.listed.is_empty() { return false; }
+        self.any_origin = true;
+        true
+    }
+
+    /// Allow credentials, unless any origin is allowed.
+    #[total]
+    pub(super) fn allow_credentials(&mut self) -> bool
+        ensures { result ≡ not self.old.any_origin }
+        ensures credentials { self.new.credentials ≡ (result || self.old.credentials) }
+        ensures rest { (self.new.listed ≡ self.old.listed) × (self.new.any_origin ≡ self.old.any_origin) }
+    {
+        if self.any_origin { return false; }
+        self.credentials = true;
+        true
+    }
+
+    /// The `Access-Control-Allow-Origin` value for a request with these `Origin` values, if it may read
+    /// the response.
+    #[total]
+    pub(super) fn answer<'a>(&self, fields: &[&'a [u8]]) -> Option<&'a [u8]>
+        ensures {
+            let expected = specs.cors.answer self.now.any_origin self.now.credentials self.now.listed fields.now in
+            elim result [ None ↦ expected ≡ None | Some origin ↦ expected ≡ Some origin.now ]
+        }
+    {
+        let listed = has_sole(&self.listed, fields);
+        match select(listed, self.any_origin, self.credentials) {
+            Some(true) => Some(fields[0]),
+            Some(false) => Some(WILDCARD),
+            None => None,
+        }
+    }
+}

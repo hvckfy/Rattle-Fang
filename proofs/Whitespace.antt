@@ -1,0 +1,40 @@
+-- What dropping one byte at either end of a value does to its trimmed form.
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.specs.Whitespace use is_ows, trim_end, trim_start
+from native.List use drop, length, take
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub nothing_to_trim : (value : List ℕ)
+    → length value ≡ 0
+    → (trim_start value ≡ value) × (trim_end value ≡ value)
+nothing_to_trim [] empty = grind
+nothing_to_trim (_ ∷ _) empty = grind
+
+pub first_goes : (value : List ℕ) (byte : ℕ)
+    → HasAt value 0 byte → is_ows byte ≡ true
+    → trim_start (drop 1 value) ≡ trim_start value
+first_goes [] byte at space = grind
+first_goes (_ ∷ _) byte at space = grind
+
+pub first_stays : (value : List ℕ) (byte : ℕ)
+    → HasAt value 0 byte → is_ows byte ≡ false
+    → trim_start value ≡ value
+first_stays [] byte at solid = grind
+first_stays (_ ∷ _) byte at solid = grind
+
+pub last_goes : (value : List ℕ) (byte : ℕ)
+    → HasAt value (length value - 1) byte → is_ows byte ≡ true
+    → trim_end (take (length value - 1) value) ≡ trim_end value
+last_goes [] byte at space = grind
+last_goes (_ ∷ []) byte at space = grind
+last_goes (_ ∷ next ∷ rest) byte at space = grind (last_goes (next ∷ rest) byte)
+
+pub last_stays : (value : List ℕ) (byte : ℕ)
+    → HasAt value (length value - 1) byte → is_ows byte ≡ false
+    → trim_end value ≡ value
+last_stays [] byte at solid = grind
+last_stays (_ ∷ []) byte at solid = grind
+last_stays (_ ∷ next ∷ rest) byte at solid = grind (last_stays (next ∷ rest) byte)
