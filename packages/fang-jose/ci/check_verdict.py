@@ -2106,7 +2106,9 @@ FANG_SOURCE_PATHS = [
     "src/http2_frame.rt",
     "src/http2_server.rt",
     "src/http2_server/closing.rt",
+    "src/http2_server/transport.rt",
     "src/http2_session.rt",
+    "src/http2_session/transport_cursor.rt",
     "src/http2_state.rt",
     "src/input_error.rt",
     "src/json.rt",
@@ -3820,6 +3822,20 @@ def controls(value, provider, target, ledger, head):
             reject("foreign-source-in-fang-" + name,
                    inputs_change(idx, lambda ids: ids.add(foreign_id)),
                    "wrong exact scoped crate source inventory")
+        # Bind both newly admitted H2 transport roots to each of the four
+        # actual producers. Reject removal independently, preserving the
+        # other exact source, graph, output and argument relations.
+        for suffix in ("src/http2_server/transport.rt", "src/http2_session/transport_cursor.rt"):
+            for name in ("fang.contracts", "fang.theorem", "fang.rti"):
+                drop_source(name, suffix)
+            name = "fang.rtb"
+            body = baseline["producer_records"][name]
+            matches = [i for i in body["exact_source_ids"] if graph.path(i).endswith(suffix)]
+            require(len(matches) == 1, "missing actual scoped body source: " + suffix)
+            identifier = matches[0]
+            reject("detached-source-" + name + "-" + suffix,
+                   inputs_change(action_index(name), lambda ids: ids.remove(identifier)),
+                   "detached or ambiguous declared input: " + graph.path(identifier))
 
     # The complete real verdict now requires every pinned theorem and
     # body with the exact selected producer and final published copy.

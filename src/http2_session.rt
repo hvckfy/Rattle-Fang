@@ -12,6 +12,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod transport_cursor;
+
 const BODY_LIMIT: usize = 65536;
 const STREAM_BYTES: usize = 2 * BODY_LIMIT;
 const STREAM_LIMIT: usize = 16;
@@ -224,6 +226,8 @@ enum Sent {
 struct Output {
     bytes: Vec<u8>,
     offset: usize,
+    // True from the first positive TCP write or BEFORE the first TLS write attempt.
+    started: bool,
     sent: Sent,
 }
 
@@ -273,6 +277,7 @@ pub(super) struct Session<'a> {
     identity: Identity,
     budget: &'a BodyBudget,
     peer: Option<SocketAddr>,
+    scheme: Scheme,
     state: Connection,
     field_block: FieldBlock,
     hpack: hpack::Decoder,
@@ -293,7 +298,12 @@ pub(super) struct Session<'a> {
 
 impl<'a> Session<'a> {
     pub(super) fn new(identity: Identity, budget: &'a BodyBudget, peer: Option<SocketAddr>, now: u64) -> Result<Self, Fatal> {
-        let mut session = Self { identity, budget, peer, state: Connection::new(now), field_block: FieldBlock::new(),
+        Self::with_scheme(identity, budget, peer, now, Scheme::Http)
+    }
+
+    pub(super) fn with_scheme(identity: Identity, budget: &'a BodyBudget, peer: Option<SocketAddr>, now: u64,
+        scheme: Scheme) -> Result<Self, Fatal> {
+        let mut session = Self { identity, budget, peer, scheme, state: Connection::new(now), field_block: FieldBlock::new(),
             hpack: hpack::Decoder::new(hpack::MAX_TABLE_BYTES).map_err(|_| Fatal(INTERNAL))?,
             pending: None, slots: Vec::new(), controls: VecDeque::new(),
             control_budget: ControlBudget::new(), current: None, header_lock: None,
@@ -487,7 +497,7 @@ impl<'a> Session<'a> {
         let id = pending.id;
         match pending.disposition {
             HeaderAdmission::Opened => {
-                let head = fields::request(decoded, Scheme::Http, BODY_LIMIT);
+                let head = fields::request(decoded, self.scheme, BODY_LIMIT);
                 let valid = !matches!(&head, Err(fields::Error::Malformed));
                 let disposition = match self.state.finish_headers(valid) {
                     Ok(value) => value, Err(error) => return self.state_error(error),
@@ -696,7 +706,7 @@ impl<'a> Session<'a> {
         let kind = if start == 0 { Kind::Headers } else { Kind::Continuation };
         let flags = (if last { END_HEADERS } else { 0 }) | (if start == 0 && terminal { END_STREAM } else { 0 });
         let bytes = wire(kind, flags, id, &fields[start..start + length])?;
-        self.current = Some(Output { bytes, offset: 0, sent: Sent::Header { id, length, last, terminal, trailing } });
+        self.current = Some(Output { bytes, offset: 0, started: false, sent: Sent::Header { id, length, last, terminal, trailing } });
         Ok(true)
     }
 
@@ -710,7 +720,7 @@ impl<'a> Session<'a> {
         let terminal = length == left && reply.trailers.is_none();
         if !self.state.select_data(id, length, terminal) { return Ok(false); }
         let bytes = wire(Kind::Data, if terminal { END_STREAM } else { 0 }, id, &reply.body[reply.body_pos..reply.body_pos + length])?;
-        self.current = Some(Output { bytes, offset: 0, sent: Sent::Data { id, length, terminal } });
+        self.current = Some(Output { bytes, offset: 0, started: false, sent: Sent::Data { id, length, terminal } });
         Ok(true)
     }
 
@@ -720,7 +730,7 @@ impl<'a> Session<'a> {
     pub(super) fn output(&mut self) -> Result<Option<&[u8]>, Fatal> {
         if !self.preface { return Ok(None); }
         if let Some(current) = &self.current {
-            if current.offset == 0 {
+            if transport_cursor::replaceable(current.started, current.offset) {
                 let discard = match current.sent {
                     Sent::Data { id, .. } => !self.state.can_start_selected(id),
                     Sent::Header { id, .. } if self.header_lock.is_none() => self.index(id).is_none(),
@@ -745,7 +755,7 @@ impl<'a> Session<'a> {
                         continue;
                     }
                     let bytes = control_wire(control)?;
-                    self.current = Some(Output { bytes, offset: 0, sent: Sent::Control(control) });
+                    self.current = Some(Output { bytes, offset: 0, started: false, sent: Sent::Control(control) });
                     break;
                 }
                 if self.current.is_none() && !self.fatal {
@@ -760,21 +770,41 @@ impl<'a> Session<'a> {
         Ok(self.current.as_ref().map(|current| &current.bytes[current.offset..]))
     }
 
-    /// Account exactly the bytes accepted by the socket write. A complete
-    /// control frame makes its advertised credit visible; a complete DATA
-    /// frame advances its source offset. No credit is restored on selection
-    /// or on partial write. A WouldBlock must not call this method.
-    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {
+    /// Called only on an output freshly revalidated by output(). A TLS record
+    /// operation can irreversibly process bytes even if no plaintext count is returned.
+    /// Starting is idempotent for a retry, but DATA credit/HEADERS locking happens once.
+    fn start_output(&mut self) -> Result<(), Fatal> {
         let Some(current) = &mut self.current else { return Err(Fatal(INTERNAL)); };
-        if count == 0 || count > current.bytes.len() - current.offset { return Err(Fatal(INTERNAL)); }
-        if current.offset == 0 {
+        if !current.started {
             match current.sent {
                 Sent::Data { id, .. } => if !self.state.selected_started(id) { return Err(Fatal(INTERNAL)); },
                 Sent::Header { id, .. } => self.header_lock = Some(id),
                 _ => (),
             }
+            current.started = true;
         }
-        current.offset += count;
+        Ok(())
+    }
+
+    /// The caller can immediately offer this immutable prefix to TLS. The lifetime
+    /// ends at return from the foreign step; the backing frame stays pinned on WANT.
+    pub(super) fn tls_output(&mut self, cap: usize, retry: usize) -> Result<Option<&[u8]>, Fatal> {
+        if cap == 0 { return Err(Fatal(INTERNAL)); }
+        let Some(remaining) = self.output()? else { return if retry == 0 { Ok(None) } else { Err(Fatal(INTERNAL)) }; };
+        let width = transport_cursor::prefix(remaining.len(), cap, retry).ok_or(Fatal(INTERNAL))?;
+        self.start_output()?;
+        let current = self.current.as_ref().ok_or(Fatal(INTERNAL))?;
+        Ok(Some(&current.bytes[current.offset..][..width]))
+    }
+
+    /// Only accepted plaintext advances the cursor, never WANT. Raw sockets
+    /// retain first-positive commitment; TLS retries must not start credit twice.
+    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {
+        let current = self.current.as_ref().ok_or(Fatal(INTERNAL))?;
+        let next = transport_cursor::advance(current.offset, count, current.bytes.len()).ok_or(Fatal(INTERNAL))?;
+        self.start_output()?;
+        let current = self.current.as_mut().ok_or(Fatal(INTERNAL))?;
+        current.offset = next;
         if current.offset != current.bytes.len() { return Ok(()); }
         let Some(current) = self.current.take() else { return Err(Fatal(INTERNAL)); };
         match current.sent {
@@ -880,7 +910,7 @@ impl<'a> Session<'a> {
         for slot in &self.slots { if now >= slot.deadline { expired.push(slot.id); } }
         for id in expired {
             if self.header_lock == Some(id)
-                || matches!(&self.current, Some(current) if current.offset != 0
+                || matches!(&self.current, Some(current) if current.started
                     && matches!(current.sent, Sent::Data { id: current_id, .. } if current_id == id)) {
                 return Err(Fatal(CANCEL));
             }
@@ -897,6 +927,8 @@ impl<'a> Session<'a> {
         self.slots.is_empty() && self.pending.is_none() && self.controls.is_empty() && self.current.is_none()
     }
 
+    pub(super) fn output_started(&self) -> bool { matches!(&self.current, Some(frame) if frame.started) }
+
     pub(super) fn has_current_output(&self) -> bool { self.current.is_some() }
 
     pub(super) fn can_read(&self) -> bool { !self.fatal }
@@ -906,7 +938,7 @@ impl<'a> Session<'a> {
     /// the initial server SETTINGS has already been sent; otherwise close.
     pub(super) fn fail(&mut self, code: u32) -> bool {
         if !self.preface || !self.settings_sent || self.header_lock.is_some()
-            || matches!(&self.current, Some(current) if current.offset != 0) { return false; }
+            || matches!(&self.current, Some(current) if current.started) { return false; }
         self.fatal = true;
         self.draining = true;
         self.state.abandon_unwritten();
@@ -1552,4 +1584,101 @@ fn observed_clock_failure_latches_and_blocks_even_an_on_time_completion() {
     assert_eq!(take_wire(&mut session).unwrap(), &[0,0,4,3,0,0,0,0,1,0,0,0,8]);
     assert!(session.output().unwrap().is_none());
     assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn tls_want_before_plaintext_cannot_refund_or_reselect_data() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    session.receive(&client(Kind::Headers, END_STREAM | END_HEADERS, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router())).unwrap();
+    take_wire(&mut session).unwrap();
+    let pinned = session.tls_output(3, 0).unwrap().unwrap().to_vec();
+    let credit = session.state.send_available();
+    assert_eq!(session.current.as_ref().unwrap().offset, 0);
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    assert_eq!(session.tls_output(16384, 3).unwrap().unwrap(), &pinned[..]);
+    assert!(!session.fail(INTERNAL));
+    assert_eq!(session.state.send_available(), credit);
+    session.wrote(pinned.len()).unwrap();
+    let rest = session.tls_output(16384, 0).unwrap().unwrap().len();
+    session.wrote(rest).unwrap();
+    assert_eq!(session.state.send_available(), credit);
+    assert!(session.output().unwrap().is_none());
+}
+
+#[test]
+fn tls_started_header_survives_reset_and_forbids_fatal_goaway_at_offset_zero() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let work = queue_test_work(&mut session, 1);
+    session.complete(work.run(&router())).unwrap();
+    let header = session.tls_output(16384, 0).unwrap().unwrap().to_vec();
+    assert_eq!(kind(&header), Kind::Headers);
+    assert_eq!(session.header_lock, Some(1));
+    session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
+    assert!(!session.fail(INTERNAL));
+    assert_eq!(session.tls_output(16384, header.len()).unwrap().unwrap(), &header[..]);
+    session.wrote(header.len()).unwrap();
+    assert!(session.output().unwrap().is_none());
+    assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+#[test]
+fn tls_data_settings_cannot_refund_at_offset_zero_and_timeout_is_terminal() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let mut session = established(&budget);
+    let work = queue_test_work(&mut session, 1);
+    session.complete(work.run(&router())).unwrap();
+    assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::Headers);
+    let data = session.tls_output(16384, 0).unwrap().unwrap().to_vec();
+    session.receive(&client(Kind::Settings, 0, 0, &[0,4,0,0,0,0]), 0).unwrap();
+    assert_eq!(session.tls_output(16384, data.len()).unwrap().unwrap(), &data[..]);
+    assert!(session.expire(u64::MAX).is_err());
+    assert!(!session.fail(CANCEL));
+    assert_eq!(session.state.send_available(), 65530);
+}
+
+#[test]
+fn bounded_cursor_never_fabricates_progress_or_truncates_a_retry() {
+    use transport_cursor::{advance, prefix, replaceable};
+    assert_eq!(advance(5, 0, 5), None);
+    assert_eq!(advance(4, 2, 5), None);
+    assert_eq!(advance(usize::MAX, 1, usize::MAX), None);
+    assert_eq!(advance(4, 1, 5), Some(5));
+    assert!(replaceable(false, 0));
+    assert!(!replaceable(true, 0));
+    assert!(!replaceable(false, 1));
+    assert_eq!(prefix(7, 3, 0), Some(3));
+    assert_eq!(prefix(7, 6, 3), Some(3));
+    assert_eq!(prefix(7, 2, 3), None);
+    assert_eq!(prefix(2, 7, 3), None);
+    assert_eq!(prefix(0, 7, 0), None);
+}
+
+#[test]
+fn actual_tls_scheme_is_not_chosen_by_pseudo_header_or_forwarded() {
+    fn encoded(scheme: &[u8]) -> Vec<u8> {
+        let pairs = [(b":method".as_slice(), b"GET".as_slice()), (b":scheme", scheme),
+            (b":authority", b"localhost:443"), (b":path", b"/"),
+            (b"host", b"localhost:443"), (b"x-forwarded-proto", b"https")];
+        let mut headers = Vec::new();
+        for (name, value) in pairs {
+            headers.push(hpack::Header { name: name.to_vec(), value: value.to_vec(), sensitive: false });
+        }
+        hpack::encode(&headers).unwrap()
+    }
+    for (scheme, advertised, accept) in [(Scheme::Https, b"https".as_slice(), true),
+        (Scheme::Https, b"http", false), (Scheme::Http, b"https", false)] {
+        let budget = BodyBudget::new(STREAM_BYTES);
+        let mut session = Session::with_scheme(Identity::new(0, 1), &budget, None, 0, scheme).unwrap();
+        session.preface(frame::PREFACE).unwrap();
+        take_wire(&mut session).unwrap();
+        session.receive(&client(Kind::Settings, 0, 0, &[]), 0).unwrap();
+        take_wire(&mut session).unwrap();
+        session.receive(&client(Kind::Settings, ACK, 0, &[]), 0).unwrap();
+        session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &encoded(advertised)), 0).unwrap();
+        assert_eq!(session.take_work().is_some(), accept);
+    }
 }

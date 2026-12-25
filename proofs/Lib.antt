@@ -24,6 +24,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_session-transport_cursor-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic

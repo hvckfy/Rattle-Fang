@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'packages/fang-https-openssl/**'
+      - 'packages/fang-jose/ci/check_verdict.py'
       - 'packages/fang-openssl-backend/BUILD.bazel'
       - 'packages/fang-openssl-backend/MODULE.bazel*'
       - 'packages/fang-openssl-backend/*.bzl'
@@ -21,6 +22,7 @@ on:
     branches: [master]
     paths:
       - 'packages/fang-https-openssl/**'
+      - 'packages/fang-jose/ci/check_verdict.py'
       - 'packages/fang-openssl-backend/BUILD.bazel'
       - 'packages/fang-openssl-backend/MODULE.bazel*'
       - 'packages/fang-openssl-backend/*.bzl'
@@ -51,7 +53,7 @@ jobs:
         provider: [isolated, system]
     name: Optional HTTPS server and independent client (${{ matrix.provider }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -87,3 +89,61 @@ jobs:
       - name: Check real loopback TLS and HTTP behavior using independent TLS client
         working-directory: packages/fang-https-openssl
         run: timeout 120 python3 tests/https_integration.py ./bazel-bin/https_fixture
+      - name: Check exact H1 and H2 conditional variant evidence
+        id: graph
+        working-directory: packages/fang-https-openssl
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: |
+          set -euo pipefail
+          # Like the shared readiness V11 gate, force the internal verdict
+          # and ledger bytes even when disk action metadata is cached.
+          download='--remote_download_regex=^bazel-out/[^/]+/bin/(h2/)?((https_fixture|https_unit_test_harness|h2_tls_fixture|h2_tls_unit_test_harness)([.]verdict([.]axioms)?|_image)?|generated/(lib|ffi|h2)[.]rt|proofs/Lib[.]antt)$'
+          flags=(--override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=$PROVIDER" --sandbox_default_allow_network=false --strip=never "$download")
+          bazel build "${flags[@]}" //:https_fixture //:https_fixture_image //:https_unit_test_harness //:https_unit_test_harness_image //h2:h2_tls_fixture //h2:h2_tls_fixture_image //h2:h2_tls_unit_test_harness //h2:h2_tls_unit_test_harness_image //h2:h2_native_probe
+          bazel test "${flags[@]}" --nocache_test_results --test_output=errors //:https_unit_test //h2:h2_tls_unit_test
+          for entry in "h1:https_fixture" "h1:https_unit_test_harness" "h2:h2_tls_fixture" "h2:h2_tls_unit_test_harness"; do
+            variant="${entry%%:*}"
+            target="${entry#*:}"
+            prefix=""
+            label="//:$target"
+            if [[ "$variant" = h2 ]]; then prefix=h2/; label="//h2:$target"; fi
+            evidence="$RUNNER_TEMP/fang-https-evidence/$PROVIDER/$target"
+            mkdir -p "$evidence"
+            # Raw graph/command/param files remain local; only checked safe
+            # identity records are retained. The head is the real checkout.
+            bazel cquery "${flags[@]}" --output=starlark --starlark:expr='str(target.label)' "deps($label)" > "$RUNNER_TEMP/https-configured.txt"
+            python3 -I ../fang-openssl-backend/ci/check_graph.py "$PROVIDER" "$RUNNER_TEMP/https-configured.txt" > "$evidence/provider.txt"
+            rm -- "$RUNNER_TEMP/https-configured.txt"
+            bazel aquery "${flags[@]}" --output=jsonproto --include_artifacts=true --include_commandline=true --include_param_files=true "deps($label)" > "$RUNNER_TEMP/https-graph.json"
+            python3 -I h2/check_graph.py "$target" "$(git rev-parse HEAD)" "$RUNNER_TEMP/https-graph.json" "$evidence/summary.json" "$PROVIDER"
+            rm -- "$RUNNER_TEMP/https-graph.json"
+            readelf -d "bazel-bin/$prefix${target}_image" > "$RUNNER_TEMP/https-image-elf.txt"
+            nm -g --defined-only "bazel-bin/$prefix${target}_image" | awk '$NF ~ /^fang_https_/ {print $NF}' | LC_ALL=C sort > "$evidence/https-defined.txt"
+            if [[ "$PROVIDER" = isolated ]]; then
+              if grep -Eq 'NEEDED.*lib(ssl|crypto)\.so' "$RUNNER_TEMP/https-image-elf.txt"; then exit 1; fi
+              printf 'isolated-so-needed=0\n' > "$evidence/link.txt"
+            else
+              grep -Eq 'NEEDED.*libssl\.so\.3\]' "$RUNNER_TEMP/https-image-elf.txt"
+              grep -Eq 'NEEDED.*libcrypto\.so\.3\]' "$RUNNER_TEMP/https-image-elf.txt"
+              if grep -E 'NEEDED.*lib(ssl|crypto)\.so' "$RUNNER_TEMP/https-image-elf.txt" | grep -Ev 'lib(ssl|crypto)\.so\.3\]'; then exit 1; fi
+              printf 'system-needed=libssl.so.3,libcrypto.so.3\n' > "$evidence/link.txt"
+            fi
+            rm -- "$RUNNER_TEMP/https-image-elf.txt"
+            printf '%s\n' fang_https_context fang_https_context_close fang_https_session fang_https_session_close fang_https_handshake fang_https_read fang_https_write fang_https_shutdown > "$evidence/expected.txt"
+            if [[ "$variant" = h2 ]]; then
+              printf '%s\n' fang_https_context_alpn_h2 fang_https_handshake_step fang_https_read_step fang_https_write_step fang_https_shutdown_step fang_https_pending >> "$evidence/expected.txt"
+            fi
+            LC_ALL=C sort -o "$evidence/expected.txt" "$evidence/expected.txt"
+            diff -u "$evidence/expected.txt" "$evidence/https-defined.txt"
+          done
+      - name: Retain sanitized actual proof variant evidence
+        if: ${{ !cancelled() && steps.graph.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: https-proof-graph-${{ matrix.provider }}
+          path: ${{ runner.temp }}/fang-https-evidence/${{ matrix.provider }}
+          if-no-files-found: error
+      - name: Hosted independent authenticated H2 TLS and real SIGPIPE reset controls
+        working-directory: packages/fang-https-openssl
+        run: timeout 240 python3 -I h2/https_h2_integration.py ./bazel-bin/h2/h2_tls_fixture ./bazel-bin/h2/h2_native_probe

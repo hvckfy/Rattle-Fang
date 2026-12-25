@@ -586,6 +586,61 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_core.replace_mod_calls(sample, old, new)
 
+    def test_mod_anchors_require_exact_tls_method_and_four_calls(self):
+        lasting = "fn arm_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {"
+        tls = prepare_core.TLS_SOCKET_ARM
+        original = next(row for row in tls.splitlines() if "let answer = linux::epoll_ctl_mod(" in row)
+        replacement = "reviewed-mod-meter"
+        base = lasting + "\n" + "\n".join([original] * 3)
+        text = base + "\n" + tls
+        replaced = prepare_core.replace_mod_calls(text, original, replacement)
+        self.assertEqual(replaced.count(replacement), 4)
+        self.assertNotIn(original, replaced)
+        for sample in (text + "\n" + original,
+                       text.replace(original, "missing", 1),
+                       base + "\n" + original,
+                       text.replace("READABLE | PEER_CLOSED", "READABLE", 1),
+                       text + "\nfn arm_tls_socket(",
+                       text.replace(lasting, "missing")):
+            with self.assertRaises(ValueError):
+                prepare_core.replace_mod_calls(sample, original, replacement)
+
+    def test_h2_session_variants_pin_context_and_positive_write_progress(self):
+        current = list(prepare_core.H2_SESSION_PRIOR)
+        prior = [row[0] for row in prepare_core.H2_SESSION_PRIOR.values()]
+        for anchors in (current, prior):
+            pairs = dict(prepare_core.h2_session_pairs("\n".join(anchors)))
+            self.assertIn(anchors[0], pairs)
+            self.assertIn(anchors[1], pairs)
+            self.assertIn(anchors[2], pairs)
+            self.assertEqual(len(pairs), len(prepare_core.H2_SESSION))
+            self.assertLess(pairs[anchors[1]].index("self.profile_context(id)"),
+                            pairs[anchors[1]].rindex(anchors[1].splitlines()[-1]))
+            progress = pairs[anchors[2]]
+            self.assertLess(progress.index("Fatal(INTERNAL)"), progress.index("H2_WRITE_PROGRESS"))
+            self.assertEqual(progress.count("H2_WRITE_PROGRESS"), 1)
+            self.assertEqual(prepare_core.number_spans(progress).count("ID_H2_WRITE_PROGRESS, count"), 1)
+        for anchors in (current[:2] + prior[2:], prior[:2] + current[2:],
+                        current + prior, current[:2], prior[:2], current + current[:1]):
+            with self.assertRaises(ValueError):
+                prepare_core.h2_session_pairs("\n".join(anchors))
+
+    def test_actual_h2_source_has_all_selected_instrumentation_anchors(self):
+        root = Path(__file__).resolve().parents[2]
+        text = (root / "src/http2_session.rt").read_text()
+        for old, new in prepare_core.h2_session_pairs(text):
+            text = prepare_core.replace_once(text, old, new)
+        self.assertEqual(text.count("H2_WRITE_PROGRESS"), 1)
+        text = (root / "src/http2_server.rt").read_text()
+        for old, new in prepare_core.H2_SERVER.items():
+            text = prepare_core.replace_once(text, old, new)
+        text = (root / "src/readiness.rt").read_text()
+        original = next(row for row in prepare_core.TLS_SOCKET_ARM.splitlines()
+                        if "let answer = linux::epoll_ctl_mod(" in row)
+        transformed = prepare_core.replace_mod_calls(text, original, "reviewed-mod-meter")
+        expected = 4 if "fn arm_tls_socket(" in text else (3 if "fn arm_lasting(" in text else 2)
+        self.assertEqual(transformed.count("reviewed-mod-meter"), expected)
+
     def test_deferred_publication_and_disposal_scope_anchors(self):
         publish = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "slot.parked" in old)
         self.assertLess(publish.index("arm_cancel"), publish.index("DEFERRED_WAIT"))

@@ -1,6 +1,19 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
+exports_files(["src/lib.rt", "src/ffi.rt", "proofs/Lib.antt", "shim.c"], visibility = ["//h2:__pkg__"])
+
+HTTPS_FOREIGN = [
+    "fang_https_openssl::ffi::fang_https_context",
+    "fang_https_openssl::ffi::fang_https_context_close",
+    "fang_https_openssl::ffi::fang_https_session",
+    "fang_https_openssl::ffi::fang_https_session_close",
+    "fang_https_openssl::ffi::fang_https_handshake",
+    "fang_https_openssl::ffi::fang_https_read",
+    "fang_https_openssl::ffi::fang_https_write",
+    "fang_https_openssl::ffi::fang_https_shutdown",
+]
+
 cc_library(
     name = "https_shim",
     srcs = ["shim.c"],
@@ -24,7 +37,7 @@ rattle_binary(
     proofs = [],
     deps = [":fang_https_openssl", "@fang//:fang", "@rattle//library/std"],
     cc_deps = [],
-    axioms = ["fang_https_openssl::ffi::*"],
+    axioms = HTTPS_FOREIGN,
     foreign_stack = 524288,
     fallback = False,
 )
@@ -33,7 +46,7 @@ rattle_test(
     name = "https_unit_test",
     crate = ":fang_https_openssl",
     cc_deps = [],
-    axioms = ["fang_https_openssl::ffi::*"],
+    axioms = HTTPS_FOREIGN,
     foreign_stack = 524288,
     fallback = False,
 )

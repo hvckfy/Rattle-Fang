@@ -114,6 +114,26 @@ impl Readiness {
         Ok(self.next(timeout_ms)?.map(|(_, token)| token))
     }
 
+    /// H2 TLS only: observe read half-close separately from full HUP/ERR.
+    pub(super) fn add_tls_socket(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.register(fd, READABLE | PEER_CLOSED | ONE_SHOT, token)
+    }
+
+    pub(super) fn arm_tls_socket(&self, fd: RawFd, token: u64, read: bool, write: bool) -> io::Result<()> {
+        if !read && !write { return Err(io::ErrorKind::InvalidInput.into()); }
+        let interest = (if read { READABLE | PEER_CLOSED } else { 0 }) | (if write { WRITABLE } else { 0 });
+        let event = encode(interest | ONE_SHOT, token);
+        let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
+        checked(answer).map(|_| ())
+    }
+
+    /// Unmarked full-width token and actual socket readiness. Full HUP/ERR
+    /// is terminal. RDHUP remains a readable event, permitting pending TLS
+    /// records and an actual authenticated/unclean EOF distinction.
+    pub(super) fn socket_event(&self, ms: u32) -> io::Result<Option<(u64, bool, bool, bool)>> {
+        Ok(self.next(ms)?.map(tls_event))
+    }
+
     /// Take the oldest report if there is one now.
     pub(super) fn look(&self) -> io::Result<Option<u64>> { Ok(self.next(0)?.map(mark)) }
 
@@ -199,6 +219,11 @@ fn decode(event: [u8; 12]) -> (u32, u64) {
 
 /// The token to report. Linux reports a failure and a full close without being asked,
 /// and a lasting registration does not repeat them, so they count as an end as well.
+fn tls_event((events, token): (u32, u64)) -> (u64, bool, bool, bool) {
+    (token, events & (READABLE | PEER_CLOSED) != 0, events & WRITABLE != 0,
+        events & (FAILED | HUNG_UP) != 0)
+}
+
 fn mark((events, token): (u32, u64)) -> u64 {
     if token == BELL || token & LASTING_TOKEN == 0 { return token; }
     let token = token & !LASTING_TOKEN;
@@ -396,4 +421,27 @@ fn writable_interest_is_one_shot_and_can_return_to_readability() {
     readiness.arm_socket(fd, 3, true, false).unwrap();
     assert_eq!(readiness.wait().unwrap(), Some(3));
     assert_eq!(readiness.look().unwrap(), None);
+}
+
+#[test]
+fn tls_read_half_close_is_readable_but_not_full_terminal_hup() {
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let readiness = Readiness::new().unwrap();
+    let token = u64::MAX - 127; // preserve H2's full-width generation bits
+    readiness.add_tls_socket(stream.as_raw_fd(), token).unwrap();
+    client.write_all(b"last bytes").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(readiness.socket_event(1000).unwrap(), Some((token, true, false, false)));
+    let mut data = [0; 10];
+    assert!(receive(&stream, &mut data).unwrap() > 0);
+    readiness.arm_tls_socket(stream.as_raw_fd(), token, true, false).unwrap();
+    // EOF remains readable. No stale full-close classification or token mark.
+    assert_eq!(readiness.socket_event(1000).unwrap(), Some((token, true, false, false)));
+    assert_eq!(tls_event((PEER_CLOSED, token)), (token, true, false, false));
+    assert_eq!(tls_event((HUNG_UP, token)), (token, false, false, true));
+    assert_eq!(tls_event((FAILED | READABLE | WRITABLE, token)), (token, true, true, true));
 }

@@ -617,8 +617,12 @@ def controls(code, specs, proofs):
                          (PROGRAM + ".theorem", PROGRAM_ROOT)):
         found.append((f"{output} starts from another root", f"unexpected plain words in the command of {output}",
                       renamed(output, root, "detached/root.rt")))
-        found.append((f"{output} does not read its root", f"{output} does not read its root {root}",
-                      unread_source(output, root)))
+        # A full Fang source inventory includes its root as a source too.
+        # check_sources rejects its absence before the separate root check;
+        # the historical small graph exercises the latter path instead.
+        reason = (f"{output} does not read the source {root}" if root == ROOT and root in code
+                  else f"{output} does not read its root {root}")
+        found.append((f"{output} does not read its root", reason, unread_source(output, root)))
     # Each flag without a value, missing where its step needs it and present where it does not.
     tested = ("fang.tests.contracts", "fang.tests.theorem", "fang.tests.linked-theorem")
     unrooted = ("fang.typing", harness, verdict)
@@ -826,7 +830,8 @@ def run_controls(graph, code, specs, proofs, say=lambda line: None):
         try:
             accepted(edit.raw, wanted)
         except AssertionError as error:
-            if reason not in str(error):
+            matches = str(error) == reason if name.endswith(" does not read its root") else reason in str(error)
+            if not matches:
                 raise AssertionError(f"{name}: refused for another reason: {error}") from None
             say(f"refused: {name}: {error}")
         else:
@@ -858,6 +863,20 @@ class ProofGraphTests(unittest.TestCase):
         self.assertEqual(count, 240)
         self.assertEqual(sum(line.startswith("refused: ") for line in lines), count)
         self.assertEqual(sum(line.startswith("accepted: ") for line in lines), len(EQUIVALENT) + 1)
+
+    def test_all_controls_with_the_root_also_in_the_code_inventory(self):
+        lines = []
+        count = run_controls(small_graph(), CODE + [ROOT], SPECS, PROOFS, lines.append)
+        self.assertEqual(count, 240)
+        self.assertEqual(sum(line.startswith("refused: ") for line in lines), count)
+        self.assertEqual(sum(line.startswith("accepted: ") for line in lines), len(EQUIVALENT) + 1)
+        self.assertEqual(sum(line.startswith("scrubbed: ") for line in lines), 27)
+        for output in ("fang.tests.contracts", "fang.tests.theorem", "fang.tests.linked-theorem",
+                       "fang.contracts", "fang.theorem"):
+            self.assertIn(f"refused: {output} does not read its root: {output} does not read the source {ROOT}",
+                          lines)
+        for output, root in ((HARNESS + ".theorem", checker.HARNESS_ROOT), (PROGRAM + ".theorem", PROGRAM_ROOT)):
+            self.assertIn(f"refused: {output} does not read its root: {output} does not read its root {root}", lines)
 
     def test_the_record_keeps_no_command_and_nothing_that_was_not_compared(self):
         lines = []

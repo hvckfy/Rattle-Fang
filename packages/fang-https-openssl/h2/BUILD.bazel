@@ -1,0 +1,91 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+HTTPS_H2_FOREIGN = [
+    "fang_https_openssl::ffi::fang_https_context",
+    "fang_https_openssl::ffi::fang_https_context_close",
+    "fang_https_openssl::ffi::fang_https_session",
+    "fang_https_openssl::ffi::fang_https_session_close",
+    "fang_https_openssl::ffi::fang_https_handshake",
+    "fang_https_openssl::ffi::fang_https_read",
+    "fang_https_openssl::ffi::fang_https_write",
+    "fang_https_openssl::ffi::fang_https_shutdown",
+    "fang_https_openssl::ffi::fang_https_context_alpn_h2",
+    "fang_https_openssl::ffi::fang_https_handshake_step",
+    "fang_https_openssl::ffi::fang_https_read_step",
+    "fang_https_openssl::ffi::fang_https_write_step",
+    "fang_https_openssl::ffi::fang_https_shutdown_step",
+    "fang_https_openssl::ffi::fang_https_pending",
+]
+
+# Same optional module and crate name, explicit alternative target (not an
+# extra crate to add alongside the original). Both listeners are available
+# in this variant; original //:fang_https_openssl keeps eight imports only.
+# Stage *.rt and the original proof at real sibling paths in one genrule;
+# no runtime/code-generation tool or duplicated H1 implementation.
+genrule(
+    name = "h2_sources",
+    srcs = ["//:src/lib.rt", "//:src/ffi.rt", "//:proofs/Lib.antt", "exports.inc", "foreign.inc", "transport.rt"],
+    outs = ["generated/lib.rt", "generated/ffi.rt", "generated/h2.rt", "proofs/Lib.antt"],
+    cmd = "cat $(location //:src/lib.rt) $(location exports.inc) > $(location generated/lib.rt) && " +
+          "cat $(location //:src/ffi.rt) $(location foreign.inc) > $(location generated/ffi.rt) && " +
+          "cp $(location transport.rt) $(location generated/h2.rt) && " +
+          "cp $(location //:proofs/Lib.antt) $(location proofs/Lib.antt)",
+)
+
+cc_library(
+    name = "https_h2_shim",
+    srcs = ["//:shim.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", "-DFANG_HTTPS_H2=1"],
+    deps = ["@fang_openssl_backend//:openssl"],
+    linkopts = ["-pthread"],
+)
+
+rattle_library(
+    name = "fang_https_openssl",
+    root = "generated/lib.rt",
+    srcs = ["generated/lib.rt", "generated/ffi.rt", "generated/h2.rt"],
+    proofs = ["proofs/Lib.antt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    cc_deps = [":https_h2_shim"],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "h2_tls_unit_test",
+    crate = ":fang_https_openssl",
+    cc_deps = [],
+    axioms = HTTPS_H2_FOREIGN,
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+rattle_binary(
+    name = "h2_tls_fixture",
+    root = "fixture.rt",
+    srcs = ["fixture.rt"],
+    proofs = [],
+    deps = [":fang_https_openssl", "@fang//:fang", "@rattle//library/std"],
+    cc_deps = [],
+    axioms = HTTPS_H2_FOREIGN,
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+genrule(
+    name = "h2_probe_source",
+    srcs = ["//:shim.c", "native_probe.inc"],
+    outs = ["generated/native_probe.c"],
+    cmd = "cat $(location //:shim.c) $(location native_probe.inc) > $@",
+    testonly = True,
+)
+
+cc_binary(
+    name = "h2_native_probe",
+    srcs = ["generated/native_probe.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-UNDEBUG", "-pthread", "-DFANG_HTTPS_H2=1"],
+    deps = ["@fang_openssl_backend//:openssl"],
+    linkopts = ["-pthread"],
+    testonly = True,
+)
