@@ -1,4 +1,5 @@
-use super::frame::{event_size, piece, size_line, unsent, Ending, Latch, Part};
+use super::frame::{event_size, piece, size_line, unsent, Ending, Part};
+use super::Latch;
 
 /// The size line as the writer offers it.
 fn shown(length: usize, limit: usize) -> Option<Vec<u8>> {

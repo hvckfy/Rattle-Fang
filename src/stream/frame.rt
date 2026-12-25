@@ -3,6 +3,8 @@
 //! What a response stream offers to the socket: the size line of a chunk, the pieces of a server-sent event, and
 //! what a failure leaves possible. The writer in the parent module owns the socket, the clock and the producer.
 
+use super::Latch;
+
 /// The character of the last hexadecimal digit of a number.
 #[total]
 fn digit(value: usize) -> u8
@@ -120,12 +122,8 @@ pub(super) fn unsent(bytes: &[u8], count: usize) -> &[u8]
     bytes.split_at(count).1
 }
 
-/// Whether a stream may still offer bytes. Nothing opens it again.
-pub(super) struct Latch {
-    shut: bool,
-}
-
 /// What `send` does after the head.
+#[derive(Clone, Copy)]
 pub(super) enum Ending {
     /// A HEAD request gets the head only.
     HeadOnly,

@@ -1,6 +1,6 @@
 -- What a response stream offers to the socket: the size line of a chunk, a server-sent event, and the latch.
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
-from Rattle.fang.types use stream-frame-Ending as Ending, stream-frame-Latch as Latch, stream-frame-Part as Part
+from Rattle.fang.types use stream-frame-Ending as Ending, stream-Latch as Latch, stream-frame-Part as Part
 from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use eqb, leb, ltb
 from native.List use drop, length

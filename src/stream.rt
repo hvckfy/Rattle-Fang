@@ -7,9 +7,15 @@ mod frame;
 #[cfg(test)]
 mod frame_tests;
 
-use frame::{Ending, Latch, Part};
+use frame::{Ending, Part};
 
 const CLOSED: RequestError = "stream write failed";
+
+/// Whether a stream may still offer bytes. Nothing opens it again. Its methods are checked in `frame`, and only
+/// they read or set the flag.
+struct Latch {
+    shut: bool,
+}
 
 /// A producer borrows this writer only during its synchronous call. All writes
 /// share the head's deadline. Any error permanently disables further writes.

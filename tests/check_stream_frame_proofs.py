@@ -4,6 +4,7 @@ Do not infer a semantics failure from a failed build alone. All edits are
 isolated in one temporary source snapshot of the exact checked-out commit.
 """
 import argparse
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -112,21 +113,22 @@ NAMED = (
 )
 
 # The same mistake in the code and in the specification, and in a loop invariant where one states the same number.
-# The contracts agree with it, so only the named lemma can reject it. Each one is a full build of its own.
+# The contracts agree with it, so only the named lemma can reject it, with the lemmas after it, which rest on the same
+# definition. Both theorem actions must refuse in exactly these. Each one is a full build of its own.
 SHARED_CASES = [
-    ("size_line_spells_the_size",
+    ("size_line_spells_the_size", ("size_line_has_no_leading_zero",),
         [("size_line", "digit(length / 0x10), digit(length)", "digit(length), digit(length / 0x10)")],
         [("hex_digit (size / 16) ∷ hex_digit size ∷ 13", "hex_digit size ∷ hex_digit (size / 16) ∷ 13")]),
-    ("size_line_has_no_leading_zero",
+    ("size_line_has_no_leading_zero", ("size_line_spells_the_size",),
         [("size_line", "length >= 0x10 { 5 }", "length > 0x10 { 5 }")],
         [("(cond (leb 16 size) 5 6)", "(cond (ltb 16 size) 5 6)")]),
-    ("event_size_is_the_length",
+    ("event_size_is_the_length", (),
         [("event_size", "if limit < 8 { return None; }\n    let mut left = limit - 8;",
             "if limit < 7 { return None; }\n    let mut left = limit - 7;")],
         [("cond (ltb limit 8) None (spent limit (spend (limit - 8) false text))",
             "cond (ltb limit 7) None (spent limit (spend (limit - 7) false text))"),
          (INVARIANTS, "spend (now.limit - 8) false now.text.now", "spend (now.limit - 7) false now.text.now")]),
-    ("lines_step",
+    ("lines_step", ("after_return",),
         [("event_size", r"if second == b'\n' { rest = more; }", ""),
          ("piece", r"if second == b'\n' { return (line, Part::Break, more); }", "")],
         [("lines returned (byte ∷ rest) =\n    cond (eqb byte 13) (10 ∷ label ++ lines true rest)\n"
@@ -138,33 +140,33 @@ SHARED_CASES = [
           "flow returned (byte ∷ rest) =\n    cond (eqb byte 13) (10 ∷ label ++ flow true rest)\n"
           "        (cond (eqb byte 10) (10 ∷ label ++ flow false rest)"),
          ("(cond (eqb byte 10) (cond returned 0 7) 1)", "(cond (eqb byte 10) 7 1)")]),
-    ("shut_refuses",
+    ("shut_refuses", (),
         [("took", "if self.shut { return None; }", "")],
         [("cond (latch.shut || eqb count 0 || ltb offered count)", "cond (eqb count 0 || ltb offered count)")]),
-    ("went_on_within",
+    ("went_on_within", ("taken_and_unsent",),
         [("took", " || count > offered", "")],
         [("cond (latch.shut || eqb count 0 || ltb offered count)", "cond (latch.shut || eqb count 0)")]),
-    ("taken_and_unsent",
+    ("taken_and_unsent", (),
         [("unsent", "bytes.split_at(count).1", "bytes.split_at(count).0")],
         [("from native.List use drop, length\n", "from native.List use drop, length, take\n"),
          ("cond (ltb (length bytes) count) [] (drop count bytes)", "cond (ltb (length bytes) count) [] (take count bytes)")]),
     # No code here: a bound on the pieces that is one larger everywhere still decreases with every piece, so the
     # contract of `piece` holds, but the steps that the lemma allows the loop are then one too few.
-    ("loop_offers_the_event",
+    ("loop_offers_the_event", ("loop_ends_for_the_event",),
         [],
         [("weight Part.Label rest = 3 * length rest + 5", "weight Part.Label rest = 3 * length rest + 6"),
          ("weight Part.Text rest = 3 * length rest + 4", "weight Part.Text rest = 3 * length rest + 5"),
          ("weight Part.Break rest = 3 * length rest + 6", "weight Part.Break rest = 3 * length rest + 7")]),
-    ("loop_ends_for_the_event",
+    ("loop_ends_for_the_event", ("loop_offers_the_event",),
         [],
         [("weight Part.Label rest = 3 * length rest + 5", "weight Part.Label rest = 3 * length rest + 6"),
          ("weight Part.Text rest = 3 * length rest + 4", "weight Part.Text rest = 3 * length rest + 5"),
          ("weight Part.Break rest = 3 * length rest + 6", "weight Part.Break rest = 3 * length rest + 7")]),
-    ("head_gets_no_body",
+    ("head_gets_no_body", (),
         [("ending", "if is_head { return Ending::HeadOnly; }", "")],
         [("cond is_head Ending.HeadOnly (cond (produced && not latch.shut) Ending.Terminal Ending.Abandoned)",
             "cond (produced && not latch.shut) Ending.Terminal Ending.Abandoned")]),
-    ("shut_never_ends_the_body",
+    ("shut_never_ends_the_body", (),
         [("ending", "produced && !self.shut", "produced")],
         [("(cond (produced && not latch.shut) Ending.Terminal Ending.Abandoned)",
             "(cond produced Ending.Terminal Ending.Abandoned)")]),
@@ -173,42 +175,63 @@ SHARED_CASES = [
 EQUIVALENT = ("digit", "if low < 10", "if low <= 9")
 
 # A mistake in the writer's own code, which no contract covers: the helpers are right and the writer uses them wrongly.
-# It builds, the named wire test fails by a panic, and nothing outside the stream's own tests fails but the tests
-# that the entry names, which must fail as well. The advance after a short write is not here: a blocking socket
-# reports one only when its timeout or a signal ends the write, so no wire test sees it. It is `unsent` above.
+# It builds, every declared test runs, and exactly the listed ones fail, each by a panic: first the test that is about
+# this decision, then the others that see the same wrong bytes. `SERVER_EVENT` is the only one outside the stream's own
+# tests; it reads one event byte for byte. The advance after a short write is not here: a blocking socket reports one
+# only when its timeout or a signal ends the write, so no wire test sees it. It is `unsent` above.
 SIZES = "fang::stream_tests::raw_units_carry_their_exact_size_line_up_to_the_limit"
 EVENTS = "fang::stream_tests::each_event_is_one_chunk_of_data_fields_with_its_exact_size"
 FITS = "fang::stream_tests::an_event_fits_exactly_or_offers_nothing"
 LARGE = "fang::stream_tests::a_unit_larger_than_the_socket_buffers_arrives_whole_in_one_chunk"
 ENDS = "fang::stream_tests::a_producer_error_after_a_whole_unit_leaves_the_body_unended"
 HEAD = "fang::stream_tests::head_gets_the_head_of_a_stream_and_the_producer_does_not_run"
-WIRE_TESTS = (SIZES, EVENTS, FITS, LARGE, ENDS, HEAD)
-STREAM_TESTS = ("fang::stream_tests::", "fang::stream::")
-# A server test that reads one event from the socket, byte for byte.
+TERMINAL = "fang::stream_tests::terminal_streams_frame_only_complete_admitted_units"
+NEVER_RUN = "fang::stream_tests::unsupported_suppressed_and_replaced_producers_never_run"
 SERVER_EVENT = "fang::server::expanded_workers_keep_http_available_and_bound_stream_overload"
 RUNTIME = (
-    ("last chunk after a failed producer", ENDS, (),
+    ("last chunk after a failed producer", ENDS, (TERMINAL,),
         "        Ending::Abandoned => None,\n", '        Ending::Abandoned => writer.bytes(b"0\\r\\n\\r\\n").ok(),\n'),
-    ("producer runs for a HEAD request", HEAD, (),
+    ("producer runs for a HEAD request", HEAD, (NEVER_RUN,),
         "    let produced = if is_head { false } else {\n", "    let produced = if false { false } else {\n"),
-    ("size line of an event from the length of its text", EVENTS, (SERVER_EVENT,),
+    ("size line of an event from the length of its text", EVENTS, (FITS, LARGE, ENDS, SERVER_EVENT),
         "        self.prefix(size)?;\n", "        self.prefix(data.len())?;\n"),
-    ("line feed between two lines not offered", EVENTS, (),
+    ("line feed between two lines not offered", EVENTS, (FITS,),
         "            self.bytes(piece)?;\n", "            if !matches!(part, Part::Break) { self.bytes(piece)?; }\n"),
-    ("size line without the limit", SIZES, (),
+    ("size line without the limit", SIZES, (TERMINAL,),
         "frame::size_line(length, self.limit)", "frame::size_line(length, usize::MAX)"),
-    ("event that fits exactly refused", FITS, (),
+    ("event that fits exactly refused", FITS, (TERMINAL,),
         "frame::event_size(data, self.limit)", "frame::event_size(data, self.limit - 1)"),
 )
 
-FAILED_TEST = re.compile(r"^FAILED\s+(fang::\S+): (.*)$", re.MULTILINE)
+# The runner prints one line for each test, and at the end how many passed and failed.
+REPORT = re.compile(r"^=+ Test output for //:protocol_test:\n(.*?)^=+$", re.MULTILINE | re.DOTALL)
+RESULT = re.compile(r"^(ok|FAILED)\s+(fang::\S+?)(?:: (.*))?$", re.MULTILINE)
 SUMMARY = re.compile(r"^(\d+) passed, (\d+) failed$", re.MULTILINE)
 BUILD_ERROR = re.compile(r"^(?:error(?:\[\w+\])?: |ERROR: ).*", re.MULTILINE)
 
 ERROR = re.compile(r"^error: (.*)\n[ ]+--> (\S+?):(\d+):\d+$", re.MULTILINE)
 ACTION = re.compile(
-    r"Checking the theorem of (//:fang(?:\.tests)?) failed: .*"
-    r"error executing RattleTheorem command \(from _library rule target \1\)")
+    r"ERROR: \S+/BUILD\.bazel:\d+:\d+: Checking the theorem of (//:fang(?:\.tests)?) failed: \(Exit 1\): rattle failed: "
+    r"error executing RattleTheorem command \(from _library rule target \1\) .*")
+OWNERS = ("//:fang", "//:fang.tests")
+END = "ERROR: Build did NOT complete successfully"
+FOOTER = re.compile(r"found (\d+) errors?")
+# What the compiler prints at the start of a line between the failure of its action and its count of errors: the
+# diagnostics, the source lines that they quote and Bazel's hint. Bazel's progress can come in between.
+QUOTED = re.compile(r"error: .*|\d+ \|.*|Use --sandbox_debug .*|\[[\d,]+ / [\d,]+\] .*")
+# What no run prints whose mistake was refused by a proof.
+BROKEN = re.compile(r"(?i)^(?:fatal|error|failed|found|panic|thread '|internal|killed|segmentation|traceback|server "
+                    r"terminated)|panicked at|stack overflow|out of memory|signal \d+", re.MULTILINE)
+# How the checker says that a contract, or a step of a lemma, isn't proved. A lemma that doesn't parse, or that names
+# something unknown, fails with another message, and that would show nothing about the mistake.
+UNPROVED = re.compile(
+    r"change the statement, or bring in a hypothesis that rules out the values shown — `.*`: the goal does not follow\."
+    r"|list a lemma about the terms that it did not look into(?:, or the instance that you need, `.*`)? — `.*` found no proof\."
+    r"|list a lemma about the terms that it did not look into, or the instance that you need, `.*`; to give `.*` a list "
+    r"here, put the call in parentheses, `.*`"
+    r"|(?:as printed|computed as far as they go), the two types differ only where one has `.*` \(expected\)(?:, right after "
+    r"`.*`,)? and the other has `.*` \(found\)"
+    r"|expected type `.*`, but this has type `.*`")
 
 
 def bazel(directory, command, *arguments):
@@ -241,36 +264,59 @@ def run_tests(directory):
     return completed
 
 
-def test_counts(run, name):
-    """How many tests passed and failed, once the build succeeded and the runner reached its end."""
+def declared_tests(work):
+    """The full name of every test that the sources declare, whatever a runner says."""
+    found = []
+    for path in sorted((work / "src").rglob("*.rt")):
+        place = path.relative_to(work / "src").with_suffix("").parts
+        module, inner, waiting = ["fang", *(() if place == ("lib",) else place)], [], False
+        for line in path.read_text(encoding="utf-8").splitlines():
+            opened = re.match(r"(?:pub(?:\(\w+\))? )?mod (\w+) \{$", line)
+            function = re.match(r"\s*(?:pub(?:\(\w+\))? )?fn (\w+)", line)
+            if opened:
+                inner = [opened[1]]
+            elif line == "}":
+                inner = []
+            elif line.strip() == "#[test]":
+                waiting = True
+            elif waiting and function:
+                found.append("::".join([*module, *inner, function[1]]))
+                waiting = False
+    if not found or len(set(found)) != len(found):
+        raise AssertionError("the sources declare no tests, or two of one name")
+    return frozenset(found)
+
+
+def failing_tests(run, name, inventory):
+    """What failed, each with its reason, in a run that reached its end and ran exactly the tests of the inventory."""
+    reports = REPORT.findall(run.stdout)
+    results = RESULT.findall(reports[0]) if len(reports) == 1 else []
     counts = SUMMARY.findall(run.stdout)
-    if len(counts) != 1:
+    if len(reports) != 1 or len(counts) != 1 or len(RESULT.findall(run.stdout)) != len(results):
         problem = BUILD_ERROR.search(run.stdout)
-        raise AssertionError(f"no complete test run for {name}: {problem.group() if problem else 'no summary'}")
-    return tuple(map(int, counts[0]))
+        raise AssertionError(f"no single complete test run for {name}: {problem.group() if problem else 'no summary'}")
+    names = [test for _, test, _ in results]
+    if len(set(names)) != len(names) or set(names) != inventory:
+        raise AssertionError(f"{name} did not run each declared test once: missing {sorted(inventory - set(names))}, "
+                             f"unknown {sorted(set(names) - inventory)}, {len(names) - len(set(names))} repeated")
+    failing = {test: reason for status, test, reason in results if status == "FAILED"}
+    if counts != [(str(len(names) - len(failing)), str(len(failing)))] or run.returncode != (3 if failing else 0):
+        raise AssertionError(f"{name}: exit code {run.returncode} and the summary {counts} do not fit its results")
+    return failing
 
 
-def require_failed_test(run, name, test, others=()):
-    """The mistake builds, every test runs, `test` and each of `others` fail by a panic, and no further test
-    outside the stream's own fails."""
-    passed, failed = test_counts(run, name)
-    found = dict(FAILED_TEST.findall(run.stdout))
-    if (run.returncode != 3 or not passed or failed != len(found)
-            or not all(found.get(expected, "").startswith("panicked") for expected in (test, *others))
-            or not all(other.startswith(STREAM_TESTS) or other in others for other in found)):
-        raise AssertionError(f"{name} must fail {test}: exit code {run.returncode}, {failed} failed, {sorted(found)}")
-    return sorted(found)
+def require_failed_tests(run, name, expected, inventory):
+    """The mistake builds, every test runs, and exactly the expected ones fail, each by a panic."""
+    failing = failing_tests(run, name, inventory)
+    if set(failing) != set(expected) or not all(reason.startswith("panicked") for reason in failing.values()):
+        raise AssertionError(f"{name} must fail {sorted(expected)} by a panic, and failed {failing}")
 
 
-def require_passed_tests(run, name):
-    """Every test passes, and each wire test that a planted mistake is judged by is among them."""
-    passed, failed = test_counts(run, name)
-    missing = [test for test in WIRE_TESTS
-               if len(re.findall(rf"^ok\s+{re.escape(test)}$", run.stdout, re.MULTILINE)) != 1]
-    if run.returncode != 0 or failed or missing or FAILED_TEST.search(run.stdout):
-        raise AssertionError(f"{name} must pass every test: exit code {run.returncode}, {failed} failed, "
-                             f"not seen to pass: {missing}")
-    return passed
+def require_passed_tests(run, name, inventory):
+    """Every declared test runs and passes."""
+    failing = failing_tests(run, name, inventory)
+    if failing:
+        raise AssertionError(f"{name} must pass every test, and failed {failing}")
 
 
 def replace_one(source, old, new, where):
@@ -310,40 +356,65 @@ def enclosing(text, line):
     return heads[-1] if heads else None
 
 
-def require_rejection(run, name, accepted):
-    """Both theorem actions reject, and every diagnostic is one that `accepted` takes.
+def refusals(run, name):
+    """The diagnostics of each theorem action in a build that proofs refused: {owner: [(message, path, line)]}.
 
-    `accepted` gets the message, path and line of a diagnostic and says
-    whether it is the targeted rejection. The diagnostics of each action are
-    returned under its owner.
+    The output is read whole. Each of the two actions fails once, with exit
+    code 1. Its diagnostics follow, no two alike, and then its count of them,
+    which must be right. The build fails once, at the end. Any other error, a
+    crash, or a diagnostic outside an action's own output refuses the run.
     """
-    errors = ERROR.findall(run.stdout)
-    if (run.returncode != 1 or not errors or len(errors) != len(re.findall(r"^error: ", run.stdout, re.MULTILINE))
-            or not all(accepted(message, path, int(line)) for message, path, line in errors)):
-        raise AssertionError(f"no targeted proof rejection for {name}")
+    def wrong(what):
+        return AssertionError(f"no targeted proof rejection for {name}: {what}")
 
-    # Attribute a matching diagnostic to each actual theorem action. An
-    # unrelated Bazel error, a compiler crash or a failure confined to the
-    # generated test crate cannot stand in for the shared library rejection.
-    action_errors = list(re.finditer(r"^ERROR: .*", run.stdout, re.MULTILINE))
-    owners = {}
-    for index, error in enumerate(action_errors):
-        if error.group() == "ERROR: Build did NOT complete successfully":
+    lines, found, owner, start = run.stdout.splitlines(), {}, None, 0
+    if run.returncode != 1:
+        raise wrong(f"exit code {run.returncode}")
+    for number, line in enumerate(lines):
+        failed = ACTION.fullmatch(line)
+        if owner is None:
+            if failed and failed[1] not in found:
+                owner, start = failed[1], number
+            elif line == END:
+                if sorted(found) != sorted(OWNERS) or BROKEN.search("\n".join(lines[number + 1:])):
+                    raise wrong(f"both production and test theorem must reject it, and nothing after them: {sorted(found)}")
+                return found
+            elif BROKEN.search(line):
+                raise wrong(f"unattributed or repeated: {line}")
             continue
-        owner = ACTION.search(error.group())
-        end = action_errors[index + 1].start() if index + 1 < len(action_errors) else len(run.stdout)
-        found = ERROR.findall(run.stdout[error.end():end])
-        if not owner or not found or not all(accepted(message, path, int(line)) for message, path, line in found):
-            raise AssertionError(f"unattributed theorem/action rejection for {name}")
-        owners.setdefault(owner.group(1), []).extend(found)
-    if set(owners) != {"//:fang", "//:fang.tests"}:
-        raise AssertionError(f"both production and test theorem must reject {name}: {sorted(owners)}")
-    return owners
+        counted = FOOTER.fullmatch(line)
+        if counted:
+            output = "\n".join(lines[start + 1:number])
+            errors = [(message, path, int(at)) for message, path, at in ERROR.findall(output)]
+            if (not errors or len(errors) != int(counted[1]) or len(set(errors)) != len(errors)
+                    or len(errors) != len(re.findall(r"^error: ", output, re.MULTILINE))):
+                raise wrong(f"{owner} reports {line}, with {len(errors)} at a place in a source")
+            found[owner], owner = errors, None
+        elif line[:1].strip() and not QUOTED.fullmatch(line) or "panicked at" in line:
+            raise wrong(f"unexpected output of {owner}: {line}")
+    raise wrong("the output has no end")
+
+
+def require_contract(run, name, function, text):
+    """Both theorem actions reject the changed function at its contract, and nothing else in either."""
+    expected = [(f"`{goal(function)}` has goals that its tactic doesn't prove", FRAME, declared_at(function, text))]
+    for owner, errors in refusals(run, name).items():
+        if errors != expected:
+            raise AssertionError(f"{name}: {owner} must reject {expected}, and rejects {errors}")
 
 
 def goal(function):
     """The checker's name for the contract of a function. Some are methods of `Latch`."""
     return f"stream-frame-impl-Latch-{function}" if function in METHODS else f"stream-frame-{function}"
+
+
+def declared_at(function, text):
+    """The line on which the checked module declares a function."""
+    found = [number for number, line in enumerate(text.splitlines(), 1)
+             if re.match(rf" *(?:pub(?:\(\w+\))? )?fn {function}\b", line)]
+    if len(found) != 1:
+        raise AssertionError(f"expected one function {function} in {FRAME}")
+    return found[0]
 
 
 def contract_of(function, answers):
@@ -366,19 +437,13 @@ def refused(run, contracts):
             and all(any(accepted(*error) for error in errors) for accepted in contracts))
 
 
-def in_theorems(found, path, line):
-    return path in THEOREMS
-
-
-def require_lemma(run, lemma, proofs):
-    """Only lemmas of the proof files reject, and `lemma` is one of them in each theorem action."""
-    rejecting = set()
-    for owner, errors in require_rejection(run, lemma, in_theorems).items():
-        lemmas = {str(enclosing(proofs[path], int(line))) for _, path, line in errors}
-        if lemma not in lemmas:
-            raise AssertionError(f"{lemma} did not reject in {owner}: {sorted(lemmas)}")
-        rejecting |= lemmas
-    return ", ".join(sorted(rejecting))
+def require_lemmas(run, lemmas, proofs):
+    """In both theorem actions these lemmas of the proof files reject, no other, and each because it isn't proved."""
+    for owner, errors in refusals(run, lemmas[0]).items():
+        other = [message for message, path, _ in errors if path not in THEOREMS or not UNPROVED.fullmatch(message)]
+        rejecting = {str(enclosing(proofs[path], line)) for _, path, line in errors if path in THEOREMS}
+        if other or rejecting != set(lemmas):
+            raise AssertionError(f"{owner} must reject {sorted(lemmas)}, and rejects {sorted(rejecting)}, {other}")
 
 
 def main(part=None):
@@ -400,6 +465,13 @@ def main(part=None):
         originals = {name: read(name) for name in (FRAME, SPEC, INVARIANTS, WRITER)}
         proofs = {name: read(name) for name in THEOREMS}
         answers = read(ANSWERS)
+        inventory = declared_tests(work)
+        unknown = {test for _, test, others, _, _ in RUNTIME for test in (test, *others)} - inventory
+        if unknown:
+            raise AssertionError(f"a mistake of the writer is judged by tests that do not exist: {sorted(unknown)}")
+        listed = "".join(f"{test}\n" for test in sorted(inventory))
+        print(f"the sources declare {len(inventory)} tests; SHA-256 of their sorted names, one on a line: "
+              f"{hashlib.sha256(listed.encode('utf-8')).hexdigest()}", flush=True)
 
         def restore():
             for name, text in originals.items():
@@ -424,8 +496,8 @@ def main(part=None):
             change(work, *EQUIVALENT)
             if build(work).returncode != 0:
                 raise AssertionError("equivalent helper did not prove")
-            passed = require_passed_tests(run_tests(work), "equivalent helper")
-            print(f"equivalent helper accepted, and passes all {passed} tests", flush=True)
+            require_passed_tests(run_tests(work), "equivalent helper", inventory)
+            print(f"equivalent helper accepted, and passes all {len(inventory)} tests", flush=True)
             restore()
 
             # Only the second contract of `piece` refuses a step that stays in place: without it the same step proves.
@@ -441,38 +513,44 @@ def main(part=None):
             for description, (function, old, new) in NAMED:
                 print(f"full build: {description}", flush=True)
                 change(work, function, old, new)
-                require_rejection(build(work, negative=True), description, contract_of(function, answers))
+                changed = read(FRAME)
+                require_contract(build(work, negative=True), description, function, changed)
                 print(f"both production and test theorem reject {function} at its contract: {description}",
                       flush=True)
                 restore()
 
-            for lemma, code, specified in SHARED_CASES:
+            for lemma, others, code, specified in SHARED_CASES:
                 print(f"full build: {lemma}, with the specification changed alike", flush=True)
                 for case in code:
                     change(work, *case)
                 for *where, old, new in specified:
                     name = where[0] if where else SPEC
                     (work / name).write_bytes(replace_one(read(name), old, new, name).encode("utf-8"))
-                rejecting = require_lemma(build(work, negative=True), lemma, proofs)
-                print(f"the contracts accept it; both production and test theorem reject it in {rejecting}",
-                      flush=True)
+                require_lemmas(build(work, negative=True), (lemma, *others), proofs)
+                print("the contracts accept it; both production and test theorem reject it in exactly "
+                      + ", ".join((lemma, *others)), flush=True)
                 restore()
 
             if build(work).returncode != 0:
                 raise AssertionError("restored original helpers did not prove")
-            print(f"restored original helpers accepted; rejected {len(CASES)} defects in the quick trial, and "
-                  f"{len(NAMED)} named and {len(SHARED_CASES)} shared defects in the full build", flush=True)
+            require_passed_tests(run_tests(work), "restored original helpers", inventory)
+            print(f"restored original helpers accepted, and pass all {len(inventory)} tests; rejected {len(CASES)} "
+                  f"defects in the quick trial, and {len(NAMED)} named and {len(SHARED_CASES)} shared defects in the "
+                  "full build", flush=True)
 
         def check_writer():
+            require_passed_tests(run_tests(work), "original writer", inventory)
+            print(f"original writer passes all {len(inventory)} tests", flush=True)
+
             for name, test, others, old, new in RUNTIME:
                 print(f"tests: {name}", flush=True)
                 (work / WRITER).write_bytes(replace_one(originals[WRITER], old, new, WRITER).encode("utf-8"))
-                failing = require_failed_test(run_tests(work), name, test, others)
-                print(f"it builds, and the wire tests catch it: {name}: {', '.join(failing)}", flush=True)
+                require_failed_tests(run_tests(work), name, (test, *others), inventory)
+                print(f"it builds, and exactly these tests catch it: {name}: {', '.join((test, *others))}", flush=True)
                 restore()
 
-            passed = require_passed_tests(run_tests(work), "restored original writer")
-            print(f"restored original writer passes all {passed} tests; rejected {len(RUNTIME)} defects of the writer "
+            require_passed_tests(run_tests(work), "restored original writer", inventory)
+            print(f"restored original writer passes all {len(inventory)} tests; rejected {len(RUNTIME)} defects of the writer "
                   "by wire test", flush=True)
 
         try:

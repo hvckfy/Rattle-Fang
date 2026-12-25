@@ -2,7 +2,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.fang.specs.StreamFrame use Shrinks, advance, coming, cost, digits, ending, event, event_size, flow, hex_digit,
     is_done, label, latched, leading, lines, plain, spend, unsent, weight
-from Rattle.fang.types use stream-frame-Ending as Ending, stream-frame-Latch as Latch, stream-frame-Part as Part
+from Rattle.fang.types use stream-frame-Ending as Ending, stream-Latch as Latch, stream-frame-Part as Part
 from RattleGenerated.Prelude use None, Option, Some
 from native.Bool use eqb, leb, ltb
 from native.List use drop, length, take, take-append-drop
