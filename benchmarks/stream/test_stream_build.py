@@ -517,6 +517,10 @@ class Evidence(unittest.TestCase):
                          "chmod -R u+w {bin}/external/rattle+/bazel/checked_linux_logic\nexec {bin}/external/rattle+/rattle \"$@\"")
         self.assertEqual([step["logic"] for step in PRODUCERS], [[0, 0], [0, 16], [16, 37], [37, 41], [41, 42], [0, 41], [0, 42]])
         self.assertEqual([len(step["arguments"]) for step in PRODUCERS], [3, 3, 3, 3, 3, 95, 97])
+        script, folder = "external/rattle+/bazel/hash_library.sh", "bin/external/rattle+/bazel/"
+        self.assertEqual([step["reads"] for step in PRODUCERS], [
+            ["external/bazel_tools/tools/genrule/genrule-setup.sh", "external/rattle+/build/rattle"], [script], [script, folder + "compiler_logic.hashes"], [script, folder + "stated_logic.hashes"],
+            [script, folder + "logic.hashes"], ["bin/external/rattle+/rattle", folder + "logic.hashes"], ["bin/external/rattle+/rattle", folder + "linux_logic.hashes", folder + "checked_logic"]])
         self.assertEqual({step["owner"]: step["environment"] for step in PRODUCERS if step["environment"] != build.ENVIRONMENT}, {
             "@@rattle+//:bootstrapped": [dict(name="PATH", value="/bin:/usr/bin:/usr/local/bin")], **{f"@@rattle+//bazel:{name}": [] for name in ("compiler_logic", "stated_logic", "logic", "linux_logic")}})
         self.assertEqual(REAL_SCRIPTS, {"external/bazel_tools/tools/genrule/genrule-setup.sh": "2138ccc4608e0a41291680587baced12bb80379b6924c3c4c2d9ef272f99139f",
@@ -611,7 +615,8 @@ def producer_damage(number):
             (row(lambda found: found["inputs"][path].update(sha256="x")), "with other inputs"), (row(lambda found: found["inputs"][path].update(id=None)), "the one made before|with another"),
             (row(lambda found: found["inputs"][path].update(maker="@@evil//:evil Genrule")), "the one made before|with another"), (row(lambda found: found["inputs"][path].update(files=9)), "the one made before|with another"),
             (row(lambda found: found["output"].update(path="bin/x")), "does not name what"), (row(lambda found: found["output"].update(bytes=0)), "does not name what"),
-            (row(lambda found: found["output"].update(id=None)), "does not name what"), *((row(lambda found, files=files: found["output"].update(files=files)), "does not name what") for files in (0, None, "x")), (row(lambda found: found["output"].update(sha256="5" * 64)), "the one made before|was built with another"))
+            (row(lambda found: found["output"].update(id=None)), "does not name what"), (row(lambda found: found["output"].update(sha256="x")), "does not name what"), (row(lambda found: found.update(runner=7)), "does not say how"),
+                (lambda record: record["producers"].__setitem__(number, list(record["producers"][number])), "in its place"), *((row(lambda found, files=files: found["output"].update(files=files)), "does not name what") for files in (0, None, "x")), (row(lambda found: found["output"].update(sha256="5" * 64)), "the one made before|was built with another"))
 
 
 class Records(unittest.TestCase):

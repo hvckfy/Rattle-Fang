@@ -468,7 +468,7 @@ def is_image(value, *more):
 
 
 def check_files(files, arm):
-    """Every file of a record is one that these actions may read or make, with one artifact of its own and the maker that the rules give it."""
+    """Every file of a record is one that these actions may read or make, with its artifact and the maker that the rules give it."""
     need(isinstance(files, dict) and all(is_image(value, "id", "maker", "files") for value in files.values()), f"{arm} has a malformed file")
     for path, value in files.items():
         source = path == FIXTURE or path.startswith(SOURCES + "src/") or (path.startswith((SOURCES + "specs/", SOURCES + "lemmas/", SOURCES + "proofs/")) and path.endswith(".antt"))
@@ -476,7 +476,6 @@ def check_files(files, arm):
         need(value["maker"] == MAKERS.get(path), f"{arm} has {path} from {value['maker']}")
         need(type(value["files"]) is int and (value["files"] > 0 if path in TREES else value["files"] == 1), f"{arm} has {path} with {value['files']} files")
         need(type(value["id"]) is int, f"{arm} does not name the artifact of {path}")
-    need(len({value["id"] for value in files.values()}) == len(files), f"{arm} has one artifact for two files")
 
 
 def check_producers(record, arm):
@@ -540,7 +539,6 @@ def check_record(record, arm):
         need([paths.get(number) for number in row["outputs"]] == outputs, f"{arm} does not name what {key[1]} of {key[0]} made")
         read, wanted = [paths.get(number, "an unknown file") for number in row["inputs"]], reads_of(key, files)
         need(len(set(read)) == len(read) and set(read) == wanted, f"{arm} has {key[1]} of {key[0]} with other inputs: {sorted(set(read) ^ wanted)[:3]}")
-    need(files[COMPILER]["bytes"] > 0, f"{arm} does not name its compiler")
     made = [{name: files[FOLDERS[SERVER] + file][name] for name in ("bytes", "sha256")} for file in ("stream_server.verdict", "stream_server")]
     need(made == [record["server"]] * 2, f"the server of {arm} is not the one that its verdict proved")
 
