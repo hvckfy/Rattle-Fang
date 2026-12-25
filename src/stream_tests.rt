@@ -190,7 +190,7 @@ fn streamed(method: &str, limit: usize, produce: fn(&mut StreamWriter) -> Result
         Route::with_context(b"HEAD", b"/", handler, &[]).unwrap()];
     let mut config = ServerConfig::default();
     config.response_body_limit = limit;
-    // The reader runs beside the writer, so a body that does not fit the socket's buffers arrives too.
+    // The reader runs beside the writer, so that a large body can't leave both waiting.
     let reader = thread::spawn(move || {
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
@@ -253,7 +253,7 @@ fn each_event_is_one_chunk_of_data_fields_with_its_exact_size() {
         expected.extend_from_slice(b"\r\n");
     }
     expected.extend_from_slice(END);
-    assert_eq!(String::from_utf8_lossy(after_head(&wire)), String::from_utf8_lossy(&expected));
+    assert_eq!(after_head(&wire), expected.as_slice());
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn head_gets_the_head_of_a_stream_and_the_producer_does_not_run() {
 }
 
 #[test]
-fn a_unit_larger_than_the_socket_buffers_arrives_whole_in_one_chunk() {
+fn a_four_mebibyte_unit_arrives_whole_in_one_chunk() {
     fn unit() -> Vec<u8> { (0..4usize << 20).map(|index| (index % 251) as u8).collect() }
     let wire = streamed("GET", 4 << 20, |writer| { writer.write(&unit())?; writer.send_data("after") });
     let body = after_head(&wire);

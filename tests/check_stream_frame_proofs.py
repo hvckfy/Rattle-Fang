@@ -177,12 +177,12 @@ EQUIVALENT = ("digit", "if low < 10", "if low <= 9")
 # A mistake in the writer's own code, which no contract covers: the helpers are right and the writer uses them wrongly.
 # It builds, every declared test runs, and exactly the listed ones fail, each by a panic: first the test that is about
 # this decision, then the others that see the same wrong bytes. `SERVER_EVENT` is the only one outside the stream's own
-# tests; it reads one event byte for byte. The advance after a short write is not here: a blocking socket reports one
-# only when its timeout or a signal ends the write, so no wire test sees it. It is `unsent` above.
+# tests; it reads one event byte for byte. The advance after a short write is not here: short successful counts were
+# not deterministically exercised through a real socket. It is `unsent` above.
 SIZES = "fang::stream_tests::raw_units_carry_their_exact_size_line_up_to_the_limit"
 EVENTS = "fang::stream_tests::each_event_is_one_chunk_of_data_fields_with_its_exact_size"
 FITS = "fang::stream_tests::an_event_fits_exactly_or_offers_nothing"
-LARGE = "fang::stream_tests::a_unit_larger_than_the_socket_buffers_arrives_whole_in_one_chunk"
+LARGE = "fang::stream_tests::a_four_mebibyte_unit_arrives_whole_in_one_chunk"
 ENDS = "fang::stream_tests::a_producer_error_after_a_whole_unit_leaves_the_body_unended"
 HEAD = "fang::stream_tests::head_gets_the_head_of_a_stream_and_the_producer_does_not_run"
 TERMINAL = "fang::stream_tests::terminal_streams_frame_only_complete_admitted_units"
