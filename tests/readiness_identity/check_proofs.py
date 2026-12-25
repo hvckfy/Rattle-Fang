@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -67,6 +68,8 @@ def test(directory):
         stderr=subprocess.STDOUT, text=True, timeout=1200,
     )
     print(completed.stdout, flush=True)
+    if completed.returncode == 0:
+        require_published_bytes(directory)
     return completed
 
 
@@ -2750,6 +2753,33 @@ def check_graph_data(graph):
     # records bind a checked maker by ID and digest above.
     producer_bindings["fang.theorem"]["logical_hash_stages"] = hash_stages
 
+    # Pinned rules.bzl _binary_impl publishes the successful verdict
+    # through _publish: exactly one source, a distinct executable and the
+    # same configured target. Reject a copied unproved/other executable or
+    # a matching path spelling detached from the actual verdict artifact.
+    verdict_action, verdict_id, verdict_path = selected["protocol_test_harness.verdict"]
+    published_path = str(directory / "protocol_test_harness")
+    published_ids = path_ids.get(published_path, [])
+    competing_publications = {identifier for identifier in produced_by
+                              if Path(artifact_path(identifier)).name == "protocol_test_harness"}
+    if (len(published_ids) != 1 or competing_publications != {published_ids[0]}):
+        raise AssertionError("missing or competing exact native publication")
+    published_id = published_ids[0]
+    publisher = exact_maker(published_id, "//:protocol_test_harness", "RattlePublish")
+    if (int(publisher["targetId"]) != int(verdict_action["targetId"])
+            or {int(i) for i in publisher["outputIds"]} != {published_id}
+            or published_id == verdict_id):
+        raise AssertionError("wrong exact native publication output or configured owner")
+    if input_ids(publisher) != {verdict_id}:
+        raise AssertionError("native publication source is not exact proved verdict")
+    publish_argv = expand_args(publisher)
+    if publish_argv != ["/bin/bash", "-c", 'cp "$1" "$2"', "", verdict_path, published_path]:
+        raise AssertionError("wrong exact native publication command")
+    publication = {"owner": "//:protocol_test_harness", "mnemonic": "RattlePublish",
+                   "target_id": int(publisher["targetId"]), "output": published_path,
+                   "output_id": published_id, "verdict_input": verdict_path, "verdict_input_id": verdict_id,
+                   "arguments_sha256": hashlib.sha256(json.dumps(publish_argv, separators=(",", ":")).encode()).hexdigest()}
+
     records = []
     for name, argv in commands.items():
         owner, mnemonic, step, crate, tests = CLAIMS[name]
@@ -2767,11 +2797,88 @@ def check_graph_data(graph):
         if name in ("fang.tests.theorem", "fang.tests.linked-theorem"):
             record["consumes_own_test_contracts"] = name == "fang.tests.linked-theorem"
         if step == "verdict":
-            record.update(explicit_no_fallback=True, explicit_axioms=[], declared_axiom_ledger=False)
+            record.update(explicit_no_fallback=True, explicit_axioms=[], declared_axiom_ledger=False,
+                          exact_native_publication=publication)
         records.append(record)
         print(json.dumps(record, sort_keys=True), flush=True)
     print("Native protocol verdict: explicit no fallback, no --axiom and no declared axiom ledger", flush=True)
     return records
+
+
+def require_published_bytes(directory, verdict_record=None):
+    """Compare actual bytes, not just graph names or matching digests.
+
+    The native test and its equivalent/restored builds publish the plain
+    harness under bazel-bin. Bazel may symlink the parent directory, not
+    the executable outputs themselves. The original graph additionally
+    binds both exact configured artifact paths to the same actual files.
+    """
+    aliases = [directory / "bazel-bin" / "protocol_test_harness.verdict",
+               directory / "bazel-bin" / "protocol_test_harness"]
+    declared = None
+    if verdict_record is not None:
+        publication = verdict_record["exact_native_publication"]
+        verdict_path, published_path = map(Path, (verdict_record["output"], publication["output"]))
+        parent = verdict_path.parent
+        if (len(parent.parts) != 3 or parent.parts[0] != "bazel-out" or parent.parts[2] != "bin"
+                or re.fullmatch(r"[A-Za-z0-9._+~-]+", parent.parts[1]) is None
+                or verdict_path.name != "protocol_test_harness.verdict"
+                or published_path != parent / "protocol_test_harness"
+                or publication["verdict_input"] != str(verdict_path)
+                or publication["verdict_input_id"] != verdict_record["output_id"]
+                or publication["output_id"] == verdict_record["output_id"]):
+            raise AssertionError("wrong exact on-disk native publication association")
+        declared = [directory / verdict_path, directory / published_path]
+        for alias, path in zip(aliases, declared):
+            if (not path.is_file() or path.is_symlink() or not alias.is_file() or alias.is_symlink()
+                    or not alias.samefile(path)):
+                raise AssertionError("native publication alias is not exact configured graph artifact")
+
+    # Open files without following a symlink at the final path. Compare
+    # in bounded chunks and keep only a common digest and byte count.
+    def open_regular(path):
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as error:
+            raise AssertionError("native publication output missing or invalid") from error
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(descriptor)
+            raise AssertionError("native publication output is not regular")
+        return os.fdopen(descriptor, "rb")
+
+    def witness(handle):
+        info = os.fstat(handle.fileno())
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode)
+
+    with open_regular(aliases[0]) as verdict, open_regular(aliases[1]) as published:
+        before = (witness(verdict), witness(published))
+        if declared is not None:
+            for path, state in zip(declared, before):
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != state[:2]:
+                    raise AssertionError("native publication alias changed after graph association")
+        if not (before[1][4] & 0o111):
+            raise AssertionError("native published output is not executable")
+        digest = hashlib.sha256()
+        size = 0
+        while True:
+            left, right = verdict.read(1024 * 1024), published.read(1024 * 1024)
+            if left != right:
+                raise AssertionError("native published bytes differ from proved verdict")
+            if not left:
+                break
+            digest.update(left)
+            size += len(left)
+        if size == 0:
+            raise AssertionError("empty native publication")
+        if (before != (witness(verdict), witness(published))
+                or size != before[0][2] or size != before[1][2]):
+            raise AssertionError("native publication changed during exact byte comparison")
+    result = {"byte_equal": True, "bytes": size, "sha256": digest.hexdigest()}
+    print("Native published executable byte-matches proved verdict: "
+          + json.dumps(result, sort_keys=True), flush=True)
+    return result
 
 
 def check_graph(path, report_path):
@@ -2779,6 +2886,8 @@ def check_graph(path, report_path):
     digest = hashlib.sha256(raw).hexdigest()
     print("Raw action graph SHA256: " + digest, flush=True)
     records = check_graph_data(json.loads(raw))
+    verdict, = (record for record in records if record["step"] == "verdict")
+    verdict["actual_native_publication_bytes"] = require_published_bytes(ROOT, verdict)
     # Retain only validated relative paths, IDs, selected flags, hashes and
     # the exact association. Never upload the raw graph, argv, action env,
     # param files, filesystem paths outside the checked relative roots or
@@ -2934,6 +3043,15 @@ def graph_fixture():
                 ["/bin/bash", "-c", shell, "", "logic", "--crate-name",
                  "checked_linux_logic" if linux else "checked_logic", "--output", checked,
                  "--threads", "12", "--logic-hashes", hashes] + logical_args)
+    # Keep the existing standard-support last-action fixture layout;
+    # publish is a second action of the same actual native harness target.
+    publish_path = directory + "protocol_test_harness"
+    verdict_path = directory + "protocol_test_harness.verdict"
+    dep_id = len(graph["depSetOfFiles"]) + 1
+    graph["depSetOfFiles"].append({"id": dep_id, "directArtifactIds": [artifact(verdict_path)]})
+    graph["actions"].append({"targetId": owner_ids["//:protocol_test_harness"], "mnemonic": "RattlePublish",
+                             "outputIds": [artifact(publish_path)], "inputDepSetIds": [dep_id],
+                             "arguments": ["/bin/bash", "-c", 'cp "$1" "$2"', "", verdict_path, publish_path]})
     for standard in sorted(STD_CONTRACTS):
         external_contract = directory + "external/rattle+/library/" + standard + "/" + standard + ".contracts"
         support("@@rattle+//library/" + standard + ":" + standard, "RattleContracts",
@@ -2952,6 +3070,12 @@ def check_graph_fixtures():
     records = check_graph_data(graph)
     if len(records) != len(CLAIMS):
         raise AssertionError("missing finite graph evidence")
+    verdict, = (record for record in records if record["step"] == "verdict")
+    publication = verdict["exact_native_publication"]
+    if (publication["verdict_input_id"] != verdict["output_id"]
+            or publication["output_id"] == verdict["output_id"]
+            or publication["output"] != verdict["output"].removesuffix(".verdict")):
+        raise AssertionError("missing finite exact publication association")
     # Both legitimate contracts producers name a unique own --output;
     # neither that argument nor its artifact is a consumed contracts input.
     for contract in CONTRACTS:
@@ -3430,6 +3554,58 @@ def check_graph_fixtures():
         refused(corrupt_external_root, "wrong exact named logic root selection " + crate + ".contracts", exact=True)
     print("Finite pinned logical chain fixtures cover exact four hash stages, checked logic and all selected consumers", flush=True)
 
+    # Exact same-target publication/source edge, not any copy command
+    # containing the right-looking executable name.
+    publish_path = directory + "protocol_test_harness"
+    verdict_path = publish_path + ".verdict"
+    source_path = directory + "fang.theorem"
+    missing = "missing or competing exact native publication"
+    wrong_maker = "wrong or detached exact artifact producer " + publish_path
+    wrong_output = "wrong exact native publication output or configured owner"
+    wrong_source = "native publication source is not exact proved verdict"
+    wrong_command = "wrong exact native publication command"
+    refused(lambda bad: bad["actions"].remove(maker_for(bad, publish_path)), missing, exact=True)
+    refused(lambda bad: maker_for(bad, publish_path)["outputIds"].clear(), missing, exact=True)
+    refused(lambda bad: duplicate_identity(bad, publish_path), missing, exact=True)
+    refused(lambda bad: wrong_maker_owner(bad, publish_path), wrong_maker, exact=True)
+    refused(lambda bad: maker_for(bad, publish_path).__setitem__("mnemonic", "FileWrite"), wrong_maker, exact=True)
+
+    def wrong_configured_owner(bad):
+        action = maker_for(bad, publish_path)
+        target_id = len(bad["targets"]) + 1
+        bad["targets"].append({"id": target_id, "label": "//:protocol_test_harness"})
+        action["targetId"] = target_id
+    refused(wrong_configured_owner, wrong_output, exact=True)
+
+    def extra_publish_output(bad, competing=False):
+        action = maker_for(bad, publish_path)
+        identifier = len(bad["artifacts"]) + 1
+        frag = len(bad["pathFragments"]) + 1
+        path = ("bazel-out/decoy/bin/protocol_test_harness" if competing else
+                directory + "unexpected-publication-output")
+        bad["pathFragments"].append({"id": frag, "label": path})
+        bad["artifacts"].append({"id": identifier, "pathFragmentId": frag})
+        action["outputIds"].append(identifier)
+    refused(extra_publish_output, wrong_output, exact=True)
+    refused(lambda bad: extra_publish_output(bad, competing=True), missing, exact=True)
+    refused(lambda bad: remove_maker_input(bad, publish_path, verdict_path), wrong_source, exact=True)
+    refused(lambda bad: add_maker_input(bad, publish_path, publish_path), wrong_source, exact=True)
+    refused(lambda bad: add_maker_input(bad, publish_path, source_path), wrong_source, exact=True)
+
+    def substitute_verdict(bad):
+        remove_maker_input(bad, publish_path, verdict_path)
+        add_maker_input(bad, publish_path, source_path)
+        maker_for(bad, publish_path)["arguments"][-2] = source_path
+    refused(substitute_verdict, wrong_source, exact=True)
+    for offset, replacement in ((0, "/bin/false"), (1, "-n"), (2, '# cp "$1" "$2"'),
+                                (2, 'cp "$1" "$2"; true'), (3, "not-empty"),
+                                (4, source_path), (5, directory + "substituted-output")):
+        refused(lambda bad, i=offset, v=replacement:
+                maker_for(bad, publish_path)["arguments"].__setitem__(i, v), wrong_command, exact=True)
+    refused(lambda bad: maker_for(bad, publish_path)["arguments"].append("ignored"), wrong_command, exact=True)
+    refused(lambda bad: maker_for(bad, publish_path)["arguments"].pop(3), wrong_command, exact=True)
+    print("Finite native publication graph controls reject substituted source, output, owner and shell invocation", flush=True)
+
     def detached_ledger(bad):
         identifier = len(bad["artifacts"]) + 1
         fragment = len(bad["pathFragments"]) + 1
@@ -3446,6 +3622,94 @@ def check_graph_fixtures():
     refused(lambda bad: bad["targets"][0].__setitem__("label", "//:wrong"))
     print("Finite graph fixtures reject missing/detached/repeated contracts producers, side inputs and flags, "
           "wrong selection, prohibited proof flags, and duplicate claims", flush=True)
+
+
+def publication_byte_controls():
+    # A finite checker fixture only; the original hosted graph check and
+    # every successful actual uncached native positive compare real outputs.
+    import copy
+
+    with tempfile.TemporaryDirectory(prefix="fang-publish-compare-fixture-") as raw:
+        directory = Path(raw)
+        output = directory / "bazel-out" / "k8-fastbuild" / "bin"
+        output.mkdir(parents=True)
+        alias = directory / "bazel-bin"
+        alias.symlink_to(output, target_is_directory=True)
+        verdict = output / "protocol_test_harness.verdict"
+        published = output / "protocol_test_harness"
+        body = b"\x7fELF synthetic exact comparison fixture"
+        verdict.write_bytes(body)
+        published.write_bytes(body)
+        published.chmod(0o700)
+        record = {"output": "bazel-out/k8-fastbuild/bin/protocol_test_harness.verdict",
+                  "output_id": 41,
+                  "exact_native_publication": {
+                      "output": "bazel-out/k8-fastbuild/bin/protocol_test_harness", "output_id": 42,
+                      "verdict_input": "bazel-out/k8-fastbuild/bin/protocol_test_harness.verdict",
+                      "verdict_input_id": 41}}
+        expected = {"byte_equal": True, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+        if require_published_bytes(directory, record) != expected or require_published_bytes(directory) != expected:
+            raise AssertionError("valid comparison fixture did not produce byte evidence")
+
+        def refused(reason, selected=record):
+            try:
+                require_published_bytes(directory, selected)
+            except AssertionError as rejected:
+                if str(rejected) != reason:
+                    raise AssertionError("publication comparison fixture rejected for the wrong reason") from rejected
+            else:
+                raise AssertionError("malformed publication comparison accepted")
+
+        for key, value in (("output", "bazel-out/decoy/bin/protocol_test_harness"),
+                           ("verdict_input", "bazel-out/k8-fastbuild/bin/decoy.verdict"),
+                           ("verdict_input_id", 99), ("output_id", 41)):
+            bad = copy.deepcopy(record)
+            bad["exact_native_publication"][key] = value
+            refused("wrong exact on-disk native publication association", bad)
+
+        published.write_bytes(body[:-1] + b"!")
+        refused("native published bytes differ from proved verdict")
+        refused("native published bytes differ from proved verdict", None)
+        published.write_bytes(body[:-1])
+        refused("native published bytes differ from proved verdict")
+        published.write_bytes(body)
+        published.chmod(0o600)
+        refused("native published output is not executable")
+        published.chmod(0o700)
+        verdict.write_bytes(b"")
+        published.write_bytes(b"")
+        refused("empty native publication")
+        verdict.write_bytes(body)
+        published.write_bytes(body)
+        published.unlink()
+        refused("native publication output missing or invalid", None)
+        refused("native publication alias is not exact configured graph artifact")
+        published.symlink_to(verdict)
+        refused("native publication output missing or invalid", None)
+        refused("native publication alias is not exact configured graph artifact")
+        published.unlink()
+        published.mkdir()
+        refused("native publication output is not regular", None)
+        published.rmdir()
+        published.write_bytes(body)
+        published.chmod(0o700)
+
+        # Both alias files exist and compare equal but are not the exact
+        # configured graph files. They cannot certify publication.
+        decoy = directory / "decoy"
+        decoy.mkdir()
+        (decoy / verdict.name).write_bytes(body)
+        (decoy / published.name).write_bytes(body)
+        (decoy / published.name).chmod(0o700)
+        alias.unlink()
+        alias.symlink_to(decoy, target_is_directory=True)
+        refused("native publication alias is not exact configured graph artifact")
+        alias.unlink()
+        alias.symlink_to(output, target_is_directory=True)
+        if require_published_bytes(directory, record) != expected:
+            raise AssertionError("restored publication comparison fixture did not pass")
+    print("Finite publication byte controls reject mismatch, missing, symlink, nonregular, empty, "
+          "nonexecuting and substituted graph artifacts", flush=True)
 
 
 def main():
@@ -3515,5 +3779,6 @@ if __name__ == "__main__":
     elif args.graph_fixtures:
         check_graph_fixtures()
         diagnostic_controls()
+        publication_byte_controls()
     else:
         main()

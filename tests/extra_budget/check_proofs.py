@@ -7,6 +7,7 @@ import io
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import tarfile
 import tempfile
@@ -68,6 +69,11 @@ def test(directory):
         stderr=subprocess.STDOUT, text=True, timeout=1200,
     )
     print(completed.stdout, flush=True)
+    if completed.returncode == 0:
+        # Use the same exact byte comparator as the initial proof graph
+        # and identity positives; -I does not import from the test directory.
+        comparator = runpy.run_path(str(ROOT / "tests/readiness_identity/check_proofs.py"))
+        comparator["require_published_bytes"](directory)
     return completed
 
 

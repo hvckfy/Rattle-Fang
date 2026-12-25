@@ -66,10 +66,11 @@ jobs:
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:fang
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --test_output=all //:protocol_test
+            --sandbox_default_allow_network=false --nocache_test_results --test_output=all //:protocol_test
           # Select the actual configured production and plain harness closure,
           # including the crate-with-tests and its distinct linked theorem.
-          # The checker ties each producer and consumer by artifact identity.
+          # The checker ties each producer and consumer by artifact identity,
+          # then compares the actual published harness bytes to its proved verdict.
           bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false --output=jsonproto \
             --include_commandline=true --include_artifacts=true --include_param_files=true \
