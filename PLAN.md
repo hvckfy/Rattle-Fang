@@ -235,6 +235,8 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 **[#463](https://github.com/hvckfy/Rattle-Fang/issues/463) — Explicit larger PostgreSQL capacity slice.** The original 1–32 constructors stay unchanged. The optional profile admits 1–128 lazily, using the same real slot transitions; the secure adapter exposes the same opt-in. The [capacity, proof and benchmark plan](packages/fang-postgres/README.md#explicit-larger-pool-profile) requires actual 100/128 authenticated held sessions and hostile/failure boundaries in hosted CI, with exact constructor mutation controls. No production database setting change or performance claim; remaining other-driver profiles, comparative workloads and measured FD/RSS/CPU are separate acceptance work.
 
+**[#509](https://github.com/hvckfy/Rattle-Fang/issues/509) — Scoped typed session operation slice.** An additive `SessionOperations` trait supports generic typed repositories over a caller-owned session or existing exclusive pool lease without exposing a mutable raw Session, callback or slot token. A strict lease command rejects reuse after any failed declared COMMIT and retains the charge until disposal. The exact production contract, external ownership/compiler controls and disposable native/secure PG17.6 evidence are required before acceptance. Existing capacity constructors, reset/return and dedicated SQLx migration ownership stay unchanged. No application deployment or full async/physical lifetime proof.
+
 #### First proof increment
 
 - [ ] **FANG-035: Verify bounded request size steps** — In progress; Content-Length byte step and complete digit fold CI-verified and merged
