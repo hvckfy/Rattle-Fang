@@ -552,6 +552,7 @@ class Host(unittest.TestCase):
         self.assertEqual([p.shown(self.root / path) for path in ("a/cgroup.type", "nowhere/cpu.max", "a/cpu.max/cpu.max", "a/cpu.weight")], ["unavailable"] * 3 + ["absent"])
         # Of a partition that isn't in force the kernel says why, and of a text of another form nothing is kept.
         for name, text, found in (("cpuset.cpus.partition", "root invalid (Cpu list in cpuset.cpus not exclusive)", "root invalid"), ("cpuset.cpus.partition", "isolated", "isolated"), ("cgroup.type", "domain threaded", "domain threaded"),
+                                  ("cpu.max", "/home/somebody", "unavailable"), ("cpu.max", "max 100000", "max 100000"), ("cpuset.cpus.effective", "/home/somebody", "unavailable"), ("cpuset.cpus.effective", "0-3,8", "0-3,8"),
                                   ("cgroup.type", "/home/somebody", "unavailable"), ("cgroup.controllers", "cpu /home", "unavailable"), ("cgroup.controllers", "cpuset cpu io", "cpuset cpu io")):
             (self.root / "a" / "b" / name).write_text(text + "\n")
             self.assertEqual(p.shown(self.root / "a" / "b" / name), found)
@@ -675,6 +676,9 @@ class Host(unittest.TestCase):
             self.assertEqual(p.tightest([inner | {"cpuset.cpus.partition": kind}, *above], here), dict(quota_cpus="max", cpus="0-1"))
             with self.assertRaisesRegex(p.h.Failure, "that the one above it does not"):
                 p.tightest([group("max 100000", "0-2", "cpuset cpu"), inner | {"cpuset.cpus.partition": kind}, *above], here)
+        # Also what no longer counts must be a list of CPUs, since it is in the record.
+        with self.assertRaisesRegex(p.h.Failure, "list of CPUs that cannot be"):
+            p.tightest([group("max 100000") | {"cpuset.cpus.partition": "root"}, group("max 100000", "/home/somebody"), root()], here)
         for kind in ("member", "root invalid", none, gone):
             with self.subTest(kind), self.assertRaisesRegex(p.h.Failure, "that the one above it does not"):
                 p.tightest([inner | {"cpuset.cpus.partition": kind}, *above], here)
@@ -777,8 +781,10 @@ class Host(unittest.TestCase):
         text = "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 1\nmodel name\t: AMD EPYC 7763\n\nprocessor\t: 1\nstepping\t: 9\n"
         self.assertEqual(p.machine(text), {"vendor_id": "AuthenticAMD", "cpu family": "25", "model": "1", "model name": "AMD EPYC 7763", "stepping": "unavailable", "microcode": "unavailable"})
         self.assertEqual(p.processor(text)["model"], "AMD EPYC 7763")
-        for name in ("Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz", "Intel(R) Xeon(R) 6975P-C", "AMD EPYC 9V74 80-Core Processor", "DO-Regular"):
+        for name in ("Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz", "Intel(R) Xeon(R) CPU E5-2673 v4 @ 2.30GHz", "Intel(R) Xeon(R) 6975P-C", "AMD EPYC 9V74 80-Core Processor", "AMD EPYC 7763 64-Core Processor", "AMD EPYC-Rome Processor", "DO-Regular", "DO-Premium-AMD"):
             self.assertEqual(p.machine(f"model name\t: {name}\n")["model name"], name)
+        for name in ("AMD EPYC somebody@example.com", "AMD EPYC 7763 of somebody", "Intel(R) Xeon(R) somebody"):
+            self.assertEqual(p.machine(f"model name\t: {name}\n")["model name"], "unavailable")
         other = "processor\t: 0\nvendor_id\t: somebody\nmodel name\t: the server of somebody\nmicrocode\t: /home\n"
         self.assertEqual((set(p.machine(other).values()), p.processor(other)["model"]), ({"unavailable"}, None))
 
@@ -1205,6 +1211,16 @@ class Records(unittest.TestCase):
                 later["before"], later["after"] = ({**later[part], "client_ns": later[part]["client_ns"] + own["interval"]["client_ns"]} for part in ("before", "after"))
             own["metrics"] = json.loads(json.dumps(p.summarize(p.Case(**own["case"]), own)))
             return found
+        # The ticks alone can say more than the server's own CPUs have, close enough to its clock.
+        number = next(place for place, own in enumerate(rows) if place > 1 and own["placement"] == "split")
+        wall = rows[number]["interval"]["wall_ns"]
+        for more, good in ((90, True), (130, False)):
+            found = busy(number, server_ns=2 + 9 * 10 ** 7 / wall)
+            own = found[number]
+            own["interval"]["ticks"] = (2 * wall + more * 10 ** 6) // 10 ** 7
+            own["after"]["ticks"] = own["before"]["ticks"] + own["interval"]["ticks"]
+            with self.subTest(more=more), contextlib.nullcontext() if good else self.assertRaisesRegex(p.h.Failure, "no process can have"):
+                p.accept(meta, found, p.summary(found), end, samples)
         # Two CPUs are the capacity of a process that has two of them, though the pair has four.
         for placement, most in (("split", 2), ("shared", 4)):
             number = next(place for place, own in enumerate(rows) if place > 1 and own["placement"] == placement)
@@ -1214,6 +1230,38 @@ class Records(unittest.TestCase):
                 p.accept(meta, found, p.summary(found), end, samples)
                 with self.subTest(placement, name=name), self.assertRaisesRegex(p.h.Failure, "no process can have"):
                     p.accept(meta, busy(number, **{name: most + 0.5}), text, end, samples)
+
+    def test_the_files_are_as_the_driver_writes_them(self):
+        """A second key of a name would hide a text from every other check."""
+        with tempfile.TemporaryDirectory() as name:
+            self.fake(Path(name))
+            out = Path(name) / "out"
+            with contextlib.redirect_stdout(io.StringIO()):
+                p.replay(out)
+            files = {path.name: path.read_bytes() for path in out.iterdir()}
+            for file, wrong, reason in (*((file, files[file].replace(b"{", b'{"run": "/home/somebody", ', 1), "not written as|did not end") for file in ("metadata.json", "samples.jsonl", "end.json")),
+                                        *((file, files[file][:-1], "not written as|did not end") for file in ("metadata.json", "samples.jsonl", "end.json")), ("metadata.json", files["metadata.json"] + b"\n", "not written as"), ("metadata.json", files["metadata.json"].replace(b"  ", b" "), "not written as"),
+                                        ("metadata.json", b"[" * 10 ** 5 + b"\n", "than a run leaves there: RecursionError$"), ("metadata.json", b"/home/somebody\n", "than a run leaves there: JSONDecodeError$"), ("metadata.json", b"\xff\n", "UnicodeDecodeError$"),
+                                        ("metadata.json", None, "than a run leaves there: FileNotFoundError$"), ("summary.md", None, "than a run leaves there: FileNotFoundError$")):
+                (out / file).unlink()
+                if wrong is not None:
+                    (out / file).write_bytes(wrong)
+                if file == "samples.jsonl":
+                    # The end names the changed file, so that the way it is written is what is wrong.
+                    (out / "end.json").write_text(json.dumps(dict(json.loads(files["end.json"]), samples_sha256=p.sha256(out / file))) + "\n")
+                with self.subTest(file=file, wrong=wrong and wrong[:20]), self.assertRaisesRegex(p.h.Failure, reason) as caught:
+                    p.replay(out)
+                self.assertNotIn("somebody", str(caught.exception))
+                self.assertTrue(caught.exception.__cause__ is None and (caught.exception.__context__ is None or caught.exception.__suppress_context__))
+                for path, content in files.items():
+                    (out / path).write_bytes(content)
+
+    def test_an_unusual_host_is_refused_before_the_first_sample(self):
+        (self.root / "cpuset.cpus.effective").write_text("0-2\n")
+        with tempfile.TemporaryDirectory() as name:
+            with self.assertRaisesRegex(p.h.Failure, "its control group does not"):
+                self.fake(Path(name))
+            self.assertEqual((self.count, (Path(name) / "out").exists()), (-1, False))
 
     def test_what_a_server_prints_stays_outside_the_record(self):
         """The record goes where others read it. A server's output and the paths of a build do not belong there."""

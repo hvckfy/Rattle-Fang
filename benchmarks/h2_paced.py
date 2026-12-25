@@ -45,9 +45,12 @@ FIELDS = frozenset(("sequence repetition placement arm case errors alive exit po
 RUN = {"GITHUB_RUN_ID": "[1-9][0-9]{0,19}", "GITHUB_RUN_ATTEMPT": "[1-9][0-9]{0,5}", "GITHUB_SHA": "[0-9a-f]{40}", "RUNNER_NAME": "GitHub Actions [0-9]{1,12}",
        "RUNNER_ENVIRONMENT": "github-hosted|self-hosted", "ImageOS": "[a-z]{1,12}[0-9]{1,4}", "ImageVersion": "[0-9]{1,8}([.][0-9]{1,8}){1,3}"}
 MACHINE = {"vendor_id": "GenuineIntel|AuthenticAMD", "cpu family": "[0-9]{1,5}", "model": "[0-9]{1,5}", "stepping": "[0-9]{1,5}", "microcode": "0x[0-9a-f]{1,8}",
-           "model name": r"AMD (EPYC|Ryzen)[A-Za-z0-9 ()@.+-]{0,60}|Intel\(R\) (Xeon|Core)\((R|TM)\)[A-Za-z0-9 ()@.+-]{0,60}|DO-(Regular|Premium-(AMD|Intel))"}
+           "model name": r"AMD EPYC( [A-Z0-9]{4,8}( [0-9]{1,3}-Core)?|-(Rome|Milan|Genoa|Turin))( Processor)?|DO-(Regular|Premium-(AMD|Intel))"
+                         r"|Intel\(R\) Xeon\(R\)( CPU)?( Platinum| Gold| Silver| Bronze)? [A-Z0-9-]{4,12}( v[0-9])?( CPU)?( @ [0-9][.][0-9]{2}GHz)?"}
 KERNEL = (r"[0-9]{1,3}([.][0-9]{1,5}){1,2}(-[0-9]{1,5}){0,2}(-(generic|azure|aws|gcp|kvm|amd64))?", r"#[0-9]{1,6}(~[0-9.]{1,12})?(-Ubuntu)? SMP( PREEMPT_DYNAMIC)? [A-Z][a-z]{2} [A-Z][a-z]{2} [ 0-9][0-9] [0-9:]{8} UTC [0-9]{4}")
 PYTHON = "[0-9]{1,3}([.][0-9]{1,3}){2}((a|b|rc)[0-9]{1,3})?"
+CPUS = "(0|[1-9][0-9]{0,4})(-[1-9][0-9]{0,4})?(,[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?)*"
+QUOTA = "(max|[1-9][0-9]{0,17}) [1-9][0-9]{0,17}"
 GROUP = {"cgroup.type": "domain( threaded| invalid)?|threaded", "cpuset.cpus.partition": "member|(root|isolated)( invalid)?", "cgroup.controllers": "([a-z_]{1,20}( [a-z_]{1,20}){0,30})?"}
 DECLARED = "[a-z0-9 ]{1,60}", "[A-Za-z0-9_ .:+=-]{1,200}"
 # What the shared client's own texts begin with, and what is kept of them. They can quote what a server sent.
@@ -143,7 +146,7 @@ def refusing(check):
     def judged(*given):
         try:
             return check(*given)
-        except (TypeError, ValueError, LookupError, ArithmeticError, AttributeError) as error:
+        except (TypeError, ValueError, LookupError, ArithmeticError, AttributeError, OSError, RecursionError) as error:
             # The error can quote the record, so it doesn't go on from here.
             raise Refused(f"the record has something else than a run leaves there: {type(error).__name__}") from None
     return judged
@@ -347,7 +350,7 @@ def shown(path):
     try:
         text = Path(path).read_text().strip() or ("" if name == "cgroup.controllers" else UNAVAILABLE)
         # Behind an invalid partition the kernel says why, in words.
-        return kept(GROUP[name], re.sub(r"(?<= invalid) \(.*", "", text)) if name in GROUP else text
+        return kept(dict(GROUP, **{"cpu.max": QUOTA, "cpuset.cpus.effective": CPUS})[name], re.sub(r"(?<= invalid) \(.*", "", text))
     except FileNotFoundError:
         return ABSENT if Path(path).parent.is_dir() else UNAVAILABLE
     except (OSError, ValueError):
@@ -387,7 +390,7 @@ def process(pid):
 
 def cpus_of(text):
     """The CPUs of a list such as `0-3,8`."""
-    require(type(text) is str and re.fullmatch("(0|[1-9][0-9]{0,4})(-[1-9][0-9]{0,4})?(,[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?)*", text), "a list of CPUs that cannot be")
+    require(type(text) is str and re.fullmatch(CPUS, text), "a list of CPUs that cannot be")
     found = [(int(first), int(last or first) + 1, bool(last)) for first, _, last in (part.partition("-") for part in text.split(","))]
     # Linux writes neighbours as one range, and each range behind the one before.
     require(all(first + ranged < last for first, last, ranged in found) and all(before[1] < after[0] for before, after in zip(found, found[1:])), "a list of CPUs that cannot be")
@@ -397,13 +400,10 @@ def cpus_of(text):
 def cpu_lists(limits):
     """The CPUs of each group that says so, from the own one up to the first that is a partition of its own: the groups above that
     one no longer count its CPUs among theirs."""
-    found = []
-    for group in limits:
-        if group["cpuset.cpus.effective"] not in (ABSENT, UNAVAILABLE):
-            found.append(cpus_of(group["cpuset.cpus.effective"]))
-        if group["cpuset.cpus.partition"] in ("root", "isolated"):
-            break
-    return found
+    # Every list must be one, also behind a partition.
+    lists = [None if group["cpuset.cpus.effective"] in (ABSENT, UNAVAILABLE) else cpus_of(group["cpuset.cpus.effective"]) for group in limits]
+    own = next((number for number, group in enumerate(limits, 1) if group["cpuset.cpus.partition"] in ("root", "isolated")), len(limits))
+    return [cpus for cpus in lists[:own] if cpus is not None]
 
 
 def tightest(limits, places):
@@ -428,7 +428,7 @@ def tightest(limits, places):
             return float("inf")
         if group["cpu.max"] in hidden:
             return UNAVAILABLE
-        require(re.fullmatch("(max|[1-9][0-9]{0,17}) [1-9][0-9]{0,17}", group["cpu.max"]), "a control group has a quota that cannot be")
+        require(re.fullmatch(QUOTA, group["cpu.max"]), "a control group has a quota that cannot be")
         most, period = group["cpu.max"].split()
         return float("inf") if most == "max" else int(most) / int(period)
     quotas = list(map(quota, limits))
@@ -834,7 +834,7 @@ def possible(row, before, ticks):
     # The clocks are read one after the other, so an interval can be a little longer than that of the wall.
     require(all(type(row[name][clock]) is int and row[name][clock] >= 0 for name in ("before", "after", "interval") for clock in ("ticks", "server_ns", "client_ns", "wall_ns"))
             and all(row["interval"][clock] <= most * wall + SECOND // 10 for clock, most in own.items())
-            and row["interval"]["server_ns"] + row["interval"]["client_ns"] <= cpus * wall + SECOND // 10 and row["interval"]["ticks"] <= (own["server_ns"] * wall / SECOND + 1) * ticks
+            and row["interval"]["server_ns"] + row["interval"]["client_ns"] <= cpus * wall + SECOND // 10 and row["interval"]["ticks"] * SECOND // ticks <= own["server_ns"] * wall + SECOND // 10
             # The kernel cuts user and system time to whole ticks, each at both readings. The two clocks of the server are read one after the other.
             and abs(row["interval"]["ticks"] * SECOND // ticks - row["interval"]["server_ns"]) <= 5 * SECOND // ticks, f"sample {number} has CPU time that no process can have")
     require(before is None or before["after"]["wall_ns"] <= row["before"]["wall_ns"] and before["after"]["client_ns"] <= row["before"]["client_ns"], f"sample {number} began before the one before it had ended")
@@ -921,6 +921,13 @@ def described(meta):
     require(set(meta["limits"]) == {"core/somaxconn", "ipv4/tcp_max_syn_backlog"} and all(value is None or count(value) for value in meta["limits"].values()) and alike(meta["server"], h.SERVER_LIMITS), "the run had other limits than this driver's")
     require(type(meta["declared"]) is dict and len(meta["declared"]) <= 40 and all(re.fullmatch(DECLARED[0], name) and type(value) is str and re.fullmatch(DECLARED[1], value) for name, value in meta["declared"].items()),
             "what is declared about the build may not have a path in it")
+    require(all(meta[name] == UNAVAILABLE or type(meta[name]) is str and re.fullmatch(form, meta[name]) for name, form in (("boot", "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"), ("group", "[0-9a-f]{64}"))),
+            "the run does not name its boot and its control group as this driver does")
+    require(type(meta["ticks"]) is int and 0 < meta["ticks"] <= 1000, "no kernel counts in such ticks")
+    tightest(meta["cpu_limits"], meta["cgroup"])
+    require(type(meta["affinity"]) is list and all(map(count, meta["affinity"])), "the allowed CPUs are not whole numbers")
+    require(meta["cpu_limits"] == UNAVAILABLE or not all(meta["cgroup"].values()) or all(set(meta["affinity"]) <= cpus for cpus in cpu_lists(meta["cpu_limits"])), "the run had CPUs that its control group does not")
+    require(meta["affinity"] == sorted(map(int, meta["topology"])), "the topology is not that of the allowed CPUs")
     siblings(meta["topology"])
 
 
@@ -934,13 +941,7 @@ def accept(meta, rows, text, end, samples):
     images = meta["binaries"]
     require(list(images) == list(COPIES) and set(images.values()) == {meta["original"]} and re.fullmatch("[0-9a-f]{64}", meta["original"]), "the four servers are not one and the same")
     require(end == dict({name: meta[name] for name in ("boot", "group", "cpu_limits", "cgroup", "affinity")}, binaries=images, samples_sha256=samples), "the run did not end with these samples and servers, in the same place")
-    require(all(meta[name] == UNAVAILABLE or type(meta[name]) is str and re.fullmatch(form, meta[name]) for name, form in (("boot", "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"), ("group", "[0-9a-f]{64}"))),
-            "the run does not name its boot and its control group as this driver does")
-    require(type(meta["ticks"]) is int and 0 < meta["ticks"] <= 1000, "no kernel counts in such ticks")
     limits, groups = tightest(meta["cpu_limits"], meta["cgroup"]), 0 if meta["cpu_limits"] == UNAVAILABLE else len(meta["cpu_limits"])
-    require(type(meta["affinity"]) is list and all(map(count, meta["affinity"])), "the allowed CPUs are not whole numbers")
-    require(meta["cpu_limits"] == UNAVAILABLE or not all(meta["cgroup"].values()) or all(set(meta["affinity"]) <= cpus for cpus in cpu_lists(meta["cpu_limits"])), "the run had CPUs that its control group does not")
-    require(meta["affinity"] == sorted(map(int, meta["topology"])), "the topology is not that of the allowed CPUs")
     require(len(rows) == len(meta["plan"]), f"{len(rows)} of {len(meta['plan'])} samples")
     places = placements({int(cpu): found for cpu, found in meta["topology"].items()})
     before, processes, last, both, network = None, set(), {}, {}, {}
@@ -980,12 +981,21 @@ def accept(meta, rows, text, end, samples):
     return dict(boot=meta["boot"], same_control_group=UNAVAILABLE if meta["group"] == UNAVAILABLE else True, tightest_limits=limits, samples_with_something_unavailable=hidden, samples=len(rows), streams=sum(len(row["streams"]) for row in rows if row["repetition"]), server=meta["original"], servers_given=meta["servers_given"], **meta["run"])
 
 
+def written(text, **style):
+    """A value whose text is just what this driver writes for it: no second key of a name, and nothing beside it."""
+    value = json.loads(text)
+    require(json.dumps(value, **style) == text, "a file of the record is not written as this driver writes it")
+    return value
+
+
 @refusing
 def replay(directory):
     require((directory / "end.json").is_file(), "the run did not end")
     samples = sha256(directory / "samples.jsonl")
-    rows = [json.loads(line) for line in (directory / "samples.jsonl").read_text().splitlines()]
-    found = accept(json.loads((directory / "metadata.json").read_text()), rows, (directory / "summary.md").read_text(), json.loads((directory / "end.json").read_text()), samples)
+    texts = {name: (directory / name).read_bytes().decode("ascii") for name in ("metadata.json", "samples.jsonl", "end.json")}
+    require(all(text.endswith("\n") for text in texts.values()), "a file of the record is not written as this driver writes it")
+    rows = [written(line, separators=(",", ":")) for line in texts["samples.jsonl"][:-1].split("\n")]
+    found = accept(written(texts["metadata.json"][:-1], indent=2), rows, (directory / "summary.md").read_text(), written(texts["end.json"][:-1]), samples)
     print(json.dumps(dict(found, samples_sha256=samples)))
 
 
