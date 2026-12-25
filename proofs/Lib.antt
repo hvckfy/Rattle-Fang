@@ -41,13 +41,17 @@ byte_copy = all_equal {R = Equal} same
 pub ruleset protocol-head_lines-default_tactic = (auto, next_plain_byte)
 pub ruleset html-escaping-default_tactic = (auto, append-nil, append_assoc, escaped_is_no_shorter)
 pub ruleset mime-lookup-last_extension-default_tactic = (auto, last_dot, no_dot_before)
-pub ruleset mime-lookup-is_spelled-default_tactic = (auto, same_but_case_is_tested)
 
 pub protocol-head_lines-impl-Lines-run-returns {𝓁} : needs.protocol-head_lines-impl-Lines-run-returns-goal {𝓁}
 protocol-head_lines-impl-Lines-run-returns known =
     grind (run_is_its_bytes known.args.self.old known.args.line.old
             (take known.loop-count.count known.args.bytes.now),
         length-take_of_le known.loop-count.count known.args.bytes.now, byte_copy)
+
+pub mime-lookup-is_spelled-returns {𝓁} : needs.mime-lookup-is_spelled-returns-goal {𝓁}
+mime-lookup-is_spelled-returns known =
+    let tested = known.eq_ignore_ascii_case in
+    sym (same_but_case_is_tested tested.result known.args.extension.now known.args.name.now tested.ensures.value)
 
 -- Insertion appends a newest field while the compressed indices count
 -- backwards. This lemma is about the same vector that the decoder stores.
