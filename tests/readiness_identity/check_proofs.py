@@ -61,11 +61,115 @@ def build(directory, negative=False):
 # Bazel 9.3.1 defaults to top-level cache downloads, so force both exact
 # configured artifact names to be materialized (also for disk-cache hits).
 NATIVE_DOWNLOAD = (
-    "--remote_download_regex=^bazel-out/[^/]+/bin/protocol_test_harness([.]verdict)?$"
+    "--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness([.]verdict)?|fang[.]tests[.]test-list)$"
 )
 
 
-def test(directory):
+def actual_test_roster(directory, native_text, verdict, options):
+    # The test wrapper consumes Fang's actual NAME.tests.test-list.
+    # Query the real dependency closure of that exact wrapper for the
+    # configured RattleTestList producer, independently of the already
+    # checked plain-harness theorem/verdict graph. Do not infer the
+    # roster from its file name or merely count a successful test target.
+    query = subprocess.run(
+        ["bazel","aquery",*options,"--output=jsonproto","--include_commandline=true",
+         "--include_artifacts=true","--include_param_files=true",
+         'mnemonic("RattleTestList", deps(//:protocol_test))'],
+        cwd=directory,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=1200)
+    if query.returncode != 0:
+        raise AssertionError("actual configured native test-list graph query failed")
+    value=json.loads(query.stdout)
+    fragments=indexed(value["pathFragments"])
+    artifacts=indexed(value["artifacts"])
+    targets=indexed(value["targets"])
+
+    def fragment(identifier):
+        pieces,seen=[],set()
+        while identifier:
+            if identifier in seen or identifier not in fragments:
+                raise AssertionError("invalid configured native test-list path")
+            seen.add(identifier)
+            item=fragments[identifier]
+            label=item["label"]
+            if not isinstance(label,str) or not label or any(part in ("",".","..") for part in label.split("/")):
+                raise AssertionError("invalid configured native test-list component")
+            pieces.append(label)
+            identifier=int(item.get("parentId",0))
+        return "/".join(reversed(pieces))
+
+    def path(number):
+        return fragment(int(artifacts[int(number)]["pathFragmentId"]))
+
+    configured=Path(verdict["output"]).parent
+    if len(configured.parts)!=3 or configured.parts[0]!="bazel-out" or configured.parts[-1]!="bin":
+        raise AssertionError("wrong configured native test-list directory")
+    list_name=str(configured/"fang.tests.test-list")
+    matches=[]
+    for action in value["actions"]:
+        for output in action.get("outputIds",[]):
+            if path(output)==list_name:
+                matches.append((int(output),action))
+    if len(matches)!=1:
+        raise AssertionError("missing or duplicate configured Fang native test-list producer")
+    number,action=matches[0]
+    argv=expand_args(action)
+    def selected(flag):
+        positions=[i for i,word in enumerate(argv) if word==flag]
+        if len(positions)!=1 or positions[0]+1>=len(argv):
+            raise AssertionError("missing or duplicate actual native test-list selector")
+        return argv[positions[0]+1]
+    if (targets[int(action["targetId"])]["label"]!="//:fang.tests"
+            or action["mnemonic"]!="RattleTestList" or [int(x) for x in action["outputIds"]]!=[number]
+            or len(argv)<3 or not re.fullmatch(re.escape(str(configured))+r"/external/rattle[^/]*/rattle",argv[0])
+            or argv[1]!="test-list" or selected("--crate-name")!="fang" or selected("--output")!=list_name
+            or argv.count("--tests")!=1 or argv[-1]!="src/lib.rt"
+            or any(word in ("--fallback","--axiom","--if-io-tests","--only","--trial") for word in argv)):
+        raise AssertionError("wrong actual configured Fang native test-list role")
+    actual=directory/list_name
+    alias=directory/"bazel-bin"/"fang.tests.test-list"
+    if (not actual.is_file() or actual.is_symlink() or not alias.is_file() or alias.is_symlink()
+            or not actual.samefile(alias) or actual.parent.resolve(strict=True)!=(directory/"bazel-bin").resolve(strict=True)):
+        raise AssertionError("detached materialized native test-list output")
+    raw=actual.read_bytes()
+    if not raw or len(raw)>1024*1024:
+        raise AssertionError("invalid actual native test-list size")
+    names={}
+    ids=set()
+    for line in raw.decode("utf-8",errors="strict").splitlines():
+        # Pinned run_tests.sh reads id, name, optional expected outcome
+        # and expected panic text. This native gate requires every
+        # listed test to be executed and reported ok, not ignored.
+        words=line.split()
+        if (len(words)<2 or len(words)>4 or not re.fullmatch(r"[0-9a-fA-F]+",words[0])
+                or words[0] in ids or not re.fullmatch(r"fang::[A-Za-z0-9_:]+",words[1])
+                or words[1] in names or (len(words)>=3 and words[2]!="panics")
+                or (len(words)==4 and re.fullmatch(r"[0-9a-fA-F]+",words[3]) is None)):
+            raise AssertionError("malformed, ignored or duplicate actual native test-list entry")
+        ids.add(words[0])
+        names[words[1]]=words[0]
+    body_start=list(re.finditer(r"^=+ Test output for //:protocol_test:$",native_text,re.MULTILINE))
+    body_end=list(re.finditer(r"^=+$",native_text,re.MULTILINE))
+    if len(body_start)!=1 or len(body_end)!=1 or body_start[0].end()>=body_end[0].start():
+        raise AssertionError("missing or duplicate complete native test envelope")
+    lines=native_text[body_start[0].end():body_end[0].start()].splitlines()
+    if not lines or lines[0]!="" or len(lines)<3 or lines[-1]!=f"{len(names)} passed, 0 failed":
+        raise AssertionError("wrong actual test-list native count")
+    ran=[]
+    for line in lines[1:-1]:
+        match=re.fullmatch(r"ok[ \t]+(fang::[A-Za-z0-9_:]+)",line)
+        if match is None:
+            raise AssertionError("unexpected actual native test result")
+        ran.append(match[1])
+    if not names or len(ran)!=len(set(ran)) or set(ran)!=set(names):
+        raise AssertionError("actual native results do not match configured Fang test-list")
+    inventory=(json.dumps(sorted(names),sort_keys=True,indent=2,ensure_ascii=True)+"\n").encode()
+    return {"output":list_name,"output_id":number,"owner":"//:fang.tests","mnemonic":"RattleTestList",
+            "raw_graph_sha256":hashlib.sha256(query.stdout).hexdigest(),
+            "list_sha256":hashlib.sha256(raw).hexdigest(),"test_count":len(names),
+            "inventory_sha256":hashlib.sha256(inventory).hexdigest()}
+
+
+def test(directory, evidence=None):
     options = [
         "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"],
         "--sandbox_default_allow_network=false", "--color=no", "--curses=no",
@@ -108,7 +212,22 @@ def test(directory):
               + hashlib.sha256(graph.stdout).hexdigest(), flush=True)
         records = check_graph_data(json.loads(graph.stdout))
         verdict, = (record for record in records if record["step"] == "verdict")
-        require_published_bytes(directory, verdict)
+        publication_bytes = require_published_bytes(directory, verdict)
+        ledger = directory / "bazel-bin" / "protocol_test_harness.verdict.axioms"
+        if ledger.is_symlink() or (ledger.exists() and (not ledger.is_file() or ledger.stat().st_size != 0)):
+            raise AssertionError("unexpected actual native proof axiom ledger")
+        if evidence is not None:
+            roster=actual_test_roster(directory,completed.stdout,verdict,options)
+            evidence.update({
+                "native_exit": completed.returncode,
+                "native_decoded_log_sha256": hashlib.sha256(completed.stdout.encode("utf-8")).hexdigest(),
+                "raw_graph_sha256": hashlib.sha256(graph.stdout).hexdigest(),
+                "publication": publication_bytes,
+                "explicit_no_fallback": verdict["explicit_no_fallback"],
+                "explicit_axioms": verdict["explicit_axioms"],
+                "declared_axiom_ledger": verdict["declared_axiom_ledger"],
+                "native_roster": roster,
+            })
     return completed
 
 
@@ -185,6 +304,7 @@ def require_rejection(run, name):
             or attributed_footers != [item.start() for item in
                                      re.finditer(footer_pattern, text, re.MULTILINE)]):
         raise AssertionError(f"compiler diagnostics or footers escaped recognized action attribution for {name}")
+    return dict(sorted(owners.items()))
 
 
 def diagnostic_controls():
@@ -3751,10 +3871,12 @@ def publication_byte_controls():
           "nonexecuting and substituted graph artifacts", flush=True)
 
 
-def main():
+def main(report_path=None):
     snapshot = subprocess.check_output(
         ["git", "archive", "HEAD", "--", *INPUTS], cwd=ROOT, timeout=60,
     )
+    receipt = {"schema": 1, "role": "readiness-identity", "policy": BOUNDS.as_posix(),
+               "snapshot_sha256": hashlib.sha256(snapshot).hexdigest(), "mutations": []}
     with tempfile.TemporaryDirectory(prefix="fang-readiness-identity-proof-") as directory:
         work = Path(directory)
         with tarfile.open(fileobj=io.BytesIO(snapshot), mode="r:") as archive:
@@ -3762,6 +3884,7 @@ def main():
         bounds = work / BOUNDS
         original_bytes = bounds.read_bytes()
         original = original_bytes.decode("utf-8")
+        receipt["original_policy_sha256"] = hashlib.sha256(original_bytes).hexdigest()
 
         def require_snapshot(expected):
             if bounds.read_bytes() != expected:
@@ -3771,37 +3894,54 @@ def main():
             bounds.write_bytes(expected)
             require_snapshot(expected)
 
+        def positive(slot, expected):
+            require_snapshot(expected)
+            built = build(work)
+            if built.returncode != 0:
+                raise AssertionError("readiness identity positive guard did not prove")
+            require_snapshot(expected)
+            passed = {"policy_sha256": hashlib.sha256(expected).hexdigest(),
+                      "build_exit": built.returncode,
+                      "build_decoded_log_sha256": hashlib.sha256(built.stdout.encode("utf-8")).hexdigest()}
+            if test(work, evidence=passed).returncode != 0:
+                raise AssertionError("readiness identity positive guard did not pass actual native tests")
+            require_snapshot(expected)
+            receipt[slot] = passed
+
         try:
             equivalent_bytes = replace_one(original, *EQUIVALENT).encode("utf-8")
             install(equivalent_bytes)
-            if build(work).returncode != 0:
-                raise AssertionError("equivalent guard did not prove")
-            require_snapshot(equivalent_bytes)
-            if test(work).returncode != 0:
-                raise AssertionError("equivalent guard did not pass the actual native tests")
-            require_snapshot(equivalent_bytes)
+            positive("equivalent", equivalent_bytes)
             print("equivalent readiness identity guard accepted by native tests", flush=True)
-            for name, old, new in CASES:
+            for index, (name, old, new) in enumerate(CASES):
                 mutated = replace_one(original, old, new).encode("utf-8")
                 install(mutated)
                 print(f"{name}: {old!r} -> {new!r}", flush=True)
-                require_rejection(build(work, negative=True), name)
+                rejected = build(work, negative=True)
+                owner_diagnostics = require_rejection(rejected, name)
                 require_snapshot(mutated)
+                receipt["mutations"].append({
+                    "index": index, "name": name, "policy_sha256": hashlib.sha256(mutated).hexdigest(),
+                    "compiler_exit": rejected.returncode, "owners": sorted(owner_diagnostics),
+                    "owner_diagnostics": owner_diagnostics, "diagnostic_count": sum(owner_diagnostics.values()),
+                    "decoded_log_sha256": hashlib.sha256(rejected.stdout.encode("utf-8")).hexdigest(),
+                })
                 print(f"both production and test theorem reject {name}: {old!r}", flush=True)
                 install(original_bytes)
             require_snapshot(original_bytes)
-            if build(work).returncode != 0:
-                raise AssertionError("restored original identity did not prove")
-            require_snapshot(original_bytes)
-            if test(work).returncode != 0:
-                raise AssertionError("restored original identity did not pass the actual native tests")
-            require_snapshot(original_bytes)
+            positive("restored", original_bytes)
             print("restored original readiness identity accepted by native tests", flush=True)
         finally:
             try:
                 install(original_bytes)
             finally:
                 subprocess.run(["bazel", "shutdown"], cwd=work, check=False, timeout=60)
+    if report_path is not None:
+        # Receipt produced only after every original control returned and
+        # the disposable original policy was restored. Content is limited
+        # to fixed roles/statuses and exact hashes, never raw compiler logs.
+        with report_path.open("x", encoding="utf-8") as file:
+            file.write(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
 
 
 if __name__ == "__main__":
@@ -3809,6 +3949,7 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--proof-graph", type=Path)
     group.add_argument("--graph-fixtures", action="store_true")
+    group.add_argument("--shard-report", type=Path)
     parser.add_argument("--proof-report", type=Path)
     args = parser.parse_args()
     if (args.proof_graph is None) != (args.proof_report is None):
@@ -3820,4 +3961,4 @@ if __name__ == "__main__":
         diagnostic_controls()
         publication_byte_controls()
     else:
-        main()
+        main(args.shard_report)
