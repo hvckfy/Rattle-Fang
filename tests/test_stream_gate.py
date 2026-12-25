@@ -770,6 +770,11 @@ class Published(unittest.TestCase):
         self.assertEqual(gate.sources_digest(folder), gate.sources_digest(guard.ROOT, equivalent=True))
         self.assertNotEqual(gate.sources_digest(folder), whole)
 
+    def test_no_run_is_accepted_without_its_graph(self):
+        with unittest.mock.patch.object(gate, "bazel", lambda *_, **__: types.SimpleNamespace(returncode=1, stdout=json.dumps({"published": self.rows}), stderr="broken")), self.stand_in(), \
+                self.assertRaisesRegex(AssertionError, "no action graph for original writer: broken"):
+            gate.require_proved_programs(self.root, "original writer")
+
     def test_the_command(self):
         """What each option does, and which of them do not go together."""
         calls, held = [], self.root / "held"
@@ -788,6 +793,8 @@ class Published(unittest.TestCase):
                     gate.command(wrong)
             (held / gate.CHECKOUT).mkdir(parents=True)
             gate.command(["--part", "helpers", "--keep", str(held)])
+            gate.command([*published, "--record", str(self.root / "written")])
+        self.assertEqual(json.loads((self.root / "written").read_text()), ["rows"])
         self.assertEqual(calls, [("replay", held), ("main", "writer", held), ("main", None, None), ("keep", held, gate.CHECKOUT, "{}", ["rows"], gate.ROOT), ("main", "helpers", held)])
 
     def test_the_files_that_a_cache_must_leave(self):
@@ -1355,6 +1362,14 @@ def reduced_controls(text, code):
         else:
             if reason or found == json.dumps(raw, separators=(",", ":"), sort_keys=True):
                 raise AssertionError(f"not refused, and not seen as another graph: {reason}")
+    # An id that is one everywhere, but could say something.
+    for number in (big ** 9, -1, True):
+        raw = json.loads(kept)
+        old = raw["targets"][0]["id"]
+        raw["targets"][0]["id"] = number
+        for action in raw["actions"]:
+            action["targetId"] = number if action["targetId"] == old else action["targetId"]
+        refused(raw, "an id that is no number", kept=True)
     # Whatever nothing refers to stays out of what is kept, and shows in a graph that was.
     extra = {"targets": {"id": 10 ** 9, "label": "//s3cr3t:s3cr3t"}, "pathFragments": {"id": 10 ** 9, "label": "s3cr3t"}, "artifacts": {"id": 10 ** 9, "pathFragmentId": rows["pathFragments"][0]["id"]},
              "depSetOfFiles": {"id": 10 ** 9, "directArtifactIds": [10 ** 8]}, "actions": {"targetId": rows["targets"][0]["id"], "mnemonic": "S3cr3t", "outputIds": [10 ** 9]}}
