@@ -96,8 +96,20 @@ def failure_record(error):
             if 1<=trace.tb_lineno<=10000:
                 role,line=selected,trace.tb_lineno
         trace=trace.tb_next
-    return {"stage":CURRENT_STAGE if CURRENT_STAGE in STAGES else "unknown",
+    result={"stage":CURRENT_STAGE if CURRENT_STAGE in STAGES else "unknown",
         "kind":kind,"source_role":role,"source_line":line}
+    # A narrowly typed optional shape from the image-argument checker.
+    # Validate fixed keys, exact roles, counts and a boolean before copying
+    # anything. Never retain unknown values, paths or argument strings.
+    keys=("root_count","name_exact_count","name_separated_count","name_other_count",
+        "type_exact_count","type_separated_count","type_other_count")
+    shape=getattr(error,"image_argument_shape",None) if isinstance(error,AssertionError) else None
+    if (type(shape) is dict and set(shape)==(set(keys)|{"target_role","root_name_type_order"})
+            and type(shape["target_role"]) is str and shape["target_role"] in ("native-plain","native-io","consumer")
+            and all(type(shape[k]) is int and 0<=shape[k]<=10000 for k in keys)
+            and type(shape["root_name_type_order"]) is bool):
+        result["image_argument_shape"]={k:shape[k] for k in (*keys,"target_role","root_name_type_order")}
+    return result
 
 def reporter_controls():
     # An exception message is never a diagnostic category. These fixed
@@ -123,7 +135,24 @@ def reporter_controls():
         require(actual=={"stage":CURRENT_STAGE,"kind":"assertion",
             "source_role":"hosted","source_line":error.__traceback__.tb_lineno}
             and token not in json.dumps(actual),"unsafe source-frame diagnostic control")
-    return len(examples)+1
+    # A fixed shape can be retained; malformed fields and an otherwise
+    # well-formed record carrying an extra private-looking key cannot.
+    shape={"target_role":"native-plain","root_count":1,"name_exact_count":0,
+        "name_separated_count":1,"name_other_count":0,"type_exact_count":1,
+        "type_separated_count":0,"type_other_count":0,"root_name_type_order":False}
+    error=AssertionError(token)
+    error.image_argument_shape=shape
+    actual=failure_record(error)
+    require(actual.get("image_argument_shape")==shape and token not in json.dumps(actual),
+        "wrong fixed image argument diagnostic shape")
+    invalid=({**shape,"raw":token},{**shape,"target_role":token},{**shape,"root_count":token},
+        {**shape,"name_exact_count":True},{**shape,"root_name_type_order":token})
+    for bad in invalid:
+        error.image_argument_shape=bad
+        actual=failure_record(error)
+        require("image_argument_shape" not in actual and token not in json.dumps(actual),
+            "unsafe image argument diagnostic shape")
+    return len(examples)+1+1+len(invalid)
 
 def report_failure(error):
     record=failure_record(error)

@@ -20,8 +20,9 @@ existing gate. Before any merge or release claim:
    the notice's placement, exact URL, calendar/time and terminal LF. The
    outer failure reporter emits only fixed stage, exception category,
    first-party source role and static line, never diagnostic text, paths
-   or argument values. Thirteen synthetic private-message/source-frame
-   controls (including a JSON-decode error) check this boundary. An
+   or argument values. Nineteen synthetic private-message/source-frame and
+   fixed image-argument-shape controls check this boundary, including the
+   JSON-decode error and malformed shape fields. An
    admitted or failed version probe is not proof, native, provider or
    migration acceptance. Every actual native/consumer/negative aquery
    captures bounded separate byte streams. Only the complete strict
@@ -32,7 +33,14 @@ existing gate. Before any merge or release claim:
    An always-sanitized stream receipt precedes graph admission and
    records only status, sizes, digests and finite shape/count categories.
    Two synthetic positive stream shapes and twenty-two corrupt framing
-   controls are not substitutes for the actual selected producer graph.
+   controls are not substitutes for the actual selected producer graph. The
+   conditional image's pinned rules_rust 0.74.0 invocation binds the exact
+   generated root followed by a single `--crate-name=...` and
+   `--crate-type=bin`. It rejects missing, duplicate, wrong, separated and
+   out-of-order forms, with fixed count/order-only failure evidence and
+   no raw argument disclosure. Thirteen additional corrupt controls run
+   on each actual selected image, yielding 84 native and 67 consumer graph
+   controls while retaining the original 58 and 54, respectively.
 2. Review and then run the new dedicated hosted, path-scoped proof/native/consumer workflow with
    the already approved pinned Rattle source and compiler, Bazel 9.3.1,
    existing system and isolated OpenSSL modes. No new FFI symbols, third-party

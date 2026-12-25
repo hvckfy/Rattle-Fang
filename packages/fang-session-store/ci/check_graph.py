@@ -59,6 +59,41 @@ TEST_NAMES = tuple("fang_session_store::tests::"+name for name in (
     "cleanup_is_bounded_prospective_and_requires_exact_count","commit_shape_is_not_an_authoritative_receipt"))
 NEGATIVES = ("raw_cli","raw_api","cross_api","cross_cli","raw_bytes","forge_issue","borrow_escape","forge_observation")
 
+class ImageArgumentRefusal(AssertionError):
+    def __init__(self,reason,shape):
+        super().__init__(reason)
+        self.image_argument_shape=shape
+
+def image_arguments(argv,root,target):
+    # rules_rust 0.74.0 rust/private/rustc.bzl d447c973..., lines
+    # 1197-1200, emits the selected crate root, --crate-name= and
+    # --crate-type= as consecutive Rustc arguments. It does not emit
+    # the separated Rattle compiler flag spelling.
+    crate="--crate-name="+target+"_image"
+    kind="--crate-type=bin"
+    roles={NATIVE[0]:"native-plain",NATIVE[1]:"native-io",CONSUMER[0]:"consumer"}
+    require(target in roles,"wrong selected Rust image role")
+    def count(value):
+        return min(argv.count(value),10000)
+    def other(prefix,expected):
+        return min(sum(word.startswith(prefix) and word not in (prefix,expected)
+            for word in argv),10000)
+    shape={"target_role":roles[target],"root_count":count(root),
+        "name_exact_count":count(crate),"name_separated_count":count("--crate-name"),
+        "name_other_count":other("--crate-name",crate),
+        "type_exact_count":count(kind),"type_separated_count":count("--crate-type"),
+        "type_other_count":other("--crate-type",kind),
+        "root_name_type_order":root in argv and argv[argv.index(root)+1:argv.index(root)+3]==[crate,kind]}
+    if shape["root_count"]!=1:
+        raise ImageArgumentRefusal("wrong selected Rust image root argument",shape)
+    if (shape["name_exact_count"],shape["name_separated_count"],shape["name_other_count"])!=(1,0,0):
+        raise ImageArgumentRefusal("wrong selected Rust image crate name",shape)
+    if (shape["type_exact_count"],shape["type_separated_count"],shape["type_other_count"])!=(1,0,0):
+        raise ImageArgumentRefusal("wrong selected Rust image crate type",shape)
+    if not shape["root_name_type_order"]:
+        raise ImageArgumentRefusal("wrong selected Rust image argument ordering",shape)
+    return shape
+
 class Checker(base.Checker):
     def __init__(self,value,mode):
         self.graph,self.mode=Graph(value),mode
@@ -251,7 +286,7 @@ class Checker(base.Checker):
         writer,rid=g.product(root,"//:"+target+"_image_root","FileWrite",[root])
         require(not g.inputs(writer) and {rid,g.id(imports)}<=present,"detached image root or imports")
         argv=g.args(a)
-        require(root in argv and selectors(argv,"--crate-name")==[target+"_image"],"wrong selected Rust image arguments")
+        argument_shape=image_arguments(argv,root,target)
         actual_shims={}
         for crate,owner,role,stem in ((target+"_shims_crate","//:"+target+"_shims_crate",target+".crate",target),
             ("fang_tls_openssl_shims_crate","@@fang_tls_openssl+//:fang_tls_openssl_shims_crate","fang_tls_openssl","fang_tls_openssl")):
@@ -293,7 +328,8 @@ class Checker(base.Checker):
             self.role_record(maker[0],ids[0]); archives.append(item)
         require({g.paths[i] for i in ancestors if "libfang_openssl35_" in g.paths[i] and g.paths[i].endswith(".a")}==set(archives),"unexpected selected private-provider archive")
         self.role_record(writer,rid); self.role_record(a,iid)
-        self.images[target]={"image":path,"root":root,"imports":imports,"shims":actual_shims,"provider_archives":archives}
+        self.images[target]={"image":path,"root":root,"imports":imports,"shims":actual_shims,"provider_archives":archives,
+            "rust_argument_shape":argument_shape}
         return path
 
     def verdict_for(self,target):
@@ -448,6 +484,35 @@ def controls(value,mode,baseline):
     check("image-imports",image["image"],inputs(remove=(image["imports"],)),"detached image root or imports")
     check("image-tls-archive",image["image"],inputs(remove=(image["shims"]["fang_tls_openssl_shims_crate"],)),"missing exact selected foreign shim archive")
     check("imports-root-object",image["imports"],inputs(remove=(d+"/"+target+".crate.rts",)),IN)
+    def replace_one(words,old,new):
+        require(words.count(old)==1,"wrong selected image argument corruption anchor")
+        slot=words.index(old)
+        return words[:slot]+new+words[slot+1:]
+    # Corrupt each actual selected Rustc image, not a synthetic command.
+    # Retain exact root/import/shim input controls above.
+    for image_target in TARGETS[mode]:
+        selected=baseline["images"][image_target]
+        image_path,image_root=selected["image"],selected["root"]
+        crate_name="--crate-name="+image_target+"_image"
+        crate_type="--crate-type=bin"
+        ROOT_ARG="wrong selected Rust image root argument"
+        NAME_ARG="wrong selected Rust image crate name"
+        TYPE_ARG="wrong selected Rust image crate type"
+        ORDER_ARG="wrong selected Rust image argument ordering"
+        prefix="rust-image-"+image_target+"-"
+        check(prefix+"root-missing",image_path,argv(lambda w:replace_one(w,image_root,[])),ROOT_ARG)
+        check(prefix+"root-wrong",image_path,argv(lambda w:replace_one(w,image_root,["decoy.rs"])),ROOT_ARG)
+        check(prefix+"root-duplicate",image_path,argv(lambda w:replace_one(w,image_root,[image_root,image_root])),ROOT_ARG)
+        check(prefix+"name-missing",image_path,argv(lambda w:replace_one(w,crate_name,[])),NAME_ARG)
+        check(prefix+"name-wrong",image_path,argv(lambda w:replace_one(w,crate_name,["--crate-name=decoy"])),NAME_ARG)
+        check(prefix+"name-duplicate",image_path,argv(lambda w:replace_one(w,crate_name,[crate_name,crate_name])),NAME_ARG)
+        check(prefix+"name-separated",image_path,argv(lambda w:replace_one(w,crate_name,["--crate-name",image_target+"_image"])),NAME_ARG)
+        check(prefix+"name-mixed",image_path,argv(lambda w:replace_one(w,crate_name,[crate_name,"--crate-name",image_target+"_image"])),NAME_ARG)
+        check(prefix+"type-missing",image_path,argv(lambda w:replace_one(w,crate_type,[])),TYPE_ARG)
+        check(prefix+"type-wrong",image_path,argv(lambda w:replace_one(w,crate_type,["--crate-type=rlib"])),TYPE_ARG)
+        check(prefix+"type-duplicate",image_path,argv(lambda w:replace_one(w,crate_type,[crate_type,crate_type])),TYPE_ARG)
+        check(prefix+"type-separated",image_path,argv(lambda w:replace_one(w,crate_type,["--crate-type","bin"])),TYPE_ARG)
+        check(prefix+"wrong-order",image_path,argv(lambda w:replace_one(replace_one(w,crate_name,[]),image_root,[crate_name,image_root])),ORDER_ARG)
     if mode=="native":
         tested=lib+".tests"
         check("native-list-source",tested+".test-list",inputs(remove=("src/tests.rt",)),IN)
@@ -464,7 +529,7 @@ def controls(value,mode,baseline):
     for field in ("actions","depSetOfFiles","artifacts","pathFragments","targets"):
         equivalent[field].reverse()
     require(checked(equivalent,mode)==baseline,"equivalent graph record order changed admission")
-    require(len(result)==len(set(result))==(58 if mode=="native" else 54),"wrong actual graph control inventory")
+    require(len(result)==len(set(result))==(84 if mode=="native" else 67),"wrong actual graph control inventory")
     return result
 
 def negative_controls(value,name,accepted):

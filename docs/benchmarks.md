@@ -402,6 +402,8 @@ It sends `GET /plaintext` over keep-alive connections with up to 64 requests eac
 
 **The schedule.** With `-rate`, the [client](../benchmarks/client/main.go) gives each request a fixed start time and counts latency from that time. A late response therefore also delays the next request of that client, and the result includes this delay. The clients do not reconnect at the same moment, and each opens its first connection before the schedule starts. The client records four parts of the latency: the wait for its previous response, its own late send, the connect, and the exchange.
 
+**Sends on time.** An idle Go process sleeps for whole milliseconds, so it would send a request that is due earlier up to 1 ms late. While a schedule runs, the client therefore holds a timer that ends this sleep every 100 µs. Readiness checks, warm-up and unpaced samples have no timer. Each fixed-rate result records the interval and the expirations read (`heartbeat_ns`, `heartbeat_expirations`). The sample fails if a read of the timer fails or if the expirations cover less than half of the schedule; `heartbeat_error` names the failure and is not a request error. [Its effect](#effect-of-the-client-timer) is large when the client is mostly idle.
+
 **Client-limited cells.** The summary marks a sample when the load generator can determine its result. Do not read such a cell as a difference between servers:
 
 - `client-cpu`: the client uses at least 90% of the CPU time of its CPUs.
@@ -410,6 +412,8 @@ It sends `GET /plaintext` over keep-alive connections with up to 64 requests eac
 A sample below 99% of the offered rate counts as missed.
 
 #### Fixed-rate results
+
+These results come from the client before it had its [timer](#effect-of-the-client-timer). Do not compare them with results of the current client.
 
 Runs [51308689938](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308689938) (AMD EPYC 7763) and [51308696875](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308696875) (Intel Xeon 8573C) measure Fang `71ca286`. All 576 samples passed without a failed request and reached the offered rate. The table shows the 80% rate. Each value is the median P99 of four samples in ms, for the EPYC and then the Xeon runner:
 
@@ -432,7 +436,7 @@ These are two runs on two shared runners. They do not establish a general rankin
 
 #### Effect on the measured tail
 
-[Run 51308382881](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308382881) compares this client with the earlier fixed-rate client of the diagnostic branches on four runners (one Xeon 8573C, two Xeon 6975P-C, one EPYC 7763), with 16 pairs per cell and server. In the earlier client, all clients reconnect at the same moment after every 64 requests. All 2,304 samples reached the rate without a failed request. P99 for Fang at 80% rate, as medians with the quartiles of the paired changes:
+[Run 51308382881](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308382881) compares this client, before it had its [timer](#effect-of-the-client-timer), with the earlier fixed-rate client of the diagnostic branches on four runners (one Xeon 8573C, two Xeon 6975P-C, one EPYC 7763), with 16 pairs per cell and server. In the earlier client, all clients reconnect at the same moment after every 64 requests. All 2,304 samples reached the rate without a failed request. P99 for Fang at 80% rate, as medians with the quartiles of the paired changes:
 
 | Placement | Clients | Earlier client, ms | This client, ms | Change |
 | --- | ---: | ---: | ---: | ---: |
@@ -446,6 +450,25 @@ These are two runs on two shared runners. They do not establish a general rankin
 - **Cause:** most of the earlier tail came from the simultaneous reconnects, not from the servers. Axum changes by similar amounts.
 - **Single steps:** opening the first connection early lowers P99 mainly with 256 and 1,024 clients. Spreading the reconnects lowers it further in every cell, by 34% to 88%. Less frequent garbage collection in the client (`GOGC=400`) lowers it further mainly with 1,024 clients.
 - **Cost:** the client does not need less CPU time per request. The change is 0.7% at the median and at most +4.5% in a cell. Its median peak memory with 1,024 clients rises from 74 to 120 MiB.
+
+#### Effect of the client timer
+
+[Run 51816179936](https://github.com/hvckfy/Rattle-Fang/actions/runs/51816179936) for [issue #534](https://github.com/hvckfy/Rattle-Fang/issues/534) compares the client with and without the 100 µs timer. It has 16 samples per cell and server from four runners (Xeon 6975P-C, Xeon 8370C, EPYC 9V45, EPYC 7763). Here the server has one CPU and the client three, at 40% of the capacity. The values are medians in ms, without and then with the timer:
+
+| Clients | Server | P99 of the late sends | P99 |
+| ---: | --- | ---: | ---: |
+| 64 | Fang | 0.96 / 0.07 | 1.12 / 0.17 |
+| 64 | Axum | 0.83 / 0.07 | 1.16 / 0.17 |
+| 256 | Fang | 0.99 / 0.07 | 1.16 / 0.21 |
+| 256 | Axum | 0.78 / 0.07 | 1.06 / 0.20 |
+| 1,024 | Fang | 0.90 / 0.08 | 1.09 / 0.31 |
+| 1,024 | Axum | 0.16 / 0.07 | 0.80 / 0.41 |
+
+- **Client limits:** in these cells, 85 of 96 samples are client-limited without the timer and 3 with it.
+- **Cost:** the client needs 6% to 14% more CPU time per request in these cells, and up to 6% more with shared CPUs or two CPUs each.
+- **Busy client:** with two CPUs each and 80% of the capacity, the timer does not clearly reduce the late sends, and 21 instead of 9 of 96 samples are client-limited.
+
+No request failed. Of all 1,728 samples, which include a 50 µs variant, 14 missed the offered rate.
 
 ### Axum
 
