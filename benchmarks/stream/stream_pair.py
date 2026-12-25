@@ -770,7 +770,7 @@ def kept_files(directory):
 def check_files(report, directory):
     """The files are those that this run leaves and no other: the builds', a log for each server and the tables of the traces."""
     traced = report["tracing"]["available"]
-    names = {"results.json", "summary.md", "progress.jsonl", "provenance.txt", *map(stream_build.record_name, ARMS),
+    names = {"results.json", "summary.md", "progress.jsonl", "provenance.txt", *map(stream_build.record_name, ARMS), *map(stream_build.witness_name, ARMS),
              *(f"{row['logs']}.stderr.log" for row in report["samples"]), *(f"slow-{arm}.stderr.log" for arm in SLOW_ARMS)}
     if traced:
         for workload in TRACE["requests"]:
@@ -934,6 +934,7 @@ def recompute(report, directory):
     for arm in ARMS:
         if json.loads((directory / stream_build.record_name(arm)).read_text()) != metadata["builds"][arm]:
             raise ValueError(f"the evidence of the build {arm} is not that of the report")
+        stream_build.check_witness(metadata["builds"][arm], directory)
     if h2_pair.provenance((directory / "provenance.txt").read_text()) != metadata["provenance"]:
         raise ValueError("provenance.txt is not that of the report")
     return comparison
@@ -1049,6 +1050,8 @@ def main(arguments=None, sampler=sample, tracer=trace):
         builds = {arm: json.loads((args.output / stream_build.record_name(arm)).read_text()) for arm in ARMS}
         if (args.output / "results.json").exists() or (args.output / "progress.jsonl").exists():
             raise ValueError(f"{args.output} already holds a run")
+        for arm in ARMS:
+            stream_build.check_witness(builds[arm], args.output)
         originals = {name: args.bin_dir.resolve() / name for name in ("client", *ARMS)}
         images = controlled.run.binary_identity(originals)
         identical = same_builds(images)

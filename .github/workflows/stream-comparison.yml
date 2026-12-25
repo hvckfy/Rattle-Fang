@@ -154,7 +154,8 @@ jobs:
               install -m 755 bazel-bin/stream/stream_server "$RUNNER_TEMP/stream-bin/$arm"
               # Every action of Fang and of this server ran in this build, with the pinned command, logic, inputs and makers, on
               # the sources, specifications and proofs of this checkout, and the installed file is what the verdict proved. The
-              # record that is kept has no path of this machine, and a replay checks it again.
+              # record and its witness, the graph with the log's entries for these actions, are kept, and a replay makes the
+              # record from the witness again.
               python3 -I stream/stream_build.py --log "$work/log.json" --graph "$work/graph.json" --fang "$tree" \
                 --server "$RUNNER_TEMP/stream-bin/$arm" --arm "$arm" --revision "$revision" \
                 --tree "$(git rev-parse "$revision^{tree}")" --rattle-commit "$RATTLE_COMMIT" \

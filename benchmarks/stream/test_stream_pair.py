@@ -5,6 +5,7 @@ import copy
 import hashlib
 import io
 import json
+import lzma
 import math
 from pathlib import Path
 import shutil
@@ -87,7 +88,9 @@ class Machine:
         return row
 
 
-RECORDS = {identical: {arm: builds.record(arm, server="server" if identical or build_of(arm) == "base" else "faster") for arm in ARMS} for identical in (True, False)}
+PAIRS = {identical: {arm: builds.pair_of(arm, server="server" if identical or build_of(arm) == "base" else "faster") for arm in ARMS} for identical in (True, False)}
+RECORDS = {identical: {arm: found[0] for arm, found in pairs.items()} for identical, pairs in PAIRS.items()}
+WITNESSES = {identical: {arm: lzma.compress(found[1].encode(), preset=0) for arm, found in pairs.items()} for identical, pairs in PAIRS.items()}
 PROVENANCE = "pair source=dispatch\n" + "".join(f"{name}={value}\n" for name, value in pair.pinned_tools().items())
 
 
@@ -104,6 +107,7 @@ def evidence(directory, identical=True):
     (directory / "provenance.txt").write_text(PROVENANCE)
     for arm, found in RECORDS[identical].items():
         (directory / pair.stream_build.record_name(arm)).write_text(json.dumps(found))
+        (directory / pair.stream_build.witness_name(arm)).write_bytes(WITNESSES[identical][arm])
     for name in pair.BUILD_LOGS:
         (directory / name).write_text(name)
 
@@ -793,7 +797,7 @@ class Replay(SavedRun):
                 (line(lambda lines: "".join([*lines, "0" * 64 + "  other.txt\n"])), "exactly the files"), (line(lambda lines: "x" + "".join(lines)), "malformed or repeated"),
                 (line(lambda lines: "".join([*lines, lines[0].replace(lines[0][:64], "0" * 64)])), "malformed or repeated"), (line(lambda lines: ""), "exactly the files"),
                 (lambda folder: (folder / "extra.txt").write_text("x"), "exactly the files"), (lambda folder: (folder / "progress.jsonl").unlink(), "exactly the files"),
-                (lambda folder: (folder / "build-head-1.json").unlink(), "exactly the files"),
+                (lambda folder: (folder / "build-head-1.json").unlink(), "exactly the files"), (lambda folder: (folder / "witness-head-1.json.xz").unlink(), "exactly the files"),
                 *((lambda folder, name=name: (folder / name).write_text((folder / name).read_text() + " "), f"{name} does not have")
                   for name in ("results.json", "summary.md", "progress.jsonl", "provenance.txt", "build-base-2.json"))):
             with self.subTest(reason=reason):
@@ -802,7 +806,12 @@ class Replay(SavedRun):
 
         def swapped(folder):
             (folder / "build-base-1.json").write_text((folder / "build-base-2.json").read_text())
+
+        def exchanged(folder):
+            """The witness of another build, although it is a good one."""
+            (folder / "witness-base-1.json.xz").write_bytes((folder / "witness-base-2.json.xz").read_bytes())
         for change, reason in (
+                (exchanged, "the witness of base-1 gives another record"), (lambda folder: (folder / "witness-head-2.json.xz").write_bytes(b"x"), "the witness of head-2 cannot be read"), (lambda folder: (folder / "witness-base-2.json.xz").unlink(), "the witness of base-2 cannot be read"),
                 (lambda folder: (folder / "summary.md").write_text("x"), "saved summary"), (rows(lambda lines: lines[1:]), "progress.jsonl does not"),
                 (rows(lambda lines: [*lines, lines[-1]]), "progress.jsonl does not"), (rows(lambda lines: [lines[1], lines[0], *lines[2:]]), "progress.jsonl does not"),
                 (rows(lambda lines: [lines[0].replace('"sequence": 1', '"sequence": 2'), *lines[1:]]), "progress.jsonl does not"),
@@ -947,6 +956,9 @@ class Builds(unittest.TestCase):
         evidence(output)
         (output / "build-head-2.json").unlink()
         refused(good, "build-head-2.json")
+        evidence(output)
+        (output / "witness-head-2.json.xz").write_bytes(WITNESSES[True]["base-1"])
+        refused(good, "the witness of head-2 gives another record")
         evidence(output)
         (output / "progress.jsonl").write_text("")
         refused(good, "already holds a run")

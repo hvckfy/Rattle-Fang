@@ -6,6 +6,7 @@ import copy
 import hashlib
 import io
 import json
+import lzma
 import pickle
 from pathlib import Path
 import sys
@@ -26,6 +27,7 @@ COMMIT = {name: name for name in ("src/lib.rt", "src/app.rt", "specs/Lib.antt", 
                                   "proofs/Impls.antt", "proofs/Impls/A.antt")}
 CONTRACTS, THEOREM, TESTS, TYPING = (FANG, "RattleContracts"), (FANG, "RattleTheorem"), (FANG + ".tests", "RattleTheorem"), (FANG, "RattleTyping")
 SERVED, VERDICT, PUBLISH = (SERVER, "RattleTheorem"), (SERVER, "RattleVerdict"), (SERVER, "RattlePublish")
+PROOF_CACHE = build.FOLDERS[SERVER] + "stream_server.theorem.cache"
 
 
 def digest(text):
@@ -44,6 +46,7 @@ def full(path):
 RULES = LIBRARIES + "bazel/"
 PRODUCERS = build.producers({name: ["A.antt", "B/C.antt"] for name, _ in LOGIC})
 REAL_SCRIPTS, build.SCRIPTS = build.SCRIPTS, dict.fromkeys(build.SCRIPTS, digest("library")["hash"])
+REAL_COMPILER, build.COMPILED = build.COMPILED, digest("library")["hash"]
 
 
 class Build:
@@ -66,7 +69,7 @@ class Build:
             if key == PUBLISH:
                 arguments = ["/bin/bash", "-c", build.PUBLISH, "", f"{BIN}/stream/stream_server.verdict", f"{BIN}/stream/stream_server"]
             else:
-                arguments = [full(COMPILER), key[1].removeprefix("Rattle").lower(), "--threads", "4"]
+                arguments = [full(COMPILER), key[1].removeprefix("Rattle").lower()]
                 arguments += [word for name, root in LOGIC[:count] for word in ("--logic", f"{name}={root}")]
                 for flag, values in build.command_of(key, own).items():
                     for value in map(full, values):
@@ -87,7 +90,7 @@ class Build:
         for number, step in enumerate(PRODUCERS):
             def files(path):
                 return [file(f"{full(path)}/{name}", "library") for name in ("A.oantt", "records/built-in")] if path in TREES else [file(full(path), content(path))]
-            words, part = ["4" if word is None else word.replace("{bin}", BIN) for word in step["arguments"]], self.logic[2 * step["logic"][0]:2 * step["logic"][1]]
+            words, part = [word.replace("{bin}", BIN) for word in step["arguments"]], self.logic[2 * step["logic"][0]:2 * step["logic"][1]]
             self.entries.append(dict(
                 commandArgs=words, environmentVariables=copy.deepcopy(step["environment"]), inputs=[found for path in step["reads"] for found in files(path)] + [file(path, "logic") for path in part],
                 listedOutputs=[full(step["output"])], mnemonic=step["mnemonic"], runner="disk cache hit" if number % 2 else "processwrapper-sandbox", cacheHit=bool(number % 2), status="", exitCode=0,
@@ -165,7 +168,7 @@ class Build:
         return Path(folder) / "fang"
 
 
-def record(arm, server="server", library="same", change=lambda made: None, revision=None, installed=None, commit=None):
+def pair_of(arm, server="server", library="same", change=lambda made: None, revision=None, installed=None, commit=None):
     # Making a build takes longer than copying one.
     key = arm, server, library, json.dumps(commit)
     made = pickle.loads(BUILDS.setdefault(key, None) or BUILDS.__setitem__(key, pickle.dumps(Build(arm, server, library, commit))) or BUILDS[key])
@@ -174,6 +177,10 @@ def record(arm, server="server", library="same", change=lambda made: None, revis
         path = Path(folder) / arm
         path.write_text(server if installed is None else installed)
         return build.evidence(made.log(), made.graph, made.check_out(folder), path, arm, revision or ("1" if arm.startswith("base") else "2") * 40, "4" * 40, RATTLE, RUN)
+
+
+def record(*arguments, **named):
+    return pair_of(*arguments, **named)[0]
 
 
 def metadata(records):
@@ -207,9 +214,9 @@ def swap(flag, first, second):
 
 
 # The fixture's folders hold two small sources each.
-REAL_IMAGE = build.LOGIC_IMAGE
-build.LOGIC_IMAGE = build.logic_image([dict(name=name, folder=folder, sources={path: build.image(file(path, "logic")) for path in ("A.antt", "B/C.antt")}, files=2)
-                                       for name, folder in LOGIC])
+REAL_IMAGES = build.LOGIC_IMAGES
+TWO = {path: build.image(file(path, "logic")) for path in ("A.antt", "B/C.antt")}
+build.LOGIC_IMAGES = build.logic_images([dict(name=name, folder=folder, sources=TWO, **build.tree_of(TWO)) for name, folder in LOGIC])
 
 
 class Evidence(unittest.TestCase):
@@ -237,8 +244,11 @@ class Evidence(unittest.TestCase):
         self.assertEqual({path: maker for path, maker in build.MAKERS.items() if path.startswith(RULES)} | {COMPILER: build.MAKERS[COMPILER]}, {
             COMPILER: "@@rattle+//:bootstrapped Genrule", RULES + "logic.hashes": "@@rattle+//bazel:logic Action", RULES + "linux_logic.hashes": "@@rattle+//bazel:linux_logic Action",
             RULES + "checked_logic": "@@rattle+//bazel:checked_logic RattleLogic", RULES + "checked_linux_logic": "@@rattle+//bazel:checked_linux_logic RattleLogic"})
+        # The threads that a build has on a machine with four CPUs, for each of the eleven actions but the copy.
+        self.assertEqual([build.command_of(key, commit)["--threads"] for key in list(ACTIONS)[:-1]], [["1"]] * 2 + [["12"]] * 4 + [["1"]] + [["12"]] * 3)
+        self.assertEqual([step["arguments"][step["arguments"].index("--threads") + 1] for step in PRODUCERS[-2:]], ["12", "12"])
         self.assertEqual(build.command_of(TESTS, commit), {
-            "--crate-name": ["fang"], "--output": ["bin/external/fang+/fang.tests.theorem"], "--tests": [""], "--untracked": ["external/fang+/src/lib.rt"],
+            "--crate-name": ["fang"], "--output": ["bin/external/fang+/fang.tests.theorem"], "--threads": ["12"], "--tests": [""], "--untracked": ["external/fang+/src/lib.rt"],
             "--logic-hashes": ["bin/external/rattle+/bazel/logic.hashes"], "--checked-logic": ["bin/external/rattle+/bazel/checked_logic"],
             "--interface": [f"bin/external/rattle+/library/{name}/{name}.rti" for name in ("core", "std")],
             "--contracts": [f"bin/external/rattle+/library/{name}/{name}.contracts" for name in ("core", "os", "access", "global", "alloc", "heap", "std")],
@@ -326,7 +336,7 @@ class Evidence(unittest.TestCase):
                 (TYPING, value("--contracts", "evil"), "other values of --contracts"), (SERVED, swap("--contracts", 0, 1), "other values of --contracts"),
                 (CONTRACTS, value("--library-crates", "core"), "other values of --library-crates"),
                 (SERVED, value("--output", f"{BIN}/stream/other.theorem"), "other values of --output"), (SERVED, value("--crate-name", "x"), "other values of --crate-name"),
-                (VERDICT, value("--threads", "0"), "strange number of threads"), (VERDICT, add("--threads"), "--threads 2 times"), (VERDICT, drop("--threads"), "--threads 0 times"),
+                *((key, value("--threads", other), "other values of --threads") for key, other in ((VERDICT, "0"), (VERDICT, "8"), (SERVED, "1"), ((SERVER, "RattleBodies"), "12"))), (VERDICT, add("--threads"), "--threads 2 times"), (VERDICT, drop("--threads"), "--threads 0 times"),
                 (SERVED, word(1, "typing"), "not that of the compiler"), (SERVED, word(0, "evil/rattle"), "not that of the compiler"), (SERVED, word(0, "/bin/rattle"), "not that of the compiler"),
                 (PUBLISH, word(0, "/evil/bash"), "copy of its verdict"), (PUBLISH, word(2, 'cp /other "$2"'), "copy of its verdict"), (PUBLISH, word(4, f"{BIN}/stream/other"), "copy of its verdict")):
             with self.subTest(key=key):
@@ -373,7 +383,7 @@ class Evidence(unittest.TestCase):
         for change, names in ((lambda made, key: made.detach(key, path), "A.antt"), (lambda made, key: made.attach(key, LOGIC[0][1] + "/D.antt"), "A.antt B/C.antt D.antt"),
                               (lambda made, key: next(item for item in made.entry(key)["inputs"] if item["path"] == path).update(digest=digest("evil")), "A.antt B/C.antt")):
             self.refuse("other sources of the logic than the pinned compiler", everywhere(change, names))
-        with unittest.mock.patch.object(build, "LOGIC_IMAGE", REAL_IMAGE):
+        with unittest.mock.patch.object(build, "LOGIC_IMAGES", REAL_IMAGES):
             self.refuse("other sources of the logic than the pinned compiler", lambda made: None)
         self.refuse("logic of the pinned compiler", lambda made: made.edit((SERVER, "RattleBodies"), add("--logic", "=".join(first))))
 
@@ -382,7 +392,7 @@ class Evidence(unittest.TestCase):
         for name in ("specs/Extra.antt", "specs/Http2/More.antt", "lemmas/More.antt", "proofs/Extra.antt", "proofs/Http2/More.antt", "proofs/Impls/B.antt", "src/more.rt", "src/data.txt"):
             with self.subTest(name=name):
                 found = record("base-1", commit=COMMIT | {name: "more"})
-                self.assertEqual(found["files"][SOURCES + name] | dict(id=0), dict(id=0, maker=None, files=1, bytes=4, sha256=digest("more")["hash"]))
+                self.assertEqual(found["files"][SOURCES + name] | dict(id=0), dict(id=0, maker=None, tree=False, files=1, bytes=4, sha256=digest("more")["hash"]))
         record("base-1", commit={"src/lib.rt": "", "specs/Lib.antt": "", "proofs/Lib.antt": ""})
         # A commit without specifications, without proofs or without both gives the steps no flag for them.
         for names in (("specs/Lib.antt",), ("proofs/Lib.antt",), ()):
@@ -529,6 +539,86 @@ class Evidence(unittest.TestCase):
             with unittest.mock.patch.dict(build.SCRIPTS, {path: REAL_SCRIPTS[path]}):
                 self.refuse(f"another {path.rpartition('/')[2]} than the pinned rules", lambda made: None)
 
+    def test_the_pins_are_those_of_the_real_compiler(self):
+        self.assertEqual(REAL_COMPILER, "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0")
+        # The count and the hash over the folders are those of the hosted A/A run 51781527614.
+        self.assertEqual(REAL_IMAGES[:2], (1759, "0bbe1f9e537930b499621864a0ba557136df2e691b5976a519ded5bbe664d86e"))
+        # Each of the three is needed: two sources of a folder exchanged, one byte moved from one to the other, and a source more.
+        with unittest.mock.patch.object(build, "COMPILED", REAL_COMPILER):
+            self.refuse("another compiler than the pinned one", lambda made: None)
+        for place in range(3):
+            pins = list(build.LOGIC_IMAGES)
+            pins[place] = REAL_IMAGES[place]
+            with self.subTest(place), unittest.mock.patch.object(build, "LOGIC_IMAGES", tuple(pins)):
+                self.refuse("other sources of the logic than the pinned compiler", lambda made: None)
+
+    def test_a_directory_is_no_file(self):
+        """What a rule declares a directory or a file is one in the graph too, whatever the log has below its path."""
+        def retype(path):
+            def change(made):
+                artifact = made.graph["artifacts"][made.ids[path] - 1]
+                if not artifact.pop("isTreeArtifact", False):
+                    artifact.update(isTreeArtifact=True)
+            return change
+        for path, reason in ((PROOF_CACHE, "a file in place of a directory"), (build.FOLDERS[SERVER] + "stream_server", "a directory in place of a file"),
+                             (TREES[0], "made other files|did not read exactly"), (COMPILER, "did not read exactly"), (PRODUCERS[1]["output"], "made other files|did not read exactly")):
+            with self.subTest(path):
+                self.refuse(reason, retype(path))
+
+        # The log agrees: one file below the path of a hash list, for the step that makes it and for those that read it.
+        def moved(made):
+            path = PRODUCERS[1]["output"]
+            retype(path)(made)
+            for entry in made.entries:
+                for item in (*entry.get("inputs", ()), *entry.get("actualOutputs", ())):
+                    if item["path"] == full(path):
+                        item["path"] += "/part"
+        self.refuse("does not name what Action of .*:compiler_logic made", moved)
+
+    def test_the_witness_gives_the_record_again(self):
+        """The graph and the entries that are kept, and nothing else, make the same record in a replay. Whatever else they say is refused."""
+        found, witness = pair_of("base-1")
+        found = json.loads(json.dumps(found))
+        held = json.loads(witness)
+        self.assertEqual((set(held), len(held["log"])), ({"graph", "log"}, 18))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "witness-base-1.json.xz"
+
+            def check(content, record=found):
+                path.write_bytes(content)
+                build.check_witness(record, Path(folder))
+
+            def packed(change, sealed=True):
+                """A changed witness, whose hash the record has too if it is sealed."""
+                changed = json.loads(witness)
+                change(changed)
+                text = json.dumps(changed)
+                return lzma.compress(text.encode(), preset=0), dict(found, witness_sha256=hashlib.sha256(text.encode()).hexdigest()) if sealed else found
+            check(lzma.compress(witness.encode()))
+            self.assertIs(check(*packed(lambda held: None)), None)
+            for name, change, reason in (
+                    ("an entry less", lambda held: held["log"].pop(0), "does not hold every action"), ("a producer less", lambda held: held["log"].pop(), "do not have RattleLogic"),
+                    ("an entry twice", lambda held: held["log"].append(held["log"][0]), "twice"), ("a producer twice", lambda held: held["log"].append(held["log"][-1]), "twice"),
+                    ("another action", lambda held: held["log"].append(dict(targetLabel="@@evil//:evil", mnemonic="Genrule")), "does not know"),
+                    ("another time", lambda held: held["log"][0]["metrics"].update(startTime="2026-12-24T00:00:00Z"), "gives another record"),
+                    ("another runner", lambda held: held["log"][-1].update(runner="remote cache hit", cacheHit=True), "gives another record"),
+                    ("another source", lambda held: [item.update(digest=digest("evil")) for entry in held["log"] for item in entry["inputs"] if item["path"].endswith("lib.rt")], "gives another record"),
+                    ("a graph less", lambda held: held.pop("graph"), "malformed"), ("more", lambda held: held.update(more=1), "malformed"), ("no actions", lambda held: held["graph"].pop("actions"), "malformed"),
+                    ("no list", lambda held: held.update(log=[1]), "malformed")):
+                with self.subTest(name), self.assertRaisesRegex(build.Refused, reason):
+                    check(*packed(change))
+            # The same content in another spelling has another hash than the record says.
+            with self.assertRaisesRegex(build.Refused, "gives another record"):
+                check(*packed(lambda held: None, sealed=False))
+            for content in (b"", b"no archive", lzma.compress(witness.encode())[:-20], lzma.compress(b"\xff")):
+                with self.subTest(content[:10]), self.assertRaisesRegex(build.Refused, "cannot be read"):
+                    check(content)
+            path.unlink()
+            with self.assertRaisesRegex(build.Refused, "cannot be read"):
+                build.check_witness(found, Path(folder))
+            with self.assertRaisesRegex(build.Refused, "gives another record"):
+                check(lzma.compress(witness.encode()), dict(found, library_actions_from_a_cache=0, actions=[]))
+
     def test_a_file_may_not_be_made_in_another_folder(self):
         """Not even when the log and the graph agree about it, and no other action reads the file."""
         unread = {path for key, names in ACTIONS.items() for path in (build.folder_of(key[0]) + name for name in names)} - {path for key in ACTIONS for path in build.reads_of(key, [SOURCES + name for name in COMMIT])}
@@ -616,7 +706,8 @@ def producer_damage(number):
             (row(lambda found: found["inputs"][path].update(maker="@@evil//:evil Genrule")), "the one made before|with another"), (row(lambda found: found["inputs"][path].update(files=9)), "the one made before|with another"),
             (row(lambda found: found["output"].update(path="bin/x")), "does not name what"), (row(lambda found: found["output"].update(bytes=0)), "does not name what"),
             (row(lambda found: found["output"].update(id=None)), "does not name what"), (row(lambda found: found["output"].update(sha256="x")), "does not name what"), (row(lambda found: found.update(runner=7)), "does not say how"),
-                (lambda record: record["producers"].__setitem__(number, list(record["producers"][number])), "in its place"), *((row(lambda found, files=files: found["output"].update(files=files)), "does not name what") for files in (0, None, "x")), (row(lambda found: found["output"].update(sha256="5" * 64)), "the one made before|was built with another"))
+                (lambda record: record["producers"].__setitem__(number, list(record["producers"][number])), "in its place"), *((row(lambda found, files=files: found["output"].update(files=files)), "does not name what") for files in (0, None, "x")), (row(lambda found: found["output"].update(tree=not found["output"]["tree"])), "does not name what"),
+                *((row(lambda found, path=path: found["inputs"][path].update(tree=not found["inputs"][path]["tree"])), "with another|than the one made before") for path in PRODUCERS[number]["reads"]), (row(lambda found: found["output"].update(sha256="5" * 64)), "the one made before|was built with another"))
 
 
 class Records(unittest.TestCase):
@@ -675,13 +766,13 @@ class Records(unittest.TestCase):
                 (lambda records, kept: records["head-1"].update(rattle_commit="5" * 40), "another commit"),
                 (lambda records, kept: records["base-2"].update(tree="5" * 40), "other sources"),
                 *((other("base-2", SOURCES + name), "other sources") for name in COMMIT), (other("base-2", FIXTURE), "another library, checked logic or server's source"),
-                (lambda records, kept: records["base-2"]["actions"][3]["arguments"].__setitem__(3, "5"), "other commands"),
-                (alike("head-2", COMPILER, build.BUILT), "one compiler"), (alike("head-1", LIBRARIES + "bazel/linux_logic.hashes"), "another library, checked logic"),
+                (lambda records, kept: swap("--antt", 0, 1)(records["base-2"]["actions"][3]["arguments"]), "other commands"),
+                (alike("head-2", COMPILER, build.BUILT), "another compiler than the pinned one"), (alike("head-1", LIBRARIES + "bazel/linux_logic.hashes"), "another library, checked logic"),
                 (alike("head-1", TREES[1]), "another library, checked logic"), (other("head-1", TREES[1]), "another checked_linux_logic than"), (other("head-2", COMPILER), "another rattle than"),
                 (lambda records, kept: records["head-1"]["files"][TREES[0]].update(files=3), "another checked_logic than"),
                 # The two lists that no step of Fang reads.
                 (alike("head-1", LIBRARIES + "bazel/compiler_logic.hashes", bytes=5), "made in another way"), (alike("head-1", LIBRARIES + "bazel/compiler_logic.hashes"), "made in another way"), (alike("base-2", LIBRARIES + "bazel/stated_logic.hashes"), "made in another way"),
-                (lambda records, kept: [row["arguments"].__setitem__(row["arguments"].index("--threads") + 1, "5") for row in records["head-1"]["producers"] if "--threads" in row["arguments"]], "made in another way"),
+                (lambda records, kept: [row["arguments"].__setitem__(row["arguments"].index("--threads") + 1, "8") for row in records["head-1"]["producers"] if "--threads" in row["arguments"]], "another command of RattleLogic"),
                 (other("base-2", LIBRARIES + "library/std/std.theorem"), "another library, checked logic"), (lambda records, kept: records["head-2"]["logic"][7].update(sha256="5" * 64), "does not list the sources of its logic"),
                 (lambda records, kept: kept["binaries"].update({"head-2": dict(bytes=6, sha256="5" * 64)}), "not the server that its build made")):
             with self.subTest(reason=reason):
@@ -720,7 +811,7 @@ class Records(unittest.TestCase):
                 (base(lambda record: record["actions"][6]["inputs"].append(record["files"][proof]["id"])), "with other inputs"),
                 (top(files=None), "malformed file"), (files(theorem, more=1), "malformed file"), (files(theorem, sha256="x"), "malformed file"), (files(theorem, bytes=-1), "malformed file"),
                 (files(theorem, maker=None), "from None"), (files(theorem, maker=f"{FANG} RattleTyping"), "from @@fang"), (files(proof, maker="@@evil//:evil Genrule"), "from @@evil"),
-                (files(theorem, files=2), "with 2 files"), (files(theorem, files=True), "with True files"), (files(TREES[0], files=0), "with 0 files"),
+                (files(theorem, tree=True), "as a directory with 1 files"), (files(theorem, tree=None), "as a file with 1 files"), (files(TREES[0], tree=False), "as a file with 2 files"), (files(theorem, files=2), "with 2 files"), (files(theorem, files=True), "with True files"), (files(TREES[0], files=0), "with 0 files"),
                 (files(theorem, id=None), "does not name the artifact"), (files(theorem, id=True), "does not name the artifact"),
                 (base(lambda record: record["files"][theorem].update(id=record["files"][proof]["id"])), "one artifact for two files"),
                 (base(lambda record: record["files"].pop(proof)), "0 times|. times and not|other inputs"), (base(lambda record: record["files"].pop(theorem)), "does not name what"),

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Keep the evidence that one build of the stream server ran by itself: from Bazel's execution log, its action graph, the
 checked-out commit and the installed file. The record holds the commands of Fang and of the server and every file that they
-read or made, with its artifact, maker and hash. Its paths are those of the build and none is that of the machine, so a
-replay checks all of it again without the log and the graph."""
+read or made, with its artifact, maker and hash. Its paths are those of the build and none is that of the machine. The
+whole graph and the log's entries for these actions stay beside it as its witness, so a replay makes the record again."""
 
 import argparse
 import hashlib
 import json
+import lzma
 from pathlib import Path
 import re
 import sys
@@ -47,11 +48,14 @@ LOGIC = tuple((name, "external/rattle+" + folder) for name, folder in (
     ("text", "/antt/lib/native-text/src"), ("RattleChecker", "/logic/checker/src"), ("RattleLinuxDescriptors", "/logic/linux/descriptors/src"),
     ("RattleReordering", "/logic/reordering/src"), ("RattleLinuxHost", "/logic/linux/host/src"),
 ))
-# How many sources these folders have, and the SHA-256 over all of them: `logic_image`. Another compiler needs new values here.
-LOGIC_IMAGE = (1759, "5ece5928df0a0ce15feb30f6c41fc9242866a43dd6710b1e95c27a4c115a46e1")
+# How many sources these folders have, with the SHA-256 over the folders and over every source with its size: `logic_images`. The
+# compiler is a file of its own build, so its hash is pinned here too. Another compiler needs new values in all three.
+LOGIC_IMAGES = (1759, "0bbe1f9e537930b499621864a0ba557136df2e691b5976a519ded5bbe664d86e", "5ece5928df0a0ce15feb30f6c41fc9242866a43dd6710b1e95c27a4c115a46e1")
+COMPILED = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
 LIBRARY = ("core", "os", "access", "global", "alloc", "heap", "std")
 ALONE = ("-O3", "--no-fallback", "--tests")
-THREADS = r"[1-9]\d*"
+# The rules ask for so many threads whatever the machine has: one for the steps that only read code, and twelve where proofs are checked.
+THREADS = {"RattleBodies": "1", "RattleInterface": "1", "RattleContracts": "12", "RattleTheorem": "12", "RattleTyping": "12", "RattleVerdict": "12", "RattleLogic": "12"}
 ENVIRONMENT = [dict(name="GLIBC_TUNABLES", value="glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1:glibc.malloc.tcache_count=1000")]
 # In a record `bin/` stands for the folder of Bazel's outputs.
 RATTLE, FOLDERS = "bin/external/rattle+/", {FANG: "bin/external/fang+/", SERVER: "bin/stream/"}
@@ -84,7 +88,7 @@ PATH = [dict(name="PATH", value="/bin:/usr/bin:/usr/local/bin")]
 
 def producers(sources):
     """The seven actions that make the compiler, the hashes of the logic and the checked logic, in their order, with the logic's
-    sources by name. In their commands `{bin}` stands for Bazel's folder of outputs, and None for the number of threads."""
+    sources by name. In their commands `{bin}` stands for Bazel's folder of outputs."""
     rules = RATTLE + "bazel/"
 
     def full(path):
@@ -103,7 +107,7 @@ def producers(sources):
         # The second starts from a copy of what the first one checked.
         copied = "" if output == TREES[0] else f"cp -RL {full(TREES[0])}/. {full(output)}\nchmod -R u+w {full(output)}\n"
         found.append(dict(owner=f"@@rattle+//bazel:{name_of(output)}", mnemonic="RattleLogic", environment=ENVIRONMENT, arguments=[
-            "/bin/bash", "-c", f'set -e\n{copied}exec {full(COMPILER)} "$@"', "", "logic", "--crate-name", name_of(output), "--output", full(output), "--threads", None,
+            "/bin/bash", "-c", f'set -e\n{copied}exec {full(COMPILER)} "$@"', "", "logic", "--crate-name", name_of(output), "--output", full(output), "--threads", THREADS["RattleLogic"],
             "--logic-hashes", full(f"{rules}{hashes}.hashes"), *(word for library, folder in LOGIC[:count] for word in ("--logic", f"{library}={folder}"))],
             reads=[COMPILER, f"{rules}{hashes}.hashes", *([TREES[0]] if copied else [])], logic=[0, count], output=output))
     return found
@@ -197,7 +201,7 @@ ROLES = {(FANG, "RattleContracts"): {"--antt": "specs"}, (FANG, "RattleTheorem")
 
 
 def command_of(key, files=()):
-    """The flags of an action with their values, without the number of threads and the logic. The specifications and proofs
+    """The flags of an action with their values, without the logic. The specifications and proofs
     are all those among the files. So a flag with which a step proves less, tries again with a weaker build or assumes
     something cannot slip in, whatever its name is, and neither can another file."""
     (owner, mnemonic), outputs, folder = key, ACTIONS[key], folder_of(key[0])
@@ -210,7 +214,7 @@ def command_of(key, files=()):
 
     def used(ending):
         return library(ending, ("core",)) + [fang + ending] * served + library(ending, ("std",))
-    found = {"--crate-name": [crate], "--output": [folder + outputs[0]]}
+    found = {"--crate-name": [crate], "--output": [folder + outputs[0]], "--threads": [THREADS[mnemonic]]}
     if command in ("interface", "bodies"):
         return found | {"files": [source], "--interface": used(".rti"), "--codegen-interface": used(".rtc"),
                         "--codegen-output" if command == "interface" else "--export-output": [folder + outputs[1]]}
@@ -261,10 +265,9 @@ def check_command(key, arguments, files):
         return
     need(arguments[:2] == [COMPILER, key[1].removeprefix("Rattle").lower()], f"{what} is not that of the compiler")
     found, wanted = values_of(arguments[2:]), command_of(key, files)
-    need(set(found) <= {*wanted, "--threads"}, f"{what} has a flag that this build must not have: {sorted(set(found) - {*wanted, '--threads'})}")
-    for flag, values in (wanted | {"--threads": [None]}).items():
+    need(set(found) <= set(wanted), f"{what} has a flag that this build must not have: {sorted(set(found) - set(wanted))}")
+    for flag, values in wanted.items():
         need(len(found.get(flag, ())) == len(values), f"{what} has {flag} {len(found.get(flag, ()))} times and not {len(values)} times")
-    need(re.fullmatch(THREADS, found["--threads"][0] or ""), f"{what} has a strange number of threads")
     for flag, values in wanted.items():
         # Only the order of specifications and proofs is that of the rules' search.
         need((sorted(found[flag], key=str) if flag in ROLES.get(key, ()) and values else found.get(flag, [])) == values, f"{what} has other values of {flag}")
@@ -329,10 +332,12 @@ def tree_of(images):
     return dict(files=len(images), bytes=sum(value["bytes"] for value in images.values()), sha256=hashlib.sha256(lines.encode()).hexdigest())
 
 
-def logic_image(rows):
-    """How many sources the folders of the logic have together, and the hash over their names and folders and each source's path, size and content."""
+def logic_images(rows):
+    """How many sources the folders of the logic have together, and two hashes: over the names and folders with the image of each folder,
+    and over them with each source's path, size and content."""
+    folders = "".join(f"{row['name']}={row['folder']} {row['files']} {row['bytes']} {row['sha256']}\n" for row in rows)
     lines = "".join(f"{row['name']}={row['folder']} {row['files']}\n" + "".join(f"{value['bytes']} {value['sha256']}  {path}\n" for path, value in sorted(row["sources"].items())) for row in rows)
-    return sum(len(row["sources"]) for row in rows), hashlib.sha256(lines.encode()).hexdigest()
+    return sum(len(row["sources"]) for row in rows), *(hashlib.sha256(text.encode()).hexdigest() for text in (folders, lines))
 
 
 def checkout_of(fang):
@@ -342,26 +347,41 @@ def checkout_of(fang):
     return {path: hashlib.sha256(file.read_bytes()).hexdigest() for path, file in (found | {FIXTURE: Path(__file__).resolve().with_name("stream_server.rt")}).items()}
 
 
+BEHIND = tuple((step["owner"], step["mnemonic"]) for step in producers({name: [] for name, _ in LOGIC}))
+
+
 def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
-    """Check one build and return its record. `log` is the text of the execution log, `graph` the action graph of the whole
-    server with command lines, `fang` the checkout of the commit, `server` the installed file and `run` the id and attempt
-    of the run that built it."""
-    entries, behind, cached = {}, {}, 0
-    artifacts, makers, steps = read_graph(graph)
-    made_before = {(step["owner"], step["mnemonic"]) for step in producers({name: [] for name, _ in LOGIC})}
+    """Check one build. Return its record and the text of its witness: the whole action graph and the log's entries that the record
+    is made from. `log` is the text of the execution log, `graph` the action graph of the whole server with command lines, `fang`
+    the checkout of the commit, `server` the installed file and `run` the id and attempt of the run that built it."""
+    entries, cached = [], 0
     for entry in spawns(log):
-        owner = entry.get("targetLabel", "")
-        if not owner.startswith(("//", "@@fang")):
-            cached += bool(entry.get("cacheHit"))
-            if (owner, entry.get("mnemonic")) in made_before:
-                need((owner, entry["mnemonic"]) not in behind, f"the build ran {entry['mnemonic']} of {owner} twice")
-                behind[owner, entry["mnemonic"]] = entry
-            continue
-        key = owner, entry.get("mnemonic")
-        need(key in ACTIONS, f"the build ran {key[1]} of {owner}, which this harness does not know")
-        need(key not in entries, f"the build ran {key[1]} of {owner} twice")
+        own = entry.get("targetLabel", "").startswith(("//", "@@fang"))
+        cached += not own and bool(entry.get("cacheHit"))
+        if own or (entry.get("targetLabel"), entry.get("mnemonic")) in BEHIND:
+            entries.append(entry)
+    need(server.is_file() and not server.is_symlink(), "the installed server is not a plain file")
+    witness = json.dumps(dict(graph=graph, log=entries), separators=(",", ":"))
+    record = record_of(witness, dict(
+        arm=arm, run=run, revision=revision, tree=tree, rattle_commit=rattle, library_actions_from_a_cache=cached, log_sha256=hashlib.sha256(log.encode()).hexdigest(),
+        server=dict(bytes=server.stat().st_size, sha256=hashlib.sha256(server.read_bytes()).hexdigest())))
+    check_record(record, arm)
+    commit, found = checkout_of(fang), {path: value["sha256"] for path, value in record["files"].items() if value["maker"] is None}
+    need(found == commit, f"the sources, specifications and proofs are not those of the commit: {sorted(path for path in found.keys() | commit.keys() if found.get(path) != commit.get(path))[:3]}")
+    return record, witness
+
+
+def record_of(witness, given):
+    """The record of a build from its witness, when it is made and again in every replay. `given` is what the witness does not have."""
+    held = json.loads(witness)
+    need(set(held) == {"graph", "log"}, "the witness of a build is malformed")
+    entries, (artifacts, makers, steps) = {}, read_graph(held["graph"])
+    for entry in held["log"]:
+        key = entry.get("targetLabel", ""), entry.get("mnemonic")
+        need(key in ACTIONS or key in BEHIND, f"the build ran {key[1]} of {key[0]}, which this harness does not know")
+        need(key not in entries, f"the build ran {key[1]} of {key[0]} twice")
         entries[key] = entry
-    need(set(entries) == set(ACTIONS), f"the log does not hold every action of Fang and of the server: {sorted(set(ACTIONS) - set(entries))}")
+    need(set(ACTIONS) <= set(entries), f"the log does not hold every action of Fang and of the server: {sorted(set(ACTIONS) - set(entries))}")
     others, steps = steps, chosen(steps)
     out = next(iter(steps[SERVER, "RattlePublish"]["outputs"])).removesuffix("/stream/stream_server")
     need(re.fullmatch(r"bazel-out/[\w-]+/bin", out), "the server is not in Bazel's folder of outputs")
@@ -374,14 +394,22 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
 
     def keep(path, value, what):
         """Keep a file with its artifact and maker. Whoever reads it again must find the same one."""
-        found = dict(id=artifacts[path]["id"], maker=makers.get(path), **dict(files=1) | value)
+        found = dict(id=artifacts[path]["id"], maker=makers.get(path), **typed(path, value))
         need(files.setdefault(short(path), found) == found, f"{what} read another {name_of(path)} than another action read or made")
+
+    def is_tree(path):
+        """Whether the graph declares a directory there."""
+        return bool(artifacts[path].get("isTreeArtifact"))
+
+    def typed(path, value):
+        return dict(tree=is_tree(path), files=1) | value
+
     def read_by(entry, step, what):
         """What an action read, by the paths of the graph, each with the files that the log has there."""
         # The log names the files of a directory and the graph names the directory. Otherwise both name the same files.
         read = {file["path"]: image(file) for file in entry["inputs"]}
         need(len(read) == len(entry["inputs"]), f"{what} read a file twice")
-        named = {path: {path: read.pop(path)} if path in read else {} for path in step["inputs"] if not artifacts[path].get("isTreeArtifact")}
+        named = {path: {path: read.pop(path)} if path in read else {} for path in step["inputs"] if not is_tree(path)}
         for path in step["inputs"] - set(named):
             named[path] = {file: read.pop(file) for file in [file for file in read if file.startswith(path + "/")]}
         need(not read and all(named.values()), f"{what} did not read exactly the files of the graph: {sorted(map(short, [*read, *(path for path, found in named.items() if not found)]))[:3]}")
@@ -389,7 +417,7 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
 
     def image_of(path, found):
         """The image of a file, or of a directory with the files that the log has in it."""
-        return tree_of({file.removeprefix(path + "/"): value for file, value in found.items()}) if artifacts[path].get("isTreeArtifact") else dict(files=1) | found[path]
+        return typed(path, tree_of({file.removeprefix(path + "/"): value for file, value in found.items()}) if is_tree(path) else found[path])
     for key in ACTIONS:
         entry, step, (owner, mnemonic) = entries[key], steps[key], key
         what = f"{mnemonic} of {owner}"
@@ -400,6 +428,7 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
         need(entry["commandArgs"] == step["arguments"], f"{what} ran a command that is not the graph's")
         need(sorted(entry["listedOutputs"]) == sorted(step["outputs"]) and step["outputs"] == {f"{out}/{(folder_of(owner) + name).removeprefix('bin/')}" for name in ACTIONS[key]},
              f"{what} makes other files: {entry['listedOutputs']}")
+        need(all(is_tree(path) == path.endswith(".cache") for path in step["outputs"]), f"{what} makes a directory in place of a file, or a file in place of a directory")
         made = {file["path"]: file for file in entry["actualOutputs"]}
         for path in sorted(step["outputs"]):
             if not path.endswith(".cache"):
@@ -426,8 +455,8 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
         key = wanted["owner"], wanted["mnemonic"]
         what = f"{key[1]} of {key[0]}"
         found = [step for step in others if (step["owner"], step["mnemonic"]) == key]
-        need(len(found) == 1 and key in behind, f"the log and the graph do not have {what} once")
-        step, entry, output = found[0], behind[key], f"{out}/{wanted['output'].removeprefix('bin/')}"
+        need(len(found) == 1 and key in entries, f"the log and the graph do not have {what} once")
+        step, entry, output = found[0], entries[key], f"{out}/{wanted['output'].removeprefix('bin/')}"
         need(type(entry["exitCode"]) is int and entry["exitCode"] == 0 and entry["status"] == "", f"{what} did not end well")
         need(entry["environmentVariables"] == step["environment"], f"{what} ran in an environment that is not the graph's")
         need(entry["commandArgs"] == step["arguments"], f"{what} ran a command that is not the graph's")
@@ -438,28 +467,21 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
             images = {path: named.pop(path)[path] for path in logic[name] if path in named}
             need(images == logic[name], f"{what} read other sources of {name}")
         images = {file["path"]: image(file) for file in entry["actualOutputs"]}
-        need(images and len(images) == len(entry["actualOutputs"]) and all(path == output or artifacts[output].get("isTreeArtifact") and path.startswith(output + "/") for path in images),
+        need(images and len(images) == len(entry["actualOutputs"]) and all(path.startswith(output + "/") if is_tree(output) else path == output for path in images),
              f"{what} made other files than the graph says")
         making.append(dict(owner=key[0], mnemonic=key[1], runner=entry["runner"], cached=entry["cacheHit"], arguments=[word.replace(out + "/", "{bin}/") for word in step["arguments"]],
                            environment=entry["environmentVariables"], logic=wanted["logic"],
                            inputs={short(path): dict(id=artifacts[path]["id"], maker=makers.get(path), **image_of(path, read)) for path, read in sorted(named.items())},
                            output=dict(path=wanted["output"], id=artifacts[output]["id"], **image_of(output, images))))
-    need(server.is_file() and not server.is_symlink(), "the installed server is not a plain file")
-    starts = [entry["metrics"]["startTime"] for entry in entries.values()]
-    record = dict(
-        arm=arm, run=run, revision=revision, tree=tree, rattle_commit=rattle, library_actions_from_a_cache=cached,
-        log_sha256=hashlib.sha256(log.encode()).hexdigest(), started=min(starts), last_started=max(starts), actions=rows,
-        files=dict(sorted(files.items())), producers=making,
+    starts = [entries[key]["metrics"]["startTime"] for key in ACTIONS]
+    return dict(
+        given, witness_sha256=hashlib.sha256(witness.encode()).hexdigest(), started=min(starts), last_started=max(starts), actions=rows, files=dict(sorted(files.items())), producers=making,
         logic=[dict(name=name, folder=folder, **tree_of(found), sources=dict(sorted(found.items()))) for name, folder in LOGIC
-               for found in [{path.removeprefix(folder + "/"): value for path, value in logic[name].items()}]],
-        server=dict(bytes=server.stat().st_size, sha256=hashlib.sha256(server.read_bytes()).hexdigest()))
-    check_record(record, arm)
-    commit, found = checkout_of(fang), {path: value["sha256"] for path, value in files.items() if value["maker"] is None}
-    need(found == commit, f"the sources, specifications and proofs are not those of the commit: {sorted(path for path in found.keys() | commit.keys() if found.get(path) != commit.get(path))[:3]}")
-    return record
+               for found in [{path.removeprefix(folder + "/"): value for path, value in logic[name].items()}]])
 
 
-KEYS = {"arm", "run", "revision", "tree", "rattle_commit", "library_actions_from_a_cache", "log_sha256", "started", "last_started", "actions", "files", "producers", "logic", "server"}
+GIVEN = ("arm", "run", "revision", "tree", "rattle_commit", "library_actions_from_a_cache", "log_sha256", "server")
+KEYS = {*GIVEN, "witness_sha256", "started", "last_started", "actions", "files", "producers", "logic"}
 
 
 def is_image(value, *more):
@@ -467,14 +489,19 @@ def is_image(value, *more):
             and type(value["sha256"]) is str and bool(HASH.fullmatch(value["sha256"])))
 
 
+def has_shape(value, path):
+    """A directory where the rules declare one, with files in it, and one regular file everywhere else."""
+    return value["tree"] is (path in TREES) and type(value["files"]) is int and (value["files"] > 0 if value["tree"] else value["files"] == 1)
+
+
 def check_files(files, arm):
     """Every file of a record is one that these actions may read or make, with its artifact and the maker that the rules give it."""
-    need(isinstance(files, dict) and all(is_image(value, "id", "maker", "files") for value in files.values()), f"{arm} has a malformed file")
+    need(isinstance(files, dict) and all(is_image(value, "id", "maker", "tree", "files") for value in files.values()), f"{arm} has a malformed file")
     for path, value in files.items():
         source = path == FIXTURE or path.startswith(SOURCES + "src/") or (path.startswith((SOURCES + "specs/", SOURCES + "lemmas/", SOURCES + "proofs/")) and path.endswith(".antt"))
         need((path in MAKERS or source) and not {"", ".", ".."} & set(path.split("/")), f"{arm} has a file that no action of Fang or of the server may read or make: {path}")
         need(value["maker"] == MAKERS.get(path), f"{arm} has {path} from {value['maker']}")
-        need(type(value["files"]) is int and (value["files"] > 0 if path in TREES else value["files"] == 1), f"{arm} has {path} with {value['files']} files")
+        need(has_shape(value, path), f"{arm} has {path} as {'a directory' if value['tree'] else 'a file'} with {value['files']} files")
         need(type(value["id"]) is int, f"{arm} does not name the artifact of {path}")
 
 
@@ -491,25 +518,25 @@ def check_producers(record, arm):
              and (row["owner"], row["mnemonic"]) == (rule["owner"], rule["mnemonic"]), f"{arm} does not have {what} in its place")
         need(type(row["runner"]) is str and row["runner"] and row["cached"] is row["runner"].endswith("cache hit"), f"{arm} does not say how {what} ran")
         words = row["arguments"]
-        need(len(words) == len(rule["arguments"]) and all(type(word) is str and (word == given if given is not None else re.fullmatch(THREADS, word))
-                                                          for word, given in zip(words, rule["arguments"])), f"{arm} has another command of {what}")
+        need(words == rule["arguments"], f"{arm} has another command of {what}")
         need(row["environment"] == rule["environment"], f"{arm} has another environment of {what}")
         need(row["logic"] == rule["logic"], f"{arm} has {what} with another part of the logic")
-        need(set(row["inputs"]) == set(rule["reads"]) and all(is_image(value, "id", "maker", "files") for value in row["inputs"].values()), f"{arm} has {what} with other inputs")
+        need(set(row["inputs"]) == set(rule["reads"]) and all(is_image(value, "id", "maker", "tree", "files") for value in row["inputs"].values()), f"{arm} has {what} with other inputs")
         for path, value in row["inputs"].items():
             if path.startswith("bin/"):
                 need(value == made.get(path), f"{arm} has {what} with another {name_of(path)} than the one made before")
             else:
-                need(value["maker"] is None and value["files"] == 1 and type(value["id"]) is int and sources.setdefault(path, value) == value, f"{arm} has {what} with another {name_of(path)}")
+                need(value["maker"] is None and has_shape(value, path) and type(value["id"]) is int and sources.setdefault(path, value) == value, f"{arm} has {what} with another {name_of(path)}")
                 need(value["sha256"] == SCRIPTS.get(path, value["sha256"]), f"{arm} has another {name_of(path)} than the pinned rules")
         found = dict(row["output"])
-        need(found.pop("path", None) == output and is_image(found, "id", "files") and type(found["id"]) is int and found["bytes"] > 0
-             and type(found["files"]) is int and (found["files"] > 0 if output in TREES else found["files"] == 1), f"{arm} does not name what {what} made")
+        need(found.pop("path", None) == output and is_image(found, "id", "tree", "files") and type(found["id"]) is int and found["bytes"] > 0
+             and has_shape(found, output), f"{arm} does not name what {what} made")
         made[output] = found | dict(maker=f"{row['owner']} {row['mnemonic']}")
         need(output not in files or files[output] == made[output], f"{arm} was built with another {name_of(output)} than {what} made")
     numbers = {path: value["id"] for path, value in (files | made | sources).items()}
     need(len(set(numbers.values())) == len(numbers), f"{arm} has one artifact for two files")
     need(all(made[COMPILER][name] == sources[BUILT][name] for name in ("bytes", "sha256")), f"the compiler of {arm} is not the one that its own build made")
+    need(made[COMPILER]["sha256"] == COMPILED, f"{arm} has another compiler than the pinned one: {made[COMPILER]['sha256']}")
 
 
 def check_record(record, arm):
@@ -517,7 +544,7 @@ def check_record(record, arm):
     is what the pinned rules give it, by artifact, maker and hash."""
     need(isinstance(record, dict) and set(record) == KEYS and record["arm"] == arm, f"the evidence of the build {arm} is missing or malformed")
     need(all(COMMIT.fullmatch(str(record[name])) for name in ("revision", "tree", "rattle_commit")), f"{arm} does not name its commits")
-    need(HASH.fullmatch(str(record["log_sha256"])), f"{arm} has no hash of its log")
+    need(all(HASH.fullmatch(str(record[name])) for name in ("log_sha256", "witness_sha256")), f"{arm} has no hash of its log or of its witness")
     need(all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", str(record[name])) for name in ("started", "last_started")), f"{arm} does not say when it ran")
     need(is_image(record["server"]) and record["server"]["bytes"] > 0, f"{arm} does not name its server")
     files, rows, logic = record["files"], record["actions"], record["logic"]
@@ -527,7 +554,7 @@ def check_record(record, arm):
          and [(row["name"], row["folder"]) for row in logic] == list(LOGIC), f"{arm} does not hold the logic of the pinned compiler")
     need(all(isinstance(row["sources"], dict) and all(map(is_image, row["sources"].values())) and tree_of(row["sources"]) == {name: row[name] for name in ("files", "bytes", "sha256")}
              for row in logic), f"{arm} does not list the sources of its logic")
-    need(logic_image(logic) == LOGIC_IMAGE, f"{arm} has other sources of the logic than the pinned compiler: {logic_image(logic)}")
+    need(logic_images(logic) == LOGIC_IMAGES, f"{arm} has other sources of the logic than the pinned compiler: {logic_images(logic)}")
     check_producers(record, arm)
     paths = {value["id"]: path for path, value in files.items()}
     for row in rows:
@@ -556,7 +583,6 @@ def check_records(records, metadata):
         need(record["run"] == metadata["run"], f"{arm} was built in another run")
         need(record["revision"] == metadata["revisions"][build] and record["rattle_commit"] == metadata["rattle_commit"], f"{arm} was built from another commit")
         need(record["server"] == metadata["binaries"][arm], f"{arm} is not the server that its build made")
-        need(record["files"][COMPILER]["sha256"] == records["base-1"]["files"][COMPILER]["sha256"], "the builds did not have one compiler")
         first, second = (images(found, lambda path, _: path.startswith(RATTLE) or path == FIXTURE) for found in (record, records["base-1"]))
         need(first == second, f"{arm} was built with another library, checked logic or server's source than base-1")
         # What each made is read by a later one or stands among the files above.
@@ -572,8 +598,25 @@ def check_records(records, metadata):
     need(all(records[before]["last_started"] < records[after]["started"] for before, after in zip(ARMS, ARMS[1:])), "the builds did not run one after another")
 
 
+def check_witness(record, folder):
+    """The witness that is kept beside a record gives that same record again."""
+    try:
+        witness = lzma.decompress((folder / witness_name(record["arm"])).read_bytes()).decode()
+    except (OSError, EOFError, lzma.LZMAError, UnicodeDecodeError) as error:
+        raise Refused(f"the witness of {record['arm']} cannot be read: {error!r}") from error
+    try:
+        again = record_of(witness, {name: record[name] for name in GIVEN})
+    except (KeyError, TypeError, IndexError, AttributeError, StopIteration) as error:
+        raise Refused(f"the witness of {record['arm']} is malformed: {error!r}") from error
+    need(json.loads(json.dumps(again)) == record, f"the witness of {record['arm']} gives another record")
+
+
 def record_name(arm):
     return f"build-{arm}.json"
+
+
+def witness_name(arm):
+    return f"witness-{arm}.json.xz"
 
 
 def sentence(record):
@@ -593,10 +636,12 @@ def main(arguments=None):
     parser.add_argument("--output", type=Path, required=True, help="the directory of the results")
     args = parser.parse_args(arguments)
     try:
-        record = evidence(args.log.read_text(), json.loads(args.graph.read_text()), args.fang, args.server, args.arm, args.revision, args.tree, args.rattle_commit,
-                          dict(id=args.run_id, attempt=args.run_attempt))
+        record, witness = evidence(args.log.read_text(), json.loads(args.graph.read_text()), args.fang, args.server, args.arm, args.revision, args.tree, args.rattle_commit,
+                                   dict(id=args.run_id, attempt=args.run_attempt))
         with (args.output / record_name(args.arm)).open("x") as file:
             print(json.dumps(record), file=file)
+        with (args.output / witness_name(args.arm)).open("xb") as file:
+            file.write(lzma.compress(witness.encode()))
     except (OSError, KeyError, TypeError, ValueError, IndexError) as error:
         print(f"the build {args.arm} is refused: {error if isinstance(error, Refused) else repr(error)}", file=sys.stderr)
         return 1
