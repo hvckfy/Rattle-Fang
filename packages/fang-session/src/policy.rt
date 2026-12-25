@@ -12,8 +12,10 @@ pub(super) fn valid_limits(account_cap: u64, total_cap: u64, max_lifetime: u64) 
 #[total]
 pub(super) fn reserve_counts(account: u64, total: u64, account_cap: u64, total_cap: u64)
     -> Option<(u64, u64)>
-    ensures exact { result ≡ cond (leb account total && ltb account account_cap && ltb total total_cap)
-        (Some (account + 1, total + 1)) None }
+    ensures exact {
+        result ≡ cond (leb account total && ltb account account_cap && ltb total total_cap)
+            (Some (account + 1, total + 1)) None
+    }
 {
     if account > total { return None; }
     if account >= account_cap { return None; }
@@ -25,8 +27,10 @@ pub(super) fn reserve_counts(account: u64, total: u64, account_cap: u64, total_c
 
 #[total]
 pub(super) fn issue_expiry(issued: u64, lifetime: u64, max_lifetime: u64) -> Option<u64>
-    ensures { result ≡ cond (eqb lifetime 0 || ltb max_lifetime lifetime
-        || ltb 18446744073709551615 (issued + lifetime)) None (Some (issued + lifetime)) }
+    ensures {
+        result ≡ cond (eqb lifetime 0 || ltb max_lifetime lifetime
+            || ltb 18446744073709551615 (issued + lifetime)) None (Some (issued + lifetime))
+    }
 {
     if lifetime == 0 || lifetime > max_lifetime { return None; }
     let end = (issued as u128) + (lifetime as u128);
@@ -44,8 +48,10 @@ pub(super) fn valid_window(issued: u64, expiry: u64, issued_limit: u64) -> bool
 #[total]
 pub(super) fn eligible_at(issued: u64, expiry: u64, now: u64,
     session_epoch: u64, current_epoch: u64, revoked: bool) -> bool
-    ensures { result ≡ cond revoked false
-        (leb issued now && ltb now expiry && eqb session_epoch current_epoch) }
+    ensures {
+        result ≡ cond revoked false
+            (leb issued now && ltb now expiry && eqb session_epoch current_epoch)
+    }
 {
     !revoked && issued <= now && now < expiry && session_epoch == current_epoch
 }

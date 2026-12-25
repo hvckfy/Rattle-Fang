@@ -107,8 +107,15 @@ def bazel(work, command, *args, timeout=3600, graph_file=None):
             print(run.stderr.decode("utf-8", errors="replace"), flush=True)
             raise AssertionError("aquery failed")
         return
-    run = subprocess.run(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, timeout=timeout, errors="strict")
+    if command == "test":
+        # Preserve the exact native LF byte stream; text mode would silently
+        # normalize carriage returns and CRLF before the native parser.
+        run = subprocess.run(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             timeout=timeout)
+        run.stdout = run.stdout.decode("utf-8", errors="strict")
+    else:
+        run = subprocess.run(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, timeout=timeout, errors="strict")
     print(run.stdout, flush=True)
     return run
 

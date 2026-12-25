@@ -18,7 +18,22 @@ BUILT = {True: PROCESSES + r"\nINFO: Build completed, 1 test FAILED, \d+ total a
          False: PROCESSES + r"\nINFO: Build completed successfully, \d+ total actions?\n"}
 TOLD = {True: r"//:session_test +FAILED in [\d.]+s\n  /\S+/testlogs/session_test/test\.log\n\nExecuted 1 out of 1 test: 1 fails locally\.\n" + TOO_BIG,
         False: r"//:session_test +PASSED in [\d.]+s\n\nExecuted 1 out of 1 test: 1 test passes\.\n" + TOO_BIG}
-AFTER = {failed: re.compile(rf"{FOUND}(?:{BUILT[failed]}{TOLD[failed]}|{TOLD[failed]}{BUILT[failed]})\n?") for failed in (False, True)}
+# Pinned Bazel 9.3.1 observed variants. The one optional completion row
+# occurs only between Found and Target (Atuin job 160188599473); its
+# canonical positive completed count must equal the actual build footer.
+# The two literal empty INFO separators occurred only in the build-first
+# order after the build footer and after the test result/size note
+# (Atuin job 160074378177, Fang job 160076553671). The existing reverse
+# order is observed in Fang job 159901949792. No generic INFO acceptance.
+FOUND_LINE = r"INFO: Found 1 test target\.\.\.\n"
+COMPLETE = r"(?:\[(?P<complete>[1-9][0-9]{0,19}) / (?P=complete)\] 1 / 1 tests; no actions running\n)?"
+SUCCESS_FOUND = FOUND.replace(FOUND_LINE, FOUND_LINE + COMPLETE, 1)
+EMPTY_INFO = r"(?:INFO: \n)?"
+SUCCESS_FORWARD = BUILT[False] + EMPTY_INFO + TOLD[False] + EMPTY_INFO
+AFTER = {
+    True: re.compile(rf"{FOUND}(?:{BUILT[True]}{TOLD[True]}|{TOLD[True]}{BUILT[True]})\n?"),
+    False: re.compile(rf"{SUCCESS_FOUND}(?:{SUCCESS_FORWARD}|{TOLD[False]}{BUILT[False]})\n?"),
+}
 # A diagnostic of the compiler: its message, the place, the line of the source there, and a mark below it. Notes follow,
 # each indented, up to an empty line.
 PLACE = re.compile(r" +--> (\S+?):(\d+):(\d+)")
@@ -145,19 +160,37 @@ def refusals(run, name, read):
 
 
 
+# Native output is a captured UTF-8 LF record stream, not splitlines()
+# text with implicit CR/VT/FF/NEL or Unicode line-separator normalization.
+NATIVE_NON_LF_CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u2028\u2029]")
+
+
 def require_native(run, names):
     if run.returncode != 0:
         raise AssertionError("native target status")
     text = run.stdout
+    if not text.endswith("\n") or NATIVE_NON_LF_CONTROL.search(text):
+        raise AssertionError("native output is not exact LF records")
     reports = list(REPORT.finditer(text))
     if len(reports) != 1:
         raise AssertionError("native exact report count")
     report = reports[0]
-    if unusual(text[:report.start()].splitlines()):
+    prefix = text[:report.start()].split("\n")
+    if any(line.startswith("INFO: Build completed successfully") for line in prefix):
+        raise AssertionError("native success terminal before report")
+    if unusual(prefix):
         raise AssertionError("native unexpected prefix")
-    if not AFTER[False].fullmatch(text[report.end():]):
+    terminal = text[report.end():]
+    matched = AFTER[False].fullmatch(terminal)
+    if matched is None:
         raise AssertionError("native strict terminal")
-    lines = report[1].splitlines()
+    if (matched["complete"] is not None and
+            re.findall(r"(?m)^INFO: Build completed successfully, ([1-9][0-9]{0,19}) total actions?\n",
+                       terminal) != [matched["complete"]]):
+        raise AssertionError("wrong completed native test action count")
+    if not report[1].endswith("\n"):
+        raise AssertionError("native report lacks final LF")
+    lines = report[1][:-1].split("\n")
     if not lines or lines[-1] != f"{len(names)} passed, 0 failed":
         raise AssertionError("native exact summary")
     actual = []
@@ -222,7 +255,121 @@ def native_controls(run, names):
             pass
         else:
             raise AssertionError("native corrupted log accepted")
-    return len(transforms)
+    return len(transforms) + native_terminal_controls(run, names) + native_line_controls(run, names)
+
+
+def native_line_controls(run, names):
+    """Refuse an earlier success footer and non-LF report records in the actual native log."""
+    from types import SimpleNamespace
+    text = run.stdout
+    report = REPORT.search(text)
+    assert report is not None
+    footer = re.findall(r"(?m)^INFO: Build completed successfully, [0-9]+ total actions?\n", text[report.end():])
+    if len(footer) != 1:
+        raise AssertionError("wrong actual native success footer anchor")
+    first, separator, _ = report[1].partition("\n")
+    if separator != "\n" or not first.startswith("ok      "):
+        raise AssertionError("wrong actual interior native row anchor")
+    offset = report.start(1) + len(first)
+    if text[offset:offset+1] != "\n":
+        raise AssertionError("wrong actual native LF anchor")
+    non_lf = ("\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85",
+              "\u2028", "\u2029", "\x00", "\t", "\x1b", "\x7f", "\x80", "\r\n")
+    corruptions = [
+        (text[:offset] + char + text[offset+1:], "native output is not exact LF records")
+        for char in non_lf
+    ]
+    corruptions += [
+        (text[:report.start()] + footer[0] + text[report.start():], "native success terminal before report"),
+        (text[:report.start()] + "\v\n" + text[report.start():], "native output is not exact LF records"),
+        (text.rstrip("\n"), "native output is not exact LF records"),
+    ]
+    if len(corruptions) != 18 or len({bad for bad, _ in corruptions}) != 18:
+        raise AssertionError("wrong native line control inventory")
+    for bad, reason in corruptions:
+        if bad == text:
+            raise AssertionError("native line control no-op")
+        try:
+            require_native(SimpleNamespace(returncode=0, stdout=bad), names)
+        except AssertionError as error:
+            if str(error) != reason:
+                raise AssertionError("wrong native line corruption refusal") from None
+        else:
+            raise AssertionError("corrupt actual native LF/success framing accepted")
+    return len(corruptions)
+
+
+def native_terminal_controls(run, names):
+    """Project exact historical terminal envelopes onto the actual six-name report."""
+    from types import SimpleNamespace
+    report = REPORT.search(run.stdout)
+    assert report is not None
+    prefix = report[0]
+    found = "INFO: Found 1 test target...\n"
+    target = "Target //:session_test up-to-date:\n"
+    lead = found + target + "  bazel-bin/session_test.sh\nINFO: Elapsed time: 203.303s, Critical Path: 158.25s\n"
+    build = ("INFO: 78 processes: 49 disk cache hit, 6 internal, 24 processwrapper-sandbox.\n"
+             "INFO: Build completed successfully, 78 total actions\n")
+    result = "//:session_test     PASSED in 0.3s\n\nExecuted 1 out of 1 test: 1 test passes.\n"
+    size_note = ("There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings "
+                 "command line option to see which ones these are.\n")
+    empty_info = "INFO: \n"
+    complete = "[78 / 78] 1 / 1 tests; no actions running\n"
+    basic = prefix + lead + build + result
+    observed = prefix + lead + build + empty_info + result + size_note + empty_info
+    progress = prefix + lead.replace(found, found + complete, 1) + build + empty_info + result + size_note + empty_info
+    positives = (
+        basic,
+        prefix + lead + result + size_note + build,
+        observed,
+        prefix + lead + build + empty_info + result,
+        prefix + lead + build + result + empty_info,
+        progress,
+    )
+    for accepted in positives:
+        require_native(SimpleNamespace(returncode=0, stdout=accepted), names)
+    corruptions = (
+        observed.replace(empty_info, "INFO: unexpected failure\n", 1),
+        observed.removesuffix(empty_info) + "INFO: unexpected failure\n",
+        observed.replace(empty_info, empty_info + empty_info, 1),
+        observed + empty_info,
+        observed.replace(empty_info, "INFO:\n", 1),
+        observed.replace(empty_info, "[8 / 9] INFO: \n", 1),
+        observed.replace(empty_info, "INFO:  \n", 1),
+        prefix + empty_info + lead + build + result,
+        progress.replace("[78 / 78]", "[77 / 77]", 1),
+        progress.replace("[78 / 78]", "[78 / 77]", 1),
+        progress.replace("[78 / 78]", "[0 / 0]", 1),
+        progress.replace("[78 / 78]", "[078 / 078]", 1),
+        progress.replace("[78 / 78]", "[\u0667\u0668 / \u0667\u0668]", 1),
+        progress.replace("1 / 1 tests; no actions running", "0 / 1 tests; no actions running", 1),
+        progress.replace("1 / 1 tests; no actions running", "1 / 2 tests; no actions running", 1),
+        progress.replace("no actions running", "1 action running", 1),
+        progress.replace("no actions running", "fatal: unexpected failure", 1),
+        progress.replace(complete, complete.rstrip("\n") + " \n", 1),
+        progress.replace(complete, " " + complete, 1),
+        progress.replace(complete, complete * 2, 1),
+        progress.replace(found + complete, complete + found, 1),
+        basic.replace(target, target + complete, 1),
+        progress.replace("78 total actions", "77 total actions", 1),
+        progress.replace("78 total actions", "078 total actions", 1),
+    )
+    if len(corruptions) != 24 or len(set(corruptions)) != 24 or set(corruptions).intersection(positives):
+        raise AssertionError("wrong native historical terminal control inventory")
+    for corrupt in corruptions:
+        try:
+            require_native(SimpleNamespace(returncode=0, stdout=corrupt), names)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("corrupt historical native terminal accepted")
+    try:
+        require_native(SimpleNamespace(returncode=1, stdout=basic), names)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("historical native terminal admitted wrong exit")
+    return len(corruptions) + 1
 
 
 def mutation_controls(run, function, source):
