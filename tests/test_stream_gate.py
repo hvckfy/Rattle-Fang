@@ -691,6 +691,15 @@ def graph_controls(text):
             arguments[place:place + 1] = [] if new_word is None else [new_word]
         return change
 
+    def threads(output, number):
+        """Give a step another number of threads."""
+        def change(edit):
+            arguments = edit.arguments(output)
+            place = arguments.index("--threads") + 1
+            assert arguments[place] != number
+            arguments[place] = number
+        return change
+
     def swapped(output, first, second):
         def change(edit):
             arguments = edit.arguments(output)
@@ -766,8 +775,9 @@ def graph_controls(text):
         cases += [(command, words(output, "--if-io-tests=x")), (command, words(output, "--if-io-tests", "=fang.rti")),
                   (command, words(output, "--no-fallback")), (command, words(output, "--output", "=" + output)),
                   (command, word(output, "=" + output, "=other.theorem")), (command, words(output, "=" + output)),
-                  (command, words(output, "evil")), ("the threads", words(output, "--threads", "1")),
-                  ("the threads", word(output, "--threads", "--thread"))]
+                  (command, words(output, "evil")), (command, words(output, "--threads", "1")),
+                  (command, word(output, "--threads", "--thread")),
+                  *((command, threads(output, number)) for number in ("8", "" if compiled else "1", "12" if compiled else "120"))]
         # Every product that a step reads: gone while the command still names it, and swapped for another action's.
         cases += [(reads, unread(output, "=" + product)) for product in products]
         named = [product for product in products if not product.endswith((".below", ".records", ".layouts"))]
@@ -955,7 +965,7 @@ def graph_controls(text):
         name = output.rsplit("/", 1)[1]
         cases += [(f"the command that makes {name} is not", shell(output, "exec ", new)) for new in ("# exec ", "echo ", "exec true ", "true || exec ")]
         cases += [(f"the command that makes {name} is not", words(output, *more, at="--output")) for more in (("--trial",), ("--only", "x"), ("--fallback",))]
-        cases += [("the threads", word(output, "--threads", "--thread"))]
+        cases += [(f"the command that makes {name} is not", edit) for edit in (word(output, "--threads", "--thread"), threads(output, "8"), threads(output, "1"))]
     for output in hashes:
         name = output.rsplit("/", 1)[1]
         cases += [(f"the command that makes {name} is not", shell(output, "bash ", new)) for new in ("# bash ", "true ")]

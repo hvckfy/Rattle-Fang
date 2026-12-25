@@ -13,8 +13,8 @@ steps from a table (`roles`) and requires exactly those:
   graph;
 - in the command, every word in its place: the compiler, the library's seven
   contracts, the interfaces, the selected `.antt` files under their own names,
-  the bodies and theorems of a verdict, and the output. Only the number of
-  threads may differ. So no flag can be added, in any form, and none dropped;
+  the bodies and theorems of a verdict, the output, and the number of threads
+  that the pinned rules give the step on any machine. So no flag can be added, in any form, and none dropped;
 - among the inputs, for each word that names a file that file, the side files
   that belong to it, every `src/**/*.rt` of the checkout and the logic, and
   nothing else. Each is the one artifact of its path, and what an action makes
@@ -98,6 +98,8 @@ ENVIRONMENT = [("GLIBC_TUNABLES", "glibc.malloc.top_pad=67108864:glibc.malloc.hu
 # allocator libraries, each by the very same action twice. Pinned like the logic, by one line for each: the kind of
 # action, its target and the path, sorted. Another toolchain needs a new value here.
 LINKS = (64, "56e5e74039b9764754a03a00dcdba5b5a3422e5d038cd2d1bf74f99787a31471")
+# The threads that the pinned rules give each step that proves or checks. A step that reads no logic has one.
+PROOF_THREADS = "12"
 # The steps that read no logic, each with the second file that it makes and the flag that names it.
 SECOND = {"interface": (".rtc", "--codegen-output"), "bodies": (".rtg", "--export-output"), "test-list": (None, None)}
 # All files that one step makes, by the ending of the first.
@@ -270,13 +272,6 @@ def environment(action, output):
     refuse_unless(rows == ENVIRONMENT, f"the environment of {output}: {rows}")
 
 
-def threads_of(arguments, output):
-    """The number of threads, which is the machine's."""
-    threads = values_of(arguments, "--threads")
-    refuse_unless(len(threads) == 1 and re.fullmatch(r"[1-9]\d{0,2}", threads[0]), f"the threads of {output}: {threads}")
-    return threads[0]
-
-
 def check_whole(graph, directory):
     """What holds for every action of the graph, also for one whose files nobody reads.
 
@@ -359,16 +354,15 @@ def check_logic(graph, directory):
         refuse_unless(not action.get("environmentVariables"), f"the environment of {name}.hashes")
         done, before = done + count, output
     for (name, first), hashes, count in zip(CHECKED.items(), ("logic", "linux_logic"), (len(folders) - 1, len(folders))):
-        threads = threads_of(graph.arguments(maker(name, f"{base}/{name}")), name)
         command = ["/bin/bash", "-c", f"set -e\n{first.format(base)}exec {directory}/{COMPILER} \"$@\"", "", "logic", "--crate-name", name,
-                   "--output", f"{base}/{name}", "--threads", threads, "--logic-hashes", f"{base}/{hashes}.hashes",
+                   "--output", f"{base}/{name}", "--threads", PROOF_THREADS, "--logic-hashes", f"{base}/{hashes}.hashes",
                    *(word for value in logic[:count] for word in ("--logic", value))]
         step(name, f"{base}/{name}", command,
              [f"{directory}/{COMPILER}", f"{base}/{hashes}.hashes", *([f"{base}/checked_logic"] if first else []),
               *(path for _, _, folder in folders[:count] for path in files[folder])])
 
 
-def expected(role, directory, logic, threads):
+def expected(role, directory, logic):
     """The whole command of a step after the compiler, and the paths of all that it reads: sources, and products."""
     def made(output):
         return f"{directory}/{output}"
@@ -376,7 +370,7 @@ def expected(role, directory, logic, threads):
     if role.command in SECOND:
         ending, second = SECOND[role.command]
         codegen = [output.removesuffix(".rti") + ".rtc" for output in role.interfaces]
-        words = [role.command, "--crate-name", role.crate, *(["--tests"] if role.tested else []), "--threads", threads,
+        words = [role.command, "--crate-name", role.crate, *(["--tests"] if role.tested else []), "--threads", "1",
                  "--output", made(role.output)]
         words += [word for output in role.interfaces for word in ("--interface", made(output))]
         words += [word for output in codegen for word in ("--codegen-interface", made(output))]
@@ -389,7 +383,7 @@ def expected(role, directory, logic, threads):
     words = [role.command, "--crate-name", role.crate]
     words += ["--library-crates", ",".join(LIBRARY)] if role.command == "contracts" else []
     words += ["--tests"] if role.tested else []
-    words += ["--output", made(role.output), "--threads", threads]
+    words += ["--output", made(role.output), "--threads", PROOF_THREADS]
     words += ["--logic-hashes", made(f"{RATTLE}/{step['--logic-hashes'][0]}")]
     words += [word for value in logic for word in ("--logic", value)]
     words += ["--checked-logic", made(f"{RATTLE}/{step['--checked-logic'][0]}")]
@@ -433,12 +427,12 @@ def check_role(graph, directory, role):
                   f"unexpected producer of {role.output}: {graph.owner(action)} {action['mnemonic']}")
     compiled = role.command in SECOND
 
-    # The command, word for word. Only the number of threads is the machine's.
+    # The command, word for word.
     arguments, verdict = graph.arguments(action), role.command == "verdict"
     logic = values_of(arguments, "--logic")
     if not compiled:
         pinned(logic, LOGIC[verdict][0], f"the logic that {role.output} names")
-    words, sources, products = expected(role, directory, logic, threads_of(arguments, role.output))
+    words, sources, products = expected(role, directory, logic)
     words = [f"{directory}/{COMPILER}", *words]
     same(arguments, words, f"the command of {role.output}")
     refuse_unless(arguments == words, f"the command of {role.output} has its words in another order")
