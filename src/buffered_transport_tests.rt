@@ -227,3 +227,22 @@ fn repeated_transport_gives_each_exchange_its_own_deadline() {
     serve_buffered_http1_repeated(&mut transport, &router, peer, &config, 2, || true).unwrap();
     assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nin timeHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 7\r\n\r\nin time");
 }
+
+#[test]
+fn repeated_transport_gives_each_exchange_empty_request_values() {
+    struct Seen(usize);
+    let mut app = App::new();
+    app.get(b"/seen", |_: &Request, values: &mut RequestValues| {
+        let kept = values.get::<Seen>().is_some();
+        values.insert(Seen(1)).unwrap();
+        values.insert(Seen(2)).unwrap();
+        assert_eq!(values.get::<Seen>().unwrap().0, 2);
+        Response::text(if kept { "kept" } else { "none" })
+    }).unwrap();
+    let router = app.into_router().unwrap();
+    let peer = "127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+    let input = b"GET /seen HTTP/1.1\r\nHost:x\r\n\r\nGET /seen HTTP/1.1\r\nHost:x\r\n\r\nGET /seen HTTP/1.1\r\nHost:x\r\n\r\n";
+    let mut transport = Fragmented { input, offset: 0, output: Vec::new() };
+    serve_buffered_http1_repeated(&mut transport, &router, peer, &ServerConfig::default(), 3, || true).unwrap();
+    assert_eq!(transport.output.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\n\r\nnoneHTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\n\r\nnoneHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 4\r\n\r\nnone");
+}

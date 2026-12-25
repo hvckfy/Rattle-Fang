@@ -1,0 +1,56 @@
+#![dialect(Rattle)]
+
+//! Where a value goes in a bounded store that holds at most one slot for each identity.
+
+use core::marker::Unconditional;
+use std::vec::Vec;
+
+ghost { from Rattle.core.specs.Sequences.Slice use HasAt };
+ghost { from native.List use set };
+
+const SLOT_LIMIT: usize = 32;
+
+/// What a store has for the identity that a predicate accepts.
+pub(super) enum Place<'a, V> {
+    /// The slot that already holds it.
+    Held(&'a mut V),
+    /// The store, which lacks it and has room for one more slot.
+    Free(&'a mut Vec<V>),
+    /// Neither the identity nor room for it.
+    Full,
+}
+
+/// Find the slot that `accepts` names in one pass, or room for a new one. Only `Held` and `Free` lend
+/// anything, so the other slots stay as they are, and a full store stays whole.
+#[total]
+pub(super) fn place<'a, V, F>(slots: &'a mut Vec<V>, accepts: F) -> Place<'a, V>
+where
+    F: Fn(&V) -> bool + Unconditional + Drop,
+    ensures lends {
+        elim result [
+            types.context-slots-Place.Held slot ↦
+                (index : ℕ) × HasAt slots.old index slot.old × (slots.new ≡ set slots.old index slot.new)
+          | types.context-slots-Place.Free room ↦
+                (length slots.old < 32) × (room.old ≡ slots.old) × (slots.new ≡ room.new)
+          | types.context-slots-Place.Full ↦ (32 ≤ length slots.old) × (slots.new ≡ slots.old)
+        ]
+    }
+    ensures answers {
+        elim result [
+            types.context-slots-Place.Held slot ↦ F-Fn.post accepts (record { now = slot.old }) true
+          | types.context-slots-Place.Free _ ↦
+                specs.context_slots.Refuses (F-Fn.post accepts) slots.old (length slots.old)
+          | types.context-slots-Place.Full ↦
+                specs.context_slots.Refuses (F-Fn.post accepts) slots.old (length slots.old)
+        ]
+    }
+{
+    let len = slots.len();
+    let mut index = 0;
+    while index < len {
+        if accepts(&slots[index]) { return Place::Held(&mut slots[index]); }
+        index += 1;
+    }
+    if len >= SLOT_LIMIT { return Place::Full; }
+    Place::Free(slots)
+}

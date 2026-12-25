@@ -98,6 +98,29 @@ The contracts tie the specification functions to the scanner. The theorems do no
 
 Verification requires the proof-enabled Fang build and protocol tests on the exact head. The historical jobs above predate these contracts.
 
+### Typed request values
+
+`RequestValues` keeps the typed values of one dispatch. `insert` asks [`context::slots::place`](../src/context/slots.rt) where a value goes, and [context.rt](../src/context.rt) then writes, appends or rejects. `place` makes one pass over the slots and stops at the first one that the predicate accepts. No identity is kept beside the values, so the proof adds nothing at run time.
+
+| Result of `place` | Contract, for every vector of slots and every predicate |
+| --- | --- |
+| `Held(slot)` | The predicate accepted this slot. It is lent from one index, and the vector afterwards is the earlier one with only that index changed, also when all 32 slots are taken. |
+| `Free(slots)` | The predicate refused every slot, and fewer than 32 are taken. The whole vector is lent as it was. |
+| `Full` | The predicate refused every slot, and at least 32 are taken. The vector is unchanged. |
+
+[proofs/ContextSlots.antt](../proofs/ContextSlots.antt) carries this to type identities:
+
+| Theorem | Statement |
+| --- | --- |
+| `a_store_is_bounded_and_distinct` | After any finite sequence of insertions into an empty store, there are at most 32 identities and no two are the same. |
+| `replacing_keeps_every_identity`, `filling_adds_the_identity`, `a_full_store_takes_no_identity` | What the three results of `place` say, with the write or the append that `insert` then makes, is one insertion of that model. A known identity stays where it is, a new one goes to the end while there is room, and a full store takes no new one. |
+
+These steps are **assumptions**, not theorems. The pinned standard library gives no postcondition for `Any::downcast_ref` and `Any::downcast_mut`, so the three linking theorems take as a premise that a downcast succeeds exactly for a slot of the requested type. That a new box has the type of its value, and that an assignment through the downcast keeps it, are premises too. No theorem states the composition for `RequestValues::insert` itself. `get` and `get_mut` have no functional contract: they return the matching type because of the type of the downcast. Allocation may abort, and the drop of a replaced or rejected value is the language's.
+
+A dispatch starts with `RequestValues::new()` in [routing.rt](../src/routing.rt). That no value outlives its request is **tested**, not proved, and concerns request values only: a handler may share its own captures on purpose. The [context tests](../src/context/tests.rt) check 32 and 33 types, replacement of the first, a middle and the last slot at the limit, and missing types. `repeated_transport_gives_each_exchange_empty_request_values` in the [transport tests](../src/buffered_transport_tests.rt) sends three requests on one connection, and the [context consumer](../tests/consumer/context_loopback.rt) uses separate connections.
+
+[check_context_slots_proofs.py](../tests/check_context_slots_proofs.py) plants six mistakes in `place`, each of which the theorem of the library and the theorem of the library with its tests must both refuse, and requires an equivalent helper to pass. The [context slots workflow](../.github/workflows/context-slots.yml) runs it. Verification requires the proof-enabled build at the exact head.
+
 ### HPACK compression context: candidate contracts
 
 [#342](https://github.com/hvckfy/Rattle-Fang/issues/342) connects the [decoder and encoder](../src/hpack.rt) to [private context operations](../src/hpack_context.rt). The table invariant charges the actual vector by name bytes + value bytes + 32 per field; occupied bytes cannot exceed the current limit, the allowed limit, or 4096. Insertion appends at the newest end after evicting the oldest entries only until the remaining suffix fits; an entry wider than the table limit clears the table without being copied. Lookup converts the wire index to a static slot or a reversed dynamic offset. The decoded field vector likewise carries its exact byte charge and field count; admission checks the per-field cap before returning the newly accepted header. Initial size-update guards are separate contracts. The checked `Decoder::prepare` preserves the full table and poison state and appends exactly to the pending block for a nonfinal fragment. It hands the complete ordered block and an unchanged table to the sole final-parser call in `Decoder::push`. The latter states that pre-poisoned calls are unchanged and any error on normal return leaves the poison flag set, the table cleared and the pending buffer empty. The `hpack_fragment_partition` induction relates repeated accepted appends to the joined input passed to the decoder; `hpack_final_partition` establishes equality of the complete result and final state for any deterministic mathematical final-transition function on that input and context. **Remaining proof gap:** the actual `decode_block` is Rust-dialect code using the existing scalar decoder, which does not supply an extensional input/table-to-output/table contract at this revision. The congruence lemma is not instantiated as a machine-checked functional theorem about that parser. Its equal-input/equal-initial-table dispatch is specified, and the complete and split execution results and tables are compared in production fixtures. The `append_literal_prefix` contract covers the actual name/explicit flag and static name index, both bytes of the saturated prefix, and the bounded output extension; it provides no encoder dynamic-table access. It requires the complete ASCII case-insensitive sensitive-name match or explicit bit to select never-indexed instead of without-indexing literals.

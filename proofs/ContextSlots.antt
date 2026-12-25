@@ -1,0 +1,165 @@
+-- What the scan of request slots learns, and what the contract of `context/slots.rt` gives for every finite
+-- sequence of insertions.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.specs.ContextSlots use Refuses, after_insertions, are_distinct, holds, inserted, is_unlike
+from RattleOwnership.References use RefValue
+from native.Bool use ltb
+from native.List use length, length-append, length-map, map-set, set
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ---- The scan
+
+pub same_answer {ℓ} : {V : Type 0} (answers : RefValue V → Bool → Type ℓ) (slot other : V) (answer expected : Bool)
+    → slot ≡ other
+    → answer ≡ expected
+    → answers (record { now = slot }) answer
+    → answers (record { now = other }) expected
+same_answer {V = V} answers slot other answer expected is_other is_expected =
+    subst (λ (it : V × Bool). answers (record { now = it.0 }) it.1) (λ j. (is_other j, is_expected j))
+
+pub refuses_one_more {ℓ} : {V : Type 0} (answers : RefValue V → Bool → Type ℓ) (slots : List V) (index : ℕ)
+    (slot : V) (answer : Bool)
+    → HasAt slots index slot
+    → answer ≡ false
+    → answers (record { now = slot }) answer
+    → Refuses answers slots index
+    → Refuses answers slots (index + 1)
+refuses_one_more answers slots index slot answer found is_false given before i other below there =
+    elim (same_or_not i index) [
+      | inl here ↦ same_answer answers slot other answer false (grind only (here, found, there)) is_false given
+      | inr earlier ↦ before i other (omega only (below, earlier)) there
+    ]
+
+-- ---- One insertion, as identities
+
+mod _ {K : Type 0} (same : K → K → Bool) where
+  found_is_held : (keys : List K) (index : ℕ) (key held : K)
+      → HasAt keys index held
+      → same held key ≡ true
+      → holds same key keys ≡ true
+  found_is_held [] _ _ _ found _ = absurd (grind only found)
+  found_is_held (_ ∷ _) zero _ _ found alike = grind only (found, alike)
+  found_is_held (_ ∷ rest) (suc index) key held found alike =
+      grind only (found_is_held rest index key held found alike)
+
+  mod _ {V : Type 0} (identity : V → K) where
+    has_identity : (slots : List V) (index : ℕ) (slot : V)
+        → HasAt slots index slot
+        → HasAt (map identity slots) index (identity slot)
+    has_identity [] _ _ found = absurd (grind only found)
+    has_identity (_ ∷ _) zero _ found = grind only found
+    has_identity (_ ∷ rest) (suc index) slot found = has_identity rest index slot found
+
+    refused_is_absent : (key : K) (slots : List V)
+        → ((index : ℕ) (slot : V) → HasAt slots index slot → same (identity slot) key ≡ false)
+        → holds same key (map identity slots) ≡ false
+    refused_is_absent _ [] _ = refl
+    refused_is_absent key (slot ∷ rest) each =
+        grind only (each 0 slot refl, refused_is_absent key rest λ index. each (suc index))
+
+  set_itself : (keys : List K) (index : ℕ) (key : K) → HasAt keys index key → set keys index key ≡ keys
+  set_itself [] _ _ _ = refl
+  set_itself (_ ∷ _) zero _ found = grind only found
+  set_itself (first ∷ rest) (suc index) key found = ap (first ∷◌) (set_itself rest index key found)
+
+  map-appended : {V : Type 0} (identity : V → K) (slots : List V) (slot : V)
+      → map identity (slots ++ [ slot ]) ≡ map identity slots ++ [ identity slot ]
+  map-appended _ [] _ = refl
+  map-appended identity (first ∷ rest) slot = ap (identity first ∷◌) (map-appended identity rest slot)
+
+  -- `reports` is what the contract of `place` can't show of `Any`: that a downcast to a type succeeds just for
+  -- the slots of that type. The premises after it are the clauses of `place`, and what `insert` then does.
+  mod _ {ℓ} {V : Type 0} (identity : V → K) (answers : RefValue V → Bool → Type ℓ) (key : K)
+      (reports : (slot : V) (answer : Bool) → answers (record { now = slot }) answer
+        → same (identity slot) key ≡ answer) where
+    pub replacing_keeps_every_identity : (slots : List V) (index : ℕ) (old new : V)
+        → HasAt slots index old
+        → answers (record { now = old }) true
+        → identity new ≡ identity old
+        → map identity (set slots index new) ≡ inserted same key (map identity slots)
+    replacing_keeps_every_identity slots index old new found accepted kept =
+        let is_there = has_identity identity slots index old found in
+        let unchanged : map identity (set slots index new) ≡ map identity slots =
+          map-set identity slots index new
+          ∙ ap (set (map identity slots) index) kept
+          ∙ set_itself (map identity slots) index (identity old) is_there in
+        let known = found_is_held (map identity slots) index key (identity old) is_there
+          (reports old true accepted) in
+        grind only (unchanged, known)
+
+    refuses_all : (slots : List V)
+        → Refuses answers slots (length slots)
+        → holds same key (map identity slots) ≡ false
+    refuses_all slots refused = refused_is_absent identity key slots λ index slot found.
+        reports slot false (refused index slot (at_bound slots index found) found)
+
+    pub filling_adds_the_identity : (slots : List V) (new : V)
+        → length slots < 32
+        → Refuses answers slots (length slots)
+        → identity new ≡ key
+        → map identity (slots ++ [ new ]) ≡ inserted same key (map identity slots)
+    filling_adds_the_identity slots new room refused is_key =
+        grind only (map-appended identity slots new, refuses_all slots refused, length-map slots identity, room, is_key)
+
+    pub a_full_store_takes_no_identity : (slots : List V)
+        → 32 ≤ length slots
+        → Refuses answers slots (length slots)
+        → map identity slots ≡ inserted same key (map identity slots)
+    a_full_store_takes_no_identity slots full refused =
+        grind only (refuses_all slots refused, length-map slots identity, full)
+
+  -- ---- Every finite sequence of insertions
+
+  one_more_fits : (key : K) (held : List K) → length held ≤ 32 → length (inserted same key held) ≤ 32
+  one_more_fits key held fits =
+      by_bool (holds same key held) (λ known. grind only (known, fits))
+        λ new. by_bool (ltb (length held) 32)
+          (λ room. grind only (new, room, length-append held [ key ]))
+          λ full. grind only (new, full, fits)
+
+  unlike_one_more : (key added : K) (held : List K)
+      → is_unlike same key held ≡ true
+      → same key added ≡ false
+      → is_unlike same key (held ++ [ added ]) ≡ true
+  unlike_one_more _ _ [] _ differs = grind only differs
+  unlike_one_more key added (_ ∷ rest) unlike differs = grind only (unlike_one_more key added rest, unlike, differs)
+
+  added_stays_distinct : (added : K) (held : List K)
+      → are_distinct same held ≡ true
+      → holds same added held ≡ false
+      → are_distinct same (held ++ [ added ]) ≡ true
+  added_stays_distinct _ [] _ _ = refl
+  added_stays_distinct added (key ∷ rest) distinct absent =
+      grind only (added_stays_distinct added rest, unlike_one_more key added rest, distinct, absent)
+
+  one_more_is_distinct : (key : K) (held : List K)
+      → are_distinct same held ≡ true
+      → are_distinct same (inserted same key held) ≡ true
+  one_more_is_distinct key held distinct =
+      by_bool (holds same key held) (λ known. grind only (known, distinct))
+        λ new. by_bool (ltb (length held) 32)
+          (λ room. grind only (new, room, added_stays_distinct key held distinct new))
+          λ full. grind only (new, full, distinct)
+
+  bounded_from : (keys held : List K) → length held ≤ 32 → length (after_insertions same keys held) ≤ 32
+  bounded_from [] _ fits = fits
+  bounded_from (key ∷ later) held fits =
+      bounded_from later (inserted same key held) (one_more_fits key held fits)
+
+  distinct_from : (keys held : List K)
+      → are_distinct same held ≡ true
+      → are_distinct same (after_insertions same keys held) ≡ true
+  distinct_from [] _ distinct = distinct
+  distinct_from (key ∷ later) held distinct =
+      distinct_from later (inserted same key held) (one_more_is_distinct key held distinct)
+
+  -- A store that starts empty never has more than 32 slots, nor two for one identity.
+  pub a_store_is_bounded_and_distinct : (keys : List K)
+      → (length (after_insertions same keys []) ≤ 32) × (are_distinct same (after_insertions same keys []) ≡ true)
+  a_store_is_bounded_and_distinct keys = (bounded_from keys [] omega, distinct_from keys [] refl)
