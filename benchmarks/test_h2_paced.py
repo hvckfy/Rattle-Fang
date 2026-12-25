@@ -1108,6 +1108,9 @@ class Records(unittest.TestCase):
                 p.accept(meta, rows, text, wrong, samples)
         with self.assertRaisesRegex(p.h.Failure, "another summary"):
             p.accept(meta, rows, text.replace("| no |", "| yes |", 1), end, samples)
+        # Limits of groups that are not the run's own say nothing about its CPUs, whatever they are.
+        other = dict(cgroup=dict(mounted=True, member=False), cpu_limits=[dict(group, **{"cpuset.cpus.effective": "8"}) for group in meta["cpu_limits"]])
+        self.assertEqual(p.accept(meta | other, rows, text, end | other, samples)["tightest_limits"], dict(quota_cpus="unavailable", cpus="unavailable"))
 
         def busy(number, **new):
             """One sample with so many CPUs' worth of time for one process, and metrics that say the same."""
