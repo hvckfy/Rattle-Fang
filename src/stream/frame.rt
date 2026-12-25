@@ -29,20 +29,28 @@ pub(super) fn size_line(length: usize, limit: usize) -> Option<([u8; 9], usize)>
 
 /// What a server-sent event with this text takes in a chunk: `data: ` and a line feed for each line, the lines,
 /// and one more line feed. None when that is more than `limit`. The budget only goes down, so nothing overflows.
+/// It goes line by line, and `plain` finds the end of a line here as it does for `piece`.
 #[total]
 pub(super) fn event_size(text: &[u8], limit: usize) -> Option<usize>
     ensures { result ≡ specs.stream_frame.event_size limit text.now }
 {
     if limit < 8 { return None; }
     let mut left = limit - 8;
-    let mut returned = false;
-    for &byte in text {
-        let cost = if byte == b'\r' { 7 } else if byte == b'\n' { if returned { 0 } else { 7 } } else { 1 };
-        if left < cost { return None; }
-        left -= cost;
-        returned = byte == b'\r';
+    let mut rest = text;
+    'lines: loop {
+        let count = plain(rest);
+        if left < count { return None; }
+        left -= count;
+        let Some((&first, after)) = rest.split_at(count).1.split_first() else { return Some(limit - left); };
+        if left < 7 { return None; }
+        left -= 7;
+        rest = after;
+        if first == b'\r' {
+            if let Some((&second, more)) = after.split_first() {
+                if second == b'\n' { rest = more; }
+            }
+        }
     }
-    Some(limit - left)
 }
 
 /// What an event offers next.

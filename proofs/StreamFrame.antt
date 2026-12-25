@@ -202,6 +202,34 @@ pub ends_here : (tail : List ℕ) → (0 < length tail → ⊥) → flow false t
 ends_here [] none = refl
 ends_here (byte ∷ rest) none = grind
 
+-- The size of an event, line by line.
+
+-- A line costs its length, and the budget goes on from its separator.
+pub line_spends : (rest : List ℕ) (left : ℕ)
+    → spend left false rest
+    ≡ cond (ltb left (plain rest)) None (spend (left - plain rest) false (drop (plain rest) rest))
+line_spends [] left = grind
+line_spends (byte ∷ rest) left = grind (line_spends rest (left - 1))
+
+-- A line and its separator cost the length of the line and seven more: the line feed and the next label.
+pub separator_spends : (rest : List ℕ) (left : ℕ) (first : ℕ) (after : List ℕ)
+    → drop (plain rest) rest ≡ first ∷ after → plain rest ≤ left → 7 ≤ left - plain rest
+    → spend left false rest ≡ spend (left - plain rest - 7) (eqb first 13) after
+separator_spends rest left first after found fits pays =
+    grind (line_spends rest left, separator_follows rest first after found, found, fits, pays)
+
+-- After a carriage return, a line feed costs nothing more, and any other byte costs what it does elsewhere.
+pub after_return : (left : ℕ) (second : ℕ) (more : List ℕ)
+    → spend left true (second ∷ more)
+    ≡ cond (eqb second 10) (spend left false more) (spend left false (second ∷ more))
+after_return left second more = grind
+
+-- At the end of the text the budget is what is left.
+pub spends_nothing : (tail : List ℕ) (left : ℕ) (returned : Bool) → (0 < length tail → ⊥)
+    → spend left returned tail ≡ Some left
+spends_nothing [] left returned none = refl
+spends_nothing (byte ∷ rest) left returned none = grind
+
 flow_step : (returned : Bool) (byte : ℕ) (rest : List ℕ)
     → ((seen : Bool) → flow seen rest ≡ lines seen rest ++ 13 ∷ 10 ∷ [])
     → flow returned (byte ∷ rest) ≡ lines returned (byte ∷ rest) ++ 13 ∷ 10 ∷ []

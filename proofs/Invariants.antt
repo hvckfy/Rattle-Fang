@@ -30,12 +30,13 @@ hpack_context-impl-Table-evict_to = record {
   evict-measure = λ now. now.self.bytes;
 }
 
--- Spending on the rest from what is left gives what spending on the whole text from the start does.
+-- Spending on the lines still to come from what is left gives what spending on the whole text from the start does.
 abbrev pub stream-frame-event_size {𝓁} : stream-frame-event_size-given {𝓁, _}
 stream-frame-event_size = record {
-  loop-byte = λ now.
-      (spend now.left now.returned now.byte-iterator ≡ spend (now.limit - 8) false now.text.now)
+  lines = λ now.
+      (spend now.left false now.rest.now ≡ spend (now.limit - 8) false now.text.now)
       × now.left ≤ now.limit;
+  lines-measure = λ now. length now.rest;
 }
 
 -- The bytes so far were all plain, so the first separator of the rest is that of the text.
