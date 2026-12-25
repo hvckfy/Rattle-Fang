@@ -925,7 +925,7 @@ class Published(unittest.TestCase):
                 gate.committed()
 
     def test_the_files_of_the_compiler(self):
-        folder, made = self.root / "rattle", guard.DIRECTORY.split("/")
+        folder, made = self.root / "repository/rattle", guard.DIRECTORY.split("/")
         parts = [*made, *guard.RATTLE.split("/"), "rattle", *guard.RATTLE.split("/"), "build", "rattle", "bazel", "run_tests.sh", "src"]
         parents = [0, 1, 2, 3, 4, 5, 0, 7, 8, 9, 8, 11, 0]
         graph = json.dumps({"targets": [], "actions": [], "pathFragments": [{"id": at + 1, "label": part, "parentId": above} for at, (part, above) in enumerate(zip(parts, parents))],
@@ -953,14 +953,22 @@ class Published(unittest.TestCase):
                 (folder / name).write_text(name)
             self.assertEqual(gate.toolchain(graph), found)
             # The real repository has folders of its proof library as links to others that no list names.
-            (folder / "third_party/port").mkdir(parents=True)
-            (folder / "third_party/port/p.antt").write_text("one")
-            (folder / "antt/port").symlink_to("../third_party/port")
+            # They are beside the module, in the same repository, and have links of their own.
+            beside = folder.parent / "antt"
+            (beside / "port").mkdir(parents=True)
+            (beside / "third_party").mkdir()
+            (beside / "third_party/q.antt").write_text("one")
+            (beside / "port/p.antt").write_text("one")
+            (beside / "port/q.antt").symlink_to("../third_party/q.antt")
+            (folder / "antt/port").symlink_to("../../antt/port")
             linked = gate.toolchain(graph)
-            self.assertEqual(linked["files"], 8)
-            (folder / "third_party/port/p.antt").write_text("two")
-            self.assertNotEqual(gate.toolchain(graph), linked)
-            (folder / "third_party/port/p.antt").unlink()
+            self.assertEqual(linked["files"], 9)
+            for name in ("port/p.antt", "third_party/q.antt"):
+                (beside / name).write_text("two")
+                self.assertNotEqual(gate.toolchain(graph), linked)
+                (beside / name).write_text("one")
+            self.assertEqual(gate.toolchain(graph), linked)
+            (folder / "antt/port").unlink()
             (folder / "library/std/again").symlink_to("..")
             with self.assertRaisesRegex(AssertionError, "a link to one that it is in"):
                 gate.toolchain(graph)
@@ -972,7 +980,11 @@ class Published(unittest.TestCase):
             (outside / "file.rt").write_text("s3cr3t")
             (outside / "more/file.rt").write_text("s3cr3t")
             opened = []
-            for name, target in (("library/std/out.rt", outside / "file.rt"), ("library/std/out.rt", "../../../rattle-s3cr3t/file.rt"), ("antt/out", outside), ("antt/out", "../../rattle-s3cr3t/more"), ("logic/none", "s3cr3t"),
+            (folder.parent / "skills").mkdir()
+            (folder.parent / "skills/file.rt").write_text("s3cr3t")
+            (folder.parent / "antt-s3cr3t").mkdir()
+            (beside / "port/out.antt").symlink_to(outside / "file.rt")
+            for name, target in (("antt/port", "../../antt/port"), ("antt/out", "../../skills"), ("antt/out", "../../antt-s3cr3t"), ("antt/out", "../.."), ("library/std/out.rt", outside / "file.rt"), ("library/std/out.rt", "../../../../rattle-s3cr3t/file.rt"), ("antt/out", outside), ("antt/out", "../../../rattle-s3cr3t/more"), ("logic/none", "s3cr3t"),
                                  ("logic/none", outside / "s3cr3t"), ("logic/none", "none"), ("build/rattle", outside / "file.rt"), ("bazel/run_tests.sh", outside / "file.rt"), ("MODULE.bazel", outside / "file.rt")):
                 content = (folder / name).read_text() if (folder / name).is_file() else None
                 if content is not None:
@@ -985,6 +997,7 @@ class Published(unittest.TestCase):
                 (folder / name).unlink()
                 if content is not None:
                     (folder / name).write_text(content)
+            (beside / "port/out.antt").unlink()
             self.assertFalse([path for path in opened if not path.is_relative_to(folder.resolve())])
             self.assertEqual(gate.toolchain(graph), found)
             # The repository itself may be behind a link.

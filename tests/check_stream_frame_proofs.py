@@ -491,12 +491,13 @@ def sources_digest(root, equivalent=False):
 
 
 def inside(root, path):
-    """Where this really is, once every link on the way is followed. Nothing outside of the root is looked at or read."""
+    """Where this really is, once every link on the way is followed. It must be in the module's folder of the compiler's repository, or
+    in the folder `antt` beside it, to which the module's own `antt/lib` and `antt/port` lead. No file elsewhere is read or listed."""
     try:
         real = path.resolve(strict=True)
     except (OSError, RuntimeError):
         raise AssertionError("the compiler's repository at hand lacks a file of this build, or has a link that leads nowhere") from None
-    if not real.is_relative_to(root):
+    if not any(real.is_relative_to(folder) for folder in (root, root.parent / "antt")):
         raise AssertionError("a path in the compiler's repository leads out of it")
     return real
 
