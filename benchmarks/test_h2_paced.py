@@ -540,10 +540,32 @@ class Host(unittest.TestCase):
         (self.root / "a" / "cpu.max").write_text("150000 100000\n")
         (self.root / "a" / "cpuset.cpus.effective").write_text("0-2\n")
         (self.root / "a" / "b" / "cpu.max").write_text("\n")
-        nothing = dict.fromkeys(p.LIMITS, "unavailable")
+        nothing = dict.fromkeys(p.LIMITS, "absent")
         (self.root / "a" / "b" / "cgroup.controllers").write_text("\n")
-        self.assertEqual(p.cpu_limits(self.groups("0::/a/b\n")), [nothing | {"cgroup.controllers": ""}, nothing | {"cpu.max": "150000 100000", "cpuset.cpus.effective": "0-2"}, nothing])
+        # A quota that is there and says nothing is not one that isn't there.
+        self.assertEqual(p.cpu_limits(self.groups("0::/a/b\n")), [nothing | {"cpu.max": "unavailable", "cgroup.controllers": ""}, nothing | {"cpu.max": "150000 100000", "cpuset.cpus.effective": "0-2"}, nothing])
         self.assertEqual(p.cpu_limits([]), "unavailable")
+        # Neither is one that can't be read, or whose group isn't there.
+        (self.root / "a" / "cgroup.type").mkdir()
+        self.assertEqual([p.shown(self.root / path) for path in ("a/cgroup.type", "nowhere/cpu.max", "a/cpu.max/cpu.max", "a/cpu.weight")], ["unavailable"] * 3 + ["absent"])
+        for error in (PermissionError, OSError):
+            with unittest.mock.patch.object(Path, "read_text", side_effect=error):
+                self.assertEqual(p.shown(self.root / "a" / "cpu.max"), "unavailable")
+
+    def test_whether_these_are_the_groups_of_the_process(self):
+        own, mounts = self.root / "a", self.root / "mounts"
+        line = f"35 24 0:30 / {self.root} rw,nosuid shared:9 - cgroup2 cgroup2 rw\n"
+        with unittest.mock.patch.object(p, "control_groups", lambda: [own, self.root]):
+            for text, mounted in ((line, True), ("24 1 8:1 / / rw - ext4 /dev/sda1 rw\n" + line, True), ("", False), (line.replace("cgroup2", "tmpfs"), False), (line.replace("0:30 / ", "0:30 /inner "), False),
+                                  (line.replace(str(self.root), "/elsewhere"), False), (line + line.replace("cgroup2", "tmpfs"), False)):
+                mounts.write_text(text)
+                self.assertEqual(p.hierarchy(mounts, self.root), dict(mounted=mounted, member=False), text)
+            (own / "cgroup.procs").write_text(f"1{os.getpid()}\n")
+            self.assertFalse(p.hierarchy(mounts, self.root)["member"])
+            (own / "cgroup.procs").write_text(f"1\n{os.getpid()}\n")
+            self.assertTrue(p.hierarchy(mounts, self.root)["member"])
+        with unittest.mock.patch.object(p, "control_groups", lambda: []):
+            self.assertFalse(p.hierarchy(mounts, self.root)["member"])
 
     def test_the_time_that_the_host_took(self):
         stat = self.root / "stat"
@@ -599,23 +621,59 @@ class Host(unittest.TestCase):
             self.assertEqual(p.group_of(), p.UNAVAILABLE)
 
     def test_the_limits_that_hold(self):
-        none = p.UNAVAILABLE
+        none, gone, here = p.UNAVAILABLE, p.ABSENT, dict(mounted=True, member=True)
 
-        def group(quota, cpus=none, controllers="cpuset cpu io", kind="domain"):
-            return {"cpu.max": quota, "cpuset.cpus.effective": cpus, "cgroup.type": kind, "cgroup.controllers": controllers}
+        def group(quota, cpus=gone, controllers="cpu io", kind="domain"):
+            return {"cpu.max": quota, "cpuset.cpus.effective": cpus, "cpuset.cpus.partition": gone, "cgroup.type": kind, "cgroup.controllers": controllers}
 
-        def root(cpus=none):
-            return group(none, cpus, kind=none)
+        def root(cpus="0-7", **new):
+            return group(gone, cpus, "cpuset cpu io", gone) | new
+        whole = [group("max 100000", "0-1"), group("150000 100000", "0-3"), group("400000 100000"), root()]
         for limits, quota, cpus in (
-                ([group("max 100000", "0-1"), group("150000 100000", "0-3"), group("400000 100000"), root("0-7")], 1.5, "0-1"), ([group("max 100000"), root("0-3")], "max", "0-3"), ([root("0-3")], "max", "0-3"),
-                ([group("100000 100000"), group("50000 100000"), root()], 0.5, none),
+                (whole, 1.5, "0-1"), ([group("max 100000"), root("0-3")], "max", "0-3"), ([root("0-3")], "max", "0-3"),
+                ([group("100000 100000"), group("50000 100000"), root()], 0.5, "0-7"),
                 # Without its file a group has no quota only if it can have none.
-                ([group("100000 100000"), group(none, controllers="io pids"), root()], 1.0, none), ([group(none, controllers=""), group("100000 100000"), root()], 1.0, none), ([group("100000 100000"), group(none), root()], none, none), ([group("100000 100000"), group(none, controllers=none), root()], none, none),
+                ([group("100000 100000"), group(gone, controllers="io pids"), root()], 1.0, "0-7"), ([group(gone, controllers=""), group("100000 100000"), root()], 1.0, "0-7"),
+                ([group("100000 100000"), group(gone), root()], none, "0-7"),
+                # A file that is there and can't be read is another thing, at any group and whatever else is known.
+                ([group("100000 100000"), group(none), root()], none, "0-7"), ([group("100000 100000"), group(none, controllers="io"), root()], none, "0-7"), ([group(none), group("max 100000"), root()], none, "0-7"),
+                ([group("100000 100000"), group(gone, controllers=none), root()], none, none), ([group("100000 100000"), group(gone, controllers=gone), root()], none, none),
+                # So it is for the CPUs: a nearer group whose list is hidden can have fewer than the ones above it.
+                ([group("100000 100000", none), root()], 1.0, none), ([group("100000 100000", gone, "cpuset cpu"), root()], 1.0, none), ([group("100000 100000", "0"), group("max 100000", none), root()], 1.0, "0"),
                 # What is above the last group that can be seen is not known, whatever that one says.
-                *(([group("100000 100000", "0"), top], none, "0") for top in (group("max 100000"), group("50000 100000"), group(none), group(none, controllers="io"), group(none, controllers=none, kind=none))),
-                ([group("max 100000", "0-3")], none, "0-3"), ([group(none, controllers=none, kind=none)], none, none), (none, none, none)):
+                *(([group("100000 100000", "0"), top], none, "0") for top in (group("max 100000"), group("50000 100000"), group(none), group(gone, controllers="io"), group(none, controllers=none, kind=none),
+                                                                              root(**{"cgroup.type": none}), root(**{"cgroup.controllers": none}), root(**{"cgroup.controllers": gone}), root(**{"cpu.max": none}), root(**{"cpu.max": "50000 100000"}))),
+                ([group("max 100000", "0-3")], none, "0-3"), ([group(none, none, none, none)], none, none), (none, none, none)):
             with self.subTest(limits):
-                self.assertEqual(p.tightest(limits), dict(quota_cpus=quota, cpus=cpus))
+                self.assertEqual(p.tightest(limits, here), dict(quota_cpus=quota, cpus=cpus))
+        # Limits of groups that are not those of the process are not its limits.
+        for places in (dict(here, mounted=False), dict(here, member=False)):
+            self.assertEqual(p.tightest(whole, places), dict(quota_cpus=none, cpus=none))
+        for places in ({}, ["mounted", "member"], dict(here, mounted=1), dict(here, member=none), dict(here, more=True)):
+            with self.subTest(places), self.assertRaisesRegex(p.h.Failure, "whether these are its control groups"):
+                p.tightest(whole, places)
+        for quota in ("0 100000", "-1 100000", "100000 0", "100000 -5", "100000", "max", "max 0", "1.5 2", "a b", "", "100000 100000 1", "0100 100000", "100000 100000\n", "1" + "0" * 400 + " 1", "1 " + "1" * 5000):
+            with self.subTest(quota), self.assertRaisesRegex(p.h.Failure, "quota that cannot be"):
+                p.tightest([group("max 100000"), group(quota), root()], here)
+        for limits in ([], {}, [{}], [group(7), root()], [list(p.LIMITS), root()], [dict(group("max 100000"), more="1"), root()]):
+            with self.subTest(limits), self.assertRaisesRegex(p.h.Failure, "not those of control groups"):
+                p.tightest(limits, here)
+        # Each group's list keeps to that of every group above it, also over one that has none.
+        for limits in ([group("max 100000", "0-4"), group("max 100000", "0-3"), root()], [group("max 100000", "0-1"), group("max 100000", "8"), root()], [group("max 100000", "0,9"), group("max 100000"), root()]):
+            with self.subTest(limits), self.assertRaisesRegex(p.h.Failure, "that the one above it does not"):
+                p.tightest(limits, here)
+        # The groups above a partition do not have its CPUs any more. One that is not in force changes nothing.
+        inner, above = group("max 100000", "0-1", "cpuset cpu"), [group("max 100000", "2-3", "cpuset cpu"), root("2-7")]
+        for kind in ("root", "isolated"):
+            self.assertEqual(p.tightest([inner | {"cpuset.cpus.partition": kind}, *above], here), dict(quota_cpus="max", cpus="0-1"))
+            with self.assertRaisesRegex(p.h.Failure, "that the one above it does not"):
+                p.tightest([group("max 100000", "0-2", "cpuset cpu"), inner | {"cpuset.cpus.partition": kind}, *above], here)
+        for kind in ("member", "root invalid (Cpu list in cpuset.cpus not exclusive)", none, gone):
+            with self.subTest(kind), self.assertRaisesRegex(p.h.Failure, "that the one above it does not"):
+                p.tightest([inner | {"cpuset.cpus.partition": kind}, *above], here)
+        for cpus in ("", "0-", "-1", "a", "0,,1", "0 1", "0-1-2"):
+            with self.subTest(cpus), self.assertRaisesRegex(p.h.Failure, "list of CPUs that cannot be"):
+                p.cpus_of(cpus)
         self.assertEqual(p.cpus_of("0-3,8,10-11"), {0, 1, 2, 3, 8, 10, 11})
 
     def test_a_process_and_what_it_runs(self):
@@ -646,8 +704,34 @@ class Host(unittest.TestCase):
     def test_an_error_does_not_have_a_path(self):
         private = "/home/somebody/server"
         for error, text in ((FileNotFoundError(2, "No such file or directory", private), "No such file or directory"), (p.subprocess.TimeoutExpired([private], 10), "no end after 10 s"),
-                            (ConnectionResetError("lane 2"), "lane 2"), (p.h.Failure("wrong body"), "wrong body")):
+                            (ConnectionResetError("lane 2"), "lane 2"), (p.h.Failure("wrong body"), "wrong body"), (ValueError(f"invalid literal for int(): {private}"), ""), (KeyError(private), "")):
             self.assertEqual(p.said(error), [p.h.kind_of(error), text])
+
+    def test_what_a_server_announces_is_not_repeated(self):
+        for line, port in ((b"READY 4000\n", 4000), (b"panic at /home/somebody\n", None), (b"READY /home/somebody\n", None), (b"READY \n", None), (b"", None)):
+            read, write = os.pipe()
+            os.write(write, line)
+            os.close(write)
+            with self.subTest(line), open(read, "rb", buffering=0) as stdout:
+                server = types.SimpleNamespace(stdout=stdout)
+                if port:
+                    self.assertEqual(p.ready(server), port)
+                    continue
+                with self.assertRaises(p.h.Failure) as caught:
+                    p.ready(server)
+                self.assertEqual((p.said(caught.exception), caught.exception.__suppress_context__), (["Failure", "the server did not announce its port"], True))
+
+    def test_the_two_clocks_are_read_together(self):
+        """The closest of five readings counts, and none that is further apart than 10 ms."""
+        for gaps, least in (((900, 700, 30, 800, 600), 30), ((10 ** 7,) * 5, 10 ** 7), ((10 ** 7 + 1,) * 5, None), ((10 ** 9, 10 ** 9, 10 ** 9, 10 ** 9, 40), 40)):
+            times = iter([value for number, gap in enumerate(gaps) for value in (number * 10 ** 10, number * 10 ** 10 + gap)])
+            with self.subTest(gaps), unittest.mock.patch.object(p.time, "monotonic_ns", lambda: next(times)), unittest.mock.patch.object(p.time, "clock_gettime_ns", lambda clock: 5):
+                if least is None:
+                    with self.assertRaisesRegex(p.h.Failure, "could not be read together"):
+                        p.clocks()
+                    continue
+                found = p.clocks()
+                self.assertEqual((found["after"] - found["before"], found["boot"], found["before"]), (least, 5, gaps.index(least) * 10 ** 10))
 
     def test_the_name_of_somebodys_machine_is_not_kept(self):
         for where, name in (("github-hosted", "GitHub Actions 7"), ("self-hosted", "unavailable"), (None, "unavailable")):
@@ -662,6 +746,17 @@ class Host(unittest.TestCase):
         """The real files of the machine that runs the tests."""
         cpus = os.sched_getaffinity(0)
         self.assertEqual(len(p.control_groups()), len(p.place()["cpu_limits"]) if p.place()["cpu_limits"] != p.UNAVAILABLE else 0)
+        self.assertEqual({name: type(value) for name, value in p.place()["cgroup"].items()}, dict(mounted=bool, member=bool))
+        # The kernel's start of a process lies between two readings of its clock, which go on together with ours.
+        first = p.clocks()
+        with p.subprocess.Popen([p.sys.executable, "-I", "-c", "input()"], stdin=p.subprocess.PIPE) as child:
+            began, last = p.process(child.pid)["started"], p.clocks()
+            child.communicate(b"\n")
+        ticks = os.sysconf("SC_CLK_TCK")
+        self.assertLessEqual(first["boot"] * ticks // p.SECOND, began)
+        self.assertLessEqual(began, last["boot"] * ticks // p.SECOND)
+        self.assertLessEqual(first["boot"] - first["after"], last["boot"] - last["before"])
+        self.assertLess(first["after"], last["before"])
         first, last = p.taken(cpus, p.control_groups()), p.taken(cpus, p.control_groups())
         self.assertEqual(set(first["steal"]), set(map(str, cpus)))
         self.assertTrue(all(type(value) is int for value in first["steal"].values()))
@@ -679,6 +774,7 @@ class Host(unittest.TestCase):
 
 class Records(unittest.TestCase):
     change = image = None
+    note = "server commit=abc\n"
 
     def setUp(self):
         self.enterContext(unittest.mock.patch.object(p, "LIFETIME", 128))
@@ -688,6 +784,7 @@ class Records(unittest.TestCase):
         self.groups[0].mkdir()
         (self.root / "own" / "cpu.max").write_text("400000 100000\n")
         (self.root / "own" / "cgroup.type").write_text("domain\n")
+        (self.root / "own" / "cgroup.controllers").write_text("cpu\n")
         (self.root / "cgroup.controllers").write_text("cpuset cpu\n")
         (self.root / "cpuset.cpus.effective").write_text("0-3\n")
 
@@ -716,17 +813,22 @@ class Records(unittest.TestCase):
             began = (number + 1) * 10 ** 12
             row["data"].update(origin_ns=began, finish_ns=began + row["data"]["finish_ns"])
             before = dict(wall_ns=began - 5_000_000, server_ns=2, client_ns=3 + number * 10 ** 9, ticks=1)
-            process = dict(pid=100 + number, started=7 + number, image=self.image or p.sha256(path), group=p.group_of())
+            # A second before the sample, in ticks since a boot that is a second behind the clock of the samples.
+            process = dict(pid=100 + number, started=began // 10 ** 7, image=self.image or p.sha256(path), group=p.group_of())
+            ended = before["wall_ns"] + row["data"]["interval"]["wall_ns"]
+            clocks = [dict(before=before["wall_ns"] - 1100, boot=before["wall_ns"] - 1000 + p.SECOND, after=before["wall_ns"] - 1000), dict(before=ended, boot=ended + 50 + p.SECOND, after=ended + 100)]
+            network = [dict.fromkeys(p.h.COUNTERS, 5 + number + more) | {"OutRsts": None} for more in (0, 1)]
             server_cpus, client_cpus = map(sorted, p.placements(PLACES)[placement])
             return dict(row["data"], case=row["case"], placement=placement, errors=[], alive=True, exit=0, process=[process] * 2, server_cpus=server_cpus, client_cpus=client_cpus, affinity_before=[server_cpus] * 2,
-                        affinity_after=[server_cpus] * 2, before=before, after={name: value + before[name] for name, value in row["data"]["interval"].items()}, metrics=p.summarize(row["plan"], row["data"]))
+                        affinity_after=[server_cpus] * 2, before=before, after={name: value + before[name] for name, value in row["data"]["interval"].items()}, clocks=clocks, port=4000, ends=[], cohorts=[],
+                        kernel_counters=network, kernel=p.h.kernel_change(*network), peak_rss_kib=900, end_rss_kib=800, metrics=p.summarize(row["plan"], row["data"]))
 
         arms = []
         note = directory / "note"
-        note.write_text("server commit=abc\n")
+        note.write_text(self.note)
         with unittest.mock.patch.object(p, "sample", sample), contextlib.redirect_stdout(io.StringIO()) as output, \
                 unittest.mock.patch.object(p, "topology", lambda cpus: PLACES), unittest.mock.patch.object(p.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}), \
-                unittest.mock.patch.object(p, "control_groups", lambda: self.groups):
+                unittest.mock.patch.object(p, "control_groups", lambda: self.groups), unittest.mock.patch.object(p, "hierarchy", lambda: dict(mounted=True, member=bool(self.groups))):
             p.main(["--persistent", "--provenance", str(note), *map(str, binaries), str(directory / "out")])
         return json.loads(output.getvalue().splitlines()[-1])
 
@@ -738,8 +840,8 @@ class Records(unittest.TestCase):
             self.assertEqual(meta["binaries"], {arm: hashlib.sha256(b"server").hexdigest() for arm in p.COPIES})
             self.assertEqual((meta["declared"], meta["topology"], len(meta["plan"])), ({"server commit": "abc"}, {str(cpu): found for cpu, found in PLACES.items()}, 66))
             self.assertEqual((meta["servers_given"], set(meta["run"]), set(meta["machine"])), (1, {"GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "RUNNER_NAME", "RUNNER_ENVIRONMENT", "ImageOS", "ImageVersion"}, set(p.machine(""))))
-            self.assertEqual(meta["cpu_limits"], [{"cpu.max": "400000 100000", "cpuset.cpus.effective": "unavailable", "cgroup.type": "domain", "cgroup.controllers": "unavailable"},
-                                                  {"cpu.max": "unavailable", "cpuset.cpus.effective": "0-3", "cgroup.type": "unavailable", "cgroup.controllers": "cpuset cpu"}])
+            self.assertEqual(meta["cpu_limits"], [{"cpu.max": "400000 100000", "cpuset.cpus.effective": "absent", "cpuset.cpus.partition": "absent", "cgroup.type": "domain", "cgroup.controllers": "cpu"},
+                                                  {"cpu.max": "absent", "cpuset.cpus.effective": "0-3", "cpuset.cpus.partition": "absent", "cgroup.type": "absent", "cgroup.controllers": "cpuset cpu"}])
             self.assertEqual(meta["kernel"][0], os.uname().release)
             self.assertEqual(len((out / "samples.jsonl").read_text().splitlines()), 66)
             self.assertEqual((out / "summary.md").read_text().count("| no |"), 64)
@@ -921,6 +1023,9 @@ class Records(unittest.TestCase):
                 (update(process=rows[1]["process"]), "of one process"), (lambda meta, rows: meta.update(group="0" * 64), "another control group"),
                 (row(lambda found: [found[part].update(wall_ns=found[part]["wall_ns"] - 10 ** 12) for part in ("before", "after")] and found.update(origin_ns=found["origin_ns"] - 10 ** 12, finish_ns=found["finish_ns"] - 10 ** 12)), "began before"),
                 (lambda meta, rows: meta.update(affinity=[0, 1, 2]), "topology"), (lambda meta, rows: meta["topology"].pop("3"), "topology"), (lambda meta, rows: meta["cpu_limits"][1].update({"cpuset.cpus.effective": "0-2"}), "control group does not"),
+                # Every list that is known counts, not only the nearest one.
+                (lambda meta, rows: meta["cpu_limits"][0].update({"cpuset.cpus.effective": "0-2"}), "control group does not"), (lambda meta, rows: meta.update(affinity=[False, True, 2, 3]), "not whole numbers"),
+                (lambda meta, rows: meta["cpu_limits"][0].update({"cpu.max": "0 100000"}), "quota that cannot be"), (lambda meta, rows: meta["cgroup"].update(member=1), "whether these are its control groups"),
                 (lambda meta, rows: meta["cpu_limits"].pop(0), "what the host took"),
                 *((update(host=host), "what the host took") for host in ([dict(seen(), steal={})] * 2, [seen(6, 2)] * 3)),
                 *((update(**new), "another listener queue") for new in (dict(queue=dict(limit=1, waiting=0)), dict(queue=dict(limit=None), queue_after=dict(limit=None)))),
@@ -935,7 +1040,47 @@ class Records(unittest.TestCase):
                 *((lambda meta, rows, ticks=ticks: meta.update(ticks=ticks), "no kernel counts") for ticks in (0, 10 ** 9, "100", True)), (longer(after=2), "measured for longer"),
                 *((used(**new), "no process can have") for new in (dict(server_ns=-1), dict(client_ns=-1), dict(ticks=-1), dict(ticks=1.5), dict(server_ns=1.5), dict(server_ns=10 ** 12), dict(client_ns=10 ** 12), dict(server_ns=8 * 10 ** 9, client_ns=8 * 10 ** 9), dict(ticks=10 ** 6))),
                 (row(lambda found: [found[part].update(client_ns=found[part]["client_ns"] - 2 * 10 ** 9 + 10 ** 6) for part in ("before", "after")]), "began before"),
-                *((row(lambda found, new=new: [part.update(new) for part in found["process"]]), "started before the one before it") for new in (dict(started=7), dict(pid=0), dict(pid=-4), dict(pid="9"))),
+                *((row(lambda found, new=new: [part.update(new) for part in found["process"]]), "started before the one before it") for new in (dict(started=7), dict(started=rows[2]["process"][0]["started"] - 10 ** 5))),
+                (row(lambda found: [part.update(started=part["started"] + 200) for part in found["process"]]), "server that started after it"),
+                *((row(lambda found, new=new: [part.update(new) for part in found["process"]]), "does not say which process") for new in (
+                    dict(pid=0), dict(pid=-4), dict(pid="9"), dict(pid=True), dict(pid=9.0), dict(started=-1), dict(started=True), dict(started="7"), dict(started=float(rows[2]["process"][0]["started"])), dict(started=None), dict(name="x"))),
+                (row(lambda found: [part.pop("started") for part in found["process"]]), "does not say which process"), (update(process=dict(rows[2]["process"][0])), "does not say which process"),
+                # The start is bound to the clock of the samples by readings of both clocks.
+                *((update(clocks=wrong), "no readings of both clocks") for wrong in (None, [], rows[2]["clocks"][:1], rows[2]["clocks"] * 2, [{}, {}], *([dict(rows[2]["clocks"][0], **new), rows[2]["clocks"][1]] for new in (
+                    dict(boot=True), dict(boot=1.0), dict(boot=-1), dict(more=1), dict(before=rows[2]["clocks"][0]["before"] - p.SECOND), dict(after=rows[2]["clocks"][0]["before"] - 1))))),
+                *((update(clocks=wrong), "from another time") for wrong in (rows[2]["clocks"][::-1], rows[1]["clocks"], [rows[2]["clocks"][0]] * 2, [rows[2]["clocks"][1]] * 2)),
+                *((row(lambda found, more=more, place=place: found["clocks"][place].update(boot=found["clocks"][place]["boot"] + more)), "did not go on together") for more in (p.SECOND, -p.SECOND, 200, -200) for place in (0, 1)),
+                # A number of another kind that Python takes for the same one.
+                *((row(lambda found, name=name, place=place, kind=kind, at=at: found[name][at].__setitem__(place, kind(found[name][at][place]))), f"the {name} are not rows")
+                  for name, places in (("streams", 6), ("connections", 5)) for place in range(places) for kind in (float, str) for at in (0, 3)),
+                *((row(lambda found, place=place: [stream.__setitem__(place, bool(stream[place])) for stream in found["streams"] if stream[place] in (0, 1)]), "the streams are not rows") for place in (0, 1, 2)),
+                (row(lambda found: [life.__setitem__(1, False) for life in found["connections"]]), "the connections are not rows"),
+                *((row(lambda found, name=name, wrong=wrong: found.update({name: wrong(found[name])})), f"the {name} are not rows") for name in ("streams", "connections")
+                  for wrong in (lambda rows: dict(enumerate(rows)), lambda rows: [*rows[:-1], [*rows[-1], 0]], lambda rows: [*rows[:-1], rows[-1][:-1]], lambda rows: [*rows[:-1], dict(enumerate(rows[-1]))], lambda rows: [*rows[:-1], None])),
+                *((row(lambda found, name=name, kind=kind: found.update({name: kind(found[name])})), "no whole number") for name in ("origin_ns", "finish_ns", "port") for kind in (float, str, bool)),
+                *((update(**new), "sample 2 is not that of the plan") for new in (dict(sequence=2.0), dict(repetition=float(rows[2]["repetition"])), dict(case=dict(rows[2]["case"], hz=48.0)), dict(case=dict(rows[2]["case"], batch=True)))),
+                (lambda meta, rows: meta["plan"][5][3].update(batch=True), "another plan"), *((update(**new), "sample 2 failed") for new in (dict(exit=False), dict(alive=1), dict(ends=[1]), dict(cohorts=[1]))),
+                *((update(**new), "sample 2 ran on other CPUs") for new in (dict(server_cpus=list(map(float, rows[2]["server_cpus"]))), dict(affinity_after=[list(map(float, rows[2]["server_cpus"]))] * 2))),
+                *((update(**new), "connections open") for new in (dict(idle_before=False), dict(idle_after=0.0), dict(occupied=[4.0]))),
+                *((row(lambda found, part=part: found[part].update(more=1)), "another interval") for part in ("before", "after")), (row(lambda found: found["interval"].update(ticks=float(found["interval"]["ticks"]))), "another interval"),
+                # A place for a text that the driver doesn't write is refused wherever it is.
+                *((row(lambda found, at=at: [part.update(stderr="/home/somebody") for part in at(found)]), reason) for at, reason in (
+                    (lambda found: found["host"][:1], "what the host took"), (lambda found: found["host"][1]["throttled"][:1], "what the host took"), (lambda found: [found["queue"], found["queue_after"]], "another listener queue"))),
+                *((lambda meta, rows, at=at: at(meta).update(stderr="/home/somebody"), "other things about itself") for at in (lambda meta: meta, lambda meta: meta["run"], lambda meta: meta["machine"])),
+                (lambda meta, rows: meta.pop("server"), "other things about itself"),
+                # What can't be looked at is refused as well, and not with an error of Python's.
+                *((change, "something else than a run leaves there") for change in (
+                    row(lambda found: (found["after"].update(wall_ns=found["before"]["wall_ns"]), found["interval"].update(wall_ns=0))), row(lambda found: found["before"].update(wall_ns="1")),
+                    update(affinity_before=1), lambda meta, rows: meta.update(topology=None))),
+                (update(host=dict(a=1, b=2)), "what the host took"), (update(host=[1, 2]), "what the host took"), (lambda meta, rows: rows.__setitem__(2, None), "other fields"),
+                (update(profile="/home/somebody"), "other fields"), (row(lambda found: found.pop("clocks")), "other fields"),
+                # Memory and the counters of the network.
+                *((update(**new), "memory that cannot be") for new in (dict(end_rss_kib=901), dict(end_rss_kib=0), dict(end_rss_kib=-1), dict(peak_rss_kib=-1), dict(end_rss_kib=800.0), dict(end_rss_kib=True), dict(peak_rss_kib=None))),
+                *((update(kernel_counters=wrong), "no counters of the network") for wrong in (None, rows[2]["kernel_counters"][:1], [{}, {}], *([rows[2]["kernel_counters"][0], dict(rows[2]["kernel_counters"][1], **new)] for new in (
+                    dict(OutRsts=-1), dict(OutRsts=1.0), dict(OutRsts=True), dict(OutRsts="unavailable"), dict(More=1))))),
+                *((row(lambda found, name=name: found["kernel_counters"][1].update({name: 1})), "counter of the network went back") for name in p.h.COUNTERS if name != "OutRsts"),
+                (row(lambda found: [part.update(ListenDrops=1) for part in found["kernel_counters"]]), "counter of the network went back"),
+                *((row(lambda found, value=value: found["kernel"].update(ListenDrops=value)), "other changes of the network") for value in (0, 2, None, True, 1.0)), (row(lambda found: found["kernel"].update(OutRsts=0)), "other changes of the network"),
                 (row(lambda found: found["streams"].__setitem__(slice(3, 5), found["streams"][4:2:-1])), "in another order"), (row(lambda found: found["connections"].reverse()), "in another order"),
                 *((update(queue=queue, queue_after=queue), "queue that cannot be") for queue in (dict(limit=0, waiting=0), dict(limit=5, waiting=6), dict(limit=5, waiting=-1), dict(limit="5", waiting=0))),
                 *((lambda meta, rows, new=new: meta.update(new), "does not name its boot") for new in (dict(boot="somebody"), dict(boot=7), dict(group="/user/somebody"), dict(boot=None))),
@@ -953,13 +1098,52 @@ class Records(unittest.TestCase):
             # The metrics and the order are those of the changed record, so that nothing but its values can give it away.
             if reason not in ("other metrics", "in another order"):
                 for own in changed[1][2:4]:
-                    with contextlib.suppress(p.h.Failure, KeyError, TypeError, ValueError):
+                    with contextlib.suppress(p.h.Failure, LookupError, TypeError, ValueError, ArithmeticError, AttributeError):
                         own.update(p.by_end(own))
                         own["metrics"] = json.loads(json.dumps(p.summarize(p.Case(**own["case"]), own)))
             with self.subTest(reason), self.assertRaisesRegex(p.h.Failure, reason):
-                p.accept(*changed, text, dict(end, binaries=changed[0]["binaries"], **{name: changed[0][name] for name in ("boot", "group", "cpu_limits", "affinity")}), samples)
-        for wrong in (dict(end, samples_sha256="0" * 64), dict(end, binaries=dict(end["binaries"], **{"copy-2": "0" * 64})), dict(end, boot="another"), dict(end, group="x"), dict(end, cpu_limits=[]), dict(end, affinity=[0]), {}):
+                p.accept(*changed, text, dict(end, binaries=changed[0]["binaries"], **{name: changed[0][name] for name in ("boot", "group", "cpu_limits", "cgroup", "affinity")}), samples)
+        for wrong in (dict(end, samples_sha256="0" * 64), dict(end, binaries=dict(end["binaries"], **{"copy-2": "0" * 64})), dict(end, boot="another"), dict(end, group="x"), dict(end, cpu_limits=[]), dict(end, affinity=[0]), dict(end, cgroup=dict(mounted=True, member=False)), {}):
             with self.assertRaisesRegex(p.h.Failure, "did not end with these"):
                 p.accept(meta, rows, text, wrong, samples)
         with self.assertRaisesRegex(p.h.Failure, "another summary"):
             p.accept(meta, rows, text.replace("| no |", "| yes |", 1), end, samples)
+
+        def busy(number, **new):
+            """One sample with so many CPUs' worth of time for one process, and metrics that say the same."""
+            found = [copy.deepcopy(own) if place == number else own for place, own in enumerate(rows)]
+            own = found[number]
+            for name, cpus in new.items():
+                own["interval"][name] = int(cpus * own["interval"]["wall_ns"])
+                own["after"][name] = own["before"][name] + own["interval"][name]
+            # The client's clock goes on over all samples.
+            for later in found[number + 1:] if "client_ns" in new else ():
+                later["before"], later["after"] = ({**later[part], "client_ns": later[part]["client_ns"] + own["interval"]["client_ns"]} for part in ("before", "after"))
+            own["metrics"] = json.loads(json.dumps(p.summarize(p.Case(**own["case"]), own)))
+            return found
+        # Two CPUs are the capacity of a process that has two of them, though the pair has four.
+        for placement, most in (("split", 2), ("shared", 4)):
+            number = next(place for place, own in enumerate(rows) if place > 1 and own["placement"] == placement)
+            self.assertEqual({len(rows[number][side]) for side in ("server_cpus", "client_cpus")}, {most})
+            for name in ("server_ns", "client_ns"):
+                found = busy(number, **{name: most - 0.05})
+                p.accept(meta, found, p.summary(found), end, samples)
+                with self.subTest(placement, name=name), self.assertRaisesRegex(p.h.Failure, "no process can have"):
+                    p.accept(meta, busy(number, **{name: most + 0.5}), text, end, samples)
+
+    def test_what_a_server_prints_stays_outside_the_record(self):
+        """The record goes where others read it. A server's output and the paths of a build do not belong there."""
+        with tempfile.TemporaryDirectory() as name:
+            self.fake(Path(name))
+            self.assertEqual({path.name for path in (Path(name) / "out").iterdir()}, {"metadata.json", "samples.jsonl", "summary.md", "end.json"})
+            self.assertTrue((Path(name) / "out-logs").is_dir())
+            self.assertNotIn(name, "".join(path.read_text() for path in (Path(name) / "out").iterdir()))
+        with tempfile.TemporaryDirectory() as name:
+            (Path(name) / "out-logs").mkdir()
+            with self.assertRaisesRegex(p.h.Failure, "out-logs exists already"):
+                self.fake(Path(name))
+        self.note = "server path=/home/somebody\n"
+        with tempfile.TemporaryDirectory() as name:
+            with self.assertRaisesRegex(p.h.Failure, "may not have a path"):
+                self.fake(Path(name))
+            self.assertFalse((Path(name) / "out").exists())
