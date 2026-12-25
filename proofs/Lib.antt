@@ -13,6 +13,8 @@ from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
+from native.Bits use two-pow-pos
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
 from Rattle.fang.crate.proofs.TrustedProxies use difference_shows_prefix, entry_after_comma_is_nearest, goes_on,
@@ -51,6 +53,11 @@ pub ruleset trusted_proxies-policy-impl-Hops-default_tactic =
     (auto, append-nil, entry_after_comma_is_nearest, last_field_ends_the_list, only_entry_is_nearest)
 pub ruleset trusted_proxies-policy-impl-Networks-client_ip-default_tactic =
     (auto, append-nil, goes_on, stops_at_malformed, stops_at_untrusted)
+
+pub trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits {𝓁} :
+    needs.trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits-goal {𝓁}
+trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits known =
+    grind (one_shifted (32 - known.args.prefix) 32, two-pow-pos (32 - known.args.prefix))
 
 -- The standard library's contracts say what a text spells.
 pub trusted_proxies-policy-address {𝓁} : needs.trusted_proxies-policy-address-needs {𝓁}

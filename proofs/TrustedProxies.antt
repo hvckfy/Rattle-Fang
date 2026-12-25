@@ -102,7 +102,8 @@ pub entry_after_comma_is_nearest : (earlier : List (List ℕ)) (text : List ℕ)
     → reverse (earlier ++ entries text) ≡ drop start text ∷ reverse (earlier ++ entries (take (start - 1) text))
 unfolding earlier_entries
 entry_after_comma_is_nearest earlier text zero starts later = grind
-entry_after_comma_is_nearest earlier text (suc at) starts later = last_entry_is_nearest earlier text (suc at) starts
+entry_after_comma_is_nearest earlier text (suc at) starts later =
+    grind (last_entry_is_nearest earlier text (suc at) starts)
 
 pub last_field_ends_the_list : (fields : List Field) (last : Field)
     → field_entries (fields ++ (last ∷ [])) ≡ field_entries fields ++ entries last.now
