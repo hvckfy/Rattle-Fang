@@ -436,10 +436,16 @@ class Report(SavedRun):
                 looks = watch.found["looks"]
                 self.assertGreater(looks, 1)
                 self.assertEqual(watch.found, dict(looks=looks, seen=looks if seen else 0, full=looks if full else 0, most=full))
-            with mock.patch.object(pair, "SENDING", None), pair.Watch(1) as watch:
-                watch.tasks = Path(folder)
-                time.sleep(0.03)
-            self.assertEqual((watch.found["seen"], watch.found["full"]), (0, 0))
+            # Without the number of the call on this kind of machine, a look says nothing.
+            (Path(folder) / "0" / "syscall").write_text("44 0x4 0x7a")
+            for number, seen in (("44", True), (None, False)):
+                with mock.patch.object(pair, "SENDING", number):
+                    watch = pair.Watch(1)
+                    watch.tasks = Path(folder)
+                    with watch:
+                        time.sleep(0.03)
+                self.assertGreater(watch.found["looks"], 0)
+                self.assertEqual((watch.found["seen"] > 0, watch.found["full"] > 0), (seen, seen))
 
     @unittest.skipUnless(pair.SENDING and sys.platform == "linux", "only Linux shows the calls of a thread")
     def test_the_watch_tells_a_blocked_sender_from_a_blocked_reader(self):
