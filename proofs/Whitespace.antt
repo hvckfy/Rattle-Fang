@@ -1,0 +1,32 @@
+-- What the two loops of the trimming keep at each byte.
+from Prim.Native.Nat use ◌-◌, ℕ
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.specs.Whitespace use is_ows, trim_end, trim_start
+from native.List use drop, length, take
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub leading_ows_goes : (text : List ℕ) (byte : ℕ)
+    → HasAt text 0 byte → is_ows byte ≡ true → trim_start (drop 1 text) ≡ trim_start text
+leading_ows_goes [] byte found blank = grind
+leading_ows_goes (first ∷ rest) byte found blank = grind
+
+pub leading_byte_stays : (text : List ℕ) (byte : ℕ)
+    → HasAt text 0 byte → is_ows byte ≡ false → trim_start text ≡ text
+leading_byte_stays [] byte found visible = grind
+leading_byte_stays (first ∷ rest) byte found visible = grind
+
+pub trailing_ows_goes : (text : List ℕ) (byte : ℕ)
+    → HasAt text (length text - 1) byte
+    → is_ows byte ≡ true
+    → trim_end (take (length text - 1) text) ≡ trim_end text
+trailing_ows_goes [] byte found blank = grind
+trailing_ows_goes (first ∷ []) byte found blank = grind
+trailing_ows_goes (first ∷ second ∷ rest) byte found blank = grind (trailing_ows_goes (second ∷ rest) byte)
+
+pub trailing_byte_stays : (text : List ℕ) (byte : ℕ)
+    → HasAt text (length text - 1) byte → is_ows byte ≡ false → trim_end text ≡ text
+trailing_byte_stays [] byte found visible = grind
+trailing_byte_stays (first ∷ []) byte found visible = grind
+trailing_byte_stays (first ∷ second ∷ rest) byte found visible = grind (trailing_byte_stays (second ∷ rest) byte)

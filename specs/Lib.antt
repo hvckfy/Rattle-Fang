@@ -1,5 +1,7 @@
 pub mod Framing
 pub mod HeadLines
+pub mod TrustedProxies
+pub mod Whitespace
 
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
 from Rattle.fang.types use MAX_STREAM_LIMIT
@@ -13,6 +15,8 @@ from std.Logic use ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
 pub use Rattle.fang.specs.Framing as framing
 pub use Rattle.fang.specs.HeadLines as head_lines
+pub use Rattle.fang.specs.TrustedProxies as trusted_proxies
+pub use Rattle.fang.specs.Whitespace as whitespace
 
 abbrev pub all_digits : List ℕ → Bool
 all_digits [] = true
