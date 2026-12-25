@@ -3,7 +3,10 @@
 Do not infer a semantics failure from a failed build alone. All edits are
 isolated in one temporary source snapshot of the exact checked-out commit.
 """
+import argparse
+import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -57,12 +60,12 @@ def build(directory, negative=False):
     return completed
 
 
-def test(directory):
+def test(directory, evidence=None):
     # Use the same explicit cached-output materialization, uncached native
     # test, configured graph association and exact byte comparison as the
     # readiness identity positives. -I does not import from this directory.
     checker = runpy.run_path(str(ROOT / "tests/readiness_identity/check_proofs.py"))
-    return checker["test"](directory)
+    return checker["test"](directory, evidence=evidence)
 
 
 def replace_one(source, old, new):
@@ -138,6 +141,7 @@ def require_rejection(run, name):
             or attributed_footers != [item.start() for item in
                                      re.finditer(footer_pattern, text, re.MULTILINE)]):
         raise AssertionError(f"compiler diagnostics or footers escaped recognized action attribution for {name}")
+    return dict(sorted(owners.items()))
 
 
 def diagnostic_controls():
@@ -214,35 +218,78 @@ def diagnostic_controls():
     print(f"{len(bad)} exact diagnostic-attribution defects refused; clean, reordered and restored "
           "fixtures accepted (no compiler action run)", flush=True)
 
-def main():
+def main(report_path=None):
     diagnostic_controls()
     snapshot = subprocess.check_output(
         ["git", "archive", "HEAD", "--", *INPUTS], cwd=ROOT, timeout=60,
     )
+    receipt = {"schema": 1, "role": "extra-budget", "policy": BOUNDS.as_posix(),
+               "snapshot_sha256": hashlib.sha256(snapshot).hexdigest(),
+               "diagnostic_controls": True, "mutations": []}
     with tempfile.TemporaryDirectory(prefix="fang-extra-budget-proof-") as directory:
         work = Path(directory)
         with tarfile.open(fileobj=io.BytesIO(snapshot), mode="r:") as archive:
             archive.extractall(work, filter="data")
         bounds = work / BOUNDS
-        original = bounds.read_bytes().decode("utf-8")
+        original_bytes = bounds.read_bytes()
+        original = original_bytes.decode("utf-8")
+        receipt["original_policy_sha256"] = hashlib.sha256(original_bytes).hexdigest()
+
+        def require_snapshot(expected):
+            if bounds.read_bytes() != expected:
+                raise AssertionError("extra budget fixture bytes differ from the expected snapshot")
+
+        def install(expected):
+            bounds.write_bytes(expected)
+            require_snapshot(expected)
+
+        def positive(slot, expected):
+            require_snapshot(expected)
+            built = build(work)
+            if built.returncode != 0:
+                raise AssertionError("extra budget positive guard did not prove")
+            require_snapshot(expected)
+            passed = {"policy_sha256": hashlib.sha256(expected).hexdigest(),
+                      "build_exit": built.returncode,
+                      "build_decoded_log_sha256": hashlib.sha256(built.stdout.encode("utf-8")).hexdigest()}
+            if test(work, evidence=passed).returncode != 0:
+                raise AssertionError("extra budget positive guard did not pass actual native tests")
+            require_snapshot(expected)
+            receipt[slot] = passed
+
         try:
-            bounds.write_bytes(replace_one(original, *EQUIVALENT).encode("utf-8"))
-            if build(work).returncode != 0 or test(work).returncode != 0:
-                raise AssertionError("equivalent guard did not prove and pass the actual native tests")
+            equivalent_bytes = replace_one(original, *EQUIVALENT).encode("utf-8")
+            install(equivalent_bytes)
+            positive("equivalent", equivalent_bytes)
             print("equivalent extra budget guard accepted by native tests", flush=True)
-            for name, old, new in CASES:
-                bounds.write_bytes(replace_one(original, old, new).encode("utf-8"))
+            for index, (name, old, new) in enumerate(CASES):
+                mutated = replace_one(original, old, new).encode("utf-8")
+                install(mutated)
                 print(f"{name}: {old!r} -> {new!r}", flush=True)
-                require_rejection(build(work, negative=True), name)
+                rejected = build(work, negative=True)
+                owner_diagnostics = require_rejection(rejected, name)
+                require_snapshot(mutated)
+                receipt["mutations"].append({
+                    "index": index, "name": name, "policy_sha256": hashlib.sha256(mutated).hexdigest(),
+                    "compiler_exit": rejected.returncode, "owners": sorted(owner_diagnostics),
+                    "owner_diagnostics": owner_diagnostics, "diagnostic_count": sum(owner_diagnostics.values()),
+                    "decoded_log_sha256": hashlib.sha256(rejected.stdout.encode("utf-8")).hexdigest(),
+                })
                 print(f"both production and test theorem reject {name}: {old!r}", flush=True)
-                bounds.write_bytes(original.encode("utf-8"))
-            if build(work).returncode != 0 or test(work).returncode != 0:
-                raise AssertionError("restored original extra budget did not prove and pass the actual native tests")
+                install(original_bytes)
+            positive("restored", original_bytes)
             print("restored original extra budget accepted by native tests", flush=True)
         finally:
-            bounds.write_bytes(original.encode("utf-8"))
-            subprocess.run(["bazel", "shutdown"], cwd=work, check=False, timeout=60)
+            try:
+                install(original_bytes)
+            finally:
+                subprocess.run(["bazel", "shutdown"], cwd=work, check=False, timeout=60)
+    if report_path is not None:
+        with report_path.open("x", encoding="utf-8") as file:
+            file.write(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shard-report", type=Path)
+    main(parser.parse_args().shard_report)
