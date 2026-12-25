@@ -221,7 +221,10 @@ FOOTER = re.compile(r"found (\d+) errors?")
 QUOTED = re.compile(r"error: .*|\d+ \|.*|Use --sandbox_debug .*|\[[\d,]+ / [\d,]+\] .*")
 # What no run prints whose mistake was refused by a proof.
 BROKEN = re.compile(r"(?i)^(?:fatal|error|failed|found|panic|thread '|internal|killed|segmentation|traceback|server "
-                    r"terminated)|panicked at|stack overflow|out of memory|signal \d+", re.MULTILINE)
+                    r"terminated)|panicked at|stack overflow|out of memory|signal \d+|compiler error|\bcrashed\b",
+                    re.MULTILINE)
+# The same within the output of an action, where a diagnostic starts its line and what belongs to it is indented.
+INNER = re.compile(r"(?i)^\s+(?:error|fatal|thread ')|panicked at|stack overflow|out of memory|compiler error|\bcrashed\b")
 # How the checker says that a contract, or a step of a lemma, isn't proved. A lemma that doesn't parse, or that names
 # something unknown, fails with another message, and that would show nothing about the mistake.
 UNPROVED = re.compile(
@@ -376,10 +379,10 @@ def refusals(run, name):
             if failed and failed[1] not in found:
                 owner, start = failed[1], number
             elif line == END:
-                if sorted(found) != sorted(OWNERS) or BROKEN.search("\n".join(lines[number + 1:])):
+                if sorted(found) != sorted(OWNERS) or any(BROKEN.search(rest.lstrip()) for rest in lines[number + 1:]):
                     raise wrong(f"both production and test theorem must reject it, and nothing after them: {sorted(found)}")
                 return found
-            elif BROKEN.search(line):
+            elif BROKEN.search(line.lstrip()):
                 raise wrong(f"unattributed or repeated: {line}")
             continue
         counted = FOOTER.fullmatch(line)
@@ -390,7 +393,7 @@ def refusals(run, name):
                     or len(errors) != len(re.findall(r"^error: ", output, re.MULTILINE))):
                 raise wrong(f"{owner} reports {line}, with {len(errors)} at a place in a source")
             found[owner], owner = errors, None
-        elif line[:1].strip() and not QUOTED.fullmatch(line) or "panicked at" in line:
+        elif line[:1].strip() and not QUOTED.fullmatch(line) or INNER.search(line):
             raise wrong(f"unexpected output of {owner}: {line}")
     raise wrong("the output has no end")
 

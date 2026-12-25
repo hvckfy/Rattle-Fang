@@ -83,6 +83,12 @@ class Refusals(unittest.TestCase):
                 ("repeated: error", refused(footers=("found 1 error\n" + one, "found 1 error\n")), 1),
                 ("unexpected output", refused(production=one + "thread 'main' panicked at src/check.rs:1:1:\n"), 1),
                 ("unexpected output", refused(production=one + "     thread 'main' panicked at src/check.rs:1:1:\n"), 1),
+                *(("unexpected output", refused(production=one + line + "\n"), 1) for line in (
+                    "  error: a second one", "  fatal runtime error: stack overflow", "     thread 'main' overflowed its stack",
+                    "rattle: internal compiler error")),
+                *(("unattributed", refused().replace("INFO: Found", line + "\nINFO: Found"), 1) for line in (
+                    "  error: x", "rattle: internal compiler error", "rattle: compiler crashed", "  thread 'main' overflowed")),
+                *(("nothing after", refused(end=gate.END + "\n" + line + "\n"), 1) for line in ("  error: x", "rattle: compiler crashed")),
                 ("unattributed", refused().replace("INFO: Found", "FATAL: bazel crashed\nINFO: Found"), 1),
                 ("unattributed", refused().replace("INFO: Found", "ERROR: another action failed\nINFO: Found"), 1),
                 ("no end", refused(end=""), 1),
@@ -157,22 +163,72 @@ class Tests(unittest.TestCase):
 
 
 class Writer(unittest.TestCase):
-    def test_only_the_checked_methods_touch_the_latch(self):
-        code = guard.sources_of(guard.ROOT)
-        texts = {path: (guard.ROOT / path).read_text(encoding="utf-8") for path in code}
-        guard.check_writer(texts.get, code)
-        writer = "src/stream.rt"
-        for path, old, new in (
-                (writer, "self.latch.close();", "self.latch.shut = true;"), (writer, "self.latch.is_shut()", "self.latch.shut"),
-                (writer, "latch: Latch::open()", "latch: Latch { shut: false }"),
-                (writer, "latch: Latch::open()", "latch: Latch{ shut: false }"),
-                (writer, "    shut: bool,\n", "    pub(crate) shut: bool,\n"),
-                ("src/stream/frame_tests.rt", "let mut latch = Latch::open();", "let mut latch = Latch { shut: false };"),
-                ("src/stream_tests.rt", "#[test]", "fn open(latch: &mut Latch) { latch.shut = false; }\n#[test]"),
-                ("src/lib.rt", "#[test]", "fn open() -> Latch { Latch { shut: false } }\n#[test]")):
+    def setUp(self):
+        self.code = guard.sources_of(guard.ROOT)
+        self.texts = {path: (guard.ROOT / path).read_text(encoding="utf-8") for path in self.code}
+
+    def test_only_the_listed_uses_of_the_latch_are_accepted(self):
+        guard.check_writer(self.texts.get, self.code)
+        writer, helpers, tests, wire = guard.WRITER, guard.HELPERS, guard.HELPER_TESTS, "src/stream_tests.rt"
+        flush = "    pub fn flush(&mut self) -> Result<(), RequestError> { "
+        ending = "    match writer.latch.ending(is_head, produced) {"
+        changes = [(writer, "self.latch.close();", new) for new in (
+            "self.latch.shut = true;", "self.latch.shut=true;", "self . latch . shut = true;", "self.latch.r#shut = true;",
+            "Latch::close(&mut self.latch);", "let latch = &mut self.latch; latch.close();", "self.latch.reset();", 'let _u = "//"; self.latch.shut = true;',
+            "/* a /* b */ */ self.latch.shut = true;")]
+        changes += [(writer, flush, flush + new) for new in (
+            "self.latch = Latch::open(); ", "self.latch\n            = Latch::open(); ", "if self.latch.shut { return Err(CLOSED); } ",
+            "std::mem::swap(&mut self.latch, &mut Latch::open()); ", "let old = std::mem::replace(&mut self.latch, Latch::open()); ",
+            "let StreamWriter { latch, .. } = self; ", "let StreamWriter { latch: Latch { shut }, .. } = self; ", "let made = Latch::open(); ",
+            "let of = |writer: &StreamWriter| writer.latch.shut; ", "unsafe { std::ptr::write_bytes(self, 0, 1); } ")]
+        changes += [(writer, ending, new + ending) for new in ("    writer.latch = Latch::open();\n", "    let latch = writer.latch;\n", "    let kept = &writer.latch;\n")]
+        changes += [
+            (writer, "latch: Latch::open()", "latch: Latch { shut: false }"), (writer, "latch: Latch::open()", "latch: Latch{shut:false}"),
+            (writer, "    shut: bool,\n", "    pub(crate) shut: bool,\n"), (writer, "    shut: bool,\n", "    shut: bool,\n    other: bool,\n"),
+            (writer, "struct Latch {", "pub(crate) struct Latch {"), (writer, "struct Latch {", "#[derive(Clone)]\nstruct Latch {"),
+            (writer, "    latch: Latch,\n", "    pub latch: Latch,\n"), (writer, "    latch: Latch,\n", "    pub(crate) latch: Latch,\n"),
+            (writer, "mod frame;", "macro_rules! open { ($w:ident) => { $w } }\nmod frame;"), (writer, "mod frame;", "type Flag = Latch;\nmod frame;"),
+            (writer, "impl<'a> StreamWriter<'a> {", "impl Latch { fn reopen(&mut self) { self.shut = false; } }\nimpl<'a> StreamWriter<'a> {"),
+            (writer, "impl<'a> StreamWriter<'a> {", "impl Clone for Latch { fn clone(&self) -> Latch { Latch::open() } }\nimpl<'a> StreamWriter<'a> {"),
+            (helpers, "impl Latch {", "impl Latch {\n    fn reopen(&mut self) { self.shut = false; }\n"),
+            (helpers, "impl Latch {", "pub(super) fn reopen(latch: &mut Latch) { latch.shut = false; }\nimpl Latch {"),
+            (helpers, "impl Latch {", "impl Latch {\n    #[total]\n    pub(super) fn reopen(&mut self) { self.shut = false; }\n"),
+            (helpers, "        ensures { self.new ≡ specs.stream_frame.latched }\n", ""), (helpers, "    pub(super) fn close", "    pub fn close"),
+            (helpers, "        self.shut = true;\n    }\n", "        self.shut = true;\n    }\n    fn reopen(&mut self) { self.shut = false; }\n"),
+            (helpers, "        self.shut = true;\n    }\n", "        *self = Latch { shut: false };\n    }\n"),
+            (helpers, "        self.shut = true;\n    }\n", "        *self = Latch::open();\n    }\n"),
+            (tests, "let mut latch = Latch::open();", "let mut latch = Latch { shut: false };"),
+            (tests, "let mut latch = Latch::open();", "let mut latch = Latch::open(); latch.shut = true;"),
+            (wire, "#[test]", "fn open(latch: &mut Latch) { latch.shut = false; }\n#[test]"),
+            ("src/lib.rt", "#[test]", "fn open() -> Latch { Latch { shut: false } }\n#[test]")]
+        for path, old, new in changes:
+            self.assertIn(old, self.texts[path], "the control has lost its place")
             with self.subTest(path=path, new=new), self.assertRaisesRegex(AssertionError, "latch"):
-                self.assertIn(old, texts[path])
-                guard.check_writer((texts | {path: texts[path].replace(old, new, 1)}).get, code)
+                guard.check_writer((self.texts | {path: self.texts[path].replace(old, new, 1)}).get, self.code)
+        helpers = self.texts[helpers]
+        for path in ("src/stream/more.rt", "src/stream_more.rt"):
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, "latch"):
+                guard.check_writer((self.texts | {path: "fn f(w: &mut super::StreamWriter) { w.latch.close(); }"}).get, [*self.code, path])
+        with self.subTest("a function after the methods"), self.assertRaisesRegex(AssertionError, "latch"):
+            guard.check_writer((self.texts | {guard.HELPERS: helpers + "\nfn reopen() {}\n"}).get, self.code)
+
+    def test_words_in_comments_and_literals_do_not_count(self):
+        more = '// self.latch.shut = false;\n/* Latch { /* shut */ } */\nconst A: (&str, &[u8], char, &str) = ("latch \\" shut", b"Latch", \'"\', r#"a " latch"#);\n'
+        text = self.texts[guard.WRITER]
+        guard.check_writer((self.texts | {guard.WRITER: text.replace("mod frame;", more + "mod frame;", 1)}).get, self.code)
+        self.assertEqual(guard.code_of("a // b\n c /* d /* e */ f */ g(\"//\", '\\'', b'\"', 'x', &'a u8) r##\"q\"#q\"##"), 'a c g("", "", "", "", &\'a u8) ""')
+
+    def test_one_more_source_is_refused(self):
+        for kind in ("specs", "proofs"):
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                for path in (*self.code, *guard.SPECS, *guard.PROOFS):
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_text("")
+                self.assertEqual(guard.sources_of(root), self.code)
+                (root / kind / "Extra.antt").write_text("")
+                with self.assertRaisesRegex(AssertionError, "unexpected .*Extra"):
+                    guard.sources_of(root)
 
 
 def graph_controls(text):
@@ -215,13 +271,44 @@ def graph_controls(text):
     def another_verdict(edit):
         edit.raw["actions"].append(dict(edit.action("protocol_test_harness.verdict"), outputIds=[edit.new(edit.path("other.verdict"))]))
 
+    def foreign(output, mnemonic="Genrule"):
+        """An action of another repository makes something, and this step reads it if an output is given."""
+        def change(edit):
+            made = edit.new(edit.path("external/evil+/other.verdict"))
+            edit.raw["actions"].append({"targetId": edit.target("@@evil+//:evil"), "mnemonic": mnemonic,
+                                        "arguments": ["evil"], "inputDepSetIds": [], "outputIds": [made]})
+            if output:
+                edit.inputs(output).append(made)
+        return change
+
+    def of_another_target(output):
+        """The same step for another target."""
+        return lambda edit: edit.action(output).update(targetId=edit.target("//:fang.tests"))
+
+    def values(output, change):
+        """Change the values of --if-io-tests in a command."""
+        def alter(edit):
+            arguments = edit.arguments(output)
+            change(arguments, arguments.index("--if-io-tests"))
+        return alter
+
     extra = "proofs/Extra.antt"
-    cases = []
+    cases = [("the verdicts", foreign(None, "RattleVerdict"))]
+    for output in guard.IO_STEPS:
+        cases += [("the values of --if-io-tests", values(output, lambda words, at: words.__setitem__(at + 1, words[at + 1] + "x"))),
+                  ("the values of --if-io-tests", values(output, lambda words, at: words.__delitem__(slice(at, at + 2)))),
+                  ("the values of --if-io-tests", words(output, "--if-io-tests", "=fang.rti")),
+                  ("how often", words(output, "--if-io-tests=x")), ("is made with", words(output, "--axiom", "x")),
+                  ("the steps with --if-io-tests", values(output, lambda words, at: words.__setitem__(slice(None), [
+                      word for place, word in enumerate(words) if "--if-io-tests" not in (word, words[place - 1])]))),
+                  ("unexpected producer" if output.endswith(".verdict") else "is made with", of_another_target(output))]
     for output in steps:
         cases += [("the sources", read(output, extra)), ("the sources", read(output, "src/extra.rt")),
                   ("the sources", read(output, "specs/Extra.antt")), ("selects", words(output, "--antt", f"Extra.antt={extra}")),
                   ("the sources", both(read(output, extra), words(output, "--antt", f"Extra.antt={extra}"))),
                   ("reads of Fang", read_product(output, "tests/exchange_loopback.contracts")),
+                  ("the sources", read(output, "external/evil+/proofs/Extra.antt")), ("the sources", read(output, "external/rattle+more/Extra.antt")),
+                  ("another repository", foreign(output)), ("is made with", words(output, "--if-io-tests", "x")),
                   ("products of Fang", words(output, "=" + output)), ("products of Fang", words(output, "=fang.rti"))]
         cases += [("the sources", unread(output, path)) for path in guard.CALLERS]
     for output in ("fang.tests.theorem", linked, "fang.theorem"):
@@ -247,7 +334,7 @@ def graph_controls(text):
         cases += [("--no-fallback once", word(output, "--no-fallback")), ("--no-fallback once", words(output, "--no-fallback")),
                   ("is made with", words(output, "--axiom", "x")), ("is made with", words(output, "--fallback")),
                   ("takes of Fang", read_product(output, "fang.theorem")), ("does not name", words(output, "=" + taken))]
-        cases += [("is made with", words(output, "--if-io-tests", "x"))] if owner not in guard.IO_TARGETS else []
+        cases += [("is made with", words(output, "--if-io-tests", "x"))] if output not in guard.IO_STEPS else []
     cases += [("is made with", words(output, "--unproved-module", "stream")) for output in (*steps, "fang.typing")]
     guard.check(json.loads(text), code)
     for reason, change in cases:
