@@ -8,7 +8,7 @@ from unittest.mock import call, patch
 
 from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
-                 observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections,
+                 observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections, request_phase,
                  run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
                  memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
                  verify_backlog, waiting_cases, waiting_async_cases)
@@ -662,7 +662,8 @@ def rate_raw(count=200, blocked=0, late=1000, connect=0, exchange=9000, cpu=0.5,
     """Timings in which every request has the same parts, at exactly the offered rate."""
     elapsed = count * 10**9 // rate
     return dict(latency_ns=[blocked + late + connect + exchange] * count, blocked_ns=[blocked] * count,
-                late_ns=[late] * count, dial_ns=[connect] * count, elapsed_ns=elapsed, cpu_ns=int(elapsed * cpu * client_cpus))
+                late_ns=[late] * count, dial_ns=[connect] * count, elapsed_ns=elapsed, cpu_ns=int(elapsed * cpu * client_cpus),
+                heartbeat_ns=100000, heartbeat_expirations=elapsed // 100000)
 
 
 class RateTests(unittest.TestCase):
@@ -738,6 +739,43 @@ class RateTests(unittest.TestCase):
         raw["late_ns"].pop()
         with self.assertRaisesRegex(ValueError, "incomplete"):
             rate_metrics(raw, 1000, 2)
+
+    def test_a_failed_heartbeat_rejects_the_sample_but_counts_every_request(self):
+        for change, code, status in (({}, 0, "passed"), ({"heartbeat_error": "broken timer"}, 1, "failed"),
+                                     # The generator must not hide the failure behind a clean exit.
+                                     ({"heartbeat_error": "broken timer"}, 0, "failed")):
+            raw = dict(rate_raw(count=8), errors=[], connections=rated_connections(2, 4, 4), **change)
+            with self.subTest(change=change, code=code), tempfile.TemporaryDirectory() as temp, \
+                    patch("run.tcp_snapshot"), patch("run.context_switches"), \
+                    patch("run.pinned", side_effect=lambda command, env, cpus: (command, env)):
+                client = Path(temp) / "client"
+                client.write_text(f"#!{sys.executable}\nprint({json.dumps(json.dumps(raw))})\nraise SystemExit({code})\n")
+                client.chmod(0o755)
+                result, _ = request_phase(str(client), 1, "plaintext", 2, 4, 4, Path(temp), "measurement", {}, cpus=[0, 1],
+                                          diagnostic={"trace": False, "stagger_ms": 0, "rate": 1000})
+            self.assertEqual((result["status"], result["successes"], result["errors"], result["unattempted"]), (status, 8, 0, 0))
+            self.assertEqual(result.get("heartbeat_error"), change.get("heartbeat_error"))
+            self.assertEqual("load" in result, status == "passed")
+
+    def test_a_sample_without_a_rate_has_no_heartbeat(self):
+        for change, status in (({}, "passed"), ({"heartbeat_ns": 100000}, "failed"), ({"heartbeat_expirations": 1}, "failed"),
+                               ({"heartbeat_error": "broken timer"}, "failed")):
+            raw = dict(latency_ns=[1000] * 8, elapsed_ns=8000, errors=[], connections=2, **change)
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temp:
+                client = Path(temp) / "client"
+                client.write_text(f"#!{sys.executable}\nprint({json.dumps(json.dumps(raw))})\n")
+                client.chmod(0o755)
+                result, _ = request_phase(str(client), 1, "plaintext", 2, 4, 4, Path(temp), "warmup", {})
+            self.assertEqual((result["status"], result["errors"], result["unattempted"]), (status, 0, 0))
+
+    def test_the_heartbeat_is_required_and_kept(self):
+        load = rate_metrics(rate_raw(), 1000, 2)
+        self.assertEqual((load["heartbeat_ns"], load["heartbeat_expirations"]), (100000, 2000))
+        rate_metrics(dict(rate_raw(), heartbeat_expirations=1000), 1000, 2)  # Half of the schedule.
+        for name, others in (("heartbeat_ns", (50000, 200000)), ("heartbeat_expirations", (1, 999))):
+            for value in (None, 0, -1, True, 1.5, *others):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, "heartbeat"):
+                    rate_metrics(dict(rate_raw(), **{name: value}), 1000, 2)
 
     def test_the_slowest_server_sets_the_rate_of_every_server(self):
         rows = [dict(framework=arm, clients=clients, diagnostic={"placement": place},
