@@ -1,0 +1,60 @@
+name: Client cost
+
+on:
+  push:
+    branches: [chore/425-client]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GOTOOLCHAIN: local
+  CGO_ENABLED: '0'
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [client]
+        sample: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+          # The proof-enabled servers of the first comparison.
+          run-id: 51798599040
+          github-token: ${{ github.token }}
+      - name: Prepare
+        run: |
+          if [[ "${{ matrix.kind }}" == client ]]; then
+            sudo apt-get update -q >/dev/null && sudo apt-get install -qy bpftrace >/dev/null
+            bpftrace --version
+          fi
+          chmod +x "$RUNNER_TEMP"/bin/*
+          cp "$RUNNER_TEMP/bin/fang" "$RUNNER_TEMP/bin/same"
+          sha256sum "$RUNNER_TEMP"/bin/*
+      - name: Measure in a separate network namespace
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; uname -r
+          names=(fang same workers2 look32 axum)
+          if [[ "${{ matrix.kind }}" == arms ]]; then names=(fang same workers2 workers4 watcher1 look1 look32 axum); fi
+          servers=(); for name in "${names[@]}"; do servers+=("$name=$RUNNER_TEMP/bin/$name"); done
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" \
+            python3 -I ".github/side/${{ matrix.kind }}.py" "$RUNNER_TEMP/bin/client" "${servers[@]}"
