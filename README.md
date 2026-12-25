@@ -22,6 +22,8 @@ The descriptions below cover `master`. Download the `v0.2.0` source archive and 
 
 ## Optional packages and developer tools
 
+The [build-time embedded static asset evaluation](docs/STATIC_ASSETS_EVALUATION.md) is an opt-in generated-source consumer example, not a Fang runtime feature, default build step or package dependency. Its hosted proof-cost and executable-size measurements require independent review.
+
 The independent experimental modules below are available from the default-branch checkout, not bundled dependencies of the core or separately published registry releases. Their package documentation specifies compatible toolchains, limits, and verified scope.
 
 | Module | Scope |
@@ -31,6 +33,7 @@ The independent experimental modules below are available from the default-branch
 | [MySQL / MariaDB](packages/fang-mysql/README.md) | Bounded server-prepared binary values/NULLs, transactions and pool; verified TLS required, caching_sha2_password only (MariaDB compatibility plugin opt-in). |
 | [SQLite](packages/fang-sqlite/README.md) | Bounded synchronous typed parameter binding and transactions over a pinned optional SQLite C engine; conditional FFI, no core dependency. |
 | [Resilience policies](packages/fang-resilience/README.md) | Opt-in synchronous circuit breaker, bounded concurrency and idempotent retry admission. The application owns the transport, cancellation and backoff. |
+| [Static endpoint selection](packages/fang-discovery/README.md) | Optional bounded trusted numerical configuration and explicit-health round robin candidate; no resolver, transport, SSRF policy or default runtime integration. Hosted verification required. |
 | [NATS / JetStream](packages/fang-nats/README.md) and [TLS-first](packages/fang-nats/tls/README.md) | Synchronous publish/subscribe, request/reply, bounded subscriptions, durable pull ACK/NAK and redelivery; optional authenticated TLS-first, not exactly-once. |
 | [RabbitMQ](packages/fang-rabbitmq/README.md) and [TLS](packages/fang-rabbitmq/tls/README.md) | Bounded AMQP 0-9-1, publisher confirms and mandatory returns, manual ACK/NACK, prefetch=1; verified TLS is a separate module. No exactly-once claim. |
 | [Outbound HTTP client](packages/fang-http-client/README.md) | Independent experimental native HTTP/1.1 request/response streaming, bounded per-origin pool and synchronous deadlines; HTTPS and HTTP/2 outbound stages remain planned. |
@@ -38,6 +41,7 @@ The independent experimental modules below are available from the default-branch
 | [Crypto provider](packages/fang-crypto/README.md) | Optional owned bounded HMAC-SHA-256 keys, full-length MAC verification and conditional OpenSSL trust boundary; no asymmetric provider; see the separate HS256 profile. |
 | [HS256 JWT profile](packages/fang-jose/README.md) | Optional compact-token signing and verification for one configured key, issuer, type and audience; shared-backend verification pending on this candidate. No key discovery, OAuth, arbitrary claims or other algorithms. |
 | [Opaque token primitives](packages/fang-api-auth/README.md) | Optional fixed-profile CSPRNG issuance, canonical wire admission and separate keyed CLI/API-token digests; no store, historical migration, session policy or authorization. |
+| [Session lifecycle policy](packages/fang-session/README.md) | Optional pure explicit cap, expiry, revocation/credential-epoch and nonwrapping issuance planning candidate; exact hosted verification required. No store, token, identity or authorization. |
 | [Password profile](packages/fang-password/README.md) | Optional fixed Argon2id PHC profile with bounded synchronous gate and dedicated CPU-worker owner; optional prepared credential admission; consuming coordinator wait candidate requires fresh hosted verification; no login/session or HTTP completion integration. |
 | [Shared OpenSSL backend](packages/fang-openssl-backend/README.md) | Optional native provider used only by the secure packages: source-pinned private 3.5.10 by default, explicit system compatibility; one build selection per supported process. Ordinary TLS stays classical. |
 | [Protocol Buffers](packages/fang-protobuf/README.md) | Bounded native scalar, nested and repeated wire codec; independently verified, no HTTP/2 or gRPC serving. |
