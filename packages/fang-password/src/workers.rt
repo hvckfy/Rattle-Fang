@@ -100,6 +100,7 @@ struct State {
     queue: Vec<Key>,
     running: u32,
     preparing: usize,
+    waiters: usize,
     charged: usize,
     last_generation: u64,
 }
@@ -109,6 +110,7 @@ struct Shared {
     gate: PasswordGate,
     state: Mutex<State>,
     work: Condvar,
+    completed: Condvar,
 }
 
 impl Shared {
@@ -129,10 +131,39 @@ impl Shared {
             state: Mutex::new(State {
                 mode: Mode::Open, slots,
                 queue: Vec::with_capacity(config.queue_capacity),
-                running: 0, preparing: 0, charged: 0, last_generation: 0,
+                running: 0, preparing: 0, waiters: 0, charged: 0, last_generation: 0,
             }),
-            work: Condvar::new(),
+            work: Condvar::new(), completed: Condvar::new(),
         }))
+    }
+
+    // Shared condition variable has waiters for different exact slot
+    // generations. Broadcast after the state transaction; notify_one
+    // could wake a ticket whose own condition did not change.
+    fn finish_result(&self, key: Key, completion: PasswordCompletion) -> bool {
+        let finished = {
+            let mut state = self.state.lock().unwrap();
+            state.finish(key, completion)
+        };
+        if finished { self.completed.notify_all(); }
+        finished
+    }
+
+    fn cancel_ticket(&self, key: Key) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.cancel(key);
+        }
+        self.completed.notify_all();
+    }
+
+    fn stop_mode(&self, mode: Mode) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.stop(mode);
+        }
+        self.work.notify_all();
+        self.completed.notify_all();
     }
 }
 
@@ -424,10 +455,10 @@ fn run_worker<F: Fn(&PasswordGate, &Job) -> PasswordCompletion>(shared: Arc<Shar
         };
         let completion = execute(&shared.gate, &job);
         drop(job);
-        let mut state = shared.state.lock().unwrap();
         // Stale or duplicate completions cannot return another job's charge
-        // or deliver a result. The private worker never reissues a key.
-        assert!(state.finish(key, completion));
+        // or deliver a result. Broadcast only after the actual transition
+        // and after the provider's owned credential cleanup.
+        assert!(shared.finish_result(key, completion));
     }
 }
 
@@ -445,18 +476,96 @@ impl PasswordTicket {
         result
     }
 
+    /// Transfer the unique ticket into a consuming coordinator wait and
+    /// one optional generation-bound cancellation handle. No new job or
+    /// credential copy. Use the wait only on a fixed bounded application
+    /// coordinator, never a network worker or while holding a DB lease.
+    pub fn into_wait(self) -> (PasswordWait, PasswordCancellation) {
+        let cancellation = PasswordCancellation { shared: self.shared.clone(), key: self.key };
+        (PasswordWait { ticket: self }, cancellation)
+    }
+
     /// Cancel delivery. Queued work is cleansed and removed, running work
     /// keeps its exact slot and byte charge until the provider returns.
     /// This short state-lock operation never waits for the KDF itself.
     pub fn cancel(&mut self) {
         if let Some(key) = self.key.take() {
-            self.shared.state.lock().unwrap().cancel(key);
+            self.shared.cancel_ticket(key);
         }
     }
 }
 
 impl Drop for PasswordTicket {
     fn drop(&mut self) { self.cancel(); }
+}
+
+/// A non-cloneable capability to cancel a single ticket generation.
+/// Dropping it is inert; explicitly consuming cancel is idempotent for a
+/// gone or stale generation and cannot cancel a later job in the slot.
+pub struct PasswordCancellation { shared: Arc<Shared>, key: Option<Key> }
+
+impl PasswordCancellation {
+    /// Discard delivery and wake a waiting coordinator. This takes only
+    /// the short state transaction; a running native KDF is not aborted
+    /// or refunded early. A stale cancellation cannot consume a result.
+    pub fn cancel(mut self) {
+        if let Some(key) = self.key.take() { self.shared.cancel_ticket(key); }
+    }
+}
+
+/// A non-cloneable, consuming wait for a unique password ticket.
+/// This is not a network-worker wait or a provider deadline. The caller
+/// must arrange a real deadline/peer cancellation through the paired
+/// PasswordCancellation, and must release any database lease first.
+pub struct PasswordWait { ticket: PasswordTicket }
+
+impl PasswordWait {
+    /// Wait on the shared condition variable, rechecking only this exact
+    /// generation under the state mutex after each notification. There
+    /// can be at most one waiter per admitted slot in aggregate, even if
+    /// a cancelled/stale waiter has not yet been scheduled to exit.
+    /// Ok(None) is gone/cancelled, not an accepted credential. Busy
+    /// consumes/cancels the ticket rather than retaining unbounded waiters.
+    /// A hung provider can outlive a cancelled wait; its real resources
+    /// are still retained until actual return.
+    pub fn wait(mut self) -> Result<Option<PasswordCompletion>, QueueError> {
+        let Some(key) = self.ticket.key else { return Ok(None); };
+        let shared = self.ticket.shared.clone();
+        let mut state = shared.state.lock().unwrap();
+        let mut registered = false;
+        loop {
+            let result = state.poll(key);
+            match result {
+                TicketPoll::Pending => {
+                    if !registered {
+                        let Some(next) = queue_policy::charge(state.waiters, 1, state.slots.len()) else {
+                            // Drop the guard before the consumed ticket
+                            // destructor cancels its own delivery.
+                            drop(state);
+                            return Err(QueueError::Busy);
+                        };
+                        state.waiters = next;
+                        registered = true;
+                    }
+                    state = shared.completed.wait(state).unwrap();
+                }
+                TicketPoll::Ready(completion) => {
+                    if registered {
+                        state.waiters = queue_policy::refund(state.waiters, 1).expect("password waiter occupancy");
+                    }
+                    self.ticket.key = None;
+                    return Ok(Some(completion));
+                }
+                TicketPoll::Gone => {
+                    if registered {
+                        state.waiters = queue_policy::refund(state.waiters, 1).expect("password waiter occupancy");
+                    }
+                    self.ticket.key = None;
+                    return Ok(None);
+                }
+            }
+        }
+    }
 }
 
 /// Dedicated optional password CPU workers. Share a finite instance;
@@ -512,11 +621,7 @@ impl PasswordWorkers {
 
     fn stop(&mut self, mode: Mode) {
         if self.handles.is_empty() { return; }
-        {
-            let mut state = self.shared.state.lock().unwrap();
-            state.stop(mode);
-            self.shared.work.notify_all();
-        }
+        self.shared.stop_mode(mode);
         // Never join while holding the state or the native KDF gate.
         while let Some(handle) = self.handles.pop() { handle.join().unwrap(); }
     }
@@ -1016,6 +1121,175 @@ mod tests {
             gone(&mut correct);
             assert!(matches!(wrong.poll(),TicketPoll::Ready(PasswordCompletion::Verify(Ok(false)))));
             gone(&mut wrong);
+        }
+    }
+
+
+    // Bounded fixture observation only. The production wait sleeps on
+    // the condition variable and never polls this helper.
+    fn observed_within<F: Fn() -> bool>(test: F) -> bool {
+        let start = Instant::now();
+        while !test() {
+            if start.elapsed() >= Duration::from_secs(10) { return false; }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    #[test]
+    fn exact_wait_generation_and_external_cancel_never_refund_running_work() {
+        let shared = Shared::new(config(2, 2, 8)).unwrap();
+        let first = submit(&shared, b"a", None).unwrap();
+        let second = submit(&shared, b"bb", None).unwrap();
+        let first_key = first.key.unwrap();
+        let second_key = second.key.unwrap();
+        let (first_wait, first_cancel) = first.into_wait();
+        let (second_wait, second_cancel) = second.into_wait();
+        let (first_job, second_job) = {
+            let mut state = shared.state.lock().unwrap();
+            let (one, first_job) = state.take(2).unwrap();
+            let (two, second_job) = state.take(2).unwrap();
+            assert!(one == first_key && two == second_key);
+            (first_job, second_job)
+        };
+        let first_done = AtomicBool::new(false);
+        let second_done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let first_flag = &first_done;
+            let second_flag = &second_done;
+            let waiting_first = scope.spawn(move || {
+                let result = first_wait.wait();
+                first_flag.store(true, Ordering::Release);
+                result
+            });
+            let waiting_second = scope.spawn(move || {
+                let result = second_wait.wait();
+                second_flag.store(true, Ordering::Release);
+                result
+            });
+            let entered = observed_within(|| shared.state.lock().unwrap().waiters == 2);
+            drop(second_job);
+            assert!(shared.finish_result(second_key, PasswordCompletion::Verify(Ok(true))));
+            let second_woke = observed_within(|| second_done.load(Ordering::Acquire));
+            let first_pending = !first_done.load(Ordering::Acquire);
+            // External owner can cancel on deadline or peer close. The
+            // first real job/charge remains running until its owner finishes.
+            first_cancel.cancel();
+            let first_woke = observed_within(|| first_done.load(Ordering::Acquire));
+            if !entered || !first_woke || !second_woke {
+                // Rescue a broken notifier so the fixture can fail
+                // instead of leaving scoped test threads blocked.
+                shared.stop_mode(Mode::Cancel);
+                shared.completed.notify_all();
+            }
+            let a = waiting_first.join().unwrap();
+            let b = waiting_second.join().unwrap();
+            assert!(entered && first_pending && first_woke && second_woke);
+            assert!(matches!(a, Ok(None)));
+            assert!(matches!(b, Ok(Some(PasswordCompletion::Verify(Ok(true))))));
+        });
+        {
+            let state = shared.state.lock().unwrap();
+            assert_eq!(state.waiters, 0);
+            assert_eq!(state.running, 1);
+            assert_eq!(state.charged, 1);
+            assert!(matches!(&state.slots[first_key.index].phase, Phase::Running { deliver: false, .. }));
+        }
+        let mut next = submit(&shared, b"new", None).unwrap();
+        let next_key = next.key.unwrap();
+        assert_eq!(next_key.index, second_key.index);
+        assert_ne!(next_key.generation, second_key.generation);
+        // A stale cancel handle cannot take the next generation's result.
+        second_cancel.cancel();
+        assert!(matches!(next.poll(), TicketPoll::Pending));
+        next.cancel();
+        drop(first_job);
+        assert!(shared.finish_result(first_key, PasswordCompletion::Verify(Ok(true))));
+        let state = shared.state.lock().unwrap();
+        assert_eq!(state.waiters, 0);
+        assert_eq!(state.running, 0);
+        assert_eq!(state.charged, 0);
+    }
+
+    #[test]
+    fn cancel_mode_broadcasts_once_to_all_exact_pending_waiters() {
+        let shared = Shared::new(config(1, 2, 8)).unwrap();
+        let (first, _cancel_first) = submit(&shared, b"a", None).unwrap().into_wait();
+        let (second, _cancel_second) = submit(&shared, b"b", None).unwrap().into_wait();
+        let first_done = AtomicBool::new(false);
+        let second_done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let first_flag = &first_done;
+            let second_flag = &second_done;
+            let a = scope.spawn(move || {
+                let result = first.wait();
+                first_flag.store(true, Ordering::Release);
+                result
+            });
+            let b = scope.spawn(move || {
+                let result = second.wait();
+                second_flag.store(true, Ordering::Release);
+                result
+            });
+            let entered = observed_within(|| shared.state.lock().unwrap().waiters == 2);
+            // One state transition invalidates both tickets, followed by
+            // one broadcast. A notify_one cannot release both waiters.
+            shared.stop_mode(Mode::Cancel);
+            let both_woke = observed_within(|| first_done.load(Ordering::Acquire) &&
+                second_done.load(Ordering::Acquire));
+            if !both_woke { shared.completed.notify_all(); }
+            assert!(matches!(a.join().unwrap(), Ok(None)));
+            assert!(matches!(b.join().unwrap(), Ok(None)));
+            assert!(entered && both_woke);
+        });
+        let state = shared.state.lock().unwrap();
+        assert_eq!(state.waiters, 0);
+        assert_eq!(state.charged, 0);
+        assert!(state.queue.is_empty());
+    }
+
+    #[test]
+    fn consuming_wait_refuses_a_full_waiter_counter_and_cancels_the_ticket() {
+        let shared = Shared::new(config(1, 1, 8)).unwrap();
+        let (waiting, cancel) = submit(&shared, b"abc", None).unwrap().into_wait();
+        {
+            // Finite arithmetic guard fixture, not a claim that arbitrary
+            // external threads may exceed retained ticket ownership.
+            let mut state = shared.state.lock().unwrap();
+            state.waiters = state.slots.len();
+        }
+        assert!(matches!(waiting.wait(), Err(QueueError::Busy)));
+        cancel.cancel();
+        let mut state = shared.state.lock().unwrap();
+        assert_eq!(state.waiters, state.slots.len());
+        assert_eq!(state.charged, 0);
+        assert!(state.queue.is_empty());
+        state.waiters = 0;
+    }
+
+    #[test]
+    fn actual_worker_notifies_consuming_coordinator_wait() {
+        let owner = PasswordWorkers::new(config(1, 1, MAX_CREDENTIAL_BYTES)).unwrap();
+        let (waiting, cancellation) = submit_hash_fixture(&owner).into_wait();
+        let done = AtomicBool::new(false);
+        let result = thread::scope(|scope| {
+            let flag = &done;
+            let coordinator = scope.spawn(move || {
+                let result = waiting.wait();
+                flag.store(true, Ordering::Release);
+                result
+            });
+            let woke = observed_within(|| done.load(Ordering::Acquire));
+            if !woke { cancellation.cancel(); }
+            let result = coordinator.join().unwrap();
+            assert!(woke);
+            result
+        });
+        owner.drain();
+        match result {
+            Ok(Some(PasswordCompletion::Hash(Ok(_)))) |
+            Ok(Some(PasswordCompletion::Hash(Err(Error::Unavailable)))) => (),
+            _ => panic!("unexpected password waiter provider result"),
         }
     }
 }

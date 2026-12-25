@@ -9,7 +9,8 @@ mod policy;
 mod queue_policy;
 mod workers;
 
-pub use workers::{PasswordWorkers, PreparedPassword, PasswordTicket, PasswordCompletion, TicketPoll, WorkerConfig,
+pub use workers::{PasswordWorkers, PreparedPassword, PasswordTicket, PasswordCompletion, TicketPoll,
+    PasswordWait, PasswordCancellation, WorkerConfig,
     QueueError, MAX_QUEUED, MAX_CREDENTIAL_BYTES};
 #[cfg(test)]
 mod tests;
