@@ -44,7 +44,8 @@ PERCENTILES = {"p50_ms": 0.5, "p95_ms": 0.95, "p99_ms": 0.99, "p999_ms": 0.999}
 BEYOND = 10  # So many observations must lie beyond a percentile.
 METRICS = {"requests_per_second": "Requests/s", "server_cpu_us_per_request": "Server CPU/request", "p50_ms": "P50", "p95_ms": "P95",
            "p99_ms": "P99", "p999_ms": "P99.9", "peak_rss_mib": "Peak memory"}
-RATES = ("requests_per_second", "units_per_second")
+# What the pace of the load decides. Every client waits for its answer, so a latency is a rate seen from the other side.
+PACED = ("requests_per_second", *PERCENTILES)
 BUSY = 0.85  # Below this share of all CPUs, something other than the server's cost set the rate.
 PHASE_SECONDS = 120
 TRACE = dict(clients=4, requests={"raw": 64, "lines": 64, "long": 64, "plaintext": 1024})
@@ -259,6 +260,13 @@ def compare(rows, repetitions):
 
 # System calls, in a separate run after the primary samples.
 
+def traced_result(workload, build, requests, once, twice, traced_ns, untraced_ns):
+    """What follows from two traced runs, of which the second has twice as many requests, and an untraced one of its size."""
+    return dict(workload=workload, build=build, requests=requests, once=once, twice=twice, traced_ns=traced_ns, untraced_ns=untraced_ns,
+                calls_per_request={name: (twice.get(name, 0) - once.get(name, 0)) / requests for name in sorted(once.keys() | twice.keys())},
+                elapsed_factor=traced_ns / untraced_ns)
+
+
 def strace_calls(text):
     """The number of calls of each system call in the table of `strace -c`."""
     found = {}
@@ -291,11 +299,12 @@ def trace(binaries, output, sampler=sample, tool=None):
                     if row["error"]:
                         raise ValueError(row["error"])
                     check_client(row["measurement"], workload, count, TRACE["clients"])
+                    ended = [row["server"].get(name) for name in ("exit_code", "submitted_units")]
+                    if ended != [0, count * WORKLOADS[workload]["units"]]:
+                        raise ValueError(f"the server ended with exit code and submitted units {ended}")
                     runs.append((strace_calls(table.read_text()) if tracer else None, row["measurement"]["elapsed_ns"]))
                 (once, _), (twice, traced), (_, untraced) = runs
-                results.append(dict(workload=workload, build=build_of(arm), requests=requests, once=once, twice=twice,
-                                    calls_per_request={name: (twice.get(name, 0) - once.get(name, 0)) / requests for name in sorted(once | twice)},
-                                    elapsed_factor=traced / untraced))
+                results.append(traced_result(workload, build_of(arm), requests, once, twice, traced, untraced))
         return dict(available=True, tool=version, clients=TRACE["clients"], results=results)
     except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
         return dict(available=False, reason=f"{type(error).__name__}: {error}")
@@ -329,15 +338,15 @@ def summary(report):
                       if shape["units"] else f"{shape['batch']} on each connection."), ""]
         limited = found["client_limited_samples"]
         if limited:
-            lines += [f"**The load client limited {limited} of {design['repetitions'] * len(ARMS)} samples**, so rates are not compared.", ""]
+            lines += [f"**The load client limited {limited} of {design['repetitions'] * len(ARMS)} samples**, so neither rates nor latencies are compared.", ""]
         lines += ["| Metric | " + " | ".join(CONTRASTS.values()) + " | Resolution |", "| --- |" + " ---: |" * (len(CONTRASTS) + 1)]
         for metric, changes in found["changes"].items():
-            if metric in RATES and limited:
+            if metric in PACED and limited:
                 lines.append(f"| {METRICS[metric]} |" + " not compared |" * (len(CONTRASTS) + 1))
                 continue
             lines.append(f"| {METRICS[metric]} | " + " | ".join(controlled.show(changes[name]) for name in CONTRASTS)
                          + f" | ±{changes['resolution_percent']:.2f}% |")
-        bad = [f"{METRICS[metric]}, {CONTRASTS[name]}" for metric, changes in found["changes"].items() if not (metric in RATES and limited)
+        bad = [f"{METRICS[metric]}, {CONTRASTS[name]}" for metric, changes in found["changes"].items() if not (metric in PACED and limited)
                for name in (CONTRASTS if metadata["identical_builds"] else ("base_copies", "head_copies")) if missed(changes[name])]
         if bad:
             lines += ["", f"Controls whose interval misses zero, although their executables are identical: {'; '.join(bad)}."]
@@ -354,7 +363,8 @@ def summary(report):
     if not traced or not traced["available"]:
         lines += [f"Unavailable: {traced['reason'] if traced else 'not run'}.", ""]
     else:
-        lines += [f"{traced['tool']}, {traced['clients']} clients. Tracing slows the server, so nothing above comes from these runs.", "",
+        lines += [f"{traced['tool']}, {traced['clients']} clients. Tracing slows the server, so nothing above comes from these runs. "
+                  "Calls that wait or look for connections, such as accept4, poll and futex, grow with the time and not only with the requests.", "",
                   "| Workload | Build | Calls per request | Calls per unit | Most frequent, per request | Elapsed, traced / untraced |",
                   "| --- | --- | ---: | ---: | --- | ---: |"]
         for row in traced["results"]:
@@ -497,6 +507,14 @@ def recompute(report):
     comparison = compare(rows, design["repetitions"])
     if not agrees(report["comparison"], comparison):
         raise ValueError("the saved comparison does not follow from the samples")
+    if report["tracing"]["available"]:
+        results = report["tracing"]["results"]
+        planned = [(workload, build, requests) for workload, requests in TRACE["requests"].items() for build in ("base", "head")]
+        if [(row["workload"], row["build"], row["requests"]) for row in results] != planned:
+            raise ValueError("the system calls are not those of every workload and build")
+        if not all(agrees(row, traced_result(**{name: value for name, value in row.items() if name not in ("calls_per_request", "elapsed_factor")}))
+                   for row in results):
+            raise ValueError("the saved system calls do not follow from their two traces")
     return comparison
 
 

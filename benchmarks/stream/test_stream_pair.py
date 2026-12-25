@@ -265,7 +265,7 @@ class Metrics(SavedRun):
                 self.assertTrue(-1 < change["low"] < change["high"] < 1)
             self.assertGreater(found["changes"]["p50_ms"]["resolution_percent"], 0)
 
-    def test_a_limited_client_withholds_rates_and_nothing_else(self):
+    def test_a_limited_client_withholds_what_its_pace_decides(self):
         def spoil(row, number):
             if number == 3:
                 row["measurement"]["client_cpu_ns"] *= 3
@@ -276,9 +276,11 @@ class Metrics(SavedRun):
         limited = [name for name, found in report["comparison"].items() if found["client_limited_samples"]]
         self.assertEqual(limited, [report["samples"][2]["workload"]])
         self.assertEqual(text.count("The load client limited 1 of 32 samples"), 1)
-        self.assertEqual(text.count("| Requests/s | not compared | not compared | not compared | not compared |"), 1)
-        self.assertEqual(text.count("| P50 | "), 4)
-        self.assertNotIn("| P50 | not compared", text)
+        for name in ("Requests/s", "P50", "P95", "P99"):
+            rows = [line for line in text.splitlines() if line.startswith(f"| {name} | ")]
+            self.assertEqual((len(rows), sum(line.count("not compared") == 4 for line in rows)), (4, 1), name)
+        for name in ("Server CPU/request", "Peak memory"):
+            self.assertNotIn(f"| {name} | not compared", text)
 
 
 class Report(SavedRun):
@@ -291,7 +293,7 @@ class Report(SavedRun):
         self.assertEqual(text.count("| P99.9 | "), 1)
 
     def test_system_calls_come_from_the_difference_of_two_traces(self):
-        counts = iter(range(100))
+        counts, broken = iter(range(100)), {}
         with tempfile.TemporaryDirectory() as folder:
             calls = []
 
@@ -302,15 +304,26 @@ class Report(SavedRun):
                     self.assertEqual(tracer[1:4], ("-f", "-c", "-o"))
                     Path(tracer[4]).write_text(STRACE.format(sendto=70 + 1536 * requests, futex=40))
                 measured = record(workload, requests, clients, salt=str(next(counts)))
-                return dict(error=None, measurement=measured | dict(elapsed_ns=measured["elapsed_ns"] * (5 if tracer else 1)))
+                return dict(error=None, measurement=measured | dict(elapsed_ns=measured["elapsed_ns"] * (5 if tracer else 1)),
+                            server=dict(exit_code=0, submitted_units=requests * WORKLOADS[workload]["units"]) | broken)
             with mock.patch.object(pair.subprocess, "run", return_value=mock.Mock(stdout="strace -- version 6.8\n")):
                 found = pair.trace({}, Path(folder), sampler, "/usr/bin/strace")
+                for broken in (dict(exit_code=1), dict(submitted_units=1)):
+                    bad = pair.trace({}, Path(folder), sampler, "/usr/bin/strace")
+                    self.assertEqual((bad["available"], "exit code and submitted" in bad["reason"]), (False, True))
         self.assertTrue(found["available"], found)
-        self.assertEqual(len(calls), 4 * 2 * 3)
+        self.assertEqual(len(calls), 4 * 2 * 3 + 2)
         self.assertEqual(found["results"][0]["calls_per_request"], {"futex": 0, "sendto": 1536})
         self.assertTrue(4 < found["results"][0]["elapsed_factor"] < 6)
         report = dict(self.report, tracing=found)
         self.assertIn("| raw | base | 1,536.0 | 3.00 | sendto 1,536.0, futex 0.0 | 5.0 |", pair.summary(report))
+        pair.recompute(json.loads(json.dumps(report)))
+        for change, reason in ((lambda rows: rows[0]["calls_per_request"].update(sendto=1), "two traces"), (lambda rows: rows[3].update(elapsed_factor=1.0), "two traces"),
+                               (lambda rows: rows[2]["twice"].update(sendto=5), "two traces"), (lambda rows: rows.pop(), "every workload and build")):
+            damaged = json.loads(json.dumps(report))
+            change(damaged["tracing"]["results"])
+            with self.assertRaisesRegex(ValueError, reason):
+                pair.recompute(damaged)
 
     def test_a_missing_or_failing_tracer_is_unavailable_and_never_zero(self):
         with mock.patch.object(pair.shutil, "which", return_value=None):

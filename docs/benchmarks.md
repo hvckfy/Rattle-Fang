@@ -224,7 +224,7 @@ The gate decides whether the run is valid, and not whether it is quiet: about on
 
 - One run on a shared runner is not a performance claim and shows no cause.
 - Client and server share all CPUs over loopback, so a change of the server's cost moves rates and latencies by less than its own size. Server CPU per request is the more direct measure. Per unit, it is that of the whole stream divided by 512.
-- If the client used more CPU time than the server, or both together less than 85% of all CPUs, the summary does not compare rates.
+- If the client used more CPU time than the server, or both together less than 85% of all CPUs, the summary compares neither rates nor latencies. Each client waits for its answer before it sends again, so with a fixed number of clients both say the same.
 - When single units arrive is not measured. One read returns many of them, so that would describe the client. A submitted unit is not a delivered one.
 - P99.9 needs ten observations beyond it. For streams the summary shows it over all samples of a build, without an interval.
 
