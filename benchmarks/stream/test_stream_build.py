@@ -264,15 +264,15 @@ class Evidence(unittest.TestCase):
             def without(name):
                 return lambda made: made.entry(key).pop(name)
             for change, reason in (
-                    (field("cacheHit", True), "came from a cache"), (field("cacheHit", None), "came from a cache"), (field("runner", "disk cache hit"), "came from a cache"),
-                    (field("runner", "remote"), "came from a cache"), (field("runner", ""), "came from a cache"), (without("cacheHit"), "cacheHit"),
+                    (field("cacheHit", True), "came from a cache"), (field("cacheHit", None), "strange runner"), (field("runner", "disk cache hit"), "came from a cache"),
+                    (field("runner", "remote"), "came from a cache"), (field("runner", ""), "strange runner"), (without("cacheHit"), "cacheHit"),
                     (field("exitCode", 1), "did not end well"), (field("exitCode", False), "did not end well"), (without("exitCode"), "exitCode"),
                     (field("status", "TIMEOUT"), "did not end well"), (lambda made: made.entries.remove(made.entry(key)), "does not hold every action"),
                     (lambda made: made.entries.append(copy.deepcopy(made.entry(key))), "twice"), (field("listedOutputs", ["other"]), "makes other files"),
                     (field("targetLabel", key[0] + "x"), "does not know"), (field("mnemonic", "RattleMir"), "does not know"),
                     (lambda made: made.entry(key)["commandArgs"].append("x"), "not the graph's"), (lambda made: made.action(key)["arguments"].append("x"), "not the graph's"),
                     (lambda made: made.edit(key, add("--trial")), "must not have|not published by a copy"),
-                    (field("environmentVariables", [dict(name="RATTLE_FALLBACK", value="1")]), "another environment"), (field("actualOutputs", []), f"KeyError|{BIN}/"),
+                    (field("environmentVariables", [dict(name="RATTLE_FALLBACK", value="1")]), "another environment"), (field("actualOutputs", []), "makes other files"),
                     (lambda made: made.entry(key)["inputs"].append(made.entry(key)["inputs"][0]), "read a file twice"),
                     # The log and the graph must name the same files.
                     (lambda made: made.entry(key)["inputs"].pop(0), "exactly the files of the graph|read another checked_logic"),
@@ -313,7 +313,7 @@ class Evidence(unittest.TestCase):
             path = SOURCES + "proofs/Lib.antt"
             made.graph["artifacts"].append(dict(id=9999, pathFragmentId=2 * made.ids[path] + 1))
         for change, reason in (
-                (twice("targets"), "two targets"), (twice("pathFragments"), "two path fragments"), (twice("artifacts"), "two artifacts"), (twice("depSetOfFiles"), "two sets of files"),
+                (twice("targets"), "id twice.*a target"), (twice("pathFragments"), "id twice.*a path fragment"), (twice("artifacts"), "id twice.*an artifact"), (twice("depSetOfFiles"), "id twice.*a set of files"),
                 (namesake, "two artifacts of the graph have one path"), (lambda made: made.graph["pathFragments"][0].update(parentId=made.graph["pathFragments"][0]["id"]), "has no end"),
                 (lambda made: made.graph["pathFragments"].append(dict(id=99999, label="x.verdict.axioms")), "list of axioms"),
                 (lambda made: made.graph["pathFragments"].append(dict(id=99999, label="stream_server.verdict.axioms")), "list of axioms"),
@@ -465,7 +465,7 @@ class Evidence(unittest.TestCase):
                 with self.subTest(key=key, path=path):
                     self.refuse("with other inputs", lambda made: made.attach(key, path, text))
             for path in ("bin/external/fang+/more", "bin/external/rattle+/more", "external/fang+/more", "external/fang+/specs/more", "stream/more", "/etc/passwd"):
-                self.refuse("may read or make", lambda made: made.attach(key, path))
+                self.refuse("strange artifact" if path[0] == "/" else "may read or make", lambda made: made.attach(key, path))
         for path in sorted(path for path in build.MAKERS if path.startswith(LIBRARIES)):
             def moved(made):
                 """The same file, from another action."""
@@ -476,7 +476,7 @@ class Evidence(unittest.TestCase):
             def nobody(made):
                 made.graph["actions"] = [action for action in made.graph["actions"] if made.ids[path] not in action["outputIds"]]
             behind = path in {step["output"] for step in PRODUCERS}
-            self.refuse("makes other files" if behind else f"has {build.re.escape(path)} from @@evil//:evil Genrule", moved)
+            self.refuse("makes other files|do not have .* once|other artifacts" if behind else f"has {build.re.escape(path)} from @@evil//:evil Genrule", moved)
             self.refuse("do not have .* once" if behind else "from None", nobody)
 
     def test_the_compiler_and_the_logic_are_made_by_the_pinned_steps(self):
@@ -491,8 +491,8 @@ class Evidence(unittest.TestCase):
                     (lambda made: made.entries.remove(made.entry(key)), f"do not have {name} once"), (lambda made: made.entries.append(copy.deepcopy(made.entry(key))), f"ran {name} twice"),
                     (lambda made: made.action(key).update(mnemonic="Other"), f"do not have {name} once"), (twice, f"do not have {name} once"),
                     (lambda made: made.entry(key).update(exitCode=1), "did not end well"), (lambda made: made.entry(key).update(exitCode=False), "did not end well"),
-                    (lambda made: made.entry(key).update(status="TIMEOUT"), "did not end well"), (lambda made: made.entry(key).update(cacheHit=None), "does not say how"),
-                    (lambda made: made.entry(key).update(runner=""), "does not say how"),
+                    (lambda made: made.entry(key).update(status="TIMEOUT"), "did not end well"), (lambda made: made.entry(key).update(cacheHit=None), "strange runner"),
+                    (lambda made: made.entry(key).update(runner=""), "strange runner"),
                     (lambda made: made.entry(key)["environmentVariables"].append(dict(name="A", value="b")), "environment that is not the graph's"),
                     (lambda made: made.action(key)["environmentVariables"].append(dict(key="A", value="b")), "environment that is not the graph's"),
                     (lambda made: (made.entry(key)["environmentVariables"].append(dict(name="A", value="b")), made.action(key)["environmentVariables"].append(dict(key="A", value="b"))), f"another environment of {name}"),
@@ -504,8 +504,8 @@ class Evidence(unittest.TestCase):
                     (lambda made: made.attach(key, "external/evil/x"), f"{name} with other inputs"), (lambda made: made.entry(key)["inputs"].append(file("external/evil/x", "x")), "did not read exactly"),
                     (lambda made: made.entry(key)["inputs"].append(copy.deepcopy(made.entry(key)["inputs"][0])), "read a file twice"),
                     (lambda made: made.entry(key)["listedOutputs"].append("x"), "makes other files"), (lambda made: made.action(key)["outputIds"].append(made.artifact("bin/evil/more")), "makes other files"),
-                    (lambda made: made.entry(key)["actualOutputs"].append(file(f"{BIN}/evil", "x")), "made other files than the graph says"), (lambda made: made.entry(key)["actualOutputs"].clear(), "made other files"),
-                    (lambda made: made.entry(key)["actualOutputs"].append(copy.deepcopy(made.entry(key)["actualOutputs"][0])), "made other files"),
+                    (lambda made: made.entry(key)["actualOutputs"].append(file(f"{BIN}/evil", "x")), "makes other files than it says"), (lambda made: made.entry(key)["actualOutputs"].clear(), "makes other files"),
+                    (lambda made: made.entry(key)["actualOutputs"].append(copy.deepcopy(made.entry(key)["actualOutputs"][0])), "made a file twice"),
                     (lambda made: made.entry(key)["actualOutputs"][0].update(digest=digest("evil")), "than the one made before|was built with another|not the one that its own build made")):
                 self.refuse(reason, change)
             for path in step["reads"]:
@@ -577,7 +577,7 @@ class Evidence(unittest.TestCase):
                     artifact.update(isTreeArtifact=True)
             return change
         for path, reason in ((PROOF_CACHE, "a file in place of a directory"), (build.FOLDERS[SERVER] + "stream_server", "a directory in place of a file"),
-                             (TREES[0], "made other files|did not read exactly"), (COMPILER, "did not read exactly"), (PRODUCERS[1]["output"], "made other files|did not read exactly")):
+                             (TREES[0], "makes? other files|made other files|did not read exactly"), (COMPILER, "did not read exactly"), (PRODUCERS[1]["output"], "makes? other files|made other files|did not read exactly")):
             with self.subTest(path):
                 self.refuse(reason, retype(path))
 
@@ -591,12 +591,71 @@ class Evidence(unittest.TestCase):
                         item["path"] += "/part"
         self.refuse("does not name what Action of .*:compiler_logic made", moved)
 
+    def test_the_witness_has_nothing_of_the_rest(self):
+        """What the log and the graph say beyond the record can be private, so none of it is kept: not of these actions and not of others."""
+        clean, own, behind = pair_of("base-1"), THEOREM, (PRODUCERS[0]["owner"], PRODUCERS[0]["mnemonic"])
+        hidden = [dict(key="TOKEN", value="hidden")]
+
+        def planted(made):
+            keys = set(ACTIONS) | {(step["owner"], step["mnemonic"]) for step in PRODUCERS}
+            others = [action for action, key in zip(made.graph["actions"], made.steps()) if key not in keys]
+            self.assertTrue(others)
+            for action in others:
+                action.update(environmentVariables=hidden, arguments=["--token=hidden"])
+            made.act("@@evil//:hidden", "Genrule", ["bin/hidden/file"], arguments=["hidden"])
+            maker = next(action for action, key in zip(made.graph["actions"], made.steps()) if key[0].startswith("@@rattle") and key not in keys)
+            maker["outputIds"].append(made.artifact("bin/external/rattle+/hidden"))
+            for action in made.graph["actions"]:
+                action.update(actionKey="hidden", executionInfo=hidden, executionPlatform="hidden", paramFiles=[dict(execPath="hidden", arguments=["hidden"])], fileContents="hidden")
+            made.graph.update(configuration=[dict(id=1, mnemonic="hidden")], ruleClasses=[dict(id=1, name="hidden")], aspectDescriptors=["hidden"])
+            for entry in made.entries:
+                entry.update(platform=dict(properties=hidden), digest=dict(hash="hidden"), timeoutMillis="hidden", metrics=dict(entry.get("metrics", {}), more="hidden"))
+            made.entries.append(dict(targetLabel="@@evil//:hidden", mnemonic="Genrule", cacheHit=False, runner="hidden", environmentVariables=[dict(name="TOKEN", value="hidden")], more="hidden"))
+        record, witness = pair_of("base-1", change=planted)
+        self.assertNotIn("hidden", json.dumps(record) + witness)
+        self.assertEqual(witness, clean[1])
+        self.assertEqual(dict(record, log_sha256=None), dict(clean[0], log_sha256=None))
+        # A field that nobody knows is refused, also where nothing is kept, and the reason does not quote it.
+        for name, change in (
+                ("the graph", lambda made: made.graph), ("a target", lambda made: made.graph["targets"][-1]), ("a path fragment", lambda made: made.graph["pathFragments"][-1]),
+                ("an artifact", lambda made: made.graph["artifacts"][-1]), ("a set of files", lambda made: made.graph["depSetOfFiles"][-1]), ("an action", lambda made: made.graph["actions"][-1]),
+                ("a variable", lambda made: made.action(own)["environmentVariables"][0]), *((f"{what} of {key}", lambda made, get=get, key=key: get(made.entry(key))) for key in (own, behind) for what, get in (
+                    ("an entry", lambda entry: entry), ("a file", lambda entry: entry["inputs"][-1]), ("a digest", lambda entry: entry["inputs"][-1]["digest"]), ("an output", lambda entry: entry["actualOutputs"][-1]))),
+                ("a variable of the log", lambda made: made.entry(own)["environmentVariables"][0])):
+            with self.subTest(name), self.assertRaisesRegex(build.Refused, r"does not know: \['more'\]") as refused:
+                pair_of("base-1", change=lambda made: change(made).update(more="hidden"))
+            self.assertNotIn("hidden", str(refused.exception))
+
+    def test_the_graph_says_plainly_what_is_a_directory(self):
+        for path in (PROOF_CACHE, TREES[0], COMPILER, SOURCES + "src/lib.rt"):
+            for value in ("true", "false", "", 1, 0, None, [], {}):
+                with self.subTest(path=path, value=value):
+                    self.refuse("plainly what is a directory", lambda made: made.graph["artifacts"][made.ids[path] - 1].update(isTreeArtifact=value))
+        self.assertTrue(record("base-1", change=lambda made: made.graph["artifacts"][made.ids[COMPILER] - 1].update(isTreeArtifact=False)))
+
+    def test_a_step_makes_exactly_its_declared_files(self):
+        """Below the path of its own cache a step may leave anything. Nothing else may stand among its outputs, and nothing twice."""
+        self.assertTrue(record("base-1", change=lambda made: made.entry(SERVED)["actualOutputs"].append(file(full(PROOF_CACHE) + "/a/b", "x"))))
+        theorem = full(build.FOLDERS[SERVER] + "stream_server.theorem")
+        for change, reason in (
+                *((lambda made, path=path: made.entry(SERVED)["actualOutputs"].append(file(path, "x")), "makes other files") for path in (
+                    f"{BIN}/stream/more", f"{full(PROOF_CACHE)}2/part", f"{BIN}/evil/stream_server.theorem.cache/part", full(PROOF_CACHE).removesuffix(".cache") + "/part/x.cache", full(build.FOLDERS[FANG] + "fang.theorem.cache") + "/part")),
+                (lambda made: made.entry(SERVED)["actualOutputs"].append(file(theorem, "x")), "made a file twice"),
+                (lambda made: made.entry(SERVED)["actualOutputs"].append(file(full(PROOF_CACHE) + "/part", "x")), "made a file twice"),
+                (lambda made: made.entry(SERVED)["actualOutputs"].append(file(full(PROOF_CACHE), "x")), "makes other files"),
+                (lambda made: made.entry(SERVED)["listedOutputs"].append(theorem), "makes other files"),
+                (lambda made: made.entry(SERVED)["listedOutputs"].append(full(build.FOLDERS[FANG] + "fang.theorem.cache")), "makes other files"),
+                (lambda made: [item.update(path=theorem + "/part") for item in made.entry(SERVED)["actualOutputs"] if item["path"] == theorem], "makes other files"),
+                (lambda made: made.entry(SERVED)["actualOutputs"][0].update(symlinkTargetPath="/etc/passwd"), "made a link"),
+                (lambda made: made.entry(SERVED)["inputs"][0].update(symlinkTargetPath="/etc/passwd"), "read a link")):
+            self.refuse(reason, change)
+
     def test_the_witness_gives_the_record_again(self):
         """The graph and the entries that are kept, and nothing else, make the same record in a replay. Whatever else they say is refused."""
         found, witness = pair_of("base-1")
         found = json.loads(json.dumps(found))
         held = json.loads(witness)
-        self.assertEqual((set(held), len(held["log"])), ({"graph", "log"}, 18))
+        self.assertEqual((set(held), len(held["log"])), ({"artifacts", "actions", "log"}, 18))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "witness-base-1.json.xz"
 
@@ -604,32 +663,58 @@ class Evidence(unittest.TestCase):
                 path.write_bytes(content)
                 build.check_witness(record, Path(folder))
 
-            def packed(change, sealed=True):
-                """A changed witness, whose hash the record has too if it is sealed."""
+            def sealed(text):
+                """A text as a witness, whose hash the record has too."""
+                return lzma.compress(text.encode(), preset=0), dict(found, witness_sha256=hashlib.sha256(text.encode()).hexdigest())
+
+            def packed(change):
                 changed = json.loads(witness)
                 change(changed)
-                text = json.dumps(changed)
-                return lzma.compress(text.encode(), preset=0), dict(found, witness_sha256=hashlib.sha256(text.encode()).hexdigest()) if sealed else found
+                return sealed(build.written(changed))
             check(lzma.compress(witness.encode()))
             self.assertIs(check(*packed(lambda held: None)), None)
+            whole, bare = (next(number for number, row in enumerate(held["actions"]) if ("arguments" in row) is wanted) for wanted in (True, False))
+            read = next(iter(held["log"][0]["inputs"]))
+
+            def first(change):
+                return lambda held: change(held["log"][0])
+            secret = [dict(name="TOKEN", value="hidden")]
             for name, change, reason in (
                     ("an entry less", lambda held: held["log"].pop(0), "does not hold every action"), ("a producer less", lambda held: held["log"].pop(), "do not have RattleLogic"),
                     ("an entry twice", lambda held: held["log"].append(held["log"][0]), "twice"), ("a producer twice", lambda held: held["log"].append(held["log"][-1]), "twice"),
-                    ("another action", lambda held: held["log"].append(dict(targetLabel="@@evil//:evil", mnemonic="Genrule")), "does not know"),
-                    ("another time", lambda held: held["log"][0]["metrics"].update(startTime="2026-12-24T00:00:00Z"), "gives another record"),
-                    ("another runner", lambda held: held["log"][-1].update(runner="remote cache hit", cacheHit=True), "gives another record"),
-                    ("another source", lambda held: [item.update(digest=digest("evil")) for entry in held["log"] for item in entry["inputs"] if item["path"].endswith("lib.rt")], "gives another record"),
-                    ("a graph less", lambda held: held.pop("graph"), "malformed"), ("more", lambda held: held.update(more=1), "malformed"), ("no actions", lambda held: held["graph"].pop("actions"), "malformed"),
-                    ("no list", lambda held: held.update(log=[1]), "malformed")):
+                    ("another action", first(lambda row: row.update(owner="@@evil//:evil", mnemonic="Genrule", started=None)), "does not know"),
+                    ("another time", first(lambda row: row.update(started="2026-12-24T00:00:00Z")), "gives another record"),
+                    ("a producer's time", lambda held: held["log"][-1].update(started="2026-12-24T00:00:00Z"), "strange start"),
+                    ("another runner", lambda held: held["log"][-1].update(runner="remote cache hit", cached=True), "gives another record"),
+                    ("another source", lambda held: [row["inputs"][path].update(sha256="0" * 64) for row in held["log"] for path in row["inputs"] if path.endswith("lib.rt")], "gives another record"),
+                    # Nothing can stand in a witness that `witness_of` does not put there.
+                    ("a part less", lambda held: held.pop("artifacts"), "other parts"), ("a part more", lambda held: held.update(more="hidden"), "other parts"), ("a graph", lambda held: held.update(graph={}), "other parts"),
+                    ("no list", lambda held: held.update(log=[1]), "is malformed"), ("no actions", lambda held: held.update(actions=[]), "other artifacts"),
+                    ("a field of an entry", first(lambda row: row.update(platform="hidden")), "strange fields"), ("no field", first(lambda row: row.pop("caches")), "strange fields"),
+                    ("a field of an action", lambda held: held["actions"][whole].update(actionKey="hidden"), "strange action"),
+                    ("a command of an unused action", lambda held: held["actions"][bare].update(arguments=["hidden"]), "strange action"),
+                    ("a whole unused action", lambda held: held["actions"][bare].update(arguments=["hidden"], environment=secret, inputs=[]), "command that no record compares"),
+                    ("a variable of a step", lambda held: held["actions"][whole].update(environment=secret), "ran in another environment|not the graph's"),
+                    ("a field of a variable", first(lambda row: row["environment"][0].update(more="hidden")), "strange words"), ("a number", first(lambda row: row["arguments"].append(7)), "strange words"),
+                    ("a field of a file", first(lambda row: row["inputs"][read].update(note="hidden")), "strange files"), ("a runner", first(lambda row: row.update(runner="hidden=1")), "strange runner"),
+                    ("a cache", first(lambda row: row["caches"].append("hidden")), "strange paths"), ("a path", first(lambda row: row["inputs"].update({"../hidden": row["inputs"][read]})), "strange paths"),
+                    ("an artifact", lambda held: held["artifacts"].update(hidden=[99999, False]), "other artifacts"), ("a third word", lambda held: held["artifacts"][read].append("hidden"), "strange artifact"),
+                    ("an id twice", lambda held: held["artifacts"].update({read: next(value for path, value in held["artifacts"].items() if path != read)}), "strange artifact"),
+                    ("a word for true", lambda held: held["artifacts"][read].__setitem__(1, 0), "strange artifact"),
+                    ("an output twice", lambda held: held["actions"].append(held["actions"][bare]), "make one file"),
+                    ("an unread output", lambda held: (held["actions"].append(dict(owner="@@evil//:evil", mnemonic="Genrule", outputs=["hidden"])), held["artifacts"].update(hidden=[99999, False])), "makes a file that nobody reads")):
                 with self.subTest(name), self.assertRaisesRegex(build.Refused, reason):
                     check(*packed(change))
-            # The same content in another spelling has another hash than the record says.
             with self.assertRaisesRegex(build.Refused, "gives another record"):
-                check(*packed(lambda held: None, sealed=False))
-            for text in ("[" * 200_000, "no JSON", witness.replace('"sizeBytes":"', '"sizeBytes":Infinity,"x":"', 1)):
+                check(lzma.compress(witness.encode()), dict(found, witness_sha256="0" * 64))
+            # The same content in another spelling, and a name that stands there twice.
+            for text in (witness + " ", json.dumps(held), witness.replace('{"actions":', '{"actions":"hidden","actions":', 1), witness.replace('"bytes":', '"bytes":Infinity,"bytes":', 1)):
+                with self.subTest(text[:30]), self.assertRaisesRegex(build.Refused, "not written as"):
+                    check(*sealed(text))
+            for text in ("[" * 200_000, "no JSON"):
                 with self.subTest(text[:10]), self.assertRaisesRegex(build.Refused, "is malformed"):
-                    check(lzma.compress(text.encode(), preset=0), dict(found, witness_sha256=hashlib.sha256(text.encode()).hexdigest()))
-            for content in (b"", b"no archive", lzma.compress(witness.encode())[:-20], lzma.compress(b"\xff")):
+                    check(*sealed(text))
+            for content in (b"", b"no archive", lzma.compress(witness.encode())[:-20], lzma.compress(b"\xff"), lzma.compress(witness.encode()) + b"hidden", lzma.compress(witness.encode()) + lzma.compress(b"hidden")):
                 with self.subTest(content[:10]), self.assertRaisesRegex(build.Refused, "cannot be read"):
                     check(content)
             path.unlink()
@@ -709,6 +794,13 @@ class Evidence(unittest.TestCase):
                 self.assertEqual("is refused" in errors.getvalue(), bool(code))
                 self.assertEqual((folder / "build-head-1.json").exists(), content == "server")
             self.assertEqual(json.loads((folder / "build-head-1.json").read_text()), record("head-1"))
+            # The job's log is public, so an error does not quote what it stumbled over.
+            made.entry(THEOREM)["inputs"][0]["digest"]["sizeBytes"] = "hidden"
+            (folder / "log").write_text(made.log())
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(build.main(command), 1)
+            self.assertRegex(errors.getvalue(), r"is refused: ValueError in line \d+ of stream_build\.py")
+            self.assertNotIn("hidden", errors.getvalue())
 
 
 def producer_damage(number):
