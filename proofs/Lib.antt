@@ -11,8 +11,8 @@ from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.fang.crate.proofs.StreamFrame use after_return, ends_here, line_spends, line_then_rest, plain_fits,
-    separator_follows, separator_spends, spends_nothing
+from Rattle.fang.crate.proofs.StreamFrame use after_return, ends_here, line_spends, line_then_rest, over_has_no_size,
+    plain_fits, separator_follows, separator_spends, spends_nothing
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
@@ -29,7 +29,8 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as stream-frame-default_tactic
 pub ruleset stream-frame-piece-default_tactic = (auto, plain_fits, line_then_rest, separator_follows, ends_here)
 pub ruleset stream-frame-event_size-default_tactic =
-    (auto, plain_fits, separator_follows, line_spends, separator_spends, after_return, spends_nothing)
+    (auto, plain_fits, separator_follows, line_spends, separator_spends, after_return, spends_nothing,
+        over_has_no_size)
 
 -- Insertion appends a newest field while the compressed indices count
 -- backwards. This lemma is about the same vector that the decoder stores.

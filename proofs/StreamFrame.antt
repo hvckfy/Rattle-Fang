@@ -178,6 +178,15 @@ pub event_size_is_the_length : (limit : ℕ) (text : List ℕ)
     → event_size limit text ≡ cond (leb (length (event text)) limit) (Some (length (event text))) None
 event_size_is_the_length limit text = grind (budget_reaches text (limit - 8) false, lines_end text false)
 
+-- An event is longer than its text. After a carriage return one byte of the text, a line feed, may add nothing.
+lines_are_longer : (text : List ℕ) (returned : Bool) → length text + cond returned 1 2 ≤ length (lines returned text)
+lines_are_longer [] returned = grind
+lines_are_longer (byte ∷ rest) returned = grind (lines_grow returned byte rest, lines_are_longer rest (eqb byte 13))
+
+-- So a text over the limit has no size, whatever is in it.
+pub over_has_no_size : (limit : ℕ) (text : List ℕ) → limit < length text → event_size limit text ≡ None
+over_has_no_size limit text over = grind (event_size_is_the_length limit text, lines_are_longer text false, over)
+
 -- The pieces of an event.
 
 -- What comes before the first separator is not longer than the text.
