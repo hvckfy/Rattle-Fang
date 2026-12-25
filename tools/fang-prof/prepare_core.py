@@ -9,13 +9,30 @@ from pathlib import Path
 import subprocess
 import tarfile
 
+# The loop of `read_head` over one filled buffer: a run of line bytes through the checked scanner, then the byte
+# that ends a line or decides the head. HEAD_BUFFER spans the whole loop from outside, so it times runs and
+# delimiters together, and no clock runs inside the scanner.
+HEAD_LOOP = (
+    "        while input.next < input.end {\n"
+    "            input.next += head.run(&input.bytes[input.next..input.end]);\n"
+    "            if input.next == input.end { break; }\n"
+    "            let byte = input.bytes[input.next];\n"
+    "            input.next += 1;\n"
+    "            match head.push(byte) {"
+)
+
+# Both decoder layouts meet at this production caller. The error mapping is
+# deliberately outside the measured HPACK invocation.
+HPACK_PUSH_ERROR = (".map_err(|error| Fatal(if matches!(error, hpack::Error::Limit) "
+                    "{ ENHANCE } else { COMPRESSION }))?;")
+HPACK_PUSH_CALL = "        let result = self.hpack.push(fragment, end)" + HPACK_PUSH_ERROR
+
 # These spans intentionally overlap; each measures elapsed, not exclusive CPU.
 INJECTIONS = {
     "src/lib.rt": [
         ("fn fill<T: BufferedHttpTransport>(&mut self, stream: &mut T, timeout: Duration) -> Option<()> {",
          "SOCKET_FILL", "0"),
-        ("        while input.next < input.end {\n            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {",
-         "HEAD_BUFFER", "0"),
+        (HEAD_LOOP, "HEAD_BUFFER", "0"),
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
         ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
@@ -81,7 +98,8 @@ INJECTIONS = {
         ("pub(super) fn update_send_credit(&mut self, id: u32, increment: u32) -> Result<(), Error> {", "H2_WINDOW_UPDATE", "increment as usize"),
     ],
     "src/hpack.rt": [
-        ("pub(crate) fn push(&mut self, fragment: &[u8], end_headers: bool) -> Result<Option<Vec<Header>>, Error> {", "H2_HPACK_PUSH", "fragment.len()"),
+        # Register at the original position; inject only in H2_SESSION.
+        (HPACK_PUSH_CALL, "H2_HPACK_PUSH", "fragment.len()"),
         ("pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {", "H2_HPACK_ENCODE", "0"),
     ],
     "src/suspend.rt": [],
@@ -140,8 +158,8 @@ SPECIAL = {
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::RESUME, 0);"
     ),
     "HEAD_BUFFER": (
-        "        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n        while input.next < input.end {\n"
-        "            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n"
+        + HEAD_LOOP
     ),
     "SOCKET_BODY_READ": (
         "        let count = {\n"
@@ -365,6 +383,11 @@ H2_SERVER = {
 }
 
 H2_SESSION = {
+    HPACK_PUSH_CALL:
+        "        let result = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::H2_HPACK_PUSH, fragment.len());\n"
+        "            self.hpack.push(fragment, end)\n"
+        "        }" + HPACK_PUSH_ERROR,
     "pub(super) struct Work<'a> {\n    pub(super) identity: Identity,":
         "pub(super) struct Work<'a> {\n"
         "    pub(super) profile_generation: Option<u64>,\n"
@@ -989,6 +1012,12 @@ LOGICAL_COUNTERS = {
 }
 
 
+def add_meter_proof_import(text):
+    anchor = "from Rattle.core.specs.Lemmas.Auto use auto\n"
+    return replace_once(text, anchor,
+                        anchor + "pub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n")
+
+
 def transform(root, sample_rate=16, capacity=16384):
     trace_config(sample_rate, capacity)
     stages = []
@@ -996,6 +1025,12 @@ def transform(root, sample_rate=16, capacity=16384):
         source = root / path
         text = source.read_text()
         for anchor, stage, size in injections:
+            if stage == "H2_HPACK_PUSH":
+                # The single Rust-dialect caller has already been instrumented
+                # by H2_SESSION. Preserve the historical numeric stage order
+                # without inserting any effects into the checked decoder.
+                stages.append(stage)
+                continue
             if stage == "READINESS":
                 anchor = readiness_anchor(text, anchor)
             if stage in SPECIAL:
@@ -1087,7 +1122,14 @@ def transform(root, sample_rate=16, capacity=16384):
                                   '    name = "fang",\n    const_eval = True,\n'))
 
     # Reuse the canonical meter implementation in the isolated Fang module.
-    meter_source = (root / "tools/fang-prof/src/lib.rt").read_text()
+    native = root / "tools/fang-prof"
+    meter_source = (native / "src/lib.rt").read_text()
+    steps = root / "src/profile_meter/accumulator.rt"
+    steps.parent.mkdir()
+    steps.write_bytes((native / "src/accumulator.rt").read_bytes())
+    proofs = root / "proofs/Lib.antt"
+    # AnTT imports must precede declarations, including proof definitions.
+    proofs.write_text(add_meter_proof_import(proofs.read_text()))
     meter_source = replace_once(meter_source, "#![dialect(Rust)]\n\n", "")
     meter_source += "\n" + "\n".join(f"pub(super) static {name}: Meter = Meter::new();" for name in stages)
     meter_source += "\n" + "\n".join(f"pub(super) const ID_{name}: usize = {index};" for index, name in enumerate(stages))
@@ -1131,7 +1173,7 @@ pub fn profile_grpc_span(phase: GrpcPhase, bytes: usize) -> GrpcScope {
     meter_source += """
 pub(super) struct Scope {
     meter: &'static Meter,
-    sample: Option<Sample>,
+    sample: Option<Sample<'static>>,
     bytes: usize,
     stage: usize,
     trace: Option<TraceStart>,

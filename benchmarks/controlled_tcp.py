@@ -2,6 +2,7 @@
 """Opt-in controlled new-TCP comparison; the keep-alive driver stays unchanged."""
 
 import argparse
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -9,8 +10,10 @@ import os
 from pathlib import Path
 import re
 import statistics
+import stat
 import sys
 import time
+import zipfile
 
 # The hosted interpreter uses -I. Import only adjacent harness modules.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -19,8 +22,9 @@ import run
 
 
 MATRIX = "controlled-new-tcp"
-SCHEMA = 1
+SCHEMA = 2
 BACKLOG = 4096
+RATTLE_COMMIT = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 HARNESS = ("controlled_tcp.py", *controlled.HARNESS)
 # The branch-only research marker may select this reviewed historical #486 pair, and no other pair.
 RESEARCH_PAIR = {"base": "e0b6516add9370b86b97f6d9119b1e9b65da0b25",
@@ -48,6 +52,47 @@ def phases(clients):
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+# New-TCP schema 2 checks every recorded field, not the legacy KA comparator's
+# exception for "higher". JSON booleans are not numbers in evidence.
+def agrees(saved, value):
+    if isinstance(value, float):
+        return type(saved) in (int, float) and math.isclose(saved, value, rel_tol=1e-9, abs_tol=1e-9)
+    if isinstance(value, dict):
+        return isinstance(saved, dict) and saved.keys() == value.keys() and all(
+            agrees(saved[name], value[name]) for name in value)
+    if isinstance(value, (list, tuple)):
+        return isinstance(saved, (list, tuple)) and len(saved) == len(value) and all(map(agrees, saved, value))
+    return type(saved) is type(value) and saved == value
+
+
+def exact_json(raw):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "duplicate JSON field")
+            result[key] = value
+        return result
+
+    def nonfinite(token):
+        raise ValueError(f"nonfinite JSON value: {token}")
+
+    def finite_float(token):
+        value = float(token)
+        require(math.isfinite(value), "nonfinite JSON value")
+        return value
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=nonfinite, parse_float=finite_float)
+
+
+def file_digest(path):
+    require(path.is_file() and not path.is_symlink(), f"not an ordinary evidence file: {path.name}")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def row_key(row):
@@ -130,21 +175,26 @@ def check_listener(row, calibration):
     return deltas
 
 
-def raw_phase(path, phase, recorded, requests):
+def raw_phase(path, phase, recorded, requests, concurrency):
     """Derive counts and latency from the unmodified Go client output, not the saved result."""
+    require(path.is_file() and not path.is_symlink() and not path.parent.is_symlink(),
+            "raw phase must be an ordinary file in its scheduled directory")
     data = path.read_bytes()
-    raw = json.loads(data)
+    raw = exact_json(data)
     elapsed, times = raw["elapsed_ns"], raw["latency_ns"]
     require(type(elapsed) is int and elapsed > 0
             and isinstance(times, list) and len(times) == requests
             and all(type(value) is int and value > 0 for value in times)
             and raw["errors"] == [] and type(raw["connections"]) is int and raw["connections"] == requests,
             f"{phase} raw request counts or latency are invalid")
+    require(type(concurrency) is int and concurrency > 0
+            and max(times) <= elapsed and sum(times) <= elapsed * concurrency,
+            f"{phase} latency cannot fit its measured elapsed time and sequential client work")
     times = sorted(times)
     counts = dict(status="passed", client_exit_code=0, expected_requests=requests, successes=requests,
                   errors=0, unattempted=0, connections=requests, expected_connections=requests,
                   elapsed_seconds=elapsed / 1e9, requests_per_second=requests * 1e9 / elapsed)
-    require(controlled.agrees({name: recorded[name] for name in counts}, counts),
+    require(agrees({name: recorded[name] for name in counts}, counts),
             f"{phase} accounting is not the raw output")
     latency = dict(average=statistics.mean(times) / 1e6,
                    **{f"p{p}": times[math.ceil(requests * p / 100) - 1] / 1e6 for p in (50, 95, 99)})
@@ -153,11 +203,12 @@ def raw_phase(path, phase, recorded, requests):
         tails = dict(max_latency_ms=times[-1] / 1e6,
                      requests_ge_100ms=sum(value >= 100_000_000 for value in times),
                      requests_ge_1s=sum(value >= 1_000_000_000 for value in times))
-        require(controlled.agrees({name: recorded[name] for name in tails}, tails), "raw tail counts differ")
-    require(controlled.agrees(recorded["latency_ms"], latency), f"{phase} percentiles are not the raw output")
+        require(agrees({name: recorded[name] for name in tails}, tails), "raw tail counts differ")
+    require(agrees(recorded["latency_ms"], latency), f"{phase} percentiles are not the raw output")
     evidence = dict(sha256=hashlib.sha256(data).hexdigest())
-    if phase == "measurement":
-        # Detect a copied measurement even when its latency order or elapsed time was edited.
+    if phase in ("warmup", "measurement"):
+        # Readiness is one observation and can repeat by chance. Long distributions
+        # must not be copied between arms/phases/runs, even with shuffled order.
         evidence["latency_sha256"] = hashlib.sha256(json.dumps(times, separators=(",", ":")).encode()).hexdigest()
     return evidence
 
@@ -197,7 +248,11 @@ def validate_resources(row, cpu_count):
     require(rss["status"] == "measured" and type(rss["value"]) is int and 0 < rss["value"] < 2**64
             and rss["value"] % 1024 == 0, "invalid measured peak RSS")
     cpu = run.observed(100 * server_seconds / duration)
-    require(controlled.agrees(row["server_cpu_percent"], cpu), "saved server CPU percentage differs from its ticks")
+    require(agrees(row["server_cpu_percent"], cpu), "saved server CPU percentage differs from its ticks")
+
+
+def scheduled_log(arm, workload, clients, repetition, lead_in):
+    return f"{options_of(lead_in)['variant']}-{workload}-new-tcp-{clients}-{repetition}-{arm}"
 
 
 def validate_sample(row, output, calibration, cpu_count, images):
@@ -207,16 +262,19 @@ def validate_sample(row, output, calibration, cpu_count, images):
             and type(repetition) is int and 1 <= repetition <= controlled.REPETITIONS
             and type(lead_in) is bool, "sample is outside this profile")
     diagnostic = options_of(lead_in)
-    expected_log = f"{diagnostic['variant']}-{workload}-new-tcp-{clients}-{repetition}-{arm}"
+    expected_log = scheduled_log(arm, workload, clients, repetition, lead_in)
     design = dict(status="passed", reason=None, server_exit_code=0, shutdown="clean", mode="new-tcp",
                   max_requests_per_connection=1, diagnostic=diagnostic, logs=expected_log)
-    require(controlled.agrees({name: row[name] for name in design}, design), "not a passed new-TCP sample")
+    require(agrees({name: row[name] for name in design}, design), "not a passed new-TCP sample")
     require(row["executable_bytes"] == images[arm]["bytes"], "wrong executable size for this arm")
     tcp = check_listener(row, calibration)
     evidence = {}
     for phase, (count, requests, batch) in phases(clients).items():
         require(batch == 1, "new-TCP cannot reuse sockets")
-        evidence[phase] = raw_phase(output / expected_log / f"{phase}.json", phase, row[phase], count * requests)
+        evidence[phase] = raw_phase(output / expected_log / f"{phase}.json", phase, row[phase], count * requests, count)
+    require(sum(row[phase]["elapsed_seconds"] for phase in phases(clients))
+            <= row["finished_seconds"] - row["started_seconds"] + 1e-9,
+            "sequential phase times exceed the recorded sample window")
     validate_resources(row, cpu_count)
     controlled.analyze(row, cpu_count)
     row["metrics"]["p99.9_ms"] = row["measurement"]["latency_ms"]["p99.9"]
@@ -250,6 +308,35 @@ def compare(rows):
     for entry in result["repetitions"]:
         key = (entry["workload"], entry["clients"], entry["repetition"])
         entry["change_percent"][metric] = {name: controlled.percent(value) for name, value in ratios[key].items()}
+    # Compute the directional counts from exact ratios of the finite binary
+    # numbers used for metrics, not subtraction of rounded logarithms.
+    # Head/base per-cell ratios are squared; for an overall direction, the
+    # product of the squared ratios has exactly the same sign relative to one.
+    def direction_ratios(block, metric):
+        values = {arm: Fraction(block[arm]["metrics"][metric]) for arm in controlled.ARMS}
+        return dict(head_base=(values["head-1"] * values["head-2"]) /
+                              (values["base-1"] * values["base-2"]),
+                    base_copies=values["base-2"] / values["base-1"],
+                    head_copies=values["head-2"] / values["head-1"])
+
+    for metric in METRICS:
+        directions = {key: direction_ratios(block, metric) for key, block in blocks.items()}
+        for name in controlled.CONTRASTS:
+            result["overall"][metric][name]["higher"] = sum(
+                math.prod(directions[(*cell, rep)][name] for cell in controlled.CELLS) > 1 for rep in reps)
+            for cell in result["cells"]:
+                key = (cell["workload"], cell["clients"])
+                cell["changes"][metric][name]["higher"] = sum(
+                    directions[(*key, rep)][name] > 1 for rep in reps)
+
+    for cell in result["cells"]:
+        # Report observed high occupancy, not a proof of generator saturation.
+        # Both server/client share affinity; every throughput reading is diagnostic.
+        cell["client_capacity_warning"] = {build: sum(
+            row["metrics"]["client_cpu_share"] >= 0.85 or
+            row["metrics"]["client_cpu_share"] + row["metrics"]["server_cpu_share"] >= 0.85
+            for rep in reps for arm, row in blocks[cell["workload"], cell["clients"], rep].items()
+            if controlled.build_of(arm) == build) for build in ("base", "head")}
     return result
 
 
@@ -259,8 +346,9 @@ def complete(rows):
     require(ordered == rows, "sample list is not in chronological order")
     require(all(row["listener"]["sysctls"] == ordered[0]["listener"]["sysctls"] for row in ordered),
             "listener policy changed during the run")
-    fingerprints = [row["raw_evidence"]["measurement"]["latency_sha256"] for row in ordered]
-    require(len(fingerprints) == len(set(fingerprints)), "copied measurement latency distribution")
+    fingerprints = [row["raw_evidence"][phase]["latency_sha256"]
+                    for row in ordered for phase in ("warmup", "measurement")]
+    require(len(fingerprints) == len(set(fingerprints)), "copied warmup or measurement latency distribution")
     return controlled.check_order(ordered), compare(ordered)
 
 
@@ -284,7 +372,8 @@ def summary(report):
         lines.append(f"| {title} | " + " | ".join(controlled.show(result["overall"][metric][name])
                                                   for name in controlled.CONTRASTS) + " |")
     if not metadata["identical_builds"]:
-        lines += ["", *controlled.readings(result["overall"])]
+        lines += ["", "**Throughput is diagnostic, not a maximum-server-throughput ranking.**",
+                  f"- **Server CPU per request:** {controlled.reading(result['overall']['server_cpu_us_per_request']['head_base'], -1)}."]
     lines += ["", "### Each cell", "",
               "| Payload | Clients | Comparison | " + " | ".join(METRICS.values()) + " |",
               "| --- | ---: | --- |" + " ---: |" * len(METRICS)]
@@ -293,24 +382,91 @@ def summary(report):
             lines.append(f"| {cell['workload']} | {cell['clients']} | {title} | " +
                          " | ".join(controlled.show(cell["changes"][metric][name]) for metric in METRICS) + " |")
     lines += ["", "### Absolute medians and tail counts", "",
-              "| Payload | Clients | Build | Req/s | P95 ms | P99 ms | P99.9 ms | Server CPU µs/req | Peak RSS MiB | ≥100 ms | ≥1 s |",
-              "| --- | ---: | --- |" + " ---: |" * 8]
+              "| Payload | Clients | Build | Req/s | P95 ms | P99 ms | P99.9 ms | Server CPU µs/req | Peak RSS MiB | ≥100 ms | ≥1 s | CPU-warning samples |",
+              "| --- | ---: | --- |" + " ---: |" * 9]
     for cell in result["cells"]:
         for build, values in cell["values"].items():
             mid = {name: value["median"] for name, value in values.items()}
             lines.append(f"| {cell['workload']} | {cell['clients']} | {build} | {mid['requests_per_second']:,.0f} | "
                          f"{mid['p95_ms']:.3f} | {mid['p99_ms']:.3f} | {mid['p99.9_ms']:.3f} | "
                          f"{mid['server_cpu_us_per_request']:.2f} | {mid['server_peak_rss_mib']:.2f} | "
-                         f"{cell['requests_ge_100ms'][build]} | {cell['requests_ge_1s'][build]} |")
+                         f"{cell['requests_ge_100ms'][build]} | {cell['requests_ge_1s'][build]} | "
+                         f"{cell['client_capacity_warning'][build]} |")
     lines += ["", "Tail counts are totals across 32 measured samples per build/cell, not medians. Namespace TCP counter deltas, "
               "both CPU shares and client CPU are in controlled-results.json. None attributes delay to a particular server stage.",
               "", "Each arm occupies each position and follows each other arm equally within a cell; between cells the order is "
               "not balanced. Lead-ins are excluded. The intervals cover only the variability of sixteen repetitions on this host. "
-              "The client shares the CPUs with the server; a busy generator can obscure server cost.",
+              "The client shares the CPUs with the server; a busy generator can obscure server cost. A CPU warning counts "
+              "samples with client or combined workload CPU occupancy at least 85% of affinity capacity; it is not "
+              "proof of client saturation, and the absence of warnings is not proof of spare capacity.",
               "", "This is static plaintext/default JsonText HTTP/1 new-TCP round-trip latency, including connection startup, "
               "not the keep-alive profile, 8 KiB JSON codec exercise, or #478 initial/reconnect phase experiment. Repeat on a "
               "matched host and inspect A/A controls before attributing a difference.", ""]
     return "\n".join(lines)
+
+
+def check_cgroup_namespace(expected, observed):
+    pattern = r"cgroup:\[[1-9][0-9]*\]"
+    require(isinstance(expected, str) and re.fullmatch(pattern, expected) is not None
+            and isinstance(observed, str) and re.fullmatch(pattern, observed) is not None,
+            "trusted runner init cgroup namespace unavailable")
+    require(expected == observed, "cgroup namespace differs from the runner's init process")
+
+
+def cpu_quota_chain():
+    """Observe this process's visible cgroup-v2 ancestors, with the root mount required."""
+    # The unprivileged benchmark may not read root PID 1's namespace symlink.
+    # Hosted CI independently obtains this one read-only identity via sudo,
+    # validates it and passes it explicitly to the unprivileged process.
+    check_cgroup_namespace(os.environ.get("FANG_CONTROLLED_INIT_CGROUP_NS"), os.readlink("/proc/self/ns/cgroup"))
+    mounts = [line.split(" - ", 1) for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    require(any(len(parts) == 2 and parts[0].split()[3:5] == ["/", "/sys/fs/cgroup"]
+                and parts[1].split()[0] == "cgroup2" for parts in mounts),
+            "complete cgroup-v2 hierarchy unavailable")
+    entries = [line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::")]
+    require(len(entries) == 1 and entries[0].startswith("/"), "cgroup-v2 process identity unavailable")
+    names = entries[0][1:].split("/") if entries[0] != "/" else []
+    require(all(name and name not in (".", "..") for name in names), "invalid cgroup path")
+    path = Path("/sys/fs/cgroup")
+    chain = []
+    for name in [None, *names]:
+        if name is not None:
+            path = path / name
+        limit = path / "cpu.max"
+        # cgroup v2 root does not expose cpu.max on every kernel; distinguish
+        # missing root controller from unavailable descendant quotas.
+        quota = limit.read_text().strip() if limit.is_file() else None
+        require(quota is not None or name is None, "descendant CPU limit unavailable")
+        relative = path.relative_to("/sys/fs/cgroup")
+        chain.append(dict(path="/" if relative == Path(".") else "/" + relative.as_posix(), cpu_max=quota))
+    return chain
+
+
+def check_capacity(metadata):
+    cpus = metadata["cpu_affinity"]
+    chain = metadata["cpu_quota_chain"]
+    require(isinstance(chain, list) and chain, "missing CPU quota chain")
+    require(chain[0] == {"path": "/", "cpu_max": metadata["root_cgroup_cpu_max"]}, "CPU quota root mismatch")
+    previous = None
+    for entry in chain:
+        require(set(entry) == {"path", "cpu_max"} and isinstance(entry["path"], str),
+                "invalid CPU quota entry")
+        path, limit = entry["path"], entry["cpu_max"]
+        if previous is not None:
+            require(path.startswith(previous.rstrip("/") + "/")
+                    and path.rsplit("/", 1)[0].rstrip("/") == previous.rstrip("/")
+                    and path.rsplit("/", 1)[1] not in ("", ".", ".."), "invalid CPU quota ancestor chain")
+        previous = path
+        if limit is None:
+            require(path == "/", "unknown descendant CPU limit")
+            continue
+        match = re.fullmatch(r"(max|[1-9][0-9]*) ([1-9][0-9]*)", limit)
+        require(match is not None, "invalid CPU quota")
+        quota, period = match.groups()
+        # Explicitly refuse a throttled profile. Modelling quota-period bursts
+        # with just an average would incorrectly reject short valid observations.
+        require(quota == "max" or int(quota) >= len(cpus) * int(period),
+                "restrictive CPU quota; use a separately calibrated profile")
 
 
 def check_metadata(metadata):
@@ -318,12 +474,13 @@ def check_metadata(metadata):
     cpus = metadata["cpu_affinity"]
     require(isinstance(cpus, list) and cpus and all(type(cpu) is int and cpu >= 0 for cpu in cpus)
             and cpus == sorted(set(cpus)), "invalid CPU affinity")
+    check_capacity(metadata)
     require(metadata["fang_optimization"] == "rattle_binary o3 = True"
             and metadata["fang_workers"] == 64 and metadata["fang_queue_capacity"] == 1024
             and metadata["fang_server_connection_request_cap"] == 100
             and metadata["go_max_procs"] == len(cpus), "wrong build or generator settings")
     require(re.fullmatch(r"[0-9a-f]{40}", metadata["harness_commit"])
-            and re.fullmatch(r"[0-9a-f]{40}", metadata["rattle_commit"]), "invalid source identity")
+            and metadata["rattle_commit"] == RATTLE_COMMIT, "invalid source identity or Rattle pin")
     for key in ("run_id", "run_attempt"):
         require(metadata[key] is None or re.fullmatch(r"[1-9][0-9]*", metadata[key]), "invalid hosted run identity")
     require((metadata["run_id"] is None) == (metadata["run_attempt"] is None), "partial hosted run identity")
@@ -342,12 +499,18 @@ def check_metadata(metadata):
     require(source != "fixed-research" or revisions == RESEARCH_PAIR, "wrong historical research pair")
     images = metadata["binaries"]
     require(set(images) == {*controlled.ARMS, "client"}
-            and all(type(image["bytes"]) is int and image["bytes"] > 0
+            and all(isinstance(image, dict) and set(image) == {"bytes", "sha256"}
+                    and type(image["bytes"]) is int and image["bytes"] > 0
+                    and isinstance(image["sha256"], str)
                     and re.fullmatch(r"[0-9a-f]{64}", image["sha256"]) for image in images.values()),
             "invalid binary identities")
+    sizes = {}
+    for image in images.values():
+        digest, size = image["sha256"], image["bytes"]
+        require(sizes.setdefault(digest, size) == size, "same executable digest has different sizes")
     require(all(images[arm] == images[f"{controlled.build_of(arm)}-1"] for arm in controlled.ARMS),
             "the copies of a build differ")
-    require(metadata["identical_builds"] is (images["base-1"]["sha256"] == images["head-1"]["sha256"]),
+    require(metadata["identical_builds"] is (images["base-1"] == images["head-1"]),
             "invalid identical-build declaration")
     require(set(metadata["harness"]) == set(HARNESS)
             and all(re.fullmatch(r"[0-9a-f]{64}", value) for value in metadata["harness"].values()), "invalid harness identity")
@@ -363,6 +526,19 @@ def check_pair_evidence(metadata, output):
         require(not path.exists() and not path.is_symlink(), "unexpected retained research manifest")
 
 
+def check_progress(report, output):
+    path = output / "progress.jsonl"
+    require(path.is_file() and not path.is_symlink(), "missing progress ledger")
+    with path.open("rb") as stream:
+        for row in report["samples"]:
+            line = stream.readline()
+            recorded = {name: value for name, value in row.items() if name != "order"}
+            require(bool(line) and json.dumps(exact_json(line), sort_keys=True) == json.dumps(recorded, sort_keys=True),
+                    "progress row differs from the final report before derived order")
+        require(not stream.readline(), "extra progress rows")
+    require(file_digest(path) == report["progress_sha256"], "progress digest mismatch")
+
+
 def recompute(report, output):
     """New-TCP replay requires the adjacent raw phase files, unlike summary-only legacy artifacts."""
     require((report["matrix"], report["schema_version"], report["settings"]) == (MATRIX, SCHEMA, settings()),
@@ -371,6 +547,7 @@ def recompute(report, output):
     metadata = report["metadata"]
     check_metadata(metadata)
     check_pair_evidence(metadata, output)
+    check_progress(report, output)
     rows = []
     derived = {"metrics", "order", "raw_evidence", "tcp_delta"}
     for saved in report["samples"]:
@@ -379,10 +556,10 @@ def recompute(report, output):
         rows.append(row)
     coverage, comparison = complete(rows)
     for saved, row in zip(report["samples"], rows):
-        require(controlled.agrees({name: saved[name] for name in derived}, {name: row[name] for name in derived}),
+        require(agrees({name: saved[name] for name in derived}, {name: row[name] for name in derived}),
                 f"{row['logs']}: saved raw evidence, metrics or order differs")
-    require(controlled.agrees(report["coverage"], coverage), "saved coverage differs from recorded order")
-    require(controlled.agrees(report["comparison"], comparison), "saved comparison differs from recomputation")
+    require(agrees(report["coverage"], coverage), "saved coverage differs from recorded order")
+    require(agrees(report["comparison"], comparison), "saved comparison differs from recomputation")
     return comparison
 
 
@@ -390,23 +567,147 @@ def host_key(metadata, identity, listener_policy):
     # Group only equal named hosted configurations, including exact topology, kernel, image and backlog cap.
     # No merging local/unknown hosts on a generic name. Harness changes also stay separate.
     if (not metadata["cpu_model"] or not metadata["runner_image"] or not metadata["run_id"]
-            or not metadata["root_cgroup_cpu_max"] or not metadata["uname"]["release"]):
+            or not metadata["cpu_quota_chain"] or not metadata["uname"]["release"]):
         return ("unpooled", identity)
     return (metadata["cpu_model"], metadata["runner_image"], metadata["uname"]["release"],
             tuple(metadata["cpu_affinity"]), json.dumps(metadata["topology"], sort_keys=True),
-            metadata["root_cgroup_cpu_max"], metadata["send_q_calibration"]["somaxconn"],
+            tuple(entry["cpu_max"] for entry in metadata["cpu_quota_chain"]), metadata["root_cgroup_cpu_max"],
+            metadata["send_q_calibration"]["somaxconn"],
             metadata["open_file_limit"], metadata["rattle_commit"], metadata["go_version"],
             metadata["bazel_version"], metadata["python_version"], json.dumps(listener_policy, sort_keys=True),
             json.dumps(metadata["harness"], sort_keys=True))
 
 
-def combine(paths):
+EXTERNAL_METADATA = ("run_id", "run_attempt", "revisions", "pair_source", "pair_manifest_sha256", "harness_commit",
+                     "harness", "binaries", "identical_builds", "rattle_commit", "fang_optimization", "fang_workers",
+                     "fang_queue_capacity", "fang_server_connection_request_cap", "go_version", "bazel_version",
+                     "python_version", "go_max_procs", "runner", "runner_image", "uname", "cpu_model", "cpu_affinity",
+                     "topology", "root_cgroup_cpu_max", "cpu_quota_chain", "open_file_limit")
+EXTERNAL_FILES = ("controlled-results.json", "progress.jsonl", "fang-build.log", "go-build.log", "go-build-info.log",
+                  "host-identity.log")
+
+
+def check_host_log(metadata, trees, path):
+    lines = path.read_text().splitlines()
+    require(len(lines) >= 4, "incomplete independent host observation")
+    require(lines[0] == f"run={metadata['run_id']} attempt={metadata['run_attempt']} "
+            f"workflow_sha={metadata['harness_commit']} profile=new-tcp pair_source={metadata['pair_source']}"
+            and lines[1] == f"base={metadata['revisions']['base']} head={metadata['revisions']['head']} "
+            f"rattle={metadata['rattle_commit']}"
+            and lines[2] == f"pair_manifest_sha256={metadata['pair_manifest_sha256'] or ''} "
+            f"image={metadata['runner_image'] or ''}", "independent run/source identity differs")
+    expected = {"harness": metadata["harness_commit"], **metadata["revisions"]}
+    require(set(trees) == set(expected)
+            and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) for value in trees.values()),
+            "invalid independent revision trees")
+    tree_lines = [line for line in lines[3:-1] if re.fullmatch(r"[0-9a-f]{40} [0-9a-f]{40}", line)]
+    require(set(tree_lines) == {f"{expected[name]} {trees[name]}" for name in expected},
+            "independent revision tree identity differs")
+    for name, digest in metadata["harness"].items():
+        require(lines.count(f"{digest}  benchmarks/{name}") == 1, "independent harness digest differs")
+    binaries = {"client": metadata["binaries"]["client"],
+                metadata["revisions"]["base"]: metadata["binaries"]["base-1"],
+                metadata["revisions"]["head"]: metadata["binaries"]["head-1"]}
+    for name, image in binaries.items():
+        hashes = [line for line in lines[3:-1] if re.fullmatch(r"[0-9a-f]{64}  .+/" + name, line)]
+        sizes = [line for line in lines[3:-1] if re.fullmatch(r"[1-9][0-9]* .+/" + name, line)]
+        require(len(hashes) == len(sizes) == 1 and hashes[0].split()[0] == image["sha256"]
+                and int(sizes[0].split()[0]) == image["bytes"], "independent executable identity differs")
+    require(metadata["go_version"] in lines and metadata["bazel_version"] in lines, "independent tool version differs")
+    observed = exact_json(lines[-1])
+    fields = ("uname", "cpu_model", "cpu_affinity", "topology", "cpu_quota_chain", "python_version", "open_file_limit")
+    require(agrees({name: observed[name] for name in fields}, {name: metadata[name] for name in fields})
+            and metadata["cpu_quota_chain"][0]["cpu_max"] == metadata["root_cgroup_cpu_max"],
+            "independent host configuration differs")
+    check_cgroup_namespace(observed["init_cgroup_ns"], observed["cgroup_ns"])
+    expected_path = metadata["cpu_quota_chain"][-1]["path"]
+    require(observed["cgroup"] == "0::" + expected_path + "\n"
+            and any(line.split(" - ", 1)[0].split()[3:5] == ["/", "/sys/fs/cgroup"]
+                    for line in observed["cgroup_mounts"]), "independent cgroup hierarchy differs")
+
+
+def archive_digest(source, name):
+    info = source.getinfo(name)
+    require(not info.is_dir() and not stat.S_ISLNK(info.external_attr >> 16),
+            f"not an ordinary archive evidence entry: {name}")
+    check = hashlib.sha256()
+    with source.open(info) as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            check.update(chunk)
+    return check.hexdigest()
+
+
+def check_archive_phases(source, entries, report):
+    schedule = list(controlled.schedule())
+    require([row_key(row) for row in report["samples"]] == schedule, "archive report schedule differs")
+    phase_names = set()
+    for row, key in zip(report["samples"], schedule):
+        arm, workload, clients, repetition, lead_in = key
+        logs = scheduled_log(*key)
+        require(row["logs"] == logs and set(row["raw_evidence"]) == set(phases(clients)),
+                "archive report phase identity differs")
+        for phase in phases(clients):
+            name = f"{logs}/{phase}.json"
+            digest = row["raw_evidence"][phase]["sha256"]
+            require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+                    and name not in phase_names and name in entries, f"missing or invalid archive phase identity: {name}")
+            phase_names.add(name)
+            require(archive_digest(source, name) == digest, f"archive phase digest differs: {name}")
+    actual = {name for name in entries if re.search(r"/(?:readiness|warmup|measurement)\.json$", name)}
+    require(actual == phase_names, "archive contains unscheduled raw phase entries")
+    if report["metadata"]["pair_source"] == "fixed-research":
+        require(RESEARCH_ARTIFACT in entries
+                and archive_digest(source, RESEARCH_ARTIFACT) == report["metadata"]["pair_manifest_sha256"],
+                "archive fixed research manifest differs")
+    else:
+        require(RESEARCH_ARTIFACT not in entries, "unexpected archive fixed research manifest")
+
+
+def check_external(report, path, expected, archive):
+    """Match independently supplied identities and the downloaded original archive;
+    this function cannot determine whether the expected manifest itself is trusted."""
+    require(expected.is_file() and not expected.is_symlink() and expected.stat().st_size <= 1024 * 1024,
+            "invalid expected manifest file")
+    manifest = exact_json(expected.read_bytes())
+    require(set(manifest) == {"artifact_id", "artifact_sha256", "files", "metadata", "revision_trees"}
+            and isinstance(manifest["artifact_id"], str)
+            and re.fullmatch(r"[1-9][0-9]*", manifest["artifact_id"]) is not None,
+            "invalid expected artifact identity")
+    require(isinstance(manifest["artifact_sha256"], str)
+            and re.fullmatch(r"[0-9a-f]{64}", manifest["artifact_sha256"]) is not None
+            and file_digest(archive) == manifest["artifact_sha256"], "original archive digest differs")
+    claimed = manifest["metadata"]
+    require(set(claimed) == set(EXTERNAL_METADATA)
+            and agrees(claimed, {name: report["metadata"][name] for name in EXTERNAL_METADATA})
+            and claimed["run_id"] is not None and claimed["run_attempt"] is not None,
+            "expected hosted metadata does not match the report")
+    require(path.name == "controlled-results.json" and set(manifest["files"]) == set(EXTERNAL_FILES),
+            "expected evidence files are incomplete")
+    with zipfile.ZipFile(archive) as source:
+        entries = source.namelist()
+        require(len(entries) == len(set(entries)), "duplicate archive entry")
+        for name in EXTERNAL_FILES:
+            digest = manifest["files"][name]
+            require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+                    and file_digest(path.parent / name) == digest and name in entries,
+                    f"expected file digest differs: {name}")
+            require(archive_digest(source, name) == digest, f"archive file digest differs: {name}")
+        check_archive_phases(source, entries, report)
+    check_host_log(report["metadata"], manifest["revision_trees"], path.parent / "host-identity.log")
+    return manifest["artifact_id"]
+
+
+def combine(paths, expected, archives):
     require(0 < len(paths) <= controlled.RUN_LIMIT, f"combine 1 to {controlled.RUN_LIMIT} runs")
-    groups, runs, fingerprints = {}, set(), set()
+    require(len(paths) == len(expected) == len(archives), "one independent expected manifest and original archive per report")
+    groups, runs, fingerprints, artifacts = {}, set(), set(), set()
     binaries = None
-    for path in paths:
+    for path, expectation, archive in zip(paths, expected, archives):
         try:
-            report = controlled.load(path)
+            report = exact_json(path.read_bytes())
+            identity_artifact = check_external(report, path, expectation, archive)
+            require(identity_artifact not in artifacts, "duplicate artifact identity")
+            artifacts.add(identity_artifact)
             comparison = recompute(report, path.parent)
             metadata = report["metadata"]
             identity = (metadata["run_id"], metadata["run_attempt"])
@@ -417,11 +718,12 @@ def combine(paths):
             require(binaries is None or binaries == current, "different binaries or client")
             binaries = current
             for sample in report["samples"]:
-                digest = sample["raw_evidence"]["measurement"]["latency_sha256"]
-                require(digest not in fingerprints, "copied measurement latency distribution")
-                fingerprints.add(digest)
+                for phase in ("warmup", "measurement"):
+                    digest = sample["raw_evidence"][phase]["latency_sha256"]
+                    require(digest not in fingerprints, "copied warmup or measurement latency distribution")
+                    fingerprints.add(digest)
             groups.setdefault(host_key(metadata, name, report["samples"][0]["listener"]["sysctls"]), []).append((name, metadata, comparison))
-        except (KeyError, TypeError, ArithmeticError, OSError, ValueError) as error:
+        except (KeyError, TypeError, ArithmeticError, OSError, ValueError, zipfile.BadZipFile) as error:
             raise ValueError(f"{path}: {error}") from None
     lines = ["## Controlled new-TCP runs", ""]
     if binaries["base-1"] == binaries["head-1"]:
@@ -444,12 +746,14 @@ def combine(paths):
                     controlled.show(between[key]) for key in controlled.CONTRASTS) + " |")
         lines += ["", "Within-run intervals use repetitions. Between-run intervals treat whole runs as observations.", ""]
     lines += ["Different host configurations or harnesses are not pooled; local/unknown hosts remain separate. "
-              "Only the new-TCP profile is accepted. Raw Go replay detects inconsistencies and copies. CPU/RSS are recorded observations, not reconstructed raw client data or authenticated provenance.", ""]
+              "Only schema 2 new-TCP is accepted. Raw Go replay detects inconsistencies and copies. The supplied original archive and "
+              "external identities must be independently verified by the reviewer; CPU/RSS are recorded observations, not reconstructed raw client data. "
+              "The client shares CPUs with the server. No maximum-throughput ranking is implied.", ""]
     return "\n".join(lines)
 
 
-def measure(report, binaries, output, sample=run.sample, clock=time.monotonic, renew=None):
-    require(renew is not None, "measure requires an executable copy verifier")
+def measure(report, binaries, output, sample=run.sample, clock=time.monotonic, renew=None, host_check=None):
+    require(renew is not None and host_check is not None, "measure requires executable and host capacity verifiers")
     cpus = report["metadata"]["cpu_affinity"]
     calibration = report["metadata"]["send_q_calibration"]
     env = dict(os.environ, GOMAXPROCS=str(len(cpus)))
@@ -471,6 +775,7 @@ def measure(report, binaries, output, sample=run.sample, clock=time.monotonic, r
         begin = clock()
         for arm, workload, clients, repetition, lead_in in controlled.schedule():
             if lead_in:
+                host_check()
                 require(renew() == report["metadata"]["binaries"], f"copy identities differ in repetition {repetition}")
             started = clock() - begin
             row = sample(arm, workload, clients, "new-tcp", repetition, binaries, output, env,
@@ -486,7 +791,10 @@ def measure(report, binaries, output, sample=run.sample, clock=time.monotonic, r
                 print(json.dumps(row), file=stream)
             if row["status"] != "passed":
                 return fail(f"{row['logs']}: {row['reason']}")
+        host_check()
         report["coverage"], report["comparison"] = complete(report["samples"])
+        report["progress_sha256"] = file_digest(output / "progress.jsonl")
+        check_progress(report, output)
     except (KeyError, TypeError, ArithmeticError, OSError, ValueError) as error:
         return fail(error)
     report["status"] = "passed"
@@ -506,6 +814,10 @@ def main(arguments=None):
     fixed.add_argument("--manifest", type=Path, required=True)
     combined = commands.add_parser("combine", help="recompute run comparisons with their adjacent raw phase logs")
     combined.add_argument("reports", nargs="+", type=Path, metavar="controlled-results.json")
+    combined.add_argument("--expect", action="append", required=True, type=Path,
+                          help="independently verified expected manifest, once per report in matching order")
+    combined.add_argument("--archive", action="append", required=True, type=Path,
+                          help="original hosted zip, once per report in matching order")
     args = parser.parse_args(arguments)
     if args.command == "fixed-pair":
         try:
@@ -520,15 +832,16 @@ def main(arguments=None):
         return 0
     if args.command == "combine":
         try:
-            print(combine(args.reports), end="")
+            print(combine(args.reports, args.expect, args.archive), end="")
         except (OSError, ValueError) as error:
             parser.error(str(error))
         return 0
     if args.base == args.head:
         parser.error("base and head must differ")
     args.output.mkdir(parents=True, exist_ok=True)
-    if (args.output / "controlled-results.json").exists():
-        parser.error(f"{args.output} already holds a run")
+    if any((args.output / name).exists() or (args.output / name).is_symlink()
+           for name in ("controlled-results.json", "progress.jsonl")):
+        parser.error(f"{args.output} already holds a run or progress ledger")
     revisions = dict(base=args.base, head=args.head)
     binaries, images, renew = controlled.copy_builds(args.bin_dir.resolve(), revisions)
     cpus = sorted(os.sched_getaffinity(0))
@@ -539,17 +852,21 @@ def main(arguments=None):
     metadata.update(revisions=revisions, binaries=images, connection_tracking=tracking, topology=controlled.topology(cpus),
                     pair_source=os.environ.get("CONTROLLED_PAIR_SOURCE", "direct"),
                     pair_manifest_sha256=os.environ.get("CONTROLLED_PAIR_MANIFEST_SHA256") or None,
-                    identical_builds=images["base-1"]["sha256"] == images["head-1"]["sha256"],
-                    send_q_calibration=run.calibrate_send_q())
+                    identical_builds=images["base-1"] == images["head-1"],
+                    send_q_calibration=run.calibrate_send_q(), cpu_quota_chain=cpu_quota_chain())
     report = dict(schema_version=SCHEMA, matrix=MATRIX, settings=settings(), status="incomplete", reason=None,
-                  metadata=metadata, samples=[], coverage=None, comparison=None)
+                  metadata=metadata, samples=[], coverage=None, comparison=None, progress_sha256=None)
 
     def sample(*case):
         row = run.sample(*case)
         tracking["after"] = run.connection_tracking()
         return row
 
-    return measure(report, binaries, args.output, sample=sample, renew=renew)
+    def host_check():
+        require(sorted(os.sched_getaffinity(0)) == cpus and cpu_quota_chain() == metadata["cpu_quota_chain"],
+                "effective affinity or CPU quota changed during measurement")
+
+    return measure(report, binaries, args.output, sample=sample, renew=renew, host_check=host_check)
 
 
 if __name__ == "__main__":

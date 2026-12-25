@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 import controlled
@@ -42,13 +43,14 @@ def listener():
 def metadata():
     images = {arm: dict(bytes=8, sha256=("a" if arm.startswith("base") else "b") * 64) for arm in controlled.ARMS}
     images["client"] = dict(bytes=9, sha256="c" * 64)
-    return dict(revisions=dict(base="a" * 40, head="b" * 40), pair_source="direct", pair_manifest_sha256=None, harness_commit="c" * 40, rattle_commit="d" * 40,
+    return dict(revisions=dict(base="a" * 40, head="b" * 40), pair_source="direct", pair_manifest_sha256=None, harness_commit="c" * 40, rattle_commit=tcp.RATTLE_COMMIT,
                 fang_optimization="rattle_binary o3 = True", fang_workers=64, fang_queue_capacity=1024,
                 fang_server_connection_request_cap=100, go_max_procs=4, open_file_limit=10240,
                 cpu_model="Processor A", cpu_affinity=[0, 1, 2, 3], root_cgroup_cpu_max="max 100000",
+                cpu_quota_chain=[dict(path="/", cpu_max="max 100000"), dict(path="/runner", cpu_max="400000 100000")],
                 topology={str(cpu): dict(physical_package_id="0", core_id=str(cpu), thread_siblings_list=str(cpu))
                           for cpu in range(4)}, send_q_calibration=calibration(), run_id="17", run_attempt="1",
-                runner_image="image", uname=dict(release="kernel"), go_version="go", bazel_version="bazel",
+                runner="ubuntu-24.04", runner_image="image", uname=dict(release="kernel"), go_version="go", bazel_version="bazel",
                 python_version="python", identical_builds=False, binaries=images,
                 harness=dict.fromkeys(tcp.HARNESS, "e" * 64))
 
@@ -79,10 +81,10 @@ def raw_fixture(path, phase, count):
 
 
 def sample_fixture(root):
-    row = dict(framework="base-1", workload="json", mode="new-tcp", clients=16, repetition=1, lead_in=False,
+    row = dict(framework="base-1", workload="json", mode="new-tcp", clients=256, repetition=1, lead_in=False,
                status="passed", reason=None, shutdown="clean", server_exit_code=0, executable_bytes=8,
                max_requests_per_connection=1, diagnostic=tcp.options_of(False), started_seconds=0.0,
-               finished_seconds=8.0, logs="controlled-new-tcp-json-new-tcp-16-1-base-1",
+               finished_seconds=8.0, logs="controlled-new-tcp-json-new-tcp-256-1-base-1",
                listener=listener(), server_cpu_percent=run.observed(50.0),
                server_peak_rss_bytes=run.observed(4 * 2**20))
     logs = root / row["logs"]
@@ -307,11 +309,22 @@ class ProfileTests(unittest.TestCase):
             original = json.loads(path.read_text())
             self.assertEqual(row["raw_evidence"]["measurement"]["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
             for key, value in (("connections", 65535), ("elapsed_ns", 0), ("errors", ["response body"]),
-                               ("latency_ns", [1]), ("latency_ns", [True] * 65536)):
+                               ("latency_ns", [1]), ("latency_ns", [True] * 65536),
+                               ("latency_ns", [2_000_000_001] + original["latency_ns"][1:]),
+                               ("latency_ns", [10_000_000] * 65536)):
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     path.write_text(json.dumps(dict(original, **{key: value})))
                     tcp.validate_sample(copy.deepcopy(row), root, calibration(), 4, images)
             path.write_text(json.dumps(original))
+            with self.assertRaisesRegex(ValueError, "sequential phase times"):
+                tcp.validate_sample(dict(row, finished_seconds=5.0), root, calibration(), 4, images)
+            self.assertIn("latency_sha256", row["raw_evidence"]["warmup"])
+            with self.assertRaisesRegex(ValueError, "duplicate JSON"):
+                tcp.exact_json(b'{"elapsed_ns": 1, "elapsed_ns": 2}')
+            for raw in (b'{"elapsed_ns": NaN}', b'{"elapsed_ns": 1e309}', b'{"elapsed_ns": -1e309}'):
+                with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "nonfinite"):
+                    tcp.exact_json(raw)
+            self.assertEqual(tcp.exact_json(b'{"elapsed_ns": 1e300}')["elapsed_ns"], 1e300)
             for key, value in (("connections", 65535), ("requests_ge_100ms", 0), ("requests_ge_1s", 0),
                                ("successes", 65535), ("latency_ms", dict(row["measurement"]["latency_ms"], **{"p99.9": 1.0}))):
                 bad = copy.deepcopy(row)
@@ -330,8 +343,23 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not a controlled new-TCP report"):
                 tcp.recompute(old, root)
             path.unlink()
-            with self.assertRaises(FileNotFoundError):
+            with self.assertRaisesRegex(ValueError, "raw phase must be an ordinary file"):
                 tcp.validate_sample(row, root, calibration(), 4, images)
+            alias_target = root / "external-phase.json"
+            alias_target.write_text(json.dumps(original))
+            path.symlink_to(alias_target)
+            with self.assertRaisesRegex(ValueError, "raw phase must be an ordinary file"):
+                tcp.validate_sample(row, root, calibration(), 4, images)
+
+
+def synthetic_phase_bytes(row, phase):
+    # The replay fixture mocks full-workload sample validation, but uses real
+    # compact raw file bytes for every scheduled phase and authenticates them
+    # against the original ZIP. The separate raw fixture tests actual counts,
+    # latency arrays and resource validation with the real validator.
+    identity = hashlib.sha256(f"{row['logs']}/{phase}".encode()).digest()
+    latency = 1 + int.from_bytes(identity[:6], "big")
+    return json.dumps(dict(elapsed_ns=latency + 1, latency_ns=[latency], connections=1, errors=[])).encode()
 
 
 def scheduled_rows():
@@ -344,11 +372,15 @@ def scheduled_rows():
         metrics = dict.fromkeys(tcp.METRICS, ratio)
         metrics.update(server_cpu_share=0.4, client_cpu_share=0.5)
         rows.append(dict(framework=arm, workload=workload, clients=clients, repetition=repetition, lead_in=lead,
-                         logs=f"sample-{index}", started_seconds=index * 2, finished_seconds=index * 2 + 1,
+                         logs=tcp.scheduled_log(arm, workload, clients, repetition, lead),
+                         started_seconds=index * 2, finished_seconds=index * 2 + 1,
                          listener=dict(sysctls=policy()), metrics=metrics,
                          measurement=dict(requests_ge_100ms=3 if not lead else 999, requests_ge_1s=1 if not lead else 999),
-                         raw_evidence=dict(measurement=dict(latency_sha256=f"{index:064x}")),
+                         raw_evidence=dict(readiness={}, measurement=dict(latency_sha256=f"{index:064x}"),
+                                           warmup=dict(latency_sha256=f"{1000 + index:064x}")),
                          tcp_delta=dict.fromkeys(tcp.TCP_COUNTERS, 2)))
+        for phase in tcp.phases(clients):
+            rows[-1]["raw_evidence"][phase]["sha256"] = hashlib.sha256(synthetic_phase_bytes(rows[-1], phase)).hexdigest()
     return rows
 
 
@@ -364,6 +396,7 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(cell["requests_ge_100ms"], dict(base=96, head=96))
             self.assertEqual(cell["requests_ge_1s"], dict(base=32, head=32))
             self.assertEqual(cell["tcp_delta"]["head"], dict.fromkeys(tcp.TCP_COUNTERS, 64))
+            self.assertEqual(cell["client_capacity_warning"], dict(base=32, head=32))
         for metric in tcp.METRICS:
             for name in ("base_copies", "head_copies"):
                 self.assertAlmostEqual(result["overall"][metric][name]["percent"], 0)
@@ -380,6 +413,23 @@ class ReplayTests(unittest.TestCase):
         self.assertIn("Every comparison below is an A/A control", tcp.summary(
             dict(status="passed", metadata=meta, comparison=control)))
 
+    def test_exact_direction_counts_do_not_treat_geometric_ties_as_higher(self):
+        rows = scheduled_rows()
+        for row in rows:
+            ratio = {"base-1": 4.0, "base-2": 4.0, "head-1": 2.0, "head-2": 8.0}[row["framework"]]
+            row["metrics"].update(dict.fromkeys(tcp.METRICS, ratio))
+        _, result = tcp.complete(rows)
+        for metric in tcp.METRICS:
+            for cell in result["cells"]:
+                self.assertEqual(cell["changes"][metric]["head_base"]["higher"], 0)
+                self.assertEqual(cell["changes"][metric]["head_copies"]["higher"], 16)
+            self.assertEqual(result["overall"][metric]["head_base"]["higher"], 0)
+        changed = copy.deepcopy(result)
+        changed["overall"]["p99_ms"]["head_base"]["higher"] = 16
+        self.assertFalse(tcp.agrees(changed, result))
+        changed["overall"]["p99_ms"]["head_base"]["higher"] = False
+        self.assertFalse(tcp.agrees(changed, result))
+
     def test_incomplete_copied_reordered_or_overlapping_runs_fail(self):
         for name, corrupt in (
                 ("omit", lambda rows: rows.pop()),
@@ -387,12 +437,23 @@ class ReplayTests(unittest.TestCase):
                 ("order", lambda rows: rows.reverse()),
                 ("wrong arm", lambda rows: rows[1].update(framework="head-2")),
                 ("copied", lambda rows: rows[30].update(raw_evidence=rows[3]["raw_evidence"])),
+                ("copied warmup", lambda rows: rows[30]["raw_evidence"].update(warmup=rows[3]["raw_evidence"]["warmup"])),
                 ("changed sysctl", lambda rows: rows[100]["listener"]["sysctls"].update(
                     {"net/ipv4/tcp_syncookies": run.observed(0)}))):
             rows = scheduled_rows()
             corrupt(rows)
             with self.subTest(name=name), self.assertRaises(ValueError):
                 tcp.complete(rows)
+
+    def test_unprivileged_namespace_identity_must_match_validated_init(self):
+        tcp.check_cgroup_namespace("cgroup:[4026531835]", "cgroup:[4026531835]")
+        for expected, observed in ((None, "cgroup:[1]"), ("cgroup:[1]", None),
+                                   ("cg:[1]", "cg:[1]"), ("cgroup:[0]", "cgroup:[0]"),
+                                   ("cgroup:[01]", "cgroup:[01]"),
+                                   ("cgroup:[1]\nOTHER=value", "cgroup:[1]"),
+                                   ("cgroup:[1]", "cgroup:[2]")):
+            with self.subTest(expected=expected, observed=observed), self.assertRaises(ValueError):
+                tcp.check_cgroup_namespace(expected, observed)
 
     def test_metadata_and_host_configuration_do_not_mix(self):
         meta = metadata()
@@ -402,7 +463,8 @@ class ReplayTests(unittest.TestCase):
                 ("identity", lambda m: m.update(identical_builds=True)),
                 ("optimizer", lambda m: m.update(fang_optimization="O0")),
                 ("topology", lambda m: m["topology"].pop("1")),
-                ("attempt", lambda m: m.update(run_attempt=None))):
+                ("attempt", lambda m: m.update(run_attempt=None)),
+                ("Rattle pin", lambda m: m.update(rattle_commit="d" * 40))):
             invalid = copy.deepcopy(meta)
             corrupt(invalid)
             with self.subTest(name=name), self.assertRaises(ValueError):
@@ -411,7 +473,30 @@ class ReplayTests(unittest.TestCase):
         same["binaries"].update({arm: dict(meta["binaries"]["base-1"]) for arm in ("head-1", "head-2")})
         same["identical_builds"] = True
         tcp.check_metadata(same)
+        unequal_size = copy.deepcopy(meta)
+        for arm in ("head-1", "head-2"):
+            unequal_size["binaries"][arm]["sha256"] = meta["binaries"]["base-1"]["sha256"]
+            unequal_size["binaries"][arm]["bytes"] = 9
+        with self.assertRaisesRegex(ValueError, "same executable digest has different sizes"):
+            tcp.check_metadata(unequal_size)
+        unequal_size["identical_builds"] = True
+        with self.assertRaisesRegex(ValueError, "same executable digest has different sizes"):
+            tcp.check_metadata(unequal_size)
 
+        for chain in (
+                [],
+                [dict(path="/", cpu_max="bad")],
+                [dict(path="/", cpu_max="max 100000"), dict(path="/runner", cpu_max="399999 100000")],
+                [dict(path="/", cpu_max="max 100000"), dict(path="/runner", cpu_max=None)],
+                [dict(path="/", cpu_max="max 100000"), dict(path="/runner/job", cpu_max="max 100000")],
+                [dict(path="/", cpu_max="max 100000"), dict(path="/runner", cpu_max="400000 100000"),
+                 dict(path="/runner/job", cpu_max="300000 100000")]):
+            with self.subTest(chain=chain), self.assertRaises(ValueError):
+                tcp.check_metadata(dict(meta, cpu_quota_chain=chain))
+        for quota in ("400000 100000", "500000 100000", "max 100000"):
+            changed = copy.deepcopy(meta)
+            changed["cpu_quota_chain"][-1]["cpu_max"] = quota
+            tcp.check_metadata(changed)
         key = tcp.host_key(meta, "17 attempt 1", policy())
         self.assertEqual(key, tcp.host_key(meta, "18 attempt 1", policy()))
         for name, value in (("runner_image", "different"), ("uname", dict(release="different")),
@@ -435,28 +520,181 @@ class ReplayTests(unittest.TestCase):
         def synthetic_validator(row, *_):
             row.update(copy.deepcopy(derived[row["logs"]]))
 
+        def write_progress(value, root):
+            progress = root / "progress.jsonl"
+            progress.write_text("".join(json.dumps({key: entry for key, entry in row.items() if key != "order"}) + "\n"
+                                        for row in value["samples"]))
+            value["progress_sha256"] = hashlib.sha256(progress.read_bytes()).hexdigest()
+
+        def fixture(value, root, artifact_id):
+            root.mkdir()
+            path = root / "controlled-results.json"
+            write_progress(value, root)
+            path.write_text(json.dumps(value))
+            for name in tcp.EXTERNAL_FILES[2:-1]:
+                (root / name).write_text(name + "\n")
+            meta = value["metadata"]
+            trees = dict(harness="1" * 40, base="2" * 40, head="3" * 40)
+            lines = [f"run={meta['run_id']} attempt={meta['run_attempt']} workflow_sha={meta['harness_commit']} "
+                     f"profile=new-tcp pair_source={meta['pair_source']}",
+                     f"base={meta['revisions']['base']} head={meta['revisions']['head']} rattle={meta['rattle_commit']}",
+                     f"pair_manifest_sha256={meta['pair_manifest_sha256'] or ''} image={meta['runner_image']}",
+                     f"{meta['harness_commit']} {trees['harness']}",
+                     f"{meta['revisions']['base']} {trees['base']}", f"{meta['revisions']['head']} {trees['head']}"]
+            lines += [f"{digest}  benchmarks/{name}" for name, digest in meta["harness"].items()]
+            for name, binary in ((meta["revisions"]["base"], meta["binaries"]["base-1"]),
+                                 (meta["revisions"]["head"], meta["binaries"]["head-1"]), ("client", meta["binaries"]["client"])):
+                lines += [f"{binary['sha256']}  /tmp/{name}", f"{binary['bytes']} /tmp/{name}"]
+            lines += [meta["go_version"], meta["bazel_version"], json.dumps(
+                {**{name: meta[name] for name in ("uname", "cpu_model", "cpu_affinity", "topology",
+                                                  "cpu_quota_chain", "python_version", "open_file_limit")},
+                 "cgroup": "0::/runner\n", "cgroup_mounts": ["1 2 3 / /sys/fs/cgroup rw - cgroup2 cgroup rw"],
+                 "cgroup_ns": "cgroup:[1]", "init_cgroup_ns": "cgroup:[1]"})]
+            (root / "host-identity.log").write_text("\n".join(lines) + "\n")
+            raw_names = []
+            for row in value["samples"]:
+                for phase in tcp.phases(row["clients"]):
+                    name = f"{row['logs']}/{phase}.json"
+                    raw = synthetic_phase_bytes(row, phase)
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(), row["raw_evidence"][phase]["sha256"])
+                    (root / row["logs"]).mkdir(exist_ok=True)
+                    (root / name).write_bytes(raw)
+                    raw_names.append(name)
+            if meta["pair_source"] == "fixed-research":
+                marker = (json.dumps(meta["revisions"]) + "\n").encode()
+                self.assertEqual(hashlib.sha256(marker).hexdigest(), meta["pair_manifest_sha256"])
+                (root / tcp.RESEARCH_ARTIFACT).write_bytes(marker)
+                raw_names.append(tcp.RESEARCH_ARTIFACT)
+            archive = root / "artifact.zip"
+            with zipfile.ZipFile(archive, "w") as stream:
+                for name in [*tcp.EXTERNAL_FILES, *raw_names]:
+                    stream.write(root / name, name)
+            expected = root / "expected.json"
+            manifest = dict(artifact_id=artifact_id, artifact_sha256=tcp.file_digest(archive),
+                            files={name: tcp.file_digest(root / name) for name in tcp.EXTERNAL_FILES},
+                            metadata={name: value["metadata"][name] for name in tcp.EXTERNAL_METADATA}, revision_trees=trees)
+            expected.write_text(json.dumps(manifest))
+            return path, expected, archive, manifest
+
         with tempfile.TemporaryDirectory() as directory, patch.object(tcp, "validate_sample", synthetic_validator):
-            path = Path(directory) / "controlled-results.json"
-            path.write_text(json.dumps(report))
+            root = Path(directory)
+            path, expected, archive, manifest = fixture(report, root / "first", "81")
             self.assertEqual(tcp.recompute(report, path.parent), comparison)
-            self.assertIn("Controlled new-TCP runs", tcp.combine([path]))
+            self.assertIn("Controlled new-TCP runs", tcp.combine([path], [expected], [archive]))
             for name, corrupt in (
                     ("metrics", lambda r: r["samples"][17]["metrics"].update(p99_ms=10)),
                     ("order", lambda r: r["samples"][17]["order"].update(position=99)),
                     ("hash", lambda r: r["samples"][17]["raw_evidence"]["measurement"].update(latency_sha256="wrong")),
-                    ("summary", lambda r: r["comparison"]["cells"][0]["requests_ge_100ms"].update(base=0))):
+                    ("summary", lambda r: r["comparison"]["cells"][0]["requests_ge_100ms"].update(base=0)),
+                    ("higher", lambda r: r["comparison"]["overall"]["p99_ms"]["head_base"].update(higher=0))):
                 bad = copy.deepcopy(report)
                 corrupt(bad)
+                write_progress(bad, path.parent)
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     tcp.recompute(bad, path.parent)
+            write_progress(report, path.parent)
+            ledger = path.parent / "progress.jsonl"
+            original = ledger.read_bytes()
+            ledger.write_bytes(original + b"{}\n")
+            with self.assertRaisesRegex(ValueError, "extra progress"):
+                tcp.recompute(report, path.parent)
+            ledger.write_bytes(original.replace(b'"repetition": 1', b'"repetition": 2', 1))
+            with self.assertRaisesRegex(ValueError, "progress row differs"):
+                tcp.recompute(report, path.parent)
+            ledger.unlink()
+            with self.assertRaisesRegex(ValueError, "missing progress"):
+                tcp.recompute(report, path.parent)
+            ledger.write_bytes(original)
+            for name in ("run_id", "run_attempt", "revisions", "harness_commit", "harness", "binaries",
+                         "runner_image", "cpu_quota_chain", "rattle_commit"):
+                bad = copy.deepcopy(manifest)
+                bad["metadata"][name] = None
+                expected.write_text(json.dumps(bad))
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "expected hosted metadata"):
+                    tcp.combine([path], [expected], [archive])
+            bad = copy.deepcopy(manifest)
+            bad["artifact_sha256"] = "0" * 64
+            expected.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, "original archive digest"):
+                tcp.combine([path], [expected], [archive])
+            bad = copy.deepcopy(manifest)
+            bad["files"]["fang-build.log"] = "0" * 64
+            expected.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, "expected file digest"):
+                tcp.combine([path], [expected], [archive])
+            bad = copy.deepcopy(manifest)
+            bad["revision_trees"]["base"] = "9" * 40
+            expected.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, "independent revision tree"):
+                tcp.combine([path], [expected], [archive])
+            expected.write_text(json.dumps(manifest))
+            host = path.parent / "host-identity.log"
+            host_copy = host.read_text()
+            host.write_text(host_copy.replace("Processor A", "Other processor"))
+            with self.assertRaisesRegex(ValueError, "independent host configuration"):
+                tcp.check_host_log(report["metadata"], manifest["revision_trees"], host)
+            host.write_text(host_copy.replace("workflow_sha=" + report["metadata"]["harness_commit"], "workflow_sha=" + "0" * 40))
+            with self.assertRaisesRegex(ValueError, "independent run/source identity"):
+                tcp.check_host_log(report["metadata"], manifest["revision_trees"], host)
+            host.write_text(host_copy)
+            phase = f"{report['samples'][0]['logs']}/warmup.json"
+            pristine = archive.read_bytes()
+            # Mutate the *archive* and update its supplied digest to exercise
+            # independent phase presence, raw digest, and marker controls rather
+            # than stopping at the outer ZIP digest. The final report is intact.
+            for violation, message in (("missing", "missing or invalid archive phase identity"),
+                                       ("changing", "archive phase digest differs"),
+                                       ("extra", "archive contains unscheduled raw phase"),
+                                       ("marker", "unexpected archive fixed research manifest")):
+                archive.write_bytes(pristine)
+                with zipfile.ZipFile(archive) as source:
+                    entries = [(name, source.read(name)) for name in source.namelist()]
+                with zipfile.ZipFile(archive, "w") as stream:
+                    for name, raw in entries:
+                        if name == phase and violation == "missing":
+                            continue
+                        stream.writestr(name, raw + b" " if name == phase and violation == "changing" else raw)
+                    if violation == "extra":
+                        stream.writestr("not-scheduled/warmup.json", b"{}")
+                    if violation == "marker":
+                        stream.writestr(tcp.RESEARCH_ARTIFACT, b"{}")
+                modified = dict(manifest, artifact_sha256=tcp.file_digest(archive))
+                expected.write_text(json.dumps(modified))
+                with self.subTest(violation=violation), self.assertRaisesRegex(ValueError, message):
+                    tcp.combine([path], [expected], [archive])
+            archive.write_bytes(pristine)
+            expected.write_text(json.dumps(manifest))
+            fixed = copy.deepcopy(report)
+            fixed["metadata"].update(revisions=dict(tcp.RESEARCH_PAIR), pair_source="fixed-research",
+                                     pair_manifest_sha256=hashlib.sha256(
+                                         (json.dumps(tcp.RESEARCH_PAIR) + "\n").encode()).hexdigest())
+            fp, fe, fa, fm = fixture(fixed, root / "fixed", "84")
+            self.assertIn("Controlled new-TCP runs", tcp.combine([fp], [fe], [fa]))
+            with zipfile.ZipFile(fa) as source:
+                entries = [(name, source.read(name)) for name in source.namelist()]
+            with zipfile.ZipFile(fa, "w") as stream:
+                for name, raw in entries:
+                    if name != tcp.RESEARCH_ARTIFACT:
+                        stream.writestr(name, raw)
+            fe.write_text(json.dumps(dict(fm, artifact_sha256=tcp.file_digest(fa))))
+            with self.assertRaisesRegex(ValueError, "archive fixed research manifest differs"):
+                tcp.combine([fp], [fe], [fa])
+            with self.assertRaisesRegex(ValueError, "one independent expected manifest"):
+                tcp.combine([path], [], [archive])
+            with self.assertRaisesRegex(ValueError, "duplicate artifact"):
+                tcp.combine([path, path], [expected, expected], [archive, archive])
+            duplicate = copy.deepcopy(report)
+            dp, de, da, _ = fixture(duplicate, root / "duplicate", "82")
             with self.assertRaisesRegex(ValueError, "duplicate run"):
-                tcp.combine([path, path])
-            copied = Path(directory) / "copy.json"
+                tcp.combine([path, dp], [expected, de], [archive, da])
             second = copy.deepcopy(report)
             second["metadata"]["run_id"] = "18"
-            copied.write_text(json.dumps(second))
-            with self.assertRaisesRegex(ValueError, "copied measurement"):
-                tcp.combine([path, copied])
+            sp, se, sa, _ = fixture(second, root / "second", "83")
+            with self.assertRaisesRegex(ValueError, "copied warmup or measurement"):
+                tcp.combine([path, sp], [expected, se], [archive, sa])
+            with self.assertRaisesRegex(ValueError, "not a controlled new-TCP report"):
+                tcp.recompute(dict(report, schema_version=1), path.parent)
+
 
 
 if __name__ == "__main__":
