@@ -4,6 +4,7 @@ from datetime import datetime
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,8 @@ PACKAGES=("fang-session-store","fang-session","fang-api-auth","fang-postgres","f
 RATTLE="3237c1496bb7566637d2bacf51c67d8c984d4e56"
 MAX_LOG=64*1024*1024
 MAX_GRAPH=256*1024*1024
+MAX_QUERY_STDERR=8*1024*1024
+GRAPH_ARRAYS=("actions","targets","artifacts","pathFragments","depSetOfFiles")
 FIXED={"PATH":"/usr/bin:/bin","LC_ALL":"C","LANG":"C","TZ":"UTC","GITHUB_ACTIONS":"true"}
 POLICY="src/policy.rt"
 VERSION_TEXT="bazel 9.3.1\n"
@@ -26,7 +29,9 @@ VERSION_PREFACE=re.compile(
     r"https://releases\.bazel\.build/9\.3\.1/release/bazel-9\.3\.1-linux-x86_64\.\.\.\n")
 STAGES=("arguments","evidence-directory","identity","tracked","snapshot","load-graph","load-logs",
     "load-material","load-negative","load-oracle","policy-manifest","native-version","consumer-version",
-    "version-controls","source-receipt","native-graph","consumer-graph","native-build","consumer-build",
+    "version-controls","aquery-controls","source-receipt","native-aquery-capture","consumer-aquery-capture",
+    "negative-aquery-capture","native-aquery-json","consumer-aquery-json","negative-aquery-json",
+    "native-graph","consumer-graph","negative-graph","native-build","consumer-build",
     "native-test","native-materialize","consumer-materialize","negative-fixtures","mutations","restored-source")
 SOURCE_ROLE_NAMES=("hosted","store-graph","store-logs","store-material","store-negative","store-oracle",
     "lifecycle-graph","lifecycle-pins","lifecycle-material","api-ledger","unknown")
@@ -74,6 +79,8 @@ def failure_record(error):
         kind="subprocess"
     elif isinstance(error,OSError):
         kind="os"
+    elif isinstance(error,json.JSONDecodeError):
+        kind="json-shape"
     elif isinstance(error,(ValueError,TypeError,KeyError,IndexError)):
         kind="value-shape"
     elif isinstance(error,ImportError):
@@ -99,7 +106,8 @@ def reporter_controls():
     token="SYNTHETIC_PRIVATE_PATH_VALUE_LOG_CANARY"
     examples=((AssertionError(token),"assertion"),(UnicodeError(token),"encoding"),
         (subprocess.TimeoutExpired(token,1),"timeout"),(subprocess.CalledProcessError(1,token),"subprocess"),
-        (OSError(token),"os"),(ValueError(token),"value-shape"),(TypeError(token),"value-shape"),
+        (OSError(token),"os"),(json.JSONDecodeError(token,token,0),"json-shape"),
+        (ValueError(token),"value-shape"),(TypeError(token),"value-shape"),
         (KeyError(token),"value-shape"),(IndexError(token),"value-shape"),
         (ImportError(token),"import"),(RuntimeError(token),"unexpected"))
     for error,kind in examples:
@@ -257,14 +265,123 @@ def prepare(work):
         stderr=err.read(513).decode("utf-8",errors="strict")
     return version_shape(release.returncode,stdout,stderr)
 
-def collect(work,provider,mode,stage,evidence,graph,labels,source_sha,controls):
-    mark_stage(mode+"-graph")
+def unique_json_pairs(items):
+    result={}
+    for key,value in items:
+        require(key not in result,"duplicate aquery JSON key")
+        result[key]=value
+    return result
+
+def reject_json_constant(_):
+    raise AssertionError("nonfinite aquery JSON number")
+
+def finite_json_float(raw):
+    value=float(raw)
+    require(math.isfinite(value),"nonfinite aquery JSON number")
+    return value
+
+def aquery_payload(status,stdout,stderr,logs,stdout_cap=MAX_GRAPH,stderr_cap=MAX_QUERY_STDERR):
+    # A successful aquery's diagnostics are a separate channel, not a
+    # prefix to be stripped or an input to the proof graph. Do not admit
+    # failed commands, fatal/error output, or incomplete/malformed JSON.
+    require(status==0,"configured conditional aquery failed")
+    require(0<len(stdout)<=stdout_cap and len(stderr)<=stderr_cap,"bounded aquery output exceeded")
+    diagnostics=stderr.decode("utf-8",errors="strict")
+    require(not logs.NATIVE_BAD_BYTES.search(diagnostics),"unexpected aquery diagnostic control bytes")
+    require(not any(logs.BROKEN.search(line) for line in diagnostics.split("\n")),
+        "aquery diagnostic failure marker")
+    value=json.loads(stdout.decode("utf-8",errors="strict"),object_pairs_hook=unique_json_pairs,
+        parse_constant=reject_json_constant,parse_float=finite_json_float)
+    require(type(value) is dict and all(isinstance(value.get(key),list) and value[key]
+        and all(type(row) is dict for row in value[key]) for key in GRAPH_ARRAYS),
+        "wrong aquery JSON graph envelope")
+    return value
+
+def aquery_controls(logs):
+    # These are stream/JSON framing controls, not synthetic proof graphs.
+    # The actual full graph must still pass all selected producer controls.
+    fixture={name:[{}] for name in GRAPH_ARRAYS}
+    raw=(json.dumps(fixture,separators=(",",":"))+"\n").encode()
+    progress=(b"INFO: Invocation ID: 5bb286a6-887e-4985-82da-a1634e38c6df\n"
+        b"Computing main repo mapping: \nLoading: 0 packages loaded\n"
+        b"INFO: Found 1 target...\nINFO: 0 processes.\n"
+        b"INFO: Build completed successfully, 0 total actions\n")
+    require(aquery_payload(0,raw,b"",logs)==fixture and aquery_payload(0,raw,progress,logs)==fixture,
+        "wrong exact positive aquery stream shape")
+    invalid=(
+        (1,raw,b"",MAX_GRAPH,MAX_QUERY_STDERR,"configured conditional aquery failed"),
+        (0,b"",b"",MAX_GRAPH,MAX_QUERY_STDERR,"bounded aquery output exceeded"),
+        (0,raw,b"",len(raw)-1,MAX_QUERY_STDERR,"bounded aquery output exceeded"),
+        (0,raw,progress,MAX_GRAPH,len(progress)-1,"bounded aquery output exceeded"),
+        (0,progress+raw,b"",MAX_GRAPH,MAX_QUERY_STDERR,"json"),
+        (0,raw+progress,b"",MAX_GRAPH,MAX_QUERY_STDERR,"json"),
+        (0,raw.rstrip()[:-1],b"",MAX_GRAPH,MAX_QUERY_STDERR,"json"),
+        (0,raw+raw,b"",MAX_GRAPH,MAX_QUERY_STDERR,"json"),
+        (0,raw.replace(b'"actions":[{}]',b'"actions":[{}],"actions":[{}]',1),b"",MAX_GRAPH,MAX_QUERY_STDERR,"duplicate aquery JSON key"),
+        (0,raw.replace(b"{}",b'{"x":NaN}',1),b"",MAX_GRAPH,MAX_QUERY_STDERR,"nonfinite aquery JSON number"),
+        (0,raw.replace(b"{}",b'{"x":1e309}',1),b"",MAX_GRAPH,MAX_QUERY_STDERR,"nonfinite aquery JSON number"),
+        (0,b"[]\n",b"",MAX_GRAPH,MAX_QUERY_STDERR,"wrong aquery JSON graph envelope"),
+        (0,(json.dumps({k:v for k,v in fixture.items() if k!="actions"})+"\n").encode(),b"",MAX_GRAPH,MAX_QUERY_STDERR,"wrong aquery JSON graph envelope"),
+        (0,raw.replace(b'"actions":[{}]',b'"actions":[]',1),b"",MAX_GRAPH,MAX_QUERY_STDERR,"wrong aquery JSON graph envelope"),
+        (0,raw.replace(b'"actions":[{}]',b'"actions":[1]',1),b"",MAX_GRAPH,MAX_QUERY_STDERR,"wrong aquery JSON graph envelope"),
+        (0,b"\xff"+raw,b"",MAX_GRAPH,MAX_QUERY_STDERR,"encoding"),
+        (0,raw,b"\xff",MAX_GRAPH,MAX_QUERY_STDERR,"encoding"),
+        (0,raw,b"INFO: fatal unexpected\n",MAX_GRAPH,MAX_QUERY_STDERR,"aquery diagnostic failure marker"),
+        (0,raw,b"[1 / 9] ERROR: unrelated\n",MAX_GRAPH,MAX_QUERY_STDERR,"aquery diagnostic failure marker"),
+        (0,raw,b"ERROR: Build did NOT complete successfully\n",MAX_GRAPH,MAX_QUERY_STDERR,"aquery diagnostic failure marker"),
+        (0,raw,b"INFO: \x1b[0m\n",MAX_GRAPH,MAX_QUERY_STDERR,"unexpected aquery diagnostic control bytes"),
+        (0,raw,b"INFO: \r\n",MAX_GRAPH,MAX_QUERY_STDERR,"unexpected aquery diagnostic control bytes"))
+    require(len(invalid)==len(set(invalid))==22,"wrong exact aquery stream control inventory")
+    for status,out,err,out_cap,err_cap,wanted in invalid:
+        try:
+            aquery_payload(status,out,err,logs,out_cap,err_cap)
+        except json.JSONDecodeError:
+            require(wanted=="json","wrong aquery framing control refusal")
+        except UnicodeError:
+            require(wanted=="encoding","wrong aquery encoding control refusal")
+        except AssertionError as error:
+            require(str(error)==wanted,"wrong aquery exact control refusal")
+        else:
+            raise AssertionError("corrupt aquery stream accepted")
+    return len(invalid)
+
+def query_graph(work,provider,mode,query,receipt_name,evidence,logs,labels):
+    mark_stage(mode+"-aquery-capture")
+    command=["bazel","aquery","--override_module=rattle="+os.environ["RATTLE_WORKSPACE"],
+        "--@fang_openssl_backend//:mode="+provider,"--sandbox_default_allow_network=false","--strip=never",
+        "--color=no","--curses=no","--include_artifacts","--include_commandline","--include_param_files",
+        "--output=jsonproto",query]
+    # Keep both raw byte streams only in anonymous hosted-runner files.
+    with tempfile.TemporaryFile() as out,tempfile.TemporaryFile() as err:
+        run=subprocess.run(command,cwd=work,stdout=out,stderr=err,
+            stdin=subprocess.DEVNULL,timeout=3600,check=False)
+        require(0<=out.tell()<=MAX_GRAPH and 0<=err.tell()<=MAX_QUERY_STDERR,"bounded aquery output exceeded")
+        out.seek(0);err.seek(0)
+        stdout=out.read(MAX_GRAPH+1);stderr=err.read(MAX_QUERY_STDERR+1)
+    first=stdout.lstrip(b" \t\r\n")[:1]
+    diagnostic_text=None
+    try:
+        diagnostic_text=stderr.decode("utf-8",errors="strict")
+    except UnicodeError:
+        pass
+    facts=dict(labels,provider=provider,mode=mode,returncode=run.returncode,
+        stdout_bytes=len(stdout),stdout_sha256=sha(stdout),
+        stdout_prefix_shape="object" if first==b"{" else "array" if first==b"[" else "empty" if not first else "other",
+        stderr_bytes=len(stderr),stderr_sha256=sha(stderr),stderr_lf_count=stderr.count(b"\n"),
+        stderr_utf8=diagnostic_text is not None,stderr_failure_markers=None if diagnostic_text is None else
+            sum(bool(logs.BROKEN.search(line)) for line in diagnostic_text.split("\n")))
+    receipt(evidence/(receipt_name+"-aquery-stdio.json"),facts)
+    mark_stage(mode+"-aquery-json")
+    value=aquery_payload(run.returncode,stdout,stderr,logs)
+    return value,facts
+
+def collect(work,provider,mode,stage,evidence,graph,logs,labels,source_sha,controls):
     query="deps(set(//:fang_session_store //:session_store_test))" if mode=="native" else "deps(//:session_store_fixture)"
-    result=bazel(work,provider,"aquery","--include_artifacts","--include_commandline","--include_param_files","--output=jsonproto",query,limit=MAX_GRAPH)
-    require(result.returncode==0,"configured conditional aquery failed")
-    raw=result.stdout;value=json.loads(raw);report=graph.checked(value,mode)
+    value,stdio=query_graph(work,provider,mode,query,stage+"-"+mode,evidence,logs,labels)
+    mark_stage(mode+"-graph")
+    report=graph.checked(value,mode)
     report["controls"]=graph.controls(value,mode,report) if controls else []
-    report.update(labels,provider=provider,stage=stage,source_sha256=source_sha,raw_graph_sha256=sha(raw.encode()))
+    report.update(labels,provider=provider,stage=stage,source_sha256=source_sha,raw_graph_sha256=stdio["stdout_sha256"])
     receipt(evidence/(stage+"-"+mode+"-graph.json"),report)
     print(f"{stage} {mode}: {len(report['records'])} exact selected action roles; {len(report['controls'])} corrupt graph controls refused",flush=True)
     return report
@@ -335,12 +452,12 @@ def materialize(work,provider,mode,stage,evidence,report,graph,logs,material,ora
 def positive(work,provider,stage,evidence,graph,logs,material,oracle,labels,source_sha,controls=False):
     results={}
     for mode,directory in (("native",work),("consumer",work/"consumer")):
-        report=collect(directory,provider,mode,stage,evidence,graph,labels,source_sha,controls)
+        report=collect(directory,provider,mode,stage,evidence,graph,logs,labels,source_sha,controls)
         results[mode]=materialize(directory,provider,mode,stage,evidence,report,graph,logs,material,oracle,controls)
     require(results["native"]["materialized"][graph.NATIVE[0]]["ledger_headers"]==results["consumer"]["materialized"][graph.CONSUMER[0]]["ledger_headers"],"native/consumer import scope differs")
     return results
 
-def negatives(work,provider,graph,diagnostic,evidence,labels):
+def negatives(work,provider,graph,logs,diagnostic,evidence,labels):
     mark_stage("negative-fixtures")
     directory=work/"consumer"
     info=subprocess.run(["bazel","info","execution_root"],cwd=directory,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60,check=False)
@@ -350,11 +467,11 @@ def negatives(work,provider,graph,diagnostic,evidence,labels):
     results=[]
     for name in graph.NEGATIVES:
         query="deps(set(//:session_store_fixture //:negative_"+name+"))"
-        raw=bazel(directory,provider,"aquery","--include_artifacts","--include_commandline","--include_param_files","--output=jsonproto",query,limit=MAX_GRAPH)
-        require(raw.returncode==0,"negative compiler action query failed")
-        graph_data=json.loads(raw.stdout)
+        graph_data,stdio=query_graph(directory,provider,"negative",query,"negative-"+name,evidence,logs,labels)
+        mark_stage("negative-graph")
         selected=graph.negative_body(graph_data,name)
         graph_controls=graph.negative_controls(graph_data,name,selected)
+        mark_stage("negative-fixtures")
         source=directory/"negative"/(name+".rt")
         original=source.read_text(encoding="utf-8")
         declared=execution/("negative/"+name+".rt")
@@ -383,7 +500,7 @@ def negatives(work,provider,graph,diagnostic,evidence,labels):
             source.write_text(repaired,encoding="utf-8")
             positive_run=capture(selected["words"],execution,limit=65536,timeout=300,env=FIXED|graph.MALLOC)
             require(positive_run.returncode==0 and not positive_run.stdout and all(x.is_file() and not x.is_symlink() and x.stat().st_size>0 for x in outputs),"repaired exact negative fixture did not compile")
-            results.append({"name":name,"body":selected["body"],"source_sha256":sha(original.encode()),"graph_sha256":sha(raw.stdout.encode()),
+            results.append({"name":name,"body":selected["body"],"source_sha256":sha(original.encode()),"graph_sha256":stdio["stdout_sha256"],
                 "input_hashes":hashes,"diagnostic_sha256":sha(run.stdout.encode()),"diagnostics":accepted,"corrupt_controls":corrupt,
                 "negative_graph_controls":graph_controls,"repaired_source_sha256":sha(repaired.encode()),
                 "repaired_output_sha256":[sha(x.read_bytes()) for x in outputs]})
@@ -496,6 +613,8 @@ def main():
         pristine=(work/POLICY).read_text(encoding="utf-8");manifest=json.loads((ci/"proof-mutations.json").read_text())
         mark_stage("version-controls")
         version_count=version_controls();reporter_count=reporter_controls()
+        mark_stage("aquery-controls")
+        aquery_count=aquery_controls(logs)
         mark_stage("native-version")
         native_version=prepare(work)
         mark_stage("consumer-version")
@@ -505,10 +624,10 @@ def main():
             exact=snapshot_sha(location,rows)
             receipt(evidence/"source-association.json",dict(labels,provider=args.provider,part=args.part,snapshot_sha256=exact,rattle=RATTLE,bazel="9.3.1",tracked_rows=len(rows),selected_dependencies=62,
                 bazel_version_shapes={"native":native_version,"consumer":consumer_version},
-                bazel_version_controls=version_count,failure_report_controls=reporter_count))
+                bazel_version_controls=version_count,failure_report_controls=reporter_count,aquery_stream_controls=aquery_count))
             baseline=positive(work,args.provider,"baseline",evidence,graph,logs,material,oracle,labels,exact,controls=args.part=="positive")
             if args.part=="positive":
-                negatives(work,args.provider,graph,diagnostic,evidence,labels)
+                negatives(work,args.provider,graph,logs,diagnostic,evidence,labels)
                 mark_stage("restored-source")
                 require(snapshot_sha(location,rows)==exact,"negative counterpart source snapshot not restored")
             else:

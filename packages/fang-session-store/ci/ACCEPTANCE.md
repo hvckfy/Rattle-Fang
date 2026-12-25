@@ -20,9 +20,19 @@ existing gate. Before any merge or release claim:
    the notice's placement, exact URL, calendar/time and terminal LF. The
    outer failure reporter emits only fixed stage, exception category,
    first-party source role and static line, never diagnostic text, paths
-   or argument values. Twelve synthetic private-message/source-frame
-   controls check this boundary. An admitted or failed version probe is
-   not proof, native, provider or migration acceptance.
+   or argument values. Thirteen synthetic private-message/source-frame
+   controls (including a JSON-decode error) check this boundary. An
+   admitted or failed version probe is not proof, native, provider or
+   migration acceptance. Every actual native/consumer/negative aquery
+   captures bounded separate byte streams. Only the complete strict
+   UTF-8 stdout JSON object is admitted to the unchanged graph checker:
+   no merged diagnostics, prefix removal, duplicate keys, nonfinite
+   numbers or missing graph arrays. Stderr is never proof data; bounded
+   UTF-8 diagnostics must not contain control bytes or failure markers.
+   An always-sanitized stream receipt precedes graph admission and
+   records only status, sizes, digests and finite shape/count categories.
+   Two synthetic positive stream shapes and twenty-two corrupt framing
+   controls are not substitutes for the actual selected producer graph.
 2. Review and then run the new dedicated hosted, path-scoped proof/native/consumer workflow with
    the already approved pinned Rattle source and compiler, Bazel 9.3.1,
    existing system and isolated OpenSSL modes. No new FFI symbols, third-party
