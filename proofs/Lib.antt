@@ -3,6 +3,8 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Framing
 pub mod HeadLines
+pub mod InputErrors
+pub mod TextInput
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
@@ -29,6 +31,8 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as input_error-report-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as json_record-summary-default_tactic
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same
@@ -101,6 +105,8 @@ pub decimal_stays_capped : (cap size : ℕ) (text : List ℕ)
 decimal_stays_capped _ size text reached = omega only (reached, decimal_grows size text)
 
 pub ruleset content_length-decode-default_tactic = (auto, decimal_stays_capped)
+pub ruleset protocol-unsigned-default_tactic = (auto, decimal_stays_capped)
+pub ruleset text_input-values-default_tactic = (auto, append-nil, append_assoc)
 
 pub server-poll_one-poll-answer-requires-clause-buffer_1_not_empty {𝓁} :
     needs.server-poll_one-poll-answer-requires-clause-buffer_1_not_empty-goal {𝓁}

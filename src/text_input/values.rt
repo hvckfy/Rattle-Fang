@@ -1,0 +1,100 @@
+#![dialect(Rattle)]
+
+//! Lookup of one name in decoded pairs and the conversions of one value. A refusal keeps the name and
+//! never the value.
+
+use crate::protocol::parse_u64;
+use crate::{InputError, InputErrorKind, QueryIntegerError};
+use super::TextValue;
+
+#[total]
+fn copy(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut copied = Vec::new();
+    copied.extend_from_bytes(bytes);
+    copied
+}
+
+#[total]
+pub(super) fn named(name: &[u8], value: &[u8]) -> TextValue
+    ensures { result ≡ specs.text_input.named name.now value.now }
+{
+    TextValue { name: copy(name), value: copy(value) }
+}
+
+#[total]
+pub(super) fn refused(kind: InputErrorKind, name: &[u8]) -> InputError
+    ensures { result ≡ specs.text_input.refused kind name.now }
+{
+    InputError { kind, path: copy(name) }
+}
+
+#[total]
+pub(super) fn all(pairs: &[(Vec<u8>, Vec<u8>)], name: &[u8]) -> Vec<TextValue>
+    ensures { result ≡ specs.text_input.all name.now pairs.now }
+{
+    let mut found = Vec::new();
+    for pair in pairs {
+        if pair.0.as_slice() == name { found.push(named(name, pair.1.as_slice())); }
+    }
+    found
+}
+
+/// Stop at the second value of the name, and copy only a value that is returned.
+#[total]
+pub(super) fn optional(pairs: &[(Vec<u8>, Vec<u8>)], name: &[u8]) -> Result<Option<TextValue>, InputError>
+    ensures { result ≡ specs.text_input.optional name.now pairs.now }
+{
+    let mut found: Option<&[u8]> = None;
+    for pair in pairs {
+        if pair.0.as_slice() == name {
+            if found.is_some() { return Err(refused(InputErrorKind::Duplicate, name)); }
+            found = Some(pair.1.as_slice());
+        }
+    }
+    match found {
+        Some(value) => Ok(Some(named(name, value))),
+        None => Ok(None),
+    }
+}
+
+#[total]
+pub(super) fn field(pairs: &[(Vec<u8>, Vec<u8>)], name: &[u8]) -> Result<TextValue, InputError>
+    ensures { result ≡ specs.text_input.field name.now pairs.now }
+{
+    match optional(pairs, name)? {
+        Some(value) => Ok(value),
+        None => Err(refused(InputErrorKind::Missing, name)),
+    }
+}
+
+#[total]
+pub(super) fn string(value: &TextValue) -> Result<Vec<u8>, InputError>
+    ensures { specs.text_input.IsString value.now result }
+{
+    match std::str::from_utf8(value.value.as_slice()) {
+        Ok(_) => Ok(copy(value.value.as_slice())),
+        Err(_) => Err(refused(InputErrorKind::WrongType, value.name.as_slice())),
+    }
+}
+
+#[total]
+pub(super) fn unsigned(value: &TextValue) -> Result<u64, InputError>
+    ensures { result ≡ specs.text_input.unsigned value.now.name (specs.unsigned value.now.value) }
+{
+    match parse_u64(value.value.as_slice()) {
+        Ok(number) => Ok(number),
+        Err(QueryIntegerError::OutOfRange) => Err(refused(InputErrorKind::OutOfRange, value.name.as_slice())),
+        Err(_) => Err(refused(InputErrorKind::WrongType, value.name.as_slice())),
+    }
+}
+
+#[total]
+pub(super) fn boolean(value: &TextValue) -> Result<bool, InputError>
+    ensures { result ≡ specs.text_input.boolean value.now }
+{
+    if value.value.as_slice() == b"true".as_slice() { return Ok(true); }
+    if value.value.as_slice() == b"false".as_slice() { return Ok(false); }
+    Err(refused(InputErrorKind::WrongType, value.name.as_slice()))
+}

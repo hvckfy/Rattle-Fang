@@ -1,3 +1,5 @@
+mod summary;
+
 use crate::json::DEPTH_LIMIT;
 use crate::json_bounds;
 #[cfg(test)]
@@ -32,19 +34,8 @@ impl JsonRecordError {
     /// Build `{"error":<kind>,"field":<name>}` with status 422 for `Invalid` and 400 otherwise.
     /// The field is omitted for errors of the whole document.
     pub fn response(&self) -> Result<Response, ApplicationError> {
-        let (kind, field) = match self {
-            Self::Document => ("invalid_document", None),
-            Self::NotObject => ("not_an_object", None),
-            Self::TooManyFields => ("too_many_fields", None),
-            Self::Missing(name) => ("missing", Some(*name)),
-            Self::Duplicate(name) => ("duplicate", Some(*name)),
-            Self::WrongType(name) => ("wrong_type", Some(*name)),
-            Self::OutOfRange(name) => ("out_of_range", Some(*name)),
-            Self::Invalid(name) => ("invalid", Some(*name)),
-            Self::Internal => return Err(ApplicationError::Internal),
-        };
-        let status = if matches!(self, Self::Invalid(_)) { Status::UnprocessableContent } else { Status::BadRequest };
-        report(status, kind, field).map_err(|_| ApplicationError::Internal)
+        let (kind, field) = summary::describe(self).ok_or(ApplicationError::Internal)?;
+        report(summary::status(self), kind, field).map_err(|_| ApplicationError::Internal)
     }
 }
 

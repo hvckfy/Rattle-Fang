@@ -1,0 +1,34 @@
+#![dialect(Rattle)]
+
+//! What a response says about a `JsonRecordError`.
+
+use crate::Status;
+use super::JsonRecordError;
+
+#[total]
+pub(super) fn status(error: &JsonRecordError) -> Status
+    ensures { result ≡ specs.record_errors.status error.now }
+{
+    match error {
+        JsonRecordError::Invalid(_) => Status::UnprocessableContent,
+        _ => Status::BadRequest,
+    }
+}
+
+/// The `error` code, and the field name unless the error is about the whole document. `Internal` has neither.
+#[total]
+pub(super) fn describe(error: &JsonRecordError) -> Option<(&'static str, Option<&'static str>)>
+    ensures { result ≡ specs.record_errors.described error.now }
+{
+    match error {
+        JsonRecordError::Document => Some(("invalid_document", None)),
+        JsonRecordError::NotObject => Some(("not_an_object", None)),
+        JsonRecordError::TooManyFields => Some(("too_many_fields", None)),
+        JsonRecordError::Missing(name) => Some(("missing", Some(*name))),
+        JsonRecordError::Duplicate(name) => Some(("duplicate", Some(*name))),
+        JsonRecordError::WrongType(name) => Some(("wrong_type", Some(*name))),
+        JsonRecordError::OutOfRange(name) => Some(("out_of_range", Some(*name))),
+        JsonRecordError::Invalid(name) => Some(("invalid", Some(*name))),
+        JsonRecordError::Internal => None,
+    }
+}

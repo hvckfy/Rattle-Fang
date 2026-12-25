@@ -1,0 +1,37 @@
+-- Which input errors are kept, and what a response says about them.
+from Prim.Native.Nat use ℕ
+from Rattle.fang.types use input_error-InputError as InputError, input_error-InputErrorKind as Kind,
+    input_error-report-ERROR_LIMIT as ERROR_LIMIT, protocol-Status as Status
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from text.TextBytes use bytes
+
+-- The errors that are kept after one more.
+abbrev pub kept : List InputError → InputError → List InputError
+kept errors error = cond (ltb (length errors) ERROR_LIMIT) (errors ++ (error ∷ [])) errors
+
+abbrev pub kept_all : List InputError → List InputError → List InputError
+kept_all errors [] = errors
+kept_all errors (error ∷ rest) = kept_all (kept errors error) rest
+
+abbrev pub is_rule : Kind → Bool
+is_rule Kind.Invalid = true
+is_rule _ = false
+
+-- Whether each error is a broken application rule. That holds for no error at all.
+abbrev pub only_rules : List InputError → Bool
+only_rules [] = true
+only_rules (error ∷ rest) = cond (is_rule error.kind) (only_rules rest) false
+
+abbrev pub status : Bool → Status
+status rules = cond rules Status.UnprocessableContent Status.BadRequest
+
+abbrev pub code : Kind → List ℕ
+code Kind.Document = bytes "invalid_document"
+code Kind.Missing = bytes "missing"
+code Kind.Duplicate = bytes "duplicate"
+code Kind.WrongType = bytes "wrong_type"
+code Kind.OutOfRange = bytes "out_of_range"
+code Kind.Invalid = bytes "invalid"
