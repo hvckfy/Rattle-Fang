@@ -147,14 +147,15 @@ jobs:
               "${bazel[@]}" build "${options[@]}" "--disk_cache=$work/cache" \
                 "--execution_log_json_file=$work/log.json" //stream:stream_server
               "${bazel[@]}" aquery "${options[@]}" --output=jsonproto --include_commandline=true \
-                --include_artifacts=true --include_param_files=true 'mnemonic("Rattle.*", deps(//stream:stream_server))' \
+                --include_artifacts=true --include_param_files=true 'mnemonic("Rattle.*|Genrule|Action", deps(//stream:stream_server))' \
                 > "$work/graph.json"
               test ! -e bazel-bin/stream/stream_server.verdict.axioms
               test ! -L bazel-bin/stream/stream_server.verdict.axioms
               install -m 755 bazel-bin/stream/stream_server "$RUNNER_TEMP/stream-bin/$arm"
-              # Every action of Fang and of this server ran in this build, with the graph's commands and without a flag that
-              # proves less, and the installed file is what the verdict proved. A record of that without paths is kept.
-              python3 -I stream/stream_build.py --log "$work/log.json" --graph "$work/graph.json" \
+              # Every action of Fang and of this server ran in this build, with the pinned command, logic, inputs and makers, on
+              # the sources, specifications and proofs of this checkout, and the installed file is what the verdict proved. The
+              # record that is kept has no path of this machine, and a replay checks it again.
+              python3 -I stream/stream_build.py --log "$work/log.json" --graph "$work/graph.json" --fang "$tree" \
                 --server "$RUNNER_TEMP/stream-bin/$arm" --arm "$arm" --revision "$revision" \
                 --tree "$(git rev-parse "$revision^{tree}")" --rattle-commit "$RATTLE_COMMIT" \
                 --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --output "$RUNNER_TEMP/stream-output"

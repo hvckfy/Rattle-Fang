@@ -22,13 +22,16 @@ import test_stream_build as builds
 from stream_pair import ARMS, CELLS, WORKLOADS, build_of
 
 SEED = "0123456789abcdef"
-STRACE = """% time     seconds  usecs/call     calls    errors syscall
------- ----------- ----------- --------- --------- ----------------
- 60.00    0.001000           1      {sendto}           sendto
- 40.00    0.000500           2      {futex}         3 futex
------- ----------- ----------- --------- --------- ----------------
-100.00    0.001500           1      1000         3 total
-"""
+RULE = "------ ----------- ----------- --------- --------- ----------------"
+
+
+def strace(errors=3, **calls):
+    """A table as strace 6 writes it. Each call of the first takes 2 microseconds, of the next 3 and so on, and the first has errors."""
+    rows = [(count * (2 + place), 2 + place, count, errors if not place else 0, name) for place, (name, count) in enumerate(calls.items())]
+    spent = sum(row[0] for row in rows)
+    rows = [*rows, (spent, spent // sum(calls.values()), sum(calls.values()), errors, "total")]
+    lines = [f"{100 * part / spent:6.2f} {part / 1e6:11.6f} {each:11} {count:9} {wrong or '':9} {name}" for part, each, count, wrong, name in rows]
+    return "\n".join(["% time     seconds  usecs/call     calls    errors syscall", RULE, *lines[:-1], RULE, lines[-1], ""])
 
 
 def record(workload, requests, clients=16, salt="", slower=1.0, **reading):
@@ -78,7 +81,8 @@ class Machine:
                         after=dict(ticks=50 + int(250 * seconds * slower), seconds=begin + seconds + 0.001), peak_rss_kib=20480, end_rss_kib=20000,
                         submitted_units=(warm_up + requests) * WORKLOADS[workload]["units"], exit_code=0),
             error=None, warm_up=record(workload, warm_up, clients, salt=f"warm-up {self.count}"), measurement=measured, kernel=kernel(RetransSegs=2))
-        self.now = begin + seconds + row["warm_up"]["elapsed_ns"] / 1e9 + 0.01
+        # The server used half a second before the measurement, so the sample has time for that too.
+        self.now = begin + seconds + row["warm_up"]["elapsed_ns"] / 1e9 + 0.51
         self.spoil(row, self.count)
         return row
 
@@ -256,7 +260,8 @@ class Samples(SavedRun):
             # Each counter by itself: the difference of these is still a good one.
             *(((("server", when, "ticks"), value, f"processor time {when}") for when, value in (("before", -1), ("before", 1.5), ("before", True), ("before", None), ("after", 9999.5), ("after", "900")))),
             *(((("server", when, "seconds"), value, f"processor time {when}") for when in ("before", "after") for value in (math.nan, math.inf, -1.0, None, True, "1"))),
-            (("server", "after", "ticks"), 10 ** 6, "server's processor time is more"), (("measurement", "client_cpu_ns"), lambda value: 5 * value, "client's processor time is more"),
+            (("server", "after", "ticks"), 10 ** 6, "server's processor time is more"), (("measurement", "client_cpu_ns"), lambda value: 5 * value, "client's processor time in the measurement is more"),
+            (("warm_up", "client_cpu_ns"), lambda value: 9 * value, "client's processor time in the warm_up is more"), (("measurement", "client_cpu_ns"), lambda value: 3 * value, "server and the client together"),
             (("server", "end_rss_kib"), 20481, "memory"), (("server", "end_rss_kib"), None, "memory"), (("server", "peak_rss_kib"), 20480.0, "memory"),
             (("server", "listen_queue"), None, "not observed"), (("server", "listen_queue"), {}, "not observed"), (("server", "listen_queue", "limit"), None, "not observed"),
             (("server", "listen_queue", "waiting"), None, "not observed"), (("server", "listen_queue", "waiting"), 1, "impossible or too short"),
@@ -332,6 +337,36 @@ class Metrics(SavedRun):
         row["measurement"]["client_cpu_ns"] = 4_000_000_001
         self.assertIs(pair.metrics(row, 4, 100)["client_limited"], True)
 
+    def test_no_processes_use_more_time_than_the_cpus_have(self):
+        """On four CPUs with a hundred ticks a second, each difference of two readings may be six ticks too large."""
+        machine = dict(cpu_affinity=[0, 1, 2, 3], ticks_per_second=100)
+
+        def check(server, client, seconds=1.0, warm_up=0.1, elapsed=1.0, before=0, whole=3.0, warm_seconds=1.0):
+            pair.check_capacity(dict(
+                started_seconds=10.0, finished_seconds=10.0 + whole, warm_up=dict(client_cpu_ns=round(warm_up * 1e9), elapsed_ns=round(warm_seconds * 1e9)),
+                measurement=dict(client_cpu_ns=round(client * 1e9), elapsed_ns=round(elapsed * 1e9)),
+                server=dict(before=dict(ticks=before, seconds=11.5), after=dict(ticks=before + server, seconds=11.5 + seconds))), machine)
+        for good in (dict(server=200, client=2.0), dict(server=400, client=0.1), dict(server=406, client=0.01), dict(server=12, client=3.99), dict(server=300, client=1.1199999), dict(server=6, client=4.0599999),
+                     dict(server=100, client=1, warm_up=4.0599999), dict(server=600, client=2.1199999, seconds=2.0), dict(server=400, client=0.0, before=780, warm_up=0.3799999), dict(server=100, client=1.0, seconds=1.0, elapsed=1.0)):
+            check(**good)
+        for bad, reason in (
+                (dict(server=300, client=3.0), "together"), (dict(server=300, client=1.1200001), "together"), (dict(server=301, client=1.12), "together"),
+                (dict(server=407, client=0.01), "server's processor time is"), (dict(server=6, client=4.0600001), "client's processor time in the measurement"),
+                (dict(server=100, client=1, warm_up=4.0600001), "client's processor time in the warm_up"), (dict(server=100, client=1, warm_up=0.5, warm_seconds=0.1), "client's processor time in the warm_up"),
+                (dict(server=100, client=1.0, elapsed=1.0000001), "does not hold the requests"), (dict(server=400, client=0.0, before=781, warm_up=0.3800001), "whole sample"),
+                (dict(server=100, client=1.0, before=2000), "whole sample")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, reason):
+                check(**bad)
+        # Another machine has other limits, and a run beside the samples is bound by them too.
+        row = dict(measurement=dict(client_cpu_ns=3 * 10 ** 9, elapsed_ns=10 ** 9), server=dict(before=dict(ticks=0, seconds=0.0), after=dict(ticks=300, seconds=1.0)))
+        with self.assertRaisesRegex(ValueError, "together"):
+            pair.check_capacity(row, machine)
+        pair.check_capacity(row, dict(cpu_affinity=list(range(6)), ticks_per_second=100))
+        row["server"].update(before=None, after=None)
+        pair.check_capacity(row, machine)
+        with self.assertRaisesRegex(ValueError, "client's processor time in the measurement"):
+            pair.check_capacity(row, dict(cpu_affinity=[0, 1], ticks_per_second=100))
+
     def test_nothing_is_compared_without_every_sample(self):
         rows = self.report["samples"]
         for found, repetitions in ((rows[:-1], 8), (rows[1:], 8), (rows, 12), (rows, 4)):
@@ -378,7 +413,9 @@ class Metrics(SavedRun):
     def test_a_limited_client_withholds_what_its_pace_decides(self):
         def spoil(row, number):
             if number == 3:
-                row["measurement"]["client_cpu_ns"] *= 3
+                # Together the two still fit into four CPUs.
+                row["measurement"]["client_cpu_ns"] *= 2
+                row["server"]["after"]["ticks"] = 50 + int(180 * row["measurement"]["elapsed_ns"] / 1e9)
         with tempfile.TemporaryDirectory() as folder:
             code, report, _ = run(Path(folder), Machine(spoil=spoil))
             text = (Path(folder) / "summary.md").read_text()
@@ -410,7 +447,7 @@ class Report(SavedRun):
                      "no proof that the client was the limit", "from the dial to the end of the input"):
             self.assertIn(part, text)
 
-    def traced(self, folder, spoil=lambda row, name: None, table=STRACE):
+    def traced(self, folder, spoil=lambda row, name: None, table=strace):
         """A run with a stand-in for strace, whose tables are real files."""
         calls = []
 
@@ -421,7 +458,7 @@ class Report(SavedRun):
             if tracer:
                 self.assertEqual(tracer[:4], ("/usr/bin/strace", "-f", "-c", "-o"))
                 self.assertFalse(Path(tracer[4]).exists())
-                Path(tracer[4]).write_text(table.format(sendto=70 + 1536 * requests, futex=40))
+                Path(tracer[4]).write_text(table(sendto=70 + 1536 * requests, futex=40))
                 server.update(before=None, after=None)
                 del server["peak_rss_kib"], server["end_rss_kib"]
             log.write_text("")
@@ -461,6 +498,8 @@ class Report(SavedRun):
                     (lambda rows: rows[1]["runs"]["once"]["server"].update(peak_rss_kib=1, end_rss_kib=1), "not that of a traced run"),
                     (lambda rows: rows[1]["runs"]["untraced"]["server"].update(before=None, after=None), "NoneType"),
                     (lambda rows: rows[1]["runs"]["once"]["kernel"]["after"].update(ListenDrops=9), "counted"),
+                    (lambda rows: rows[1]["runs"]["untraced"]["server"]["after"].update(ticks=99999), "server's processor time is more"),
+                    (lambda rows: rows[1]["runs"]["once"]["measurement"].update(client_cpu_ns=10 ** 12), "client's processor time in the measurement"),
                     (lambda rows: rows[1]["runs"].update(untraced=rows[0]["runs"]["untraced"]), "two traces|is a copy")):
                 with self.subTest(reason=reason), self.assertRaisesRegex((ValueError, TypeError), reason):
                     damaged = json.loads(json.dumps(report))
@@ -501,12 +540,12 @@ class Report(SavedRun):
                     self.assertRegex(errors, f"system calls: .*{reason}")
                     self.assertNotIn("Unavailable: strace", (Path(folder) / "summary.md").read_text())
         with tempfile.TemporaryDirectory() as folder:
-            code, report, errors, _ = self.traced(Path(folder), table="nothing\n")
+            code, report, errors, _ = self.traced(Path(folder), table=lambda **calls: strace(**calls)[:-40])
             self.assertEqual((code, report["status"]), (1, "failed"))
-            self.assertIn("no table of system calls", errors)
+            self.assertIn("system calls: no whole table of system calls", errors)
         # Two equal tables are not those of two runs.
         with tempfile.TemporaryDirectory() as folder:
-            code, report, errors, _ = self.traced(Path(folder), table=STRACE.format(sendto=5000, futex=40))
+            code, report, errors, _ = self.traced(Path(folder), table=lambda **_: strace(sendto=5000, futex=40))
             self.assertEqual((code, report["status"]), (1, "failed"))
             self.assertIn("do not show more calls for more requests", errors)
 
@@ -521,15 +560,60 @@ class Report(SavedRun):
                 if table is None:
                     raise subprocess.CalledProcessError(1, command)
                 Path(command[4]).write_text(table)
-            table = STRACE.format(sendto=1, futex=1)
+            table = strace(sendto=9, futex=1)
             self.assertEqual(pair.tracer_of(folder, "/usr/bin/strace", execute), (("/usr/bin/strace", "strace -- version 6.8"), None))
             for table in (None, "", "strace: attach: Operation not permitted\n"):
                 found, reason = pair.tracer_of(folder, "/usr/bin/strace", execute)
                 self.assertIsNone(found)
                 self.assertRegex(reason, "strace cannot trace on this machine: (CalledProcessError|ValueError)$")
-        for text in ("", "strace: attach: Operation not permitted\n", STRACE.format(sendto="x", futex=1), STRACE.format(sendto=1, futex=1) * 2):
-            with self.assertRaises(ValueError):
+
+    def test_only_a_whole_table_of_strace_counts(self):
+        good, calls = strace(sendto=900, epoll_wait=70, futex=30), dict(sendto=900, epoll_wait=70, futex=30)
+        self.assertEqual(pair.strace_calls(good), calls)
+        self.assertEqual(pair.strace_calls(strace(errors=0, **calls)), calls)
+        # A real table, of which every time is rounded.
+        real = """% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ------------------
+ 91.81    3.917099        6627       591        14 futex
+  7.70    0.328454          59      5525       107 recvfrom
+  0.49    0.020966         113       185           sched_getaffinity
+------ ----------- ----------- --------- --------- ------------------
+100.00    4.266520         677      6301       121 total
+"""
+        self.assertEqual(pair.strace_calls(real.replace("4.266520", "4.266519")), dict(futex=591, recvfrom=5525, sched_getaffinity=185))
+        lines = good.splitlines(keepends=True)
+        # However much of the end or of the beginning is missing, nothing of it counts.
+        for number in range(len(good)):
+            with self.subTest(end=number), self.assertRaisesRegex(ValueError, "table"):
+                pair.strace_calls(good[:number])
+        for number in range(1, len(lines)):
+            with self.subTest(start=number), self.assertRaisesRegex(ValueError, "table"):
+                pair.strace_calls("".join(lines[number:]))
+        for number in range(len(lines)):
+            for text in ("".join(lines[:number] + lines[number + 1:]), "".join(lines[:number] + [lines[number]] * 2 + lines[number + 1:]),
+                         "".join(lines[:number] + ["strace: Process 7 attached\n"] + lines[number:]), "".join(lines[:number] + ["\n"] + lines[number:])):
+                with self.subTest(line=number), self.assertRaisesRegex(ValueError, "table"):
+                    pair.strace_calls(text)
+        total = lines[-1]
+        for old, new, reason in (
+                ("      900         3", "      901         3", "do not add up"), ("      900         3", "     -900         3", "malformed line"), ("      900         3", "    900.0         3", "malformed line"),
+                ("      900         3", "        x         3", "malformed line"), ("         3 sendto", "         2 sendto", "do not add up"), ("         3 sendto", "         0 sendto", "malformed line"),
+                ("         3 sendto", "        -3 sendto", "malformed line"), ("sendto", "futex", "each once"), ("sendto", "total", "each once"), ("sendto", "send to", "malformed line"), ("sendto", "", "malformed line"),
+                ("sendto", "s" * 17, "each once"), (" total", " sum", "each once"), ("100.00", " 99.00", "do not add up"), ("0.001800", "0.001900", "do not add up"),
+                ("0.001800           2", "0.001800           3", "do not fit together"), ("0.001800           2", "0.001800           0", "do not fit together"),
+                ("0.001800", "0.0018000", "malformed line"), ("0.001800  ", "0.001800 ", "malformed line"), (" 84.", " 83.", "share of sendto"),
+                (total, total.replace("      1000", "      1001"), "do not add up"), (total, total.replace("         3 total", "         4 total"), "do not add up"), (total, total * 2, "malformed|whole"),
+                (total, total + strace(sendto=1), "malformed|whole"), ("syscall\n", "call\n", "whole table"), (RULE + "\n 8", "-\n 8", "whole table"), (RULE + "\n100", RULE + "-\n100", "whole table"),
+                ("\n", "\r\n", "whole table")):
+            with self.subTest(old=old, new=new):
+                self.assertIn(old, good)
+                with self.assertRaisesRegex(ValueError, reason):
+                    pair.strace_calls(good.replace(old, new, 1) if old != "\n" else good.replace(old, new))
+        # A call can't fail more often than it was made, and none is listed without a call.
+        for text, reason in ((strace(errors=901, **calls), "do not fit together"), (strace(sendto=900, futex=30).replace("       30", "        0").replace("      930", "      900"), "fit together|add up")):
+            with self.assertRaisesRegex(ValueError, reason):
                 pair.strace_calls(text)
+        self.assertRaisesRegex(ValueError, "whole table", pair.strace_calls, "strace: attach: Operation not permitted\n")
 
     def test_slow_readers_run_once_with_each_copy(self):
         calls, done = [], {row["arm"]: row for row in slow_rows()}

@@ -1,10 +1,12 @@
-"""Tests of the evidence of a build. The log and the graph have the shape of real ones, and each planted change is refused."""
+"""Tests of the evidence of a build. The log and the graph have the shape of real ones, with the logic, the inputs and the makers
+of the pinned rules, and each planted change is refused."""
 
 import contextlib
 import copy
 import hashlib
 import io
 import json
+import pickle
 from pathlib import Path
 import sys
 import tempfile
@@ -12,247 +14,428 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stream_build as build
-from stream_build import ACTIONS, ARMS, FANG, SERVER
+from stream_build import ACTIONS, ARMS, COMPILER, FANG, FIXTURE, LOGIC, RATTLE as LIBRARIES, SERVER, SOURCES, TREES
 
 BIN = "bazel-out/k8-fastbuild/bin"
 RATTLE = "3" * 40
+BUILDS = {}
 RUN = dict(id="123", attempt="1")
-LISTED = {"--threads": ["4"], "--antt": ["Lib.antt=external/fang+/%s/Lib.antt"], "--spec": ["Lib.antt=external/fang+/specs/Lib.antt"]}
+# The commit's own files: sources, and the specifications and proofs in every place where the pinned rules look for them.
+COMMIT = {name: name for name in ("src/lib.rt", "src/app.rt", "specs/Lib.antt", "specs/Http2/Frames.antt", "lemmas/Bytes.antt", "proofs/Lib.antt", "proofs/Http2/Frames.antt",
+                                  "proofs/Impls.antt", "proofs/Impls/A.antt")}
+CONTRACTS, THEOREM, TESTS, TYPING = (FANG, "RattleContracts"), (FANG, "RattleTheorem"), (FANG + ".tests", "RattleTheorem"), (FANG, "RattleTyping")
+SERVED, VERDICT, PUBLISH = (SERVER, "RattleTheorem"), (SERVER, "RattleVerdict"), (SERVER, "RattlePublish")
 
 
 def digest(text):
-    return dict(hash=hashlib.sha256(text.encode()).hexdigest(), sizeBytes=str(len(text)), hashFunctionName="SHA-256")
+    return dict(hash=hashlib.sha256(text.encode()).hexdigest(), sizeBytes=str(len(text.encode())), hashFunctionName="SHA-256")
 
 
 def file(path, text):
     return dict(path=path, digest=digest(text), isTool=False, symlinkTargetPath="")
 
 
-def folder_of(owner):
-    return f"{BIN}/external/fang+" if owner.startswith("@@") else f"{BIN}/stream"
+def full(path):
+    """The path of a record's file in the log and in the graph."""
+    return f"{BIN}/{path.removeprefix('bin/')}" if path.startswith("bin/") else path
 
 
-def command_line(key, folder):
-    """The arguments of an action in the shape of the real ones."""
-    kind = key[1].removeprefix("Rattle").lower()
-    opened = {flag: [value.replace("%s", "specs" if kind == "contracts" else "proofs") for value in LISTED.get(flag, ())] for flag in build.open_of(key)}
-    if "--logic" in opened:
-        opened["--logic"] = [f"L{number}=external/rattle+/logic/l{number}/src" for number in range(build.open_of(key)["--logic"][1])]
-    found = [f"{BIN}/{build.COMPILER}", kind]
-    for flag, values in (build.command_of(key, BIN, folder) | opened).items():
-        for value in values:
-            found += [value] if flag == "files" else [flag] if flag in build.ALONE else [flag, value]
-    return found
+class Build:
+    """One build: the entries of its log, its action graph and the commit, and ways to plant the same change in all of them."""
+
+    def __init__(self, arm, server="server", library="same", commit=None):
+        self.commit = dict(COMMIT if commit is None else commit)
+        self.ids, self.owners, self.entries = {}, {}, []
+        self.graph = dict(targets=[], actions=[], pathFragments=[], artifacts=[], depSetOfFiles=[])
+        own = {SOURCES + name: text for name, text in self.commit.items()} | {FIXTURE: Path(build.__file__).with_name("stream_server.rt").read_text()}
+
+        def content(path):
+            name = path.rpartition("/")[2]
+            return (own[path] if path in own else server if name in ("stream_server", "stream_server.verdict") else "" if name == "stream_server.tests.theorem"
+                    else f"{name} {library}" if path.startswith(tuple(build.FOLDERS.values())) else "library")
+        self.logic = [folder + "/" + name for _, folder in LOGIC for name in ("A.antt", "B/C.antt")]
+        for number, (key, outputs) in enumerate(ACTIONS.items()):
+            folder, count = build.folder_of(key[0]), build.logic_of(key)
+            reads = sorted(build.reads_of(key, own))
+            if key == PUBLISH:
+                arguments = ["/bin/bash", "-c", build.PUBLISH, "", f"{BIN}/stream/stream_server.verdict", f"{BIN}/stream/stream_server"]
+            else:
+                arguments = [full(COMPILER), key[1].removeprefix("Rattle").lower(), "--threads", "4"]
+                arguments += [word for name, root in LOGIC[:count] for word in ("--logic", f"{name}={root}")]
+                for flag, values in build.command_of(key, own).items():
+                    for value in map(full, values):
+                        arguments += [value] if flag == "files" else [flag] if flag in build.ALONE else [flag, value]
+            inputs = [found for path in reads for found in ([file(f"{full(path)}/{name}", "library") for name in ("A.oantt", "records/built-in")] if path in TREES
+                                                            else [file(full(path), content(path))])] + [file(path, "logic") for path in self.logic[:2 * count]]
+            made = [folder + name for name in outputs]
+            self.entries.append(dict(
+                commandArgs=arguments, environmentVariables=[] if key == PUBLISH else copy.deepcopy(build.ENVIRONMENT), inputs=inputs,
+                listedOutputs=sorted(map(full, made)), cacheable=True, mnemonic=key[1], runner="processwrapper-sandbox", cacheHit=False, status="", exitCode=0, targetLabel=key[0],
+                actualOutputs=[file(full(path) + ("/part" if path.endswith(".cache") else ""), content(path)) for path in made],
+                metrics=dict(startTime=f"2026-12-25T0{ARMS.index(arm)}:00:{number:02}.5Z")))
+            self.act(*key, made, [*reads, *self.logic[:2 * count]], list(arguments))
+        # What stands in the graph and does not run, and what makes the files of the library.
+        for owner, mnemonic, outputs in build.inventory():
+            if ACTIONS.get((owner, mnemonic), ("",))[0] not in outputs:
+                self.act(owner, mnemonic, [build.folder_of(owner) + name for name in outputs])
+        makers = {}
+        for path, maker in build.MAKERS.items():
+            if path.startswith(LIBRARIES) and path in self.ids:
+                makers.setdefault(maker, []).append(path)
+        for maker, paths in makers.items():
+            self.act(*maker.split(" "), paths)
+        self.entries.append(dict(targetLabel="@@rattle+//library/std:std", mnemonic="RattleTheorem", cacheHit=True, runner="disk cache hit"))
+
+    def artifact(self, path):
+        """The id of a file's artifact. Its path is made of parts, as in a real graph."""
+        if path not in self.ids:
+            folder, _, name = full(path).rpartition("/")
+            number = self.ids[path] = len(self.ids) + 1
+            self.graph["pathFragments"] += [dict(id=2 * number, label=folder), dict(id=2 * number + 1, label=name, parentId=2 * number)]
+            self.graph["artifacts"].append(dict(id=number, pathFragmentId=2 * number + 1) | (dict(isTreeArtifact=True) if path in TREES or path.endswith(".cache") else {}))
+        return self.ids[path]
+
+    def act(self, owner, mnemonic, outputs, inputs=(), arguments=()):
+        """Add an action to the graph. A part of what it reads comes from another set, as in a real graph."""
+        target, number = self.owners.setdefault(owner, len(self.owners) + 1), len(self.graph["depSetOfFiles"]) + 1
+        read = [self.artifact(path) for path in inputs]
+        self.graph["targets"] = [dict(id=value, label=name) for name, value in self.owners.items()]
+        self.graph["depSetOfFiles"] += [dict(id=number, directArtifactIds=read[::2], transitiveDepSetIds=[number + 1]), dict(id=number + 1, directArtifactIds=read[1::2])]
+        self.graph["actions"].append(dict(targetId=target, mnemonic=mnemonic, arguments=list(arguments), inputDepSetIds=[number], outputIds=[self.artifact(path) for path in outputs]))
+
+    def entry(self, key):
+        return next(item for item in self.entries if (item["targetLabel"], item["mnemonic"]) == key)
+
+    def action(self, key):
+        return self.graph["actions"][list(ACTIONS).index(key)]
+
+    def edit(self, key, change):
+        """The same change of a command in the log and in the graph, as another rule would make it."""
+        for arguments in (self.entry(key)["commandArgs"], self.action(key)["arguments"]):
+            change(arguments)
+
+    def attach(self, key, path, text="more"):
+        self.entry(key)["inputs"].append(file(full(path), text))
+        self.graph["depSetOfFiles"][self.action(key)["inputDepSetIds"][0] - 1]["directArtifactIds"].append(self.artifact(path))
+
+    def detach(self, key, path):
+        """An action no longer reads a file, neither in the log nor in the graph."""
+        found = self.entry(key)
+        assert any(item["path"].startswith(full(path)) for item in found["inputs"])
+        found["inputs"] = [item for item in found["inputs"] if item["path"] != full(path) and not item["path"].startswith(full(path) + "/")]
+        first = self.action(key)["inputDepSetIds"][0] - 1
+        for files in self.graph["depSetOfFiles"][first:first + 2]:
+            files["directArtifactIds"] = [number for number in files["directArtifactIds"] if number != self.ids[path]]
+
+    def made(self, path, text):
+        """Every action that makes a file makes another one."""
+        for entry in self.entries:
+            for item in entry.get("actualOutputs", ()):
+                if item["path"] == full(path):
+                    item["digest"] = digest(text)
+
+    def log(self):
+        return "\n".join(map(json.dumps, self.entries)) + "\n"
+
+    def check_out(self, folder):
+        for name, text in self.commit.items():
+            path = Path(folder) / "fang" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        return Path(folder) / "fang"
 
 
-def build_of_arm(arm, server="server", library="same"):
-    """The entries of the log and the graph of one build."""
-    entries, graph = [], dict(targets=[], actions=[], pathFragments=[])
-
-    def content(name):
-        return server if name in ("stream_server", "stream_server.verdict") else "" if name == "stream_server.tests.theorem" else f"{name} {library}"
-    made = {name: f"{folder_of(owner)}/{name}" for (owner, _), outputs in ACTIONS.items() for name in outputs}
-    for number, (key, outputs) in enumerate(ACTIONS.items()):
-        (owner, mnemonic), folder = key, folder_of(key[0])
-        inputs = [file(made[name], content(name)) for name in sorted(build.READS.get(key, ()))]
-        if mnemonic == "RattlePublish":
-            arguments = ["/bin/bash", "-c", build.PUBLISH, "", f"{folder}/stream_server.verdict", f"{folder}/stream_server"]
-        else:
-            arguments = command_line(key, folder)
-            # The checked logic is a directory, and the log names the files in it.
-            inputs += [file(path + "/A.oantt" * path.endswith("logic"), "library") for path in arguments[2:] if path.startswith(BIN) and path not in made.values()]
-            inputs += [file(arguments[0], "compiler"), file("external/fang+/src/lib.rt", library), file("stream/stream_server.rt", "fixture")]
-        entries.append(dict(
-            commandArgs=arguments, environmentVariables=[] if mnemonic == "RattlePublish" else copy.deepcopy(build.ENVIRONMENT), inputs=inputs,
-            listedOutputs=sorted(f"{folder}/{name}" for name in outputs), cacheable=True,
-            mnemonic=mnemonic, runner="processwrapper-sandbox", cacheHit=False, status="", exitCode=0, targetLabel=owner,
-            actualOutputs=[file(f"{folder}/{name}" + ("/part" if name.endswith(".cache") else ""), content(name)) for name in outputs],
-            metrics=dict(startTime=f"2026-12-25T0{ARMS.index(arm)}:00:{number:02}.5Z")))
-        graph["targets"].append(dict(id=number, label=owner))
-        graph["actions"].append(dict(targetId=number, mnemonic=mnemonic, arguments=list(arguments)))
-    entries.append(dict(targetLabel="@@rattle+//library/std:std", mnemonic="RattleTheorem", cacheHit=True, runner="disk cache hit"))
-    return entries, graph
-
-
-def text_of(entries):
-    return "\n".join(json.dumps(entry, indent=2) for entry in entries) + "\n"
-
-
-def record(arm, server="server", library="same", change=lambda entries, graph: None, revision=None, installed=None):
-    entries, graph = build_of_arm(arm, server, library)
-    change(entries, graph)
+def record(arm, server="server", library="same", change=lambda made: None, revision=None, installed=None, commit=None):
+    # Making a build takes longer than copying one.
+    key = arm, server, library, json.dumps(commit)
+    made = pickle.loads(BUILDS.setdefault(key, None) or BUILDS.__setitem__(key, pickle.dumps(Build(arm, server, library, commit))) or BUILDS[key])
+    change(made)
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / arm
         path.write_text(server if installed is None else installed)
-        return build.evidence(text_of(entries), graph, path, arm, revision or ("1" if arm.startswith("base") else "2") * 40, "4" * 40, RATTLE, RUN)
+        return build.evidence(made.log(), made.graph, made.check_out(folder), path, arm, revision or ("1" if arm.startswith("base") else "2") * 40, "4" * 40, RATTLE, RUN)
 
 
 def metadata(records):
     return dict(run=dict(RUN), revisions=dict(base="1" * 40, head="2" * 40), rattle_commit=RATTLE, binaries={arm: records[arm]["server"] for arm in ARMS})
 
 
-def entry(entries, owner, mnemonic):
-    return next(item for item in entries if (item["targetLabel"], item["mnemonic"]) == (owner, mnemonic))
+def add(*more):
+    return lambda arguments: arguments.extend(more)
+
+
+def drop(flag, values=1):
+    def edit(arguments):
+        while flag in arguments:
+            del arguments[arguments.index(flag):arguments.index(flag) + 1 + values]
+    return edit
+
+
+def value(flag, new, at=0):
+    return lambda arguments: arguments.__setitem__([place for place, word in enumerate(arguments) if word == flag][at] + 1, new)
+
+
+def word(place, new):
+    return lambda arguments: arguments.__setitem__(place, new)
+
+
+def swap(flag, first, second):
+    def edit(arguments):
+        places = [place + 1 for place, found in enumerate(arguments) if found == flag]
+        arguments[places[first]], arguments[places[second]] = arguments[places[second]], arguments[places[first]]
+    return edit
 
 
 class Evidence(unittest.TestCase):
-    def test_a_good_build_leaves_a_record_without_paths(self):
+    def refuse(self, reason, change, **more):
+        with self.subTest(reason=reason), self.assertRaisesRegex((ValueError, KeyError), reason):
+            record("base-1", change=change, **more)
+
+    def test_a_good_build_leaves_a_record_without_paths_of_the_machine(self):
         found = record("base-1")
         self.assertEqual(found["server"], dict(bytes=6, sha256=hashlib.sha256(b"server").hexdigest()))
-        self.assertEqual((len(found["actions"]), found["library_actions_from_a_cache"], found["sources"]["count"]), (11, 1, 2))
-        self.assertEqual(found["actions"][9]["flags"], {"--bodies": 9, "--checked-logic": 1, "--crate-name": 1, "--logic": 42, "--logic-hashes": 1, "--no-fallback": 1,
-                                                          "--output": 1, "--threads": 1, "-O3": 1, "files": 9})
+        self.assertEqual((len(found["actions"]), found["library_actions_from_a_cache"], len(found["logic"])), (11, 1, 42))
+        self.assertEqual([row["logic"] for row in found["actions"]], [0, 0, 41, 41, 41, 41, 0, 41, 41, 42, 0])
         self.assertEqual((found["started"], found["last_started"]), ("2026-12-25T00:00:00.5Z", "2026-12-25T00:00:10.5Z"))
-        self.assertNotIn(BIN, json.dumps(found))
+        self.assertNotIn("bazel-out", json.dumps(found))
         build.check_record(json.loads(json.dumps(found)), "base-1")
 
-    def test_every_action_must_have_run_in_this_build(self):
-        for owner, mnemonic in ACTIONS:
-            def field(name, value):
-                return lambda entries, graph: entry(entries, owner, mnemonic).update({name: value})
+    def test_the_pinned_tables_are_those_of_a_real_build(self):
+        """The rest of these tests builds its log from the same tables. These numbers and words come from a build with the pinned compiler."""
+        self.assertEqual((len(LOGIC), len(dict(LOGIC)), len(set(dict(LOGIC).values()))), (42, 42, 42))
+        self.assertEqual(hashlib.sha256("".join(f"{name}={folder}\n" for name, folder in LOGIC).encode()).hexdigest(), "19b1f4e9bc993a0cc46ab6472d2208e7bbf829dc1b4767c475c423f3b8aba456")
+        commit = [SOURCES + name for name in ("src/lib.rt", "specs/Lib.antt", "proofs/Lib.antt")]
+        self.assertEqual([len(build.reads_of(key, commit)) for key in ACTIONS], [6, 6, 21, 24, 22, 18, 8, 23, 23, 21, 1])
+        self.assertEqual(len(build.inventory()), 45)
+        self.assertEqual(build.command_of(TESTS, commit), {
+            "--crate-name": ["fang"], "--output": ["bin/external/fang+/fang.tests.theorem"], "--tests": [""], "--untracked": ["external/fang+/src/lib.rt"],
+            "--logic-hashes": ["bin/external/rattle+/bazel/logic.hashes"], "--checked-logic": ["bin/external/rattle+/bazel/checked_logic"],
+            "--interface": [f"bin/external/rattle+/library/{name}/{name}.rti" for name in ("core", "std")],
+            "--contracts": [f"bin/external/rattle+/library/{name}/{name}.contracts" for name in ("core", "os", "access", "global", "alloc", "heap", "std")],
+            "--antt": ["Lib.antt=external/fang+/proofs/Lib.antt"], "--spec": ["Lib.antt=external/fang+/specs/Lib.antt"]})
 
-            def gone(entries, graph):
-                entries.remove(entry(entries, owner, mnemonic))
+    def test_every_action_must_have_run_in_this_build(self):
+        for key in ACTIONS:
+            def field(name, value):
+                return lambda made: made.entry(key).update({name: value})
 
             def without(name):
-                return lambda entries, graph: entry(entries, owner, mnemonic).pop(name)
-
-            def both(entries, graph):
-                """The same other command in the log and in the graph."""
-                entry(entries, owner, mnemonic)["commandArgs"].append("--trial")
-                next(action for action, target in zip(graph["actions"], graph["targets"])
-                     if (target["label"], action["mnemonic"]) == (owner, mnemonic))["arguments"].append("--trial")
+                return lambda made: made.entry(key).pop(name)
             for change, reason in (
                     (field("cacheHit", True), "came from a cache"), (field("cacheHit", None), "came from a cache"), (field("runner", "disk cache hit"), "came from a cache"),
                     (field("runner", "remote"), "came from a cache"), (field("runner", ""), "came from a cache"), (without("cacheHit"), "cacheHit"),
                     (field("exitCode", 1), "did not end well"), (field("exitCode", False), "did not end well"), (without("exitCode"), "exitCode"),
-                    (field("status", "TIMEOUT"), "did not end well"), (gone, "does not hold every action"),
-                    (lambda entries, graph: entries.append(copy.deepcopy(entry(entries, owner, mnemonic))), "twice"),
-                    (field("listedOutputs", ["other"]), "makes other files"), (field("targetLabel", owner + "x"), "does not know"),
-                    (lambda entries, graph: entry(entries, owner, mnemonic)["commandArgs"].append("x"), "not the graph's"),
-                    (lambda entries, graph: graph["actions"].clear(), "not the graph's"), (both, "must not have|not published by a copy"),
-                    (lambda entries, graph: entry(entries, owner, mnemonic)["actualOutputs"].clear(), "fang|stream_server"),
-                    (lambda entries, graph: [found.pop("digest") for found in entry(entries, owner, mnemonic)["actualOutputs"]], "no longer|not the one|malformed|read another|no SHA|made")):
-                if mnemonic not in ("RattleVerdict", "RattlePublish") and "no longer" in reason:
-                    continue  # An empty file is possible there, and what reads it must then have read an empty one.
-                with self.subTest(owner=owner, mnemonic=mnemonic, reason=reason), self.assertRaisesRegex((ValueError, KeyError), reason):
-                    record("base-1", change=change)
+                    (field("status", "TIMEOUT"), "did not end well"), (lambda made: made.entries.remove(made.entry(key)), "does not hold every action"),
+                    (lambda made: made.entries.append(copy.deepcopy(made.entry(key))), "twice"), (field("listedOutputs", ["other"]), "makes other files"),
+                    (field("targetLabel", key[0] + "x"), "does not know"), (field("mnemonic", "RattleMir"), "does not know"),
+                    (lambda made: made.entry(key)["commandArgs"].append("x"), "not the graph's"), (lambda made: made.action(key)["arguments"].append("x"), "not the graph's"),
+                    (lambda made: made.edit(key, add("--trial")), "must not have|not published by a copy"),
+                    (field("environmentVariables", [dict(name="RATTLE_FALLBACK", value="1")]), "another environment"), (field("actualOutputs", []), "fang|stream_server"),
+                    (lambda made: made.entry(key)["inputs"].append(made.entry(key)["inputs"][0]), "read a file twice"),
+                    # The log and the graph must name the same files.
+                    (lambda made: made.entry(key)["inputs"].pop(0), "exactly the files of the graph|read another checked_logic"),
+                    (lambda made: made.entry(key)["inputs"].append(file("stream/other.rt", "x")), "exactly the files of the graph"),
+                    (lambda made: made.graph["depSetOfFiles"][made.action(key)["inputDepSetIds"][0] - 1]["directArtifactIds"].pop(), "exactly the files of the graph")):
+                with self.subTest(key=key):
+                    self.refuse(reason, change)
+
+    def test_the_graph_has_exactly_the_actions_of_the_rules(self):
+        """Another action of the same owner and kind is refused, whatever its command or its output is."""
+        for key, outputs in ACTIONS.items():
+            def twin(made):
+                made.act(*key, [build.folder_of(key[0]) + "other" + name for name in outputs], arguments=["other"])
+
+            def again(made):
+                made.graph["actions"].append(copy.deepcopy(made.action(key)))
+
+            def renamed(made):
+                made.graph["pathFragments"][2 * made.ids[build.folder_of(key[0]) + outputs[0]] - 1]["label"] = "other"
+            for change, reason in ((twin, "other actions of Fang or of the server: more"), (again, "two actions of the graph make"), (renamed, "other actions of Fang or of the server"),
+                                   (lambda made: made.graph["actions"].remove(made.action(key)), "other actions of Fang or of the server: more .*missing")):
+                with self.subTest(key=key):
+                    self.refuse(reason, change)
+        for owner, mnemonic, outputs in build.inventory():
+            def gone(made):
+                made.graph["actions"] = [action for action in made.graph["actions"] if action["outputIds"][0] != made.ids[build.folder_of(owner) + outputs[0]]]
+            if outputs[0] not in sum(ACTIONS.values(), ()):
+                self.refuse("other actions of Fang or of the server", gone)
+        self.refuse("other actions of Fang or of the server", lambda made: made.act(FANG + "2", "RattleTheorem", ["bin/external/fang+/fang2.theorem"]))
+        self.refuse("other actions of Fang or of the server", lambda made: made.act(FANG, "Genrule", ["bin/external/fang+/more"]))
+
+    def test_the_graph_names_each_artifact_once(self):
+        def twice(name):
+            return lambda made: made.graph[name].append(dict(made.graph[name][0]))
+
+        def namesake(made):
+            """Another artifact with the path of a proof."""
+            path = SOURCES + "proofs/Lib.antt"
+            made.graph["artifacts"].append(dict(id=9999, pathFragmentId=2 * made.ids[path] + 1))
+        for change, reason in (
+                (twice("targets"), "two targets"), (twice("pathFragments"), "two path fragments"), (twice("artifacts"), "two artifacts"), (twice("depSetOfFiles"), "two sets of files"),
+                (namesake, "two artifacts of the graph have one path"), (lambda made: made.graph["pathFragments"][0].update(parentId=made.graph["pathFragments"][0]["id"]), "has no end"),
+                (lambda made: made.graph["pathFragments"].append(dict(id=99999, label="x.verdict.axioms")), "list of axioms"),
+                (lambda made: made.graph["pathFragments"].append(dict(id=99999, label="stream_server.verdict.axioms")), "list of axioms"),
+                (lambda made: made.graph["actions"][0]["arguments"].append("@x.params"), "from a file")):
+            self.refuse(reason, change)
 
     def test_no_command_may_differ_from_the_pinned_one(self):
-        """The same change in the log and in the graph, as another rule would make it."""
         def change(key, edit):
-            def both(entries, graph):
-                for arguments in (entry(entries, *key)["commandArgs"], graph["actions"][list(ACTIONS).index(key)]["arguments"]):
-                    edit(arguments)
-            return both
-
-        def add(*more):
-            return lambda arguments: arguments.extend(more)
-
-        def drop(flag, values=1):
-            def edit(arguments):
-                while flag in arguments:
-                    del arguments[arguments.index(flag):arguments.index(flag) + 1 + values]
-            return edit
-
-        def value(flag, new, at=0):
-            return lambda arguments: arguments.__setitem__([place for place, word in enumerate(arguments) if word == flag][at] + 1, new)
-        verdict, theorem, tests, typing, contracts = ((SERVER, "RattleVerdict"), (SERVER, "RattleTheorem"), (SERVER + ".tests", "RattleTheorem"),
-                                                      (FANG, "RattleTyping"), (FANG, "RattleContracts"))
+            return lambda made: made.edit(key, edit)
         for key, edit, reason in (
-                *((verdict, add(*more), "must not have") for more in (("--fallback",), ("--axiom", "x"), ("--axiom=x",), ("--no-fallback=x",), ("--only", "x"), ("-O0",), ("-O3=x",),
+                *((VERDICT, add(*more), "must not have") for more in (("--fallback",), ("--axiom", "x"), ("--axiom=x",), ("--no-fallback=x",), ("--only", "x"), ("-O0",), ("-O3=x",),
                                                                       ("--unproved-module", "x"), ("--trial",), ("--tests",))),
-                (theorem, add("--tests"), "must not have"), (tests, drop("--tests", 0), "--tests 0 times"), (typing, drop("--contracts"), "--contracts 0 times"),
-                (verdict, add("-O3"), "-O3 2 times"), (verdict, add("--no-fallback"), "--no-fallback 2 times"), (verdict, add("--output", "x"), "--output 2 times"),
-                (verdict, drop("-O3", 0), "-O3 0 times"), (verdict, drop("--no-fallback", 0), "--no-fallback 0 times"), (verdict, drop("--bodies"), "--bodies 0 times"),
-                (verdict, drop("--checked-logic"), "--checked-logic 0 times"), (verdict, drop("--logic"), "--logic 0 times"), (verdict, add("x"), "files 10 times"),
-                (theorem, add("x"), "must not have"), (theorem, add("--logic", "L=external/rattle+/x"), "--logic 42 times"), (contracts, drop("--antt"), "--antt 0 times"),
-                (verdict, value("--bodies", "evil.rtb", at=8), "other values of --bodies"), (theorem, value("--checked-logic", "evil"), "other values of --checked-logic"),
-                (typing, value("--contracts", "evil"), "other values of --contracts"), (contracts, value("--library-crates", "core"), "other values of --library-crates"),
-                (theorem, value("--output", f"{BIN}/stream/other.theorem"), "other values of --output"), (theorem, value("--crate-name", "x"), "other values of --crate-name"),
-                (verdict, value("--logic", "std=evil"), "strange or repeated value of --logic"), (verdict, value("--logic", "L1=external/rattle+/logic/l1/src"), "strange or repeated value of --logic"),
-                (verdict, value("--threads", "0"), "strange or repeated value of --threads"), (contracts, value("--antt", "Lib.antt=external/fang+/proofs/Lib.antt"), "value of --antt"),
-                ((FANG, "RattleTheorem"), value("--antt", "Lib.antt=external/fang+/proofs/Other.antt"), "value of --antt"),
-                (theorem, lambda arguments: arguments.__setitem__(1, "typing"), "not the compiler's theorem command"),
-                (theorem, lambda arguments: arguments.__setitem__(0, "evil/" + build.COMPILER), "not the compiler's theorem command"),
-                (theorem, lambda arguments: arguments.__setitem__(0, "/bin/rattle"), "not the compiler's theorem command"), (theorem, add("--threads"), "--threads 2 times")):
-            with self.subTest(key=key, reason=reason), self.assertRaisesRegex(ValueError, reason):
-                record("base-1", change=change(key, edit))
+                (SERVED, add("--tests"), "must not have"), (TESTS, drop("--tests", 0), "--tests 0 times"), (TYPING, drop("--contracts"), "--contracts 0 times"),
+                (VERDICT, add("-O3"), "-O3 2 times"), (VERDICT, add("--no-fallback"), "--no-fallback 2 times"), (VERDICT, add("--output", "x"), "--output 2 times"),
+                (VERDICT, drop("-O3", 0), "-O3 0 times"), (VERDICT, drop("--no-fallback", 0), "--no-fallback 0 times"), (VERDICT, drop("--bodies"), "--bodies 0 times"),
+                (VERDICT, drop("--checked-logic"), "--checked-logic 0 times"), (VERDICT, add("x"), "files 10 times"), (SERVED, add("x"), "must not have"),
+                (CONTRACTS, drop("--antt"), "--antt 0 times"), (VERDICT, value("--bodies", "evil.rtb", at=8), "other values of --bodies"),
+                (SERVED, value("--checked-logic", "evil"), "other values of --checked-logic"), (VERDICT, value("--checked-logic", full(TREES[0])), "other values of --checked-logic"),
+                (TYPING, value("--contracts", "evil"), "other values of --contracts"), (SERVED, swap("--contracts", 0, 1), "other values of --contracts"),
+                (CONTRACTS, value("--library-crates", "core"), "other values of --library-crates"),
+                (SERVED, value("--output", f"{BIN}/stream/other.theorem"), "other values of --output"), (SERVED, value("--crate-name", "x"), "other values of --crate-name"),
+                (VERDICT, value("--threads", "0"), "strange number of threads"), (VERDICT, add("--threads"), "--threads 2 times"), (VERDICT, drop("--threads"), "--threads 0 times"),
+                (SERVED, word(1, "typing"), "not that of the compiler"), (SERVED, word(0, "evil/rattle"), "not that of the compiler"), (SERVED, word(0, "/bin/rattle"), "not that of the compiler"),
+                (PUBLISH, word(0, "/evil/bash"), "copy of its verdict"), (PUBLISH, word(2, 'cp /other "$2"'), "copy of its verdict"), (PUBLISH, word(4, f"{BIN}/stream/other"), "copy of its verdict")):
+            with self.subTest(key=key):
+                self.refuse(reason, change(key, edit))
+
+    def test_the_logic_is_exactly_that_of_the_pinned_compiler(self):
+        reason = "does not have the logic of the pinned compiler"
+        for key in (key for key in ACTIONS if build.logic_of(key)):
+            first, last = LOGIC[0], LOGIC[build.logic_of(key) - 1]
+            for edit in (
+                    add("--logic", f"More={LOGIC[1][1]}"), add("--logic", "=".join(first)), drop("--logic"), swap("--logic", 0, 1), value("--logic", f"{first[0]}={LOGIC[1][1]}"),
+                    value("--logic", f"{first[0]}=external/rattle+/logic/l0/src"), value("--logic", f"other={first[1]}"), value("--logic", first[1]), add("--logic"),
+                    lambda arguments: arguments.__delitem__(slice(arguments.index("=".join(last)) - 1, arguments.index("=".join(last)) + 1))):
+                with self.subTest(key=key):
+                    self.refuse(reason, lambda made: made.edit(key, edit))
+            # The verdict has one entry more than the steps before it.
+            if key != VERDICT:
+                self.refuse(reason, lambda made: made.edit(key, add("--logic", "=".join(LOGIC[-1]))))
+            for path, wanted in ((first[1] + "/A.antt", None), (first[1] + "/B/C.antt", None)):
+                self.refuse("read other sources of std", lambda made: made.detach(key, path))
+
+            def empty(made):
+                for name in ("A.antt", "B/C.antt"):
+                    made.detach(key, f"{last[1]}/{name}")
+            self.refuse(f"read other sources of {last[0]}", empty)
+            self.refuse("read other sources of std", lambda made: made.attach(key, first[1] + "/D.antt"))
+            self.refuse("read other sources of std", lambda made: next(item for item in made.entry(key)["inputs"] if item["path"] == first[1] + "/A.antt").update(digest=digest("evil")))
+            # A file outside the folders of the logic, one that is no source of the logic, and one that an action makes.
+            for path in ("external/rattle+/logic/more/src/A.antt", first[1] + "/A.txt", "external/evil/A.antt"):
+                self.refuse("may read or make", lambda made: made.attach(key, path))
+
+            def planted(made):
+                made.act("@@evil//:evil", "Genrule", [first[1] + "/A.antt"])
+            self.refuse("may read or make|read other sources", planted)
+        self.refuse("logic of the pinned compiler", lambda made: made.edit((SERVER, "RattleBodies"), add("--logic", "=".join(first))))
 
     def test_a_commit_may_add_specifications_and_proofs_where_the_rules_find_them(self):
-        """The names are those that the pinned rules give the files."""
-        def adding(key, flag, value):
-            def change(entries, graph):
-                for arguments in (entry(entries, *key)["commandArgs"], graph["actions"][list(ACTIONS).index(key)]["arguments"]):
-                    arguments.extend([flag, value])
-            return change
-        contracts, theorem, tests = (FANG, "RattleContracts"), (FANG, "RattleTheorem"), (FANG + ".tests", "RattleTheorem")
-        place = "external/fang+"
-        specs = (f"Extra.antt={place}/specs/Extra.antt", f"Http2/Frames.antt={place}/specs/Http2/Frames.antt", f"Lemmas/Bytes.antt={place}/lemmas/Bytes.antt",
-                 f"../proofs/Impls.antt={place}/proofs/Impls.antt", f"../proofs/Impls/A.antt={place}/proofs/Impls/A.antt")
-        proofs = (f"Extra.antt={place}/proofs/Extra.antt", f"Http2/Frames.antt={place}/proofs/Http2/Frames.antt")
-        for key, flag, good, bad in ((contracts, "--antt", specs, proofs), (tests, "--spec", specs, proofs), (theorem, "--antt", proofs, specs), (tests, "--antt", proofs, specs)):
-            for value in good:
-                record("base-1", change=adding(key, flag, value))
-            for value in (*bad, f"Extra.antt={place}/specs/Other.antt", f"A.antt=external/evil/specs/A.antt", f"../x.antt={place}/specs/../x.antt", "x"):
-                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, f"strange or repeated value of {flag}"):
-                    record("base-1", change=adding(key, flag, value))
+        """Every action that reads them must then name them, by the names that the pinned rules give them."""
+        for name in ("specs/Extra.antt", "specs/Http2/More.antt", "lemmas/More.antt", "proofs/Extra.antt", "proofs/Http2/More.antt", "proofs/Impls/B.antt", "src/more.rt", "src/data.txt"):
+            with self.subTest(name=name):
+                found = record("base-1", commit=COMMIT | {name: "more"})
+                self.assertEqual(found["files"][SOURCES + name] | dict(id=0), dict(id=0, maker=None, files=1, bytes=4, sha256=digest("more")["hash"]))
+        record("base-1", commit={"src/lib.rt": "", "specs/Lib.antt": "", "proofs/Lib.antt": ""})
+        self.assertEqual(build.antt_of(map(SOURCES.__add__, COMMIT), "specs"), {
+            SOURCES + "specs/Lib.antt": "Lib.antt", SOURCES + "specs/Http2/Frames.antt": "Http2/Frames.antt", SOURCES + "lemmas/Bytes.antt": "Lemmas/Bytes.antt",
+            SOURCES + "proofs/Impls.antt": "../proofs/Impls.antt", SOURCES + "proofs/Impls/A.antt": "../proofs/Impls/A.antt"})
+        self.assertEqual(build.antt_of(map(SOURCES.__add__, COMMIT), "proofs"), {SOURCES + name: name[7:] for name in COMMIT if name.startswith("proofs/")})
 
-    def test_what_a_step_read_and_its_environment_are_exact(self):
-        def inputs(key, keep):
-            def change(entries, graph):
-                found = entry(entries, *key)
-                found["inputs"] = [item for item in found["inputs"] if keep(item["path"])]
-            return change
-        for key, names in build.READS.items():
-            for name in names:
-                with self.subTest(key=key, name=name), self.assertRaisesRegex(ValueError, "among its inputs|of what this build made"):
-                    record("base-1", change=inputs(key, lambda path: not path.endswith("/" + name)))
+    def test_each_specification_and_proof_is_bound_to_its_role_source_and_commit(self):
+        for key, roles in build.ROLES.items():
+            for flag, role in roles.items():
+                for path, name in build.antt_of(map(SOURCES.__add__, COMMIT), role).items():
+                    named, other = f"{name}={path}", f"{SOURCES}{role}/Other.antt"
+
+                    def quietly(made):
+                        """The step neither names nor reads it, as if the rule had overlooked it."""
+                        made.edit(key, lambda arguments: arguments.__delitem__(slice(arguments.index(named) - 1, arguments.index(named) + 1)))
+                        made.detach(key, path)
+
+                    def renamed(made):
+                        made.edit(key, lambda arguments: arguments.__setitem__(arguments.index(named), f"{name}={other}"))
+                        made.detach(key, path)
+                        made.attach(key, other)
+
+                    def changed(made):
+                        next(item for item in made.entry(key)["inputs"] if item["path"] == path).update(digest=digest("evil"))
+
+                    def foreign(made):
+                        made.act("@@evil//:evil", "Genrule", [path])
+                    for change, reason in (
+                            (quietly, f"{flag} . times and not"), (renamed, "times and not"), (foreign, "from @@evil//:evil Genrule"),
+                            # Two roles, or two actions, must read one file.
+                            (changed, "read another .* than another action|not those of the commit"),
+                            (lambda made: made.edit(key, lambda arguments: arguments.__setitem__(arguments.index(named), f"X{named}")), f"other values of {flag}"),
+                            (lambda made: made.edit(key, lambda arguments: arguments.__setitem__(arguments.index(named), named.replace(SOURCES, "external/evil/"))), f"other values of {flag}"),
+                            (lambda made: made.edit(key, add(flag, named)), f"{flag} . times and not"), (lambda made: made.detach(key, path), "with other inputs"),
+                            (lambda made: made.commit.update({path.removeprefix(SOURCES): "other"}), "not those of the commit"),
+                            (lambda made: made.commit.pop(path.removeprefix(SOURCES)), "not those of the commit")):
+                        with self.subTest(key=key, flag=flag, path=path):
+                            self.refuse(reason, change)
+        # A file of the commit that no step reads at all, and one that a step reads and the commit does not have.
+        for name in ("specs/New.antt", "lemmas/New.antt", "proofs/New.antt", "src/new.rt"):
+            self.refuse(f"not those of the commit: .*{name}", lambda made: made.commit.update({name: "new"}))
+        self.refuse("with other inputs", lambda made: made.attach((FANG, "RattleBodies"), SOURCES + "src/new.rt"))
+
+        def everywhere(made):
+            for key in ((FANG, "RattleInterface"), (FANG, "RattleBodies"), CONTRACTS, THEOREM, TESTS):
+                made.attach(key, SOURCES + "src/new.rt")
+        self.refuse("not those of the commit: .*src/new.rt", everywhere)
+
+    def test_what_a_step_read_is_exact(self):
+        """By path, artifact, maker and hash, for every file of every action."""
+        commit = [SOURCES + name for name in COMMIT]
         for key in ACTIONS:
-            def more(entries, graph):
-                entry(entries, *key)["inputs"].append(file(f"{BIN}/external/fang+/fang.contracts.layouts", "fang.contracts.layouts same"))
+            for path in sorted(build.reads_of(key, commit)):
+                with self.subTest(key=key, path=path):
+                    self.refuse("with other inputs", lambda made: made.detach(key, path))
+            for path in sorted({f"{LIBRARIES}library/std/std.contracts.layouts", "bin/external/fang+/fang.rtg", "bin/stream/stream_server.rtg"}
+                               - build.reads_of(key, commit)):
+                text = f"{path.rpartition('/')[2]} same" if path.endswith("rtg") else "library"
+                with self.subTest(key=key, path=path):
+                    self.refuse("with other inputs", lambda made: made.attach(key, path, text))
+            for path in ("bin/external/fang+/more", "bin/external/rattle+/more", "external/fang+/more", "external/fang+/specs/more", "stream/more", "/etc/passwd"):
+                self.refuse("may read or make", lambda made: made.attach(key, path))
+        for path in sorted(path for path in build.MAKERS if path.startswith(LIBRARIES)):
+            def moved(made):
+                """The same file, from another action."""
+                action = next(action for action in made.graph["actions"] if made.ids[path] in action["outputIds"])
+                action["outputIds"] = [number for number in action["outputIds"] if number != made.ids[path]]
+                made.act("@@evil//:evil", "Genrule", [path])
 
-            def variable(entries, graph):
-                entry(entries, *key)["environmentVariables"].append(dict(name="RATTLE_FALLBACK", value="1"))
-            for change, reason in ((more, "of what this build made"), (variable, "another environment")):
-                with self.subTest(key=key, reason=reason), self.assertRaisesRegex(ValueError, reason):
-                    record("base-1", change=change)
-        for name in ("core.theorem", "std.rtb", "checked_linux_logic/A.oantt", "linux_logic.hashes"):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "among its inputs"):
-                record("base-1", change=inputs((SERVER, "RattleVerdict"), lambda path: not path.endswith("/" + name)))
+            def nobody(made):
+                made.graph["actions"] = [action for action in made.graph["actions"] if made.ids[path] not in action["outputIds"]]
+            self.refuse(f"has {build.re.escape(path)} from @@evil//:evil Genrule", moved)
+            self.refuse("from None", nobody)
 
     def test_the_chain_ends_in_the_installed_file(self):
-        def output(owner, mnemonic, name, text):
-            def change(entries, graph):
-                found = next(item for item in entry(entries, owner, mnemonic)["actualOutputs"] if item["path"].endswith("/" + name))
-                found["digest"] = digest(text)
-            return change
+        def read_other(key, path):
+            return lambda made: next(item for item in made.entry(key)["inputs"] if item["path"] == full(path)).update(digest=digest("other"))
         for change, installed, reason in (
-                (lambda *_: None, "other", "not the one that its verdict proved"), (output(SERVER, "RattlePublish", "stream_server", "other"), "server", "not the one"),
-                (output(SERVER, "RattlePublish", "stream_server", "other"), "other", "not the one"),
-                (output(SERVER, "RattleVerdict", "stream_server.verdict", "other"), None, "read another stream_server.verdict"),
-                (output(FANG, "RattleTyping", "fang.typing", "other"), None, "read another fang.typing"),
-                (lambda entries, graph: next(item for item in entry(entries, FANG, "RattleTheorem")["inputs"] if item["path"].endswith(build.COMPILER)).update(digest=digest("other")),
-                 None, "one compiler"),
-                (lambda entries, graph: entry(entries, FANG, "RattleTheorem")["inputs"].__delitem__(-3), None, r"among its inputs what its command names: \['rattle'\]"),
-                (lambda entries, graph: graph["pathFragments"].append(dict(id=1, label="x.verdict.axioms")), None, "list of axioms"),
-                (lambda entries, graph: graph["actions"][0]["arguments"].append("@x.params"), None, "from a file")):
-            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
-                record("base-1", change=change, installed=installed)
-
-        for place, word in ((0, "/evil/bash"), (2, 'cp /other "$2"'), (4, f"{BIN}/stream/other")):
-            def another(entries, graph):
-                for arguments in (entry(entries, SERVER, "RattlePublish")["commandArgs"], graph["actions"][10]["arguments"]):
-                    arguments[place] = word
-            with self.subTest(word=word), self.assertRaisesRegex(ValueError, "copy of its verdict"):
-                record("base-1", change=another)
+                (lambda made: None, "other", "not the one that its verdict proved"), (lambda made: made.made("bin/stream/stream_server", "other"), "server", "not the one"),
+                (lambda made: made.made("bin/stream/stream_server", "other"), "other", "not the one"),
+                (lambda made: made.made("bin/stream/stream_server.verdict", "other"), None, "read another stream_server.verdict"),
+                (lambda made: made.made("bin/external/fang+/fang.typing", "other"), None, "read another fang.typing"),
+                (read_other(THEOREM, COMPILER), None, "read another rattle"), (read_other(VERDICT, LIBRARIES + "bazel/linux_logic.hashes"), None, None),
+                (read_other(TYPING, LIBRARIES + "bazel/logic.hashes"), None, "read another logic.hashes"), (read_other(SERVED, FIXTURE), None, "read another stream_server.rt"),
+                (lambda made: made.entry(TYPING)["inputs"][1].update(digest=digest("other")), None, "read another")):
+            if reason:
+                self.refuse(reason, change, installed=installed)
+            else:
+                record("base-1", change=change)  # Only the verdict reads it. The four builds are compared with each other.
+        for name, text in (("server", "elsewhere"), ("theorem", "x")):
+            def outside(made):
+                made.graph["pathFragments"][2 * made.ids["bin/stream/stream_server"] - 2]["label"] = text
+            self.refuse("other actions|Bazel's folder", outside)
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "real").write_text("server")
             (Path(folder) / "link").symlink_to("real")
-            entries, graph = build_of_arm("base-1")
+            made = Build("base-1")
             for name in ("link", "missing", "."):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, "plain file"):
-                    build.evidence(text_of(entries), graph, Path(folder) / name, "base-1", "1" * 40, "4" * 40, RATTLE, RUN)
+                    build.evidence(made.log(), made.graph, made.check_out(folder), Path(folder) / name, "base-1", "1" * 40, "4" * 40, RATTLE, RUN)
 
     def test_a_file_counts_only_with_its_sha256(self):
         good = file("a/b", "text")
@@ -264,12 +447,10 @@ class Evidence(unittest.TestCase):
 
     def test_the_command_keeps_a_record_once_and_none_of_a_refused_build(self):
         with tempfile.TemporaryDirectory() as name:
-            folder = Path(name)
-            entries, graph = build_of_arm("head-1")
-            (folder / "log").write_text(text_of(entries))
-            (folder / "graph").write_text(json.dumps(graph))
-            (folder / "server").write_text("other")
-            command = ["--log", str(folder / "log"), "--graph", str(folder / "graph"), "--server", str(folder / "server"), "--arm", "head-1",
+            folder, made = Path(name), Build("head-1")
+            (folder / "log").write_text(made.log())
+            (folder / "graph").write_text(json.dumps(made.graph))
+            command = ["--log", str(folder / "log"), "--graph", str(folder / "graph"), "--fang", str(made.check_out(name)), "--server", str(folder / "server"), "--arm", "head-1",
                        "--revision", "2" * 40, "--tree", "4" * 40, "--rattle-commit", RATTLE, "--run-id", "123", "--run-attempt", "1", "--output", name]
             for content, code in (("other", 1), ("server", 0), ("server", 1)):
                 (folder / "server").write_text(content)
@@ -301,9 +482,9 @@ class Records(unittest.TestCase):
 
     def test_four_builds_of_two_commits(self):
         build.check_records(self.records, self.metadata)
-        # The head may differ from the base in everything but the compiler.
+        # The head may differ from the base in everything but the compiler with its library and logic, and the server's source.
         for arm in ("head-1", "head-2"):
-            self.records[arm] = record(arm, server="faster", library="new")
+            self.records[arm] = record(arm, server="faster", library="new", commit=COMMIT | {"src/lib.rt": "new", "specs/New.antt": "new"})
         build.check_records(self.records, metadata(self.records))
 
     def test_a_copied_missing_or_foreign_build_is_refused(self):
@@ -314,36 +495,71 @@ class Records(unittest.TestCase):
 
         def later(records, kept):
             records["head-1"].update(started="2026-12-25T09:00:00Z", last_started="2026-12-25T09:00:01Z")
+
+        def other(arm, path):
+            return lambda records, kept: records[arm]["files"][path].update(sha256="5" * 64)
         for change, reason in (
                 (lambda records, kept: records.pop("head-2"), "four builds"), (lambda records, kept: records.update(other=records["base-1"]), "four builds"),
                 (lambda records, kept: records.update({"base-2": records["base-1"]}), "missing or malformed"), (renamed("base-1", "base-2"), "copy of another"),
                 (renamed("base-1", "head-1"), "copy of another"), (later, "one after another"),
                 (lambda records, kept: records["head-1"].update(revision="1" * 40), "another commit"),
-                (lambda records, kept: records["head-1"].update(run=dict(id="122", attempt="1")), "another run"), (lambda records, kept: records["base-1"].update(run=None), "another run"), (lambda records, kept: records["head-1"].update(rattle_commit="5" * 40), "another commit"),
-                (lambda records, kept: records["base-2"].update(tree="5" * 40), "other sources"), (lambda records, kept: records["base-2"]["sources"].update(sha256="5" * 64), "other sources"),
-                (lambda records, kept: records["base-2"]["actions"][3].update(arguments_sha256="5" * 64), "other commands"),
-                (lambda records, kept: records["head-2"]["compiler"].update(sha256="5" * 64), "one compiler"),
+                (lambda records, kept: records["head-1"].update(run=dict(id="122", attempt="1")), "another run"), (lambda records, kept: records["base-1"].update(run=None), "another run"),
+                (lambda records, kept: records["head-1"].update(rattle_commit="5" * 40), "another commit"),
+                (lambda records, kept: records["base-2"].update(tree="5" * 40), "other sources"),
+                *((other("base-2", SOURCES + name), "other sources") for name in COMMIT), (other("base-2", FIXTURE), "another library, logic or server's source"),
+                (lambda records, kept: records["base-2"]["actions"][3]["arguments"].__setitem__(3, "5"), "other commands"),
+                (other("head-2", COMPILER), "one compiler"), (other("head-1", LIBRARIES + "bazel/linux_logic.hashes"), "another library, logic"),
+                (other("head-1", TREES[1]), "another library, logic"), (lambda records, kept: records["head-1"]["files"][TREES[0]].update(files=3), "another library, logic"),
+                (other("base-2", LIBRARIES + "library/std/std.theorem"), "another library, logic"), (lambda records, kept: records["head-2"]["logic"][7].update(sha256="5" * 64), "another library, logic"),
                 (lambda records, kept: kept["binaries"].update({"head-2": dict(bytes=6, sha256="5" * 64)}), "not the server that its build made")):
             with self.subTest(reason=reason):
                 self.refuse(change, reason)
 
     def test_a_damaged_record_is_refused(self):
-        actions = lambda number, **values: lambda records, kept: records["base-1"]["actions"][number].update(values)
-        top = lambda **values: lambda records, kept: records["base-1"].update(values)
+        def actions(number, **values):
+            return lambda records, kept: records["base-1"]["actions"][number].update(values)
+
+        def top(**values):
+            return lambda records, kept: records["base-1"].update(values)
+
+        def files(path, **values):
+            return lambda records, kept: records["base-1"]["files"][path].update(values)
+
+        def edit(number, change):
+            return lambda records, kept: change(records["base-1"]["actions"][number]["arguments"])
+
+        def base(change):
+            return lambda records, kept: change(records["base-1"])
+        theorem, proof, verdict = "bin/external/fang+/fang.theorem", SOURCES + "proofs/Lib.antt", "bin/stream/stream_server.verdict"
         for change, reason in (
-                (top(extra=1), "malformed"), (top(revision="main"), "commits"), (top(tree=None), "commits"), (top(log_sha256="x"), "hash of its log"),
-                (top(sources=dict(count=0, sha256="5" * 64)), "hash of its log"), (top(started="yesterday"), "when it ran"), (top(compiler=dict(bytes=0, sha256="5" * 64)), "does not name its compiler"),
-                (top(compiler=None), "does not name its compiler"), (top(server=dict(bytes=0, sha256="5" * 64)), "name its server"),
-                (lambda records, kept: records["base-1"]["actions"][2]["flags"].update({"--antt": 0}), "--antt 0 times"),
-                (top(server=dict(bytes=True, sha256="5" * 64)), "name its server"), (top(server=dict(bytes=6, sha256="5" * 64)), "not the one that its verdict proved"),
-                (lambda records, kept: records["base-1"]["actions"].pop(), "every action"), (lambda records, kept: records["base-1"]["actions"].append(records["base-1"]["actions"][0]), "every action"),
-                (actions(3, runner="disk cache hit"), "does not show"), (actions(3, runner=None), "does not show"), (actions(3, arguments_sha256="x"), "does not show"),
-                (actions(3, outputs={}), "does not name what"), (actions(3, extra=1), "malformed action"), (actions(9, flags={}), "0 times"),
-                (actions(3, arguments=None), "does not show"), (actions(3, outputs={"fang.theorem": None}), "does not name what"),
-                (lambda records, kept: records["base-1"]["actions"][9]["flags"].update({"--axiom": 1}), "must not have"),
-                (lambda records, kept: records["base-1"]["actions"][9]["flags"].update({"--no-fallback": 2}), "2 times"),
-                (lambda records, kept: records["base-1"]["actions"][9]["flags"].update({"--no-fallback": True}), "True times"),
-                (lambda records, kept: records["base-1"]["actions"][3]["flags"].update({"--only": 1}), "must not have")):
+                (top(extra=1), "malformed"), (top(revision="main"), "commits"), (top(tree=None), "commits"), (top(log_sha256="x"), "hash of its log"), (top(started="yesterday"), "when it ran"),
+                (top(server=dict(bytes=0, sha256="5" * 64)), "name its server"), (top(server=dict(bytes=True, sha256="5" * 64)), "name its server"),
+                (top(server=dict(bytes=6, sha256="5" * 64)), "not the one that its verdict proved"), (files(verdict, sha256="5" * 64), "not the one that its verdict proved"),
+                (files("bin/stream/stream_server", bytes=7), "not the one that its verdict proved"),
+                (base(lambda record: record["actions"].pop()), "every action"), (base(lambda record: record["actions"].append(record["actions"][0])), "every action"),
+                (actions(3, runner="disk cache hit"), "does not show"), (actions(3, runner=None), "does not show"), (actions(3, extra=1), "malformed action"),
+                (actions(3, outputs=[]), "does not name what"), (base(lambda record: record["actions"][3].update(outputs=record["actions"][4]["outputs"])), "does not name what"),
+                (actions(3, arguments=None), "not a list of words"), (actions(3, arguments=[COMPILER, "theorem", None]), "not a list of words"), (actions(3, arguments=[]), "not that of the compiler"),
+                (actions(3, logic=42), "another part of the logic"), (actions(3, logic=41.0), "another part of the logic"), (actions(9, logic=41), "another part of the logic"), (actions(0, logic=41), "another part of the logic"),
+                (edit(9, add("--axiom", "x")), "must not have"), (edit(9, add("--no-fallback")), "2 times"), (edit(9, drop("--no-fallback", 0)), "0 times"), (edit(3, add("--only", "x")), "must not have"),
+                (edit(9, add("--logic", "=".join(LOGIC[0]))), "must not have"), (edit(2, drop("--antt")), "--antt 0 times"), (edit(10, word(4, "bin/stream/other")), "copy of its verdict"),
+                (base(lambda record: record["actions"][3]["inputs"].pop()), "with other inputs"), (base(lambda record: record["actions"][3]["inputs"].append(record["actions"][3]["inputs"][0])), "with other inputs"),
+                (base(lambda record: record["actions"][3]["inputs"].append(99999)), "with other inputs: .*unknown"),
+                (base(lambda record: record["actions"][6]["inputs"].append(record["files"][proof]["id"])), "with other inputs"),
+                (top(files=None), "malformed file"), (files(theorem, more=1), "malformed file"), (files(theorem, sha256="x"), "malformed file"), (files(theorem, bytes=-1), "malformed file"),
+                (files(theorem, maker=None), "from None"), (files(theorem, maker=f"{FANG} RattleTyping"), "from @@fang"), (files(proof, maker="@@evil//:evil Genrule"), "from @@evil"),
+                (files(theorem, files=2), "with 2 files"), (files(theorem, files=True), "with True files"), (files(TREES[0], files=0), "with 0 files"),
+                (files(theorem, id=None), "does not name the artifact"), (files(theorem, id=True), "does not name the artifact"),
+                (base(lambda record: record["files"][theorem].update(id=record["files"][proof]["id"])), "one artifact for two files"),
+                (base(lambda record: record["files"].pop(proof)), "0 times|. times and not|other inputs"), (base(lambda record: record["files"].pop(theorem)), "does not name what"),
+                *((base(lambda record: record["files"].update({path: dict(record["files"][proof], id=99999)})), "may read or make") for path in (
+                    "/etc/passwd", "external/fang+/specs/../x.antt", "external/fang+/src//x.rt", "external/fang+/specs/x.rt", "stream/x.rt", "external/evil/x.antt")),
+                (base(lambda record: record["files"].update({SOURCES + "src/x.rt": dict(record["files"][proof], id=99999)})), "with other inputs"),
+                (base(lambda record: record["files"].update({LIBRARIES + "library/os/os.rti": dict(record["files"][LIBRARIES + "library/std/std.rti"], id=99999, maker="@@rattle+//library/os:os RattleInterface")})),
+                 "may read or make"),
+                (files(COMPILER, bytes=0), "does not name its compiler"), (base(lambda record: record["logic"].pop()), "does not hold the logic"), (base(lambda record: record["logic"].reverse()), "does not hold the logic"),
+                (base(lambda record: record["logic"][5].update(folder="external/evil")), "does not hold the logic"), (base(lambda record: record["logic"][5].update(files=0)), "does not hold the logic"),
+                (base(lambda record: record["logic"][5].update(files=True)), "does not hold the logic"), (base(lambda record: record["logic"][5].update(sha256=None)), "does not hold the logic")):
             with self.subTest(reason=reason):
                 self.refuse(change, reason)
 

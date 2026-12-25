@@ -29,7 +29,7 @@ from controlled import ARMS, CONTRASTS, SQUARE, agrees, build_of, estimate, perc
 from h2_pair import Failure
 
 
-SCHEMA = 3
+SCHEMA = 4
 UNITS = 512
 REPETITIONS = (8, 16)
 # Requests on one connection, units of one response, and the bytes of one unit on the wire and of the last response of a
@@ -277,13 +277,30 @@ def window(row):
 
 
 def check_capacity(row, machine):
-    """No process can use more processor time than its CPUs have. A tick is counted whole, so allow two for each CPU."""
+    """No processes can use more processor time than the CPUs have, neither alone nor together. The server's window holds the
+    client's requests, so both must fit into it, and everything that both ever used must fit into a sample's whole time.
+
+    A difference of two readings can be too large by less than two ticks, because each reading drops a part of a tick of the
+    user and of the system time, and by a tick for each CPU, because the kernel books a running thread's time only at its ticks."""
     cpus, hertz = len(machine["cpu_affinity"]), machine["ticks_per_second"]
-    server, client = row["server"], row["measurement"]
-    if server["after"]["ticks"] - server["before"]["ticks"] > (window(row) * hertz + 2) * cpus:
+    server, slack = row["server"], (cpus + 2) / hertz
+    clients = {phase: row[phase] for phase in ("warm_up", "measurement") if phase in row}
+    for phase, client in clients.items():
+        if client["client_cpu_ns"] / 1e9 > client["elapsed_ns"] / 1e9 * cpus + slack:
+            raise ValueError(f"the client's processor time in the {phase} is more than its CPUs have")
+    if server["before"] is None:
+        return  # Under a tracer the server's processor time is unknown.
+    if row["measurement"]["elapsed_ns"] / 1e9 > window(row):
+        raise ValueError("the processor time window does not hold the requests")
+    used, client = (server["after"]["ticks"] - server["before"]["ticks"]) / hertz, row["measurement"]["client_cpu_ns"] / 1e9
+    if used > window(row) * cpus + slack:
         raise ValueError("the server's processor time is more than its CPUs have")
-    if client["client_cpu_ns"] > (client["elapsed_ns"] + 2e9 / hertz) * cpus:
-        raise ValueError("the client's processor time is more than its CPUs have")
+    if used + client > window(row) * cpus + 2 * slack:
+        raise ValueError("the processor time of the server and the client together is more than their CPUs have")
+    if "started_seconds" in row:
+        total = server["after"]["ticks"] / hertz + sum(client["client_cpu_ns"] for client in clients.values()) / 1e9
+        if total > (row["finished_seconds"] - row["started_seconds"]) * cpus + (1 + len(clients)) * slack:
+            raise ValueError("the processor time of the whole sample is more than its CPUs have")
 
 
 def check_machine(metadata):
@@ -313,8 +330,8 @@ def check_sample(row, machine):
         raise ValueError("the recorded times are impossible")
     if not (row["warm_up"]["elapsed_ns"] + row["measurement"]["elapsed_ns"]) / 1e9 <= row["finished_seconds"] - row["started_seconds"]:
         raise ValueError("the sample is shorter than its requests")
-    if not row["measurement"]["elapsed_ns"] / 1e9 <= window(row) <= row["finished_seconds"] - row["started_seconds"]:
-        raise ValueError("the processor time window does not hold the requests")
+    if window(row) > row["finished_seconds"] - row["started_seconds"]:
+        raise ValueError("the processor time window is longer than the sample")
     check_capacity(row, machine)
 
 
@@ -406,18 +423,44 @@ def traced_result(workload, arm, runs, tables):
                 elapsed_factor=runs["twice"]["measurement"]["elapsed_ns"] / runs["untraced"]["measurement"]["elapsed_ns"])
 
 
+# The table of `strace -c`, as version 6 writes it: columns of these widths, and an empty one for no errors.
+TABLE_HEAD = "% time     seconds  usecs/call     calls    errors syscall"
+TABLE_RULE = re.compile(r"------ ----------- ----------- --------- --------- (-{4,})")
+TABLE_ROW = re.compile(r"( *\d+\.\d\d) ( *\d+\.\d{6}) ( *\d+) ( *\d+) ( *[1-9]\d*| {9}) (\w+)")
+TABLE_WIDTHS = [6, 11, 11, 9, 9]
+
+
+def table_row(line):
+    """The share in hundredths of a percent, the microseconds, the microseconds for a call, the calls, the errors and the name."""
+    found = TABLE_ROW.fullmatch(line)
+    if not found or [len(cell) for cell in found.groups()[:5]] != TABLE_WIDTHS:
+        raise ValueError(f"the table of system calls has a malformed line: {line!r}")
+    return *(int(cell.replace(".", "").strip() or 0) for cell in found.groups()[:5]), found[6]
+
+
 def strace_calls(text):
-    """The number of calls of each system call in the table of `strace -c`."""
-    found = {}
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) in (5, 6) and re.fullmatch(r"[\d.]+", fields[0]) and fields[-1] != "total":
-            if fields[-1] in found:
-                raise ValueError(f"{fields[-1]} is listed twice")
-            found[fields[-1]] = int(fields[3])
-    if not found:
-        raise ValueError("no table of system calls")
-    return found
+    """The number of calls of each system call in the table of `strace -c`. The table must be whole: nothing before or after it, its
+    last line the total, and every column in agreement with it. So a table that was cut off can't pass for a complete one."""
+    lines = text.split("\n")
+    rule = TABLE_RULE.fullmatch(lines[1]) if len(lines) > 5 else None
+    if not rule or lines[0] != TABLE_HEAD or lines[-1] != "" or lines[-3] != lines[1]:
+        raise ValueError("no whole table of system calls")
+    *rows, total = map(table_row, [*lines[2:-3], lines[-2]])
+    share, time_all, average, calls_all, errors_all, name = total
+    names = [row[5] for row in rows]
+    if name != "total" or "total" in names or len(set(names)) != len(names) or max(map(len, names)) > len(rule[1]):
+        raise ValueError("the table of system calls does not list each once and then the total")
+    if (sum(row[3] for row in rows), sum(row[4] for row in rows)) != (calls_all, errors_all):
+        raise ValueError("the table's calls or errors do not add up to its total")
+    # Each time is rounded to a microsecond, and each share to a hundredth of a percent.
+    if share != 10000 or 2 * abs(sum(row[1] for row in rows) - time_all) > len(rows) + 1:
+        raise ValueError("the table's times do not add up to its total")
+    for part, spent, each, calls, errors, name in (*rows, total):
+        if calls < 1 or errors > calls or each * calls > spent + 1 or (each + 1) * calls < spent - 1:
+            raise ValueError(f"the table's numbers of {name} do not fit together")
+        if time_all and abs(part - 10000 * spent / time_all) > 1 + 10000 / time_all:
+            raise ValueError(f"the table's share of {name} is not that of its time")
+    return {row[5]: row[3] for row in rows}
 
 
 def tracer_of(output, tool=None, execute=subprocess.run):
@@ -475,6 +518,7 @@ def check_traced(row, workload, requests, machine, run, logs, traced):
         raise ValueError(f"the record of {logs} is that of {row['logs']}")
     check_client(row["measurement"], workload, requests, TRACE["clients"])
     check_server(row, requests * WORKLOADS[workload]["units"], TRACE["clients"], machine["kernel_limits"], "traced" if traced else "untimed")
+    check_capacity(row, machine)
 
 
 def check_trace(tracing, machine, directory, run):
