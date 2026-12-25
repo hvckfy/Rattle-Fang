@@ -6,6 +6,7 @@ the graph, which hosted CI makes. Every refusal must have its own reason.
 """
 import importlib.util
 import json
+import multiprocessing
 from pathlib import Path
 import sys
 import tempfile
@@ -87,8 +88,10 @@ class Refusals(unittest.TestCase):
                     "  error: a second one", "  fatal runtime error: stack overflow", "     thread 'main' overflowed its stack",
                     "rattle: internal compiler error")),
                 *(("unattributed", refused().replace("INFO: Found", line + "\nINFO: Found"), 1) for line in (
+                    "INFO: fatal: unexpected failure", "INFO: From Linking: a crash", "INFO: one action failed", "rattle dumped core",
                     "  error: x", "rattle: internal compiler error", "rattle: compiler crashed", "  thread 'main' overflowed")),
-                *(("nothing after", refused(end=gate.END + "\n" + line + "\n"), 1) for line in ("  error: x", "rattle: compiler crashed")),
+                *(("nothing after", refused(end=gate.END + "\n" + line + "\n"), 1) for line in (
+                    "  error: x", "rattle: compiler crashed", "INFO: fatal: unexpected failure")),
                 ("unattributed", refused().replace("INFO: Found", "FATAL: bazel crashed\nINFO: Found"), 1),
                 ("unattributed", refused().replace("INFO: Found", "ERROR: another action failed\nINFO: Found"), 1),
                 ("no end", refused(end=""), 1),
@@ -100,6 +103,37 @@ class Refusals(unittest.TestCase):
                 ("must reject", refused(tests=one + diagnostic(line=9), footers=("found 1 error\n", "found 2 errors\n")), 1)):
             with self.subTest(reason=reason, text=text[-300:]), self.assertRaisesRegex(AssertionError, reason):
                 self.contract(text, code)
+
+    def test_the_quick_trial(self):
+        """The trial's own output: Bazel starts it, it refuses the code, counts its errors, and ends with exit code 1."""
+        head = "INFO: Found 1 target...\nINFO: 9 processes: 6 internal, 3 processwrapper-sandbox.\nINFO: Build completed successfully, 9 total actions\n"
+        start, one, count = gate.STARTED + "\n", diagnostic(), "found 1 error\n"
+        contracts = [gate.contract_of("plain", "")]
+        good = head + start + one + count
+
+        def trial(text, code=1, contracts=contracts):
+            gate.require_refused(run(text, code), contracts, "plain")
+
+        trial(good)
+        trial(good + "\n")
+        two = one + diagnostic(CONTRACT.replace("plain", "piece"))
+        trial(head + start + two + "found 2 errors\n", contracts=[*contracts, gate.contract_of("piece", "")])
+        cases = [("exit code 0", good, 0), ("exit code 37", good, 37), ("exit code -11", good, -11), ("exit code 101", good, 101),
+                 ("started 0", head + one + count, 1), ("started 2", head + start + start + one + count, 1),
+                 ("no end", head + start + one, 1), ("no end", head + start, 1), ("with 0 at a place", head + start + count, 1),
+                 ("with 1 at a place", head + start + one + "found 2 errors\n", 1), ("with 2 at a place", head + start + one + one + "found 2 errors\n", 1),
+                 ("with 1 at a place", head + start + one + "error: no place\n" + "found 2 errors\n", 1), ("more follows", good + count, 1),
+                 ("more follows", good + one, 1), ("exactly the contracts", head + start + two + "found 2 errors\n", 1),
+                 ("exactly the contracts", head + start + diagnostic(CONTRACT.replace("plain", "piece")) + count, 1)]
+        for trouble in ("INFO: fatal: unexpected failure", "fatal: unexpected failure", "thread 'main' panicked at src/check.rs:1:1:",
+                        "rattle: internal compiler error", "Segmentation fault (core dumped)", "ERROR: another action failed"):
+            cases += [("trouble before", head + trouble + "\n" + start + one + count, 1), ("more follows", good + trouble + "\n", 1),
+                      ("unexpected output", head + start + trouble + "\n" + one + count, 1), ("unexpected output", head + start + one + trouble + "\n" + count, 1)]
+        for reason, text, code in cases:
+            with self.subTest(reason=reason, text=text[-300:]), self.assertRaisesRegex(AssertionError, reason):
+                trial(text, code)
+        with self.assertRaisesRegex(AssertionError, "exactly the contracts"):
+            trial(good, contracts=[*contracts, gate.contract_of("piece", "")])
 
     def test_exactly_the_named_lemmas(self):
         proof = gate.THEOREMS[0]
@@ -124,29 +158,101 @@ class Refusals(unittest.TestCase):
 class Tests(unittest.TestCase):
     NAMES = ("fang::a", "fang::stream::b", "fang::stream_tests::c")
 
-    def report(self, failing=(), names=NAMES, passed=None, count=None, reason="panicked at src/a.rt:1:1: no"):
-        lines = "".join(f"FAILED  {name}: {reason}\n" if name in failing else f"ok      {name}\n" for name in names)
-        return ("INFO: From Testing //:protocol_test:\n==================== Test output for //:protocol_test:\n" + lines
+    BUILD = "INFO: Analyzed target //:protocol_test (0 packages loaded, 0 targets configured).\n[71 / 72] Testing //:protocol_test; 7s\n"
+    TOLD = "FAIL: //:protocol_test (Exit 1) (see /home/x/testlogs/protocol_test/test.log)\n"
+    PANIC = "panicked at src/a.rt:1:1:\nassertion `left == right` failed\n  left: 1\n right: 2\ntimeout: the monitored command dumped core\n"
+    TAIL = ("INFO: Found 1 test target...\nTarget //:protocol_test up-to-date:\n  bazel-bin/protocol_test.sh\n"
+            "INFO: Elapsed time: 5.1s, Critical Path: 4.0s\nINFO: 12 processes: 7 action cache hit, 6 internal, 11 processwrapper-sandbox.\n")
+    PASSED = "INFO: Build completed successfully, 12 total actions\n//:protocol_test      PASSED in 5.3s\n\nExecuted 1 out of 1 test: 1 test passes.\n"
+    FAILED = ("INFO: Build completed, 1 test FAILED, 12 total actions\n//:protocol_test      FAILED in 5.3s\n"
+              "  /home/x/testlogs/protocol_test/test.log\n\nExecuted 1 out of 1 test: 1 fails locally.\n")
+    BIG = ("There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see "
+           "which ones these are.\n")
+
+    def report(self, failing=(), names=NAMES, passed=None, count=None, reason="panicked"):
+        """What a whole run prints."""
+        lines = "".join(f"{self.PANIC}FAILED  {name}: {reason}\n" if name in failing else f"ok      {name}\n" for name in names)
+        return (self.BUILD + (self.TOLD if failing else "") + "INFO: From Testing //:protocol_test:\n"
+                "==================== Test output for //:protocol_test:\n" + lines
                 + f"{len(names) - len(failing) if passed is None else passed} passed, {len(failing) if count is None else count} failed\n"
-                + "=" * 80 + "\n//:protocol_test\n")
+                + "=" * 80 + "\n" + self.TAIL + (self.FAILED if failing else self.PASSED) + self.BIG + "\n")
 
     def test_the_whole_inventory(self):
-        wanted, one = frozenset(self.NAMES), self.NAMES[1]
-        gate.require_passed_tests(run(self.report(), 0), "control", wanted)
-        gate.require_failed_tests(run(self.report([one]), 3), "control", (one,), wanted)
+        wanted, one, two = frozenset(self.NAMES), self.NAMES[1], self.NAMES[2]
+        good, bad = self.report(), self.report([one])
+        gate.require_passed_tests(run(good, 0), "control", wanted)
+        gate.require_failed_tests(run(bad, 3), "control", (one,), wanted)
+        gate.require_failed_tests(run(self.report([one, two]), 3), "control", (one, two), wanted)
+        gate.require_passed_tests(run(good.replace(self.BIG, ""), 0), "control", wanted)
         for reason, text, code in (
                 ("missing \\['fang::stream_tests::c'\\]", self.report(names=self.NAMES[:2]), 0),
                 ("unknown \\['fang::d'\\]", self.report(names=(*self.NAMES, "fang::d")), 0),
                 ("1 repeated", self.report(names=(*self.NAMES, one)), 0),
-                ("do not fit", self.report(passed=2), 0), ("do not fit", self.report(count=1), 0), ("do not fit", self.report(), 3),
-                ("do not fit", self.report([one]), 0), ("must pass every", self.report([one]), 3),
-                ("no single", self.report() * 2, 0), ("no single", self.report().replace("3 passed, 0 failed\n", ""), 0),
-                ("no single", "ok      fang::a\n" + self.report(), 0), ("no single", "ERROR: Build failed\n", 1)):
+                ("do not fit", self.report(passed=2), 0), ("do not fit", self.report(count=1), 0), ("do not fit", good, 3),
+                ("do not fit", bad, 0), ("must pass every", bad, 3), ("do not fit", good, 37), ("do not fit", bad, 1), ("do not fit", bad, 37),
+                ("no single", good * 2, 0), ("no single", good.replace("3 passed, 0 failed\n", ""), 0),
+                ("no single", "ERROR: Build failed\n", 1), ("no single", "", 0)):
             with self.subTest(reason=reason), self.assertRaisesRegex(AssertionError, reason):
                 gate.require_passed_tests(run(text, code), "control", wanted)
         for failing, reason in (((), "panicked"), (self.NAMES[:1], "panicked"), (self.NAMES[:2], "panicked"), ((one,), "returned an error")):
             with self.subTest(failing=failing), self.assertRaisesRegex(AssertionError, "must fail"):
                 gate.require_failed_tests(run(self.report(failing, reason=reason), 3 if failing else 0), "control", (one,), wanted)
+
+    def test_words_outside_their_place(self):
+        """The same results and the same exit code, with something moved out of its place or put beside it."""
+        wanted, one = frozenset(self.NAMES), self.NAMES[1]
+        for failing, code, end in (((), 0, self.PASSED), ((one,), 3, self.FAILED)):
+            text = self.report(failing)
+            count = f"{3 - len(failing)} passed, {len(failing)} failed\n"
+            line = "=" * 80 + "\n"
+            head = "==================== Test output for //:protocol_test:\n"
+
+            def refuse(reason, changed):
+                self.assertNotEqual(changed, text)
+                with self.subTest(failing=failing, reason=reason, changed=changed[-900:]), self.assertRaisesRegex(AssertionError, reason):
+                    gate.require_failed_tests(run(changed, code), "control", failing, wanted)
+
+            refuse("does not end with its count", text.replace(count, "").replace(line, line + count))
+            refuse("does not end with its count", text.replace(count, "").replace(self.TAIL, self.TAIL + count))
+            refuse("does not end with its count", text.replace(count, "").replace(head, count + head))
+            refuse("belongs to no test", text.replace(count, count + count))
+            refuse("belongs to no test", text.replace(head, head + count))
+            refuse("belongs to no test", text.replace(count, count + "ok      fang::a\n"))
+            refuse("belongs to no test", text.replace(count, count + "fatal: unexpected failure\n"))
+            refuse("did not run each", text.replace("ok      fang::a\n", "").replace(line, line + "ok      fang::a\n"))
+            refuse("more than Bazel's summary", text.replace(line, line + "ok      fang::a\n"))
+            refuse("more than Bazel's summary", text.replace(line, line + count))
+            for trouble in ("INFO: fatal: unexpected failure", "FATAL: bazel crashed", "ERROR: Build failed", "error: x", "  error: x",
+                            "thread 'main' panicked at src/check.rs:1:1:", "rattle: internal compiler error", "Segmentation fault",
+                            "INFO: From Linking: killed", self.TOLD.strip().replace("Exit 1", "Exit 2"), "rattle dumped core"):
+                refuse("trouble before the report", text.replace(self.BUILD, self.BUILD + trouble + "\n"))
+                refuse("trouble before the report", trouble + "\n" + text)
+                refuse("belongs to no test", text.replace(head, head + trouble + "\n"))
+                for place in (self.TAIL, end, self.BIG):
+                    refuse("more than Bazel's summary", text.replace(place, trouble + "\n" + place))
+                    refuse("more than Bazel's summary", text.replace(place, place + trouble + "\n"))
+            for changed in (text.replace(end, self.PASSED if failing else self.FAILED), text.replace("//:protocol_test      ", "//:other      "),
+                            text.replace("Executed 1 out of 1", "Executed 1 out of 2"), text.replace("INFO: Elapsed", "INFO: Lapsed"),
+                            text.replace("Found 1 test", "Found 2 test"), text + "INFO: Done\n", text.replace(end, end * 2), text.replace(end, "")):
+                refuse("more than Bazel's summary", changed)
+        text = self.report([one])
+
+        def refuse(reason, changed, code=3):
+            self.assertNotEqual(changed, text)
+            with self.subTest(reason=reason, changed=changed[-900:]), self.assertRaisesRegex(AssertionError, reason):
+                gate.require_failed_tests(run(changed, code), "control", (one,), wanted)
+
+        refuse("trouble before the report", text.replace(self.TOLD, ""))
+        refuse("trouble before the report", text.replace(self.TOLD, self.TOLD * 2))
+        refuse("belongs to no test", text.replace(self.PANIC, ""))
+        refuse("belongs to no test", text.replace(self.PANIC, self.PANIC * 2))
+        refuse("belongs to no test", text.replace(self.PANIC, self.PANIC + "one line more\n"))
+        for trouble in ("fatal: unexpected failure", "INFO: fatal: unexpected failure", "error: x", "Segmentation fault", "rattle: internal compiler error"):
+            refuse("belongs to no test", text.replace("  left: 1\n", trouble + "\n  left: 1\n"))
+        refuse("belongs to no test", text.replace(self.PANIC, self.PANIC + "ok      fang::a\n"))
+        refuse("does not end with its count", text.replace("2 passed, 1 failed\n", self.PANIC + "2 passed, 1 failed\n"))
+        with self.assertRaisesRegex(AssertionError, "trouble before the report"):
+            gate.require_passed_tests(run(self.TOLD + self.report(), 0), "control", wanted)
 
     def test_the_declared_tests(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -232,123 +338,192 @@ class Writer(unittest.TestCase):
 
 
 def graph_controls(text):
-    """Alter one thing at a time in a graph that the guard accepts."""
-    code, linked = guard.sources_of(guard.ROOT), "fang.tests.linked-theorem"
-    steps = [step.output for step in guard.STEPS]
+    """Alter one thing at a time in a graph that the guard accepts. Every bound step gets the same alterations."""
+    code = guard.sources_of(guard.ROOT)
+    bound = {role.output: role for role in guard.roles(code)}
+    kept = {row["output"]: row for row in guard.check(json.loads(text), code)["steps"]}
+    library = [f"{guard.RATTLE}/library/{name}/{name}" for name in guard.LIBRARY]
 
     def read(output, path):
         return lambda edit: edit.inputs(output).append(edit.new(path))
 
-    def read_product(output, product):
-        return lambda edit: edit.inputs(output).append(edit.artifact(edit.path(product)))
+    def read_known(output, path):
+        return lambda edit: edit.inputs(output).append(edit.artifact(path))
 
-    def unread(output, path):
-        return lambda edit: edit.inputs(output).remove(edit.artifact(path))
+    def unread(output, *paths):
+        def change(edit):
+            inputs = edit.inputs(output)
+            for path in paths:
+                inputs.remove(edit.artifact(edit.path(path[1:]) if path[0] == "=" else path))
+        return change
 
-    def words(output, *more):
-        return lambda edit: edit.arguments(output).extend(edit.path(word[1:]) if word[0] == "=" else word for word in more)
+    def words(output, *more, at=None):
+        """Put words into a command: at its end, or before the first of a given word. `=x` is x below the output directory."""
+        def change(edit):
+            arguments = edit.arguments(output)
+            place = len(arguments) if at is None else arguments.index(at)
+            arguments[place:place] = [edit.path(word[1:]) if word[0] == "=" else word for word in more]
+        return change
+
+    def without(output, flag, value):
+        """Take a flag with this value out of a command."""
+        def change(edit):
+            arguments, wanted = edit.arguments(output), edit.path(value[1:]) if value[0] == "=" else value
+            place = next(at for at, word in enumerate(arguments) if word == wanted and arguments[at - 1] == flag)
+            del arguments[place - 1:place + 1]
+        return change
 
     def word(output, old, new=None):
         def change(edit):
             arguments = edit.arguments(output)
-            place = arguments.index(old)
-            arguments[place:place + 1] = [] if new is None else [new]
+            old_word, new_word = (item and (edit.path(item[1:]) if item[0] == "=" else item) for item in (old, new))
+            place = arguments.index(old_word)
+            arguments[place:place + 1] = [] if new_word is None else [new_word]
         return change
 
-    def side_file(product, instead):
-        """Another action makes this side file, instead of the one that makes the contracts or beside it."""
+    def swapped(output, first, second):
         def change(edit):
-            side = edit.artifact(edit.path(product))
-            for action in edit.raw["actions"] if instead else ():
-                action["outputIds"] = [item for item in action["outputIds"] if int(item) != side]
-            edit.raw["actions"].append({"targetId": edit.target("//:fang.tests"), "mnemonic": "RattleContracts",
-                                        "arguments": ["rattle"], "inputDepSetIds": [], "outputIds": [side]})
+            arguments = edit.arguments(output)
+            one, two = (arguments.index(edit.path(path)) for path in (first, second))
+            arguments[one], arguments[two] = arguments[two], arguments[one]
         return change
 
     def both(*changes):
         return lambda edit: [change(edit) for change in changes]
 
+    def made_by(product, label, mnemonic="Genrule", beside=False):
+        """Another action makes this file, instead of its own or, with `beside`, as well."""
+        def change(edit):
+            made = edit.artifact(edit.path(product))
+            for action in () if beside else edit.raw["actions"]:
+                action["outputIds"] = [item for item in action["outputIds"] if int(item) != made]
+            edit.raw["actions"].append({"targetId": edit.target(label), "mnemonic": mnemonic, "arguments": ["other"],
+                                        "inputDepSetIds": [], "outputIds": [made]})
+        return change
+
+    def copied(output, product):
+        """The step reads and names a file of the same kind that another action made, in place of its own."""
+        def change(edit):
+            made = edit.new(edit.path(f"external/evil+/{product.rsplit('/', 1)[-1]}"))
+            edit.raw["actions"].append({"targetId": edit.target("@@evil+//:evil"), "mnemonic": guard.maker_of(product)[1],
+                                        "arguments": ["evil"], "inputDepSetIds": [], "outputIds": [made]})
+            inputs, arguments, old = edit.inputs(output), edit.arguments(output), edit.path(product)
+            inputs[inputs.index(edit.artifact(old))] = made
+            arguments[:] = [edit.view.paths[made] if argument == old else argument for argument in arguments]
+        return change
+
+    def without_logic(name, outputs):
+        """One of the logic's directories is missing: its value and every source below it, in all of these steps."""
+        def change(edit):
+            for output in outputs:
+                arguments, inputs = edit.arguments(output), edit.inputs(output)
+                place = next(at for at, value in enumerate(arguments) if value.startswith(name + "=") and arguments[at - 1] == "--logic")
+                folder = arguments[place].partition("=")[2] + "/"
+                del arguments[place - 1:place + 1]
+                inputs[:] = [item for item in inputs if not edit.view.paths[item].startswith(folder)]
+        return change
+
     def another_verdict(edit):
         edit.raw["actions"].append(dict(edit.action("protocol_test_harness.verdict"), outputIds=[edit.new(edit.path("other.verdict"))]))
 
-    def foreign(output, mnemonic="Genrule"):
-        """An action of another repository makes something, and this step reads it if an output is given."""
-        def change(edit):
-            made = edit.new(edit.path("external/evil+/other.verdict"))
-            edit.raw["actions"].append({"targetId": edit.target("@@evil+//:evil"), "mnemonic": mnemonic,
-                                        "arguments": ["evil"], "inputDepSetIds": [], "outputIds": [made]})
-            if output:
-                edit.inputs(output).append(made)
-        return change
+    def foreign_verdict(edit):
+        edit.raw["actions"].append({"targetId": edit.target("@@evil+//:evil"), "mnemonic": "RattleVerdict", "arguments": ["evil"],
+                                    "inputDepSetIds": [], "outputIds": [edit.new(edit.path("external/evil+/other.verdict"))]})
 
-    def of_another_target(output):
-        """The same step for another target."""
-        return lambda edit: edit.action(output).update(targetId=edit.target("//:fang.tests"))
+    cases = [("the verdicts", another_verdict), ("the verdicts", foreign_verdict)]
+    checked = [f"{guard.RATTLE}/bazel/{name}" for name in ("checked_logic", "checked_linux_logic")]
+    for output, role in bound.items():
+        command, reads = f"the command of {output}: ", f"what {output} reads"
+        verdict, products = role.command == "verdict", [row["path"] for row in kept[output]["products"]]
+        # Flags with which a step proves less, or another output: each alone, and with a value in both forms.
+        for flag in (*guard.NARROWING, "--axiom", "--unproved-module", "--sliced", "--fallback"):
+            cases += [(command, words(output, *more, at="--output")) for more in ((flag,), (flag, "x"), (flag + "=x",))]
+        cases += [(command, words(output, "--if-io-tests=x")), (command, words(output, "--if-io-tests", "=fang.rti")),
+                  (command, words(output, "--no-fallback")), (command, words(output, "--output", "=" + output)),
+                  (command, word(output, "=" + output, "=other.theorem")), (command, words(output, "=" + output)),
+                  (command, words(output, "evil")), ("the threads", words(output, "--threads", "1")),
+                  ("the threads", word(output, "--threads", "--thread"))]
+        # Every product that a step reads: gone while the command still names it, and swapped for another action's.
+        cases += [(reads, unread(output, "=" + product)) for product in products]
+        named = [product for product in products if not product.endswith((".below", ".records", ".layouts"))]
+        cases += [(command, copied(output, product)) for product in named]
+        # A library's contracts, or its theorem and its bodies, gone from the command and from the inputs alike.
+        for name in library:
+            if verdict:
+                cases += [(command, both(without(output, "--bodies", f"={name}.rtb"), word(output, f"={name}.theorem"),
+                                         unread(output, f"={name}.rtb", f"={name}.theorem")))]
+            else:
+                side = f"={name}.contracts" + (".layouts" if role.command == "typing" else ".below")
+                cases += [(command, both(without(output, "--contracts", f"={name}.contracts"), unread(output, f"={name}.contracts", side))),
+                          (reads, unread(output, side))]
+        # Interfaces, and the values of --if-io-tests, gone alike.
+        for value in role.interfaces:
+            gone = [without(output, "--interface", "=" + value), unread(output, "=" + value)]
+            gone += [without(output, "--if-io-tests", "=" + value)] if role.io else []
+            cases += [(command, both(*gone)), (command, without(output, "--interface", "=" + value))]
+        for value in guard.IO_VALUES if role.io else ():
+            cases += [(command, without(output, "--if-io-tests", "=" + value)), (command, word(output, "--if-io-tests", "--interface"))]
+        # One file more, from anywhere, that the command doesn't name; and one that it does.
+        cases += [(reads, read(output, path)) for path in (
+            "proofs/Extra.antt", "specs/Extra.antt", "src/extra.rt", f"{guard.RATTLE}/bazel/harness/Extra.antt", f"{guard.RATTLE}/library/core/src/lib.rt",
+            "external/evil+/proofs/Extra.antt", "external/rattle+more/Extra.antt")]
+        cases += [] if guard.shared.HARNESS_ROOT in role.reads else [(reads, read_known(output, guard.shared.HARNESS_ROOT))]
+        cases += [(command, both(read(output, "proofs/Extra.antt"), words(output, "--antt", "Extra.antt=proofs/Extra.antt")))]
+        # The logic: one directory less, one source less, one source more.
+        cases += [("the logic that", without_logic("RattleContracts", [output])),
+                  ("the logic sources", unread(output, f"{guard.RATTLE}/logic/contracts/src/Lib.antt")),
+                  ("the logic sources", read(output, f"{guard.RATTLE}/logic/contracts/src/Extra.antt")),
+                  ("the logic that", words(output, "--logic", "Extra=proofs"))]
+        # Its sources, its order and its maker.
+        cases += [(reads, unread(output, path)) for path in (*(guard.CALLERS if "src/lib.rt" in role.reads else role.reads),
+                                                             *(path for _, _, path in role.antt))]
+        for flag, name, path in role.antt:
+            cases += [(command, word(output, f"{name}={path}", f"{name}=proofs/Other.antt")),
+                      (command, words(output, flag, f"{name}={path}")),
+                      (command, both(without(output, flag, f"{name}={path}"), unread(output, path)))]
+        cases += [("in another order", swapped(output, *(f"{name}.theorem" if verdict else f"{name}.contracts" for name in library[:2]))),
+                  ("unexpected producer", graphs.owner(output, "//:other")), ("unexpected producer", graphs.owner(output, "//:fang.tests")
+                   if role.owner != "//:fang.tests" else graphs.owner(output, "//:fang")),
+                  ("competing producer", made_by(output, "//:other", beside=True))]
+    # The makers of what the steps read, each file once: another target's, another kind of action, and a second one.
+    for product in sorted({product["path"] for row in kept.values() for product in row["products"]} - set(bound)):
+        label, mnemonic = guard.maker_of(product)
+        # A side file of Fang's own contracts is missed first at the step that makes them, which is bound as well.
+        lost = "the files that make fang." if product.startswith("fang.") and ".contracts." in product else "producer of " + product
+        cases += [(lost, made_by(product, "@@evil+//:evil", mnemonic)), (lost, made_by(product, label, "FileWrite")),
+                  ("producer of " + product, made_by(product, label, mnemonic, beside=True))]
+    # The same omission in every step, and in the step that makes the checked logic: only the pinned list shows it.
+    cases += [("the logic that", without_logic("RattleContracts", [*bound, *checked])),
+              ("was made from", without_logic("RattleContracts", checked[:1])),
+              ("was made from", unread(checked[1], f"{guard.RATTLE}/logic/contracts/src/Lib.antt"))]
+    # Steps of Fang's that no verdict here rests on may not prove less either.
+    for output in ("protocol_test_io_harness.tests.linked-theorem", "tests/exchange_loopback.contracts"):
+        cases += [("is made with", words(output, *more)) for flag in (*guard.NARROWING, "--axiom", "--if-io-tests")
+                  for more in ((flag,), (flag + "=x",))]
 
-    def values(output, change):
-        """Change the values of --if-io-tests in a command."""
-        def alter(edit):
-            arguments = edit.arguments(output)
-            change(arguments, arguments.index("--if-io-tests"))
-        return alter
-
-    extra = "proofs/Extra.antt"
-    cases = [("the verdicts", foreign(None, "RattleVerdict"))]
-    for output in guard.IO_STEPS:
-        cases += [("the values of --if-io-tests", values(output, lambda words, at: words.__setitem__(at + 1, words[at + 1] + "x"))),
-                  ("the values of --if-io-tests", values(output, lambda words, at: words.__delitem__(slice(at, at + 2)))),
-                  ("the values of --if-io-tests", words(output, "--if-io-tests", "=fang.rti")),
-                  ("how often", words(output, "--if-io-tests=x")), ("is made with", words(output, "--axiom", "x")),
-                  ("the steps with --if-io-tests", values(output, lambda words, at: words.__setitem__(slice(None), [
-                      word for place, word in enumerate(words) if "--if-io-tests" not in (word, words[place - 1])]))),
-                  ("unexpected producer" if output.endswith(".verdict") else "is made with", of_another_target(output))]
-    for output in steps:
-        cases += [("the sources", read(output, extra)), ("the sources", read(output, "src/extra.rt")),
-                  ("the sources", read(output, "specs/Extra.antt")), ("selects", words(output, "--antt", f"Extra.antt={extra}")),
-                  ("the sources", both(read(output, extra), words(output, "--antt", f"Extra.antt={extra}"))),
-                  ("reads of Fang", read_product(output, "tests/exchange_loopback.contracts")),
-                  ("the sources", read(output, "external/evil+/proofs/Extra.antt")), ("the sources", read(output, "external/rattle+more/Extra.antt")),
-                  ("another repository", foreign(output)), ("is made with", words(output, "--if-io-tests", "x")),
-                  ("products of Fang", words(output, "=" + output)), ("products of Fang", words(output, "=fang.rti"))]
-        cases += [("the sources", unread(output, path)) for path in guard.CALLERS]
-    for output in ("fang.tests.theorem", linked, "fang.theorem"):
-        cases += [("the sources", unread(output, path)) for path in guard.PROOFS]
-        cases += [("selects", word(output, f"{path.split('/')[1]}={path}", f"{path.split('/')[1]}=proofs/Other.antt")) for path in guard.PROOFS]
-        cases += [("selects", words(output, "--antt", "Lib.antt=proofs/Lib.antt"))]
-    for output in ("fang.tests.contracts", "fang.contracts", "fang.tests.theorem"):
-        cases += [("the sources", unread(output, path)) for path in guard.SPECS]
-    cases += [
-        ("selects", word("fang.tests.theorem", "--spec", "--antt")),
-        ("the sources", read(linked, "specs/Lib.antt")),
-        ("reads of Fang", read_product(linked, "fang.contracts")), ("reads of Fang", read_product("fang.theorem", "fang.tests.contracts")),
-        ("reads of Fang", read_product("fang.tests.theorem", "fang.tests.contracts")),
-        *((reason, side_file(crate + ending, instead)) for crate in ("fang.tests.contracts", "fang.contracts")
-          for ending in guard.READ_BESIDE for reason, instead in (("the files that make", True), ("competing producer", False))),
-        ("neither its crate's", words(linked, "--contracts", "bazel-out/k8-fastbuild/bin/external/rattle+/rattle")),
-        ("takes contracts twice", lambda edit: edit.arguments("fang.theorem").extend(
-            ["--contracts", next(value for value in edit.arguments("fang.theorem") if value.endswith("std.contracts"))])),
-        ("the verdicts", another_verdict),
-        ("unexpected producer", graphs.owner("fang.theorem", "//:other")),
-    ]
-    for output, owner, taken in guard.VERDICTS:
-        cases += [("--no-fallback once", word(output, "--no-fallback")), ("--no-fallback once", words(output, "--no-fallback")),
-                  ("is made with", words(output, "--axiom", "x")), ("is made with", words(output, "--fallback")),
-                  ("takes of Fang", read_product(output, "fang.theorem")), ("does not name", words(output, "=" + taken))]
-        cases += [("is made with", words(output, "--if-io-tests", "x"))] if output not in guard.IO_STEPS else []
-    cases += [("is made with", words(output, "--unproved-module", "stream")) for output in (*steps, "fang.typing")]
-    guard.check(json.loads(text), code)
-    for reason, change in cases:
+    def outcome(number):
+        reason, change = cases[number]
         edit = graphs.Edit(text)
         change(edit)
         try:
             guard.check(edit.raw, code)
         except AssertionError as refusal:
-            if reason not in str(refusal):
-                raise AssertionError(f"refused for another reason than {reason!r}: {refusal}") from refusal
-        else:
-            raise AssertionError(f"an altered graph is accepted: {reason}")
+            return None if reason in str(refusal) else f"case {number}, refused for another reason than {reason!r}: {str(refusal)[:400]}"
+        return f"case {number}, an altered graph is accepted: {reason}"
+
+    global OUTCOME
+    OUTCOME = outcome
+    with multiprocessing.get_context("fork").Pool() as pool:
+        wrong = [answer for answer in pool.map(ask, range(len(cases)), chunksize=8) if answer]
+    if wrong:
+        raise AssertionError("\n".join([f"{len(wrong)} of {len(cases)} altered graphs are not refused as they should be", *wrong[:20]]))
     guard.check(json.loads(text), code)
     print(f"the graph is accepted before and after; {len(cases)} altered graphs are refused, each for its own reason")
+
+
+def ask(number):
+    """What the control of this number shows, in a process of its own."""
+    return OUTCOME(number)
 
 
 if __name__ == "__main__":

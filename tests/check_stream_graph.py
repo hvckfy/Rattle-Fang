@@ -1,29 +1,33 @@
-"""What Fang's own proof steps read beside the sources that a chain names, for the response stream slice.
+"""What the steps behind the three verdicts are, word for word and file for file, for the response stream slice.
 
 Hosted CI only, as a supplement to `check_proof_graph.py` and on the same
-action graph. That checker requires that the named sources reach both
+action graph. That checker requires that the named sources reach two of the
 verdicts. It does not refuse one more proof, specification or contract beside
-them. This one requires the whole set, for the five steps of `//:fang` and
-`//:fang.tests` that make contracts and theorems:
+them. This one builds the whole command and the whole input set of thirteen
+steps from a table (`roles`) and requires exactly those:
 
-- the sources that a step reads are every `src/**/*.rt` of the checkout, the
-  four specifications where a step takes specifications and the five proof
-  files where it takes proofs, and beside them only the pinned compiler's;
-- the command selects exactly those `.antt` files, each once, under its own
-  name and with the flag of its step, and each is one source artifact that the
-  step reads. So no file is selected and not read, or read and not selected;
-- the contracts of Fang that a theorem takes are those of its own crate, all
-  from the one action that makes them with its side files, and no other
-  product of Fang is an input;
-- in the command, Fang's products are those contracts and, once, as the value
-  of `--output`, the step's own output. That is the only exception.
+- the contracts, theorems and typing of `//:fang` and `//:fang.tests`, the
+  theorems of the three programs and of the one with its own tests, and the
+  three verdicts, which must be the only ones in the graph;
+- in the command, every word in its place: the compiler, the library's seven
+  contracts, the interfaces, the selected `.antt` files under their own names,
+  the bodies and theorems of a verdict, and the output. Only the number of
+  threads may differ. So no flag can be added, in any form, and none dropped;
+- among the inputs, for each word that names a file that file, the side files
+  that belong to it, every `src/**/*.rt` of the checkout and the logic, and
+  nothing else. Each is the one artifact of its path, and what an action makes
+  has the one maker that is listed for it, by target and kind;
+- the logic by a pinned count and digest of its names and of its paths, and
+  the checked logic made from the same sources.
 
-Of every verdict in the graph it requires the linked theorem or the typing of
-its crate and one `--no-fallback`. No step of Fang's targets has another flag
-of the shared checker's forbidden list, with one exception. The pinned test
-rule builds a second program for tests with input or output, which ends at
-once if there are none. Three steps of that program, named here by their
-output, have `--if-io-tests` with three pinned values, and no other step may.
+`--if-io-tests` is a word of three of these steps, with three values that are
+also bound as inputs. The pinned test rule builds a second program for tests
+with input or output, which ends at once if there are none. No other proof
+step of Fang's in the graph may have that flag, another of the shared
+checker's forbidden list, or one that narrows what is proved.
+
+This says which files the steps read and who makes them. It does not say that
+the library's own contracts and theorems, or the compiler, are right.
 
 It also reads the text of the stream's sources. It lists what they may do with
 the latch and refuses everything else: the writer declares the type and its
@@ -52,38 +56,76 @@ PROOFS = ("proofs/Framing.antt", "proofs/HeadLines.antt", "proofs/Invariants.ant
 CALLERS = ("src/stream.rt", "src/stream/frame.rt", "src/stream/frame_tests.rt", "src/stream_tests.rt",
            "src/protocol/head_lines.rt", "src/protocol/framing.rt")
 
-# Each step: its output, its target, its kind, the flag that selects a specification, whether it takes the proofs,
-# and the output whose contracts it takes. Then the side files that its action makes.
-Step = collections.namedtuple("Step", "output owner mnemonic specs proofs contracts beside")
-CONTRACTS = (".layouts", ".below", ".records", ".cache")
-STEPS = (
-    Step("fang.tests.contracts", "//:fang.tests", "RattleContracts", "--antt", False, None, CONTRACTS),
-    Step("fang.tests.theorem", "//:fang.tests", "RattleTheorem", "--spec", True, None, (".cache",)),
-    Step("fang.tests.linked-theorem", "//:fang.tests", "RattleTheorem", None, True, "fang.tests.contracts", (".cache",)),
-    Step("fang.contracts", "//:fang", "RattleContracts", "--antt", False, None, CONTRACTS),
-    Step("fang.theorem", "//:fang", "RattleTheorem", None, True, "fang.contracts", (".cache",)),
-)
-# Where the compiler's own sources lie: its repository and the table that its build adds to it. Every other source that a
-# step reads must be Fang's.
-COMPILER_SOURCES = (f"external/{shared.COMPILER_REPOSITORY}/", f"external/{shared.COMPILER_REPOSITORY}+call_table+call_table/")
-# The side files of the contracts that a theorem reads. It has no use for the layouts.
-READ_BESIDE = (".below", ".records")
-
-# Every verdict in the graph: its output, its target and what it takes of Fang.
-VERDICTS = (
-    ("protocol_test_harness.verdict", "//:protocol_test_harness", "fang.tests.linked-theorem"),
-    ("protocol_test_io_harness.verdict", "//:protocol_test_io_harness", "fang.tests.linked-theorem"),
-    ("tests/exchange_loopback.verdict", "//tests:exchange_loopback", "fang.typing"),
-)
-# The only steps with a flag of the forbidden list: the theorem and the verdict of the program for tests with input or
-# output, and the theorem of the same program with its own tests, which the graph has too. None is a step of `//:fang`
-# or `//:fang.tests`. Each has the flag with these values and has no other flag of the list.
-IO_STEPS = {
-    "protocol_test_io_harness.theorem": ("//:protocol_test_io_harness", "RattleTheorem"),
-    "protocol_test_io_harness.verdict": ("//:protocol_test_io_harness", "RattleVerdict"),
-    "protocol_test_io_harness.tests.theorem": ("//:protocol_test_io_harness.tests", "RattleTheorem"),
+# Where the compiler's repository is, among the sources and among what the build makes.
+RATTLE = f"external/{shared.COMPILER_REPOSITORY}"
+COMPILER = f"{RATTLE}/rattle"
+# The compiler's library, in the order in which every command names it, and who makes each kind of its files.
+LIBRARY = ("core", "os", "access", "global", "alloc", "heap", "std")
+KINDS = {".rti": "RattleInterface", ".rtb": "RattleBodies", ".contracts": "RattleContracts", ".below": "RattleContracts",
+         ".layouts": "RattleContracts", ".records": "RattleContracts", ".theorem": "RattleTheorem",
+         ".linked-theorem": "RattleTheorem", ".typing": "RattleTyping", ".verdict": "RattleVerdict"}
+# The logic of the pinned compiler, for a verdict and for every other step: how many `--logic` values a command has and
+# how many sources a step reads for them, each with the SHA-256 of the list (`shared.digest`: the values in the order of
+# the command, the paths sorted). Another compiler needs new values here, which the refusal prints. This binds which
+# files a step reads. What is in them is the compiler's commit, and what they prove is not claimed here.
+LOGIC = {
+    True: ((42, "6508640f297aa7de2441f5016794834b63c241c5fa92967b48f80a5452e3c62b"),
+           (1759, "6fa0bcdcdd81e4f4d5026c731c42084ba9de64c2d5951c402ef5c676f5a712ca")),
+    False: ((41, "a0618332cdcdd10a57a5a4e513414619940faae88a44e9078ebc52ecb9b4bd30"),
+            (1749, "210fa884a2055fc595ffac68fec96707b03be051e8c97710814bd733ea170b30")),
 }
-IO_VALUES = ("external/rattle+/library/core/core.rti", "external/rattle+/library/std/std.rti", "fang.tests.rti")
+
+# One step whose whole command and inputs are bound: its output, its target, the word after the compiler, its crate and
+# the source file it starts from; whether it is the crate with its tests; the interfaces it takes, in order; the crate
+# whose contracts it takes beside the library's, with the side files it reads of them; its `.antt` files, each with its
+# flag; the sources it reads without naming them; whether it has `--if-io-tests`; and for a verdict or a typing the
+# theorems of Fang and of the program, in order, and the crates whose bodies a verdict takes.
+Role = collections.namedtuple("Role", "output owner command crate root tested interfaces contracts beside antt reads io "
+                              "theorems bodies", defaults=(None, False, (), None, (), (), (), False, (), ()))
+IO_TARGET, IO_PROOF = "//:protocol_test_io_harness", f"{RATTLE}/bazel/harness/proofs/Lib.antt"
+# The values of `--if-io-tests`, in the order of the command: also the interfaces of the steps that have it.
+IO_VALUES = (f"{RATTLE}/library/core/core.rti", "fang.tests.rti", f"{RATTLE}/library/std/std.rti")
+
+
+def roles(code):
+    """Every step that is bound, for these sources of the crate. The three with `io` are the only ones in the graph that
+    may have `--if-io-tests`: the program for tests with input or output, which ends at once if there are none."""
+    ends = (f"{RATTLE}/library/core/core.rti", f"{RATTLE}/library/std/std.rti")
+    given, spec, proofs = ([(flag, path.split("/", 1)[1], path) for path in paths]
+                           for flag, paths in (("--antt", SPECS), ("--spec", SPECS), ("--antt", PROOFS)))
+    fang = dict(crate="fang", root="src/lib.rt", interfaces=ends, reads=code)
+    tests, own, below = "fang.tests.contracts", (".below", ".records"), (".below",)
+    plain = dict(interfaces=IO_VALUES, contracts=tests, beside=below)
+    io = plain | dict(crate="protocol_test_io_harness", root=f"{RATTLE}/bazel/harness/with_io.rt", io=True,
+                      antt=[("--antt", "Lib.antt", IO_PROOF)],
+                      reads=(f"{RATTLE}/bazel/harness/with_io.rt", f"{RATTLE}/bazel/harness/protocol.rt"))
+    linked = ("fang.tests.linked-theorem",)
+    return (
+        Role("fang.contracts", "//:fang", "contracts", **fang, antt=given),
+        Role("fang.tests.contracts", "//:fang.tests", "contracts", **fang, tested=True, antt=given),
+        Role("fang.tests.theorem", "//:fang.tests", "theorem", **fang, tested=True, antt=proofs + spec),
+        Role("fang.tests.linked-theorem", "//:fang.tests", "theorem", **fang, tested=True, antt=proofs, contracts=tests, beside=own),
+        Role("fang.theorem", "//:fang", "theorem", **fang, antt=proofs, contracts="fang.contracts", beside=own),
+        Role("fang.typing", "//:fang", "typing", "fang", theorems=("fang.theorem",)),
+        Role("protocol_test_harness.theorem", "//:protocol_test_harness", "theorem", crate="protocol_test_harness", **plain,
+             root=shared.HARNESS_ROOT, reads=(shared.HARNESS_ROOT, f"{RATTLE}/bazel/harness/protocol.rt")),
+        Role("protocol_test_io_harness.theorem", IO_TARGET, "theorem", **io),
+        Role("protocol_test_io_harness.tests.theorem", f"{IO_TARGET}.tests", "theorem", **io, tested=True),
+        Role("tests/exchange_loopback.theorem", "//tests:exchange_loopback", "theorem", "exchange_loopback", "tests/exchange.rt",
+             interfaces=(ends[0], "fang.rti", ends[1]), contracts="fang.contracts", beside=below, reads=("tests/exchange.rt",)),
+        Role("protocol_test_harness.verdict", "//:protocol_test_harness", "verdict", "protocol_test_harness",
+             theorems=(*linked, "protocol_test_harness.theorem"), bodies=("fang.tests.rtb", "protocol_test_harness.rtb")),
+        Role("protocol_test_io_harness.verdict", IO_TARGET, "verdict", "protocol_test_io_harness", io=True,
+             theorems=(*linked, "protocol_test_io_harness.theorem"), bodies=("fang.tests.rtb", "protocol_test_io_harness.rtb")),
+        Role("tests/exchange_loopback.verdict", "//tests:exchange_loopback", "verdict", "exchange_loopback",
+             theorems=("fang.typing", "tests/exchange_loopback.theorem"), bodies=("fang.rtb", "tests/exchange_loopback.rtb")),
+    )
+
+
+# Flags with which a command proves less, or keeps something else, beside the shared checker's forbidden list. The
+# commands that are bound here have exactly their own words. This refuses the flags in every other proof step of Fang.
+NARROWING = ("--only", "--trial", "--no-callees", "--records", "--mir")
+PROOF_STEPS = ("RattleContracts", "RattleTheorem", "RattleTyping", "RattleVerdict")
 
 # The latch in the stream's sources. `METHODS` are its checked methods, all in `frame.rt`.
 WRITER, HELPERS, HELPER_TESTS = "src/stream.rt", "src/stream/frame.rt", "src/stream/frame_tests.rt"
@@ -105,112 +147,157 @@ def same(found, wanted, what):
     refuse_unless(collections.Counter(found) == collections.Counter(wanted), f"{what}: {difference(found, wanted)}")
 
 
-def flag_values(arguments, flag):
-    return [arguments[index + 1] for index, word in enumerate(arguments[:-1]) if word == flag]
-
-
-def forbidden(arguments):
-    """The flags of the shared checker's forbidden list in a command. `--no-fallback` with a value is one."""
-    return {flag for flag in shared.FORBIDDEN for word in arguments
+def weakening(arguments, flags):
+    """Which of these flags a command has, alone or with a value after `=`. `--no-fallback` with a value is one."""
+    return {flag for flag in flags for word in arguments
             if word == flag or word.startswith(flag if flag.endswith("=") else flag + "=")}
+
+
+class Graph(shared.Graph):
+    """The shared checker's graph, with its paths listed once. A path that two artifacts have is refused as there."""
+
+    def __init__(self, raw):
+        super().__init__(raw)
+        self.places = collections.defaultdict(list)
+        for identifier, path in self.paths.items():
+            self.places[path].append(identifier)
+
+    def only_artifact(self, path, what):
+        found = self.places.get(path, [])
+        refuse_unless(len(found) == 1, f"missing or repeated artifact of {what}: {path}")
+        return found[0]
 
 
 def is_fang(graph, action):
     return not graph.owner(action).startswith("@@")
 
 
-def check_step(graph, directory, step, code):
-    """Check what one step reads and selects, and return it for the record."""
+def maker_of(output):
+    """The target and the kind of action that may make a file, by its path below the output directory."""
+    if output == COMPILER:
+        return f"@@{shared.COMPILER_REPOSITORY}//:bootstrapped", "Genrule"
+    for linux in shared.LOGIC.values():
+        for path, target, mnemonic in linux.values():
+            if output == f"{RATTLE}/{path}":
+                return f"@@{shared.COMPILER_REPOSITORY}{target}", mnemonic or "Action"
+    ending = "." + output.rsplit(".", 1)[-1]
+    library = re.fullmatch(rf"{re.escape(RATTLE)}/library/(\w+)/(\w+)\..*", output)
+    if library:
+        refuse_unless(library[1] == library[2] and library[1] in LIBRARY, f"no such library: {output}")
+        return f"@@{shared.COMPILER_REPOSITORY}//library/{library[1]}:{library[1]}", KINDS[ending]
+    package, _, name = output.rpartition("/")
+    name = re.fullmatch(r"(\w+(?:\.tests)?)\.[\w-]+(?:\.\w+)?", name)[1]
+    return f"//{package}:{name}", KINDS[ending]
+
+
+def expected(role, directory, logic, threads):
+    """The whole command of a step after the compiler, and the paths of all that it reads: sources, and products."""
     def made(output):
-        return graph.only_artifact(f"{directory}/{output}", output)
+        return f"{directory}/{output}"
 
-    own = made(step.output)
-    action = graph.only_producer(own, step.output)
-    refuse_unless((graph.owner(action), action["mnemonic"]) == (step.owner, step.mnemonic),
-                  f"unexpected producer of {step.output}: {graph.owner(action)} {action['mnemonic']}")
+    verdict, step = role.command == "verdict", shared.LOGIC[role.command == "verdict"]
+    library = [f"{RATTLE}/library/{name}/{name}" for name in LIBRARY]
+    contracts = [] if verdict else [f"{name}.contracts" for name in library]
+    words = [role.command, "--crate-name", role.crate]
+    words += ["--library-crates", ",".join(LIBRARY)] if role.command == "contracts" else []
+    words += ["--tests"] if role.tested else []
+    words += ["--output", made(role.output), "--threads", threads]
+    words += ["--logic-hashes", made(f"{RATTLE}/{step['--logic-hashes'][0]}")]
+    words += [word for value in logic for word in ("--logic", value)]
+    words += ["--checked-logic", made(f"{RATTLE}/{step['--checked-logic'][0]}")]
+    words += ["--no-fallback"] if verdict else []
+    gates = [word for value in IO_VALUES for word in ("--if-io-tests", made(value))] if role.io else []
+    words += gates if verdict else []
+    words += [word for output in role.interfaces for word in ("--interface", made(output))]
+    taken = contracts + ([role.contracts] if role.contracts else [])
+    words += [word for output in taken for word in ("--contracts", made(output))]
+    words += [word for flag, name, path in role.antt for word in (flag, f"{name}={path}")]
+    words += [] if verdict else gates
+    bodies = [*(f"{name}.rtb" for name in library), *role.bodies] if verdict else []
+    theorems = [*(f"{name}.theorem" for name in library if verdict), *role.theorems]
+    words += [word for output in bodies for word in ("--bodies", made(output))]
+    words += [made(output) for output in theorems]
+    words += ["--untracked", role.root] if role.root else []
+
+    beside = [output + (".layouts" if role.command == "typing" else ".below") for output in contracts]
+    beside += [role.contracts + ending for ending in role.beside]
+    products = {COMPILER, *(f"{RATTLE}/{path}" for path, _, _ in step.values()), *role.interfaces, *taken, *beside,
+                *bodies, *theorems, *(IO_VALUES if role.io else ())}
+    return words, [*role.reads, *(path for _, _, path in role.antt)], sorted(products)
+
+
+def values_of(arguments, flag):
+    return [arguments[index + 1] for index, word in enumerate(arguments[:-1]) if word == flag]
+
+
+def pinned(found, pin, what):
+    """This list is the pinned one, by its length and its digest."""
+    refuse_unless((len(found), shared.digest(found)) == pin, f"{what}: {len(found)} with SHA-256 {shared.digest(found)}, not {pin}")
+    return found
+
+
+def check_role(graph, directory, role):
+    """One step has exactly its own command, reads exactly what the command stands for, and each file that it reads
+    has the one maker that it should have. Returns what was bound, for the record."""
+    own = graph.only_artifact(f"{directory}/{role.output}", role.output)
+    action = graph.only_producer(own, role.output)
+    refuse_unless((graph.owner(action), action["mnemonic"]) == maker_of(role.output) and graph.owner(action) == role.owner,
+                  f"unexpected producer of {role.output}: {graph.owner(action)} {action['mnemonic']}")
+    beside = (".layouts", ".below", ".records", ".cache") if role.command == "contracts" else (".cache",)
     same([graph.paths[int(output)] for output in action["outputIds"]],
-         [f"{directory}/{step.output}{ending}" for ending in ("", *step.beside)], f"the files that make {step.output}")
+         [f"{directory}/{role.output}{ending}" for ending in ("", *beside)], f"the files that make {role.output}")
 
-    # The sources: by id, each path once, and none that an action makes.
-    inputs, arguments = graph.inputs(action), graph.arguments(action)
-    sources = {identifier: graph.paths[identifier] for identifier in inputs
-               if not graph.producers.get(identifier) and not graph.paths[identifier].startswith(COMPILER_SOURCES)}
-    selected = [("--spec" if step.specs == "--spec" else "--antt", path) for path in SPECS if step.specs]
-    selected += [("--antt", path) for path in PROOFS if step.proofs]
-    same(sources.values(), [*code, *(path for _, path in selected)], f"the sources of {step.output}")
+    # The command, word for word. Only the number of threads is the machine's.
+    arguments, verdict = graph.arguments(action), role.command == "verdict"
+    logic = pinned(values_of(arguments, "--logic"), LOGIC[verdict][0], f"the logic that {role.output} names")
+    threads = values_of(arguments, "--threads")
+    refuse_unless(len(threads) == 1 and re.fullmatch(r"[1-9]\d{0,2}", threads[0]), f"the threads of {role.output}: {threads}")
+    words, sources, products = expected(role, directory, logic, threads[0])
+    words = [f"{directory}/{COMPILER}", *words]
+    same(arguments, words, f"the command of {role.output}")
+    refuse_unless(arguments == words, f"the command of {role.output} has its words in another order")
 
-    # The selected proofs and specifications, each bound to the one artifact that its value names.
-    antt = {path: identifier for identifier, path in sources.items() if path.endswith(".antt")}
-    values = [(flag, value) for flag in ("--antt", "--spec") for value in flag_values(arguments, flag)]
-    same(values, [(flag, f"{path.split('/', 1)[1]}={path}") for flag, path in selected],
-         f"the proofs and specifications that {step.output} selects")
-    bound = [(flag, value.partition("=")[2], antt[value.partition("=")[2]]) for flag, value in values]
-    refuse_unless(len({identifier for _, _, identifier in bound}) == len(antt), f"{step.output} selects a source twice")
+    # What it reads: each file once, the products from their own makers, and the sources made by nothing.
+    inputs = graph.inputs(action)
+    read = {identifier: graph.paths[identifier] for identifier in inputs}
+    checked = [path.partition("=")[2] + "/" for path in logic]
+    of_logic = {identifier for identifier, path in read.items() if path.endswith(".antt") and path.startswith(tuple(checked))}
+    pinned(sorted(read[identifier] for identifier in of_logic), LOGIC[verdict][1], f"the logic sources of {role.output}")
+    same([path for identifier, path in read.items() if identifier not in of_logic],
+         [*sources, *(f"{directory}/{output}" for output in products)], f"what {role.output} reads")
+    place = {path: identifier for identifier, path in read.items()}
+    for output in products:
+        identifier = graph.only_artifact(f"{directory}/{output}", output)
+        maker = graph.only_producer(identifier, output)
+        refuse_unless(identifier in inputs and (graph.owner(maker), maker["mnemonic"]) == maker_of(output),
+                      f"unexpected producer of {output}, which {role.output} reads: {graph.owner(maker)} {maker['mnemonic']}")
+    made = [path for identifier, path in read.items() if graph.producers.get(identifier) and not path.startswith(directory + "/")]
+    refuse_unless(not made, f"{role.output} reads a source that an action makes: {made[:3]}")
 
-    # What Fang's own actions made: the contracts of this crate with their side files, from one action.
-    contracts = [step.contracts, *(step.contracts + ending for ending in READ_BESIDE)] if step.contracts else []
-    products = [identifier for identifier in inputs if graph.producers.get(identifier) and not all(
-        graph.owner(producer).startswith(f"@@{shared.COMPILER_REPOSITORY}//") for producer in graph.producers[identifier])]
-    same([graph.paths[identifier] for identifier in products], [f"{directory}/{output}" for output in contracts],
-         f"what {step.output} reads of Fang's products, or of another repository's")
-    # The step that makes these contracts is checked too, and it makes all of them. Nothing else may.
-    for output in contracts:
-        graph.only_producer(made(output), output)
-
-    # In the command: those contracts once, and the step's own output once, as `--output`. Nothing else of Fang's.
-    named = [word for word in arguments for path in [word.rpartition("=")[2]]
-             if path.startswith(directory + "/") and not path.startswith(f"{directory}/external/")]
-    same(named, [graph.paths[own], *([f"{directory}/{step.contracts}"] if step.contracts else [])],
-         f"the products of Fang in the command of {step.output}")
-    same(flag_values(arguments, "--output"), [graph.paths[own]], f"the output of {step.output}")
-    taken = flag_values(arguments, "--contracts")
-    for path in taken:
-        maker = graph.only_producer(graph.only_artifact(path, "contracts"), "contracts")
-        refuse_unless(graph.only_artifact(path, "contracts") in inputs and maker["mnemonic"] == "RattleContracts"
-                      and (path == f"{directory}/{step.contracts}"
-                           or graph.owner(maker).startswith(f"@@{shared.COMPILER_REPOSITORY}//library/")),
-                      f"{step.output} takes contracts that are neither its crate's nor the compiler's library's: {path}")
-    refuse_unless(len(set(taken)) == len(taken), f"{step.output} takes contracts twice")
-    return {"output": step.output, "id": own, "owner": step.owner, "code": len(code),
-            "selected": [{"as": flag, "path": path, "id": identifier} for flag, path, identifier in bound],
-            "contracts": [{"path": output, "id": made(output)} for output in contracts]}
+    # The checked logic that it takes was made from these very sources, under the same names.
+    maker = graph.only_producer(place[f"{directory}/{RATTLE}/{shared.LOGIC[verdict]['--checked-logic'][0]}"], "the checked logic")
+    refuse_unless({identifier for identifier in graph.inputs(maker) if not graph.producers.get(identifier)} == of_logic
+                  and values_of(graph.arguments(maker), "--logic") == logic,
+                  f"{role.output} does not read the logic that its checked logic was made from")
+    return {"output": role.output, "id": own, "owner": role.owner, "words": len(words), "inputs": len(inputs),
+            "logic_sources": len(of_logic), "code": sum(path.endswith(".rt") for path in role.reads),
+            "if_io_tests": role.io, "selected": [{"as": flag, "path": path, "id": place[path]} for flag, _, path in role.antt],
+            "products": [{"path": output, "id": place[f"{directory}/{output}"], "maker": maker_of(output)[0]} for output in products]}
 
 
-def check_verdicts(graph, directory):
-    verdicts = [action for action in graph.actions if action["mnemonic"] == "RattleVerdict"]
-    outputs = {f"{directory}/{output}": (owner, taken) for output, owner, taken in VERDICTS}
-    found = [path for action in verdicts for path in (graph.paths[int(item)] for item in action["outputIds"])
-             if not path.endswith(".cache")]
-    same(found, outputs, "the verdicts of the graph")
-    theorems = {graph.only_artifact(f"{directory}/{name}", name): name for name in
-                ("fang.theorem", "fang.typing", "fang.tests.theorem", "fang.tests.linked-theorem")}
-    for action in verdicts:
-        path = next(path for path in (graph.paths[int(item)] for item in action["outputIds"]) if path in outputs)
-        owner, taken = outputs[path]
-        arguments, inputs = graph.arguments(action), graph.inputs(action)
-        refuse_unless(graph.owner(action) == owner, f"unexpected producer of {path}: {graph.owner(action)}")
-        same([name for identifier, name in theorems.items() if identifier in inputs], [taken], f"what {path} takes of Fang")
-        refuse_unless(arguments.count(f"{directory}/{taken}") == 1, f"{path} does not name {taken} once")
-        refuse_unless(arguments.count("--no-fallback") == 1, f"{path} needs --no-fallback once")
-    allowed = {f"{directory}/{output}": made_by for output, made_by in IO_STEPS.items()}
-    weakened = []
+def check_other_steps(graph, directory, bound):
+    """The graph has no verdict beside those that are bound, and no other step of Fang's proves less by a flag."""
+    verdicts = [graph.paths[int(item)] for action in graph.actions if action["mnemonic"] == "RattleVerdict"
+                for item in action["outputIds"]]
+    same([path for path in verdicts if not path.endswith(".cache")],
+         [f"{directory}/{role.output}" for role in bound if role.command == "verdict"], "the verdicts of the graph")
+    own = {f"{directory}/{role.output}" for role in bound}
     for action in graph.actions:
-        if not is_fang(graph, action) or "arguments" not in action:
-            continue
-        arguments, owner = graph.arguments(action), graph.owner(action)
-        weak, outputs = forbidden(arguments), [graph.paths[int(item)] for item in action["outputIds"]]
-        if weak == {"--if-io-tests"} and (owner, action["mnemonic"]) == allowed.get(outputs[0]):
-            same(flag_values(arguments, "--if-io-tests"), [f"{directory}/{value}" for value in IO_VALUES],
-                 f"the values of --if-io-tests for {outputs[0]}")
-            same([word for word in arguments if word.startswith("--if-io-tests")], ["--if-io-tests"] * len(IO_VALUES),
-                 f"how often {outputs[0]} has --if-io-tests")
-            weakened.append(outputs[0])
-        else:
-            refuse_unless(not weak, f"{owner} {action['mnemonic']} is made with {sorted(weak)}")
-    same(weakened, allowed, "the steps with --if-io-tests")
-    return [{"output": output, "owner": owner, "takes": taken,
-             "steps_with_if_io_tests": sorted(name for name, (maker, _) in IO_STEPS.items() if maker == owner)}
-            for output, owner, taken in VERDICTS]
+        proof = action["mnemonic"] in PROOF_STEPS
+        if is_fang(graph, action) and (proof or "arguments" in action) and graph.paths[int(action["outputIds"][0])] not in own:
+            flags = shared.FORBIDDEN + (NARROWING if proof else ())
+            weak = weakening(graph.arguments(action), flags)
+            refuse_unless(not weak, f"{graph.owner(action)} {action['mnemonic']} is made with {sorted(weak)}")
 
 
 def code_of(text):
@@ -277,13 +364,15 @@ def sources_of(root):
 
 def check(raw, code):
     """Check the graph and return what was bound."""
-    graph = shared.Graph(raw)
+    graph = Graph(raw)
     ending = "/fang.typing"
     found = [path[:-len(ending)] for path in graph.paths.values()
              if path.endswith(ending) and shared.OUTPUT_DIRECTORY.fullmatch(path[:-len(ending)])]
     refuse_unless(len(found) == 1, "missing or repeated output directory")
-    return {"steps": [check_step(graph, found[0], step, code) for step in STEPS],
-            "verdicts": check_verdicts(graph, found[0])}
+    bound = roles(code)
+    record = [check_role(graph, found[0], role) for role in bound]
+    check_other_steps(graph, found[0], bound)
+    return {"steps": record}
 
 
 if __name__ == "__main__":
@@ -295,11 +384,8 @@ if __name__ == "__main__":
     check_writer(lambda path: (ROOT / path).read_text(encoding="utf-8"), sources)
     record = check(json.loads(options.graph.read_text(encoding="utf-8")), sources)
     for row in record["steps"]:
-        print(f"{row['output']}: {row['code']} sources of code; "
-              + ", ".join(f"{item['as']} {item['path']} = {item['id']}" for item in row["selected"])
-              + "".join(f"; reads {item['path']} = {item['id']}" for item in row["contracts"]), flush=True)
-    for row in record["verdicts"]:
-        print(f"{row['output']}: takes {row['takes']}, --no-fallback once; steps of its target with "
-              f"--if-io-tests: {', '.join(row['steps_with_if_io_tests']) or 'none'}", flush=True)
+        print(f"{row['output']}: made by {row['owner']} with exactly its {row['words']} words"
+              f"{', with --if-io-tests,' if row['if_io_tests'] else ''} from {row['inputs']} files: {row['logic_sources']} of logic, "
+              f"{row['code']} of code, {len(row['selected'])} selected, {len(row['products'])} products of their own makers", flush=True)
     if options.record:
         options.record.write_text(json.dumps(shared.scrubbed(record), indent=1, sort_keys=True) + "\n", encoding="utf-8")
