@@ -139,7 +139,9 @@ def by_end(data):
 
 
 def said(error):
-    """The kind of an error and its text. That of the system can have the path of a file, so there it is the reason alone."""
+    """The kind of an error and its text. That of the system or of a process that hangs can have a path, so there it is the reason alone."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return [h.kind_of(error), f"no end after {error.timeout} s"]
     return [h.kind_of(error), isinstance(error, OSError) and error.strerror or str(error)]
 
 
@@ -247,10 +249,10 @@ def counters(pid):
                 server_ns=time.clock_gettime_ns(clock_id), client_ns=time.process_time_ns(), wall_ns=time.monotonic_ns())
 
 
-def known(path):
-    """What a file of the kernel says, or that this host does not show it. Never a zero in its place."""
+def known(path, empty=UNAVAILABLE):
+    """What a file of the kernel says, or that this host does not show it. Never a zero in its place. `empty` is what no text means."""
     try:
-        return Path(path).read_text().strip() or UNAVAILABLE
+        return Path(path).read_text().strip() or empty
     except OSError:
         return UNAVAILABLE
 
@@ -306,7 +308,8 @@ def tightest(limits):
 
 def cpu_limits(groups):
     """The quota with its period, the CPUs that each group may use, and what tells whether it could have them and is the root of the host."""
-    return [{name: known(group / name) for name in LIMITS} for group in groups] or UNAVAILABLE
+    # A group with no controllers says so with an empty list.
+    return [{name: known(group / name, "" if name == "cgroup.controllers" else UNAVAILABLE) for name in LIMITS} for group in groups] or UNAVAILABLE
 
 
 def taken(cpus, groups, stat=Path("/proc/stat")):
@@ -368,6 +371,7 @@ def exercise(pid, port, case, data, cpus):
         after = counters(pid)
         data["host"].append(taken(used, groups))
         data.update(after=after, finish_ns=finish)
+        require(after["wall_ns"] - max(finish, origin + case.window) <= SECOND, "the clocks stopped too late")
         require(data["idle_after"] == case.idle and all(c.silent() for c in held), "lost idle connection")
     require(load.settle(0) == 0, "server sockets remain after workload")
     data["interval"] = {key: after[key] - before[key] for key in before}
@@ -674,7 +678,7 @@ def possible(row, before, ticks):
     cpus = len({*row["server_cpus"], *row["client_cpus"]})
     # The clocks are read one after the other, so an interval can be a little longer than that of the wall.
     require(all(type(row[name][clock]) is int and row[name][clock] >= 0 for name in ("before", "after", "interval") for clock in ("ticks", "server_ns", "client_ns", "wall_ns"))
-            and all(row["interval"][name] <= cpus * wall + SECOND // 10 for name in ("server_ns", "client_ns")) and row["interval"]["ticks"] <= (cpus * wall / SECOND + 1) * ticks, f"sample {number} has CPU time that no process can have")
+            and row["interval"]["server_ns"] + row["interval"]["client_ns"] <= cpus * wall + SECOND // 10 and row["interval"]["ticks"] <= (cpus * wall / SECOND + 1) * ticks, f"sample {number} has CPU time that no process can have")
     require(before is None or before["after"]["wall_ns"] <= row["before"]["wall_ns"] and before["after"]["client_ns"] <= row["before"]["client_ns"], f"sample {number} began before the one before it had ended")
     # The clocks start 5 ms before the schedule: behind the setup of connections that stay open, and before that of the others.
     lead = -5_000_000
@@ -713,6 +717,7 @@ def accept(meta, rows, text, end, samples):
     require(end == dict({name: meta[name] for name in ("boot", "group", "cpu_limits", "affinity")}, binaries=images, samples_sha256=samples), "the run did not end with these samples and servers, in the same place")
     require(all(meta[name] == UNAVAILABLE or type(meta[name]) is str and re.fullmatch(form, meta[name]) for name, form in (("boot", "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"), ("group", "[0-9a-f]{64}"))),
             "the run does not name its boot and its control group as this driver does")
+    require(type(meta["ticks"]) is int and 0 < meta["ticks"] <= 1000, "no kernel counts in such ticks")
     limits, groups = tightest(meta["cpu_limits"]), 0 if meta["cpu_limits"] == UNAVAILABLE else len(meta["cpu_limits"])
     require(limits["cpus"] == UNAVAILABLE or set(meta["affinity"]) <= cpus_of(limits["cpus"]), "the run had CPUs that its control group does not")
     require(meta["affinity"] == sorted(map(int, meta["topology"])), "the topology is not that of the allowed CPUs")

@@ -363,14 +363,15 @@ class Measuring(unittest.TestCase):
             p.exercise(1, 2, case, data, {2, 3})
         self.assertEqual((steps, data["host"]), ([[0, 1, 2, 3], "clock", "clock", [0, 1, 2, 3]], [1, 4]))
 
-    def exercised(self, case=None, listeners=1, occupied=None, settle=None, silent=True):
+    def exercised(self, case=None, listeners=1, occupied=None, settle=None, silent=True, late=0):
         """One sample of nothing, with these sockets seen by the server."""
         case = case or p.Case("idle", 32, 100, idle=2)
         load = unittest.mock.Mock(listeners=listeners, occupied=lambda: case.idle if occupied is None else occupied, settle=settle or (lambda count: count))
         client = unittest.mock.MagicMock()
         client.__enter__.return_value.silent.return_value = silent
         data, begun = dict(server_cpus=[0], client_cpus=[1]), []
-        with unittest.mock.patch.object(p, "counters", lambda pid: dict(wall_ns=0)), unittest.mock.patch.object(p.h, "Load", lambda *_, **__: load), \
+        clock = iter([dict(wall_ns=0), dict(wall_ns=late)])
+        with unittest.mock.patch.object(p, "counters", lambda pid: next(clock)), unittest.mock.patch.object(p.h, "Load", lambda *_, **__: load), \
                 unittest.mock.patch.object(p.h, "Client", lambda port: client), unittest.mock.patch.object(p, "taken", lambda *_: 0), \
                 unittest.mock.patch.object(p, "wait_until", lambda due: None), \
                 unittest.mock.patch.object(p, "run_streams", lambda case, load, begin, data, cpus: begun.append("origin_ns" in data) or case.persistent and begin()):
@@ -381,7 +382,7 @@ class Measuring(unittest.TestCase):
         """Connections that open anew have their clocks started before the first; those that stay open start them themselves."""
         self.assertEqual((self.exercised(), self.exercised(self.open())), ([True], [False]))
         for given, reason in ((dict(listeners=2), "only the listener"), (dict(occupied=1), "initial idle"), (dict(settle=lambda count: count - 1 if count else 0), "lost idle"),
-                              (dict(silent=False), "lost idle"), (dict(settle=lambda count: count or 1), "remain after")):
+                              (dict(silent=False), "lost idle"), (dict(late=time.monotonic_ns() + 10 ** 15), "stopped too late"), (dict(settle=lambda count: count or 1), "remain after")):
             with self.subTest(given), self.assertRaisesRegex(p.h.Failure, reason):
                 self.exercised(**given)
 
@@ -540,7 +541,8 @@ class Host(unittest.TestCase):
         (self.root / "a" / "cpuset.cpus.effective").write_text("0-2\n")
         (self.root / "a" / "b" / "cpu.max").write_text("\n")
         nothing = dict.fromkeys(p.LIMITS, "unavailable")
-        self.assertEqual(p.cpu_limits(self.groups("0::/a/b\n")), [nothing, nothing | {"cpu.max": "150000 100000", "cpuset.cpus.effective": "0-2"}, nothing])
+        (self.root / "a" / "b" / "cgroup.controllers").write_text("\n")
+        self.assertEqual(p.cpu_limits(self.groups("0::/a/b\n")), [nothing | {"cgroup.controllers": ""}, nothing | {"cpu.max": "150000 100000", "cpuset.cpus.effective": "0-2"}, nothing])
         self.assertEqual(p.cpu_limits([]), "unavailable")
 
     def test_the_time_that_the_host_took(self):
@@ -586,7 +588,7 @@ class Host(unittest.TestCase):
                 ([group("max 100000", "0-1"), group("150000 100000", "0-3"), group("400000 100000"), root("0-7")], 1.5, "0-1"), ([group("max 100000"), root("0-3")], "max", "0-3"), ([root("0-3")], "max", "0-3"),
                 ([group("100000 100000"), group("50000 100000"), root()], 0.5, none),
                 # Without its file a group has no quota only if it can have none.
-                ([group("100000 100000"), group(none, controllers="io pids"), root()], 1.0, none), ([group("100000 100000"), group(none), root()], none, none), ([group("100000 100000"), group(none, controllers=none), root()], none, none),
+                ([group("100000 100000"), group(none, controllers="io pids"), root()], 1.0, none), ([group(none, controllers=""), group("100000 100000"), root()], 1.0, none), ([group("100000 100000"), group(none), root()], none, none), ([group("100000 100000"), group(none, controllers=none), root()], none, none),
                 # What is above the last group that can be seen is not known, whatever that one says.
                 *(([group("100000 100000", "0"), top], none, "0") for top in (group("max 100000"), group("50000 100000"), group(none), group(none, controllers="io"), group(none, controllers=none, kind=none))),
                 ([group("max 100000", "0-3")], none, "0-3"), ([group(none, controllers=none, kind=none)], none, none), (none, none, none)):
@@ -618,6 +620,12 @@ class Host(unittest.TestCase):
         self.assertNotEqual(found["group"], ours)
         # A hash of the path alone could be found again by trying every user.
         self.assertNotIn(found["group"], [hashlib.sha256(text).hexdigest() for text in (b"0::/theirs", b"0::/theirs\n")])
+
+    def test_an_error_does_not_have_a_path(self):
+        private = "/home/somebody/server"
+        for error, text in ((FileNotFoundError(2, "No such file or directory", private), "No such file or directory"), (p.subprocess.TimeoutExpired([private], 10), "no end after 10 s"),
+                            (ConnectionResetError("lane 2"), "lane 2"), (p.h.Failure("wrong body"), "wrong body")):
+            self.assertEqual(p.said(error), [p.h.kind_of(error), text])
 
     def test_the_name_of_somebodys_machine_is_not_kept(self):
         for where, name in (("github-hosted", "GitHub Actions 7"), ("self-hosted", "unavailable"), (None, "unavailable")):
@@ -901,8 +909,9 @@ class Records(unittest.TestCase):
                 (row(lambda found: found["connections"].pop()), "missing stream connection"), (row(lambda found: found["streams"][0].__setitem__(2, 0)), "other streams"),
                 *((update(**new), "ended before") for new in (dict(finish_ns=rows[2]["origin_ns"]), dict(origin_ns=rows[2]["origin_ns"] + 1), dict(origin_ns=rows[2]["origin_ns"] - 1))),
                 (row(lambda found: [found[name].update(wall_ns=found[name]["wall_ns"] - 1) for name in ("before", "after")]), "ended before"),
-                *((shorter(place), "ended before") for place in ("finish", "window")), (longer(finish_ns=6), "measured for longer"), (longer(after=2), "measured for longer"),
-                *((used(**new), "no process can have") for new in (dict(server_ns=-1), dict(client_ns=-1), dict(ticks=-1), dict(server_ns=10 ** 12), dict(client_ns=10 ** 12), dict(ticks=10 ** 6))),
+                *((shorter(place), "ended before") for place in ("finish", "window")), (row(lambda found: found.update(finish_ns=found["after"]["wall_ns"] + 1)), "ended before"), (longer(finish_ns=6), "measured for longer"),
+                *((lambda meta, rows, ticks=ticks: meta.update(ticks=ticks), "no kernel counts") for ticks in (0, 10 ** 9, "100", True)), (longer(after=2), "measured for longer"),
+                *((used(**new), "no process can have") for new in (dict(server_ns=-1), dict(client_ns=-1), dict(ticks=-1), dict(server_ns=10 ** 12), dict(client_ns=10 ** 12), dict(server_ns=8 * 10 ** 9, client_ns=8 * 10 ** 9), dict(ticks=10 ** 6))),
                 (row(lambda found: [found[part].update(client_ns=found[part]["client_ns"] - 2 * 10 ** 9 + 10 ** 6) for part in ("before", "after")]), "began before"),
                 *((row(lambda found, new=new: [part.update(new) for part in found["process"]]), "started before the one before it") for new in (dict(started=7), dict(pid=0), dict(pid=-4), dict(pid="9"))),
                 (row(lambda found: found["streams"].__setitem__(slice(3, 5), found["streams"][4:2:-1])), "in another order"), (row(lambda found: found["connections"].reverse()), "in another order"),
