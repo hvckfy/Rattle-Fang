@@ -576,6 +576,28 @@ class Host(unittest.TestCase):
             with self.subTest(reason), self.assertRaisesRegex(p.h.Failure, reason):
                 p.lost(*pair)
 
+    def test_a_counter_goes_on_over_all_samples(self):
+        """Each counter for itself, against its last known value, wherever that was."""
+        def sample(*observed):
+            return dict(host=observed)
+        group = dict(nr_periods=9, nr_throttled=5, throttled_usec=50)
+        for name in p.THROTTLE:
+            less, known = dict(group, **{name: group[name] - 1}), {}
+            p.going_on(sample(dict(steal={}, throttled=[p.UNAVAILABLE, group]), dict(steal={}, throttled=p.UNAVAILABLE)), known)
+            self.assertEqual(known, {(1, key): value for key, value in group.items()})
+            for hidden in (p.UNAVAILABLE, [group, p.UNAVAILABLE]):
+                p.going_on(sample(dict(steal={}, throttled=hidden)), known)
+            with self.subTest(name), self.assertRaisesRegex(p.h.Failure, "went back"):
+                p.going_on(sample(dict(steal={}, throttled=[group, less])), known)
+        for value in (True, 1.0, "1", None):
+            for observed in (dict(steal={"0": value}, throttled=p.UNAVAILABLE), dict(steal={}, throttled=[dict(group, nr_periods=value)])):
+                with self.subTest(value=value), self.assertRaises((p.h.Failure, TypeError)):
+                    p.going_on(sample(observed), {})
+
+    def test_a_group_that_cannot_be_seen_has_no_hash(self):
+        with unittest.mock.patch.object(p, "known", lambda path: p.UNAVAILABLE):
+            self.assertEqual(p.group_of(), p.UNAVAILABLE)
+
     def test_the_limits_that_hold(self):
         none = p.UNAVAILABLE
 
@@ -902,7 +924,7 @@ class Records(unittest.TestCase):
                 (lambda meta, rows: meta["cpu_limits"].pop(0), "what the host took"),
                 *((update(host=host), "what the host took") for host in ([dict(seen(), steal={})] * 2, [seen(6, 2)] * 3)),
                 *((update(**new), "another listener queue") for new in (dict(queue=dict(limit=1, waiting=0)), dict(queue=dict(limit=None), queue_after=dict(limit=None)))),
-                *((update(**new), "connections open") for new in (dict(idle_before=1), dict(idle_after=1), dict(occupied=[3]), dict(occupied=[]))),
+                *((update(**new), "connections open") for new in (dict(idle_before=1), dict(idle_after=1), dict(idle_before=1, idle_after=1), dict(occupied=[3]), dict(occupied=[]))),
                 *((row(lambda found, new=new: found["connections"].__setitem__(1, new)), reason) for new, reason in (
                     ([0, 0, -2, -1, 2], "missing stream connection"), ([1, 9, -2, -1, 2], "missing stream connection"), ([1, 0, -5_000_000, -7_000_000, rows[2]["connections"][1][4]], "opened before"),
                     ([1, 0, -7_000_000, -5_000_000, -3], "after the end"), ([1, 0, -7_000_000, -4_999_999, rows[2]["connections"][1][4]], "opened at another time"), ([1, 0, -10 ** 12, -5_000_000, rows[2]["connections"][1][4]], "opened at another time"))),
@@ -911,7 +933,7 @@ class Records(unittest.TestCase):
                 (row(lambda found: [found[name].update(wall_ns=found[name]["wall_ns"] - 1) for name in ("before", "after")]), "ended before"),
                 *((shorter(place), "ended before") for place in ("finish", "window")), (row(lambda found: found.update(finish_ns=found["after"]["wall_ns"] + 1)), "ended before"), (longer(finish_ns=6), "measured for longer"),
                 *((lambda meta, rows, ticks=ticks: meta.update(ticks=ticks), "no kernel counts") for ticks in (0, 10 ** 9, "100", True)), (longer(after=2), "measured for longer"),
-                *((used(**new), "no process can have") for new in (dict(server_ns=-1), dict(client_ns=-1), dict(ticks=-1), dict(server_ns=10 ** 12), dict(client_ns=10 ** 12), dict(server_ns=8 * 10 ** 9, client_ns=8 * 10 ** 9), dict(ticks=10 ** 6))),
+                *((used(**new), "no process can have") for new in (dict(server_ns=-1), dict(client_ns=-1), dict(ticks=-1), dict(ticks=1.5), dict(server_ns=1.5), dict(server_ns=10 ** 12), dict(client_ns=10 ** 12), dict(server_ns=8 * 10 ** 9, client_ns=8 * 10 ** 9), dict(ticks=10 ** 6))),
                 (row(lambda found: [found[part].update(client_ns=found[part]["client_ns"] - 2 * 10 ** 9 + 10 ** 6) for part in ("before", "after")]), "began before"),
                 *((row(lambda found, new=new: [part.update(new) for part in found["process"]]), "started before the one before it") for new in (dict(started=7), dict(pid=0), dict(pid=-4), dict(pid="9"))),
                 (row(lambda found: found["streams"].__setitem__(slice(3, 5), found["streams"][4:2:-1])), "in another order"), (row(lambda found: found["connections"].reverse()), "in another order"),
@@ -923,7 +945,7 @@ class Records(unittest.TestCase):
                 (row(lambda found: found["metrics"].update(completed_ops_s=1)), "other metrics"),
                 (row(lambda found: found["streams"][7].__setitem__(5, found["streams"][7][5] + 10 ** 6)), "other metrics"),
                 (row(lambda found: [stream.__setitem__(0, 4) for stream in found["streams"] if stream[0] == 0]), "other streams"),
-                (row(lambda found: found["streams"].__setitem__(7, found["streams"][6])), "other streams"),
+                (row(lambda found: found["streams"].__setitem__(7, found["streams"][6])), "other streams"), (row(lambda found: found["streams"].insert(7, list(found["streams"][6]))), "other streams|completed 513 of 512"),
                 (row(lambda found: found["streams"].pop()), "completed 511 of 512")):
             changed = copy.deepcopy(meta), [copy.deepcopy(row) if number == 2 else row for number, row in enumerate(rows)]
             change(*changed)
