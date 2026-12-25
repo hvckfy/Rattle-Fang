@@ -33,6 +33,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as mime-lookup-media_type-default_tactic
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same
@@ -41,7 +42,6 @@ pub ruleset protocol-head_lines-default_tactic = (auto, next_plain_byte)
 pub ruleset html-escaping-default_tactic = (auto, append-nil, append_assoc, escaped_is_no_shorter)
 pub ruleset mime-lookup-last_extension-default_tactic = (auto, last_dot, no_dot_before)
 pub ruleset mime-lookup-is_spelled-default_tactic = (auto, same_but_case_is_tested)
-pub from Rattle.core.specs.Lemmas.Auto use auto as mime-lookup-media_type-default_tactic
 
 pub protocol-head_lines-impl-Lines-run-returns {𝓁} : needs.protocol-head_lines-impl-Lines-run-returns-goal {𝓁}
 protocol-head_lines-impl-Lines-run-returns known =
