@@ -129,13 +129,13 @@ pub found_origins_are_listed : (listed : List (List ℕ)) (origin : List ℕ)
     → (i : ℕ) × HasAt listed i origin
 found_origins_are_listed [] origin found = absurd (grind only found)
 found_origins_are_listed (first ∷ listed) origin found =
-    first_or_later (same_bytes first origin) refl
+    first_or_later (found_origins_are_listed listed origin) (same_bytes first origin) refl
   where
-    first_or_later : (same : Bool) → same_bytes first origin ≡ same → (i : ℕ) × HasAt (first ∷ listed) i origin
-    first_or_later true same = (zero, grind (same_bytes_are_equal first origin))
-    first_or_later false differs =
-        let (i, at) = found_origins_are_listed listed origin (grind only (found, differs)) in
-        (suc i, at)
+    first_or_later : (has listed origin ≡ true → (i : ℕ) × HasAt listed i origin)
+        → (same : Bool) → same_bytes first origin ≡ same
+        → (i : ℕ) × HasAt (first ∷ listed) i origin
+    first_or_later later true same = (zero, grind (same_bytes_are_equal first origin))
+    first_or_later later false differs = let (i, at) = later (grind only (found, differs)) in (suc i, at)
 
 -- A policy that allows any origin lists none, and answers `*` even without an `Origin` or with several.
 pub any_origin_gets_the_wildcard : (fields : List (RefValue (List ℕ)))
