@@ -591,8 +591,13 @@ class ProfileTests(unittest.TestCase):
         self.assertLess(publish.index("arm_cancel"), publish.index("DEFERRED_WAIT"))
         self.assertLess(publish.index("Completion::Terminal"), publish.index("slot.parked"))
         self.assertLess(publish.index("slot.parked"), publish.index("note_deferred_publication"))
-        resume = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "deferred.take()" in old)
+        resume = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "if !refunded" in old)
+        self.assertLess(resume.index("if !refunded"), resume.index("Completion::Resumed"))
         self.assertLess(resume.index("Completion::Resumed"), resume.index("drop(wait)"))
+        for original, replacement in prepare_core.DEFERRED_LIFECYCLE.items():
+            self.assertEqual(prepare_core.replace_once(original, original, replacement), replacement)
+            with self.assertRaises(ValueError):
+                prepare_core.replace_once(original + original, original, replacement)
         terminal = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "remove_wait" in old)
         self.assertLess(terminal.index("profile_wait.take()"), terminal.index("remove_wait"))
         for replacement in prepare_core.DEFERRED_CALLBACKS.values():
