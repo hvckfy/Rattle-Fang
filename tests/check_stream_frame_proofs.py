@@ -239,10 +239,19 @@ FOOTER = re.compile(r"found (\d+) errors?")
 QUOTED = re.compile(r"error: .*|\d+ \|.*|Use --sandbox_debug .*|\[[\d,]+ / [\d,]+\] .*")
 # A word of trouble anywhere in a line that Bazel prints outside the output of an action or a test. Its count of actions
 # that ran without a sandbox, "6 internal", is none.
-BROKEN = re.compile(r"(?i)\b(?:fatal|errors?|fail(?:s|ed|ures?)?|panic(?:s|ked)?|thread '|crash(?:es|ed)?|killed|aborted|segmentation|"
-                    r"traceback|stack overflow|out of memory|signal \d+|terminated|internal (?:compiler )?error|dumped core)\b"
+BROKEN = re.compile(r"(?i)\b(?:fatal|errors?|fail(?:s|ed|ures?)?|panic(?:s|ked)?|thread '|crash(?:es|ed)?|killed|segmentation|"
+                    r"traceback|stack overflow|out of memory|\w+error|signal \d+|sig[a-z]{3,4}|time(?:d )?out|terminated|abort\w*|internal (?:compiler )?error|dumped core)\b"
                     r"|^\s*found \d+ errors?|^\s*internal\b|overflowed its stack")
-# What Bazel prints after the end of a build that failed, and in the summary before it.
+# Every kind of line that Bazel prints before a report or a trial and between the outputs of the actions. A line of any
+# other kind refuses the run, and so does one with a word of trouble. The compiler itself says when memory is short.
+ORDINARY = re.compile(
+    r"\s*|Computing main repo mapping: .*|Loading: .*|Analyzing: .*| {4}(?:currently loading|Fetching)\b.*"
+    r"|Starting local Bazel server \([\d.]+\) and connecting to it\.\.\."
+    r"|INFO: (?:|Invocation ID: [\da-f-]+|Analyzed .*|Found \d+ (?:test )?targets?\.\.\.|Elapsed time: .*|\d+ process(?:es)?\b.*"
+    r"|Build completed successfully, \d+ total actions?|From (?:Checking|Running|Testing) .*)"
+    r"|\[[\d,]+ / [\d,]+\] .*|Target \S+ up-to-date:|  bazel-bin/\S+"
+    r"|antt: memory is short, so some of the \d+ jobs wait at times: .*")
+# Two lines more in the summary of a build that proofs refused.
 FAILED_BUILD = re.compile(r"Target //:fang failed to build|Use --verbose_failures to see the command lines of failed build steps\.")
 # What Bazel prints right before it starts the quick trial, whose own output follows.
 STARTED = "INFO: Running command line: bazel-bin/fang.dev <args omitted>"
@@ -316,7 +325,7 @@ def declared_tests(work):
 def failing_tests(run, name, inventory):
     """What failed, each with its reason, in a run that reached its end and ran exactly the tests of the inventory.
 
-    The output is read whole: the build without a word of trouble, one report
+    The output is read whole: the build with Bazel's ordinary lines only, one report
     of the runner, and Bazel's summary of this one target. In the report each
     line is a test's result, belongs to the one panic of the failed test that
     it comes before, or is the runner's count, which is the last.
@@ -350,7 +359,7 @@ def failing_tests(run, name, inventory):
         raise AssertionError(f"{name}: exit code {run.returncode} and the count {last!r} do not fit its results")
     before = run.stdout[:reports[0].start()].splitlines()
     told = [line for line in before if FAILED_TARGET.fullmatch(line)]
-    trouble = [line for line in before if BROKEN.search(line) and line not in told]
+    trouble = unusual(line for line in before if line not in told)
     if trouble or len(told) != (1 if failing else 0):
         raise AssertionError(f"{name}: trouble before the report: {trouble or told}")
     if not AFTER[bool(failing)].fullmatch(run.stdout[reports[0].end():]):
@@ -409,6 +418,11 @@ def enclosing(text, line):
     return heads[-1] if heads else None
 
 
+def unusual(lines):
+    """The lines that Bazel does not print in a run without trouble."""
+    return [line for line in lines if not ORDINARY.fullmatch(line) or BROKEN.search(line)]
+
+
 def diagnostics(lines, whose, wrong):
     """The refusals that a theorem action or the quick trial prints: [(message, path, line)] and how many lines they
     take. No two are alike, each has a place in a source, and the compiler's count of them ends them."""
@@ -447,10 +461,10 @@ def refusals(run, name):
             found[failed[1]], taken = diagnostics(lines[number:], failed[1], wrong)
             number += taken
         elif line == END:
-            if sorted(found) != sorted(OWNERS) or any(BROKEN.search(rest) for rest in lines[number:]):
+            if sorted(found) != sorted(OWNERS) or any(rest.strip() for rest in lines[number:]):
                 raise wrong(f"both production and test theorem must reject it, and nothing after them: {sorted(found)}")
             return found
-        elif BROKEN.search(line) and not FAILED_BUILD.fullmatch(line):
+        elif not FAILED_BUILD.fullmatch(line) and unusual([line]):
             raise wrong(f"unattributed or repeated: {line}")
     raise wrong("the output has no end")
 
@@ -491,7 +505,7 @@ def contract_of(function, answers):
 
 def require_refused(run, contracts, name):
     """Each of these contracts refused the code in the quick trial, and nothing else did. The trial ends with exit code 1
-    and its count of errors, and Bazel starts it once, without a word of trouble."""
+    and its count of errors, and Bazel starts it once, after nothing but its ordinary lines."""
     def wrong(what):
         return AssertionError(f"not rejected by exactly the contracts of {name}: {what}")
 
@@ -499,7 +513,7 @@ def require_refused(run, contracts, name):
     if run.returncode != 1 or lines.count(STARTED) != 1:
         raise wrong(f"exit code {run.returncode}, started {lines.count(STARTED)} times")
     start = lines.index(STARTED) + 1
-    trouble = [line for line in lines[:start] if BROKEN.search(line)]
+    trouble = unusual(lines[:start - 1])
     if trouble:
         raise wrong(f"trouble before the trial: {trouble}")
     errors, taken = diagnostics(lines[start:], "the trial", wrong)

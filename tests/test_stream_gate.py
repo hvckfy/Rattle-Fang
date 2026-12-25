@@ -28,6 +28,9 @@ CONTRACT = "`stream-frame-plain` has goals that its tactic doesn't prove"
 FAILED = ("ERROR: /tmp/work/BUILD.bazel:3:15: Checking the theorem of {0} failed: (Exit 1): rattle failed: error executing "
           "RattleTheorem command (from _library rule target {0}) bazel-out/bin/rattle theorem ... (remaining 9 arguments "
           "skipped)\n\nUse --sandbox_debug to see verbose messages from the sandbox\n")
+# Lines that no run without trouble prints, wherever Bazel's own lines stand.
+STRANGE = ("java.lang.OutOfMemoryError: Java heap space", "rattle: cannot read src/lib.rt", "Aborting.", "TIMEOUT", "WARNING: build timed out",
+           "rattle: assertion violated", "[1 / 2] SIGSEGV", "[1 / 2] fatal: unexpected failure", "INFO: something else", "WARNING: x")
 PROGRESS = "[8 / 9] Checking the theorem of //:fang.tests; 53s disk-cache, processwrapper-sandbox\n"
 
 
@@ -88,10 +91,10 @@ class Refusals(unittest.TestCase):
                     "  error: a second one", "  fatal runtime error: stack overflow", "     thread 'main' overflowed its stack",
                     "rattle: internal compiler error")),
                 *(("unattributed", refused().replace("INFO: Found", line + "\nINFO: Found"), 1) for line in (
-                    "INFO: fatal: unexpected failure", "INFO: From Linking: a crash", "INFO: one action failed", "rattle dumped core",
+                    "INFO: fatal: unexpected failure", "INFO: From Linking: a crash", "INFO: one action failed", "rattle dumped core", *STRANGE,
                     "  error: x", "rattle: internal compiler error", "rattle: compiler crashed", "  thread 'main' overflowed")),
                 *(("nothing after", refused(end=gate.END + "\n" + line + "\n"), 1) for line in (
-                    "  error: x", "rattle: compiler crashed", "INFO: fatal: unexpected failure")),
+                    "  error: x", "rattle: compiler crashed", "INFO: fatal: unexpected failure", *STRANGE)),
                 ("unattributed", refused().replace("INFO: Found", "FATAL: bazel crashed\nINFO: Found"), 1),
                 ("unattributed", refused().replace("INFO: Found", "ERROR: another action failed\nINFO: Found"), 1),
                 ("no end", refused(end=""), 1),
@@ -129,6 +132,7 @@ class Refusals(unittest.TestCase):
                         "rattle: internal compiler error", "Segmentation fault (core dumped)", "ERROR: another action failed"):
             cases += [("trouble before", head + trouble + "\n" + start + one + count, 1), ("more follows", good + trouble + "\n", 1),
                       ("unexpected output", head + start + trouble + "\n" + one + count, 1), ("unexpected output", head + start + one + trouble + "\n" + count, 1)]
+        cases += [("trouble before", head + trouble + "\n" + start + one + count, 1) for trouble in STRANGE]
         for reason, text, code in cases:
             with self.subTest(reason=reason, text=text[-300:]), self.assertRaisesRegex(AssertionError, reason):
                 trial(text, code)
@@ -224,7 +228,7 @@ class Tests(unittest.TestCase):
             refuse("more than Bazel's summary", text.replace(line, line + count))
             for trouble in ("INFO: fatal: unexpected failure", "FATAL: bazel crashed", "ERROR: Build failed", "error: x", "  error: x",
                             "thread 'main' panicked at src/check.rs:1:1:", "rattle: internal compiler error", "Segmentation fault",
-                            "INFO: From Linking: killed", self.TOLD.strip().replace("Exit 1", "Exit 2"), "rattle dumped core"):
+                            "INFO: From Linking: killed", self.TOLD.strip().replace("Exit 1", "Exit 2"), "rattle dumped core", *STRANGE):
                 refuse("trouble before the report", text.replace(self.BUILD, self.BUILD + trouble + "\n"))
                 refuse("trouble before the report", trouble + "\n" + text)
                 refuse("belongs to no test", text.replace(head, head + trouble + "\n"))
@@ -423,6 +427,16 @@ def graph_controls(text):
                 inputs[:] = [item for item in inputs if not edit.view.paths[item].startswith(folder)]
         return change
 
+    def variables(output, change):
+        return lambda edit: change(edit.action(output).setdefault("environmentVariables", []))
+
+    def twin(output, path):
+        """The step reads another artifact with the path of this source."""
+        def change(edit):
+            inputs = edit.inputs(output)
+            inputs[inputs.index(edit.artifact(path))] = edit.new(path)
+        return change
+
     def another_verdict(edit):
         edit.raw["actions"].append(dict(edit.action("protocol_test_harness.verdict"), outputIds=[edit.new(edit.path("other.verdict"))]))
 
@@ -434,7 +448,7 @@ def graph_controls(text):
     checked = [f"{guard.RATTLE}/bazel/{name}" for name in ("checked_logic", "checked_linux_logic")]
     for output, role in bound.items():
         command, reads = f"the command of {output}: ", f"what {output} reads"
-        verdict, products = role.command == "verdict", [row["path"] for row in kept[output]["products"]]
+        verdict, compiled, products = role.command == "verdict", role.command in guard.SECOND, [row["path"] for row in kept[output]["products"]]
         # Flags with which a step proves less, or another output: each alone, and with a value in both forms.
         for flag in (*guard.NARROWING, "--axiom", "--unproved-module", "--sliced", "--fallback"):
             cases += [(command, words(output, *more, at="--output")) for more in ((flag,), (flag, "x"), (flag + "=x",))]
@@ -448,7 +462,7 @@ def graph_controls(text):
         named = [product for product in products if not product.endswith((".below", ".records", ".layouts"))]
         cases += [(command, copied(output, product)) for product in named]
         # A library's contracts, or its theorem and its bodies, gone from the command and from the inputs alike.
-        for name in library:
+        for name in library if not compiled else ():
             if verdict:
                 cases += [(command, both(without(output, "--bodies", f"={name}.rtb"), word(output, f"={name}.theorem"),
                                          unread(output, f"={name}.rtb", f"={name}.theorem")))]
@@ -470,26 +484,34 @@ def graph_controls(text):
         cases += [] if guard.shared.HARNESS_ROOT in role.reads else [(reads, read_known(output, guard.shared.HARNESS_ROOT))]
         cases += [(command, both(read(output, "proofs/Extra.antt"), words(output, "--antt", "Extra.antt=proofs/Extra.antt")))]
         # The logic: one directory less, one source less, one source more.
-        cases += [("the logic that", without_logic("RattleContracts", [output])),
-                  ("the logic sources", unread(output, f"{guard.RATTLE}/logic/contracts/src/Lib.antt")),
-                  ("the logic sources", read(output, f"{guard.RATTLE}/logic/contracts/src/Extra.antt")),
-                  ("the logic that", words(output, "--logic", "Extra=proofs"))]
+        lemmas = f"{guard.RATTLE}/logic/contracts/src/"
+        cases += [(command, words(output, "--logic", "Extra=proofs")), (reads, read_known(output, lemmas + "Lib.antt"))] if compiled else [
+            ("the logic that", without_logic("RattleContracts", [output])), ("the logic sources", unread(output, lemmas + "Lib.antt")),
+            ("the logic sources", read(output, lemmas + "Extra.antt")), ("the logic that", words(output, "--logic", "Extra=proofs"))]
+        # Its environment.
+        cases += [("the environment", variables(output, lambda found: found.append({"key": "RATTLE_ONLY", "value": "x"}))),
+                  ("the environment", variables(output, lambda found: found.clear())),
+                  ("the environment", variables(output, lambda found: found[0].update(value="glibc.malloc.top_pad=1:x")))]
         # Its sources, its order and its maker.
         cases += [(reads, unread(output, path)) for path in (*(guard.CALLERS if "src/lib.rt" in role.reads else role.reads),
                                                              *(path for _, _, path in role.antt))]
+        cases += [("repeated artifact of a source", twin(output, path)) for path in (*role.reads[:3], *(path for _, _, path in role.antt[:2]))]
+        cases += [(command, word(output, role.root, "evil.rt"))] if role.root else []
+        cases += [(command, word(output, "--tests"))] if role.tested else [(command, words(output, "--tests", at="--output"))]
         for flag, name, path in role.antt:
             cases += [(command, word(output, f"{name}={path}", f"{name}=proofs/Other.antt")),
                       (command, words(output, flag, f"{name}={path}")),
                       (command, both(without(output, flag, f"{name}={path}"), unread(output, path)))]
-        cases += [("in another order", swapped(output, *(f"{name}.theorem" if verdict else f"{name}.contracts" for name in library[:2]))),
+        cases += [("in another order", swapped(output, *(
+            role.interfaces[:2] if compiled else (f"{name}.theorem" if verdict else f"{name}.contracts" for name in library[:2])))),
                   ("unexpected producer", graphs.owner(output, "//:other")), ("unexpected producer", graphs.owner(output, "//:fang.tests")
                    if role.owner != "//:fang.tests" else graphs.owner(output, "//:fang")),
                   ("competing producer", made_by(output, "//:other", beside=True))]
     # The makers of what the steps read, each file once: another target's, another kind of action, and a second one.
     for product in sorted({product["path"] for row in kept.values() for product in row["products"]} - set(bound)):
         label, mnemonic = guard.maker_of(product)
-        # A side file of Fang's own contracts is missed first at the step that makes them, which is bound as well.
-        lost = "the files that make fang." if product.startswith("fang.") and ".contracts." in product else "producer of " + product
+        # The second file of a step of Fang's is missed first at that step, which is bound as well.
+        lost = "the files that make fang." if product.startswith("fang.") else "producer of " + product
         cases += [(lost, made_by(product, "@@evil+//:evil", mnemonic)), (lost, made_by(product, label, "FileWrite")),
                   ("producer of " + product, made_by(product, label, mnemonic, beside=True))]
     # The same omission in every step, and in the step that makes the checked logic: only the pinned list shows it.
