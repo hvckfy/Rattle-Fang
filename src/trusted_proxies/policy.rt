@@ -132,6 +132,7 @@ impl Networks {
 }
 
 /// The comma-separated entries of repeated fields, from the last to the first.
+#[derive(Drop)]
 struct Hops<'a> {
     fields: &'a [&'a [u8]],
     /// What stands before the last entry that was taken, in the same field.
