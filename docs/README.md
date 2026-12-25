@@ -44,6 +44,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [UUID values](../packages/fang-uuid/README.md) | Optional fixed 16-octet value, exact ASCII parse/format, four-form compatibility and checked explicit UUIDv7 fields with [hosted proof and fixture evidence](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361). |
 | [Random UUIDv7 adapter](../packages/fang-uuid-random/README.md) | Separate optional caller-timestamp generator using the existing canonical provider; dedicated conditional proof, independent and real-failure fixture scope. Results pending. |
 | [Native protoc plugin](../tools/fang-protoc/README.md) | Optional deterministic proto3 generator and independent consumer fixture; no runtime generator dependency. |
+| [Distributed tracing](../packages/fang-otel/README.md) | Explicit W3C context, bounded worker handoff, and trace request encoding. No automatic server or network exporter. |
 | [gRPC wire helpers](../packages/fang-grpc/README.md) | Independent native protocol primitives and Protobuf consumer; no listener dependency. |
 | [Unary gRPC server pilot](../packages/fang-grpc/server/README.md) | Separate experimental cleartext unary service router; independent raw-wire, curl and pinned official grpcio unary checks, cooperative callback deadlines and remaining streaming/TLS gates. |
 | [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling, explicit application-stage counters and an isolated bounded HTTP/1 timeline. |
