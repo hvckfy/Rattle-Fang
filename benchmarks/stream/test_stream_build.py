@@ -545,6 +545,11 @@ class Evidence(unittest.TestCase):
         self.assertEqual(REAL_COMPILER, "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0")
         # The count and the hash over the folders are those of the hosted A/A run 51781527614.
         self.assertEqual(REAL_IMAGES[:2], (1759, "0bbe1f9e537930b499621864a0ba557136df2e691b5976a519ded5bbe664d86e"))
+        # What the two hashes are made of, word for word: the older one has a line for each folder, the newer one also a line for each source.
+        rows = [dict(name=name, folder=folder, sources=TWO, **build.tree_of(TWO)) for name, folder in LOGIC]
+        folders = "".join(f"{name}={folder} 2 10 {build.tree_of(TWO)['sha256']}\n" for name, folder in LOGIC)
+        self.assertEqual(build.logic_images(rows)[:2], (84, hashlib.sha256(folders.encode()).hexdigest()))
+        self.assertNotEqual(*build.logic_images(rows)[1:])
         # Each of the pinned values is compared: with one of the real ones in its place, the small fixture is refused.
         with unittest.mock.patch.object(build, "COMPILED", REAL_COMPILER):
             self.refuse("another compiler than the pinned one", lambda made: None)
