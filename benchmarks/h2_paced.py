@@ -11,6 +11,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -19,10 +21,14 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import h2_pair as h
+from controlled import SQUARE
 
 
 SECOND = 1_000_000_000
 LANES = h.THREADS
+LIFETIME = h.SERVER_LIMITS["lifetime_streams"]
+# The percentiles of the comparison and P99.9, each with at least ten observations beyond it.
+PERCENTILES = {**h.PERCENTILES, 99.9: 10000}
 
 
 @dataclass(frozen=True)
@@ -38,22 +44,37 @@ class Case:
     late_bytes: int = 0
     hold_ms: int = 0
     early_release: bool = False
+    lanes: int = LANES
+    staggered: bool = False
 
     @property
     def per_wave(self):
-        return self.closing or LANES * self.batch
+        return self.closing or self.lanes * self.batch
 
     @property
     def period(self):
         return SECOND // self.hz
 
+    @property
+    def length(self):
+        """How many waves one connection carries before the next one follows it."""
+        return min(self.waves, LIFETIME // self.batch) if self.persistent else h.STREAMS // self.batch
+
+    def offset(self, lane):
+        """Lanes that are staggered start evenly spread over one period, and not all at once."""
+        return lane * self.period // self.lanes if self.staggered else 0
+
+    @property
+    def window(self):
+        return self.waves * self.period + (self.period if self.staggered else 0)
+
     def check(self):
         if self.waves < 1 or self.hz < 1 or self.hz > SECOND:
             raise ValueError("invalid schedule")
-        if not 0 <= self.closing <= h.SLOTS or not 0 <= self.idle <= h.SLOTS - LANES:
+        if not 0 <= self.closing <= h.SLOTS or self.lanes not in (LANES, 16) or not 0 <= self.idle <= h.SLOTS - self.lanes:
             raise ValueError("invalid occupancy")
         if self.closing:
-            if self.idle or self.persistent or self.blocked or self.batch != 1 or not 0 <= self.hold_ms <= 50:
+            if self.idle or self.staggered or self.lanes != LANES or self.persistent or self.blocked or self.batch != 1 or not 0 <= self.hold_ms <= 50:
                 raise ValueError("invalid close controls")
             if not 0 <= self.late_bytes <= 32768:
                 raise ValueError("invalid drain size")
@@ -62,10 +83,11 @@ class Case:
             return
         if self.late_bytes or self.hold_ms or self.early_release or self.batch not in (1, 8):
             raise ValueError("invalid stream controls")
-        if self.persistent:
-            if self.waves * self.batch > 1024 or self.batch * self.hz > 48:
-                raise ValueError("persistent schedule has insufficient headroom")
-        elif self.waves % (h.STREAMS // self.batch):
+        if self.persistent and self.batch * self.hz > 48:
+            raise ValueError("persistent schedule has insufficient headroom")
+        if not self.persistent and (self.staggered or self.lanes != LANES):
+            raise ValueError("only persistent connections are staggered or more than four")
+        if self.waves % self.length:
             raise ValueError("incomplete connection")
 
 
@@ -107,15 +129,15 @@ def unblock(client, streams):
 
 
 def run_streams(case, load, origin, data, cpus):
-    # The barrier records actual occupancy with all four connections established.
+    # The barrier records actual occupancy with every lane's connection established.
     # Connection rotation and that observation remain in elapsed time and CPU.
     def observe():
-        observed = load.settle(case.idle + LANES)
+        observed = load.settle(case.idle + case.lanes)
         data["occupied"].append(observed)
-        require(observed == case.idle + LANES, f"expected {case.idle + LANES} sockets, saw {observed}")
+        require(observed == case.idle + case.lanes, f"expected {case.idle + case.lanes} sockets, saw {observed}")
 
-    ready = threading.Barrier(LANES, action=observe, timeout=h.TIMEOUT)
-    length = case.waves if case.persistent else h.STREAMS // case.batch
+    ready = threading.Barrier(case.lanes, action=observe, timeout=h.TIMEOUT)
+    length = case.length
     batches = []
     for i in range(length):
         ids = range(1 + i * 2 * case.batch, 1 + (i + 1) * 2 * case.batch, 2)
@@ -132,7 +154,7 @@ def run_streams(case, load, origin, data, cpus):
                 ready.wait()
                 earliest = 0
                 for i, (ids, request) in enumerate(batches):
-                    due = origin + (first + i) * case.period
+                    due = origin + (first + i) * case.period + case.offset(index)
                     start = wait_until(max(due, earliest))
                     client.sock.sendall(request)
                     replies = unblock(client, ids) if case.blocked else client.responses(ids)
@@ -146,8 +168,8 @@ def run_streams(case, load, origin, data, cpus):
                 client.finish()
                 data["connections"].append([index, first, opened - origin, established - origin, time.monotonic_ns() - origin])
 
-    with ThreadPoolExecutor(max_workers=LANES) as pool:
-        tasks = [pool.submit(lane, i) for i in range(LANES)]
+    with ThreadPoolExecutor(max_workers=case.lanes) as pool:
+        tasks = [pool.submit(lane, i) for i in range(case.lanes)]
         for task in tasks:
             task.result()
 
@@ -218,7 +240,7 @@ def exercise(pid, port, case, data, cpus):
         data["idle_after"] = load.settle(case.idle)
         finish = time.monotonic_ns()
         # Include the last offer interval. Do not truncate an overrun.
-        wait_until(origin + case.waves * case.period)
+        wait_until(origin + case.window)
         after = counters(pid)
         data.update(after=after, finish_ns=finish)
         require(data["idle_after"] == case.idle and all(c.silent() for c in held), "lost idle connection")
@@ -226,9 +248,15 @@ def exercise(pid, port, case, data, cpus):
     data["interval"] = {key: after[key] - before[key] for key in before}
 
 
+def percentile(values, percent):
+    """The nearest rank, or None with too few observations to tell it from the maximum."""
+    if len(values) < PERCENTILES[percent]:
+        return None
+    return sorted(values)[-(-len(values) * round(10 * percent) // 1000) - 1]
+
+
 def distribution(values):
-    return dict(count=len(values), maximum=max(values),
-                **{f"p{pct}": h.percentile(values, pct) for pct in h.PERCENTILES})
+    return dict(count=len(values), maximum=max(values), **{f"p{pct}": percentile(values, pct) for pct in PERCENTILES})
 
 
 def summarize(case, data):
@@ -252,14 +280,13 @@ def summarize(case, data):
             goaway=[r[2] - data["origin_ns"] - r[1] for r in data["ends"]],
             eof=[r[3] - data["origin_ns"] - r[1] for r in data["ends"]])
     else:
-        length = case.waves if case.persistent else h.STREAMS // case.batch
-        require(len(data["connections"]) == LANES * case.waves // length, "missing stream connection")
+        require(len(data["connections"]) == case.lanes * case.waves // case.length, "missing stream connection")
         launches = {}
         for lane, first, sid, due, sent, end in data["streams"]:
             wave = first + (sid // 2) // case.batch
-            require(due == wave * case.period and due <= sent <= end, "invalid stream schedule")
+            require(due == wave * case.period + case.offset(lane) and due <= sent <= end, "invalid stream schedule")
             launches[lane, wave] = sent - due
-        require(len(launches) == LANES * case.waves, "missing launch")
+        require(len(launches) == case.lanes * case.waves, "missing launch")
         lag = list(launches.values())
         series = dict(stream=[r[5] - r[4] for r in data["streams"]],
                       scheduled=[r[5] - r[3] for r in data["streams"]],
@@ -269,8 +296,8 @@ def summarize(case, data):
     missed = sum(delay >= case.period for delay in lag)
     # Keep the generic single-interpreter CPU limit. Separately mark cases
     # where a full period slips or the offered window overruns materially.
-    overrun = max(0, data["finish_ns"] - data["origin_ns"] - case.waves * case.period)
-    limited = client > h.SATURATED or missed > 0.01 * len(lag) or overrun > 0.01 * case.waves * case.period
+    overrun = max(0, data["finish_ns"] - data["origin_ns"] - case.window)
+    limited = client > h.SATURATED or missed > 0.01 * len(lag) or overrun > 0.01 * case.window
     return dict(expected=expected, completed=completed, requested_ops_s=case.hz * case.per_wave,
                 completed_ops_s=completed / seconds, client_cores=client, server_cores=totals["server_ns"] / wall,
                 server_us=totals["server_ns"] / completed / 1000, client_us=totals["client_ns"] / completed / 1000,
@@ -377,11 +404,62 @@ def calibration():
                 yield rep, placement, "ordinary", case
 
 
+COPIES = ("copy-1", "copy-2", "copy-3", "copy-4")
+
+
+def persistent():
+    """Connections that stay open, 4 and 16 at 48 streams a second each, from four copies of one server. No connection is
+    replaced within a sample. Four of them carry too few streams for P99.9, which therefore takes a copy's four samples together."""
+    cases = [Case("open-4", LIFETIME, 48, persistent=True, staggered=True), Case("open-16", LIFETIME, 48, persistent=True, staggered=True, lanes=16)]
+    for placement in ("shared", "split"):
+        yield 0, placement, COPIES[0], Case("warm", 32, 100)
+    cells = [(case, placement) for case in cases for placement in ("shared", "split")]
+    for rep, row in enumerate(SQUARE, 1):
+        # Each repetition starts with another cell, and each copy takes each place once and follows each other copy once.
+        for case, placement in cells[rep - 1:] + cells[:rep - 1]:
+            for number in row:
+                yield rep, placement, COPIES[number], case
+
+
+def summary(rows):
+    """Every sample, then how far copies of one server differ in the medians of their four samples and in P99.9. Nothing is left out."""
+    def ms(value):
+        return "n/a" if value is None else f"{value / 1e6:.3f}"
+    lines = ["| Connections | Placement | Copy | Repetition | Offered/s | Achieved/s | Late start P50, P99, max ms | Launches late by a period | Client cores | Server cores "
+             "| Stream P50, P99, P99.9, max ms | From due time P50, P99, P99.9 ms | Limited |", "| --- " * 13 + "|"]
+    rows = [row for row in rows if row["repetition"]]
+    for row in rows:
+        found, latency = row["metrics"], row["metrics"]["latency_ns"]
+        lag, stream, due = latency["lag"], latency["stream"], latency["scheduled"]
+        lines.append(f"| {row['case']['lanes']} | {row['placement']} | {row['arm']} | {row['repetition']} | {found['requested_ops_s']} | {found['completed_ops_s']:.2f} "
+                     f"| {ms(lag['p50'])}, {ms(lag['p99'])}, {ms(lag['maximum'])} | {found['missed']}/{found['launches']} | {found['client_cores']:.3f} | {found['server_cores']:.3f} "
+                     f"| {ms(stream['p50'])}, {ms(stream['p99'])}, {ms(stream['p99.9'])}, {ms(stream['maximum'])} | {ms(due['p50'])}, {ms(due['p99'])}, {ms(due['p99.9'])} "
+                     f"| {'client CPU' if found['client_saturated'] else 'schedule' if found['limited'] else 'no'} |")
+    lines += ["", "| Connections | Placement | Measure | The four copies | Largest above smallest |", "| --- " * 5 + "|"]
+    measures = {"stream P50 ms": lambda found: found["latency_ns"]["stream"]["p50"] / 1e6, "stream P99 ms": lambda found: found["latency_ns"]["stream"]["p99"] / 1e6,
+                "server CPU us/stream": lambda found: found["server_us"]}
+    for lanes, placement in sorted({(row["case"]["lanes"], row["placement"]) for row in rows}):
+        copies = [[row for row in rows if (row["case"]["lanes"], row["placement"], row["arm"]) == (lanes, placement, arm)] for arm in COPIES]
+        found = {name: [statistics.median(measure(row["metrics"]) for row in own) for own in copies] for name, measure in measures.items()}
+        found["stream P99.9 ms, four samples together"] = [percentile([end - sent for row in own for *_, sent, end in row["streams"]], 99.9) / 1e6 for own in copies]
+        for name, values in found.items():
+            lines.append(f"| {lanes} | {placement} | {name} | {', '.join(f'{value:.3f}' for value in values)} | {100 * (max(values) / min(values) - 1):.2f}% |")
+    return "\n".join(lines) + "\n"
+
+
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--persistent", action="store_true", help="connections that stay open, with four copies of the server")
     args = parser.parse_args()
-    run(list(calibration()), {"ordinary": args.binary.resolve()}, args.directory)
+    if args.persistent:
+        copies = args.directory.with_name(args.directory.name + "-copies")
+        copies.mkdir()
+        run(list(persistent()), {arm: Path(shutil.copy(args.binary, copies / arm)).resolve() for arm in COPIES}, args.directory)
+        with (args.directory / "samples.jsonl").open() as stream:
+            (args.directory / "summary.md").write_text(summary(list(map(json.loads, stream))))
+    else:
+        run(list(calibration()), {"ordinary": args.binary.resolve()}, args.directory)

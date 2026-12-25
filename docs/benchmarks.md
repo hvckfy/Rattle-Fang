@@ -191,6 +191,7 @@ The separate [paced driver](../benchmarks/h2_paced.py) uses the raw HTTP/2 compa
 ```sh
 python3 -I -m unittest discover -s benchmarks -p 'test_h2*.py'
 python3 -I benchmarks/h2_paced.py /path/to/h2_server /path/to/new-output
+python3 -I benchmarks/h2_paced.py --persistent /path/to/h2_server /path/to/another-new-output
 ```
 
 Each of two repetitions covers all four CPUs shared and a disjoint two for the server and two for the client. The order alternates. The split keeps reported sibling threads together. Each sample starts a fresh server. The first case in each repetition is a separate warm-up. The driver checks the observed listener queue, thread placement and established socket counts. It records start and end CPU ticks beside Linux process CPU clocks. The client clock includes the four Python workers and their coordination. The measured window includes a 5 ms lead, all paced work, connection rotation and the final offer interval or any overrun. Initial idle connections and their final teardown lie outside that window.
@@ -206,6 +207,8 @@ Each of two repetitions covers all four CPUs shared and a disjoint two for the s
 | Partial closing occupancy | 5 | 32 or 63 closing connections and one probe |
 
 Ordinary stream connections rotate after 32 streams. Persistent connections carry 96 each at 40 per second and wait after each completed batch to avoid catching up too fast. Each lane waits for its prior responses. A delayed wave keeps its original due time. The driver records both due-to-response and send-to-response latency, including client-side parsing. The socket census at the four-lane barrier observes connections, not concurrent execution of handlers. This is paced batch traffic with a finite number of clients.
+
+`--persistent` is a separate plan for connections that stay open: 4 and then 16 connections, each at 48 streams per second for 1,024 streams, which is one connection's lifetime limit. No connection is replaced within a sample. The connections start evenly spread over one period. Four byte-identical copies of the one server take turns in a balanced order over four repetitions, on shared and on split CPUs, so the differences between copies show the noise of the machine and no change of the server. The 64 samples follow two warm-ups and take about 25 minutes. `summary.md` lists every sample, limited ones included. P99.9 needs 10,000 streams, so it comes from a copy's four samples together. The copies are left in the directory named after the output with `-copies` at the end.
 
 The closing workload checks the protocol-error GOAWAY and clean EOF on every challenged connection before it counts server sockets and sends the probe. Its setup interval ends on the last EOF. The original comparison may start a probe at GOAWAY. The unit of work for rates and CPU is one challenged connection, including an amortized share of the probe and cleanup. Each probe contributes exactly one separate latency. The clean-close byte and time bounds, capacity and admission policy belong to the server.
 
