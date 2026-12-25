@@ -4,6 +4,7 @@ Do not infer a semantics failure from a failed build alone. All edits are
 isolated in one temporary source snapshot of the exact checked-out commit.
 """
 import argparse
+import collections
 import hashlib
 import io
 import os
@@ -176,30 +177,42 @@ EQUIVALENT = ("digit", "if low < 10", "if low <= 9")
 
 # A mistake in the writer's own code, which no contract covers: the helpers are right and the writer uses them wrongly.
 # It builds, every declared test runs, and exactly the listed ones fail, each by a panic: first the test that is about
-# this decision, then the others that see the same wrong bytes. `SERVER_EVENT` is the only one outside the stream's own
-# tests; it reads one event byte for byte. The advance after a short write is not here: short successful counts were
-# not deterministically exercised through a real socket. It is `unsent` above.
-SIZES = "fang::stream_tests::raw_units_carry_their_exact_size_line_up_to_the_limit"
-EVENTS = "fang::stream_tests::each_event_is_one_chunk_of_data_fields_with_its_exact_size"
-FITS = "fang::stream_tests::an_event_fits_exactly_or_offers_nothing"
-LARGE = "fang::stream_tests::a_four_mebibyte_unit_arrives_whole_in_one_chunk"
-ENDS = "fang::stream_tests::a_producer_error_after_a_whole_unit_leaves_the_body_unended"
-HEAD = "fang::stream_tests::head_gets_the_head_of_a_stream_and_the_producer_does_not_run"
-TERMINAL = "fang::stream_tests::terminal_streams_frame_only_complete_admitted_units"
-NEVER_RUN = "fang::stream_tests::unsupported_suppressed_and_replaced_producers_never_run"
-SERVER_EVENT = "fang::server::expanded_workers_keep_http_available_and_bound_stream_overload"
+# this decision, then the others that see the same wrong bytes. Each is listed with the statement that panics, which its
+# file has once. `SERVER_EVENT` is the only one outside the stream's own tests; it reads one event byte for byte. The
+# advance after a short write is not here: short successful counts were not deterministically exercised through a real
+# socket. It is `unsent` above.
+Panic = collections.namedtuple("Panic", "test path statement")
+STREAM_TESTS = "src/stream_tests.rt"
+SIZES = Panic("fang::stream_tests::raw_units_carry_their_exact_size_line_up_to_the_limit", STREAM_TESTS,
+              'assert!(writer.write(b"0123456789abcdefg").is_err())')
+EVENTS = Panic("fang::stream_tests::each_event_is_one_chunk_of_data_fields_with_its_exact_size", STREAM_TESTS,
+               "assert_eq!(after_head(&wire), expected.as_slice())")
+FITS = Panic("fang::stream_tests::an_event_fits_exactly_or_offers_nothing", STREAM_TESTS,
+             r'assert_eq!(after_head(&wire), b"f\r\ndata: \ndata: \n\n\r\na\r\ndata: ab\n\n\r\n0\r\n\r\n")')
+LARGE = Panic("fang::stream_tests::a_four_mebibyte_unit_arrives_whole_in_one_chunk", STREAM_TESTS,
+              r'assert_eq!(rest, b"\r\nd\r\ndata: after\n\n\r\n0\r\n\r\n")')
+ENDS = Panic("fang::stream_tests::a_producer_error_after_a_whole_unit_leaves_the_body_unended", STREAM_TESTS,
+             r'assert_eq!(after_head(&wire), b"5\r\nwhole\r\n9\r\ndata: x\n\n\r\n")')
+HEAD = Panic("fang::stream_tests::head_gets_the_head_of_a_stream_and_the_producer_does_not_run", STREAM_TESTS,
+             'panic!("the producer ran for HEAD")')
+TERMINAL = Panic("fang::stream_tests::terminal_streams_frame_only_complete_admitted_units", STREAM_TESTS, "assert_eq!(wire, expected)")
+UNREFUSED = TERMINAL._replace(statement='assert!(writer.write(b"123456789").is_err())')
+NEVER_RUN = Panic("fang::stream_tests::unsupported_suppressed_and_replaced_producers_never_run", STREAM_TESTS,
+                  'panic!("suppressed producer ran")')
+SERVER_EVENT = Panic("fang::server::expanded_workers_keep_http_available_and_bound_stream_overload", "src/server.rt",
+                     "assert_eq!(head.as_slice(), expected)")
 RUNTIME = (
-    ("last chunk after a failed producer", ENDS, (TERMINAL,),
+    ("last chunk after a failed producer", (ENDS, TERMINAL),
         "        Ending::Abandoned => None,\n", '        Ending::Abandoned => writer.bytes(b"0\\r\\n\\r\\n").ok(),\n'),
-    ("producer runs for a HEAD request", HEAD, (NEVER_RUN,),
+    ("producer runs for a HEAD request", (HEAD, NEVER_RUN),
         "    let produced = if is_head { false } else {\n", "    let produced = if false { false } else {\n"),
-    ("size line of an event from the length of its text", EVENTS, (FITS, LARGE, ENDS, TERMINAL, SERVER_EVENT),
+    ("size line of an event from the length of its text", (EVENTS, FITS, LARGE, ENDS, TERMINAL, SERVER_EVENT),
         "        self.prefix(size)?;\n", "        self.prefix(data.len())?;\n"),
-    ("line feed between two lines not offered", EVENTS, (FITS,),
+    ("line feed between two lines not offered", (EVENTS, FITS),
         "            self.bytes(piece)?;\n", "            if !matches!(part, Part::Break) { self.bytes(piece)?; }\n"),
-    ("size line without the limit", SIZES, (TERMINAL,),
+    ("size line without the limit", (SIZES, UNREFUSED),
         "frame::size_line(length, self.limit)", "frame::size_line(length, usize::MAX)"),
-    ("event that fits exactly refused", FITS, (TERMINAL,),
+    ("event that fits exactly refused", (FITS, TERMINAL),
         "frame::event_size(data, self.limit)", "frame::event_size(data, self.limit - 1)"),
 )
 
@@ -212,20 +225,21 @@ REPORT = re.compile(r"^=+ Test output for //:protocol_test:\n(.*?)^=+\n", re.MUL
 RESULT = re.compile(r"(?:ok {6}(fang::\S+)|FAILED  (fang::\S+): panicked)")
 SUMMARY = re.compile(r"(\d+) passed, (\d+) failed")
 # Before a test that fails, the runner prints what its process wrote: a panic with its message, and how it ended.
-PANIC = re.compile(r"panicked at src/\S+\.rt:\d+:\d+:")
+PANICKED = "panicked at "
 ENDED = "timeout: the monitored command dumped core"
-# The message of a panic may say that an assertion failed and show two values. No other line of it may report trouble.
-ASSERTION = re.compile(r"assertion `left [=!]= right` failed(?:: .*)?|assertion failed: .*|  left: .*| right: .*")
-# What Bazel prints after the report of a run, whole: nothing may stand between these lines or follow them.
-AFTER = {failed: re.compile(
-    r"INFO: Found 1 test target\.\.\.\nTarget //:protocol_test up-to-date:\n  bazel-bin/protocol_test\.sh\n"
-    r"INFO: Elapsed time: [\d.]+s, Critical Path: [\d.]+s\n" + PROCESSES + r"\n"
-    + (r"INFO: Build completed, 1 test FAILED, \d+ total actions?\n//:protocol_test +FAILED in [\d.]+s\n  /\S+/testlogs/protocol_test/test\.log\n\n"
-       r"Executed 1 out of 1 test: 1 fails locally\.\n" if failed else
-       r"INFO: Build completed successfully, \d+ total actions?\n//:protocol_test +PASSED in [\d.]+s\n\n"
-       r"Executed 1 out of 1 test: 1 test passes\.\n")
-    + r"(?:There were tests whose specified size is too big\. Use the --test_verbose_timeout_warnings command line option "
-      r"to see which ones these are\.\n)?\n?") for failed in (False, True)}
+# How the bytes of a response are shown by a comparison that fails.
+BYTES = r"\[(?:\d{1,3}(?:, \d{1,3})*)?\]"
+# What Bazel prints after the report of a run, whole: nothing may stand between these lines or follow them. The target's
+# result goes to standard output and the counts to standard error, so it stands after both counts or before them.
+FOUND = (r"INFO: Found 1 test target\.\.\.\nTarget //:protocol_test up-to-date:\n  bazel-bin/protocol_test\.sh\n"
+         r"INFO: Elapsed time: [\d.]+s, Critical Path: [\d.]+s\n")
+TOO_BIG = (r"(?:There were tests whose specified size is too big\. Use the --test_verbose_timeout_warnings command line option "
+           r"to see which ones these are\.\n)?")
+BUILT = {True: PROCESSES + r"\nINFO: Build completed, 1 test FAILED, \d+ total actions?\n",
+         False: PROCESSES + r"\nINFO: Build completed successfully, \d+ total actions?\n"}
+TOLD = {True: r"//:protocol_test +FAILED in [\d.]+s\n  /\S+/testlogs/protocol_test/test\.log\n\nExecuted 1 out of 1 test: 1 fails locally\.\n" + TOO_BIG,
+        False: r"//:protocol_test +PASSED in [\d.]+s\n\nExecuted 1 out of 1 test: 1 test passes\.\n" + TOO_BIG}
+AFTER = {failed: re.compile(rf"{FOUND}(?:{BUILT[failed]}{TOLD[failed]}|{TOLD[failed]}{BUILT[failed]})\n?") for failed in (False, True)}
 FAILED_TARGET = re.compile(r"FAIL: //:protocol_test \(Exit 1\) \(see /\S+/testlogs/protocol_test/test\.log\)")
 BUILD_ERROR = re.compile(r"^(?:error(?:\[\w+\])?: |ERROR: ).*", re.MULTILINE)
 
@@ -271,6 +285,8 @@ ORDINARY = re.compile(
 FAILED_BUILD = re.compile(r"Target //:fang failed to build|Use --verbose_failures to see the command lines of failed build steps\.")
 # What Bazel prints right before it starts the quick trial, whose own output follows.
 STARTED = "INFO: Running command line: bazel-bin/fang.dev <args omitted>"
+# All that the quick trial prints when it accepts the code.
+ACCEPTED = "fang passes its trial, given --only stream-frame. Only a build checks the rest, and gives a verdict."
 # In a note of a diagnostic the compiler itself uses such words in these two phrases only.
 PHRASES = re.compile(r"\bthe goal fails, where it asks for |\bIt did not look into ")
 # Elsewhere in a note a word of trouble, of more kinds than above, refuses the run, and so does a note that starts as a
@@ -351,8 +367,22 @@ def declared_tests(work):
     return frozenset(found)
 
 
+def printed(panic, read):
+    """All that the process of a test prints when this statement panics: where it is, its message, and how it ended."""
+    text = read(panic.path)
+    if text.count(panic.statement) != 1:
+        raise AssertionError(f"{panic.path} does not have this statement once: {panic.statement}")
+    before = text[:text.index(panic.statement)]
+    place = f"{PANICKED}{panic.path}:{before.count(chr(10)) + 1}:{len(before) - before.rfind(chr(10))}:"
+    kind, _, given = panic.statement.removesuffix(")").partition("(")
+    message = {"assert_eq!": rf"assertion `left == right` failed\n  left: {BYTES}\n right: {BYTES}",
+               "assert!": re.escape(f"assertion failed: {given}"), "panic!": re.escape(given.strip('"'))}[kind]
+    return re.compile(f"{re.escape(place)}\n{message}\n{re.escape(ENDED)}")
+
+
 def failing_tests(run, name, inventory):
-    """The tests that failed, each by a panic, in a run that reached its end and ran exactly the tests of the inventory.
+    """The tests that failed, with all that the process of each printed: a panic, and nothing before or after it. The run
+    reached its end and ran exactly the tests of the inventory.
 
     The output is read whole: the build with Bazel's ordinary lines only, one report
     of the runner, and Bazel's summary of this one target. In the report each
@@ -364,16 +394,17 @@ def failing_tests(run, name, inventory):
         problem = BUILD_ERROR.search(run.stdout)
         raise AssertionError(f"no single complete test run for {name}: {problem.group() if problem else 'no summary'}")
     *lines, last = reports[0][1].splitlines() or [""]
-    count, results, panic = SUMMARY.fullmatch(last), [], None
+    count, results, panics, panic = SUMMARY.fullmatch(last), [], {}, None
     for line in lines:
         result = RESULT.fullmatch(line)
         if result and (panic is None if result[1] else panic and panic[-1] == ENDED):
             results.append(result.groups())
+            if panic:
+                panics[result[2]] = "\n".join(panic)
             panic = None
-        elif panic is None and PANIC.fullmatch(line):
+        elif panic is None and line.startswith(PANICKED):
             panic = [line]
-        elif panic and panic[-1] != ENDED and not result and not SUMMARY.fullmatch(line) and (
-                line == ENDED or ASSERTION.fullmatch(line) or not BROKEN.search(line)):
+        elif panic and panic[-1] != ENDED and not result and not SUMMARY.fullmatch(line) and not line.startswith(PANICKED):
             panic.append(line)
         else:
             raise AssertionError(f"{name}: a line of the report that belongs to no test: {line}")
@@ -383,7 +414,7 @@ def failing_tests(run, name, inventory):
     if len(set(names)) != len(names) or set(names) != inventory:
         raise AssertionError(f"{name} did not run each declared test once: missing {sorted(inventory - set(names))}, "
                              f"unknown {sorted(set(names) - inventory)}, {len(names) - len(set(names))} repeated")
-    failing = {failed for _, failed in results if failed}
+    failing = panics
     if count.groups() != (str(len(names) - len(failing)), str(len(failing))) or run.returncode != (3 if failing else 0):
         raise AssertionError(f"{name}: exit code {run.returncode} and the count {last!r} do not fit its results")
     before = run.stdout[:reports[0].start()].splitlines()
@@ -396,11 +427,15 @@ def failing_tests(run, name, inventory):
     return failing
 
 
-def require_failed_tests(run, name, expected, inventory):
-    """The mistake builds, every test runs, and exactly the expected ones fail, each by a panic."""
+def require_failed_tests(run, name, expected, inventory, read):
+    """The mistake builds, every test runs, and exactly the expected ones fail, each by the panic of its own statement."""
     failing = failing_tests(run, name, inventory)
-    if failing != set(expected):
-        raise AssertionError(f"{name} must fail {sorted(expected)}, and failed {sorted(failing)}")
+    wanted = {panic.test: panic for panic in expected}
+    if failing.keys() != wanted.keys():
+        raise AssertionError(f"{name} must fail {sorted(wanted)}, and failed {sorted(failing)}")
+    for test, panic in wanted.items():
+        if not printed(panic, read).fullmatch(failing[test]):
+            raise AssertionError(f"{name}: {test} must fail at {panic.statement!r}, and prints {failing[test][:2000]}")
 
 
 def require_passed_tests(run, name, inventory):
@@ -555,22 +590,39 @@ def contract_of(function, answers):
     return accepted
 
 
+def output_of_trial(run, code, wrong):
+    """What the quick trial itself printed. Bazel started it once, after nothing but its ordinary lines, and it ended with
+    this exit code."""
+    lines = run.stdout.splitlines()
+    if run.returncode != code or lines.count(STARTED) != 1:
+        raise wrong(f"exit code {run.returncode}, started {lines.count(STARTED)} times")
+    start = lines.index(STARTED)
+    trouble = unusual(lines[:start])
+    if trouble:
+        raise wrong(f"trouble before the trial: {trouble}")
+    return lines[start + 1:]
+
+
+def require_accepted(run, name):
+    """The quick trial ran and accepted the code: it says so in its one line, and prints nothing else."""
+    def wrong(what):
+        return AssertionError(f"the quick trial does not accept {name}: {what}")
+
+    said = [line for line in output_of_trial(run, 0, wrong) if line.strip() and not MEMORY.fullmatch(line)]
+    if said != [ACCEPTED]:
+        raise wrong(f"it prints {said[:20]}")
+
+
 def require_refused(run, contracts, name, read):
     """Each of these contracts refused the code in the quick trial, and nothing else did. The trial ends with exit code 1
-    and its count of errors, and Bazel starts it once, after nothing but its ordinary lines."""
+    and its count of errors."""
     def wrong(what):
         return AssertionError(f"not rejected by exactly the contracts of {name}: {what}")
 
-    lines = run.stdout.splitlines()
-    if run.returncode != 1 or lines.count(STARTED) != 1:
-        raise wrong(f"exit code {run.returncode}, started {lines.count(STARTED)} times")
-    start = lines.index(STARTED) + 1
-    trouble = unusual(lines[:start - 1])
-    if trouble:
-        raise wrong(f"trouble before the trial: {trouble}")
-    errors, taken = diagnostics(lines[start:], "the trial", wrong, read)
-    if any(line.strip() for line in lines[start + taken:]):
-        raise wrong(f"more follows the trial's count of errors: {lines[start + taken:][:20]}")
+    lines = output_of_trial(run, 1, wrong)
+    errors, taken = diagnostics(lines, "the trial", wrong, read)
+    if any(line.strip() for line in lines[taken:]):
+        raise wrong(f"more follows the trial's count of errors: {lines[taken:][:20]}")
     if not (all(any(accepted(*error) for accepted in contracts) for error in errors)
             and all(any(accepted(*error) for error in errors) for accepted in contracts)):
         raise wrong(f"{errors}")
@@ -604,7 +656,7 @@ def main(part=None):
         originals = {name: read(name) for name in (FRAME, SPEC, INVARIANTS, WRITER)}
         answers = read(ANSWERS)
         inventory = declared_tests(work)
-        unknown = {test for _, test, others, _, _ in RUNTIME for test in (test, *others)} - inventory
+        unknown = {panic.test for _, panics, _, _ in RUNTIME for panic in panics} - inventory
         if unknown:
             raise AssertionError(f"a mistake of the writer is judged by tests that do not exist: {sorted(unknown)}")
         listed = "".join(f"{test}\n" for test in sorted(inventory))
@@ -617,9 +669,8 @@ def main(part=None):
 
         def check_helpers():
             run = trial(work)
-            if run.returncode != 0:
-                print(run.stdout, flush=True)
-                raise AssertionError("the quick trial rejects the unchanged helpers")
+            print(run.stdout, flush=True)
+            require_accepted(run, "the unchanged helpers")
             for cases in rounds():
                 for case in cases:
                     change(work, *case)
@@ -641,9 +692,8 @@ def main(part=None):
             change(work, *STALL)
             (work / FRAME).write_bytes(replace_one(read(FRAME), SHRINKS, "", FRAME).encode("utf-8"))
             run = trial(work)
-            if run.returncode != 0:
-                print(run.stdout, flush=True)
-                raise AssertionError("a step in place is rejected without the contract that every step shrinks")
+            print(run.stdout, flush=True)
+            require_accepted(run, "a step in place without the contract that every step shrinks")
             print("without its second contract, piece is accepted with a step in place", flush=True)
             restore()
 
@@ -678,11 +728,11 @@ def main(part=None):
             require_passed_tests(run_tests(work), "original writer", inventory)
             print(f"original writer passes all {len(inventory)} tests", flush=True)
 
-            for name, test, others, old, new in RUNTIME:
+            for name, panics, old, new in RUNTIME:
                 print(f"tests: {name}", flush=True)
                 (work / WRITER).write_bytes(replace_one(originals[WRITER], old, new, WRITER).encode("utf-8"))
-                require_failed_tests(run_tests(work), name, (test, *others), inventory)
-                print(f"it builds, and exactly these tests catch it: {name}: {', '.join((test, *others))}", flush=True)
+                require_failed_tests(run_tests(work), name, panics, inventory, read)
+                print(f"it builds, and exactly these tests catch it: {name}: {', '.join(panic.test for panic in panics)}", flush=True)
                 restore()
 
             require_passed_tests(run_tests(work), "restored original writer", inventory)

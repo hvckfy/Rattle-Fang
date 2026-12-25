@@ -86,8 +86,12 @@ HASHES = (("compiler_logic", 16), ("stated_logic", 21), ("logic", 4), ("linux_lo
 # What the shell of the two steps that check the logic runs before the compiler takes its place.
 CHECKED = {"checked_logic": "", "checked_linux_logic": "cp -RL {0}/checked_logic/. {0}/checked_linux_logic\nchmod -R u+w {0}/checked_linux_logic\n"}
 
-# The one variable that the pinned rules set for a step. It tunes how the compiler takes memory.
-ENVIRONMENT = {"GLIBC_TUNABLES": re.compile(r"glibc\.malloc\.\w+=\d+(?::glibc\.malloc\.\w+=\d+)*")}
+# The one variable that the pinned rules set for a step, whole. It tunes how the compiler takes memory.
+ENVIRONMENT = [("GLIBC_TUNABLES", "glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1:glibc.malloc.tcache_count=1000")]
+# The only files that two actions make: links that Bazel's rules for Rust set up, 62 of the toolchain and 2 of its empty
+# allocator libraries, each by the very same action twice. Pinned like the logic, by one line for each: the kind of
+# action, its target and the path, sorted. Another toolchain needs a new value here.
+LINKS = (64, "56e5e74039b9764754a03a00dcdba5b5a3422e5d038cd2d1bf74f99787a31471")
 # The second file that the step for an interface or for bodies makes, and the flag that names it.
 SECOND = {"interface": (".rtc", "--codegen-output"), "bodies": (".rtg", "--export-output")}
 # All files that one step makes, by the ending of the first.
@@ -248,8 +252,7 @@ def makes_all(graph, directory, action, output):
 def environment(action, output):
     """The step has the one variable of the pinned rules, once."""
     rows = [(item["key"], item["value"]) for item in action.get("environmentVariables", [])]
-    refuse_unless([key for key, _ in rows] == list(ENVIRONMENT) and all(ENVIRONMENT[key].fullmatch(value) for key, value in rows),
-                  f"the environment of {output}: {rows}")
+    refuse_unless(rows == ENVIRONMENT, f"the environment of {output}: {rows}")
 
 
 def threads_of(arguments, output):
@@ -262,15 +265,18 @@ def threads_of(arguments, output):
 def check_whole(graph, directory):
     """What holds for every action of the graph, also for one whose files nobody reads.
 
-    A path has one maker and one artifact, and no action reads what it makes. The Rust toolchain that Bazel sets up for
-    its own rules repeats some of its links, each time the very same action; nothing of Fang's or the compiler's may. Every
-    step of the compiler makes its file with all that belong beside it, and has the pinned rules' environment."""
+    A path has one maker and one artifact, and no action reads what it makes. Only the pinned links of the Rust toolchain
+    have two, which are the very same action. Every step of the compiler makes its file with all that belong beside it,
+    and has the pinned rules' environment."""
+    links = []
     for identifier, makers in graph.producers.items():
-        path, owner = graph.paths[identifier], graph.owner(makers[0])
-        repeated = owner.startswith("@@") and not owner.startswith(f"@@{shared.COMPILER_REPOSITORY}//") and all(
-            maker == makers[0] for maker in makers)
-        refuse_unless(len(makers) == 1 or repeated, f"missing or competing producer of {path}")
+        path = graph.paths[identifier]
+        if len(makers) != 1:
+            refuse_unless(len(makers) == 2 and makers[0] is not makers[1] and makers[0] == makers[1]
+                          and makers[0]["mnemonic"] in ("Symlink", "SolibSymlink"), f"missing or competing producer of {path}")
+            links.append(f"{makers[0]['mnemonic']} {graph.owner(makers[0])} {path}")
         refuse_unless(len(graph.places[path]) == 1, f"an action makes {path}, and another artifact has this path")
+    pinned(sorted(links), LINKS, "the links that two actions make")
     for action in graph.actions:
         refuse_unless(not {int(item) for item in action["outputIds"]} & graph.inputs(action),
                       f"{graph.owner(action)} {action['mnemonic']} reads what it makes")
@@ -288,8 +294,9 @@ def check_whole(graph, directory):
 
 def check_logic(graph, directory):
     """The compiler, the hashes of the logic and the checked logic are made by exactly the pinned rules' commands. The
-    folders and the files in them are the pinned ones, so the four scripts follow from them word for word."""
-    base = f"{directory}/{RATTLE}/bazel"
+    folders and the files in them are the pinned ones, so the four scripts follow from them word for word. Every source
+    that they read is the one artifact with its path, and nothing makes it. Every product is what the step before made."""
+    base, made = f"{directory}/{RATTLE}/bazel", {}
 
     def maker(name, output):
         """The one action that makes this, and it is the pinned rules'."""
@@ -304,6 +311,14 @@ def check_logic(graph, directory):
         makes_all(graph, directory, action, output.removeprefix(directory + "/"))
         refuse_unless(graph.arguments(action) == command, f"the command that makes {name} is not the pinned rules'")
         same([graph.paths[item] for item in graph.inputs(action)], reads, f"what makes {name} reads")
+        for item in graph.inputs(action):
+            path = graph.paths[item]
+            if path.startswith("bazel-out/"):
+                refuse_unless(made.get(path) == item, f"what makes {name} reads {path}, which no step before it made")
+            else:
+                refuse_unless(not graph.producers.get(item) and graph.only_artifact(path, f"a source of {name}") == item,
+                              f"what makes {name} reads a source that an action makes: {path}")
+        made[output] = int(action["outputIds"][0])
         return action
 
     action = maker("checked_linux_logic", f"{base}/checked_linux_logic")
@@ -334,8 +349,8 @@ def check_logic(graph, directory):
                    "--output", f"{base}/{name}", "--threads", threads, "--logic-hashes", f"{base}/{hashes}.hashes",
                    *(word for value in logic[:count] for word in ("--logic", value))]
         step(name, f"{base}/{name}", command,
-                      [f"{directory}/{COMPILER}", f"{base}/{hashes}.hashes", *([f"{base}/checked_logic"] if first else []),
-                       *(path for _, _, folder in folders[:count] for path in files[folder])])
+             [f"{directory}/{COMPILER}", f"{base}/{hashes}.hashes", *([f"{base}/checked_logic"] if first else []),
+              *(path for _, _, folder in folders[:count] for path in files[folder])])
 
 
 def expected(role, directory, logic, threads):

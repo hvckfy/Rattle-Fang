@@ -189,6 +189,31 @@ class Refusals(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "exactly the contracts"):
             trial(good, contracts=[*contracts, gate.contract_of("piece", "")])
 
+    def test_the_quick_trial_that_accepts(self):
+        """Exit code 0 alone shows nothing: the trial must have run, and said that it accepts these helpers."""
+        head = "INFO: Found 1 target...\nINFO: 9 processes: 6 internal, 3 processwrapper-sandbox.\nINFO: Build completed successfully, 9 total actions\n"
+        start, accepted = gate.STARTED + "\n", gate.ACCEPTED + "\n"
+        good = head + start + accepted
+
+        def trial(text, code=0):
+            gate.require_accepted(run(text, code), "the control")
+
+        memory = "antt: memory is short, so some of the 12 jobs wait at times: 900 MiB are left to take. Under `ulimit -v` or `ulimit -d` each job's stack counts as 1 GiB\n"
+        for text in (good, good.rstrip("\n"), good + "\n", head + start + memory + accepted):
+            trial(text)
+        cases = [("exit code 1", good, 1), ("exit code -11", good, -11), ("started 0", "", 0), ("started 0", head, 0), ("started 0", head + accepted, 0),
+                 ("started 2", head + start * 2 + accepted, 0), ("it prints \\[\\]", head + start, 0), ("it prints", good + accepted, 0),
+                 ("trouble before", head + accepted + start, 0), ("trouble before", accepted + good, 0),
+                 ("it prints", good.replace("stream-frame", "stream"), 0), ("it prints", good.replace(", given --only stream-frame", ""), 0),
+                 ("it prints", good.replace("passes", "fails"), 0), ("it prints", head + start + diagnostic() + "found 1 error\n", 0)]
+        for trouble in (*STRANGE, *FATAL, *TROUBLE, "thread 'main' panicked at src/check.rs:1:1:", "warning: x"):
+            cases += [("it prints", head + start + trouble + "\n" + accepted, 0), ("it prints", good + trouble + "\n", 0), ("it prints", head + start + trouble + "\n", 0),
+                      ("it prints", good.replace("verdict.", "verdict. " + trouble), 0)]
+        cases += [("trouble before", head + trouble + "\n" + start + accepted, 0) for trouble in (*STRANGE, *FATAL)]
+        for reason, text, code in cases:
+            with self.subTest(reason=reason, text=text[-300:]), self.assertRaisesRegex(AssertionError, reason):
+                trial(text, code)
+
     def test_exactly_the_named_lemmas(self):
         proof = gate.THEOREMS[0]
         first, second = diagnostic(self.LEMMA, proof, 2), diagnostic(self.LEMMA, proof, 5)
@@ -214,10 +239,15 @@ class Tests(unittest.TestCase):
 
     BUILD = "INFO: Analyzed target //:protocol_test (0 packages loaded, 0 targets configured).\n[71 / 72] Testing //:protocol_test; 7s\n"
     TOLD = "FAIL: //:protocol_test (Exit 1) (see /home/x/testlogs/protocol_test/test.log)\n"
-    PANIC = "panicked at src/a.rt:1:1:\nassertion `left == right` failed\n  left: 1\n right: 2\ntimeout: the monitored command dumped core\n"
+    # The statement of each test that panics, in a source of their own, and what its process prints.
+    SITES = {name: gate.Panic(name, "src/a.rt", f"assert_eq!({name[-1]}, wire)") for name in NAMES}
+    SOURCE = {"src/a.rt": "".join(f"fn {name[-1]}() {{\n    {{ assert_eq!({name[-1]}, wire); }}\n}}\n" for name in NAMES)}.__getitem__
+    PANICS = {name: f"panicked at src/a.rt:{3 * at + 2}:7:\nassertion `left == right` failed\n  left: [1, 20]\n right: []\n"
+                    "timeout: the monitored command dumped core\n" for at, name in enumerate(NAMES)}
     TAIL = ("INFO: Found 1 test target...\nTarget //:protocol_test up-to-date:\n  bazel-bin/protocol_test.sh\n"
             "INFO: Elapsed time: 5.1s, Critical Path: 4.0s\nINFO: 12 processes: 7 action cache hit, 6 internal, 11 processwrapper-sandbox.\n")
     PASSED = "INFO: Build completed successfully, 12 total actions\n//:protocol_test      PASSED in 5.3s\n\nExecuted 1 out of 1 test: 1 test passes.\n"
+    COUNTS = "INFO: 12 processes: 7 action cache hit, 6 internal, 11 processwrapper-sandbox.\n"
     FAILED = ("INFO: Build completed, 1 test FAILED, 12 total actions\n//:protocol_test      FAILED in 5.3s\n"
               "  /home/x/testlogs/protocol_test/test.log\n\nExecuted 1 out of 1 test: 1 fails locally.\n")
     BIG = ("There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see "
@@ -225,18 +255,82 @@ class Tests(unittest.TestCase):
 
     def report(self, failing=(), names=NAMES, passed=None, count=None, reason="panicked"):
         """What a whole run prints."""
-        lines = "".join(f"{self.PANIC}FAILED  {name}: {reason}\n" if name in failing else f"ok      {name}\n" for name in names)
+        lines = "".join(f"{self.PANICS[name]}FAILED  {name}: {reason}\n" if name in failing else f"ok      {name}\n" for name in names)
         return (self.BUILD + (self.TOLD if failing else "") + "INFO: From Testing //:protocol_test:\n"
                 "==================== Test output for //:protocol_test:\n" + lines
                 + f"{len(names) - len(failing) if passed is None else passed} passed, {len(failing) if count is None else count} failed\n"
                 + "=" * 80 + "\n" + self.TAIL + (self.FAILED if failing else self.PASSED) + self.BIG + "\n")
 
+    def failed(self, text, code, tests, wanted):
+        gate.require_failed_tests(run(text, code), "control", [self.SITES[test] for test in tests], wanted, self.SOURCE)
+
+    def other_order(self, text):
+        """The same with the target's result before both of Bazel's counts, as in the hosted job 159901949792."""
+        head, counts, rest = text.partition(self.COUNTS)
+        built, line, rest = rest.partition("\n")
+        self.assertTrue(counts and line and built.startswith("INFO: Build completed") and rest.endswith(self.BIG + "\n"))
+        return head + rest.removesuffix("\n") + counts + built + "\n"
+
+    def test_both_orders_of_the_summary(self):
+        wanted, one = frozenset(self.NAMES), self.NAMES[1]
+        good, bad = self.report(), self.report([one])
+        for text in (self.other_order(good), self.other_order(good).replace(self.BIG, ""), self.other_order(good) + "\n"):
+            gate.require_passed_tests(run(text, 0), "control", wanted)
+        self.failed(self.other_order(bad), 3, (one,), wanted)
+        built = "INFO: Build completed successfully, 12 total actions\n"
+        for text in (self.other_order(good), good):
+            for changed in (text + "INFO: Done\n", text + self.COUNTS, text + built, text.replace(self.COUNTS, ""), text.replace(built, ""),
+                            text.replace(self.COUNTS, "").replace(built, built + self.COUNTS), text.replace(self.COUNTS, self.COUNTS * 2),
+                            text.replace(built, "INFO: x\n" + built), text.replace(self.BIG, "").replace(built, built + self.BIG + self.BIG),
+                            text.replace(self.BIG, self.BIG.replace("too big", "too small")), text.replace(self.BIG, self.BIG * 2),
+                            text.replace(self.BIG, "WARNING: x\n"), text.replace("Executed 1", built + "Executed 1"),
+                            text.replace(built, built.replace("successfully", "")), text.replace(built, "INFO: Build completed, 1 test FAILED, 12 total actions\n")):
+                self.assertNotEqual(changed, text)
+                with self.subTest(changed=changed[-700:]), self.assertRaisesRegex(AssertionError, "more than Bazel's summary"):
+                    gate.require_passed_tests(run(changed, 0), "control", wanted)
+
+    def test_the_panic_of_the_expected_statement(self):
+        """A test that must fail prints the panic of its own statement, whole, and nothing else."""
+        wanted, one, other = frozenset(self.NAMES), self.NAMES[1], self.NAMES[2]
+        text, panic = self.report([one]), self.PANICS[one]
+        self.failed(text, 3, (one,), wanted)
+        values = "  left: [1, 20]\n right: []\n"
+        for changed in (self.PANICS[other], panic.replace(":5:7:", ":6:7:"), panic.replace(":5:7:", ":5:8:"), panic.replace("src/a.rt", "src/b.rt"),
+                        panic.replace("left == right", "left != right"), panic.replace("failed\n", "failed: fatal: unexpected failure\n"),
+                        *(panic.replace(values, new) for new in (
+                            "", values * 2, " right: []\n  left: [1, 20]\n", "  left: [1, 20]\n", values.replace("[1, 20]", "fatal: unexpected failure"),
+                            values.replace("[]", "fatal: unexpected failure"), values.replace("[1, 20]", "[1, 20] fatal"), values.replace("[1, 20]", "[1, 2000]"),
+                            values.replace("[1, 20]", '"fatal: unexpected failure"'), values.replace("[1, 20]", "1"), values + "one line more\n",
+                            *(line + "\n" + values for line in (*FATAL, *STRANGE)), *(values + line + "\n" for line in (*FATAL, *STRANGE)))),
+                        "panicked at src/a.rt:5:7:\nassertion failed: fatal: unexpected failure\ntimeout: the monitored command dumped core\n"):
+            self.assertNotEqual(changed, panic)
+            with self.subTest(changed=changed), self.assertRaisesRegex(AssertionError, "must fail at"):
+                self.failed(text.replace(panic, changed), 3, (one,), wanted)
+        # The other two kinds of statement say what the source says.
+        source = {"src/a.rt": 'fn a() { assert!(f(b"x").is_err()); }\nfn b() { panic!("it ran"); }\n'}.__getitem__
+        for statement, printed in (('assert!(f(b"x").is_err())', 'panicked at src/a.rt:1:10:\nassertion failed: f(b"x").is_err()\n' + gate.ENDED),
+                                   ('panic!("it ran")', "panicked at src/a.rt:2:10:\nit ran\n" + gate.ENDED)):
+            pattern = gate.printed(gate.Panic("a", "src/a.rt", statement), source)
+            self.assertTrue(pattern.fullmatch(printed))
+            for changed in (printed.replace(":10:", ":11:"), printed.replace("\n" + gate.ENDED, ": fatal\n" + gate.ENDED), printed.replace("i", "I"), printed + "\nfatal"):
+                self.assertFalse(pattern.fullmatch(changed))
+        for statement in ("assert!(gone)", "fn "):
+            with self.assertRaisesRegex(AssertionError, "this statement once"):
+                gate.printed(gate.Panic("a", "src/a.rt", statement), source)
+
+    def test_the_statements_that_the_writers_mistakes_reach(self):
+        texts = lambda path: (guard.ROOT / path).read_text(encoding="utf-8")
+        for name, panics, _, _ in gate.RUNTIME:
+            for panic in panics:
+                with self.subTest(name=name, test=panic.test):
+                    gate.printed(panic, texts)
+
     def test_the_whole_inventory(self):
         wanted, one, two = frozenset(self.NAMES), self.NAMES[1], self.NAMES[2]
         good, bad = self.report(), self.report([one])
         gate.require_passed_tests(run(good, 0), "control", wanted)
-        gate.require_failed_tests(run(bad, 3), "control", (one,), wanted)
-        gate.require_failed_tests(run(self.report([one, two]), 3), "control", (one, two), wanted)
+        self.failed(bad, 3, (one,), wanted)
+        self.failed(self.report([one, two]), 3, (one, two), wanted)
         gate.require_passed_tests(run(good.replace(self.BIG, ""), 0), "control", wanted)
         for reason, text, code in (
                 ("missing \\['fang::stream_tests::c'\\]", self.report(names=self.NAMES[:2]), 0),
@@ -250,16 +344,16 @@ class Tests(unittest.TestCase):
                 gate.require_passed_tests(run(text, code), "control", wanted)
         for failing in ((), self.NAMES[:1], self.NAMES[:2]):
             with self.subTest(failing=failing), self.assertRaisesRegex(AssertionError, "must fail"):
-                gate.require_failed_tests(run(self.report(failing), 3 if failing else 0), "control", (one,), wanted)
-        # A test's row has its name alone, or how it failed, which must be the panic above it, whole.
+                self.failed(self.report(failing), 3 if failing else 0, (one,), wanted)
+        # A test's row has its name alone, or how it failed, which must be the panic above it.
+        panic = self.PANICS[one]
         for text, code in ((self.report([one], reason="returned an error"), 3), (self.report([one], reason="panicked: x"), 3),
                            (good.replace("ok      fang::a\n", "ok      fang::a: fatal: unexpected failure\n"), 0),
                            (good.replace("ok      fang::a\n", "ok      fang::a fatal\n"), 0), (good.replace("ok      fang::a\n", "ok fang::a\n"), 0),
-                           (bad.replace(self.PANIC, self.PANIC.replace("timeout: the monitored command dumped core\n", "")), 3),
-                           (bad.replace("failed\n  left", "failed\ntimeout: the monitored command dumped core\n  left"), 3),
-                           (bad.replace("assertion `left == right` failed", "assertion fatal: unexpected failure"), 3)):
+                           (bad.replace(panic, panic.replace("timeout: the monitored command dumped core\n", "")), 3),
+                           (bad.replace("failed\n  left", "failed\ntimeout: the monitored command dumped core\n  left"), 3)):
             with self.subTest(text=text), self.assertRaisesRegex(AssertionError, "belongs to no test"):
-                gate.require_failed_tests(run(text, code), "control", (one,) if code else (), wanted)
+                self.failed(text, code, (one,) if code else (), wanted)
 
     def test_words_outside_their_place(self):
         """The same results and the same exit code, with something moved out of its place or put beside it."""
@@ -273,7 +367,7 @@ class Tests(unittest.TestCase):
             def refuse(reason, changed):
                 self.assertNotEqual(changed, text)
                 with self.subTest(failing=failing, reason=reason, changed=changed[-900:]), self.assertRaisesRegex(AssertionError, reason):
-                    gate.require_failed_tests(run(changed, code), "control", failing, wanted)
+                    self.failed(changed, code, failing, wanted)
 
             refuse("does not end with its count", text.replace(count, "").replace(line, line + count))
             refuse("does not end with its count", text.replace(count, "").replace(self.TAIL, self.TAIL + count))
@@ -298,22 +392,18 @@ class Tests(unittest.TestCase):
                             text.replace("Executed 1 out of 1", "Executed 1 out of 2"), text.replace("INFO: Elapsed", "INFO: Lapsed"),
                             text.replace("Found 1 test", "Found 2 test"), text + "INFO: Done\n", text.replace(end, end * 2), text.replace(end, "")):
                 refuse("more than Bazel's summary", changed)
-        text = self.report([one])
+        text, panic = self.report([one]), self.PANICS[one]
 
         def refuse(reason, changed, code=3):
             self.assertNotEqual(changed, text)
             with self.subTest(reason=reason, changed=changed[-900:]), self.assertRaisesRegex(AssertionError, reason):
-                gate.require_failed_tests(run(changed, code), "control", (one,), wanted)
+                self.failed(changed, code, (one,), wanted)
 
         refuse("trouble before the report", text.replace(self.TOLD, ""))
         refuse("trouble before the report", text.replace(self.TOLD, self.TOLD * 2))
-        refuse("belongs to no test", text.replace(self.PANIC, ""))
-        refuse("belongs to no test", text.replace(self.PANIC, self.PANIC * 2))
-        refuse("belongs to no test", text.replace(self.PANIC, self.PANIC + "one line more\n"))
-        for trouble in ("INFO: 2 processes: 2 fatal.", "INFO: 2 processes: fatal.", "fatal: unexpected failure", "INFO: fatal: unexpected failure", "error: x", "Segmentation fault", "rattle: internal compiler error"):
-            refuse("belongs to no test", text.replace("  left: 1\n", trouble + "\n  left: 1\n"))
-        refuse("belongs to no test", text.replace(self.PANIC, self.PANIC + "ok      fang::a\n"))
-        refuse("does not end with its count", text.replace("2 passed, 1 failed\n", self.PANIC + "2 passed, 1 failed\n"))
+        for changed in ("", panic * 2, panic + "one line more\n", panic + "ok      fang::a\n", "one line before\n" + panic):
+            refuse("belongs to no test", text.replace(panic, changed))
+        refuse("does not end with its count", text.replace("2 passed, 1 failed\n", panic + "2 passed, 1 failed\n"))
         with self.assertRaisesRegex(AssertionError, "trouble before the report"):
             gate.require_passed_tests(run(self.TOLD + self.report(), 0), "control", wanted)
 
@@ -555,7 +645,9 @@ def graph_controls(text):
         # Its environment.
         cases += [("the environment", variables(output, lambda found: found.append({"key": "RATTLE_ONLY", "value": "x"}))),
                   ("the environment", variables(output, lambda found: found.clear())),
-                  ("the environment", variables(output, lambda found: found[0].update(value="glibc.malloc.top_pad=1:x")))]
+                  *(("the environment", variables(output, lambda found, value=value: found[0].update(value=value))) for value in (
+                      "glibc.malloc.top_pad=1:x", "glibc.malloc.top_pad=1", guard.ENVIRONMENT[0][1] + ":glibc.malloc.check=3",
+                      guard.ENVIRONMENT[0][1].replace("hugetlb=1", "hugetlb=0")))]
         # Its sources, its order and its maker.
         cases += [(reads, unread(output, path)) for path in (*(guard.CALLERS if "src/lib.rt" in role.reads else role.reads),
                                                              *(path for _, _, path in role.antt))]
@@ -595,6 +687,57 @@ def graph_controls(text):
     for action in steps:
         for product in [whole.paths[int(item)].removeprefix(prefix) for item in action["outputIds"]] if len(action["outputIds"]) > 1 else ():
             cases += [("the files that make ", made_by(product, whole.owner(action), action["mnemonic"]))]
+
+    # A source that a step of the logic reads: made by an action, or another artifact with its path.
+    lemma = f"{guard.RATTLE}/logic/contracts/src/Lib.antt"
+
+    def made_source(path, times=1):
+        """Actions of another target make this source."""
+        return lambda edit: edit.raw["actions"].extend([{"targetId": edit.target("@@evil+//:evil"), "mnemonic": "FileWrite", "arguments": ["other"],
+                                                         "inputDepSetIds": [], "outputIds": [edit.artifact(path)]}] * times)
+
+    setup, hasher = "external/bazel_tools/tools/genrule/genrule-setup.sh", f"{guard.RATTLE}/bazel/hash_library.sh"
+    for name, output, path in (("the compiler", guard.COMPILER, setup), ("the compiler", guard.COMPILER, f"{guard.RATTLE}/build/rattle"),
+                               ("compiler_logic.hashes", f"{guard.RATTLE}/bazel/compiler_logic.hashes", hasher),
+                               ("compiler_logic.hashes", f"{guard.RATTLE}/bazel/compiler_logic.hashes", None),
+                               ("stated_logic.hashes", f"{guard.RATTLE}/bazel/stated_logic.hashes", None), ("logic.hashes", f"{guard.RATTLE}/bazel/logic.hashes", None),
+                               ("linux_logic.hashes", f"{guard.RATTLE}/bazel/linux_logic.hashes", None)):
+        path = path or next(whole.paths[item] for item in sorted(whole.inputs(whole.only_producer(whole.only_artifact(prefix + output, "the control"), "the control")))
+                            if whole.paths[item].endswith(".antt"))
+        cases += [(f"what makes {name} reads a source that an action makes: {path}", made_source(path)),
+                  (f"repeated artifact of a source of {name}", twin(output, path))]
+    # The steps that check the logic read the sources that a hash step has read before them, which refuses a second artifact first.
+    cases += [(f"repeated artifact of a source of stated_logic.hashes: {lemma}", twin(output, lemma)) for output in checked]
+
+    # Only the pinned links have two makers, and those are one action twice. Two like actions of any other kind, target or
+    # path are refused, and so is one of the links with one maker, with three, or with two that differ.
+    def twice(label, mnemonic, path, times=2):
+        return lambda edit: edit.raw["actions"].extend([{"targetId": edit.target(label), "mnemonic": mnemonic, "arguments": ["other"], "inputDepSetIds": [],
+                                                         "outputIds": [edit.new(path)]}] * times)
+
+    links = sorted((whole.paths[item], whole.owner(makers[0]), makers[0]["mnemonic"]) for item, makers in whole.producers.items() if len(makers) > 1)
+    toolchain, kind = links[0][1:]
+
+    def link(path, change):
+        def edited(edit):
+            made = edit.artifact(path)
+            change(edit, [action for action in edit.raw["actions"] if made in map(int, action["outputIds"])])
+        return edited
+
+    cases += [("competing producer of bazel-out/evil", twice("@@evil+//:evil", mnemonic, "bazel-out/evil")) for mnemonic in ("Genrule", "FileWrite")]
+    cases += [("competing producer of bazel-out/evil", twice(toolchain, "Genrule", "bazel-out/evil")),
+              ("the links that two actions make: 65", twice("@@evil+//:evil", kind, "bazel-out/evil")), ("the links that two actions make: 65", twice(toolchain, kind, "bazel-out/evil")),
+              ("competing producer of src/lib.rt", made_source("src/lib.rt", 2)), ("competing producer of " + setup, made_source(setup, 2))]
+    for path, _, _ in (links[0], links[-1], next(row for row in links if row[1] != toolchain)):
+        cases += [("the links that two actions make: 63", link(path, lambda edit, rows: edit.raw["actions"].remove(rows[0]))),
+                  ("the links that two actions make: 64", link(path, lambda edit, rows: [row.update(targetId=edit.target("@@evil+//:evil")) for row in rows])),
+                  ("the links that two actions make: 64", link(path, lambda edit, rows: [
+                      row.update(mnemonic="Symlink" if row["mnemonic"] == "SolibSymlink" else "SolibSymlink") for row in rows])),
+                  *((f"competing producer of {path}", link(path, change)) for change in (
+                      lambda edit, rows: edit.raw["actions"].append(dict(rows[0])),
+                      lambda edit, rows: (edit.raw["actions"].remove(rows[0]), rows[1].update(outputIds=rows[1]["outputIds"] * 2)), lambda edit, rows: rows[0].update(mnemonic="Genrule"),
+                      lambda edit, rows: [row.update(mnemonic="Genrule") for row in rows], lambda edit, rows: rows[0].update(actionKey="0" * 64),
+                      lambda edit, rows: rows[0].update(targetId=edit.target("@@evil+//:evil"))))]
 
     def again(product, label, mnemonic):
         """Another action makes another artifact with this path."""
