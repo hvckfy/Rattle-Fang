@@ -45,8 +45,9 @@ SERVER_LIMITS = dict(connections=64, workers=4, drain_seconds=2, waiting_tasks=3
                      listen_backlog=4096, concurrent_streams=16, stream_burst=32, streams_per_second=64, lifetime_streams=1024)
 SLOTS = SERVER_LIMITS["connections"]
 THREADS = 4
-# Fang lets a connection open 32 streams at once, then 64 a second, and answers more with ENHANCE_YOUR_CALM. A connection
-# here therefore carries 32 streams and the next one follows it.
+# Fang admits 32 new streams on a connection as an initial burst, then 64 a second, and answers more with
+# ENHANCE_YOUR_CALM. A connection here therefore carries 32 streams and the next one follows it. The limit of 16 streams
+# that are open together is another one.
 STREAMS = 32
 TIMEOUT = 5
 # A close case stops after this many silent connections, because each one costs the whole timeout.
