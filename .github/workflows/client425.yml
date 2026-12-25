@@ -1,8 +1,8 @@
-name: Client cost
+name: Client timer
 
 on:
   push:
-    branches: [chore/425-client]
+    branches: [chore/425-client-timer]
 
 permissions:
   contents: read
@@ -37,19 +37,22 @@ jobs:
           # The proof-enabled servers of the first comparison.
           run-id: 51798599040
           github-token: ${{ github.token }}
-      - name: Prepare
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: benchmarks/gin/go.mod
+          cache: false
+      - name: Build the client
         run: |
-          if [[ "${{ matrix.kind }}" == client ]]; then
-            sudo apt-get update -q >/dev/null && sudo apt-get install -qy bpftrace >/dev/null
-            bpftrace --version
-          fi
+          test -z "$(gofmt -d benchmarks/client | tee /dev/stderr)"
+          go vet benchmarks/client/main.go benchmarks/client/main_test.go
+          go test benchmarks/client/main.go benchmarks/client/main_test.go
+          go build -trimpath -o "$RUNNER_TEMP/bin/client" benchmarks/client/main.go
           chmod +x "$RUNNER_TEMP"/bin/*
-          cp "$RUNNER_TEMP/bin/fang" "$RUNNER_TEMP/bin/same"
           sha256sum "$RUNNER_TEMP"/bin/*
       - name: Measure in a separate network namespace
         run: |
           grep -m1 'model name' /proc/cpuinfo; uname -r
-          names=(fang same workers2 look32 axum)
+          names=(fang axum)
           if [[ "${{ matrix.kind }}" == arms ]]; then names=(fang same workers2 workers4 watcher1 look1 look32 axum); fi
           servers=(); for name in "${names[@]}"; do servers+=("$name=$RUNNER_TEMP/bin/$name"); done
           sudo ip netns add side

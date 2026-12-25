@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const timeout = 8 * time.Second
@@ -273,6 +274,34 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 	return out
 }
 
+// heartbeat makes an idle process look at its timers more often than once per millisecond.
+// Go sleeps in epoll with a timeout in whole milliseconds, so without other events a request that
+// is due earlier starts up to a millisecond late. A periodic timer descriptor ends that sleep.
+func heartbeat(interval time.Duration) (*os.File, error) {
+	const clockMonotonic, closeOnExec, nonblocking = 1, 0x80000, 0x800
+	fd, _, errno := syscall.Syscall(syscall.SYS_TIMERFD_CREATE, clockMonotonic, closeOnExec|nonblocking, 0)
+	if errno != 0 {
+		return nil, errno
+	}
+	timer := os.NewFile(fd, "heartbeat")
+	every := syscall.NsecToTimespec(interval.Nanoseconds())
+	setting := [2]syscall.Timespec{every, every} // The period and the first expiration.
+	_, _, errno = syscall.Syscall6(syscall.SYS_TIMERFD_SETTIME, fd, 0, uintptr(unsafe.Pointer(&setting)), 0, 0, 0)
+	if errno != 0 {
+		timer.Close()
+		return nil, errno
+	}
+	go func() {
+		var expirations [8]byte
+		for {
+			if _, err := timer.Read(expirations[:]); err != nil {
+				return // Closed after the last request.
+			}
+		}
+	}()
+	return timer, nil
+}
+
 func processCPU() int64 {
 	var usage syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
@@ -338,6 +367,13 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	}
 	ready.Wait()
 	cpu := processCPU()
+	if beat, _ := time.ParseDuration(os.Getenv("CLIENT_BEAT")); plan != nil && beat > 0 {
+		timer, err := heartbeat(beat)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer timer.Close()
+	}
 	begin = time.Now()
 	if plan != nil {
 		plan.begin = begin
