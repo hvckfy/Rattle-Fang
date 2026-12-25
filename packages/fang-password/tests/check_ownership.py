@@ -14,7 +14,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = (".bazelversion", ".bazelrc", "MODULE.bazel", "BUILD.bazel", "main.rt")
-PREFIX = "\nuse fang_password::PreparedPassword;\n"
+PREFIX = "\nuse fang_password::{PreparedPassword, PasswordWait, PasswordCancellation};\n"
 MOVED = "this value may have been moved"
 BORROWED = "this is moved while it is borrowed"
 CASES = (
@@ -23,9 +23,17 @@ CASES = (
     ("post_move", "fn ownership_fixture(mut grant: PreparedPassword) { grant.cancel(); grant.password_mut()[0]=1; }\n", MOVED),
     ("clone_bound", "struct OwnershipClone<T: Clone>(T);\nfn ownership_fixture(_grant: &OwnershipClone<PreparedPassword>) {}\n",
      "has a bound of " ),
+    ("double_into_wait", "fn ownership_fixture(ticket: PasswordTicket) { let _a=ticket.into_wait(); let _b=ticket.into_wait(); }\n", MOVED),
+    ("double_wait", "fn ownership_fixture(waiter: PasswordWait) { let _a=waiter.wait(); let _b=waiter.wait(); }\n", MOVED),
+    ("double_cancel", "fn ownership_fixture(cancel: PasswordCancellation) { cancel.cancel(); cancel.cancel(); }\n", MOVED),
+    ("wait_clone_bound", "struct OwnershipClone<T: Clone>(T);\nfn ownership_fixture(_waiter: &OwnershipClone<PasswordWait>) {}\n",
+     "has a bound of "),
+    ("cancel_clone_bound", "struct OwnershipClone<T: Clone>(T);\nfn ownership_fixture(_cancel: &OwnershipClone<PasswordCancellation>) {}\n",
+     "has a bound of "),
 )
 GOOD = ("fn ownership_fixture(mut grant: PreparedPassword) { { let bytes=grant.password_mut(); bytes[0]=1; } let _a=grant.commit(); }\n"
-        "struct OwnershipClone<T: Clone>(T);\nfn ownership_clone_positive(_value: &OwnershipClone<u8>) {}\n")
+        "struct OwnershipClone<T: Clone>(T);\nfn ownership_clone_positive(_value: &OwnershipClone<u8>) {}\n"
+        "fn ownership_wait_positive(ticket: PasswordTicket) { let (waiter, cancel)=ticket.into_wait(); cancel.cancel(); let _result=waiter.wait(); }\n")
 
 def build(directory):
     command = [
@@ -52,7 +60,7 @@ def require_rejection(run, name, first_line, source, expected):
     # syntax/proof, unrelated crate or build infrastructure error counts.
     error_text = (
         "\x60consumer::OwnershipClone\x60 has a bound of \x60core::clone::Clone\x60, which doesn't hold here"
-        if name == "clone_bound" else expected)
+        if name in ("clone_bound", "wait_clone_bound", "cancel_clone_bound") else expected)
     diagnostic = re.compile(r"^error: " + re.escape(error_text)
                             + r"\n[ ]+--> main\.rt:([1-9]\d*):([1-9]\d*)$", re.MULTILINE)
     errors = list(re.finditer(r"^error: .*", output, re.MULTILINE))
@@ -147,8 +155,9 @@ def diagnostic_controls():
             continue
         raise AssertionError("malformed external ownership diagnostic accepted")
     clone = "error: \x60consumer::OwnershipClone\x60 has a bound of \x60core::clone::Clone\x60, which doesn't hold here\n  --> main.rt:10:1\n"
-    require_rejection(completed(action("interface", clone) + terminal),
-                      "clone_bound", 10, source, "")
+    for clone_case in ("clone_bound", "wait_clone_bound", "cancel_clone_bound"):
+        require_rejection(completed(action("interface", clone) + terminal),
+                          clone_case, 10, source, "")
     bad_clone = clone.replace("core::clone::Clone", "other::Clone")
     try:
         require_rejection(completed(action("interface", bad_clone) + terminal),
@@ -183,7 +192,7 @@ def main():
         target.write_text(base + GOOD, encoding="utf-8")
         assert build(directory).returncode == 0, "restored external ownership control did not compile"
     assert (source_dir / "main.rt").read_text(encoding="utf-8") == pristine
-    print("Four external move-only compiler controls rejected, positive and restored code builds passed")
+    print("Nine external move-only compiler controls rejected, positive and restored code builds passed")
 
 if __name__ == "__main__":
     main()
