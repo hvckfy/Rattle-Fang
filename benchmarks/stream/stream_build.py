@@ -3,7 +3,8 @@
 checked-out commit and the installed file. The record holds the commands of Fang and of the server and every file that they
 read or made, with its artifact, maker and hash. Its paths are those of the build and none is that of the machine. What the
 graph and the log say about these actions stays beside it as its witness, so a replay makes the record again. The witness is
-made of named fields only, and each value in it is one that the record needs: nothing else of the log or the graph is kept."""
+made of named fields only, and each of them is compared with the rules, with the record or with another field of it: nothing else
+of the log or the graph is kept. The log of the job is public too, so a refusal names nothing that these rules do not have."""
 
 import argparse
 import hashlib
@@ -60,6 +61,7 @@ ALONE = ("-O3", "--no-fallback", "--tests")
 THREADS = {"RattleBodies": "1", "RattleInterface": "1", "RattleContracts": "12", "RattleTheorem": "12", "RattleTyping": "12", "RattleVerdict": "12", "RattleLogic": "12"}
 ENVIRONMENT = [dict(name="GLIBC_TUNABLES", value="glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1:glibc.malloc.tcache_count=1000")]
 # In a record `bin/` stands for the folder of Bazel's outputs.
+OUT = "bazel-out/k8-fastbuild/bin"
 RATTLE, FOLDERS = "bin/external/rattle+/", {FANG: "bin/external/fang+/", SERVER: "bin/stream/"}
 COMPILER, FIXTURE, SOURCES = RATTLE + "rattle", "stream/stream_server.rt", "external/fang+/"
 PUBLISH = 'cp "$1" "$2"'
@@ -141,6 +143,18 @@ def need(holds, what):
         raise Refused(what)
 
 
+def shown(names):
+    """Names for a message. The log of the job is public, so a name that these rules do not have is only counted."""
+    names = sorted(map(str, names))
+    found = [name for name in names if name in NAMES or name_of(name) in NAMES and "/" not in name]
+    return ", ".join([*found[:3], *([f"{len(found) - 3} more"] if len(found) > 3 else []), *([f"{len(names) - len(found)} that the rules do not have"] if len(names) > len(found) else [])]) or "none"
+
+
+def step_of(key):
+    """An action for a message, by its name if the rules have it."""
+    return f"{key[1]} of {key[0]}" if key in ACTIONS or key in BEHIND or f"{key[0]} {key[1]}" in NAMES else "an action that the rules do not have"
+
+
 def name_of(path):
     return path.rpartition("/")[2]
 
@@ -162,7 +176,7 @@ def image(file):
     size, value = int(digest.get("sizeBytes") or 0), digest.get("hash") or ""
     if not size and not value:
         value = hashlib.sha256(b"").hexdigest()
-    need(HASH.fullmatch(value) and digest.get("hashFunctionName", "SHA-256") == "SHA-256", f"{name_of(file['path'])} has no SHA-256 in the log")
+    need(HASH.fullmatch(value) and digest.get("hashFunctionName", "SHA-256") == "SHA-256", f"{shown([name_of(file['path'])])} has no SHA-256 in the log")
     return dict(bytes=size, sha256=value)
 
 
@@ -292,7 +306,7 @@ LOG_FIELDS = {
 
 def known(item, what, fields=GRAPH_FIELDS | LOG_FIELDS):
     more = set(item) - set(fields[what].split()) if isinstance(item, dict) else {"no fields at all"}
-    need(not more, f"{what} has something that this harness does not know: {sorted(more)}")
+    need(not more, f"{what} has something that this harness does not know: {sorted(name if re.fullmatch('[A-Za-z ]{1,40}', name) else 'a name that is no word' for name in map(str, more))}")
     return item
 
 
@@ -334,7 +348,7 @@ def read_graph(graph):
                 read.update(sets[number].get("directArtifactIds", ()))
                 todo += sets[number].get("transitiveDepSetIds", ())
         for number in action["outputIds"]:
-            need(paths[number] not in made, f"two actions of the graph make {name_of(paths[number])}")
+            need(paths[number] not in made, f"two actions of the graph make one file: {shown([name_of(paths[number])])}")
             made.add(paths[number])
         steps.append(dict(owner=owner, mnemonic=mnemonic, arguments=arguments, inputs={paths[number] for number in read}, outputs={paths[number] for number in action["outputIds"]},
                           environment=[dict(name=known(item, "a variable of the graph")["key"], value=item.get("value")) for item in action.get("environmentVariables", ())]))
@@ -345,11 +359,11 @@ def read_graph(graph):
 def chosen(steps):
     """The graph's action for each of ACTIONS. Fang, the server and their tests have exactly the actions that the rules give them."""
     own = [step for step in steps if step["owner"].startswith(("//", "@@fang"))]
-    kinds = sorted((step["owner"], step["mnemonic"], tuple(sorted(name_of(path) for path in step["outputs"]))) for step in own)
-    wanted = inventory()
+    kinds, wanted = sorted((step["owner"], step["mnemonic"], tuple(sorted(step["outputs"]))) for step in own), sorted(
+        (owner, mnemonic, tuple(sorted(f"{OUT}/{(folder_of(owner) + name).removeprefix('bin/')}" for name in outputs))) for owner, mnemonic, outputs in inventory())
     if kinds != wanted:
-        more = [kind for kind in kinds if kind not in wanted or kinds.count(kind) > 1]
-        raise Refused(f"the graph has other actions of Fang or of the server: more {more[:3]}, missing {[kind for kind in wanted if kind not in kinds][:3]}")
+        more = [step_of(kind[:2]) for kind in kinds if kind not in wanted or kinds.count(kind) > 1]
+        raise Refused(f"the graph has other actions of Fang or of the server: more {more[:3]}, missing {[step_of(kind[:2]) for kind in wanted if kind not in kinds][:3]}")
     return {key: next(step for step in own if (step["owner"], step["mnemonic"]) == key and outputs[0] in {name_of(path) for path in step["outputs"]})
             for key, outputs in ACTIONS.items()}
 
@@ -376,6 +390,9 @@ def checkout_of(fang):
 
 
 BEHIND = tuple((step["owner"], step["mnemonic"]) for step in producers({name: [] for name, _ in LOGIC}))
+# What a message may name: the files, folders and actions of the rules.
+NAMES = {*MAKERS, *MAKERS.values(), *SCRIPTS, BUILT, FIXTURE, *TREES, *(f"{owner} {mnemonic}" for owner, mnemonic, _ in inventory()), *(name for _, _, outputs in inventory() for name in outputs)}
+NAMES |= {name_of(path) for path in NAMES if "//" not in path}
 
 
 def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
@@ -384,6 +401,7 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
     file and `run` the id and attempt of the run that built it."""
     entries, cached = [], 0
     for entry in spawns(log):
+        known(entry, "an entry of the log")
         own = entry.get("targetLabel", "").startswith(("//", "@@fang"))
         cached += not own and bool(entry.get("cacheHit"))
         if own or (entry.get("targetLabel"), entry.get("mnemonic")) in BEHIND:
@@ -395,22 +413,23 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
         server=dict(bytes=server.stat().st_size, sha256=hashlib.sha256(server.read_bytes()).hexdigest())))
     check_record(record, arm)
     commit, found = checkout_of(fang), {path: value["sha256"] for path, value in record["files"].items() if value["maker"] is None}
-    need(found == commit, f"the sources, specifications and proofs are not those of the commit: {sorted(path for path in found.keys() | commit.keys() if found.get(path) != commit.get(path))[:3]}")
+    need(found == commit, f"the sources, specifications and proofs are not those of the commit: {sorted(path if path in commit else 'one that it does not have' for path in found.keys() | commit.keys() if found.get(path) != commit.get(path))[:3]}")
     return record, witness
 
 
 # The fields of a witness. An action whose command is checked word for word is whole; of every other one there is only what it is and
 # what it makes.
 NAMED, WHOLE = {"owner", "mnemonic", "outputs"}, {"owner", "mnemonic", "outputs", "arguments", "environment", "inputs"}
-RAN = {"owner", "mnemonic", "runner", "cached", "started", "arguments", "environment", "inputs", "outputs", "caches"}
+RAN = {"owner", "mnemonic", "runner", "cached", "exit", "started", "arguments", "environment", "inputs", "outputs", "caches"}
 PLAIN_PATH, LABEL = re.compile(r"(?!.*(?:^|/)\.{1,2}(?:/|$))[\w@+.=~-]+(?:/[\w@+.=~-]+)*"), re.compile(r"(?:@@[\w.+~-]*)?//[\w@+.=~/-]*:[\w@+.=~/-]+")
-STARTED, RUNNER = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z"), re.compile(r"[a-z]+(?:[ -][a-z]+){0,3}")
+STARTED = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z")
+RUNNERS = ("processwrapper-sandbox", "linux-sandbox", "local", "disk cache hit", "remote cache hit")
 
 
-def ran_of(entry):
-    """What the witness keeps of a log's entry, after the checks that need the rest of it."""
-    what = f"{entry.get('mnemonic')} of {entry.get('targetLabel')}"
-    known(entry, "an entry of the log")
+def ran_of(entry, step, trees):
+    """What the witness keeps of a log's entry for an action of the graph, after the checks that need the rest of it. The log names the
+    files of a directory and the graph the directory, so its files become one image here, and otherwise both name the same files."""
+    what = step_of((entry["targetLabel"], entry["mnemonic"]))
     need(type(entry["exitCode"]) is int and entry["exitCode"] == 0 and entry["status"] == "", f"{what} did not end well")
 
     def files(rows, doing):
@@ -420,16 +439,27 @@ def ran_of(entry):
         found = {row["path"]: image(row) for row in rows}
         need(len(found) == len(rows), f"{what} {doing} a file twice")
         return found
+
+    def folded(found, paths):
+        """The image of each of these paths, and the files that belong to none."""
+        images = {path: found.pop(path) for path in paths if path in found and path not in trees}
+        for path in sorted(set(paths) & trees):
+            inside = {file.removeprefix(path + "/"): found.pop(file) for file in [file for file in found if file.startswith(path + "/")]}
+            need(not any(parent.as_posix() in inside for file in inside for parent in Path(file).parents), f"{what} has a file that is a folder too")
+            if inside:
+                images[path] = tree_of(inside)
+        return images, found
     made, listed = files(entry["actualOutputs"], "made"), entry["listedOutputs"]
-    need(len(set(listed)) == len(listed), f"{what} makes other files than it says")
+    need(sorted(listed) == sorted(step["outputs"]), f"{what} makes other files than the graph says: {shown(name_of(path) for path in {*listed} ^ step['outputs'])}")
     # What a step leaves below its own cache is no part of the evidence.
     caches = [path for path in listed if path.endswith(".cache")]
-    made = {file: found for file, found in made.items() if not any(file.startswith(path + "/") for path in caches)}
-    need(all(path in caches or path in made or any(file.startswith(path + "/") for file in made) for path in listed)
-         and all(any(file == path or file.startswith(path + "/") for path in listed) for file in made), f"{what} makes other files than it says")
-    return dict(owner=entry["targetLabel"], mnemonic=entry["mnemonic"], runner=entry["runner"], cached=entry["cacheHit"], started=entry["metrics"]["startTime"] if (entry["targetLabel"], entry["mnemonic"]) in ACTIONS else None, arguments=entry["commandArgs"],
-                environment=[dict(name=known(item, "a variable of the log")["name"], value=item.get("value")) for item in entry["environmentVariables"]],
-                inputs=files(entry["inputs"], "read"), outputs=made, caches=sorted(caches))
+    made, more = folded({file: found for file, found in made.items() if not any(file.startswith(path + "/") for path in caches)}, set(listed) - set(caches))
+    need(not more and set(made) == set(listed) - set(caches), f"{what} made other files than the graph says: {shown(name_of(path) for path in {*more} | (set(listed) - set(caches) - set(made)))}")
+    read, more = folded(files(entry["inputs"], "read"), step["inputs"])
+    need(not more and set(read) == step["inputs"], f"{what} did not read exactly the files of the graph: {shown(name_of(path) for path in {*more} | (step['inputs'] - set(read)))}")
+    return dict(owner=entry["targetLabel"], mnemonic=entry["mnemonic"], runner=entry["runner"], cached=entry["cacheHit"], exit=0, started=entry["metrics"]["startTime"] if (entry["targetLabel"], entry["mnemonic"]) in ACTIONS else None,
+                arguments=entry["commandArgs"], environment=[dict(name=known(item, "a variable of the log")["name"], value=item.get("value")) for item in entry["environmentVariables"]],
+                inputs=read, outputs=made, caches=sorted(caches))
 
 
 def witness_of(graph, entries):
@@ -444,10 +474,24 @@ def witness_of(graph, entries):
     kept = [step if step in whole or step["owner"].startswith(("//", "@@fang")) else dict(step, outputs=step["outputs"] & read) for step in steps]
     kept = [step for step in kept if step["outputs"]]
     named = read.union(*(step["outputs"] for step in kept))
+    acts = {}
+    for step in whole:
+        acts.setdefault((step["owner"], step["mnemonic"]), []).append(step)
+    rows = []
+    for entry in entries:
+        key = entry.get("targetLabel"), entry.get("mnemonic")
+        need(key in ACTIONS or key in BEHIND, "the build ran an action of Fang or of the server that this harness does not know")
+        need(len(acts.get(key, ())) == 1, f"the log and the graph do not have {step_of(key)} once")
+        rows.append(ran_of(entry, acts[key][0], {path for path, (_, tree) in artifacts.items() if tree}))
     return written(dict(
         artifacts={path: list(artifacts[path]) for path in sorted(named)},
-        actions=[{name: sorted(step[name]) if isinstance(step[name], set) else step[name] for name in (*sorted(NAMED), *(sorted(WHOLE - NAMED) if step in whole else ()))} for step in kept],
-        log=[ran_of(entry) for entry in entries]))
+        actions=[{name: sorted(step[name]) if isinstance(step[name], set) else step[name] for name in (*sorted(NAMED), *(sorted(WHOLE - NAMED) if step in whole else ()))} 
+                 for step in sorted(kept, key=order)],
+        log=sorted(rows, key=lambda row: (row["owner"], row["mnemonic"]))))
+
+
+def order(step):
+    return step["owner"], step["mnemonic"], sorted(step["outputs"])
 
 
 def written(held):
@@ -468,32 +512,34 @@ def read_witness(witness):
 
     def label(row):
         return type(row["owner"]) is str and LABEL.fullmatch(row["owner"]) and type(row["mnemonic"]) is str and re.fullmatch("[A-Za-z]+", row["mnemonic"])
-    need(paths(held["artifacts"]) and all(type(found) is list and list(map(type, found)) == [int, bool] for found in held["artifacts"].values())
+    need(paths(held["artifacts"]) and all(type(found) is list and list(map(type, found)) == [int, bool] and 0 < found[0] < 2 ** 31 for found in held["artifacts"].values())
          and len({number for number, _ in held["artifacts"].values()}) == len(held["artifacts"]), "the witness has a strange artifact")
     steps, makers, named = [], {}, set()
     for row in held["actions"]:
         whole = set(row) == WHOLE
-        need((whole or set(row) == NAMED) and label(row) and all(type(row[name]) is list and row[name] == sorted(set(row[name])) for name in ("outputs", *(("inputs",) if whole else ()))) and (not whole or words(row)),
+        need((whole or set(row) == NAMED) and label(row) and row["outputs"] and all(type(row[name]) is list and row[name] == sorted(set(row[name])) for name in ("outputs", *(("inputs",) if whole else ()))) and (not whole or words(row)),
              "the witness has a strange action")
         step = dict(row, outputs=set(row["outputs"]), whole=whole, **dict(inputs=set(row["inputs"])) if whole else {})
         need(not step["outputs"] & set(makers), "two actions of the witness make one file")
         makers |= dict.fromkeys(step["outputs"], f"{step['owner']} {step['mnemonic']}")
         named |= step["outputs"] | step.get("inputs", set())
         steps.append(step)
+    need(held["actions"] == sorted(held["actions"], key=order), "the actions of the witness are in another order")
     need(named == set(held["artifacts"]), "the witness has other artifacts than its actions name")
     entries = {}
     for row in held["log"]:
-        what = f"{row.get('mnemonic')} of {row.get('owner')}" if isinstance(row, dict) and label(dict(owner=None, mnemonic=None) | row) else "an action"
-        for holds, name in ((set(row) == RAN and label(row), "fields"), (lambda: words(row), "words"), (lambda: type(row["cached"]) is bool and type(row["runner"]) is str and RUNNER.fullmatch(row["runner"]), "runner"),
+        what = step_of((str(row.get("owner")), str(row.get("mnemonic")))) if isinstance(row, dict) else "an action"
+        for holds, name in ((set(row) == RAN and label(row), "fields"), (lambda: words(row), "words"), (lambda: type(row["cached"]) is bool and row["runner"] in RUNNERS and type(row["exit"]) is int and row["exit"] == 0, "runner"),
                             (lambda: STARTED.fullmatch(row["started"]) if (row["owner"], row["mnemonic"]) in ACTIONS else row["started"] is None, "start"),
                             (lambda: paths(row["inputs"]) and paths(row["outputs"]) and paths(row["caches"], ".cache") and row["caches"] == sorted(set(row["caches"])), "paths"),
-                            (lambda: all(is_image(found) for rows in ("inputs", "outputs") for found in row[rows].values()), "files")):
+                            (lambda: all(is_image(found, *(("files",) if held["artifacts"].get(path, [0, False])[1] else ())) for rows in ("inputs", "outputs") for path, found in row[rows].items()), "files")):
             need(holds() if callable(holds) else holds, f"the witness has strange {name} for {what}")
         key = row["owner"], row["mnemonic"]
-        need(key in ACTIONS or key in BEHIND, f"the build ran {key[1]} of {key[0]}, which this harness does not know")
-        need(key not in entries, f"the build ran {key[1]} of {key[0]} twice")
+        need(key in ACTIONS or key in BEHIND, "the build ran an action that this harness does not know")
+        need(key not in entries, f"the build ran {step_of(key)} twice")
         entries[key] = row
     need(set(ACTIONS) <= set(entries), f"the log does not hold every action of Fang and of the server: {sorted(set(ACTIONS) - set(entries))}")
+    need([(row["owner"], row["mnemonic"]) for row in held["log"]] == sorted(entries), "the entries of the witness are in another order")
     # Of an action whose command is not here, only what the others read, unless the rules say what it makes.
     read = {path for step in steps if step["whole"] for path in step["inputs"]}
     need(all(step["whole"] or step["owner"].startswith(("//", "@@fang")) or step["outputs"] <= read for step in steps), "an action of the witness makes a file that nobody reads")
@@ -505,19 +551,18 @@ def record_of(witness, given):
     artifacts, makers, everything, entries = read_witness(witness)
     others, steps = [step for step in everything if (step["owner"], step["mnemonic"]) in BEHIND], chosen(everything)
     need(all(step["whole"] is (step in others or any(step is found for found in steps.values())) for step in everything), "the witness has a command that no record compares, or lacks one")
-    out = next(iter(steps[SERVER, "RattlePublish"]["outputs"])).removesuffix("/stream/stream_server")
-    need(re.fullmatch(r"bazel-out/[\w-]+/bin", out), "the server is not in Bazel's folder of outputs")
+    out = OUT
     files, logic, rows = {}, {}, []
 
     def short(word):
         # What already looks like a path of a record would be taken for one of the build's.
-        need(not re.search(r"(?:^|=)bin/", word), f"the build names a path that starts with bin/")
+        need(not re.search(r"(?:^|=)bin/", word), "the build names a path that starts with bin/")
         return "bin/" + word.removeprefix(out + "/") if word.startswith(out + "/") else word
 
     def keep(path, value, what):
         """Keep a file with its artifact and maker. Whoever reads it again must find the same one."""
         found = dict(id=artifacts[path][0], maker=makers.get(path), **typed(path, value))
-        need(files.setdefault(short(path), found) == found, f"{what} read another {name_of(path)} than another action read or made")
+        need(files.setdefault(short(path), found) == found, f"{what} read another {shown([name_of(path)])} than another action read or made")
 
     def is_tree(path):
         """Whether the graph declares a directory there."""
@@ -527,18 +572,9 @@ def record_of(witness, given):
         return dict(tree=is_tree(path), files=1) | value
 
     def read_by(entry, step, what):
-        """What an action read, by the paths of the graph, each with the files that the log has there."""
-        # The log names the files of a directory and the graph names the directory. Otherwise both name the same files.
-        read = dict(entry["inputs"])
-        named = {path: {path: read.pop(path)} if path in read else {} for path in step["inputs"] if not is_tree(path)}
-        for path in step["inputs"] - set(named):
-            named[path] = {file: read.pop(file) for file in [file for file in read if file.startswith(path + "/")]}
-        need(not read and all(named.values()), f"{what} did not read exactly the files of the graph: {sorted(map(short, [*read, *(path for path, found in named.items() if not found)]))[:3]}")
-        return named
-
-    def image_of(path, found):
-        """The image of a file, or of a directory with the files that the log has in it."""
-        return typed(path, tree_of({file.removeprefix(path + "/"): value for file, value in found.items()}) if is_tree(path) else found[path])
+        """What an action read, by the paths of the graph, each with its image."""
+        need(set(entry["inputs"]) == step["inputs"], f"{what} did not read exactly the files of the graph: {shown(name_of(path) for path in set(entry['inputs']) ^ step['inputs'])}")
+        return dict(entry["inputs"])
     for key in ACTIONS:
         entry, step, (owner, mnemonic) = entries[key], steps[key], key
         what = f"{mnemonic} of {owner}"
@@ -549,7 +585,7 @@ def record_of(witness, given):
         # One plain file for each output and no other, and below the path of a cache whatever the step left there.
         need(step["outputs"] == {f"{out}/{(folder_of(owner) + name).removeprefix('bin/')}" for name in ACTIONS[key]}
              and set(entry["caches"]) == {path for path in step["outputs"] if path.endswith(".cache")} and set(entry["outputs"]) == step["outputs"] - set(entry["caches"]),
-             f"{what} makes other files: {sorted(map(name_of, (*entry['outputs'], *entry['caches'])))[:5]}")
+             f"{what} makes other files: {shown(name_of(path) for path in {*entry['outputs'], *entry['caches']} ^ step['outputs'])}")
         need(all(is_tree(path) == path.endswith(".cache") for path in step["outputs"]), f"{what} makes a directory in place of a file, or a file in place of a directory")
         for path, made in sorted(entry["outputs"].items()):
             keep(path, made, what)
@@ -562,10 +598,10 @@ def record_of(witness, given):
         need(pairs == [f"{name}={folder}" for name, folder in LOGIC[:count]], f"{what} does not have the logic of the pinned compiler")
         texts = [path for path in named if path.endswith(".antt") and path not in makers and not path.startswith(SOURCES)] if count else []
         for name, folder in LOGIC[:count]:
-            found = {path: named.pop(path)[path] for path in texts if path.startswith(folder + "/")}
+            found = {path: named.pop(path) for path in texts if path.startswith(folder + "/")}
             need(found and logic.setdefault(name, found) == found, f"{what} read other sources of {name}")
         for path, found in sorted(named.items()):
-            keep(path, image_of(path, found), what)
+            keep(path, found, what)
         rows.append(dict(owner=owner, mnemonic=mnemonic, runner=entry["runner"], arguments=words, logic=count, inputs=sorted(artifacts[path][0] for path in named),
                          outputs=[files[folder_of(owner) + name]["id"] for name in ACTIONS[key] if not name.endswith(".cache")]))
     # What made the compiler, the hashes and the checked logic. These may come from the cache, which the record says, and the log then
@@ -579,19 +615,16 @@ def record_of(witness, given):
         step, entry, output = found[0], entries[key], f"{out}/{wanted['output'].removeprefix('bin/')}"
         need(entry["environment"] == step["environment"], f"{what} ran in an environment that is not the graph's")
         need(entry["arguments"] == step["arguments"], f"{what} ran a command that is not the graph's")
-        need(step["outputs"] == {output} and not entry["caches"], f"{what} makes other files: {sorted(map(name_of, step['outputs']))[:5]}")
+        need(step["outputs"] == {output} and not entry["caches"] and set(entry["outputs"]) == {output}, f"{what} makes other files: {shown(name_of(path) for path in {*step['outputs'], *entry['outputs'], *entry['caches']} - {output})}")
         need(not any("{bin}" in word for word in step["arguments"]), f"{what} has a word that a record uses for Bazel's folder")
         named = read_by(entry, step, what)
         for name, folder in LOGIC[slice(*wanted["logic"])]:
-            images = {path: named.pop(path)[path] for path in logic[name] if path in named}
+            images = {path: named.pop(path) for path in logic[name] if path in named}
             need(images == logic[name], f"{what} read other sources of {name}")
-        images = entry["outputs"]
-        need(images and all(path.startswith(output + "/") if is_tree(output) else path == output for path in images),
-             f"{what} made other files than the graph says")
         making.append(dict(owner=key[0], mnemonic=key[1], runner=entry["runner"], cached=entry["cached"], arguments=[word.replace(out + "/", "{bin}/") for word in step["arguments"]],
                            environment=entry["environment"], logic=wanted["logic"],
-                           inputs={short(path): dict(id=artifacts[path][0], maker=makers.get(path), **image_of(path, read)) for path, read in sorted(named.items())},
-                           output=dict(path=wanted["output"], id=artifacts[output][0], **image_of(output, images))))
+                           inputs={short(path): dict(id=artifacts[path][0], maker=makers.get(path), **typed(path, read)) for path, read in sorted(named.items())},
+                           output=dict(path=wanted["output"], id=artifacts[output][0], **typed(output, entry["outputs"][output]))))
     starts = [entries[key]["started"] for key in ACTIONS]
     return dict(
         given, witness_sha256=hashlib.sha256(witness.encode()).hexdigest(), started=min(starts), last_started=max(starts), actions=rows, files=dict(sorted(files.items())), producers=making,
@@ -618,8 +651,8 @@ def check_files(files, arm):
     need(isinstance(files, dict) and all(is_image(value, "id", "maker", "tree", "files") for value in files.values()), f"{arm} has a malformed file")
     for path, value in files.items():
         source = path == FIXTURE or path.startswith(SOURCES + "src/") or (path.startswith((SOURCES + "specs/", SOURCES + "lemmas/", SOURCES + "proofs/")) and path.endswith(".antt"))
-        need((path in MAKERS or source) and not {"", ".", ".."} & set(path.split("/")), f"{arm} has a file that no action of Fang or of the server may read or make: {path}")
-        need(value["maker"] == MAKERS.get(path), f"{arm} has {path} from {value['maker']}")
+        need((path in MAKERS or source) and not {"", ".", ".."} & set(path.split("/")), f"{arm} has a file that no action of Fang or of the server may read or make: {shown([path])}")
+        need(value["maker"] == MAKERS.get(path), f"{arm} has {path} from {value['maker'] if value['maker'] in NAMES else 'an action that the rules do not have' if value['maker'] else None}")
         need(has_shape(value, path), f"{arm} has {path} as {'a directory' if value['tree'] else 'a file'} with {value['files']} files")
         need(type(value["id"]) is int, f"{arm} does not name the artifact of {path}")
 
@@ -684,7 +717,7 @@ def check_record(record, arm):
         need(type(row["logic"]) is int and row["logic"] == logic_of(key), f"{arm} has {key[1]} of {key[0]} with another part of the logic")
         need([paths.get(number) for number in row["outputs"]] == outputs, f"{arm} does not name what {key[1]} of {key[0]} made")
         read, wanted = [paths.get(number, "an unknown file") for number in row["inputs"]], reads_of(key, files)
-        need(len(set(read)) == len(read) and set(read) == wanted, f"{arm} has {key[1]} of {key[0]} with other inputs: {sorted(set(read) ^ wanted)[:3]}")
+        need(len(set(read)) == len(read) and set(read) == wanted, f"{arm} has {key[1]} of {key[0]} with other inputs: {shown(set(read) ^ wanted)}")
     made = [{name: files[FOLDERS[SERVER] + file][name] for name in ("bytes", "sha256")} for file in ("stream_server.verdict", "stream_server")]
     need(made == [record["server"]] * 2, f"the server of {arm} is not the one that its verdict proved")
 
@@ -724,11 +757,11 @@ def check_witness(record, folder):
         witness = packed.decompress((folder / witness_name(record["arm"])).read_bytes(), max_length=100_000_000).decode()
         need(packed.eof and not packed.unused_data, f"the witness of {record['arm']} cannot be read, or has something behind it")
     except (OSError, EOFError, lzma.LZMAError, UnicodeDecodeError) as error:
-        raise Refused(f"the witness of {record['arm']} cannot be read: {error!r}") from error
+        raise Refused(f"the witness of {record['arm']} cannot be read: {type(error).__name__}") from error
     try:
         again = record_of(witness, {name: record[name] for name in GIVEN})
     except (KeyError, TypeError, IndexError, AttributeError, StopIteration, RecursionError, ArithmeticError, json.JSONDecodeError) as error:
-        raise Refused(f"the witness of {record['arm']} is malformed: {error!r}") from error
+        raise Refused(f"the witness of {record['arm']} is malformed: {type(error).__name__}") from error
     need(json.loads(json.dumps(again)) == record, f"the witness of {record['arm']} gives another record")
 
 
