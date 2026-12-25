@@ -235,7 +235,8 @@ def trial(directory):
 
 
 def run_tests(directory):
-    completed = bazel(directory, "test", "--test_output=all", "//:protocol_test")
+    # A result from the cache would show an earlier run and not this one.
+    completed = bazel(directory, "test", "--nocache_test_results", "--test_output=all", "//:protocol_test")
     print(completed.stdout, flush=True)
     return completed
 
@@ -423,7 +424,8 @@ def main(part=None):
             change(work, *EQUIVALENT)
             if build(work).returncode != 0:
                 raise AssertionError("equivalent helper did not prove")
-            print("equivalent helper accepted", flush=True)
+            passed = require_passed_tests(run_tests(work), "equivalent helper")
+            print(f"equivalent helper accepted, and passes all {passed} tests", flush=True)
             restore()
 
             # Only the second contract of `piece` refuses a step that stays in place: without it the same step proves.

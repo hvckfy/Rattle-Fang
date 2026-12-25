@@ -100,7 +100,8 @@ jobs:
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false //:fang
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --test_output=all //:protocol_test //tests:exchange_loopback_test
+            --sandbox_default_allow_network=false --nocache_test_results --test_output=all \
+            //:protocol_test //tests:exchange_loopback_test
           # The files that the checked graph ends in now exist.
           for made in fang.theorem fang.typing fang.tests.theorem fang.tests.linked-theorem; do
             test -f "bazel-bin/$made"
