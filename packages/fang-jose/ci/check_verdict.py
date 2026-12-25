@@ -3791,32 +3791,32 @@ def controls(value, provider, target, ledger, head):
             drop_source(name,suffix)
         # The response stream's checked helpers and their tests, in each of
         # the four steps that read Fang's sources, and its specification and
-        # proofs in the one step that selects each: gone from the inputs, or
-        # another artifact with the same path in place of the real one.
-        def replaced(ids, path, identifier, bad):
-            fragment = next(a["pathFragmentId"] for a in value["artifacts"] if int(a["id"]) == identifier)
-            other = max(int(a["id"]) for a in value["artifacts"]) + 1
-            bad["artifacts"].append({"id": other, "pathFragmentId": fragment})
-            ids["directArtifactIds"] = sorted({*ids["directArtifactIds"], other} - {identifier})
+        # proofs in the one step that selects each: gone from its inputs.
+        # A second artifact with the path of one of the four files is refused
+        # in the whole graph, so that is one control for each file.
         def detach_stream_file(name, suffix, identifier=None):
             idx = action_index(name)
             found = [i for i in graph.inputs(graph.actions[idx]) if graph.path(i).endswith("/" + suffix)]
             require(len(found) == 1 and identifier in (None, found[0]),
                     "missing or inconsistent actual stream input: " + name + " " + suffix)
             path = graph.path(found[0])
-            reason = "detached or ambiguous declared input: " + path
             reject("detached-stream-input-" + name + "-" + suffix,
-                   inputs_change(idx, lambda ids: ids.remove(found[0])), reason)
-            bad = inputs_change(idx, lambda ids: None)
-            replaced(bad["depSetOfFiles"][-1], path, found[0], bad)
-            reject("replaced-stream-input-" + name + "-" + suffix, bad, reason)
+                   inputs_change(idx, lambda ids: ids.remove(found[0])),
+                   "detached or ambiguous declared input: " + path)
             return idx, path, found[0]
+        def repeat_stream_artifact(suffix, path, identifier):
+            bad = copy.deepcopy(value)
+            fragment = next(a["pathFragmentId"] for a in value["artifacts"] if int(a["id"]) == identifier)
+            bad["artifacts"].append({"id": max(int(a["id"]) for a in value["artifacts"]) + 1, "pathFragmentId": fragment})
+            reject("repeated-stream-artifact-" + suffix, bad, "detached or ambiguous declared input: " + path)
         for suffix in ("src/stream/frame.rt", "src/stream/frame_tests.rt"):
             identifier = None
             for name in ("fang.contracts", "fang.theorem", "fang.rti", "fang.rtb"):
-                _, _, identifier = detach_stream_file(name, suffix, identifier)
+                _, path, identifier = detach_stream_file(name, suffix, identifier)
+            repeat_stream_artifact(suffix, path, identifier)
         for name, suffix in (("fang.contracts", "specs/StreamFrame.antt"), ("fang.theorem", "proofs/StreamFrame.antt")):
             idx, path, identifier = detach_stream_file(name, suffix)
+            repeat_stream_artifact(suffix, path, identifier)
             word = "StreamFrame.antt=" + path
             unselected = "wrong exact proof/spec inventory: --antt"
             reject("unselected-stream-file-" + name, args_change(idx, lambda a: remove_selector(a, word)), unselected)

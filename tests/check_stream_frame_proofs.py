@@ -364,7 +364,7 @@ def run_tests(directory):
 
 
 def same_bytes(verdict, program):
-    """The program is a file of its own with exactly the bytes of the verdict, and may be run. Returns their count and digest."""
+    """The program is a plain file with exactly the bytes of the verdict, and may be run. Returns their count and digest."""
     def opened(path, what):
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

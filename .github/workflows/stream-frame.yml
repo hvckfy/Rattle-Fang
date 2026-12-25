@@ -86,9 +86,9 @@ jobs:
           # record keeps: no command, and no value that the checker did not compare.
           python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/stream-frame-graph.json" "${sources[@]}"
           # What the checker above does not refuse: anything more or less in the
-          # command or the inputs of the twenty steps that the three verdicts
-          # rest on, a file that another action makes, and a program that is
-          # published or run in place of its verdict's. Then the same graph
+          # command or the inputs of the 21 steps that the three verdicts
+          # and their tests rest on, a file that another action makes, and a
+          # program that is published or run in place of its verdict's. Then the same graph
           # with one thing altered at a time.
           python3 -I tests/check_stream_graph.py "$RUNNER_TEMP/stream-frame-graph.json" \
             --record "$RUNNER_TEMP/stream-frame-inputs.json"

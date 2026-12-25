@@ -3,13 +3,14 @@
 Hosted CI only, as a supplement to `check_proof_graph.py` and on the same
 action graph. That checker requires that the named sources reach two of the
 verdicts. It does not refuse one more proof, specification or contract beside
-them. This one builds the whole command and the whole input set of twenty
+them. This one builds the whole command and the whole input set of 21
 steps from a table (`roles`) and requires exactly those:
 
 - the interfaces, bodies, contracts, theorems and typing of `//:fang` and
   `//:fang.tests` that a verdict rests on, the bodies and theorems of the
-  three programs, the theorem of the one with its own tests, and the three
-  verdicts, which must be the only ones in the graph;
+  three programs, the theorem of the one with its own tests, the list of the
+  crate's tests, and the three verdicts, which must be the only ones in the
+  graph;
 - in the command, every word in its place: the compiler, the library's seven
   contracts, the interfaces, the selected `.antt` files under their own names,
   the bodies and theorems of a verdict, and the output. Only the number of
@@ -23,8 +24,8 @@ steps from a table (`roles`) and requires exactly those:
   the steps that hash and check it, whose commands follow from those lists;
 - after each verdict, the step that publishes it as the program, with exactly
   that verdict as its input and the pinned rules' copy as its command; the
-  files that its test gets, with exactly the published programs among them; and
-  the test's own step. The record keeps the paths and artifact ids, and
+  files that its test gets, each from its own maker, with exactly the published
+  programs among them; and the test's own step with its environment. The record keeps the paths and artifact ids, and
   `check_stream_frame_proofs.py` compares the two files of each on disk.
 
 In the whole graph no path has two makers or two artifacts, no action reads
@@ -74,7 +75,7 @@ COMPILER = f"{RATTLE}/rattle"
 # The compiler's library, in the order in which every command names it, and who makes each kind of its files.
 LIBRARY = ("core", "os", "access", "global", "alloc", "heap", "std")
 KINDS = {".rti": "RattleInterface", ".rtb": "RattleBodies", ".contracts": "RattleContracts", ".theorem": "RattleTheorem",
-         ".linked-theorem": "RattleTheorem", ".typing": "RattleTyping", ".verdict": "RattleVerdict"}
+         ".linked-theorem": "RattleTheorem", ".typing": "RattleTyping", ".verdict": "RattleVerdict", ".test-list": "RattleTestList"}
 # The logic of the pinned compiler, for a verdict and for every other step: how many `--logic` values a command has and
 # how many sources a step reads for them, each with the SHA-256 of the list (`shared.digest`: the values in the order of
 # the command, the paths sorted). Another compiler needs new values here, which the refusal prints. This binds which
@@ -97,8 +98,8 @@ ENVIRONMENT = [("GLIBC_TUNABLES", "glibc.malloc.top_pad=67108864:glibc.malloc.hu
 # allocator libraries, each by the very same action twice. Pinned like the logic, by one line for each: the kind of
 # action, its target and the path, sorted. Another toolchain needs a new value here.
 LINKS = (64, "56e5e74039b9764754a03a00dcdba5b5a3422e5d038cd2d1bf74f99787a31471")
-# The second file that the step for an interface or for bodies makes, and the flag that names it.
-SECOND = {"interface": (".rtc", "--codegen-output"), "bodies": (".rtg", "--export-output")}
+# The steps that read no logic, each with the second file that it makes and the flag that names it.
+SECOND = {"interface": (".rtc", "--codegen-output"), "bodies": (".rtg", "--export-output"), "test-list": (None, None)}
 # All files that one step makes, by the ending of the first.
 FAMILIES = {".rti": ("", ".rtc"), ".rtb": ("", ".rtg"), ".contracts": ("", ".layouts", ".below", ".records", ".cache")}
 
@@ -140,6 +141,7 @@ def roles(code):
         for ending, command in ((".rti", "interface"), (".rtb", "bodies")) if ending in made]
     return (
         *compiled,
+        Role("fang.tests.test-list", "//:fang.tests", "test-list", **fang, tested=True),
         Role("fang.contracts", "//:fang", "contracts", **fang, antt=given),
         Role("fang.tests.contracts", "//:fang.tests", "contracts", **fang, tested=True, antt=given),
         Role("fang.tests.theorem", "//:fang.tests", "theorem", **fang, tested=True, antt=proofs + spec),
@@ -164,6 +166,7 @@ def roles(code):
 TESTS = {"//:protocol_test": (("protocol_test_harness", "protocol_test_io_harness"), ("fang.tests.test-list",), (f"{RATTLE}/bazel/run_tests.sh",)),
          "//tests:exchange_loopback_test": (("tests/exchange_loopback",), (), ())}
 COPY = ["/bin/bash", "-c", 'cp "$1" "$2"', ""]
+PATH = [{"key": "PATH", "value": "/bin:/usr/bin:/usr/local/bin"}]
 SETUP = ("external/bazel_tools/tools/test/generate-xml.sh", "external/bazel_tools/tools/test/test-setup.sh")
 
 # Flags with which a command proves less, or keeps something else, beside the shared checker's forbidden list. The
@@ -343,7 +346,7 @@ def check_logic(graph, directory):
     action = step("the compiler", f"{directory}/{COMPILER}", ["/bin/bash", "-c", "source external/bazel_tools/tools/genrule/genrule-setup.sh; "
                                                      f"cp {RATTLE}/build/rattle {directory}/{COMPILER}"],
          ["external/bazel_tools/tools/genrule/genrule-setup.sh", f"{RATTLE}/build/rattle"])
-    refuse_unless(action.get("environmentVariables") == [{"key": "PATH", "value": "/bin:/usr/bin:/usr/local/bin"}],
+    refuse_unless(action.get("environmentVariables") == PATH,
                   f"the environment of the compiler: {action.get('environmentVariables')}")
     done, before = 0, None
     for name, count in HASHES:
@@ -377,7 +380,7 @@ def expected(role, directory, logic, threads):
                  "--output", made(role.output)]
         words += [word for output in role.interfaces for word in ("--interface", made(output))]
         words += [word for output in codegen for word in ("--codegen-interface", made(output))]
-        words += [second, made(role.output.rsplit(".", 1)[0] + ending), role.root]
+        words += [*([second, made(role.output.rsplit(".", 1)[0] + ending)] if second else []), role.root]
         return words, list(role.reads), sorted({COMPILER, *role.interfaces, *codegen})
 
     verdict, step = role.command == "verdict", shared.LOGIC[role.command == "verdict"]
@@ -520,13 +523,22 @@ def check_publications(graph, directory):
             refuse_unless(graph.arguments(step) == [*COPY, verdict, path], f"the command that publishes {program} is not the pinned rules'")
             reads(step, [verdict], f"the step that publishes {program}")
             record.append({"program": path, "id": published, "verdict": verdict, "verdict_id": proved, "owner": owner, "test": test})
-        # What the test finds, and what its own step runs.
-        beside = [f"{directory}/{name}" for name in (script, f"{script}.repo_mapping", f"{script}.runfiles/MANIFEST", *products, *names)]
+        # What the test finds, and what its own step runs. Bazel itself writes the script and the lists of the files, and
+        # the list of the crate's tests is one of the bound steps.
+        listed = f"{directory}/{script}.runfiles_manifest"
+        written = {f"{directory}/{script}": ("FileWrite", []), f"{directory}/{script}.repo_mapping": ("RepoMappingManifest", []),
+                   f"{directory}/{script}.runfiles/MANIFEST": ("SymlinkTree", [listed]), listed: ("SourceSymlinkManifest", [])}
+        for path, (kind, wanted) in written.items():
+            step = graph.only_producer(graph.only_artifact(path, f"a file of {test}"), path)
+            refuse_unless((graph.owner(step), step["mnemonic"]) == (test, kind) and not step.get("arguments") and not step.get("environmentVariables"),
+                          f"unexpected producer of {path}: {graph.owner(step)} {step['mnemonic']}")
+            reads(step, wanted, f"the step that writes {path}")
         tree, runner = only("RunfilesTree", test), only("TestRunner", test)
-        reads(tree, [*beside, *sources], f"{test}'s files")
+        reads(tree, [*(path for path in written if path != listed), *(f"{directory}/{name}" for name in (*products, *names)), *sources], f"{test}'s files")
         same([graph.paths[int(item)] for item in tree["outputIds"]], [f"{directory}/{script}.runfiles"], f"the folder of {test}'s files")
         reads(runner, [f"{directory}/{script}.runfiles", *SETUP], f"the step of {test}")
         refuse_unless(graph.arguments(runner) == [SETUP[1], script if "/" in script else f"./{script}"], f"the command of {test}: {graph.arguments(runner)}")
+        refuse_unless(runner.get("environmentVariables") == PATH, f"the environment of {test}: {runner.get('environmentVariables')}")
     return record
 
 

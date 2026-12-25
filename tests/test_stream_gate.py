@@ -994,6 +994,17 @@ def graph_controls(text):
                   *((f"the command of {test}", lambda edit, step=step, change=change: change(step(edit)["arguments"])) for change in (
                       lambda found: found.append("x"), lambda found: found.pop(), lambda found: found.__setitem__(1, "./other.sh"), lambda found: found.__setitem__(0, "/bin/true")))]
 
+        # The files that Bazel writes for the test: another maker, one that reads or runs something, and the environment.
+        path, listed = f"unexpected producer of {prefix}", f"{script}.runfiles_manifest"
+        for name in (script, f"{script}.repo_mapping", f"{tree}/MANIFEST", listed):
+            cases += [(path + name, made_by(name, "@@evil+//:evil", whole.only_producer(whole.only_artifact(prefix + name, "the control"), "the control")["mnemonic"])),
+                      (path + name, made_by(name, test, "Genrule")), (path + name, lambda edit, name=name: edit.action(name).update(arguments=["evil"])),
+                      (path + name, variables(name, lambda found: found.append({"key": "PATH", "value": "/evil"}))),
+                      (f"what the step that writes {prefix}{name} reads", read(name, "external/evil+/files"))]
+        cases += [(f"what the step that writes {prefix}{tree}/MANIFEST reads", unread(f"{tree}/MANIFEST", "=" + listed))]
+        cases += [(f"the environment of {test}", lambda edit, step=step, change=change: change(step(edit).setdefault("environmentVariables", []))) for change in (
+            lambda found: found.append({"key": "LD_PRELOAD", "value": "/evil.so"}), lambda found: found[0].update(value="/evil"), lambda found: found.clear())]
+
         def of_runner(change, step=step):
             """Alter the inputs of the test's own step."""
             def changed(edit):
