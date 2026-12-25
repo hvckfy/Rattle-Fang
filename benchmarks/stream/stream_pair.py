@@ -63,7 +63,10 @@ TRACE = dict(clients=4, requests={"raw": 64, "lines": 64, "long": 64, "plaintext
 # the server's own limit for a whole response is five.
 SLOW = dict(workload="slow", clients=16, requests=32, read_bytes=8192, pause_us=1000, receive_buffer=65536)
 SLOW_ARMS = ("base-1", "head-1", "head-2", "base-2")
-FULL = "sk_stream_wait_memory"  # Where Linux lets a thread wait for room in the send buffer of its socket.
+# The number of `sendto`, as /proc shows it for a thread that sleeps in this call. The server's sockets block, so such a
+# thread waits for room in its send buffer. The name of the place in the kernel would not do: it is the same for a
+# thread that waits for input.
+SENDING = {"x86_64": "44", "aarch64": "206"}.get(platform.machine())
 VERDICT = ("//stream:stream_server", "RattleVerdict")
 HERE = Path(__file__).resolve().parent
 HARNESS = ("stream/stream_pair.py", "controlled.py", "h2_pair.py", "run.py")
@@ -332,22 +335,22 @@ def trace(binaries, output, sampler=sample, tool=None):
 # Slow readers, in a separate run after the primary samples.
 
 class Watch:
-    """Look every few milliseconds, from outside, where the threads of a server wait."""
+    """Look every few milliseconds, from outside, in which system call each thread of a server sleeps."""
 
     def __init__(self, pid):
         self.tasks, self.over = Path(f"/proc/{pid}/task"), threading.Event()
-        # All looks, those that saw where any thread waits, those that saw one wait for room, and the most such threads.
+        # All looks, those that saw the call of any thread, those that saw one wait for room, and the most such threads.
         self.found = dict(looks=0, seen=0, full=0, most=0)
         self.thread = threading.Thread(target=self.look)
 
     def look(self):
         while not self.over.wait(0.005):
-            places = []
-            for task in self.tasks.glob("*/wchan"):
-                with contextlib.suppress(OSError):  # A thread may end meanwhile.
-                    places.append(task.read_text().strip())
-            full = places.count(FULL)
-            self.found = dict(looks=self.found["looks"] + 1, seen=self.found["seen"] + any(place not in ("", "0") for place in places),
+            calls = []
+            for task in self.tasks.glob("*/syscall"):
+                with contextlib.suppress(OSError):  # A thread may end meanwhile, and the machine may not allow the look.
+                    calls += task.read_text().split()[:1]
+            full = calls.count(SENDING)
+            self.found = dict(looks=self.found["looks"] + 1, seen=self.found["seen"] + (SENDING is not None and any(call.isdigit() for call in calls)),
                               full=self.found["full"] + (full > 0), most=max(self.found["most"], full))
 
     def __enter__(self):
@@ -407,7 +410,7 @@ def slow_summary(rows, ticks_per_second):
         lines.append(f"| {row['arm']} | {show(statistics.median(latency) / 1e6)} | {show(latency[-1] / 1e6)} | {show(1e6 * cpu)} "
                      f"| {show(server['peak_rss_kib'] / 1024)} | {watched['full']} of {watched['looks']} | {watched['most']} |")
     if not all(row["watched"]["seen"] for row in rows):
-        lines += ["", "This machine does not show where every server's threads wait, so the last two columns say nothing."]
+        lines += ["", "This machine does not show in which call every server's threads wait, so the last two columns say nothing."]
     elif not any(row["watched"]["full"] for row in rows):
         lines += ["", "No thread was seen waiting for room to send, so these runs do not show backpressure."]
     return [*lines, ""]

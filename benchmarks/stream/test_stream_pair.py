@@ -7,6 +7,8 @@ import io
 import json
 import math
 from pathlib import Path
+import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -391,7 +393,7 @@ class Report(SavedRun):
         for row in report["slow_readers"][:1]:
             row["watched"].update(seen=0, full=0, most=0)
         blind = pair.summary(report)
-        self.assertIn("does not show where every server's threads wait", blind)
+        self.assertIn("does not show in which call every server's threads wait", blind)
         self.assertNotIn("do not show backpressure", blind + pair.summary(self.report))
         pair.check_slow(report["slow_readers"])
         look = lambda **values: lambda rows: rows[0]["watched"].update(values)
@@ -421,25 +423,41 @@ class Report(SavedRun):
                 pair.replay(Path(folder))
 
     def test_the_watch_sees_threads_that_wait_for_room(self):
-        with tempfile.TemporaryDirectory() as folder:
-            for number, place in enumerate((pair.FULL, pair.FULL + "\n", "futex_wait_queue", "0")):
-                (Path(folder) / str(number)).mkdir()
-                (Path(folder) / str(number) / "wchan").write_text(place)
-            watch = pair.Watch(1)
-            watch.tasks = Path(folder)
-            with watch:
-                time.sleep(0.1)
-            found = watch.found
-            self.assertGreater(found["looks"], 2)
-            self.assertEqual(found, dict(looks=found["looks"], seen=found["looks"], full=found["looks"], most=2))
-            for places, seen in ((("0", "futex_wait_queue"), True), (("0", ""), False)):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(pair, "SENDING", "44"):
+            for calls, seen, full in ((("44 0x4 0x7a", "44 0x5 0x7b\n", "45 0x6", "running"), True, 2), (("running", "45 0x4 0x44", "-1 0x44 0x0"), True, 0),
+                                      (("running", "", "running 44"), False, 0)):
                 for number in range(4):
-                    (Path(folder) / str(number) / "wchan").write_text(places[number % 2])
-                idle = pair.Watch(1)
-                idle.tasks = Path(folder)
-                with idle:
+                    (Path(folder) / str(number)).mkdir(exist_ok=True)
+                    (Path(folder) / str(number) / "syscall").write_text(calls[number % len(calls)] if number < len(calls) else "running")
+                watch = pair.Watch(1)
+                watch.tasks = Path(folder)
+                with watch:
                     time.sleep(0.05)
-                self.assertEqual((idle.found["seen"], idle.found["full"], idle.found["most"]), (idle.found["looks"] if seen else 0, 0, 0))
+                looks = watch.found["looks"]
+                self.assertGreater(looks, 1)
+                self.assertEqual(watch.found, dict(looks=looks, seen=looks if seen else 0, full=looks if full else 0, most=full))
+            with mock.patch.object(pair, "SENDING", None), pair.Watch(1) as watch:
+                watch.tasks = Path(folder)
+                time.sleep(0.03)
+            self.assertEqual((watch.found["seen"], watch.found["full"]), (0, 0))
+
+    @unittest.skipUnless(pair.SENDING and sys.platform == "linux", "only Linux shows the calls of a thread")
+    def test_the_watch_tells_a_blocked_sender_from_a_blocked_reader(self):
+        """With a real process, because the kernel decides what it shows."""
+        child = ("import socket, sys\nlistener = socket.create_server(('127.0.0.1', 0))\nprint(listener.getsockname()[1], flush=True)\n"
+                 "peer = listener.accept()[0]\npeer.sendall(bytes(32 << 20)) if sys.argv[1] == 'send' else peer.recv(1)\n")
+        for what in ("send", "read"):
+            with self.subTest(what=what), subprocess.Popen([sys.executable, "-I", "-c", child, what], stdout=subprocess.PIPE) as process:
+                try:
+                    with socket.create_connection(("127.0.0.1", int(process.stdout.readline())), 10):
+                        time.sleep(0.3)
+                        with pair.Watch(process.pid) as watch:
+                            time.sleep(0.1)
+                finally:
+                    process.kill()
+                looks = watch.found["looks"]
+                self.assertGreater(looks, 2)
+                self.assertEqual(watch.found, dict(looks=looks, seen=looks, full=looks if what == "send" else 0, most=int(what == "send")))
 
     def test_a_missing_or_failing_tracer_is_unavailable_and_never_zero(self):
         with mock.patch.object(pair.shutil, "which", return_value=None):
