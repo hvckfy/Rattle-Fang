@@ -538,6 +538,7 @@ def check_publications(graph, directory):
             refuse_unless((graph.owner(step), step["mnemonic"]) == (test, kind) and not step.get("arguments") and not step.get("environmentVariables"),
                           f"unexpected producer of {path}: {graph.owner(step)} {step['mnemonic']}")
             reads(step, wanted, f"the step that writes {path}")
+            same([graph.paths[int(item)] for item in step["outputIds"]], [path], f"the files of the step that writes {path}")
             graph.bound.add(id(step))
         tree, runner = only("RunfilesTree", test), only("TestRunner", test)
         reads(tree, [*(path for path in written if path != listed), *(f"{directory}/{name}" for name in (*products, *names)), *sources], f"{test}'s files")
@@ -545,6 +546,8 @@ def check_publications(graph, directory):
         same([graph.paths[int(item)] for item in tree["outputIds"]], [f"{directory}/{script}.runfiles"], f"the folder of {test}'s files")
         reads(runner, [f"{directory}/{script}.runfiles", *SETUP], f"the step of {test}")
         refuse_unless(graph.arguments(runner) == [SETUP[1], script if "/" in script else f"./{script}"], f"the command of {test}: {graph.arguments(runner)}")
+        logs = f"{directory.removesuffix('/bin')}/testlogs/{script.removesuffix('.sh')}"
+        same([graph.paths[int(item)] for item in runner["outputIds"]], [f"{logs}/test.{ending}" for ending in ("log", "xml", "cache_status", "outputs")], f"the files of the step of {test}")
         graph.compared.add(id(runner))
         refuse_unless(runner.get("environmentVariables") == PATH, f"the environment of {test} is another one: {[item['key'] for item in runner.get('environmentVariables', [])]}")
     return record
@@ -637,7 +640,7 @@ def check(raw, code, kept=False):
 FIELDS = {
     "the graph": "artifacts actions targets depSetOfFiles configuration aspectDescriptors ruleClasses pathFragments",
     "targets": "id label ruleClassId", "pathFragments": "id label parentId", "artifacts": "id pathFragmentId isTreeArtifact",
-    "depSetOfFiles": "id directArtifactIds transitiveDepSetIds", "variable": "key value",
+    "depSetOfFiles": "id directArtifactIds transitiveDepSetIds", "variable": "key value", "paramFiles": "execPath arguments",
     "actions": "targetId aspectDescriptorIds actionKey mnemonic configurationId arguments environmentVariables inputDepSetIds outputIds "
                "discoversInputs executionInfo paramFiles primaryOutputId executionPlatform templateContent substitutions fileContents "
                "unresolvedSymlinkTarget isExecutable"}
@@ -668,8 +671,9 @@ def reduced(raw, code, kept=False):
         for row in raw[part]:
             known(row, part)
     for action in raw["actions"]:
-        for item in action.get("environmentVariables", []):
-            known(item, "variable")
+        for part, rows in (("variable", "environmentVariables"), ("paramFiles", "paramFiles")):
+            for item in action.get(rows, []):
+                known(item, part)
     graph, record = judged(known(raw, "the graph"), code, kept)
     whole = graph.compared | graph.bound
     read = {item for action in raw["actions"] if id(action) in whole for item in graph.inputs(action)}

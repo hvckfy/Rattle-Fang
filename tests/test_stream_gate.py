@@ -1308,6 +1308,13 @@ def reduced_controls(text, code):
         if reason or found == json.dumps(raw, separators=(",", ":"), sort_keys=True):
             raise AssertionError(f"not refused, and not seen as another graph: {reason}")
 
+    def refused_anyhow(raw, given):
+        try:
+            guard.reduced(raw, code, **given)
+        except (AssertionError, KeyError):
+            return
+        raise AssertionError("another name of a file is not refused")
+
     # A graph as Bazel prints it, with private values wherever nobody compares one: the same is kept as without them.
     raw = json.loads(text)
     spare = [action for action in raw["actions"] if not action["mnemonic"].startswith("Rattle") and "arguments" in action and action["mnemonic"] in ("Rustc", "CppCompile", "AnttCheck")]
@@ -1327,6 +1334,9 @@ def reduced_controls(text, code):
         for number in (0, -1):
             raw = json.loads(source)
             raw["actions"][number].setdefault("environmentVariables", []).append({"key": "A", "more": "s3cr3t"})
+            refused(raw, "a field that is not known here: ['more']", **given)
+            raw = json.loads(source)
+            raw["actions"][number].setdefault("paramFiles", []).append({"execPath": "x", "more": "s3cr3t"})
             refused(raw, "a field that is not known here: ['more']", **given)
     # In what stays of the graph, a name that these rules would not give and an id that is none.
     rows, big = json.loads(kept), int.from_bytes(b"s3cr3t", "big")
@@ -1363,6 +1373,22 @@ def reduced_controls(text, code):
                 continue
             if found != kept or given and found == json.dumps(raw, separators=(",", ":"), sort_keys=True):
                 raise AssertionError(f"something that nothing refers to is kept: {part}")
+    # A step of the tests writes exactly its files. A name of one more would be kept, and nobody compares it.
+    owners = {row["id"]: row["label"] for row in json.loads(text)["targets"]}
+    for source, given in ((text, {}), (kept, {"kept": True})):
+        for number, action in enumerate(json.loads(source)["actions"]):
+            if owners[action["targetId"]] not in guard.TESTS or action["mnemonic"] not in ("TestRunner", "FileWrite", "RepoMappingManifest", "SymlinkTree", "SourceSymlinkManifest", "RunfilesTree"):
+                continue
+            for change in ("one more", "another name"):
+                raw = json.loads(source)
+                if change == "one more":
+                    raw["pathFragments"].append({"id": 10 ** 9, "label": "elsewhere"})
+                    raw["artifacts"].append({"id": 10 ** 9, "pathFragmentId": 10 ** 9})
+                    raw["actions"][number]["outputIds"].append(10 ** 9)
+                else:
+                    place = next(row for row in raw["artifacts"] if row["id"] == action["outputIds"][-1])["pathFragmentId"]
+                    next(row for row in raw["pathFragments"] if row["id"] == place)["label"] = "elsewhere"
+                refused(raw, "elsewhere" if action["mnemonic"] != "RunfilesTree" else "unexpected", **given) if change == "one more" else refused_anyhow(raw, given)
     # No step that is there can be another one, or have back what was left out.
     for number, action in enumerate(rows["actions"]):
         changes = [lambda raw: raw["actions"][number].update(mnemonic="Other"), lambda raw: raw["actions"][number].update(actionKey="s3cr3t")]
