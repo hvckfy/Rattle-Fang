@@ -19,6 +19,7 @@ def module(name):
 
 proof = module("check_proof_actions")
 mutants = module("check_cap_proofs")
+privacy = module("check_privacy")
 BIN = "bazel-out/k8-fastbuild/bin/"
 RATTLE = "rattle+"
 PROTO = "fang_protobuf+"
@@ -58,6 +59,49 @@ class HelperControls(unittest.TestCase):
                 proof.require_environment(bad, proof.MALLOC_ENV, "exact environment")
         with self.assertRaisesRegex(AssertionError, "exact environment"):
             proof.require_environment(valid, {}, "exact environment")
+
+    def test_exact_shared_typing_output_and_theorem(self):
+        own, theorem = BIN + "fang_otel.typing", BIN + "fang_otel.theorem"
+        decoy = BIN + "fang_otel.tests.theorem"
+        words = ["rattle", "typing", "--output", own, "--contracts", BIN + "core.contracts", theorem]
+        # Pinned _prover_action supplies --output; prove_crate appends
+        # only the final untyped theorem after the contract selectors.
+        proof.require_shared_typing_words(words, own, theorem)
+        for bad in (
+                ["rattle", "typing", "--output", decoy, "--contracts", BIN + "core.contracts", theorem],
+                words[:-1] + [own, theorem],
+                words + [theorem],
+                words[:-1] + [decoy, theorem],
+                words[:-1] + [decoy],
+                words + ["decoy"],
+                words[:-1] + ["--decoy", theorem],
+                words[:2] + ["--output", own] + words[2:]):
+            with self.assertRaises(AssertionError):
+                proof.require_shared_typing_words(bad, own, theorem)
+
+    def test_static_graph_failure_forwarder(self):
+        marker = "finite-unselected-diagnostic-not-a-secret"
+        clean = proof.safe_failure("check", AssertionError(marker))
+        self.assertEqual(clean, "TRACE_GRAPH_FAILURE stage=check kind=assertion source_line=0")
+        self.assertNotIn(marker, clean)
+        self.assertEqual(privacy.safe_graph_diagnostic(clean.encode() + b"\n"), clean)
+        unknown = "TRACE_GRAPH_FAILURE stage=unknown kind=unexpected source_line=0"
+        for bad in (b"unrelated raw compiler diagnostic " + marker.encode(),
+                    clean.encode() + b"\n" + marker.encode(),
+                    clean.encode() + b"\n" + clean.encode(),
+                    b"TRACE_GRAPH_FAILURE stage=anything kind=assertion source_line=1",
+                    b"TRACE_GRAPH_FAILURE stage=check kind=assertion source_line=99999"):
+            self.assertEqual(privacy.safe_graph_diagnostic(bad), unknown)
+        with self.assertRaises(AssertionError):
+            privacy.safe_graph_diagnostic(clean.encode() + b"\n" + privacy.CANARIES[0])
+        try:
+            proof.require_shared_typing_words([], BIN + "fang_otel.typing", BIN + "fang_otel.theorem")
+        except AssertionError as error:
+            location = proof.safe_failure("check", error)
+            self.assertRegex(location, r"^TRACE_GRAPH_FAILURE stage=check kind=assertion source_line=[1-9][0-9]{0,3}$")
+            self.assertNotIn(str(error), location)
+        else:
+            self.fail("malformed typing selection was accepted")
 
     def test_exact_parameter_expansion(self):
         good = {"arguments": ["rattle", "@one"], "paramFiles": [

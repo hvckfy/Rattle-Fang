@@ -233,14 +233,30 @@ def build(directory):
     return run
 
 
+def safe_graph_diagnostic(raw):
+    # Re-apply the privacy scan and accept just one canonical fixed
+    # diagnostic line from the pinned checker; never echo arbitrary text.
+    scan(raw)
+    match = re.fullmatch(
+        rb"TRACE_GRAPH_FAILURE stage=(event|read|check|controls|publication|write|snapshot-check|snapshot-publication|unknown)"
+        rb" kind=(assertion|io|malformed|unexpected) source_line=(0|[1-9][0-9]{0,3})\n?", raw)
+    if match is None:
+        return "TRACE_GRAPH_FAILURE stage=unknown kind=unexpected source_line=0"
+    stage, kind, line = (value.decode("ascii") for value in match.groups())
+    return "TRACE_GRAPH_FAILURE stage=" + stage + " kind=" + kind + " source_line=" + line
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--graph-failure":
+        print(safe_graph_diagnostic(Path(sys.argv[2]).read_bytes()))
+        return
     if len(sys.argv) >= 3 and sys.argv[1] == "--log":
         for path in sys.argv[2:]:
             evidence = scan(Path(path).read_bytes())
             print("native diagnostic canary scan: " + json.dumps(evidence, sort_keys=True))
         return
     if len(sys.argv) != 2:
-        raise SystemExit("usage: check_privacy.py REPORT.json | --log LOG [LOG ...]")
+        raise SystemExit("usage: check_privacy.py REPORT.json | --log LOG [LOG ...] | --graph-failure LOG")
     report = {"scanner_controls": canary_controls(), "rejected": {}, "positives": {}}
     # Independent temporary consumer library; same checked out fang_otel and
     # protobuf sources, pinned module resolution, no production BUILD edit.

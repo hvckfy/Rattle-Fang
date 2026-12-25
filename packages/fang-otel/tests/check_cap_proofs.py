@@ -238,9 +238,16 @@ def positive(root, case):
         raise AssertionError("positive snapshot checker unavailable")
     checker = importlib.util.module_from_spec(checker_spec)
     checker_spec.loader.exec_module(checker)
-    value = json.loads(graph.stdout)
-    record = checker.check(value)
-    verified = checker.verify_publications(value, record, root / "bazel-bin", root)
+    stage = "snapshot-check"
+    try:
+        value = json.loads(graph.stdout)
+        record = checker.check(value)
+        stage = "snapshot-publication"
+        verified = checker.verify_publications(value, record, root / "bazel-bin", root)
+    except Exception as error:
+        # The snapshot is mutated in CI; retain only a bounded static
+        # checker stage/source-line, not graph arguments or error text.
+        raise AssertionError(checker.safe_failure(stage, error)) from None
     fixture = subprocess.run([str(root / "bazel-bin/example")], cwd=root,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     fixture_log = PRIVACY.scan(fixture.stderr)

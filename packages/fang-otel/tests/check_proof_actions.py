@@ -278,6 +278,23 @@ def bind_arg(graph, action, arguments, number):
             "detached or repeated exact producer input")
 
 
+def require_shared_typing_words(arguments, own_output, theorem):
+    # The pinned unsliced shared step declares its own .typing output
+    # with --output, and one positional final untyped theorem (proofs.bzl
+    # _prover_action + prove_crate). Exempt only that validated argument
+    # position: a second occurrence or declared self input is not a proof.
+    require(own_output.endswith(".typing") and theorem.endswith(".theorem")
+            and own_output != theorem and one(arguments, "--output") == own_output
+            and arguments.count(own_output) == 1,
+            "wrong exact shared typing output selector")
+    output_index = arguments.index("--output") + 1
+    proof_words = [word for index, word in enumerate(arguments)
+                   if word.endswith((".theorem", ".linked-theorem", ".typing")) and index != output_index]
+    require(proof_words == [theorem] and len(arguments) >= 2
+            and arguments[-1] == theorem and not arguments[-2].startswith("--"),
+            "wrong shared typing theorem selection")
+
+
 def check_ledger(root):
     for name in PROGRAMS:
         path = root / (name + ".verdict.axioms")
@@ -1220,11 +1237,12 @@ def check(value):
         records[name]["contract_side_ids"] = sorted(set().union(*sides.values()))
         if step == "typing":
             expected = role_id(LIB + ".theorem")
+            own_output = graph.path(role_id(name))
             bind_arg(graph, action, arguments, expected)
+            require_shared_typing_words(arguments, own_output, graph.path(expected))
             proof_inputs = {i for i in ids if graph.path(i).endswith((".theorem", ".linked-theorem", ".typing"))}
-            proof_words = [a for a in arguments if a.endswith((".theorem", ".linked-theorem", ".typing"))]
-            require(proof_inputs == {expected} and proof_words == [graph.path(expected)]
-                    and arguments[-1] == graph.path(expected), "wrong shared typing theorem selection")
+            require(proof_inputs == {expected} and not graph.inputs_named(action, own_output),
+                    "wrong exact shared typing theorem input IDs")
             records[name]["proof_input_ids"] = [expected]
         elif step == "verdict":
             library = LIB + ".typing" if target == "example" else TEST + ".linked-theorem"
@@ -1285,7 +1303,8 @@ def check(value):
                     theorem_path = str(folder / (crate + ".theorem"))
                     theorem_id = graph.declared(producer, theorem_path)
                     bind_arg(graph, producer, command, theorem_id)
-                    require(command[-1] == theorem_path and
+                    require_shared_typing_words(command, path, theorem_path)
+                    require(not graph.inputs_named(producer, path) and
                             {i for i in graph.action_inputs(producer) if graph.path(i).endswith((".theorem", ".linked-theorem", ".typing"))}
                             == {theorem_id}, "detached protobuf shared theorem")
                     theorem = graph.producer(theorem_id)
@@ -1563,6 +1582,34 @@ def actual_graph_controls(value, baseline):
     protobuf_typing_index = action_index(protobuf["output_id"])
     for role, record in records.items():
         drop_producer("missing-real-role-" + role, record["output_id"])
+    # The actual scoped and external shared typing roles each have one
+    # legitimate .typing output in argv, and one exact final theorem input.
+    # An additional output-looking word, proof-looking word, or self input
+    # cannot hitchhike through the sole --output exemption.
+    for role, output_id, theorem_id in (
+            ("native", records[LIB + ".typing"]["output_id"], records[LIB + ".theorem"]["output_id"]),
+            ("protobuf", protobuf["output_id"], protobuf["theorem_id"])):
+        index = action_index(output_id)
+        out, theorem_path = graph.path(output_id), graph.path(theorem_id)
+        wrong_id = records[TEST + ".theorem"]["output_id"]
+        wrong_path = graph.path(wrong_id)
+        require(wrong_id not in graph.action_inputs(graph.actions[index]), "non-mutating shared typing control")
+        require_shared_typing_words(expanded_args(graph.actions[index]), out, theorem_path)
+        rejected("typing-own-output-as-input-" + role, extra_input(index, output_id))
+        rejected("typing-duplicate-own-output-word-" + role, args_change(index,
+                 lambda a, w=out: a.insert(-1, w)))
+        rejected("typing-duplicate-final-theorem-" + role, args_change(index,
+                 lambda a, w=theorem_path: a.append(w)))
+        rejected("typing-extra-unselected-theorem-word-" + role, args_change(index,
+                 lambda a, w=wrong_path: a.insert(-1, w)))
+        rejected("typing-extra-unselected-theorem-input-" + role, extra_input(index, wrong_id))
+        rejected("typing-wrong-correlated-theorem-source-" + role, both(index,
+                 lambda a, w=wrong_path: a.__setitem__(-1, w),
+                 lambda ids, expected=theorem_id, wrong=wrong_id: (ids.remove(expected), ids.add(wrong))))
+        rejected("typing-theorem-nonterminal-" + role, args_change(index,
+                 lambda a: a.append("decoy")))
+        rejected("typing-theorem-wrong-selector-" + role, args_change(index,
+                 lambda a: a.insert(-1, "--decoy")))
     bad = copy.deepcopy(value)
     bad["actions"].append(copy.deepcopy(bad["actions"][native_index]))
     rejected("competing-real-native-proof-role", bad, "competing scoped output")
@@ -1946,27 +1993,66 @@ def verify_publications(value, record, root, package):
     return verified
 
 
+# Safe diagnostic transport: only fixed stage/kind and a static checker
+# source line from the actual traceback. Never echo the exception's text,
+# any raw argument/environment/path or a native payload.
+FAILURE_STAGES = {"event", "read", "check", "controls", "publication", "write",
+                  "snapshot-check", "snapshot-publication"}
+
+
+def safe_failure(stage, error):
+    if stage not in FAILURE_STAGES:
+        stage = "unknown"
+    if isinstance(error, AssertionError):
+        kind = "assertion"
+    elif isinstance(error, OSError):
+        kind = "io"
+    elif isinstance(error, (KeyError, IndexError, TypeError, ValueError)):
+        kind = "malformed"
+    else:
+        kind = "unexpected"
+    line = 0
+    trace = error.__traceback__
+    while trace is not None:
+        code = trace.tb_frame.f_code
+        if code.co_filename == __file__ and code.co_name != "require" and 1 <= trace.tb_lineno <= 9999:
+            line = trace.tb_lineno
+        trace = trace.tb_next
+    return "TRACE_GRAPH_FAILURE stage=" + stage + " kind=" + kind + " source_line=" + str(line)
+
+
 def main():
     if len(sys.argv) != 6:
         raise SystemExit("usage: check_proof_actions.py ACTIONS.json BAZEL_BIN RECORD.json HEAD PR_BASE")
-    head, base = sys.argv[4:6]
-    require(re.fullmatch(r"[0-9a-f]{40}", head)
-            and (not base or re.fullmatch(r"[0-9a-f]{40}", base)),
-            "invalid exact event revision")
-    pin = os.environ.get("RATTLE_COMMIT")
-    require(pin == "3237c1496bb7566637d2bacf51c67d8c984d4e56", "wrong pinned compiler association")
-    raw = Path(sys.argv[1]).read_bytes()
-    value = json.loads(raw)
-    record = check(value)
-    record["rejected_actual_graph_controls"] = actual_graph_controls(value, record)
-    root = Path(sys.argv[2])
-    verified = verify_publications(value, record, root, Path.cwd())
-    record.update(head=head, base=base or None, raw_graph_sha256=hashlib.sha256(raw).hexdigest(),
-                  rattle_commit=pin, bazel_version="9.3.1", verified_native_publish_sha256=verified,
-                  verified_native_publish_byte_exact=True)
-    Path(sys.argv[3]).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    stage = "event"
+    try:
+        head, base = sys.argv[4:6]
+        require(re.fullmatch(r"[0-9a-f]{40}", head)
+                and (not base or re.fullmatch(r"[0-9a-f]{40}", base)),
+                "invalid exact event revision")
+        pin = os.environ.get("RATTLE_COMMIT")
+        require(pin == "3237c1496bb7566637d2bacf51c67d8c984d4e56", "wrong pinned compiler association")
+        stage = "read"
+        raw = Path(sys.argv[1]).read_bytes()
+        value = json.loads(raw)
+        stage = "check"
+        record = check(value)
+        stage = "controls"
+        record["rejected_actual_graph_controls"] = actual_graph_controls(value, record)
+        stage = "publication"
+        root = Path(sys.argv[2])
+        verified = verify_publications(value, record, root, Path.cwd())
+        record.update(head=head, base=base or None, raw_graph_sha256=hashlib.sha256(raw).hexdigest(),
+                      rattle_commit=pin, bazel_version="9.3.1", verified_native_publish_sha256=verified,
+                      verified_native_publish_byte_exact=True)
+        stage = "write"
+        Path(sys.argv[3]).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    except Exception as error:
+        print(safe_failure(stage, error), file=sys.stderr)
+        return 1
     print("10 exact native proof roles, 2 support contract roles, actual input IDs, zero added axioms and no fallback verified")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

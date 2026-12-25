@@ -114,7 +114,10 @@ jobs:
           record_status=0
           python3 -I tests/check_proof_actions.py "$graph" bazel-bin "$evidence/record.json" "$(git rev-parse HEAD)" "$PR_BASE" >"$diagnostic" 2>&1 || record_status=$?
           python3 -I tests/check_privacy.py --log "$diagnostic"
-          test "$record_status" = 0
+          if test "$record_status" != 0; then
+            python3 -I tests/check_privacy.py --graph-failure "$diagnostic"
+            exit "$record_status"
+          fi
           rm -f -- "$graph" "$diagnostic"
           for name in codec_test_harness codec_test_io_harness example; do
             ledger="bazel-bin/$name.verdict.axioms"
