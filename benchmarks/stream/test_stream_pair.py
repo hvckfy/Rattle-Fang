@@ -5,6 +5,7 @@ import copy
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -240,6 +241,11 @@ class Metrics(SavedRun):
         self.assertIsNone(found["server_cpu_us_per_unit"])
         self.assertGreater(found["p999_ms"], found["p99_ms"])
 
+    def test_each_contrast_compares_the_right_arms(self):
+        block = {arm: dict(p50_ms=2.0 ** power) for arm, power in {"base-1": 1, "base-2": 4, "head-1": 6, "head-2": 11}.items()}
+        found = {name: value / math.log(2) for name, value in pair.contrast(block, "p50_ms").items()}
+        self.assertEqual({name: round(value, 9) for name, value in found.items()}, dict(head_base=6, base_copies=3, head_copies=5))
+
     def test_a_slower_head_is_found_in_its_workload_only(self):
         slower = lambda arm, workload: 1.05 if build_of(arm) == "head" and workload == "lines" else 1.0
         with tempfile.TemporaryDirectory() as folder:
@@ -312,7 +318,7 @@ class Report(SavedRun):
         with mock.patch.object(pair.subprocess, "run", return_value=mock.Mock(stdout="strace -- version 6.8\n")):
             found = pair.trace({}, Path(), lambda *_: dict(error="Failure: Operation not permitted"), "/usr/bin/strace")
         self.assertEqual((found["available"], found["reason"]), (False, "ValueError: Failure: Operation not permitted"))
-        for text in ("", "strace: attach: Operation not permitted\n", STRACE.format(sendto="x", futex=1)):
+        for text in ("", "strace: attach: Operation not permitted\n", STRACE.format(sendto="x", futex=1), STRACE.format(sendto=1, futex=1) * 2):
             with self.assertRaises(ValueError):
                 pair.strace_calls(text)
 

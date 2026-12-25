@@ -265,8 +265,8 @@ def strace_calls(text):
     for line in text.splitlines():
         fields = line.split()
         if len(fields) in (5, 6) and re.fullmatch(r"[\d.]+", fields[0]) and fields[-1] != "total":
-            if fields[-1] in found or not fields[3].isdecimal():
-                raise ValueError(f"unreadable line {line!r}")
+            if fields[-1] in found:
+                raise ValueError(f"{fields[-1]} is listed twice")
             found[fields[-1]] = int(fields[3])
     if not found:
         raise ValueError("no table of system calls")

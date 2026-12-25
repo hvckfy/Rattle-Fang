@@ -135,24 +135,25 @@ func TestEveryWrongStreamIsNamed(t *testing.T) {
 	for name, test := range map[string]struct {
 		sent  []byte
 		kind  string
-		units int // At least so many whole units arrived.
+		least int // So many whole units arrived at least,
+		most  int // and at most.
 	}{
-		"nothing":             {nil, "early end", 0},
-		"half a head":         {want[:30], "early end", 0},
-		"one unit too few":    {append(bytes.Clone(want[:ending-made.unit]), "0\r\n\r\n"...), "wrong bytes", 0},
-		"no terminal chunk":   {want[:ending], "early end", 512},
-		"half the last chunk": {want[:len(want)-1], "early end", 512},
-		"one unit too many":   {append(bytes.Clone(want[:ending]), want[ending-made.unit:]...), "wrong bytes", 0},
-		"one byte after it":   {append(bytes.Clone(want), 'x'), "bytes after the end", 512},
-		"a second response":   {append(bytes.Clone(want), want...), "bytes after the end", 0},
-		"wrong status":        {flip(9), "wrong bytes", 0},
-		"wrong first size":    {flip(made.head), "wrong bytes", 0},
-		"wrong payload byte":  {flip(made.head + 10), "wrong bytes", 0},
-		"wrong last byte":     {flip(len(want) - 1), "wrong bytes", 0},
+		"nothing":             {nil, "early end", 0, 0},
+		"half a head":         {want[:30], "early end", 0, 0},
+		"one unit too few":    {append(bytes.Clone(want[:ending-made.unit]), "0\r\n\r\n"...), "wrong bytes", 0, 511},
+		"no terminal chunk":   {want[:ending], "early end", 512, 512},
+		"half the last chunk": {want[:len(want)-1], "early end", 512, 512},
+		"one unit too many":   {append(bytes.Clone(want[:ending]), want[ending-made.unit:]...), "wrong bytes", 0, 512},
+		"one byte after it":   {append(bytes.Clone(want), 'x'), "bytes after the end", 512, 512},
+		"a second response":   {append(bytes.Clone(want), want...), "bytes after the end", 0, 512},
+		"wrong status":        {flip(9), "wrong bytes", 0, 0},
+		"wrong first size":    {flip(made.head), "wrong bytes", 0, 0},
+		"wrong payload byte":  {flip(made.head + 10), "wrong bytes", 0, 0},
+		"wrong last byte":     {flip(len(want) - 1), "wrong bytes", 0, 512},
 	} {
 		address := serve(t, func(conn net.Conn, _ int, _ func() bool) { conn.Write(test.sent) })
 		out := run(t, address, "raw", 1, 1, 1, 5*time.Second)
-		if len(out.Errors) != 1 || out.Errors[test.kind] != 1 || out.Completed != 0 || out.ReceivedUnits < test.units {
+		if len(out.Errors) != 1 || out.Errors[test.kind] != 1 || out.Completed != 0 || out.ReceivedUnits < test.least || out.ReceivedUnits > test.most {
 			t.Errorf("%s: %+v", name, out)
 		}
 	}
