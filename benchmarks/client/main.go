@@ -15,9 +15,13 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const timeout = 8 * time.Second
+
+// heartbeat bounds how long an idle process sleeps while a schedule runs.
+const heartbeat = 100 * time.Microsecond
 
 type workload struct {
 	path        string
@@ -273,6 +277,36 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 	return out
 }
 
+// periodicTimer opens a descriptor that becomes readable after each interval. An idle Go process
+// sleeps in epoll with a timeout in whole milliseconds, so a request that is due earlier starts
+// late. An event of this descriptor ends the sleep, and the runtime then starts what is due.
+func periodicTimer(interval time.Duration) (*os.File, error) {
+	const clockMonotonic, closeOnExec, nonblocking = 1, 0x80000, 0x800
+	fd, _, errno := syscall.Syscall(syscall.SYS_TIMERFD_CREATE, clockMonotonic, closeOnExec|nonblocking, 0)
+	if errno != 0 {
+		return nil, os.NewSyscallError("timerfd_create", errno)
+	}
+	timer := os.NewFile(fd, "periodic timer")
+	every := syscall.NsecToTimespec(interval.Nanoseconds())
+	setting := [2]syscall.Timespec{every, every} // The period and the first expiration.
+	_, _, errno = syscall.Syscall6(syscall.SYS_TIMERFD_SETTIME, fd, 0, uintptr(unsafe.Pointer(&setting)), 0, 0, 0)
+	if errno != 0 {
+		timer.Close()
+		return nil, os.NewSyscallError("timerfd_settime", errno)
+	}
+	return timer, nil
+}
+
+// drain reads the expirations of a periodic timer until it is closed.
+func drain(timer *os.File) {
+	var expirations [8]byte
+	for {
+		if _, err := timer.Read(expirations[:]); err != nil {
+			return
+		}
+	}
+}
+
 func processCPU() int64 {
 	var usage syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
@@ -338,6 +372,14 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	}
 	ready.Wait()
 	cpu := processCPU()
+	if plan != nil {
+		timer, err := periodicTimer(heartbeat)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer timer.Close()
+		go drain(timer)
+	}
 	begin = time.Now()
 	if plan != nil {
 		plan.begin = begin
