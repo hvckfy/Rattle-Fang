@@ -553,7 +553,7 @@ class Host(unittest.TestCase):
         # Of a partition that isn't in force the kernel says why, and of a text of another form nothing is kept.
         for name, text, found in (("cpuset.cpus.partition", "root invalid (Cpu list in cpuset.cpus not exclusive)", "root invalid"), ("cpuset.cpus.partition", "isolated", "isolated"), ("cgroup.type", "domain threaded", "domain threaded"),
                                   ("cpu.max", "/home/somebody", "unavailable"), ("cpu.max", "max 100000", "max 100000"), ("cpuset.cpus.effective", "/home/somebody", "unavailable"), ("cpuset.cpus.effective", "0-3,8", "0-3,8"),
-                                  ("cgroup.type", "/home/somebody", "unavailable"), ("cgroup.controllers", "cpu /home", "unavailable"), ("cgroup.controllers", "cpuset cpu io", "cpuset cpu io")):
+                                  ("cgroup.type", "/home/somebody", "unavailable"), ("cgroup.controllers", "cpu /home", "unavailable"), ("cgroup.controllers", "io somebody", "unavailable"), ("cgroup.controllers", "cpuset cpu io memory hugetlb pids rdma misc dmem", "cpuset cpu io memory hugetlb pids rdma misc dmem")):
             (self.root / "a" / "b" / name).write_text(text + "\n")
             self.assertEqual(p.shown(self.root / "a" / "b" / name), found)
         for error in (PermissionError, OSError):
@@ -643,6 +643,8 @@ class Host(unittest.TestCase):
                 # Without its file a group has no quota only if it can have none.
                 ([group("100000 100000"), group(gone, controllers="io pids"), root()], 1.0, "0-7"), ([group(gone, controllers=""), group("100000 100000"), root()], 1.0, "0-7"),
                 ([group("100000 100000"), group(gone), root()], none, "0-7"),
+                # A group that doesn't say what it is may have a quota that doesn't show.
+                *(([group("100000 100000"), group(gone, controllers="io", kind=kind), root()], none, "0-7") for kind in (gone, none)),
                 # A file that is there and can't be read is another thing, at any group and whatever else is known.
                 ([group("100000 100000"), group(none), root()], none, "0-7"), ([group("100000 100000"), group(none, controllers="io"), root()], none, "0-7"), ([group(none), group("max 100000"), root()], none, "0-7"),
                 ([group("100000 100000"), group(gone, controllers=none), root()], none, none), ([group("100000 100000"), group(gone, controllers=gone), root()], none, none),
@@ -682,7 +684,7 @@ class Host(unittest.TestCase):
         for kind in ("member", "root invalid", none, gone):
             with self.subTest(kind), self.assertRaisesRegex(p.h.Failure, "that the one above it does not"):
                 p.tightest([inner | {"cpuset.cpus.partition": kind}, *above], here)
-        for kind, text in (("cgroup.type", "/home/somebody"), ("cgroup.controllers", "cpu /home"), ("cpuset.cpus.partition", "root invalid (/home/somebody)")):
+        for kind, text in (("cgroup.type", "/home/somebody"), ("cgroup.controllers", "cpu /home"), ("cgroup.controllers", "io cpux"), ("cgroup.controllers", "io cpu io"), ("cgroup.controllers", "io  cpu"), ("cgroup.type", "group"), ("cpuset.cpus.partition", "roots"), ("cpuset.cpus.partition", "root invalid (/home/somebody)")):
             with self.subTest(kind), self.assertRaisesRegex(p.h.Failure, "not those of control groups"):
                 p.tightest([group("max 100000") | {kind: text}, root()], here)
         # Only as Linux writes it: each once, in order, and neighbours in one range.
@@ -921,7 +923,7 @@ class Records(unittest.TestCase):
             rows, text = [json.loads(line) for line in (out / "samples.jsonl").read_text().splitlines()], (out / "summary.md").read_text()
         self.assertEqual({(row["metrics"]["stolen_ticks"], row["metrics"]["throttled_periods"]) for row in rows}, {("unavailable",) * 2})
         self.assertEqual(text.count("| unavailable | unavailable | no |"), 64)
-        self.assertEqual((found["samples_with_something_unavailable"], found["same_control_group"], found["tightest_limits"]),
+        self.assertEqual((found["samples_with_something_unavailable"], found["same_control_group"], found["tightest_limits_at_start_and_end"]),
                          (dict(stolen_ticks=66, throttled_periods=66), "unavailable", dict(quota_cpus="unavailable", cpus="unavailable")))
 
     def test_another_program_than_the_file(self):
@@ -1022,7 +1024,7 @@ class Records(unittest.TestCase):
                 (out / gone).unlink()
                 with self.assertRaisesRegex(p.h.Failure, "did not end"):
                     p.replay(out)
-        self.assertEqual((first["samples_with_something_unavailable"], first["same_control_group"], first["tightest_limits"]), (dict(stolen_ticks=0, throttled_periods=66), True, dict(quota_cpus=4.0, cpus="0-3")))
+        self.assertEqual((first["samples_with_something_unavailable"], first["same_control_group"], first["tightest_limits_at_start_and_end"]), (dict(stolen_ticks=0, throttled_periods=66), True, dict(quota_cpus=4.0, cpus="0-3")))
         self.assertEqual((first["samples"], first["streams"], first["server"], first["servers_given"]), (66, 32 * 128 * (4 + 16), hashlib.sha256(b"server").hexdigest(), 1))
         self.assertEqual(p.accept(meta, rows, text, end, samples), {key: value for key, value in first.items() if key != "samples_sha256"})
 
@@ -1196,14 +1198,14 @@ class Records(unittest.TestCase):
                         own["metrics"] = json.loads(json.dumps(p.summarize(p.Case(**own["case"]), own)))
             with self.subTest(reason), self.assertRaisesRegex(p.h.Failure, reason):
                 p.accept(*changed, text, dict(end, binaries=changed[0]["binaries"], **{name: changed[0][name] for name in ("boot", "group", "cpu_limits", "cgroup", "affinity")}), samples)
-        for wrong in (dict(end, samples_sha256="0" * 64), dict(end, binaries=dict(end["binaries"], **{"copy-2": "0" * 64})), dict(end, boot="another"), dict(end, group="x"), dict(end, cpu_limits=[]), dict(end, affinity=[0]), dict(end, cgroup=dict(mounted=True, member=False)), {}):
+        for wrong in (dict(end, affinity=[float(cpu) for cpu in end["affinity"]]), dict(end, affinity=[False, True, *end["affinity"][2:]]), dict(end, cgroup=dict(mounted=1, member=1)), dict(end, samples_sha256="0" * 64), dict(end, binaries=dict(end["binaries"], **{"copy-2": "0" * 64})), dict(end, boot="another"), dict(end, group="x"), dict(end, cpu_limits=[]), dict(end, affinity=[0]), dict(end, cgroup=dict(mounted=True, member=False)), {}):
             with self.assertRaisesRegex(p.h.Failure, "did not end with these"):
                 p.accept(meta, rows, text, wrong, samples)
         with self.assertRaisesRegex(p.h.Failure, "another summary"):
             p.accept(meta, rows, text.replace("| no |", "| yes |", 1), end, samples)
         # Limits of groups that are not the run's own say nothing about its CPUs, whatever they are.
         other = dict(cgroup=dict(mounted=True, member=False), cpu_limits=[dict(group, **{"cpuset.cpus.effective": "8"}) for group in meta["cpu_limits"]])
-        self.assertEqual(p.accept(meta | other, rows, text, end | other, samples)["tightest_limits"], dict(quota_cpus="unavailable", cpus="unavailable"))
+        self.assertEqual(p.accept(meta | other, rows, text, end | other, samples)["tightest_limits_at_start_and_end"], dict(quota_cpus="unavailable", cpus="unavailable"))
 
         def busy(number, **new):
             """One sample with so many CPUs' worth of time for one process, and metrics that say the same."""
@@ -1250,7 +1252,8 @@ class Records(unittest.TestCase):
             files = {path.name: path.read_bytes() for path in out.iterdir()}
             for file, wrong, reason in (*((file, files[file].replace(b"{", b'{"run": "/home/somebody", ', 1), "not written as|did not end") for file in ("metadata.json", "samples.jsonl", "end.json")),
                                         *((file, files[file][:-1], "not written as|did not end") for file in ("metadata.json", "samples.jsonl", "end.json")), ("metadata.json", files["metadata.json"] + b"\n", "not written as"), ("metadata.json", files["metadata.json"].replace(b"  ", b" "), "not written as"),
-                                        ("metadata.json", b"[" * 10 ** 5 + b"\n", "than a run leaves there: RecursionError$"), ("metadata.json", b"/home/somebody\n", "than a run leaves there: JSONDecodeError$"), ("metadata.json", b"\xff\n", "UnicodeDecodeError$"),
+                                        *((file, files[file].replace(b"}", b', "more": ' + word + b"}", 1), "a number that is not finite$") for file in ("metadata.json", "samples.jsonl", "end.json") for word in (b"NaN", b"Infinity", b"-Infinity")),
+                                        ("end.json", files["end.json"].replace(b"}", b', "more": 1e999}', 1), "not written as"), ("metadata.json", b"[" * 10 ** 5 + b"\n", "than a run leaves there: RecursionError$"), ("metadata.json", b"/home/somebody\n", "than a run leaves there: JSONDecodeError$"), ("metadata.json", b"\xff\n", "UnicodeDecodeError$"),
                                         ("metadata.json", None, "than a run leaves there: FileNotFoundError$"), ("summary.md", None, "than a run leaves there: FileNotFoundError$")):
                 (out / file).unlink()
                 if wrong is not None:

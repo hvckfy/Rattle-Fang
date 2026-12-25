@@ -51,7 +51,10 @@ KERNEL = (r"[0-9]{1,3}([.][0-9]{1,5}){1,2}(-[0-9]{1,5}){0,2}(-(generic|azure|aws
 PYTHON = "[0-9]{1,3}([.][0-9]{1,3}){2}((a|b|rc)[0-9]{1,3})?"
 CPUS = "(0|[1-9][0-9]{0,4})(-[1-9][0-9]{0,4})?(,[1-9][0-9]{0,4}(-[1-9][0-9]{0,4})?)*"
 QUOTA = "(max|[1-9][0-9]{0,17}) [1-9][0-9]{0,17}"
-GROUP = {"cgroup.type": "domain( threaded| invalid)?|threaded", "cpuset.cpus.partition": "member|(root|isolated)( invalid)?", "cgroup.controllers": "([a-z_]{1,20}( [a-z_]{1,20}){0,30})?"}
+CONTROLLER = "(cpuset|cpu|io|memory|hugetlb|pids|rdma|misc|dmem|perf_event|debug)"
+GROUP = {"cgroup.type": "domain( threaded| invalid)?|threaded", "cpuset.cpus.partition": "member|(root|isolated)( invalid)?", 
+         # Each controller that Linux has, once. An unknown word could hide that a group may have a quota.
+         "cgroup.controllers": rf"(?!(.* )?(\w+) (.* )?\2( |$))({CONTROLLER}( {CONTROLLER})*)?"}
 DECLARED = "[a-z0-9 ]{1,60}", "[A-Za-z0-9_ .:+=-]{1,200}"
 # What the shared client's own texts begin with, and what is kept of them. They can quote what a server sent.
 PEER = {"a frame of ": "a frame that is too long", "no table size update": "a header block without its table size update", "no readable status": "a header block without a readable status",
@@ -424,7 +427,8 @@ def tightest(limits, places):
         return group[name] == ABSENT and group["cgroup.controllers"] not in hidden and controller not in group["cgroup.controllers"].split()
 
     def quota(group):
-        if without(group, "cpu.max", "cpu"):
+        # Whether it can have a quota is known only of a group that says what it is.
+        if group["cgroup.type"] not in hidden and without(group, "cpu.max", "cpu"):
             return float("inf")
         if group["cpu.max"] in hidden:
             return UNAVAILABLE
@@ -940,7 +944,7 @@ def accept(meta, rows, text, end, samples):
     require(alike(meta["plan"], listed(persistent())), "another plan than that of open connections")
     images = meta["binaries"]
     require(list(images) == list(COPIES) and set(images.values()) == {meta["original"]} and re.fullmatch("[0-9a-f]{64}", meta["original"]), "the four servers are not one and the same")
-    require(end == dict({name: meta[name] for name in ("boot", "group", "cpu_limits", "cgroup", "affinity")}, binaries=images, samples_sha256=samples), "the run did not end with these samples and servers, in the same place")
+    require(alike(end, dict({name: meta[name] for name in ("boot", "group", "cpu_limits", "cgroup", "affinity")}, binaries=images, samples_sha256=samples)), "the run did not end with these samples and servers, in the same place")
     limits, groups = tightest(meta["cpu_limits"], meta["cgroup"]), 0 if meta["cpu_limits"] == UNAVAILABLE else len(meta["cpu_limits"])
     require(len(rows) == len(meta["plan"]), f"{len(rows)} of {len(meta['plan'])} samples")
     places = placements({int(cpu): found for cpu, found in meta["topology"].items()})
@@ -978,12 +982,16 @@ def accept(meta, rows, text, end, samples):
         sidecar(row, network)
     require(summary(rows) == text, "another summary than that of the samples")
     hidden = {name: sum(UNAVAILABLE in (row["metrics"][name] if type(row["metrics"][name]) is list else [row["metrics"][name]]) for row in rows) for name in ("stolen_ticks", "throttled_periods")}
-    return dict(boot=meta["boot"], same_control_group=UNAVAILABLE if meta["group"] == UNAVAILABLE else True, tightest_limits=limits, samples_with_something_unavailable=hidden, samples=len(rows), streams=sum(len(row["streams"]) for row in rows if row["repetition"]), server=meta["original"], servers_given=meta["servers_given"], **meta["run"])
+    return dict(boot=meta["boot"], same_control_group=UNAVAILABLE if meta["group"] == UNAVAILABLE else True, tightest_limits_at_start_and_end=limits, samples_with_something_unavailable=hidden, samples=len(rows), streams=sum(len(row["streams"]) for row in rows if row["repetition"]), server=meta["original"], servers_given=meta["servers_given"], **meta["run"])
+
+
+def infinite(name):
+    raise Refused("the record has a number that is not finite")
 
 
 def written(text, **style):
     """A value whose text is just what this driver writes for it: no second key of a name, and nothing beside it."""
-    value = json.loads(text)
+    value = json.loads(text, parse_constant=infinite)
     require(json.dumps(value, **style) == text, "a file of the record is not written as this driver writes it")
     return value
 
