@@ -12,7 +12,17 @@ existing gate. Before any merge or release claim:
    merged scalar contract differs only in layout; its hosted native-output
    capture and log checks were tightened. The graph and materialization
    helpers used by this package are byte-identical. Obtain independent
-   review of this exact current source closure and any subsequent change.
+   review of this exact current source closure and any subsequent change. The
+   hosted version probe keeps stdout and stderr separate: stdout must be
+   exactly Bazel 9.3.1, and stderr must be empty or one canonical pinned
+   Bazelisk download notice for the same Linux x86-64 binary. Two accepted
+   shapes and fifteen corrupt controls check this finite grammar, including
+   the notice's placement, exact URL, calendar/time and terminal LF. The
+   outer failure reporter emits only fixed stage, exception category,
+   first-party source role and static line, never diagnostic text, paths
+   or argument values. Twelve synthetic private-message/source-frame
+   controls check this boundary. An admitted or failed version probe is
+   not proof, native, provider or migration acceptance.
 2. Review and then run the new dedicated hosted, path-scoped proof/native/consumer workflow with
    the already approved pinned Rattle source and compiler, Bazel 9.3.1,
    existing system and isolated OpenSSL modes. No new FFI symbols, third-party

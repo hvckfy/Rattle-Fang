@@ -1,5 +1,6 @@
 """Hosted-only exact committed snapshot, conditional proof/native/consumer gates."""
 import argparse
+from datetime import datetime
 import hashlib
 import importlib.util
 import json
@@ -19,6 +20,19 @@ MAX_LOG=64*1024*1024
 MAX_GRAPH=256*1024*1024
 FIXED={"PATH":"/usr/bin:/bin","LC_ALL":"C","LANG":"C","TZ":"UTC","GITHUB_ACTIONS":"true"}
 POLICY="src/policy.rt"
+VERSION_TEXT="bazel 9.3.1\n"
+VERSION_PREFACE=re.compile(
+    r"([0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}) Downloading "
+    r"https://releases\.bazel\.build/9\.3\.1/release/bazel-9\.3\.1-linux-x86_64\.\.\.\n")
+STAGES=("arguments","evidence-directory","identity","tracked","snapshot","load-graph","load-logs",
+    "load-material","load-negative","load-oracle","policy-manifest","native-version","consumer-version",
+    "version-controls","source-receipt","native-graph","consumer-graph","native-build","consumer-build",
+    "native-test","native-materialize","consumer-materialize","negative-fixtures","mutations","restored-source")
+SOURCE_ROLE_NAMES=("hosted","store-graph","store-logs","store-material","store-negative","store-oracle",
+    "lifecycle-graph","lifecycle-pins","lifecycle-material","api-ledger","unknown")
+CURRENT_STAGE="arguments"
+FAILURE_EVIDENCE=None
+SOURCE_ROLES={str(Path(__file__).resolve()):"hosted",str(__file__):"hosted"}
 
 def require(ok,message):
     if not ok:
@@ -40,6 +54,79 @@ def receipt(path,obj):
     raw=json.dumps(obj,sort_keys=True,indent=2)+"\n"
     require(0<len(raw.encode())<=MAX_GRAPH,"receipt size")
     path.write_text(raw,encoding="utf-8")
+
+def mark_stage(name):
+    global CURRENT_STAGE
+    require(name in STAGES,"unknown internal assurance stage")
+    CURRENT_STAGE=name
+
+def failure_record(error):
+    # Never include the exception text, argv, environment, filename, raw
+    # compiler output, or a traceback. Only a fixed category and a static
+    # line in an explicitly named first-party source file are admissible.
+    if isinstance(error,AssertionError):
+        kind="assertion"
+    elif isinstance(error,UnicodeError):
+        kind="encoding"
+    elif isinstance(error,subprocess.TimeoutExpired):
+        kind="timeout"
+    elif isinstance(error,subprocess.SubprocessError):
+        kind="subprocess"
+    elif isinstance(error,OSError):
+        kind="os"
+    elif isinstance(error,(ValueError,TypeError,KeyError,IndexError)):
+        kind="value-shape"
+    elif isinstance(error,ImportError):
+        kind="import"
+    else:
+        kind="unexpected"
+    role,line="unknown",0
+    trace=error.__traceback__
+    while trace is not None:
+        code=trace.tb_frame.f_code
+        selected=SOURCE_ROLES.get(code.co_filename,"unknown")
+        if selected in SOURCE_ROLE_NAMES and selected!="unknown" and code.co_name!="require":
+            if 1<=trace.tb_lineno<=10000:
+                role,line=selected,trace.tb_lineno
+        trace=trace.tb_next
+    return {"stage":CURRENT_STAGE if CURRENT_STAGE in STAGES else "unknown",
+        "kind":kind,"source_role":role,"source_line":line}
+
+def reporter_controls():
+    # An exception message is never a diagnostic category. These fixed
+    # exception shapes carry a synthetic private-looking canary which must
+    # never occur in the receipt. No arbitrary exception string is emitted.
+    token="SYNTHETIC_PRIVATE_PATH_VALUE_LOG_CANARY"
+    examples=((AssertionError(token),"assertion"),(UnicodeError(token),"encoding"),
+        (subprocess.TimeoutExpired(token,1),"timeout"),(subprocess.CalledProcessError(1,token),"subprocess"),
+        (OSError(token),"os"),(ValueError(token),"value-shape"),(TypeError(token),"value-shape"),
+        (KeyError(token),"value-shape"),(IndexError(token),"value-shape"),
+        (ImportError(token),"import"),(RuntimeError(token),"unexpected"))
+    for error,kind in examples:
+        actual=failure_record(error)
+        require(actual=={"stage":CURRENT_STAGE,"kind":kind,"source_role":"unknown","source_line":0}
+            and token not in json.dumps(actual),"unsafe diagnostic control")
+    try:
+        # Exercise the actual source frame, not just a constructed error
+        # without a traceback. Its raw message still must never escape.
+        raise AssertionError(token)
+    except AssertionError as error:
+        actual=failure_record(error)
+        require(actual=={"stage":CURRENT_STAGE,"kind":"assertion",
+            "source_role":"hosted","source_line":error.__traceback__.tb_lineno}
+            and token not in json.dumps(actual),"unsafe source-frame diagnostic control")
+    return len(examples)+1
+
+def report_failure(error):
+    record=failure_record(error)
+    # This fixed-format line is available even if a failure happens before
+    # an artifact directory can be created or its storage is unavailable.
+    print("SESSION_STORE_ASSURANCE_FAILURE stage={stage} kind={kind} source_role={source_role} source_line={source_line}".format(**record),flush=True)
+    if FAILURE_EVIDENCE is not None:
+        try:
+            receipt(FAILURE_EVIDENCE/"failure-stage.json",record)
+        except Exception:
+            print("SESSION_STORE_ASSURANCE_FAILURE_RECEIPT unavailable",flush=True)
 
 def identity():
     require(os.environ.get("GITHUB_ACTIONS")=="true","hosted only")
@@ -121,12 +208,57 @@ def bazel(work,provider,action,*args,limit=MAX_LOG):
         "--@fang_openssl_backend//:mode="+provider,"--sandbox_default_allow_network=false","--strip=never",
         "--color=no","--curses=no",*args],work,limit=limit)
 
+def version_shape(status,stdout,stderr):
+    require(status==0 and stdout==VERSION_TEXT,"wrong pinned Bazel release")
+    if stderr=="":
+        return "plain"
+    match=VERSION_PREFACE.fullmatch(stderr)
+    require(match is not None,"unexpected pinned Bazel version stderr")
+    try:
+        # Exact ASCII shape above plus real date/time, not arbitrary preface.
+        datetime.strptime(match[1],"%Y/%m/%d %H:%M:%S")
+    except ValueError:
+        raise AssertionError("wrong pinned Bazel download timestamp") from None
+    return "pinned-download-preface"
+
+def version_controls():
+    observed="2026/12/25 18:54:48 Downloading https://releases.bazel.build/9.3.1/release/bazel-9.3.1-linux-x86_64...\n"
+    require(version_shape(0,VERSION_TEXT,"")=="plain"
+        and version_shape(0,VERSION_TEXT,observed)=="pinned-download-preface","wrong exact positive Bazel version shape")
+    variants=((1,VERSION_TEXT,""),(0,"bazel 9.3.2\n",""),(0,VERSION_TEXT.rstrip("\n"),""),
+        (0,observed+VERSION_TEXT,""),(0,VERSION_TEXT,observed+observed),
+        (0,VERSION_TEXT,observed.replace("/9.3.1/","/9.3.2/",1)),
+        (0,VERSION_TEXT,observed.replace("linux-x86_64","linux-arm64")),
+        (0,VERSION_TEXT,observed.replace("2026/12/25","2026/02/30")),
+        (0,VERSION_TEXT,observed.replace("18:54:48","25:54:48")),
+        (0,VERSION_TEXT,observed.rstrip("\n")),(0,VERSION_TEXT,observed+"unrelated\n"),
+        (0,VERSION_TEXT,"unrelated\n"),(0,VERSION_TEXT,observed.replace("https://","http://")),
+        (0,VERSION_TEXT,observed.replace("...","..")),(0,VERSION_TEXT,VERSION_TEXT+observed))
+    require(len(variants)==len(set(variants))==15,"wrong exact Bazel version control inventory")
+    for args in variants:
+        try:
+            version_shape(*args)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("corrupt Bazel version shape accepted")
+    return len(variants)
+
 def prepare(work):
     require(os.environ.get("RATTLE_COMMIT")==RATTLE and (work/".bazelversion").read_bytes()==b"9.3.1\n","wrong exact tool setup")
-    release=capture(["bazel","--version"],work,timeout=60)
-    require(release.returncode==0 and release.stdout=="bazel 9.3.1\n","wrong pinned Bazel release")
+    # Bazelisk prints the one pinned binary download notice to stderr on
+    # a cold runner. Do not mix that channel with the actual version.
+    with tempfile.TemporaryFile() as out,tempfile.TemporaryFile() as err:
+        release=subprocess.run(["bazel","--version"],cwd=work,stdout=out,stderr=err,
+            stdin=subprocess.DEVNULL,timeout=60,check=False)
+        require(0<=out.tell()<=512 and 0<=err.tell()<=512,"bounded Bazel version output exceeded")
+        out.seek(0);err.seek(0)
+        stdout=out.read(513).decode("utf-8",errors="strict")
+        stderr=err.read(513).decode("utf-8",errors="strict")
+    return version_shape(release.returncode,stdout,stderr)
 
 def collect(work,provider,mode,stage,evidence,graph,labels,source_sha,controls):
+    mark_stage(mode+"-graph")
     query="deps(set(//:fang_session_store //:session_store_test))" if mode=="native" else "deps(//:session_store_fixture)"
     result=bazel(work,provider,"aquery","--include_artifacts","--include_commandline","--include_param_files","--output=jsonproto",query,limit=MAX_GRAPH)
     require(result.returncode==0,"configured conditional aquery failed")
@@ -138,6 +270,7 @@ def collect(work,provider,mode,stage,evidence,graph,labels,source_sha,controls):
     return report
 
 def materialize(work,provider,mode,stage,evidence,report,graph,logs,material,oracle,controls):
+    mark_stage(mode+"-build")
     d=report["directory"];names=graph.TARGETS[mode];selected=[d+"/"+graph.RATTLE+"/rattle"]
     for name in names:
         selected.extend(d+"/"+name+suffix for suffix in (".verdict",".verdict.axioms","","_image","_image_root.rs",".imports.o"))
@@ -154,6 +287,7 @@ def materialize(work,provider,mode,stage,evidence,report,graph,logs,material,ora
     require(build.returncode==0,"conditional proof/publication build failed")
     facts={}
     if mode=="native":
+        mark_stage("native-test")
         run=bazel(work,provider,"test",download,"--nocache_test_results","--test_output=all","//:session_store_test")
         try:
             roster=logs.require_native(run,graph.TEST_NAMES)
@@ -162,6 +296,7 @@ def materialize(work,provider,mode,stage,evidence,report,graph,logs,material,ora
         except AssertionError:
             raise AssertionError("strict actual native result/terminal rejected") from None
         facts.update(native_names=sorted(roster),native_log_sha256=sha(run.stdout.encode()),native_log_controls=count,native_shape_controls=shape_controls)
+    mark_stage(mode+"-materialize")
     facts["materialized"]=material.validate(work,report,provider,graph,controls)
     leaf=graph.exact_module("store_lifecycle_proof_leaf",graph.SIBLING/"materialize.py",
         "2d6b4714139d9f6c0968c1a1f12bd63b134cc72bdc3cf30886879c799761bc49")
@@ -206,6 +341,7 @@ def positive(work,provider,stage,evidence,graph,logs,material,oracle,labels,sour
     return results
 
 def negatives(work,provider,graph,diagnostic,evidence,labels):
+    mark_stage("negative-fixtures")
     directory=work/"consumer"
     info=subprocess.run(["bazel","info","execution_root"],cwd=directory,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60,check=False)
     require(info.returncode==0 and len(info.stdout.splitlines())==1,"wrong consumer execution root")
@@ -273,6 +409,7 @@ def change(pristine,row):
     return changed
 
 def mutations(work,location,rows,provider,manifest,baseline,pristine,evidence,labels,graph,logs,material,oracle):
+    mark_stage("mutations")
     require(sha(pristine.encode())==manifest["source_sha256"]==manifest["restored_sha256"]
         and len(manifest["mutants"])==20 and len(manifest["positive_equivalents"])==2
         and manifest["owners"]==["//:fang_session_store","//:fang_session_store.tests"],"wrong proof mutation manifest")
@@ -280,6 +417,7 @@ def mutations(work,location,rows,provider,manifest,baseline,pristine,evidence,la
     require([x["index"] for x in selected]==list(range(20)),"wrong semantic mutation index")
     result=[]
     for row in selected:
+        mark_stage("mutations")
         changed=change(pristine,row);(work/POLICY).write_text(changed,encoding="utf-8")
         try:
             source=snapshot_sha(location,rows,mutable=True)
@@ -310,28 +448,68 @@ def mutations(work,location,rows,provider,manifest,baseline,pristine,evidence,la
     receipt(evidence/"dual-proof-mutations.json",dict(labels,provider=provider,results=result,equivalent_count=2,restored_exact=True))
 
 def main():
+    global FAILURE_EVIDENCE
     parser=argparse.ArgumentParser()
     parser.add_argument("part",choices=("verify","positive","mutations"))
     parser.add_argument("provider",nargs="?",choices=("isolated","system"))
     parser.add_argument("evidence",nargs="?",type=Path)
-    args=parser.parse_args();labels=identity();rows=tracked()
+    args=parser.parse_args()
+    if args.part!="verify":
+        mark_stage("evidence-directory")
+        require(args.provider is not None and args.evidence is not None,"missing hosted scope")
+        require(os.environ.get("GITHUB_ACTIONS")=="true","hosted only")
+        root=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+        evidence=args.evidence.resolve()
+        require(evidence==root/("fang-session-store-"+args.provider+"-"+args.part)
+            and not args.evidence.is_symlink(),"wrong exact hosted evidence directory")
+        evidence.mkdir(parents=True,exist_ok=False)
+        FAILURE_EVIDENCE=evidence
+    mark_stage("identity")
+    labels=identity()
+    mark_stage("tracked")
+    rows=tracked()
     if args.part=="verify":
         print("exact committed source and reviewed dependency roster verified",flush=True);return
-    require(args.provider is not None and args.evidence is not None,"missing hosted scope")
-    evidence=args.evidence.resolve();evidence.mkdir(parents=True,exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="fang-session-store-source-") as raw:
+        mark_stage("snapshot")
         location=Path(raw);work=snapshot(location,rows);ci=work/"ci"
-        graph=load("store_graph",ci/"check_graph.py");logs=load("store_logs",ci/"check_logs.py")
-        material=load("store_material",ci/"materialize.py");diagnostic=load("store_negative",ci/"check_negative.py")
+        siblings=work.parent
+        for source,role in ((ci/"check_graph.py","store-graph"),(ci/"check_logs.py","store-logs"),
+            (ci/"materialize.py","store-material"),(ci/"check_negative.py","store-negative"),
+            (work/"tests"/"independent.py","store-oracle"),
+            (siblings/"fang-session"/"ci"/"check_graph.py","lifecycle-graph"),
+            (siblings/"fang-session"/"ci"/"pins.py","lifecycle-pins"),
+            (siblings/"fang-session"/"ci"/"materialize.py","lifecycle-material"),
+            (siblings/"fang-api-auth"/"ci"/"check_verdict.py","api-ledger")):
+            SOURCE_ROLES[str(source.resolve())]=role
+        mark_stage("load-graph")
+        graph=load("store_graph",ci/"check_graph.py")
+        mark_stage("load-logs")
+        logs=load("store_logs",ci/"check_logs.py")
+        mark_stage("load-material")
+        material=load("store_material",ci/"materialize.py")
+        mark_stage("load-negative")
+        diagnostic=load("store_negative",ci/"check_negative.py")
+        mark_stage("load-oracle")
         oracle=load("store_oracle",work/"tests"/"independent.py")
+        mark_stage("policy-manifest")
         pristine=(work/POLICY).read_text(encoding="utf-8");manifest=json.loads((ci/"proof-mutations.json").read_text())
-        prepare(work);prepare(work/"consumer")
+        mark_stage("version-controls")
+        version_count=version_controls();reporter_count=reporter_controls()
+        mark_stage("native-version")
+        native_version=prepare(work)
+        mark_stage("consumer-version")
+        consumer_version=prepare(work/"consumer")
         try:
+            mark_stage("source-receipt")
             exact=snapshot_sha(location,rows)
-            receipt(evidence/"source-association.json",dict(labels,provider=args.provider,part=args.part,snapshot_sha256=exact,rattle=RATTLE,bazel="9.3.1",tracked_rows=len(rows),selected_dependencies=62))
+            receipt(evidence/"source-association.json",dict(labels,provider=args.provider,part=args.part,snapshot_sha256=exact,rattle=RATTLE,bazel="9.3.1",tracked_rows=len(rows),selected_dependencies=62,
+                bazel_version_shapes={"native":native_version,"consumer":consumer_version},
+                bazel_version_controls=version_count,failure_report_controls=reporter_count))
             baseline=positive(work,args.provider,"baseline",evidence,graph,logs,material,oracle,labels,exact,controls=args.part=="positive")
             if args.part=="positive":
                 negatives(work,args.provider,graph,diagnostic,evidence,labels)
+                mark_stage("restored-source")
                 require(snapshot_sha(location,rows)==exact,"negative counterpart source snapshot not restored")
             else:
                 mutations(work,location,rows,args.provider,manifest,baseline,pristine,evidence,labels,graph,logs,material,oracle)
@@ -343,5 +521,6 @@ def main():
 if __name__=="__main__":
     try:
         main()
-    except (AssertionError,OSError,UnicodeError,ValueError,KeyError,subprocess.SubprocessError):
+    except Exception as error:
+        report_failure(error)
         raise SystemExit("session-store hosted assurance refused; inspect sanitized stage evidence") from None
