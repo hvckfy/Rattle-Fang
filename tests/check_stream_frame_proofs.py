@@ -522,6 +522,10 @@ def toolchain(graph):
     root, found = Path(os.environ["RATTLE_WORKSPACE"]).resolve(strict=True), hashlib.sha256()
     paths = {path.relative_to(root).as_posix() for name in COMPILER if os.path.lexists(root / name) for path in files_below(root, root / name)}
     paths |= set(guard.toolchain_of(graph))
+    # A name with a line break could stand for two lines of the list below.
+    strange = sum(not path.isprintable() for path in paths)
+    if strange:
+        raise AssertionError(f"the compiler's repository at hand has names with a line break or another control character: {strange}")
     missing = sum(not os.path.lexists(root / path) or not inside(root, root / path).is_file() for path in (*paths, *COMPILER[:2]))
     if missing:
         raise AssertionError(f"the compiler's repository at hand lacks files of this build: {missing}")

@@ -952,6 +952,12 @@ class Published(unittest.TestCase):
                     gate.toolchain(graph)
                 (folder / name).write_text(name)
             self.assertEqual(gate.toolchain(graph), found)
+            for name in ("a\nb", "a\rb", "a\tb", "a\x1bb", "a\x7fb", "a\u2028b", f"a\n{'0' * 64}  b"):
+                strange = folder / "library/std" / name
+                strange.write_text("s3cr3t")
+                with self.subTest(name=name), self.assertRaisesRegex(AssertionError, "another control character: 1$"):
+                    gate.toolchain(graph)
+                strange.unlink()
             # The real repository has folders of its proof library as links to others that no list names.
             # They are beside the module, in the same repository, and have links of their own.
             beside = folder.parent / "antt"
