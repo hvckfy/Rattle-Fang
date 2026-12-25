@@ -2,8 +2,43 @@
 
 // Private synthetic CI protocol. Only fixed public fixture inputs; PHC
 // rows travel over a captured pipe, not logs, arguments or artifacts.
-use fang_password::{Error, PasswordGate, MAX_PASSWORD_BYTES, MEMORY_KIB, PHC_BYTES};
+use fang_password::{Error, PasswordGate, PasswordWorkers, PasswordTicket, PasswordCompletion, TicketPoll,
+    QueueError, WorkerConfig, MAX_CREDENTIAL_BYTES, MAX_PASSWORD_BYTES, MEMORY_KIB, PHC_BYTES};
 use std::io::{self, Read, Write};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn queued(workers:&PasswordWorkers,password:&[u8],stored:Option<&[u8]>) -> PasswordCompletion {
+    let admission = Instant::now();
+    let mut ticket:PasswordTicket = loop {
+        let result=match stored {
+            Some(phc)=>workers.submit_verify(password,phc),
+            None=>workers.submit_hash(password),
+        };
+        match result {
+            Ok(ticket)=>break ticket,
+            Err(QueueError::Busy)=>{
+                assert!(admission.elapsed()<Duration::from_secs(30));
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(_)=>panic!("synthetic queue admission failed"),
+        }
+    };
+    let start=Instant::now();
+    loop {
+        match ticket.poll() {
+            TicketPoll::Ready(result)=>{
+                assert!(matches!(ticket.poll(),TicketPoll::Gone));
+                return result;
+            }
+            TicketPoll::Pending=>{
+                assert!(start.elapsed()<Duration::from_secs(30));
+                thread::sleep(Duration::from_millis(1));
+            }
+            TicketPoll::Gone=>panic!("synthetic queue result missing"),
+        }
+    }
+}
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args();
@@ -13,6 +48,8 @@ fn main() -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let gate = PasswordGate::new(1, MEMORY_KIB).unwrap();
+    let workers=PasswordWorkers::new(WorkerConfig {workers:1,queue_capacity:2,
+        memory_budget_kib:MEMORY_KIB,credential_budget_bytes:MAX_CREDENTIAL_BYTES}).unwrap();
     let long = [b'x'; MAX_PASSWORD_BYTES];
     let passwords: [&[u8]; 4] = [b"synthetic password", b"fixture-\xc3\xa9\0\xe2\x98\x83", b"", &long];
     let mut input = io::stdin();
@@ -27,6 +64,12 @@ fn main() -> io::Result<()> {
             // No generated hash or successful verification is permitted.
             assert!(matches!(gate.hash(password), Err(Error::Unavailable) | Err(Error::Backend)));
             assert_eq!(gate.verify(password, phc), Err(Error::Unavailable));
+            if password == b"synthetic password" {
+                assert!(matches!(queued(&workers,password,Some(phc)),
+                    PasswordCompletion::Verify(Err(Error::Unavailable))));
+                assert!(matches!(queued(&workers,password,None),
+                    PasswordCompletion::Hash(Err(Error::Unavailable)) | PasswordCompletion::Hash(Err(Error::Backend))));
+            }
         } else {
             assert_eq!(gate.verify(password, phc), Ok(true));
             assert_eq!(gate.verify(b"not this password", phc), Ok(false));
@@ -37,10 +80,23 @@ fn main() -> io::Result<()> {
             let new_hash = gate.hash(password).unwrap();
             assert!(new_hash.as_bytes() != phc);
             assert_eq!(gate.verify(password, new_hash.as_bytes()), Ok(true));
+            // The first generated bridge row comes from the real dedicated
+            // queue, and is independently decoded by RustCrypto outside this
+            // process. Retain the prior direct gate controls for all inputs.
+            let new_hash = if password == b"synthetic password" {
+                assert!(matches!(queued(&workers,password,Some(phc)),PasswordCompletion::Verify(Ok(true))));
+                assert!(matches!(queued(&workers,b"wrong",Some(phc)),PasswordCompletion::Verify(Ok(false))));
+                let PasswordCompletion::Hash(Ok(from_worker)) = queued(&workers,password,None)
+                    else { panic!("synthetic queue hash failed"); };
+                assert!(from_worker.as_bytes()!=phc);
+                assert_eq!(gate.verify(password,from_worker.as_bytes()),Ok(true));
+                from_worker
+            } else { new_hash };
             output.write_all(new_hash.as_bytes())?;
             output.write_all(b"\n")?;
         }
     }
+    workers.drain();
     let mut extra = [0u8; 1];
     assert_eq!(input.read(&mut extra)?, 0);
     assert_eq!(gate.verify(b"fixture", b"bad"), Err(Error::InvalidHash));
