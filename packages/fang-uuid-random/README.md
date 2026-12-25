@@ -62,11 +62,26 @@ and all 80 input bit positions (74 retained, six discarded). The independent
 consumer exercises the public generation path at zero, interior and
 maximum timestamps and an invalid timestamp. The path-scoped hosted
 workflow requires the existing ten imported foreign axioms exactly, on
-both the native test harness and the independent consumer; it checks the
-actual configured single-provider graph, foreign link actions and ELF
-artifacts in both provider modes. Existing eight isolated source mutations
-target exact projection math and field ordering; equivalent and
-restored-original positive controls are required.
+the native test harness and both independent consumers. The hosted
+[proof-chain checker](ci/check-verdict.py) binds the production projection
+and test contracts, theorem, linked theorem/typing and verdict producers
+and actual artifact inputs, including the complete postorder verdict theorem
+and bodies producers, all declared nested logical source identities and
+the exact four-stage hash-maker chain (494/1511/1749/1759 cumulative
+sources), both checked-logic actions and exact ten full foreign
+type/signature ledger records. The seven standard crate source
+inventories are checked against the pinned source trees and compared
+across each selected interface, body, contracts and theorem face. It refuses
+fallback, unproved/sliced package selection, malformed ledgers and detached
+or omitted producer inputs. The pinned standard library's seven sliced
+theorem faces and its exact pre-existing unproved-module selections remain
+explicit upstream assumptions; this is not a new whole-standard-library
+proof. It also checks the configured single-provider graph, foreign link
+actions and ELF
+artifacts in both provider modes. The same eight isolated source mutations
+target exact projection math and field ordering and must reject both
+actual production and test theorem owners; equivalent and restored-original
+sources must prove and execute all four native groups in system mode.
 
 ### Real provider failure in CI only
 
@@ -100,14 +115,34 @@ injected partial-fill test remains separate wrapper evidence, not proof
 that a real provider call failed.
 
 For each mode a narrow review artifact retains the actual sorted axiom
-ledgers, configured graphs, verdict/link action reports with
-action-environment records removed, ELF/symbol checks and exact
-head/mode/target/compiler metadata for all three binaries. For the fault
-consumer it additionally retains only the two exact verified static
-success markers and its initializer symbol evidence. It captures no
-generated identifiers, random bytes, environment dump or secrets.
-All adapter-specific proof, native, negative, independent consumer and
-real provider failure results remain pending actual pinned hosted CI.
+names, full-ledger digest and exact full-signature validation result,
+configured graphs, scrubbed proof-producer/input records with
+argument counts and digests, static foreign-link facts and their checked
+output digest, ELF/symbol checks and exact head/mode/target/compiler
+metadata for all three binaries. The full graph, command, argument file
+and link output are checked only inside the disposable job, not uploaded.
+Checker-copy controls reject detached/incorrect producers, coherent omission
+of verdict proof or body faces, contract/source/logic selection, conditional
+scope and fallback flags. The actual RattlePublish copy must consume this
+verdict and produce the exact published executable; both real regular,
+non-symlink executable files are compared byte for byte and their common
+digest is retained. The graph controls also reject a detached or altered
+publish and coherent omission of a nested hash input or standard source.
+Full-ledger corrupt-copy controls reject changed
+headers, types, declarations, disclaimers, additional logic axioms and
+duplicate/missing records; equivalent graph ordering, argument expansion
+and ledger record ordering remain accepted. For the fault consumer the artifact
+additionally retains only two exact verified static success markers and
+its initializer symbol evidence. It captures no generated identifiers,
+random bytes, environment dump or secrets.
+
+The earlier separate [provider run 51614048674](https://github.com/hvckfy/Rattle-Fang/actions/runs/51614048674)
+on `00bee0f6c16150fdaf1b74ef12e2dd857e1dd251` passed both provider jobs
+and the earlier projection rejection job. That historical evidence does
+not establish this stronger dual-owner, native-positive and producer-chain
+gate on the synchronized candidate. Fresh exact hosted verification of
+all three conditional binaries, both modes and the strengthened controls
+remains required.
 
 Before closing [#470](https://github.com/hvckfy/Rattle-Fang/issues/470),
 obtain independent hosted evidence for both provider modes, the exact

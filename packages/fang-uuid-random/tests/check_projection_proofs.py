@@ -21,9 +21,9 @@ CASES = (
 )
 
 
-def build(directory):
+def build(directory, negative=False):
     command = [
-        "bazel", "build",
+        "bazel", "build", *(["--keep_going"] if negative else []),
         "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"],
         "--@fang_openssl_backend//:mode=system",
         "--sandbox_default_allow_network=false", "--color=no", "--curses=no",
@@ -37,10 +37,161 @@ def build(directory):
     return completed
 
 
+def positive_native(directory):
+    command = [
+        "bazel", "test",
+        "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"],
+        "--@fang_openssl_backend//:mode=system",
+        "--sandbox_default_allow_network=false", "--color=no", "--curses=no",
+        "--strip=never", "--nocache_test_results", "--test_output=all", "//:uuid_random_test",
+    ]
+    completed = subprocess.run(
+        command, cwd=directory, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, timeout=600,
+    )
+    print(completed.stdout, flush=True)
+    expected = {"fang_uuid_random::" + name for name in (
+        "actual_provider_smoke", "explicit_rejection_and_failure_propagation",
+        "exact_projection_without_high_bit_leakage",
+        "projection_retains_each_of_the_74_bits_in_its_own_field",
+    )}
+    observed = re.findall(r"^ok\s+(fang_uuid_random::\S+)$", completed.stdout, re.MULTILINE)
+    summaries = re.findall(r"^(\d+) passed, (\d+) failed$", completed.stdout, re.MULTILINE)
+    if (completed.returncode != 0 or set(observed) != expected
+            or len(observed) != len(expected) or summaries != [(str(len(expected)), "0")]):
+        raise AssertionError("positive native projection did not execute all four tests")
+    print("All four actual native projection/provider tests passed", flush=True)
+
+
 def replace_one(source, old, new):
     if source.count(old) != 1:
         raise AssertionError(f"mutation anchor {old!r} is not unique")
     return source.replace(old, new, 1)
+
+
+def require_rejection(run):
+    diagnostic = (
+        r"^error: `entropy_fields-unpack` has goals that its tactic doesn't prove\n"
+        r"[ ]+--> src/entropy_fields\.rt:\d+:\d+$"
+    )
+    errors = re.findall(r"^error: .*", run.stdout, re.MULTILINE)
+    matches = re.findall(diagnostic, run.stdout, re.MULTILINE)
+    if run.returncode != 1 or len(matches) != 2 or len(errors) != 2:
+        raise AssertionError("not exactly two targeted projection diagnostics")
+    failures = list(re.finditer(r"^ERROR: .*", run.stdout, re.MULTILINE))
+    footer = "ERROR: Build did NOT complete successfully"
+    footers = [f for f in failures if f.group() == footer]
+    canonical = re.findall(r"^[ \t]*error\b[^\n]*", run.stdout,
+                           re.MULTILINE | re.IGNORECASE)
+    crash = re.search(
+        r"\bfatal\b|^[ \t]*(?:panic\b|thread [^\n]* panicked\b|internal compiler error\b)"
+        r"|\bcompiler panicked\b", run.stdout, re.IGNORECASE | re.MULTILINE)
+    if (len(footers) != 1 or len(failures) != 3 or footers[0] != failures[-1]
+            or run.stdout[footers[0].end():].strip() or crash
+            or len(canonical) != len(failures) + len(errors)):
+        raise AssertionError("incomplete or unrelated projection rejection")
+    # The pinned compiler terminates each rejected theorem action with
+    # a counted diagnostic footer, before the next owner or final summary.
+    # Recognize broader count-like footer lines, but accept only the exact
+    # singular count for each action; none may escape that attribution.
+    footer_pattern = r"^[ \t]*found\b[^\n]*\berrors?\b[^\n]*$"
+    owners = set()
+    attributed_diagnostics = []
+    attributed_footers = []
+    for i, failure in enumerate(failures[:-1]):
+        owner = re.search(
+            r"Checking the theorem of (//:fang_uuid_random(?:\.tests)?) failed: "
+            r"\(Exit 1\): rattle failed: error executing RattleTheorem command "
+            r"\(from _library rule target \1\)", failure.group())
+        end = failures[i + 1].start()
+        segment = run.stdout[failure.end():end]
+        attributed = list(re.finditer(diagnostic, segment, re.MULTILINE))
+        counts = list(re.finditer(footer_pattern, segment, re.MULTILINE | re.IGNORECASE))
+        if not owner or len(attributed) != 1 or owner.group(1) in owners:
+            raise AssertionError("unattributed, repeated or non-exact theorem/action rejection")
+        if (len(counts) != 1 or counts[0].group() != "found 1 error"
+                or counts[0].start() < attributed[0].end()):
+            raise AssertionError("missing, miscounted or misplaced diagnostic footer")
+        owners.add(owner.group(1))
+        attributed_diagnostics.append(failure.end() + attributed[0].start())
+        attributed_footers.append(failure.end() + counts[0].start())
+    if owners != {"//:fang_uuid_random", "//:fang_uuid_random.tests"}:
+        raise AssertionError("both actual theorem owners must reject projection defect")
+    if (attributed_diagnostics != [item.start() for item in
+                                   re.finditer(diagnostic, run.stdout, re.MULTILINE)]
+            or attributed_footers != [item.start() for item in
+                                     re.finditer(footer_pattern, run.stdout,
+                                                 re.MULTILINE | re.IGNORECASE)]):
+        raise AssertionError("compiler diagnostic or counted footer escaped owner attribution")
+
+
+def rejection_controls(run):
+    """Corrupt copies of the first real rejected build, not a mock witness."""
+    original = run.stdout
+    footer = "ERROR: Build did NOT complete successfully"
+    terminal = original.rindex(footer)
+    diagnostic = re.search(
+        r"^error: `entropy_fields-unpack` has goals that its tactic doesn't prove\n"
+        r"[ ]+--> src/entropy_fields\.rt:\d+:\d+$", original, re.MULTILINE)
+    counts = list(re.finditer(r"^found 1 error$", original, re.MULTILINE))
+    if diagnostic is None or len(counts) != 2 or counts[0].start() < diagnostic.end():
+        raise AssertionError("missing actual diagnostic/count for finite controls")
+
+    count = counts[0]
+    second_count = counts[1]
+    count_line = count.group() + "\n"
+
+    def without_count(item):
+        return original[:item.start()] + original[item.end():]
+
+    def count_before_diagnostic():
+        return (original[:diagnostic.start()] + count_line
+                + original[diagnostic.start():count.start()] + original[count.end():])
+
+    def count_in_other_owner():
+        return (original[:count.start()] + original[count.end():second_count.end()]
+                + "\n" + count.group() + original[second_count.end():])
+
+    def before_footer(line):
+        return original[:terminal] + line + "\n" + original[terminal:]
+
+    bad = (
+        ("duplicate diagnostic", original[:diagnostic.end()] + "\n" + diagnostic.group()
+         + original[diagnostic.end():], 1),
+        ("missing diagnostic", original[:diagnostic.start()] + original[diagnostic.end():], 1),
+        ("wrong actual action exit", original.replace("failed: (Exit 1): rattle failed:",
+                                                     "failed: (Exit 2): rattle failed:", 1), 1),
+        ("repeated theorem owner", original.replace("//:fang_uuid_random.tests",
+                                                     "//:fang_uuid_random"), 1),
+        ("fatal", before_footer("fatal error: synthetic rejection-control crash"), 1),
+        ("panic", before_footer("thread 'main' panicked at synthetic checker control"), 1),
+        ("unrelated error", before_footer("error: synthetic unrelated error"), 1),
+        ("missing first counted footer", without_count(count), 1),
+        ("missing second counted footer", without_count(second_count), 1),
+        ("wrong counted footer", original[:count.start()] + "found 2 errors"
+                                 + original[count.end():], 1),
+        ("duplicate counted footer", original[:count.end()] + "\n" + count.group()
+                                     + original[count.end():], 1),
+        ("count before owner diagnostic", count_before_diagnostic(), 1),
+        ("count moved to other owner", count_in_other_owner(), 1),
+        ("count outside any owner", count_line + original, 1),
+        ("noncanonical extra count", original[:count.end()] + "\nFound 1 error"
+                                      + original[count.end():], 1),
+        ("missing terminal", original[:terminal] + original[terminal + len(footer):], 1),
+        ("repeated terminal", before_footer(footer), 1),
+        ("post-terminal output", original[:terminal + len(footer)] + "\nextra output", 1),
+        ("wrong build status", original, 0),
+    )
+    for name, output, status in bad:
+        if output == original and status == run.returncode:
+            raise AssertionError("non-mutating rejection control: " + name)
+        try:
+            require_rejection(subprocess.CompletedProcess(run.args, status, output))
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("accepted corrupt rejection control: " + name)
+    print(f"Rejected all {len(bad)} finite copies of actual projection rejection", flush=True)
 
 
 def main():
@@ -60,27 +211,18 @@ def main():
                              encoding="utf-8")
             if build(root).returncode != 0:
                 raise AssertionError("equivalent projection did not prove")
-            for old, new in CASES:
+            positive_native(root)
+            for index, (old, new) in enumerate(CASES):
                 codec.write_text(replace_one(original, old, new), encoding="utf-8")
-                run = build(root)
-                diagnostic = (
-                    r"^error: `entropy_fields-unpack` has goals that its tactic doesn't prove\n"
-                    r"[ ]+--> src/entropy_fields\.rt:\d+:\d+$"
-                )
-                errors = re.findall(r"^error: .*", run.stdout, re.MULTILINE)
-                matches = re.findall(diagnostic, run.stdout, re.MULTILINE)
-                failures = [line for line in run.stdout.splitlines()
-                            if line.startswith("ERROR: ") and line != "ERROR: Build did NOT complete successfully"]
-                if (run.returncode != 1 or not matches or len(matches) != len(errors)
-                        or not failures
-                        or not all("error executing RattleTheorem command" in line
-                                   and re.search(r"Checking the theorem of //:fang_uuid_random(?:\.tests)? failed:", line)
-                                   for line in failures)):
-                    raise AssertionError(f"no targeted projection proof rejection for {old!r}")
-                print(f"targeted production projection proof rejects {old!r} -> {new!r}", flush=True)
+                run = build(root, negative=True)
+                require_rejection(run)
+                if index == 0:
+                    rejection_controls(run)
+                print(f"both production and test theorem reject {old!r} -> {new!r}", flush=True)
             codec.write_text(original, encoding="utf-8")
             if build(root).returncode != 0:
                 raise AssertionError("restored original entropy projection did not prove")
+            positive_native(root)
         finally:
             codec.write_text(original, encoding="utf-8")
             subprocess.run(["bazel", "shutdown"], cwd=root, check=False, timeout=60)

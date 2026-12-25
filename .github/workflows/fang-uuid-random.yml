@@ -122,24 +122,24 @@ jobs:
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/association.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/actual-axioms.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/configured-graph.txt
-            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/verdict-actions-review.txt
-            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/foreign-link-actions-review.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/proof-graph.json
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/foreign-link-review.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/uuid_random_test_harness-elf.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/uuid_random_test_harness_image-elf.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-uuid_random_test_harness/rand-bytes-defined.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/association.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/actual-axioms.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/configured-graph.txt
-            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/verdict-actions-review.txt
-            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/foreign-link-actions-review.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/proof-graph.json
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/foreign-link-review.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/consumer-elf.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/consumer_image-elf.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-consumer/rand-bytes-defined.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/association.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/actual-axioms.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/configured-graph.txt
-            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/verdict-actions-review.txt
-            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/foreign-link-actions-review.txt
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/proof-graph.json
+            ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/foreign-link-review.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/failure_consumer-elf.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/failure_consumer_image-elf.txt
             ${{ runner.temp }}/uuid-random-${{ matrix.provider }}-failure_consumer/rand-bytes-defined.txt
