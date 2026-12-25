@@ -672,6 +672,13 @@ class Published(unittest.TestCase):
                 shutil.copytree(folder / run, folder / name)
             return change
 
+        def outside(file):
+            """The same content, from a place outside of what was kept."""
+            def change(folder):
+                (folder / name / file).rename(folder.parent / f"elsewhere-{file}")
+                (folder / name / file).symlink_to(folder.parent / f"elsewhere-{file}")
+            return change
+
         def linked(folder):
             shutil.rmtree(folder / name)
             (folder / name).symlink_to(same)
@@ -689,13 +696,16 @@ class Published(unittest.TestCase):
                 (files(name, b"x", both[0]), "differs from its verdict"), (files(name, b"x", both[1]), "differs from its verdict"), (files(name, b"x", *both), "does not follow from the files"),
                 (files(name, b"", *both), "is empty"), (everywhere(name, b"other"), "the same sources gave different programs"), (everywhere(same, self.bytes), "so it was not built"),
                 (lambda folder: (folder / name / base / both[0]).unlink(), "keeps other files"), (lambda folder: (folder / name / "more").write_text("x"), "keeps other files"),
-                (lambda folder: (folder / name / "link").symlink_to("record.json"), "keeps other files"), (lambda folder: shutil.rmtree(folder / name), "not the kept runs of one job"),
+                (lambda folder: (folder / name / "link").symlink_to("record.json"), "a link stands"), (lambda folder: shutil.rmtree(folder / name), "not the kept runs of one job"),
                 (lambda folder: (folder / "original-writer").mkdir(), "not the kept runs of one job"),
-                (lambda folder: ((folder / name / base / both[1]).unlink(), (folder / name / base / both[1]).symlink_to(both[0])), "missing or a link"),
+                (lambda folder: ((folder / name / base / both[1]).unlink(), (folder / name / base / both[1]).symlink_to(both[0])), "a link stands"),
                 (record(lambda found: found.update(head="0" * 40)), "does not follow from the files"), (record(lambda found: found.update(more=1)), "does not follow from the files"),
                 (record(lambda found: found["programs"][0].update(sha256="0" * 64)), "does not follow from the files"), (record(lambda found: found["programs"].pop()), "does not follow from the files"),
                 # One run is no other, although two of the same sources have the same programs.
                 (instead(same), "does not follow from the files"), (record(lambda found: found.update(run=same)), "does not follow from the files"), (linked, "a link"),
+                *((outside(file), "a link stands") for file in ("record.json", "graph.json.xz")),
+                (lambda folder: (folder / name / "record.json").write_bytes((folder / name / "record.json").read_bytes().replace(b"\n", b"\r\n")), "does not follow from the files"),
+                (lambda folder: (folder / name / "graph.json.xz").write_bytes((folder / name / "graph.json.xz").read_bytes()[:-8]), "graph"),
                 (record(lambda found: found.update(sources_sha256="0" * 64)), "does not follow from the files"),
                 (record(lambda found: found.update(printed_graph_sha256="x")), "which graph Bazel printed"), (record(lambda found: found.pop("printed_graph_sha256")), "which graph Bazel printed"),
                 (record(lambda found: found.update(printed_graph_sha256="0" * 64 + "/x")), "which graph Bazel printed"),
@@ -704,7 +714,7 @@ class Published(unittest.TestCase):
                 (lambda folder: (folder / name / "record.json").write_text((folder / name / "record.json").read_text().replace('"head"', '"head": "x",\n "head"', 1)), "does not follow from the files"),
                 (lambda folder: (folder / name / "record.json").write_text(re.sub(r'"id": (\d+)', r'"id": \1.0', (folder / name / "record.json").read_text())), "does not follow from the files"),
                 (spelled(lambda text: text + " "), "written in another way"), (spelled(lambda text: text.replace('"published"', '"published":0,"published"', 1)), "written in another way"),
-                (lambda folder: (folder / name / "empty").mkdir(), "keeps other files"), (lambda folder: (folder / name / "folder").symlink_to(folder), "keeps other files"),
+                (lambda folder: (folder / name / "empty").mkdir(), "keeps other files"), (lambda folder: (folder / name / "folder").symlink_to(folder), "a link stands"),
                 (graph(lambda found: found.update(of="x"), False), "does not follow from the files"),
                 (graph(lambda found: found["published"][0].update(id=99), True), "does not follow from the files"),
                 (graph(lambda found: found["published"].pop(0), True), "exactly the programs")):
@@ -1314,26 +1324,65 @@ def reduced_controls(text, code):
             raw = json.loads(source)
             change(raw)["more"] = "s3cr3t"
             refused(raw, "a field that is not known here: ['more']", **given)
-        raw = json.loads(source)
-        raw["pathFragments"].append({"id": 10 ** 9, "label": "s3cr3t value"})
-        refused(raw, "a name that is not kept", **given)
-        raw = json.loads(source)
-        raw["targets"].append({"id": 10 ** 9, "label": "s3cr3t"})
-        refused(raw, "a name that is not kept", **given)
-        raw = json.loads(source)
-        raw["pathFragments"].append({"id": 10 ** 9, "label": "x", "parentId": "1"})
-        refused(raw, "an id that is no number", **given)
-    # What a kept graph does not have may not come back into one.
-    whole = {number for number, action in enumerate(json.loads(kept)["actions"]) if "arguments" in action}
-    bare = next(number for number, action in enumerate(json.loads(kept)["actions"]) if number not in whole and action["mnemonic"] == "Rustc")
-    fang = next(number for number, action in enumerate(json.loads(kept)["actions"]) if number not in whole and action["mnemonic"] == "RattleObject")
-    for change in (lambda raw: raw["actions"][bare].update(arguments=["s3cr3t"]), lambda raw: raw["actions"][bare].update(environmentVariables=secret),
-                   lambda raw: raw["actions"][fang].update(arguments=["s3cr3t"]), lambda raw: raw["actions"][bare].update(actionKey="s3cr3t"),
-                   lambda raw: raw["artifacts"][0].update(isTreeArtifact=True), lambda raw: raw.update(configuration=[])):
+        for number in (0, -1):
+            raw = json.loads(source)
+            raw["actions"][number].setdefault("environmentVariables", []).append({"key": "A", "more": "s3cr3t"})
+            refused(raw, "a field that is not known here: ['more']", **given)
+    # In what stays of the graph, a name that these rules would not give and an id that is none.
+    rows, big = json.loads(kept), int.from_bytes(b"s3cr3t", "big")
+    maker = next(number for number, action in enumerate(rows["actions"]) if "arguments" not in action and "environmentVariables" in action)
+    for change, reason in ((lambda raw: raw["actions"][maker].update(mnemonic="s3cr3t s"), "unexpected producer"), (lambda raw: raw["targets"][0].update(label="s3cr3t"), None),
+                           (lambda raw: raw["actions"][maker].update(environmentVariables=secret), "is another one: ['TOKEN']"),
+                           *((lambda raw, label=label: raw["pathFragments"][-1].update(label=label), None) for label in ("..", ".", "s3cr3t s")),
+                           *((lambda raw, key=key: raw[key[0]][-1].update({key[1]: big}), None) for key in (("actions", "targetId"), ("artifacts", "pathFragmentId"), ("pathFragments", "parentId"), ("targets", "id")))):
+        raw = json.loads(kept)
+        change(raw)
+        try:
+            found = guard.reduced(raw, code, kept=True)[0]
+        except (AssertionError, KeyError) as refusal:
+            if reason and reason not in str(refusal):
+                raise
+        else:
+            if reason or found == json.dumps(raw, separators=(",", ":"), sort_keys=True):
+                raise AssertionError(f"not refused, and not seen as another graph: {reason}")
+    # Whatever nothing refers to stays out of what is kept, and shows in a graph that was.
+    extra = {"targets": {"id": 10 ** 9, "label": "//s3cr3t:s3cr3t"}, "pathFragments": {"id": 10 ** 9, "label": "s3cr3t"}, "artifacts": {"id": 10 ** 9, "pathFragmentId": rows["pathFragments"][0]["id"]},
+             "depSetOfFiles": {"id": 10 ** 9, "directArtifactIds": [10 ** 8]}, "actions": {"targetId": rows["targets"][0]["id"], "mnemonic": "S3cr3t", "outputIds": [10 ** 9]}}
+    for part, row in extra.items():
+        for source, given in ((text, {}), (kept, {"kept": True})):
+            raw = json.loads(source)
+            if part == "actions":
+                raw["artifacts"].append({"id": 10 ** 9, "pathFragmentId": 10 ** 9})
+                raw["pathFragments"].append({"id": 10 ** 9, "label": "s3cr3t"})
+            raw[part].append(row)
+            try:
+                found = guard.reduced(raw, code, **given)[0]
+            except AssertionError as refusal:
+                if "s3cr3t" in str(refusal):
+                    raise
+                continue
+            if found != kept or given and found == json.dumps(raw, separators=(",", ":"), sort_keys=True):
+                raise AssertionError(f"something that nothing refers to is kept: {part}")
+    # No step that is there can be another one, or have back what was left out.
+    for number, action in enumerate(rows["actions"]):
+        changes = [lambda raw: raw["actions"][number].update(mnemonic="Other"), lambda raw: raw["actions"][number].update(actionKey="s3cr3t")]
+        if "arguments" not in action:
+            changes.append(lambda raw: raw["actions"][number].update(arguments=["s3cr3t"]))
+        for change in changes:
+            raw = json.loads(kept)
+            change(raw)
+            try:
+                found = guard.reduced(raw, code, kept=True)[0]
+            except AssertionError:
+                continue
+            if found == json.dumps(raw, separators=(",", ":"), sort_keys=True):
+                raise AssertionError(f"a kept step may be another one: {action['mnemonic']}")
+    for change in (lambda raw: raw["artifacts"][0].update(isTreeArtifact=True), lambda raw: raw.update(configuration=[])):
         raw = json.loads(kept)
         change(raw)
         refused(raw, None, kept=True)
-    print(f"what is kept of the graph has the commands of {len(whole)} actions, all compared whole, and nothing else can be added to it")
+    whole = [action for action in rows["actions"] if "arguments" in action]
+    print(f"what is kept of the graph has the commands of {len(whole)} of its {len(rows['actions'])} actions, all compared whole, and nothing else can be added to it")
 
 
 def ask(number):

@@ -210,8 +210,9 @@ class Graph(shared.Graph):
         for identifier, path in self.paths.items():
             self.places[path].append(identifier)
         self.read = {}
-        # The actions whose whole command was compared, by the identity of their rows.
-        self.compared = set()
+        # By the identity of their rows: the actions whose whole command was compared, and those of which everything that they
+        # read was, a step without a command among them.
+        self.compared, self.bound = set(), set()
 
     def inputs(self, action):
         """The same as there, once for each action."""
@@ -271,10 +272,10 @@ def makes_all(graph, directory, action, output):
 def environment(action, output):
     """The step has the one variable of the pinned rules, once."""
     rows = [(item["key"], item["value"]) for item in action.get("environmentVariables", [])]
-    refuse_unless(rows == ENVIRONMENT, f"the environment of {output}: {rows}")
+    refuse_unless(rows == ENVIRONMENT, f"the environment of {output} is another one: {[name for name, _ in rows]}")
 
 
-def check_whole(graph, directory):
+def check_whole(graph, directory, kept=False):
     """What holds for every action of the graph, also for one whose files nobody reads.
 
     A path has one maker and one artifact, and no action reads what it makes. Only the pinned links of the Rust toolchain
@@ -288,7 +289,11 @@ def check_whole(graph, directory):
                           and makers[0]["mnemonic"] in ("Symlink", "SolibSymlink"), f"missing or competing producer of {path}")
             links.append(f"{makers[0]['mnemonic']} {graph.owner(makers[0])} {path}")
         refuse_unless(len(graph.places[path]) == 1, f"an action makes {path}, and another artifact has this path")
-    pinned(sorted(links), LINKS, "the links that two actions make")
+    # No bound step reads one of those links, so a kept graph has none of them.
+    if kept:
+        refuse_unless(not links, f"a kept graph has {len(links)} links that two actions make")
+    else:
+        pinned(sorted(links), LINKS, "the links that two actions make")
     for action in graph.actions:
         refuse_unless(not {int(item) for item in action["outputIds"]} & graph.inputs(action),
                       f"{graph.owner(action)} {action['mnemonic']} reads what it makes")
@@ -345,7 +350,7 @@ def check_logic(graph, directory):
                                                      f"cp {RATTLE}/build/rattle {directory}/{COMPILER}"],
          ["external/bazel_tools/tools/genrule/genrule-setup.sh", f"{RATTLE}/build/rattle"])
     refuse_unless(action.get("environmentVariables") == PATH,
-                  f"the environment of the compiler: {action.get('environmentVariables')}")
+                  f"the environment of the compiler is another one: {[item['key'] for item in action.get('environmentVariables', [])]}")
     done, before = 0, None
     for name, count in HASHES:
         output, tool = f"{base}/{name}.hashes", f"{RATTLE}/bazel/hash_library.sh"
@@ -474,8 +479,8 @@ def check_role(graph, directory, role):
 
 
 def check_other_steps(graph, directory, bound, kept=False):
-    """The graph has no verdict beside those that are bound, and no other step of Fang's proves less by a flag. A graph that
-    was kept does not have the commands of those other steps: they were judged when it was made."""
+    """The graph has no verdict beside those that are bound, and no other step of Fang's proves less by a flag. A kept graph
+    has no such step, or not its command: those were judged when it was made."""
     verdicts = [graph.paths[int(item)] for action in graph.actions if action["mnemonic"] == "RattleVerdict"
                 for item in action["outputIds"]]
     same([path for path in verdicts if not path.endswith(".cache")],
@@ -533,13 +538,15 @@ def check_publications(graph, directory):
             refuse_unless((graph.owner(step), step["mnemonic"]) == (test, kind) and not step.get("arguments") and not step.get("environmentVariables"),
                           f"unexpected producer of {path}: {graph.owner(step)} {step['mnemonic']}")
             reads(step, wanted, f"the step that writes {path}")
+            graph.bound.add(id(step))
         tree, runner = only("RunfilesTree", test), only("TestRunner", test)
         reads(tree, [*(path for path in written if path != listed), *(f"{directory}/{name}" for name in (*products, *names)), *sources], f"{test}'s files")
+        graph.bound.add(id(tree))
         same([graph.paths[int(item)] for item in tree["outputIds"]], [f"{directory}/{script}.runfiles"], f"the folder of {test}'s files")
         reads(runner, [f"{directory}/{script}.runfiles", *SETUP], f"the step of {test}")
         refuse_unless(graph.arguments(runner) == [SETUP[1], script if "/" in script else f"./{script}"], f"the command of {test}: {graph.arguments(runner)}")
         graph.compared.add(id(runner))
-        refuse_unless(runner.get("environmentVariables") == PATH, f"the environment of {test}: {runner.get('environmentVariables')}")
+        refuse_unless(runner.get("environmentVariables") == PATH, f"the environment of {test} is another one: {[item['key'] for item in runner.get('environmentVariables', [])]}")
     return record
 
 
@@ -613,7 +620,7 @@ def judged(raw, code, kept=False):
              if path.endswith(ending) and shared.OUTPUT_DIRECTORY.fullmatch(path[:-len(ending)])]
     refuse_unless(len(found) == 1, "missing or repeated output directory")
     bound = roles(code)
-    check_whole(graph, found[0])
+    check_whole(graph, found[0], kept)
     check_logic(graph, found[0])
     record = [check_role(graph, found[0], role) for role in bound]
     check_other_steps(graph, found[0], bound, kept)
@@ -625,7 +632,8 @@ def check(raw, code, kept=False):
     return judged(raw, code, kept)[1]
 
 
-# Every field that the pinned Bazel gives the parts of a graph. One with another name is refused, by its name alone.
+# Every field that the pinned Bazel gives the parts of a graph that are read here. One with another name is refused, by its name
+# alone. What stands inside a field that is not read, such as the configurations, is neither looked at nor kept.
 FIELDS = {
     "the graph": "artifacts actions targets depSetOfFiles configuration aspectDescriptors ruleClasses pathFragments",
     "targets": "id label ruleClassId", "pathFragments": "id label parentId", "artifacts": "id pathFragmentId isTreeArtifact",
@@ -639,42 +647,67 @@ KEPT_NAMES = {"pathFragments": re.compile(r"(?!\.{1,2}$)[\w@+.=~'-]{1,200}"), "a
 
 
 def reduced(raw, code, kept=False):
-    """The graph as it may be published, as text, with what was bound in it. It has the artifacts, paths and targets, and for each
-    action what it is, reads and makes. A command is there only where `check` compared the whole of it, and an environment only
-    where it is the pinned rules'. All else can hold a private value, so it is left out. A graph that this returned gives
-    exactly itself again, so whatever was added to one shows."""
+    """The graph as it may be published, as text, with what was bound in it. It has the steps that `check` compared whole, each with
+    its command, its environment and what it reads, and for each file that they read the step that makes it, with its kind, target
+    and outputs alone. There is no other step, target, path or artifact. All else can hold a private value, so it is left out. A
+    graph that this returned gives exactly itself again: what nothing refers to is dropped here, so in a kept graph it shows."""
     def known(item, what):
         odd = sorted(set(item) - set(FIELDS[what].split()))
         refuse_unless(not odd, f"{what}: the graph has a field that is not known here: {odd}")
         return item
 
     def number(item):
-        refuse_unless(type(item) is int, "the graph has an id that is no number")
+        refuse_unless(type(item) is int and 0 < item < 2 ** 31, "the graph has an id that is no number")
         return item
 
     def name(item, what):
         refuse_unless(type(item) is str and KEPT_NAMES[what].fullmatch(item), f"{what}: the graph has a name that is not kept")
         return item
 
-    graph, record = judged(known(raw, "the graph"), code, kept)
-    found = {
-        "targets": [{"id": number(known(row, "targets")["id"]), "label": name(row["label"], "targets")} for row in raw["targets"]],
-        "pathFragments": [{"id": number(known(row, "pathFragments")["id"]), "label": name(row["label"], "pathFragments")}
-                          | ({"parentId": number(row["parentId"])} if "parentId" in row else {}) for row in raw["pathFragments"]],
-        "artifacts": [{key: number(known(row, "artifacts")[key]) for key in ("id", "pathFragmentId")} for row in raw["artifacts"]],
-        "depSetOfFiles": [{"id": number(known(row, "depSetOfFiles")["id"])} | {key: [number(item) for item in row[key]]
-                          for key in ("directArtifactIds", "transitiveDepSetIds") if key in row} for row in raw["depSetOfFiles"]],
-        "actions": []}
+    for part in ("targets", "pathFragments", "artifacts", "depSetOfFiles", "actions"):
+        for row in raw[part]:
+            known(row, part)
     for action in raw["actions"]:
-        row = {"targetId": number(known(action, "actions")["targetId"]), "mnemonic": name(action["mnemonic"], "actions")}
-        row |= {key: [number(item) for item in action[key]] for key in ("inputDepSetIds", "outputIds") if key in action}
+        for item in action.get("environmentVariables", []):
+            known(item, "variable")
+    graph, record = judged(known(raw, "the graph"), code, kept)
+    whole = graph.compared | graph.bound
+    read = {item for action in raw["actions"] if id(action) in whole for item in graph.inputs(action)}
+    found, sets, artifacts = {"actions": []}, set(), set(read)
+    for action in raw["actions"]:
+        if id(action) not in whole and not read & {int(item) for item in action["outputIds"]}:
+            continue
+        row = {"targetId": number(action["targetId"]), "mnemonic": name(action["mnemonic"], "actions"), "outputIds": [number(item) for item in action["outputIds"]]}
+        artifacts.update(row["outputIds"])
+        if id(action) in whole:
+            row["inputDepSetIds"] = [number(item) for item in action.get("inputDepSetIds", [])]
+            sets.update(row["inputDepSetIds"])
         if id(action) in graph.compared:
             row["arguments"] = graph.arguments(action)
-        rows = [{"key": known(item, "variable")["key"], "value": item.get("value")} for item in action.get("environmentVariables", [])]
+        rows = [{"key": item["key"], "value": item.get("value")} for item in action.get("environmentVariables", [])]
         if rows and (id(action) in graph.compared or action["mnemonic"].startswith("Rattle")):
             refuse_unless(rows == PATH or [(item["key"], item["value"]) for item in rows] == ENVIRONMENT, "an environment is not the pinned rules'")
             row["environmentVariables"] = rows
         found["actions"].append(row)
+    places = {row["id"]: row for row in raw["depSetOfFiles"]}
+    pending = sorted(sets)
+    while pending:
+        more = {number(item) for item in places[pending.pop()].get("transitiveDepSetIds", [])} - sets
+        sets |= more
+        pending += more
+    found["depSetOfFiles"] = [{"id": number(row["id"])} | {key: [number(item) for item in row[key]] for key in ("directArtifactIds", "transitiveDepSetIds") if key in row}
+                              for row in raw["depSetOfFiles"] if row["id"] in sets]
+    found["artifacts"] = [{key: number(row[key]) for key in ("id", "pathFragmentId")} for row in raw["artifacts"] if row["id"] in artifacts]
+    places, parts = {row["id"]: row for row in raw["pathFragments"]}, set()
+    for row in found["artifacts"]:
+        part = row["pathFragmentId"]
+        while part and part not in parts:
+            parts.add(part)
+            part = places[part].get("parentId", 0)
+    found["pathFragments"] = [{"id": number(row["id"]), "label": name(row["label"], "pathFragments")} | ({"parentId": number(row["parentId"])} if "parentId" in row else {})
+                              for row in raw["pathFragments"] if row["id"] in parts]
+    owners = {row["targetId"] for row in found["actions"]}
+    found["targets"] = [{"id": number(row["id"]), "label": name(row["label"], "targets")} for row in raw["targets"] if row["id"] in owners]
     return json.dumps(found, separators=(",", ":"), sort_keys=True), record
 
 

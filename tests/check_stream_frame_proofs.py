@@ -8,10 +8,12 @@ verdicts: the action graph of that very snapshot passes `check_stream_graph.py`,
 and each published program on disk has the bytes of the verdict that the graph
 copies it from. `--published RECORD` does the same for the checkout itself.
 With `--keep DIRECTORY` each of them leaves there its verdicts, its programs and
-its action graph, reduced to what `check_stream_graph.py` compares: no command
-and no environment that was not compared whole. `--replay DIRECTORY` runs that
-checker again on those graphs and compares the files again, on any machine with
-this checkout. It runs no test and repeats no other check of the job.
+its action graph, reduced to the steps that `check_stream_graph.py` compares
+whole and the makers of what they read. `--replay DIRECTORY` runs that checker
+again on those graphs and compares the files again, on any machine with this
+checkout. It runs no test and repeats no other check of the job. What it can't see
+are files and records that were all replaced alike: the log of the job has the
+SHA-256 of each program, and GitHub that of the whole artifact.
 """
 import argparse
 import collections
@@ -501,9 +503,9 @@ def replay(kept):
     equivalent helper those with it. The same sources must have given the same programs each time, and the equivalent helper
     another one. The digest of the graph that Bazel printed is taken as recorded: that graph is not kept."""
     names = {name.replace(" ", "-"): name for part in KEPT_RUNS.values() for name in part}
-    found = {path.name for path in kept.iterdir() if not path.is_symlink()}
-    if len(found) != len(list(kept.iterdir())):
-        raise AssertionError("a kept run is a link")
+    found = {path.name for path in kept.iterdir()}
+    if any(path.is_symlink() for path in kept.rglob("*")):
+        raise AssertionError("a link stands among the kept runs")
     if found not in [{name.replace(" ", "-") for name in part} for part in KEPT_RUNS.values()]:
         raise AssertionError(f"these are not the kept runs of one job: {sorted(found)}")
     programs = {}
@@ -523,7 +525,7 @@ def replay(kept):
             raise AssertionError(f"{name} keeps other files than its graph names: {sorted(held ^ files)}")
         # An artifact that was downloaded has lost the right to run a file. The run itself has checked that.
         rows = [compared(row, where, runnable=False) for row in rows]
-        text = (where / "record.json").read_text(encoding="utf-8")
+        text = (where / "record.json").read_bytes().decode("utf-8")
         printed = json.loads(text).get("printed_graph_sha256")
         if type(printed) is not str or not re.fullmatch("[0-9a-f]{64}", printed):
             raise AssertionError(f"{name} does not say which graph Bazel printed")

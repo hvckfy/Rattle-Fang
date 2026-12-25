@@ -99,8 +99,8 @@ jobs:
           # relative path and artifact id; the makers of the compiler and the
           # logic; the digest of the graph; this head, its base and the pins.
           # The other one has the 21 steps and the published programs. Of the
-          # graph itself a later step keeps what the checker compares, and no
-          # other command or environment.
+          # graph itself a later step keeps the steps that the checker compares
+          # whole and the makers of what they read, and nothing of the others.
           test -s "$RUNNER_TEMP/stream-frame-proof-chains.json"
           test -s "$RUNNER_TEMP/stream-frame-inputs.json"
       - name: Build both verdicts of that graph and run their tests
