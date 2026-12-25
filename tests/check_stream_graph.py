@@ -20,7 +20,11 @@ steps from a table (`roles`) and requires exactly those:
   has the one maker that is listed for it, by target and kind;
 - in the environment, the one variable that the pinned rules set;
 - the logic by a pinned count and digest of its names and of its paths, and
-  the checked logic made from the same sources.
+  the steps that hash and check it, whose commands follow from those lists.
+
+In the whole graph no path has two makers or two artifacts, no action reads
+what it makes, and every step of the compiler makes its file together with all
+that belong beside it, in the environment of the pinned rules.
 
 `--if-io-tests` is a word of three of these steps, with three values that are
 also bound as inputs. The pinned test rule builds a second program for tests
@@ -64,8 +68,7 @@ RATTLE = f"external/{shared.COMPILER_REPOSITORY}"
 COMPILER = f"{RATTLE}/rattle"
 # The compiler's library, in the order in which every command names it, and who makes each kind of its files.
 LIBRARY = ("core", "os", "access", "global", "alloc", "heap", "std")
-KINDS = {".rti": "RattleInterface", ".rtc": "RattleInterface", ".rtb": "RattleBodies", ".rtg": "RattleBodies", ".contracts": "RattleContracts", ".below": "RattleContracts",
-         ".layouts": "RattleContracts", ".records": "RattleContracts", ".theorem": "RattleTheorem",
+KINDS = {".rti": "RattleInterface", ".rtb": "RattleBodies", ".contracts": "RattleContracts", ".theorem": "RattleTheorem",
          ".linked-theorem": "RattleTheorem", ".typing": "RattleTyping", ".verdict": "RattleVerdict"}
 # The logic of the pinned compiler, for a verdict and for every other step: how many `--logic` values a command has and
 # how many sources a step reads for them, each with the SHA-256 of the list (`shared.digest`: the values in the order of
@@ -78,10 +81,17 @@ LOGIC = {
             (1749, "210fa884a2055fc595ffac68fec96707b03be051e8c97710814bd733ea170b30")),
 }
 
+# How the pinned rules hash the logic: four steps, each the one before with so many more of the folders behind it.
+HASHES = (("compiler_logic", 16), ("stated_logic", 21), ("logic", 4), ("linux_logic", 1))
+# What the shell of the two steps that check the logic runs before the compiler takes its place.
+CHECKED = {"checked_logic": "", "checked_linux_logic": "cp -RL {0}/checked_logic/. {0}/checked_linux_logic\nchmod -R u+w {0}/checked_linux_logic\n"}
+
 # The one variable that the pinned rules set for a step. It tunes how the compiler takes memory.
 ENVIRONMENT = {"GLIBC_TUNABLES": re.compile(r"glibc\.malloc\.\w+=\d+(?::glibc\.malloc\.\w+=\d+)*")}
 # The second file that the step for an interface or for bodies makes, and the flag that names it.
 SECOND = {"interface": (".rtc", "--codegen-output"), "bodies": (".rtg", "--export-output")}
+# All files that one step makes, by the ending of the first.
+FAMILIES = {".rti": ("", ".rtc"), ".rtb": ("", ".rtg"), ".contracts": ("", ".layouts", ".below", ".records", ".cache")}
 
 # One step whose whole command and inputs are bound: its output, its target, the word after the compiler, its crate and
 # the source file it starts from; whether it is the crate with its tests; the interfaces it takes, in order; the crate
@@ -178,6 +188,13 @@ class Graph(shared.Graph):
         self.places = collections.defaultdict(list)
         for identifier, path in self.paths.items():
             self.places[path].append(identifier)
+        self.read = {}
+
+    def inputs(self, action):
+        """The same as there, once for each action."""
+        if id(action) not in self.read:
+            self.read[id(action)] = super().inputs(action)
+        return self.read[id(action)]
 
     def only_artifact(self, path, what):
         found = self.places.get(path, [])
@@ -191,13 +208,16 @@ def is_fang(graph, action):
 
 def maker_of(output):
     """The target and the kind of action that may make a file, by its path below the output directory."""
+    hashes = re.fullmatch(rf"{re.escape(RATTLE)}/bazel/(\w+)\.hashes", output)
+    if hashes:
+        return f"@@{shared.COMPILER_REPOSITORY}//bazel:{hashes[1]}", "Action"
     if output == COMPILER:
         return f"@@{shared.COMPILER_REPOSITORY}//:bootstrapped", "Genrule"
     for linux in shared.LOGIC.values():
         for path, target, mnemonic in linux.values():
             if output == f"{RATTLE}/{path}":
                 return f"@@{shared.COMPILER_REPOSITORY}{target}", mnemonic or "Action"
-    ending = "." + output.rsplit(".", 1)[-1]
+    ending = "." + family(output)[0].rsplit(".", 1)[-1]
     library = re.fullmatch(rf"{re.escape(RATTLE)}/library/(\w+)/(\w+)\..*", output)
     if library:
         refuse_unless(library[1] == library[2] and library[1] in LIBRARY, f"no such library: {output}")
@@ -205,6 +225,117 @@ def maker_of(output):
     package, _, name = output.rpartition("/")
     name = re.fullmatch(r"(\w+(?:\.tests)?)\.[\w-]+(?:\.\w+)?", name)[1]
     return f"//{package}:{name}", KINDS[ending]
+
+
+def family(output):
+    """Every file that the maker of this one makes, in one action: the file itself and those beside it."""
+    first = re.fullmatch(r"(.+?)(\.rti|\.rtc|\.rtb|\.rtg|\.contracts|\.linked-theorem|\.theorem|\.typing|\.verdict)(?:\.\w+)?", output)
+    if not first:
+        return [output]  # The compiler, the checked logic and the hashes come alone.
+    stem, ending = first.groups()
+    ending = {".rtc": ".rti", ".rtg": ".rtb"}.get(ending, ending)
+    if ending in (".rti", ".rtb"):
+        return [stem + ending, stem + FAMILIES[ending][1]]
+    return [stem + ending + beside for beside in FAMILIES.get(ending, ("", ".cache"))]
+
+
+def makes_all(graph, directory, action, output):
+    """The action makes this file with everything beside it, and nothing else."""
+    same([graph.paths[int(item)] for item in action["outputIds"]], [f"{directory}/{name}" for name in family(output)],
+         f"the files that make {output}")
+
+
+def environment(action, output):
+    """The step has the one variable of the pinned rules, once."""
+    rows = [(item["key"], item["value"]) for item in action.get("environmentVariables", [])]
+    refuse_unless([key for key, _ in rows] == list(ENVIRONMENT) and all(ENVIRONMENT[key].fullmatch(value) for key, value in rows),
+                  f"the environment of {output}: {rows}")
+
+
+def threads_of(arguments, output):
+    """The number of threads, which is the machine's."""
+    threads = values_of(arguments, "--threads")
+    refuse_unless(len(threads) == 1 and re.fullmatch(r"[1-9]\d{0,2}", threads[0]), f"the threads of {output}: {threads}")
+    return threads[0]
+
+
+def check_whole(graph, directory):
+    """What holds for every action of the graph, also for one whose files nobody reads.
+
+    A path has one maker and one artifact, and no action reads what it makes. The Rust toolchain that Bazel sets up for
+    its own rules repeats some of its links, each time the very same action; nothing of Fang's or the compiler's may. Every
+    step of the compiler makes its file with all that belong beside it, and has the pinned rules' environment."""
+    for identifier, makers in graph.producers.items():
+        path, owner = graph.paths[identifier], graph.owner(makers[0])
+        repeated = owner.startswith("@@") and not owner.startswith(f"@@{shared.COMPILER_REPOSITORY}//") and all(
+            maker == makers[0] for maker in makers)
+        refuse_unless(len(makers) == 1 or repeated, f"missing or competing producer of {path}")
+        refuse_unless(len(graph.places[path]) == 1, f"an action makes {path}, and another artifact has this path")
+    for action in graph.actions:
+        refuse_unless(not {int(item) for item in action["outputIds"]} & graph.inputs(action),
+                      f"{graph.owner(action)} {action['mnemonic']} reads what it makes")
+        keys = [item["key"] for item in action.get("environmentVariables", [])]
+        refuse_unless(len(set(keys)) == len(keys), f"the environment of {graph.owner(action)} {action['mnemonic']} has a variable twice")
+        if not action["mnemonic"].startswith("Rattle") or not action["outputIds"]:
+            continue
+        output = graph.paths[int(action["outputIds"][0])].removeprefix(directory + "/")
+        makes_all(graph, directory, action, output)
+        if action["mnemonic"] == "RattlePublish":
+            refuse_unless(not keys, f"the environment of {output}: {keys}")
+        else:
+            environment(action, output)
+
+
+def check_logic(graph, directory):
+    """The compiler, the hashes of the logic and the checked logic are made by exactly the pinned rules' commands. The
+    folders and the files in them are the pinned ones, so the four scripts follow from them word for word."""
+    base = f"{directory}/{RATTLE}/bazel"
+
+    def maker(name, output):
+        """The one action that makes this, and it is the pinned rules'."""
+        action = graph.only_producer(graph.only_artifact(output, name), name)
+        refuse_unless((graph.owner(action), action["mnemonic"]) == maker_of(output.removeprefix(directory + "/")),
+                      f"unexpected producer of {name}: {graph.owner(action)} {action['mnemonic']}")
+        return action
+
+    def step(name, output, command, reads):
+        """This command, the inputs that belong to it, and the one output."""
+        action = maker(name, output)
+        makes_all(graph, directory, action, output.removeprefix(directory + "/"))
+        refuse_unless(graph.arguments(action) == command, f"the command that makes {name} is not the pinned rules'")
+        same([graph.paths[item] for item in graph.inputs(action)], reads, f"what makes {name} reads")
+        return action
+
+    action = maker("checked_linux_logic", f"{base}/checked_linux_logic")
+    logic = pinned(values_of(graph.arguments(action), "--logic"), LOGIC[True][0], "the logic that checked_linux_logic names")
+    folders = [value.partition("=") for value in logic]
+    paths = pinned(sorted(graph.paths[item] for item in graph.inputs(action) if graph.paths[item].endswith(".antt")), LOGIC[True][1],
+                   "the logic sources of checked_linux_logic")
+    files = {folder: [path for path in paths if path.startswith(folder + "/")] for _, _, folder in folders}
+
+    action = step("the compiler", f"{directory}/{COMPILER}", ["/bin/bash", "-c", "source external/bazel_tools/tools/genrule/genrule-setup.sh; "
+                                                     f"cp {RATTLE}/build/rattle {directory}/{COMPILER}"],
+         ["external/bazel_tools/tools/genrule/genrule-setup.sh", f"{RATTLE}/build/rattle"])
+    refuse_unless(action.get("environmentVariables") == [{"key": "PATH", "value": "/bin:/usr/bin:/usr/local/bin"}],
+                  f"the environment of the compiler: {action.get('environmentVariables')}")
+    done, before = 0, None
+    for name, count in HASHES:
+        output, tool = f"{base}/{name}.hashes", f"{RATTLE}/bazel/hash_library.sh"
+        lines = ["set -e", f"exec > {output}", *([f"cat {before}"] if before else [])]
+        lines += [f"bash {tool} {library} '{folder}' " + " ".join(path[len(folder) + 1:] for path in files[folder])
+                  for library, _, folder in folders[done:done + count]]
+        action = step(f"{name}.hashes", output, ["/bin/bash", "-c", "\n".join(lines)],
+                      [tool, *([before] if before else []), *(path for _, _, folder in folders[done:done + count] for path in files[folder])])
+        refuse_unless(not action.get("environmentVariables"), f"the environment of {name}.hashes")
+        done, before = done + count, output
+    for (name, first), hashes, count in zip(CHECKED.items(), ("logic", "linux_logic"), (len(folders) - 1, len(folders))):
+        threads = threads_of(graph.arguments(maker(name, f"{base}/{name}")), name)
+        command = ["/bin/bash", "-c", f"set -e\n{first.format(base)}exec {directory}/{COMPILER} \"$@\"", "", "logic", "--crate-name", name,
+                   "--output", f"{base}/{name}", "--threads", threads, "--logic-hashes", f"{base}/{hashes}.hashes",
+                   *(word for value in logic[:count] for word in ("--logic", value))]
+        step(name, f"{base}/{name}", command,
+                      [f"{directory}/{COMPILER}", f"{base}/{hashes}.hashes", *([f"{base}/checked_logic"] if first else []),
+                       *(path for _, _, folder in folders[:count] for path in files[folder])])
 
 
 def expected(role, directory, logic, threads):
@@ -270,23 +401,14 @@ def check_role(graph, directory, role):
     action = graph.only_producer(own, role.output)
     refuse_unless((graph.owner(action), action["mnemonic"]) == maker_of(role.output) and graph.owner(action) == role.owner,
                   f"unexpected producer of {role.output}: {graph.owner(action)} {action['mnemonic']}")
-    stem, compiled = role.output.rsplit(".", 1)[0], role.command in SECOND
-    beside = [role.output + ending for ending in ((".layouts", ".below", ".records", ".cache") if role.command == "contracts" else (".cache",))]
-    same([graph.paths[int(output)] for output in action["outputIds"]],
-         [f"{directory}/{output}" for output in (role.output, *([stem + SECOND[role.command][0]] if compiled else beside))],
-         f"the files that make {role.output}")
-    variables = {item["key"]: item["value"] for item in action.get("environmentVariables", [])}
-    refuse_unless(set(variables) == set(ENVIRONMENT) and all(ENVIRONMENT[key].fullmatch(value) for key, value in variables.items()),
-                  f"the environment of {role.output}: {variables}")
+    compiled = role.command in SECOND
 
     # The command, word for word. Only the number of threads is the machine's.
     arguments, verdict = graph.arguments(action), role.command == "verdict"
     logic = values_of(arguments, "--logic")
     if not compiled:
         pinned(logic, LOGIC[verdict][0], f"the logic that {role.output} names")
-    threads = values_of(arguments, "--threads")
-    refuse_unless(len(threads) == 1 and re.fullmatch(r"[1-9]\d{0,2}", threads[0]), f"the threads of {role.output}: {threads}")
-    words, sources, products = expected(role, directory, logic, threads[0])
+    words, sources, products = expected(role, directory, logic, threads_of(arguments, role.output))
     words = [f"{directory}/{COMPILER}", *words]
     same(arguments, words, f"the command of {role.output}")
     refuse_unless(arguments == words, f"the command of {role.output} has its words in another order")
@@ -407,6 +529,8 @@ def check(raw, code):
              if path.endswith(ending) and shared.OUTPUT_DIRECTORY.fullmatch(path[:-len(ending)])]
     refuse_unless(len(found) == 1, "missing or repeated output directory")
     bound = roles(code)
+    check_whole(graph, found[0])
+    check_logic(graph, found[0])
     record = [check_role(graph, found[0], role) for role in bound]
     check_other_steps(graph, found[0], bound)
     return {"steps": record}

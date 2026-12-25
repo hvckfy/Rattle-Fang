@@ -203,19 +203,23 @@ RUNTIME = (
         "frame::event_size(data, self.limit)", "frame::event_size(data, self.limit - 1)"),
 )
 
+# How Bazel counts what it ran.
+RAN = r"(?:action cache hit|disk cache hit|remote cache hit|internal|local|worker|(?:processwrapper|linux|darwin)-sandbox)"
+PROCESSES = rf"INFO: \d+ process(?:es)?(?:: \d+ {RAN}(?:, \d+ {RAN})*)?\."
+
 # The runner prints one line for each test, and at the end how many passed and failed.
 REPORT = re.compile(r"^=+ Test output for //:protocol_test:\n(.*?)^=+\n", re.MULTILINE | re.DOTALL)
-RESULT = re.compile(r"^(ok|FAILED)\s+(fang::\S+?)(?:: (.*))?$")
+RESULT = re.compile(r"(?:ok {6}(fang::\S+)|FAILED  (fang::\S+): panicked)")
 SUMMARY = re.compile(r"(\d+) passed, (\d+) failed")
 # Before a test that fails, the runner prints what its process wrote: a panic with its message, and how it ended.
 PANIC = re.compile(r"panicked at src/\S+\.rt:\d+:\d+:")
 ENDED = "timeout: the monitored command dumped core"
 # The message of a panic may say that an assertion failed and show two values. No other line of it may report trouble.
-ASSERTION = re.compile(r"assertion |  left: | right: ")
+ASSERTION = re.compile(r"assertion `left [=!]= right` failed(?:: .*)?|assertion failed: .*|  left: .*| right: .*")
 # What Bazel prints after the report of a run, whole: nothing may stand between these lines or follow them.
 AFTER = {failed: re.compile(
     r"INFO: Found 1 test target\.\.\.\nTarget //:protocol_test up-to-date:\n  bazel-bin/protocol_test\.sh\n"
-    r"INFO: Elapsed time: [\d.]+s, Critical Path: [\d.]+s\nINFO: \d+ process(?:es)?: [\w ,-]+\.\n"
+    r"INFO: Elapsed time: [\d.]+s, Critical Path: [\d.]+s\n" + PROCESSES + r"\n"
     + (r"INFO: Build completed, 1 test FAILED, \d+ total actions?\n//:protocol_test +FAILED in [\d.]+s\n  /\S+/testlogs/protocol_test/test\.log\n\n"
        r"Executed 1 out of 1 test: 1 fails locally\.\n" if failed else
        r"INFO: Build completed successfully, \d+ total actions?\n//:protocol_test +PASSED in [\d.]+s\n\n"
@@ -225,38 +229,55 @@ AFTER = {failed: re.compile(
 FAILED_TARGET = re.compile(r"FAIL: //:protocol_test \(Exit 1\) \(see /\S+/testlogs/protocol_test/test\.log\)")
 BUILD_ERROR = re.compile(r"^(?:error(?:\[\w+\])?: |ERROR: ).*", re.MULTILINE)
 
-ERROR = re.compile(r"^(?:error(?:\[\w+\])?: |ERROR: ).*", re.MULTILINE)
-
-ERROR = re.compile(r"^error: (.*)\n[ ]+--> (\S+?):(\d+):\d+$", re.MULTILINE)
+# A diagnostic of the compiler: its message, the place, the line of the source there, and a mark below it. Notes follow,
+# each indented, up to an empty line.
+PLACE = re.compile(r" +--> (\S+?):(\d+):\d+")
+BAR, EXCERPT, MARK = re.compile(r" +\|"), re.compile(r" *(\d+) \| ?(.*)"), re.compile(r" +\| +\^+")
+NOTE = re.compile(r" {4,}\S.*")
 ACTION = re.compile(
     r"ERROR: \S+/BUILD\.bazel:\d+:\d+: Checking the theorem of (//:fang(?:\.tests)?) failed: \(Exit 1\): rattle failed: "
     r"error executing RattleTheorem command \(from _library rule target \1\) .*")
 OWNERS = ("//:fang", "//:fang.tests")
 END = "ERROR: Build did NOT complete successfully"
 FOOTER = re.compile(r"found (\d+) errors?")
-# What the compiler prints at the start of a line between the failure of its action and its count of errors: the
-# diagnostics, the source lines that they quote and Bazel's hint. Bazel's progress can come in between.
-QUOTED = re.compile(r"error: .*|\d+ \|.*|Use --sandbox_debug .*|\[[\d,]+ / [\d,]+\] .*")
+HINT = "Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging"
+# The compiler itself says when memory is short.
+MEMORY = re.compile(r"antt: memory is short, so some of the \d+ jobs wait at times: \d+ MiB are left to take\. Under `ulimit -v` or "
+                    r"`ulimit -d` each job's stack counts as 1 GiB")
+# A line of Bazel's progress: how many actions and tests, then one action by the message of its kind and how it stands, or
+# how many run.
+TARGETS = r"\d+ targets?(?: and \d+ aspects?)?"
+PROGRESS = re.compile(
+    r"\[[\d,]+ / [\d,]+\] (?:\d+ / \d+ tests?; )?(?:no actions running|checking cached actions|\d+ actions?(?:, \d+)? running|(?:\[\w+\] )?"
+    r"(?:Checking the [\w-]+ of|Running the [\w-]+ step of|Testing|RattlePublish|Action|BazelWorkspaceStatusAction|runfiles for|Checking the antt library|Copying|Creating symlink"
+    r"|Creating (?:source manifest|runfiles tree)(?: for)?|Writing (?:file|script|repo mapping manifest for)|Executing genrule"
+    r"|Symlink\w*|SolibSymlink) \S+(?: \[for tool\])?(?:; Downloading \S+(?:, [\d.]+ [KMG]?i?B(?: / [\d.]+ [KMG]?i?B)?)?)?"
+    r"(?:; \d+s(?: [a-z]+(?:-[a-z]+)*(?:, [a-z]+(?:-[a-z]+)*)*)?)?(?: \.\.\. \(\d+ actions?(?:, \d+)? running\))?)")
 # A word of trouble anywhere in a line that Bazel prints outside the output of an action or a test. Its count of actions
 # that ran without a sandbox, "6 internal", is none.
 BROKEN = re.compile(r"(?i)\b(?:fatal|errors?|fail(?:s|ed|ures?)?|panic(?:s|ked)?|thread '|crash(?:es|ed)?|killed|segmentation|"
                     r"traceback|stack overflow|out of memory|\w+error|signal \d+|sig[a-z]{3,4}|time(?:d )?out|terminated|abort\w*|internal (?:compiler )?error|dumped core)\b"
                     r"|^\s*found \d+ errors?|^\s*internal\b|overflowed its stack")
 # Every kind of line that Bazel prints before a report or a trial and between the outputs of the actions. A line of any
-# other kind refuses the run, and so does one with a word of trouble. The compiler itself says when memory is short.
+# other kind refuses the run, and so does one with a word of trouble.
 ORDINARY = re.compile(
-    r"\s*|Computing main repo mapping: .*|Loading: .*|Analyzing: .*| {4}(?:currently loading|Fetching)\b.*"
+    rf"\s*|{PROGRESS.pattern}|{MEMORY.pattern}|{PROCESSES}|Computing main repo mapping: (?:Fetching .*)?|Loading: (?:\d+ packages? loaded)?"
+    rf"| {{4}}(?:currently loading: |Fetching ).*|Analyzing: (?:target \S+|\d+ targets) \(\d+ packages? loaded(?:, {TARGETS} configured)?\)"
     r"|Starting local Bazel server \([\d.]+\) and connecting to it\.\.\."
-    r"|INFO: (?:|Invocation ID: [\da-f-]+|Analyzed .*|Found \d+ (?:test )?targets?\.\.\.|Elapsed time: .*|\d+ process(?:es)?\b.*"
-    r"|Build completed successfully, \d+ total actions?|From (?:Checking|Running|Testing) .*)"
-    r"|\[[\d,]+ / [\d,]+\] .*|Target \S+ up-to-date:|  bazel-bin/\S+"
-    r"|antt: memory is short, so some of the \d+ jobs wait at times: .*")
+    rf"|INFO: (?:|Invocation ID: [\da-f-]{{36}}|Analyzed (?:target \S+|\d+ targets) \(\d+ packages? loaded, {TARGETS} configured\)\."
+    r"|Found \d+ (?:test )?targets?\.\.\.|Elapsed time: [\d.]+s, Critical Path: [\d.]+s|Build completed successfully, \d+ total actions?"
+    r"|From (?:Checking the [\w-]+ of|Running the [\w-]+ step of|Testing) \S+:)|Target \S+ up-to-date:|  bazel-bin/\S+")
 # Two lines more in the summary of a build that proofs refused.
 FAILED_BUILD = re.compile(r"Target //:fang failed to build|Use --verbose_failures to see the command lines of failed build steps\.")
 # What Bazel prints right before it starts the quick trial, whose own output follows.
 STARTED = "INFO: Running command line: bazel-bin/fang.dev <args omitted>"
-# The same within the output of an action, where a diagnostic starts its line and what belongs to it is indented.
-INNER = re.compile(r"(?i)^\s+(?:error|fatal|thread ')|panicked at|stack overflow|out of memory|compiler error|\bcrashed\b")
+# In a note of a diagnostic the compiler itself uses such words in these two phrases only.
+PHRASES = re.compile(r"\bthe goal fails, where it asks for |\bIt did not look into ")
+# Elsewhere in a note a word of trouble, of more kinds than above, refuses the run, and so does a note that starts as a
+# message of its own. A part of a longer name is not such a word.
+INNER = re.compile(r"(?i)(?<![\w.-])(?:fatal|\w*errors?|fail(?:s|ed|ures?|ing)?|panic\w*|crash\w*|killed|segfault|segmentation|traceback|overflow(?:ed)?"
+                   r"|out of memory|\w*OutOfMemory\w*|signal|sig[a-z]{3,4}|time(?:d )?-?out|terminated|abort\w*|internal|dumped|\w*exception|unexpected"
+                   r"|warning|did not|cannot|could not|unable)(?![\w.-]*\w)|(?:Error|Exception):|^\s*(?:info|debug|thread|rattle|antt|bazel|java)\b[^`]{0,3}[:']")
 # How the checker says that a contract, or a step of a lemma, isn't proved. A lemma that doesn't parse, or that names
 # something unknown, fails with another message, and that would show nothing about the mistake.
 UNPROVED = re.compile(
@@ -275,6 +296,14 @@ def bazel(directory, command, *arguments):
          "--sandbox_default_allow_network=false", "--color=no", "--curses=no", *arguments],
         cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1800,
     )
+
+
+def start(directory):
+    """Let Bazel download and unpack itself on a new machine, which it reports, before any run whose output is judged."""
+    release = subprocess.run(["bazel", "info", "release"], cwd=directory, stdout=subprocess.PIPE, text=True, timeout=600, check=True).stdout
+    pinned = f"release {(directory / '.bazelversion').read_text().strip()}\n"
+    if release != pinned:
+        raise AssertionError(f"Bazel is {release!r} and not the pinned {pinned!r}")
 
 
 def build(directory, negative=False):
@@ -323,7 +352,7 @@ def declared_tests(work):
 
 
 def failing_tests(run, name, inventory):
-    """What failed, each with its reason, in a run that reached its end and ran exactly the tests of the inventory.
+    """The tests that failed, each by a panic, in a run that reached its end and ran exactly the tests of the inventory.
 
     The output is read whole: the build with Bazel's ordinary lines only, one report
     of the runner, and Bazel's summary of this one target. In the report each
@@ -338,23 +367,23 @@ def failing_tests(run, name, inventory):
     count, results, panic = SUMMARY.fullmatch(last), [], None
     for line in lines:
         result = RESULT.fullmatch(line)
-        if result and (result[1] == "ok") == (panic is None):
+        if result and (panic is None if result[1] else panic and panic[-1] == ENDED):
             results.append(result.groups())
             panic = None
         elif panic is None and PANIC.fullmatch(line):
             panic = [line]
         elif panic and panic[-1] != ENDED and not result and not SUMMARY.fullmatch(line) and (
-                line == ENDED or ASSERTION.match(line) or not BROKEN.search(line)):
+                line == ENDED or ASSERTION.fullmatch(line) or not BROKEN.search(line)):
             panic.append(line)
         else:
             raise AssertionError(f"{name}: a line of the report that belongs to no test: {line}")
     if count is None or panic:
         raise AssertionError(f"no single complete test run for {name}: its report does not end with its count: {last}")
-    names = [test for _, test, _ in results]
+    names = [passed or failed for passed, failed in results]
     if len(set(names)) != len(names) or set(names) != inventory:
         raise AssertionError(f"{name} did not run each declared test once: missing {sorted(inventory - set(names))}, "
                              f"unknown {sorted(set(names) - inventory)}, {len(names) - len(set(names))} repeated")
-    failing = {test: reason for status, test, reason in results if status == "FAILED"}
+    failing = {failed for _, failed in results if failed}
     if count.groups() != (str(len(names) - len(failing)), str(len(failing))) or run.returncode != (3 if failing else 0):
         raise AssertionError(f"{name}: exit code {run.returncode} and the count {last!r} do not fit its results")
     before = run.stdout[:reports[0].start()].splitlines()
@@ -370,15 +399,15 @@ def failing_tests(run, name, inventory):
 def require_failed_tests(run, name, expected, inventory):
     """The mistake builds, every test runs, and exactly the expected ones fail, each by a panic."""
     failing = failing_tests(run, name, inventory)
-    if set(failing) != set(expected) or not all(reason.startswith("panicked") for reason in failing.values()):
-        raise AssertionError(f"{name} must fail {sorted(expected)} by a panic, and failed {failing}")
+    if failing != set(expected):
+        raise AssertionError(f"{name} must fail {sorted(expected)}, and failed {sorted(failing)}")
 
 
 def require_passed_tests(run, name, inventory):
     """Every declared test runs and passes."""
     failing = failing_tests(run, name, inventory)
     if failing:
-        raise AssertionError(f"{name} must pass every test, and failed {failing}")
+        raise AssertionError(f"{name} must pass every test, and failed {sorted(failing)}")
 
 
 def replace_one(source, old, new, where):
@@ -423,30 +452,53 @@ def unusual(lines):
     return [line for line in lines if not ORDINARY.fullmatch(line) or BROKEN.search(line)]
 
 
-def diagnostics(lines, whose, wrong):
+def diagnostics(lines, whose, wrong, read):
     """The refusals that a theorem action or the quick trial prints: [(message, path, line)] and how many lines they
-    take. No two are alike, each has a place in a source, and the compiler's count of them ends them."""
-    for number, line in enumerate(lines):
+    take. No two are alike, each shows the line of the source at its place, and the compiler's count of them ends them."""
+    def place_of(shown):
+        """The place of a diagnostic, if these four lines are what the compiler prints there."""
+        found = [pattern.fullmatch(line) for pattern, line in zip((PLACE, BAR, EXCERPT, MARK), shown)]
+        if len(found) != 4 or not all(found):
+            return None
+        path, line = found[0][1], int(found[0][2])
+        try:
+            source = read(path).splitlines()[line - 1]
+        except (IndexError, KeyError, OSError):
+            return None
+        return (path, line) if found[2].groups() == (str(line), source) else None
+
+    errors, number = [], 0
+    while number < len(lines):
+        line = lines[number]
         counted = FOOTER.fullmatch(line)
         if counted:
-            output = "\n".join(lines[:number])
-            errors = [(message, path, int(at)) for message, path, at in ERROR.findall(output)]
-            if (not errors or len(errors) != int(counted[1]) or len(set(errors)) != len(errors)
-                    or len(errors) != len(re.findall(r"^error: ", output, re.MULTILINE))):
+            if not errors or len(errors) != int(counted[1]) or len(set(errors)) != len(errors):
                 raise wrong(f"{whose} reports {line}, with {len(errors)} at a place in a source")
             return errors, number + 1
-        if line[:1].strip() and not QUOTED.fullmatch(line) or INNER.search(line):
+        number += 1
+        if line.startswith("error: "):
+            place = place_of(lines[number:number + 4])
+            if not place:
+                raise wrong(f"{whose} reports an error without its place in a source: {line}")
+            errors.append((line.removeprefix("error: "), *place))
+            number += 4
+            while number < len(lines) and NOTE.fullmatch(lines[number]) and not INNER.search(PHRASES.sub("", lines[number])):
+                number += 1
+            if number < len(lines) and lines[number].strip():
+                raise wrong(f"unexpected output of {whose}: {lines[number]}")
+        elif line.strip() and line != HINT and not MEMORY.fullmatch(line) and (not PROGRESS.fullmatch(line) or BROKEN.search(line)):
             raise wrong(f"unexpected output of {whose}: {line}")
     raise wrong("the output has no end")
 
 
-def refusals(run, name):
+def refusals(run, name, read):
     """The diagnostics of each theorem action in a build that proofs refused: {owner: [(message, path, line)]}.
 
     The output is read whole. Each of the two actions fails once, with exit
     code 1. Its diagnostics follow, no two alike, and then its count of them,
     which must be right. The build fails once, at the end. Any other error, a
     crash, or a diagnostic outside an action's own output refuses the run.
+    `read` gives the text of a source as the build had it.
     """
     def wrong(what):
         return AssertionError(f"no targeted proof rejection for {name}: {what}")
@@ -458,7 +510,7 @@ def refusals(run, name):
         line, number = lines[number], number + 1
         failed = ACTION.fullmatch(line)
         if failed and failed[1] not in found:
-            found[failed[1]], taken = diagnostics(lines[number:], failed[1], wrong)
+            found[failed[1]], taken = diagnostics(lines[number:], failed[1], wrong, read)
             number += taken
         elif line == END:
             if sorted(found) != sorted(OWNERS) or any(rest.strip() for rest in lines[number:]):
@@ -469,10 +521,10 @@ def refusals(run, name):
     raise wrong("the output has no end")
 
 
-def require_contract(run, name, function, text):
+def require_contract(run, name, function, read):
     """Both theorem actions reject the changed function at its contract, and nothing else in either."""
-    expected = [(f"`{goal(function)}` has goals that its tactic doesn't prove", FRAME, declared_at(function, text))]
-    for owner, errors in refusals(run, name).items():
+    expected = [(f"`{goal(function)}` has goals that its tactic doesn't prove", FRAME, declared_at(function, read(FRAME)))]
+    for owner, errors in refusals(run, name, read).items():
         if errors != expected:
             raise AssertionError(f"{name}: {owner} must reject {expected}, and rejects {errors}")
 
@@ -498,12 +550,12 @@ def contract_of(function, answers):
 
     def accepted(found, path, line):
         if path == ANSWERS:
-            return (enclosing(answers, line) or "").startswith(name + "-")
+            return bool(UNPROVED.fullmatch(found)) and (enclosing(answers, line) or "").startswith(name + "-")
         return found == message and path == FRAME
     return accepted
 
 
-def require_refused(run, contracts, name):
+def require_refused(run, contracts, name, read):
     """Each of these contracts refused the code in the quick trial, and nothing else did. The trial ends with exit code 1
     and its count of errors, and Bazel starts it once, after nothing but its ordinary lines."""
     def wrong(what):
@@ -516,7 +568,7 @@ def require_refused(run, contracts, name):
     trouble = unusual(lines[:start - 1])
     if trouble:
         raise wrong(f"trouble before the trial: {trouble}")
-    errors, taken = diagnostics(lines[start:], "the trial", wrong)
+    errors, taken = diagnostics(lines[start:], "the trial", wrong, read)
     if any(line.strip() for line in lines[start + taken:]):
         raise wrong(f"more follows the trial's count of errors: {lines[start + taken:][:20]}")
     if not (all(any(accepted(*error) for accepted in contracts) for error in errors)
@@ -524,11 +576,11 @@ def require_refused(run, contracts, name):
         raise wrong(f"{errors}")
 
 
-def require_lemmas(run, lemmas, proofs):
+def require_lemmas(run, lemmas, read):
     """In both theorem actions these lemmas of the proof files reject, no other, and each because it isn't proved."""
-    for owner, errors in refusals(run, lemmas[0]).items():
+    for owner, errors in refusals(run, lemmas[0], read).items():
         other = [message for message, path, _ in errors if path not in THEOREMS or not UNPROVED.fullmatch(message)]
-        rejecting = {str(enclosing(proofs[path], line)) for _, path, line in errors if path in THEOREMS}
+        rejecting = {str(enclosing(read(path), line)) for _, path, line in errors if path in THEOREMS}
         if other or rejecting != set(lemmas):
             raise AssertionError(f"{owner} must reject {sorted(lemmas)}, and rejects {sorted(rejecting)}, {other}")
 
@@ -550,7 +602,6 @@ def main(part=None):
             return (work / name).read_bytes().decode("utf-8")
 
         originals = {name: read(name) for name in (FRAME, SPEC, INVARIANTS, WRITER)}
-        proofs = {name: read(name) for name in THEOREMS}
         answers = read(ANSWERS)
         inventory = declared_tests(work)
         unknown = {test for _, test, others, _, _ in RUNTIME for test in (test, *others)} - inventory
@@ -575,7 +626,7 @@ def main(part=None):
                 functions = ", ".join(case[0] for case in cases)
                 run = trial(work)
                 print(run.stdout, flush=True)
-                require_refused(run, [contract_of(function, answers) for function, _, _ in cases], functions)
+                require_refused(run, [contract_of(function, answers) for function, _, _ in cases], functions, read)
                 print(f"quick trial: each contract rejects its own mistake: {functions}", flush=True)
                 restore()
 
@@ -599,8 +650,7 @@ def main(part=None):
             for description, (function, old, new) in NAMED:
                 print(f"full build: {description}", flush=True)
                 change(work, function, old, new)
-                changed = read(FRAME)
-                require_contract(build(work, negative=True), description, function, changed)
+                require_contract(build(work, negative=True), description, function, read)
                 print(f"both production and test theorem reject {function} at its contract: {description}",
                       flush=True)
                 restore()
@@ -612,7 +662,7 @@ def main(part=None):
                 for *where, old, new in specified:
                     name = where[0] if where else SPEC
                     (work / name).write_bytes(replace_one(read(name), old, new, name).encode("utf-8"))
-                require_lemmas(build(work, negative=True), (lemma, *others), proofs)
+                require_lemmas(build(work, negative=True), (lemma, *others), read)
                 print("the contracts accept it; both production and test theorem reject it in exactly "
                       + ", ".join((lemma, *others)), flush=True)
                 restore()
@@ -640,6 +690,7 @@ def main(part=None):
                   "by wire test", flush=True)
 
         try:
+            start(work)
             if part != "writer":
                 check_helpers()
             if part != "helpers":
