@@ -43,6 +43,10 @@ INVARIANTS = "proofs/Invariants.antt"
 THEOREMS = ("proofs/StreamFrame.antt",)
 ANSWERS = "proofs/Lib.antt"
 INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "specs", "tests")
+# This names the commit of the compiler and the options of the checkout's own run.
+WORKFLOW = ".github/workflows/stream-frame.yml"
+# With one of these beside them, Bazel would read the same files in another way. The repository has none at its root.
+UNKNOWN = (".bazelrc", ".bazelignore", "BUILD", "REPO.bazel", "WORKSPACE", "WORKSPACE.bazel", "WORKSPACE.bzlmod")
 # With a cache Bazel leaves a file that only another step reads out of the output folder. These are kept: each verdict of
 # the two tests, and the program that is published from it.
 DOWNLOAD = "--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness|protocol_test_io_harness|tests/exchange_loopback)([.]verdict)?$"
@@ -277,8 +281,8 @@ BUILD_ERROR = re.compile(r"^(?:error(?:\[\w+\])?: |ERROR: ).*", re.MULTILINE)
 # A diagnostic of the compiler: its message, the place, the line of the source there, and a mark below it. Notes follow,
 # each indented, up to an empty line.
 # Lines and columns count from one.
-PLACE = re.compile(r" +--> (\S+?):([1-9][0-9]*):[1-9][0-9]*")
-BAR, EXCERPT, MARK = re.compile(r" +\|"), re.compile(r" *(\d+) \| ?(.*)"), re.compile(r" +\| +\^+")
+PLACE = re.compile(r" +--> (\S+?):([1-9][0-9]*):([1-9][0-9]*)")
+BAR, EXCERPT, MARK = re.compile(r" +\|"), re.compile(r" *(\d+) \| ?(.*)"), re.compile(r" +\|( +)(\^+)")
 NOTE = re.compile(r" {4,}\S.*")
 ACTION = re.compile(
     r"ERROR: \S+/BUILD\.bazel:\d+:\d+: Checking the theorem of (//:fang(?:\.tests)?) failed: \(Exit 1\): rattle failed: "
@@ -449,17 +453,50 @@ def head():
     return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, stdout=subprocess.PIPE, text=True, timeout=60, check=True).stdout.strip()
 
 
+def committed():
+    """What the runs are made from, as the checked-out commit has it: the content of each file by its path."""
+    snapshot = subprocess.check_output(["git", "archive", "HEAD", "--", *INPUTS, WORKFLOW], cwd=ROOT, timeout=60)
+    with tarfile.open(fileobj=io.BytesIO(snapshot), mode="r:") as archive:
+        rows = [row for row in archive.getmembers() if not row.isdir()]
+        if not all(row.isreg() for row in rows):
+            raise AssertionError("the commit has something else than files among the sources of the runs")
+        return {row.name: archive.extractfile(row).read() for row in rows}
+
+
+def digest_of(files):
+    """One digest over the path and content of these files."""
+    return hashlib.sha256("".join(f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in sorted(files)).encode("utf-8")).hexdigest()
+
+
 def sources_digest(root, equivalent=False):
-    """One digest over the path and content of every source, specification and proof of a folder. `equivalent` puts the
-    equivalent helper in the place of the original one."""
-    paths = sorted(path for top, pattern in (("src", "*.rt"), ("specs", "*.antt"), ("proofs", "*.antt")) for path in (root / top).rglob(pattern))
-    found = hashlib.sha256()
+    """One digest over the path and content of every file that a run is made from. The folder must have exactly those of the
+    commit, with the equivalent helper in the place of the original one if that is the run. A snapshot has no workflow; the
+    commit's own counts for it."""
+    files = committed()
+    if equivalent:
+        files[FRAME] = changed(files[FRAME].decode("utf-8"), *EQUIVALENT).encode("utf-8")
+    odd = [name for name in UNKNOWN if os.path.lexists(root / name)]
+    held = [path for name in INPUTS for path in (root / name, *(root / name).rglob("*")) if path.is_symlink() or not path.is_dir()]
+    held += [root / WORKFLOW] if root == ROOT else []
+    # Python leaves these beside a script that another one has read.
+    held = {path.relative_to(root).as_posix(): path for path in held if not (path.parent.name == "__pycache__" and path.suffix == ".pyc")}
+    wanted = {name for name in files if name != WORKFLOW or root == ROOT}
+    odd += sorted(name for name in wanted if name not in held or held[name].is_symlink() or not held[name].is_file() or held[name].read_bytes() != files[name])
+    if odd or set(held) - wanted:
+        raise AssertionError(f"the run is not made from the files of the commit: {odd[:5]}, {len(set(held) - wanted)} more files")
+    return digest_of(files)
+
+
+def toolchain(graph):
+    """How many files of the compiler's repository the compared steps of this kept graph read, and one digest over the path and
+    content of each. None where that repository is not at hand."""
+    if "RATTLE_WORKSPACE" not in os.environ:
+        return None
+    paths, found = guard.toolchain_of(graph), hashlib.sha256()
     for path in paths:
-        content, name = path.read_bytes(), path.relative_to(root).as_posix()
-        if equivalent and name == FRAME:
-            content = changed(content.decode("utf-8"), *EQUIVALENT).encode("utf-8")
-        found.update(f"{hashlib.sha256(content).hexdigest()}  {name}\n".encode("utf-8"))
-    return found.hexdigest()
+        with open(Path(os.environ["RATTLE_WORKSPACE"], path), "rb") as handle:
+            found.update(f"{hashlib.file_digest(handle, 'sha256').hexdigest()}  {path}\n".encode("utf-8"))
+    return {"files": len(paths), "sha256": found.hexdigest()}
 
 
 def tests_of(name):
@@ -476,6 +513,7 @@ def keep_run(kept, name, graph, rows, directory):
     text, bound = guard.reduced(json.loads(graph), guard.sources_of(directory))
     if [{key: value for key, value in row.items() if key not in ("bytes", "sha256")} for row in rows] != programs_of(bound["published"], tests_of(name))[0]:
         raise AssertionError(f"the graph of {name} is not the one that its programs were compared by")
+    sources = sources_digest(directory, equivalent=name == SAME)
     folder = kept / name.replace(" ", "-")
     folder.mkdir(parents=True)
     (folder / "graph.json.xz").write_bytes(lzma.compress(text.encode("utf-8")))
@@ -483,7 +521,7 @@ def keep_run(kept, name, graph, rows, directory):
         for path in (row["verdict"], row["program"]):
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(directory / path, folder / path)
-    record = {"run": folder.name, "head": head(), "sources_sha256": sources_digest(directory), "printed_graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(),
+    record = {"run": folder.name, "head": head(), "sources_sha256": sources, "toolchain": toolchain(text), "printed_graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(),
               "graph_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "programs": rows}
     (folder / "record.json").write_text(written(record), encoding="utf-8")
 
@@ -501,14 +539,20 @@ def replay(kept):
     """Check what the runs of one job have kept, from its files alone: each graph again with the same checker, and both files of
     each program. Each run names itself and the digest of its sources, which must be those of this checkout, or for the
     equivalent helper those with it. The same sources must have given the same programs each time, and the equivalent helper
-    another one. The digest of the graph that Bazel printed is taken as recorded: that graph is not kept."""
+    another one. The digest of the graph that Bazel printed is taken as recorded: that graph is not kept. So is that of the
+    compiler's files, unless its repository is at hand; it is the same for each run.
+
+    This says that each verdict and the program published from it are the same bytes, and that the graph gives that program to
+    the test. The small script that starts it, and the names under which the test finds its files, are not kept or checked."""
     names = {name.replace(" ", "-"): name for part in KEPT_RUNS.values() for name in part}
     found = {path.name for path in kept.iterdir()}
     if any(path.is_symlink() for path in kept.rglob("*")):
         raise AssertionError("a link stands among the kept runs")
     if found not in [{name.replace(" ", "-") for name in part} for part in KEPT_RUNS.values()]:
-        raise AssertionError(f"these are not the kept runs of one job: {sorted(found)}")
-    programs = {}
+        raise AssertionError(f"these are not the kept runs of one job: {sorted(found & set(names))} and {len(found - set(names))} others")
+    # This checkout has the files of its commit, also where the equivalent helper is put in the place of the original one.
+    whole, programs, compilers = committed(), {}, []
+    sources = [sources_digest(ROOT), digest_of(whole | {FRAME: changed(whole[FRAME].decode("utf-8"), *EQUIVALENT).encode("utf-8")})]
     for folder, name in names.items():
         if folder not in found:
             continue
@@ -522,19 +566,25 @@ def replay(kept):
         files |= {parent.as_posix() for file in files for parent in Path(file).parents if parent != Path(".")}
         held = {path.relative_to(where).as_posix() for path in where.rglob("*")}
         if held != files:
-            raise AssertionError(f"{name} keeps other files than its graph names: {sorted(held ^ files)}")
+            raise AssertionError(f"{name} keeps other files than its graph names: {len(files - held)} are missing and {len(held - files)} are more")
         # An artifact that was downloaded has lost the right to run a file. The run itself has checked that.
         rows = [compared(row, where, runnable=False) for row in rows]
         text = (where / "record.json").read_bytes().decode("utf-8")
-        printed = json.loads(text).get("printed_graph_sha256")
+        printed, compiler = (json.loads(text).get(key) for key in ("printed_graph_sha256", "toolchain"))
         if type(printed) is not str or not re.fullmatch("[0-9a-f]{64}", printed):
             raise AssertionError(f"{name} does not say which graph Bazel printed")
-        record = {"run": folder, "head": head(), "sources_sha256": sources_digest(ROOT, equivalent=name == SAME), "printed_graph_sha256": printed,
+        compilers.append(toolchain(graph) or compiler)
+        if type(compiler) is not dict or set(compiler) != {"files", "sha256"} or type(compiler["files"]) is not int or not re.fullmatch("[0-9a-f]{64}", str(compiler["sha256"])):
+            raise AssertionError(f"{name} does not say which files of the compiler's repository it read")
+        record = {"run": folder, "head": head(), "sources_sha256": sources[name == SAME], "toolchain": compilers[-1], "printed_graph_sha256": printed,
                   "graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(), "programs": rows}
         if text != written(record):
             raise AssertionError(f"the record of {name} does not follow from the files that it keeps, at this commit")
         programs[name] = {row["program"]: row["sha256"] for row in rows if row["test"] == "//:protocol_test"}
         print(f"{name}: its graph is accepted again, and {', '.join(row['program'].rpartition('/')[2] + ' ' + row['sha256'] for row in rows)}", flush=True)
+    if any(compiler != compilers[0] for compiler in compilers):
+        raise AssertionError("the runs of one job read other files of the compiler's repository")
+    print("the compiler's files " + ("are those of the repository at hand" if "RATTLE_WORKSPACE" in os.environ else "are taken as recorded") + f": {compilers[0]['files']} with SHA-256 {compilers[0]['sha256']}", flush=True)
     other = programs.pop(SAME, None)
     first, *others = programs.values()
     if any(found != first for found in others):
@@ -712,10 +762,14 @@ def diagnostics(lines, whose, wrong, read):
         found = [pattern.fullmatch(line) for pattern, line in zip((PLACE, BAR, EXCERPT, MARK), shown)]
         if len(found) != 4 or not all(found):
             return None
-        path, line = found[0][1], int(found[0][2])
+        path, line, column = found[0][1], int(found[0][2]), int(found[0][3])
         try:
             source = read(path).splitlines()[line - 1]
         except (IndexError, KeyError, OSError):
+            return None
+        # A contract is refused where its function is declared: at the first character of the line, with one mark right below.
+        first = len(source) - len(source.lstrip()) + 1
+        if path == FRAME and (column, found[3][1], found[3][2]) != (first, " " * first, "^"):
             return None
         return (path, line) if found[2].groups() == (str(line), source) else None
 

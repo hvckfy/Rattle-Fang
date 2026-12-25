@@ -48,9 +48,13 @@ one field, opens one latch where it makes itself, and calls the four other
 checked methods. A new use fails until it is listed here. This is a check of
 text and not a proof. The compiler keeps the type and its flag private to the
 module `stream`, so no other module can reach them.
+
+A refusal is printed in a public log. It repeats only names that these rules or
+the sources of the checkout have. Whatever else a graph holds is counted.
 """
 import argparse
 import collections
+import functools
 import importlib.util
 import json
 from pathlib import Path
@@ -71,6 +75,8 @@ CALLERS = ("src/stream.rt", "src/stream/frame.rt", "src/stream/frame_tests.rt", 
 
 # Where the compiler's repository is, among the sources and among what the build makes.
 RATTLE = f"external/{shared.COMPILER_REPOSITORY}"
+# The one folder that the pinned Bazel builds into on the machines that these runs have.
+DIRECTORY = "bazel-out/k8-fastbuild/bin"
 COMPILER = f"{RATTLE}/rattle"
 # The compiler's library, in the order in which every command names it, and who makes each kind of its files.
 LIBRARY = ("core", "os", "access", "global", "alloc", "heap", "std")
@@ -180,14 +186,38 @@ WRITER, HELPERS, HELPER_TESTS = "src/stream.rt", "src/stream/frame.rt", "src/str
 METHODS = ("open", "is_shut", "close", "took", "ending")
 
 
+class Refused(AssertionError):
+    """A refusal in the words of this file. None of it comes from what was refused, apart from names that the rules have too."""
+
+
 def refuse_unless(holds, what):
     if not holds:
-        raise AssertionError(what)
+        raise Refused(what)
+
+
+def in_own_words(work):
+    """Whatever stops this work ends in a `Refused`. The shared checker puts a value of the graph behind a colon, and an error of
+    Python's own can hold one anywhere, so of the first only what is before it is said, and of the second only its kind."""
+    @functools.wraps(work)
+    def guarded(*given, **more):
+        try:
+            return work(*given, **more)
+        except Refused:
+            raise
+        except AssertionError as error:
+            said = str(error).partition(":")[0]
+        except Exception as error:
+            said = f"the graph is not built as the pinned Bazel builds one: {type(error).__name__}"
+        raise Refused(said)
+    return guarded
 
 
 def difference(found, wanted):
+    """What is missing, and what is there too often, by name. What the rules do not have at all is only counted."""
     found, wanted = collections.Counter(found), collections.Counter(wanted)
-    return f"unexpected {sorted((found - wanted).elements())}, missing {sorted((wanted - found).elements())}"
+    more = found - wanted
+    return (f"unexpected {sorted(item for item in more.elements() if item in wanted)} and {sum(times for item, times in more.items() if item not in wanted)} "
+            f"that the rules do not have, missing {sorted((wanted - found).elements())}")
 
 
 def same(found, wanted, what):
@@ -213,6 +243,14 @@ class Graph(shared.Graph):
         # By the identity of their rows: the actions whose whole command was compared, and those of which everything that they
         # read was, a step without a command among them.
         self.compared, self.bound = set(), set()
+        self.names = frozenset()
+
+    def told(self, name):
+        """A name out of the graph as a refusal may repeat it."""
+        return name if type(name) is str and name in self.names else "(a name that the rules do not have)"
+
+    def step(self, action):
+        return f"{self.told(self.owner(action))} {self.told(action['mnemonic'])}"
 
     def inputs(self, action):
         """The same as there, once for each action."""
@@ -221,8 +259,14 @@ class Graph(shared.Graph):
         return self.read[id(action)]
 
     def only_artifact(self, path, what):
+        """The path is one of the rules', or was compared with theirs."""
         found = self.places.get(path, [])
         refuse_unless(len(found) == 1, f"missing or repeated artifact of {what}: {path}")
+        return found[0]
+
+    def only_producer(self, identifier, what):
+        found = self.producers.get(identifier, [])
+        refuse_unless(len(found) == 1, f"missing or competing producer of {what}: {self.told(self.paths[identifier])}")
         return found[0]
 
 
@@ -263,16 +307,42 @@ def family(output):
     return [stem + ending + beside for beside in FAMILIES.get(ending, ("", ".cache"))]
 
 
+def vocabulary(code):
+    """Every path, target and kind of action that the rules name, for these sources of the crate."""
+    names = {*KINDS.values(), "Action", "Genrule", "RattlePublish", "TestRunner", "RunfilesTree", "FileWrite", "RepoMappingManifest", "SymlinkTree",
+             "SourceSymlinkManifest", *TESTS, *SETUP, "external/bazel_tools/tools/genrule/genrule-setup.sh", f"{RATTLE}/build/rattle", f"{RATTLE}/bazel/hash_library.sh"}
+    made = {COMPILER, *(f"{RATTLE}/bazel/{name}.hashes" for name, _ in HASHES), *(f"{RATTLE}/bazel/{name}" for name in CHECKED)}
+    for role in roles(code):
+        _, sources, products = expected(role, DIRECTORY, [])
+        names.update(sources)
+        made.update(products, family(role.output))
+    for output in sorted(made):
+        names.update(maker_of(output))
+        made.update(family(output))
+    for test, (programs, products, sources) in TESTS.items():
+        script = script_of(test)
+        names.update(sources)
+        made.update(programs, products, (script, f"{script}.repo_mapping", f"{script}.runfiles", f"{script}.runfiles/MANIFEST", f"{script}.runfiles_manifest"))
+    return frozenset(names | {f"{DIRECTORY}/{output}" for output in made})
+
+
+def script_of(test):
+    return test[2:].replace(":", "/").lstrip("/") + ".sh"
+
+
 def makes_all(graph, directory, action, output):
     """The action makes this file with everything beside it, and nothing else."""
-    same([graph.paths[int(item)] for item in action["outputIds"]], [f"{directory}/{name}" for name in family(output)],
-         f"the files that make {output}")
+    found, wanted = [graph.paths[int(item)] for item in action["outputIds"]], [f"{directory}/{name}" for name in family(output)]
+    if f"{directory}/{output}" in graph.names:
+        same(found, wanted, f"the files that make {output}")
+    # The library has steps that no bound step reads, such as its verdicts. These rules have no name for their files.
+    refuse_unless(sorted(found) == sorted(wanted), "the files that make a file that the rules do not name")
 
 
-def environment(action, output):
+def environment(graph, action):
     """The step has the one variable of the pinned rules, once."""
     rows = [(item["key"], item["value"]) for item in action.get("environmentVariables", [])]
-    refuse_unless(rows == ENVIRONMENT, f"the environment of {output} is another one: {[name for name, _ in rows]}")
+    refuse_unless(rows == ENVIRONMENT, f"the environment of {graph.step(action)} is another one")
 
 
 def check_whole(graph, directory, kept=False):
@@ -286,9 +356,9 @@ def check_whole(graph, directory, kept=False):
         path = graph.paths[identifier]
         if len(makers) != 1:
             refuse_unless(len(makers) == 2 and makers[0] is not makers[1] and makers[0] == makers[1]
-                          and makers[0]["mnemonic"] in ("Symlink", "SolibSymlink"), f"missing or competing producer of {path}")
+                          and makers[0]["mnemonic"] in ("Symlink", "SolibSymlink"), f"missing or competing producer of {graph.told(path)}")
             links.append(f"{makers[0]['mnemonic']} {graph.owner(makers[0])} {path}")
-        refuse_unless(len(graph.places[path]) == 1, f"an action makes {path}, and another artifact has this path")
+        refuse_unless(len(graph.places[path]) == 1, f"an action makes {graph.told(path)}, and another artifact has this path")
     # No bound step reads one of those links, so a kept graph has none of them.
     if kept:
         refuse_unless(not links, f"a kept graph has {len(links)} links that two actions make")
@@ -296,17 +366,17 @@ def check_whole(graph, directory, kept=False):
         pinned(sorted(links), LINKS, "the links that two actions make")
     for action in graph.actions:
         refuse_unless(not {int(item) for item in action["outputIds"]} & graph.inputs(action),
-                      f"{graph.owner(action)} {action['mnemonic']} reads what it makes")
+                      f"{graph.step(action)} reads what it makes")
         keys = [item["key"] for item in action.get("environmentVariables", [])]
-        refuse_unless(len(set(keys)) == len(keys), f"the environment of {graph.owner(action)} {action['mnemonic']} has a variable twice")
+        refuse_unless(len(set(keys)) == len(keys), f"the environment of {graph.step(action)} has a variable twice")
         if not action["mnemonic"].startswith("Rattle") or not action["outputIds"]:
             continue
         output = graph.paths[int(action["outputIds"][0])].removeprefix(directory + "/")
         makes_all(graph, directory, action, output)
         if action["mnemonic"] == "RattlePublish":
-            refuse_unless(not keys, f"the environment of {output}: {keys}")
+            refuse_unless(not keys, f"the environment of a step that publishes a program has {len(keys)} variables")
         else:
-            environment(action, output)
+            environment(graph, action)
 
 
 def check_logic(graph, directory):
@@ -319,7 +389,7 @@ def check_logic(graph, directory):
         """The one action that makes this, and it is the pinned rules'."""
         action = graph.only_producer(graph.only_artifact(output, name), name)
         refuse_unless((graph.owner(action), action["mnemonic"]) == maker_of(output.removeprefix(directory + "/")),
-                      f"unexpected producer of {name}: {graph.owner(action)} {action['mnemonic']}")
+                      f"unexpected producer of {name}: {graph.step(action)}")
         return action
 
     def step(name, output, command, reads):
@@ -350,7 +420,7 @@ def check_logic(graph, directory):
                                                      f"cp {RATTLE}/build/rattle {directory}/{COMPILER}"],
          ["external/bazel_tools/tools/genrule/genrule-setup.sh", f"{RATTLE}/build/rattle"])
     refuse_unless(action.get("environmentVariables") == PATH,
-                  f"the environment of the compiler is another one: {[item['key'] for item in action.get('environmentVariables', [])]}")
+                  "the environment of the compiler is another one")
     done, before = 0, None
     for name, count in HASHES:
         output, tool = f"{base}/{name}.hashes", f"{RATTLE}/bazel/hash_library.sh"
@@ -432,7 +502,7 @@ def check_role(graph, directory, role):
     own = graph.only_artifact(f"{directory}/{role.output}", role.output)
     action = graph.only_producer(own, role.output)
     refuse_unless((graph.owner(action), action["mnemonic"]) == maker_of(role.output) and graph.owner(action) == role.owner,
-                  f"unexpected producer of {role.output}: {graph.owner(action)} {action['mnemonic']}")
+                  f"unexpected producer of {role.output}: {graph.step(action)}")
     compiled = role.command in SECOND
 
     # The command, word for word.
@@ -460,7 +530,7 @@ def check_role(graph, directory, role):
         identifier = graph.only_artifact(f"{directory}/{output}", output)
         maker = graph.only_producer(identifier, output)
         refuse_unless(identifier in inputs and (graph.owner(maker), maker["mnemonic"]) == maker_of(output),
-                      f"unexpected producer of {output}, which {role.output} reads: {graph.owner(maker)} {maker['mnemonic']}")
+                      f"unexpected producer of {output}, which {role.output} reads: {graph.step(maker)}")
     own_sources = [identifier for identifier, path in read.items() if not path.startswith(directory + "/")]
     odd = [read[identifier] for identifier in own_sources
            if graph.producers.get(identifier) or graph.only_artifact(read[identifier], "a source") != identifier]
@@ -490,7 +560,7 @@ def check_other_steps(graph, directory, bound, kept=False):
         if (is_fang(graph, action) and (action["mnemonic"] in KINDS.values() or "arguments" in action)
                 and graph.paths[int(action["outputIds"][0])] not in own and not (kept and "arguments" not in action)):
             weak = weakening(graph.arguments(action), shared.FORBIDDEN + NARROWING)
-            refuse_unless(not weak, f"{graph.owner(action)} {action['mnemonic']} is made with {sorted(weak)}")
+            refuse_unless(not weak, f"{graph.step(action)} is made with {sorted(weak)}")
 
 
 def check_publications(graph, directory):
@@ -518,12 +588,12 @@ def check_publications(graph, directory):
     same([graph.owner(action) for action in graph.actions if action["mnemonic"] == "TestRunner"], TESTS, "the tests of the graph")
     record = []
     for test, (names, products, sources) in TESTS.items():
-        script = test[2:].replace(":", "/").lstrip("/") + ".sh"
+        script = script_of(test)
         for program in names:
             path, verdict = f"{directory}/{program}", f"{directory}/{program}.verdict"
             published, proved = graph.only_artifact(path, program), graph.only_artifact(verdict, f"the verdict of {program}")
             step, owner = graph.only_producer(published, program), maker_of(f"{program}.verdict")[0]
-            refuse_unless(graph.owner(step) == owner, f"unexpected producer of {program}: {graph.owner(step)}")
+            refuse_unless(graph.owner(step) == owner, f"unexpected producer of {program}: {graph.told(graph.owner(step))}")
             refuse_unless(graph.arguments(step) == [*COPY, verdict, path], f"the command that publishes {program} is not the pinned rules'")
             graph.compared.add(id(step))
             reads(step, [verdict], f"the step that publishes {program}")
@@ -536,7 +606,7 @@ def check_publications(graph, directory):
         for path, (kind, wanted) in written.items():
             step = graph.only_producer(graph.only_artifact(path, f"a file of {test}"), path)
             refuse_unless((graph.owner(step), step["mnemonic"]) == (test, kind) and not step.get("arguments") and not step.get("environmentVariables"),
-                          f"unexpected producer of {path}: {graph.owner(step)} {step['mnemonic']}")
+                          f"unexpected producer of {path}: {graph.step(step)}")
             reads(step, wanted, f"the step that writes {path}")
             same([graph.paths[int(item)] for item in step["outputIds"]], [path], f"the files of the step that writes {path}")
             graph.bound.add(id(step))
@@ -545,11 +615,11 @@ def check_publications(graph, directory):
         graph.bound.add(id(tree))
         same([graph.paths[int(item)] for item in tree["outputIds"]], [f"{directory}/{script}.runfiles"], f"the folder of {test}'s files")
         reads(runner, [f"{directory}/{script}.runfiles", *SETUP], f"the step of {test}")
-        refuse_unless(graph.arguments(runner) == [SETUP[1], script if "/" in script else f"./{script}"], f"the command of {test}: {graph.arguments(runner)}")
+        refuse_unless(graph.arguments(runner) == [SETUP[1], script if "/" in script else f"./{script}"], f"the command of {test} is another one")
         logs = f"{directory.removesuffix('/bin')}/testlogs/{script.removesuffix('.sh')}"
         same([graph.paths[int(item)] for item in runner["outputIds"]], [f"{logs}/test.{ending}" for ending in ("log", "xml", "cache_status", "outputs")], f"the files of the step of {test}")
         graph.compared.add(id(runner))
-        refuse_unless(runner.get("environmentVariables") == PATH, f"the environment of {test} is another one: {[item['key'] for item in runner.get('environmentVariables', [])]}")
+        refuse_unless(runner.get("environmentVariables") == PATH, f"the environment of {test} is another one")
     return record
 
 
@@ -618,25 +688,26 @@ def sources_of(root):
 def judged(raw, code, kept=False):
     """Check the graph. Return it with what was bound."""
     graph = Graph(raw)
+    graph.names = vocabulary(code)
     ending = "/fang.typing"
-    found = [path[:-len(ending)] for path in graph.paths.values()
-             if path.endswith(ending) and shared.OUTPUT_DIRECTORY.fullmatch(path[:-len(ending)])]
-    refuse_unless(len(found) == 1, "missing or repeated output directory")
+    found = [path for path in graph.paths.values() if path.endswith(ending) and shared.OUTPUT_DIRECTORY.fullmatch(path[:-len(ending)])]
+    refuse_unless(found == [DIRECTORY + ending], "missing, repeated or other output directory")
     bound = roles(code)
-    check_whole(graph, found[0], kept)
-    check_logic(graph, found[0])
-    record = [check_role(graph, found[0], role) for role in bound]
-    check_other_steps(graph, found[0], bound, kept)
-    return graph, {"steps": record, "published": check_publications(graph, found[0])}
+    check_whole(graph, DIRECTORY, kept)
+    check_logic(graph, DIRECTORY)
+    record = [check_role(graph, DIRECTORY, role) for role in bound]
+    check_other_steps(graph, DIRECTORY, bound, kept)
+    return graph, {"steps": record, "published": check_publications(graph, DIRECTORY)}
 
 
+@in_own_words
 def check(raw, code, kept=False):
     """Check the graph and return what was bound."""
     return judged(raw, code, kept)[1]
 
 
-# Every field that the pinned Bazel gives the parts of a graph that are read here. One with another name is refused, by its name
-# alone. What stands inside a field that is not read, such as the configurations, is neither looked at nor kept.
+# Every field that the pinned Bazel gives the parts of a graph that are read here. One with another name is refused, and
+# only counted. What stands inside a field that is not read, such as the configurations, is neither looked at nor kept.
 FIELDS = {
     "the graph": "artifacts actions targets depSetOfFiles configuration aspectDescriptors ruleClasses pathFragments",
     "targets": "id label ruleClassId", "pathFragments": "id label parentId", "artifacts": "id pathFragmentId isTreeArtifact",
@@ -649,14 +720,15 @@ KEPT_NAMES = {"pathFragments": re.compile(r"(?!\.{1,2}$)[\w@+.=~'-]{1,200}"), "a
               "targets": re.compile(r"(?=.{1,300}$)(?:@{1,2}[\w.+~-]*)?//[\w@+.=~/-]*:[\w@+.=~/-]+")}
 
 
+@in_own_words
 def reduced(raw, code, kept=False):
     """The graph as it may be published, as text, with what was bound in it. It has the steps that `check` compared whole, each with
     its command, its environment and what it reads, and for each file that they read the step that makes it, with its kind, target
     and outputs alone. There is no other step, target, path or artifact. All else can hold a private value, so it is left out. A
     graph that this returned gives exactly itself again: what nothing refers to is dropped here, so in a kept graph it shows."""
     def known(item, what):
-        odd = sorted(set(item) - set(FIELDS[what].split()))
-        refuse_unless(not odd, f"{what}: the graph has a field that is not known here: {odd}")
+        odd = set(item) - set(FIELDS[what].split())
+        refuse_unless(not odd, f"{what}: the graph has fields that are not known here: {len(odd)}")
         return item
 
     def number(item):
@@ -713,6 +785,12 @@ def reduced(raw, code, kept=False):
     owners = {row["targetId"] for row in found["actions"]}
     found["targets"] = [{"id": number(row["id"]), "label": name(row["label"], "targets")} for row in raw["targets"] if row["id"] in owners]
     return json.dumps(found, separators=(",", ":"), sort_keys=True), record
+
+
+def toolchain_of(text):
+    """The files of the compiler's repository that the steps of a kept graph read, by their path in that repository."""
+    graph = Graph(json.loads(text))
+    return sorted(path.removeprefix(RATTLE + "/") for path in graph.paths.values() if path.startswith(RATTLE + "/"))
 
 
 if __name__ == "__main__":

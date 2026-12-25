@@ -15,8 +15,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
+import traceback
 import types
 import unittest
 import unittest.mock
@@ -108,6 +110,28 @@ class Refusals(unittest.TestCase):
     def test_the_contract_of_the_changed_function_in_both_actions(self):
         self.contract(refused())
         self.contract(refused(end=gate.END))
+
+    def test_a_declaration_is_shown_at_its_first_character_with_one_mark(self):
+        """The compiler shows the function whose contract it refuses. A step of a lemma has its own place and as many marks as it is long."""
+        def shown(column, mark, text="fn plain(text: &[u8]) -> usize", path=gate.FRAME, message=CONTRACT):
+            return f"error: {message}\n  --> {path}:{LINE if path == gate.FRAME else 2}:{column}\n   |\n{LINE if path == gate.FRAME else 2} | {text}\n   |{mark}\n     goal returns\n\n"
+
+        for indent, declared in (("", "fn plain(text: &[u8]) -> usize"), ("    ", "pub(super) fn plain(self) -> bool")):
+            line, first = indent + declared, len(indent) + 1
+            source = {gate.FRAME: "\n" * (LINE - 1) + line + "\n"}.__getitem__
+
+            def judge(column, mark):
+                one = shown(column, mark, line)
+                gate.require_contract(run(refused(one, one)), "control", "plain", source)
+
+            judge(first, " " * first + "^")
+            for column, mark in ((first + 1, " " * first + "^"), (first + 1, " " * (first + 1) + "^"), (first + 3, " " * (first + 3) + "^"), (len(line), " " * len(line) + "^"), (99, " " * 99 + "^"),
+                                 (first, " " * (first + 1) + "^"), (first, " " * (first - 1) + "^"), (first, " " * first + "^^"), (first, " " * first + "^" * len(declared)), (first, " " * first + "^ ^"),
+                                 (first, " " * first + "^ "), (first, "\t^"), (first, " " * first), *(((first - 1, " " * (first - 1) + "^"),) if indent else ())):
+                with self.subTest(indent=len(indent), column=column, mark=mark), self.assertRaisesRegex(AssertionError, "without its place"):
+                    judge(column, mark)
+        for column, mark in ((9, " " * 9 + "^^^^"), (1, " ^^^^^"), (1, " ^")):
+            self.lemmas(shown(column, mark, "first = refl", gate.THEOREMS[0], self.LEMMA))
 
     def test_an_altered_refusal(self):
         one = diagnostic()
@@ -572,6 +596,22 @@ class Published(unittest.TestCase):
         (self.root / "bazel-bin").symlink_to(self.root)
         self.refused("another folder")
 
+    @staticmethod
+    def worktree():
+        """The files of this folder, taken for those of its commit, so that these controls also run before a commit."""
+        paths = [path for name in (*gate.INPUTS, gate.WORKFLOW) for path in (guard.ROOT / name, *(guard.ROOT / name).rglob("*")) if path.is_file() and path.suffix != ".pyc"]
+        return {path.relative_to(guard.ROOT).as_posix(): path.read_bytes() for path in paths}
+
+    @staticmethod
+    def snapshot(folder):
+        """The files of a run's own folder."""
+        for name in gate.INPUTS:
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            if (guard.ROOT / name).is_dir():
+                shutil.copytree(guard.ROOT / name, folder / name, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                shutil.copyfile(guard.ROOT / name, folder / name)
+
     def kept(self, part="helpers"):
         """What the runs of one job leave, with a stand-in for the graph and for the check of it."""
         folder, runs, made = self.root / "kept", self.root / "runs", self.root / f"made-{part}"
@@ -583,8 +623,7 @@ class Published(unittest.TestCase):
         for name in gate.KEPT_RUNS[part]:
             rows = self.rows if name == gate.CHECKOUT else self.rows[:2]
             shutil.rmtree(runs, ignore_errors=True)
-            for top in ("src", "specs", "proofs"):
-                shutil.copytree(guard.ROOT / top, runs / top)
+            self.snapshot(runs)
             if name == gate.SAME:
                 (runs / gate.FRAME).write_text(same, encoding="utf-8")
             for row in rows:
@@ -597,21 +636,29 @@ class Published(unittest.TestCase):
         shutil.copytree(folder, made)
         return folder
 
-    @staticmethod
-    def stand_in():
-        """Take a list of published programs for a graph. The controls with a real graph try the real one."""
-        return unittest.mock.patch.object(gate.guard, "reduced", lambda graph, code, kept=False: (json.dumps(graph, separators=(",", ":"), sort_keys=True), graph))
+    COMPILER = {"files": 3, "sha256": "c" * 64}
 
-    def replay(self, folder):
+    @contextlib.contextmanager
+    def stand_in(self, compiler=COMPILER):
+        """Take a list of published programs for a graph, and this folder for its commit. The controls with a real graph try the real one."""
+        with unittest.mock.patch.object(gate.guard, "reduced", lambda graph, code, kept=False: (json.dumps(graph, separators=(",", ":"), sort_keys=True), graph)), \
+                unittest.mock.patch.multiple(gate, committed=self.worktree, toolchain=lambda graph: compiler):
+            yield
+
+    def replay(self, folder, compiler=COMPILER):
         found = io.StringIO()
-        with contextlib.redirect_stdout(found), self.stand_in():
+        with contextlib.redirect_stdout(found), self.stand_in(compiler):
             gate.replay(folder)
         return found.getvalue()
 
     def test_what_a_run_leaves_is_accepted_again(self):
         for part, names in gate.KEPT_RUNS.items():
             folder = self.kept(part)
-            self.assertEqual([line.partition(": its graph is accepted again")[0] for line in self.replay(folder).splitlines()], list(names))
+            self.assertEqual([line.partition(": its graph is accepted again")[0] for line in self.replay(folder).splitlines() if "its graph" in line], list(names))
+            # Where the compiler's repository isn't at hand, the digest of its files is taken as recorded.
+            self.replay(folder, None)
+            with self.assertRaisesRegex(AssertionError, "does not follow from the files"):
+                self.replay(folder, {"files": 3, "sha256": "d" * 64})
             # A second run of the same name may not take the place of the first.
             with self.assertRaises(FileExistsError), self.stand_in():
                 gate.keep_run(folder, names[-1], json.dumps({"published": self.rows}), self.rows[:2], self.root / "runs")
@@ -709,6 +756,9 @@ class Published(unittest.TestCase):
                 (record(lambda found: found.update(sources_sha256="0" * 64)), "does not follow from the files"),
                 (record(lambda found: found.update(printed_graph_sha256="x")), "which graph Bazel printed"), (record(lambda found: found.pop("printed_graph_sha256")), "which graph Bazel printed"),
                 (record(lambda found: found.update(printed_graph_sha256="0" * 64 + "/x")), "which graph Bazel printed"),
+                *((record(edit), "which files of the compiler's repository") for edit in (
+                    lambda found: found.pop("toolchain"), lambda found: found.update(toolchain=None), lambda found: found["toolchain"].update(more=1), lambda found: found["toolchain"].update(files="3"),
+                    lambda found: found["toolchain"].update(files=True), lambda found: found["toolchain"].update(sha256="s3cr3t"), lambda found: found["toolchain"].update(sha256=3))),
                 # Nothing may stand beside what is checked: behind an archive, in an empty folder, or in another spelling.
                 (behind("graph.json.xz", b"x"), "something behind"), (behind("graph.json.xz", lzma.compress(b"x")), "something behind"), (behind("record.json", b" "), "does not follow from the files"),
                 (lambda folder: (folder / name / "record.json").write_text((folder / name / "record.json").read_text().replace('"head"', '"head": "x",\n "head"', 1)), "does not follow from the files"),
@@ -720,13 +770,26 @@ class Published(unittest.TestCase):
                 (graph(lambda found: found["published"].pop(0), True), "exactly the programs")):
             folder = self.kept()
             change(folder)
-            with self.subTest(reason=reason), self.assertRaisesRegex(AssertionError, reason):
+            with self.subTest(reason=reason), self.assertRaisesRegex(AssertionError, reason) as caught:
                 self.replay(folder)
+            self.assertNotRegex(str(caught.exception), "s3cr3t|empty$")
+        # Without the repository only the other runs show that one of them had another compiler.
+        folder = self.kept()
+        record(lambda found: found["toolchain"].update(files=4))(folder)
+        with self.assertRaisesRegex(AssertionError, "read other files of the compiler's repository"):
+            self.replay(folder, None)
+        for path in ("s3cr3t", "s3cr3t/more"):
+            folder = self.kept()
+            (folder / Path(path).parts[0] if "/" not in path else folder / name / path).mkdir(parents=True)
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, "1 others|2 are more") as caught:
+                self.replay(folder)
+            self.assertNotIn("s3cr3t", str(caught.exception))
 
     def test_a_replay_checks_the_graph_itself(self):
         """The stand-in of the other tests has no part in this: what is kept there is no graph that the guard accepts."""
-        with self.assertRaises((AssertionError, KeyError)):
-            gate.replay(self.kept())
+        folder = self.kept()
+        with unittest.mock.patch.object(gate, "committed", self.worktree), self.assertRaisesRegex(AssertionError, "not built as the pinned Bazel builds one: KeyError"):
+            gate.replay(folder)
 
     def test_only_the_graph_of_a_run_is_kept_for_it(self):
         with self.stand_in():
@@ -734,14 +797,20 @@ class Published(unittest.TestCase):
                 rows = [rows[0] | change, *rows[1:]]
                 with self.subTest(change=change), self.assertRaisesRegex(AssertionError, "is not the one that its programs were compared by"):
                     gate.keep_run(self.root / "kept", "original writer", json.dumps({"published": self.rows}), rows, guard.ROOT)
+            # Nor is anything kept of a run that was made from other files.
+            self.snapshot(self.root / "runs")
+            (self.root / "runs/tests/exchange.rt").write_text("fn main() {}\n")
+            with self.assertRaisesRegex(AssertionError, "not made from the files of the commit"):
+                gate.keep_run(self.root / "kept", "original writer", json.dumps({"published": self.rows}), self.rows[:2], self.root / "runs")
         # A graph that the checker does not take is not kept either.
-        with self.assertRaises((AssertionError, KeyError)):
+        with self.assertRaisesRegex(AssertionError, "not built as the pinned Bazel builds one"):
             gate.keep_run(self.root / "kept", "original writer", '{"not": "the graph"}', self.rows[:2], guard.ROOT)
         self.assertFalse((self.root / "kept").exists())
 
     def test_what_the_tests_ran_is_kept_with_its_own_graph(self):
         """The step after each accepted run: the graph that Bazel then prints is judged, and stays when there is a place for it."""
         printed = json.dumps({"published": self.rows})
+        self.snapshot(self.root)
         with contextlib.redirect_stdout(io.StringIO()), self.stand_in(), unittest.mock.patch.object(gate.guard, "check", lambda graph, code: graph), \
                 unittest.mock.patch.object(gate, "bazel", lambda *_, **__: types.SimpleNamespace(returncode=0, stdout=printed)), unittest.mock.patch.object(gate.guard, "sources_of", lambda root: []):
             gate.require_proved_programs(self.root, "original writer")
@@ -753,22 +822,109 @@ class Published(unittest.TestCase):
         self.assertEqual((self.root / "kept/original-writer" / self.rows[0]["verdict"]).read_bytes(), self.bytes)
 
     def test_the_sources_of_a_run(self):
-        folder = self.root / "sources"
-        for top in ("src", "specs", "proofs"):
-            shutil.copytree(guard.ROOT / top, folder / top)
-        whole = gate.sources_digest(guard.ROOT)
-        self.assertEqual(gate.sources_digest(folder), whole)
-        for path in (gate.FRAME, "src/lib.rt", "specs/Lib.antt", "proofs/Lib.antt"):
-            text = (folder / path).read_bytes()
-            for change in (lambda: (folder / path).write_bytes(text + b" "), lambda: (folder / path).rename((folder / path).with_name("Other" + Path(path).suffix)), (folder / path).unlink):
-                change()
-                self.assertNotEqual(gate.sources_digest(folder), whole)
-                (folder / path).with_name("Other" + Path(path).suffix).unlink(missing_ok=True)
-                (folder / path).write_bytes(text)
-        with contextlib.redirect_stdout(io.StringIO()):
-            gate.change(folder, *gate.EQUIVALENT)
-        self.assertEqual(gate.sources_digest(folder), gate.sources_digest(guard.ROOT, equivalent=True))
-        self.assertNotEqual(gate.sources_digest(folder), whole)
+        """A run and a replay have exactly the files of the commit. Only the equivalent helper may stand in for the original one."""
+        folder, files = self.root / "sources", self.worktree()
+        self.snapshot(folder)
+        with unittest.mock.patch.object(gate, "committed", lambda: dict(files)):
+            whole = gate.sources_digest(guard.ROOT)
+            self.assertEqual((whole, gate.sources_digest(folder)), (gate.digest_of(files),) * 2)
+
+            def refused(reason, **given):
+                with self.assertRaisesRegex(AssertionError, "not made from the files of the commit: " + reason) as caught:
+                    gate.sources_digest(folder, **given)
+                self.assertNotIn("s3cr3t", str(caught.exception))
+
+            for name in (gate.FRAME, "src/lib.rt", "specs/Lib.antt", "proofs/Lib.antt", "tests/exchange.rt", "tests/BUILD.bazel", "tests/check_proof_graph.py", "BUILD.bazel", "MODULE.bazel", ".bazelversion"):
+                path, own = folder / name, re.escape(f"['{name}']")
+                with self.subTest(name=name):
+                    path.write_bytes(files[name] + b" ")
+                    refused(own + ", 0 more")
+                    path.rename(path.with_name("s3cr3t"))
+                    refused(own + (", 0 more" if "/" not in name else ", 1 more"))
+                    path.with_name("s3cr3t").unlink()
+                    refused(own + ", 0 more")
+                    path.symlink_to(guard.ROOT / name)
+                    refused(own + ", 0 more")
+                    path.unlink()
+                    path.write_bytes(files[name])
+                self.assertEqual(gate.sources_digest(folder), whole)
+            for name in gate.UNKNOWN:
+                (folder / name).write_text("")
+                refused(re.escape(f"['{name}'], 0 more"))
+                (folder / name).unlink()
+            for name in ("src/s3cr3t.rt", "tests/s3cr3t.py", "tests/s3cr3t.pyc"):
+                (folder / name).write_text("")
+                refused(r"\[\], 1 more")
+                (folder / name).unlink()
+            (folder / "src/s3cr3t").symlink_to(guard.ROOT / "src")
+            refused(r"\[\], 1 more")
+            (folder / "src/s3cr3t").unlink()
+            (folder / "tests/__pycache__").mkdir()
+            (folder / "tests/__pycache__/x.pyc").write_text("")
+            self.assertEqual(gate.sources_digest(folder), whole)
+            # The equivalent helper is another run, and neither passes for the other.
+            refused(re.escape(f"['{gate.FRAME}']"), equivalent=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                gate.change(folder, *gate.EQUIVALENT)
+            refused(re.escape(f"['{gate.FRAME}']"))
+            self.assertNotEqual(gate.sources_digest(folder, equivalent=True), whole)
+            (folder / gate.FRAME).write_bytes((folder / gate.FRAME).read_bytes() + b" ")
+            refused(re.escape(f"['{gate.FRAME}']"), equivalent=True)
+        # The checkout has its workflow too, and each file and name counts in the digest.
+        with unittest.mock.patch.object(gate, "committed", lambda: files | {gate.WORKFLOW: b"other"}), self.assertRaisesRegex(AssertionError, re.escape(f"['{gate.WORKFLOW}']")):
+            gate.sources_digest(guard.ROOT)
+        for name in files:
+            self.assertNotEqual(gate.digest_of(files | {name: files[name] + b" "}), whole)
+            self.assertNotEqual(gate.digest_of({key + " " * (key == name): value for key, value in files.items()}), whole)
+
+    def test_the_files_of_the_commit(self):
+        """They come from the commit, whatever the folder has by now."""
+        folder = self.root / "repository"
+        self.snapshot(folder)
+        (folder / gate.WORKFLOW).parent.mkdir(parents=True)
+        shutil.copyfile(guard.ROOT / gate.WORKFLOW, folder / gate.WORKFLOW)
+
+        def git(*words):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *words], cwd=folder, check=True, stdout=subprocess.DEVNULL)
+        git("init", "-q")
+        git("add", "-A")
+        git("commit", "-q", "-m", "x")
+        with unittest.mock.patch.object(gate, "ROOT", folder):
+            self.assertEqual(gate.committed(), self.worktree())
+            gate.sources_digest(folder)
+            for name in ("tests/exchange.rt", gate.WORKFLOW):
+                content = (folder / name).read_bytes()
+                (folder / name).write_bytes(content + b"#")
+                self.assertEqual(gate.committed(), self.worktree())
+                with self.assertRaisesRegex(AssertionError, re.escape(f"['{name}'], 0 more")):
+                    gate.sources_digest(folder)
+                (folder / name).write_bytes(content)
+            (folder / "src/link.rt").symlink_to("lib.rt")
+            git("add", "-A")
+            git("commit", "-q", "-m", "y")
+            with self.assertRaisesRegex(AssertionError, "something else than files"):
+                gate.committed()
+
+    def test_the_files_of_the_compiler(self):
+        folder, made = self.root / "rattle", guard.DIRECTORY.split("/")
+        parts = [*made, *guard.RATTLE.split("/"), "rattle", *guard.RATTLE.split("/"), "build", "rattle", "bazel", "run_tests.sh", "src"]
+        parents = [0, 1, 2, 3, 4, 5, 0, 7, 8, 9, 8, 11, 0]
+        graph = json.dumps({"targets": [], "actions": [], "pathFragments": [{"id": at + 1, "label": part, "parentId": above} for at, (part, above) in enumerate(zip(parts, parents))],
+                            "artifacts": [{"id": at, "pathFragmentId": at} for at in (6, 10, 12, 13)]})
+        for name in ("build/rattle", "bazel/run_tests.sh"):
+            (folder / name).parent.mkdir(parents=True)
+            (folder / name).write_text(name)
+        with unittest.mock.patch.dict(os.environ, {"RATTLE_WORKSPACE": str(folder)}):
+            found = gate.toolchain(graph)
+            lines = "".join(f"{hashlib.sha256(name.encode()).hexdigest()}  {name}\n" for name in ("bazel/run_tests.sh", "build/rattle"))
+            self.assertEqual(found, {"files": 2, "sha256": hashlib.sha256(lines.encode()).hexdigest()})
+            (folder / "build/rattle").write_text("other")
+            self.assertNotEqual(gate.toolchain(graph), found)
+            (folder / "build/rattle").unlink()
+            with self.assertRaises(FileNotFoundError):
+                gate.toolchain(graph)
+            del os.environ["RATTLE_WORKSPACE"]
+            self.assertIsNone(gate.toolchain(graph))
 
     def test_no_run_is_accepted_without_its_graph(self):
         with unittest.mock.patch.object(gate, "bazel", lambda *_, **__: types.SimpleNamespace(returncode=1, stdout=json.dumps({"published": self.rows}), stderr="broken")), self.stand_in(), \
@@ -872,7 +1028,7 @@ class Writer(unittest.TestCase):
                     (root / path).write_text("")
                 self.assertEqual(guard.sources_of(root), self.code)
                 (root / kind / "Extra.antt").write_text("")
-                with self.assertRaisesRegex(AssertionError, "unexpected .*Extra"):
+                with self.assertRaisesRegex(AssertionError, "the .*s: unexpected .* and 1 that the rules do not have"):
                     guard.sources_of(root)
 
 
@@ -1123,8 +1279,9 @@ def graph_controls(text):
             change(edit, [action for action in edit.raw["actions"] if made in map(int, action["outputIds"])])
         return edited
 
-    cases += [("competing producer of bazel-out/evil", twice("@@evil+//:evil", mnemonic, "bazel-out/evil")) for mnemonic in ("Genrule", "FileWrite")]
-    cases += [("competing producer of bazel-out/evil", twice(toolchain, "Genrule", "bazel-out/evil")),
+    unnamed = "competing producer of (a name that the rules do not have)"
+    cases += [(unnamed, twice("@@evil+//:evil", mnemonic, "bazel-out/evil")) for mnemonic in ("Genrule", "FileWrite")]
+    cases += [(unnamed, twice(toolchain, "Genrule", "bazel-out/evil")),
               ("the links that two actions make: 65", twice("@@evil+//:evil", kind, "bazel-out/evil")), ("the links that two actions make: 65", twice(toolchain, kind, "bazel-out/evil")),
               ("competing producer of src/lib.rt", made_source("src/lib.rt", 2)), ("competing producer of " + setup, made_source(setup, 2))]
     for path, _, _ in (links[0], links[-1], next(row for row in links if row[1] != toolchain)):
@@ -1132,7 +1289,7 @@ def graph_controls(text):
                   ("the links that two actions make: 64", link(path, lambda edit, rows: [row.update(targetId=edit.target("@@evil+//:evil")) for row in rows])),
                   ("the links that two actions make: 64", link(path, lambda edit, rows: [
                       row.update(mnemonic="Symlink" if row["mnemonic"] == "SolibSymlink" else "SolibSymlink") for row in rows])),
-                  *((f"competing producer of {path}", link(path, change)) for change in (
+                  *((unnamed, link(path, change)) for change in (
                       lambda edit, rows: edit.raw["actions"].append(dict(rows[0])),
                       lambda edit, rows: (edit.raw["actions"].remove(rows[0]), rows[1].update(outputIds=rows[1]["outputIds"] * 2)), lambda edit, rows: rows[0].update(mnemonic="Genrule"),
                       lambda edit, rows: [row.update(mnemonic="Genrule") for row in rows], lambda edit, rows: rows[0].update(actionKey="0" * 64),
@@ -1274,6 +1431,20 @@ def graph_controls(text):
                       found.index(edit.artifact(name)), edit.new(name)))) for name in guard.SETUP)]
     cases += [("reads a source that an action makes", made_source(name)) for name in guard.SETUP]
 
+    def words_of(raw):
+        """Every text of a graph, and each part of a path or a command that can stand alone in a refusal."""
+        found, pending = set(), [raw]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, str):
+                found.add(item)
+            else:
+                pending += [*item, *item.values()] if isinstance(item, dict) else item if isinstance(item, list) else []
+        return found
+
+    # What a refusal may say although the graph did not have it: names and flags of the rules.
+    ours = words_of(json.loads(text)) | guard.vocabulary(code) | {*guard.NARROWING, *guard.shared.FORBIDDEN}
+
     def outcome(number):
         reason, change = cases[number]
         edit = graphs.Edit(text)
@@ -1284,6 +1455,9 @@ def graph_controls(text):
         try:
             guard.check(edit.raw, code)
         except AssertionError as refusal:
+            told = [word for word in words_of(edit.raw) - ours if len(word) > 3 and re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", str(refusal))]
+            if told or type(refusal) is not guard.Refused:
+                return f"case {number}, for {reason!r}, repeats what it refuses: {told}"
             return None if reason in str(refusal) else f"case {number}, refused for another reason than {reason!r}: {str(refusal)[:400]}"
         return f"case {number}, an altered graph is accepted: {reason}"
 
@@ -1318,7 +1492,9 @@ def reduced_controls(text, code):
     def refused_anyhow(raw, given):
         try:
             guard.reduced(raw, code, **given)
-        except (AssertionError, KeyError):
+        except guard.Refused as refusal:
+            if "elsewhere" in str(refusal):
+                raise
             return
         raise AssertionError("another name of a file is not refused")
 
@@ -1337,27 +1513,27 @@ def reduced_controls(text, code):
         for change in (lambda raw: raw, *(lambda raw, part=part: raw[part][-1] for part in parts)):
             raw = json.loads(source)
             change(raw)["more"] = "s3cr3t"
-            refused(raw, "a field that is not known here: ['more']", **given)
+            refused(raw, "fields that are not known here: 1", **given)
         for number in (0, -1):
             raw = json.loads(source)
             raw["actions"][number].setdefault("environmentVariables", []).append({"key": "A", "more": "s3cr3t"})
-            refused(raw, "a field that is not known here: ['more']", **given)
+            refused(raw, "fields that are not known here: 1", **given)
             raw = json.loads(source)
             raw["actions"][number].setdefault("paramFiles", []).append({"execPath": "x", "more": "s3cr3t"})
-            refused(raw, "a field that is not known here: ['more']", **given)
+            refused(raw, "fields that are not known here: 1", **given)
     # In what stays of the graph, a name that these rules would not give and an id that is none.
     rows, big = json.loads(kept), int.from_bytes(b"s3cr3t", "big")
     maker = next(number for number, action in enumerate(rows["actions"]) if "arguments" not in action and "environmentVariables" in action)
     for change, reason in ((lambda raw: raw["actions"][maker].update(mnemonic="s3cr3t s"), "unexpected producer"), (lambda raw: raw["targets"][0].update(label="s3cr3t"), None),
-                           (lambda raw: raw["actions"][maker].update(environmentVariables=secret), "is another one: ['TOKEN']"),
+                           (lambda raw: raw["actions"][maker].update(environmentVariables=secret), "is another one"),
                            *((lambda raw, label=label: raw["pathFragments"][-1].update(label=label), None) for label in ("..", ".", "s3cr3t s")),
                            *((lambda raw, key=key: raw[key[0]][-1].update({key[1]: big}), None) for key in (("actions", "targetId"), ("artifacts", "pathFragmentId"), ("pathFragments", "parentId"), ("targets", "id")))):
         raw = json.loads(kept)
         change(raw)
         try:
             found = guard.reduced(raw, code, kept=True)[0]
-        except (AssertionError, KeyError) as refusal:
-            if reason and reason not in str(refusal):
+        except guard.Refused as refusal:
+            if reason and reason not in str(refusal) or "s3cr3t" in str(refusal):
                 raise
         else:
             if reason or found == json.dumps(raw, separators=(",", ":"), sort_keys=True):
@@ -1403,7 +1579,7 @@ def reduced_controls(text, code):
                 else:
                     place = next(row for row in raw["artifacts"] if row["id"] == action["outputIds"][-1])["pathFragmentId"]
                     next(row for row in raw["pathFragments"] if row["id"] == place)["label"] = "elsewhere"
-                refused(raw, "elsewhere" if action["mnemonic"] != "RunfilesTree" else "unexpected", **given) if change == "one more" else refused_anyhow(raw, given)
+                refused(raw, "that the rules do not have", **given) if change == "one more" else refused_anyhow(raw, given)
     # No step that is there can be another one, or have back what was left out.
     for number, action in enumerate(rows["actions"]):
         changes = [lambda raw: raw["actions"][number].update(mnemonic="Other"), lambda raw: raw["actions"][number].update(actionKey="s3cr3t")]
@@ -1418,12 +1594,79 @@ def reduced_controls(text, code):
                 continue
             if found == json.dumps(raw, separators=(",", ":"), sort_keys=True):
                 raise AssertionError(f"a kept step may be another one: {action['mnemonic']}")
+    never_repeated(text, kept, code)
     for change in (lambda raw: raw["artifacts"][0].update(isTreeArtifact=True), lambda raw: raw.update(configuration=[])):
         raw = json.loads(kept)
         change(raw)
         refused(raw, None, kept=True)
     whole = [action for action in rows["actions"] if "arguments" in action]
     print(f"what is kept of the graph has the commands of {len(whole)} of its {len(rows['actions'])} actions, all compared whole, and nothing else can be added to it")
+
+
+# In a variable, because a traceback shows the lines of this file.
+SECRET = "s3cr3t"
+
+
+def never_repeated(text, kept, code):
+    """A secret in the place of any text, name of a field or number of a graph, and behind it, is refused or not seen. No refusal
+    repeats it, whichever check or error of Python's comes first, and none has an error behind it that does."""
+    def places(item, trail=()):
+        """The way to every value of one row, and to every name of a field, which ends in None."""
+        for key, value in item.items() if isinstance(item, dict) else enumerate(item) if isinstance(item, list) else ():
+            yield (*trail, key)
+            if isinstance(item, dict):
+                yield (*trail, key, None)
+            yield from places(value, (*trail, key))
+
+    def put(row, trail, secret):
+        *above, last = trail[:-1] if trail[-1] is None else trail
+        for key in above:
+            row = row[key]
+        if trail[-1] is None:
+            row[secret] = row.pop(last)
+        else:
+            row[last] = row[last] + secret if isinstance(row[last], str) and secret[0] == " " else secret
+
+    # One row of each shape is enough: of the actions one for each kind, with and without a command.
+    graphs_of, tries = [(json.loads(text), {}), (json.loads(kept), {"kept": True})], []
+    for number, (whole, _) in enumerate(graphs_of):
+        rows = {}
+        for part, held in whole.items():
+            for at, row in enumerate(held):
+                rows.setdefault((part, row.get("mnemonic"), tuple(sorted(row))), at)
+        for (part, *_), at in rows.items():
+            shapes = {}
+            for trail in places(whole[part][at]):
+                shapes.setdefault(tuple(key if isinstance(key, str) or key is None else 0 for key in trail), trail)
+            for trail in shapes.values():
+                value = whole[part][at]
+                for key in trail[:-1] if trail[-1] is None else trail:
+                    value = value[key]
+                tries += [(number, part, at, trail, secret) for secret in ((SECRET, " " + SECRET, "@" + SECRET) if isinstance(value, str) and trail[-1] is not None else (SECRET,))]
+
+    def outcome(number):
+        """Whether it was refused, or what is wrong."""
+        source, part, at, trail, secret = tries[number]
+        whole, given = graphs_of[source]
+        old = whole[part][at]
+        whole[part][at] = json.loads(json.dumps(old))
+        put(whole[part][at], trail, secret)
+        try:
+            return f"a secret is kept: {part} {trail}" if SECRET in guard.reduced(whole, code, **given)[0] else False
+        except guard.Refused as refusal:
+            repeats = SECRET in "".join(traceback.format_exception(refusal)) or refusal.__context__ or refusal.__cause__
+            return f"a refusal repeats a secret: {part} {trail}" if repeats else True
+        finally:
+            whole[part][at] = old
+
+    global OUTCOME
+    OUTCOME = outcome
+    with multiprocessing.get_context("fork").Pool() as pool:
+        found = pool.map(ask, range(len(tries)), chunksize=8)
+    wrong = [answer for answer in found if isinstance(answer, str)]
+    if wrong or not all(any(answer is True for answer, one in zip(found, tries) if one[0] == number) for number in (0, 1)):
+        raise AssertionError("\n".join([f"{len(wrong)} of {len(tries)} secrets are repeated or kept", *wrong[:20]]))
+    print(f"a secret in {len(tries)} places of the graph and of what is kept of it: {sum(found)} refusals, and none repeats it")
 
 
 def ask(number):
