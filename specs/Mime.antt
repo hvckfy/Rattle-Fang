@@ -1,0 +1,61 @@
+-- The media type of a name: its last extension, looked up in a fixed table without regard to ASCII letter case.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- The bytes after the last dot, whose number is 46.
+abbrev pub last_extension : List ℕ → Option (List ℕ)
+last_extension [] = None
+last_extension (byte ∷ rest) =
+    elim (last_extension rest) [ Some extension ↦ Some extension | None ↦ cond (eqb byte 46) (Some rest) None ]
+
+abbrev pub has_no_dot : List ℕ → Bool
+has_no_dot [] = true
+has_no_dot (byte ∷ rest) = not (eqb byte 46) && has_no_dot rest
+
+abbrev pub same_but_case : (one other : List ℕ) → Bool
+same_but_case [] [] = true
+same_but_case [] (_ ∷ _) = false
+same_but_case (_ ∷ _) [] = false
+same_but_case (x ∷ one) (y ∷ other) =
+    eqb (to_ascii_lowercase x) (to_ascii_lowercase y) && same_but_case one other
+
+-- Each extension with its media type.
+abbrev pub table : List (List ℕ × List ℕ)
+table = [
+    (bytes "css", bytes "text/css"),
+    (bytes "csv", bytes "text/csv"),
+    (bytes "gif", bytes "image/gif"),
+    (bytes "htm", bytes "text/html"),
+    (bytes "html", bytes "text/html"),
+    (bytes "jpeg", bytes "image/jpeg"),
+    (bytes "jpg", bytes "image/jpeg"),
+    (bytes "js", bytes "text/javascript"),
+    (bytes "json", bytes "application/json"),
+    (bytes "pdf", bytes "application/pdf"),
+    (bytes "png", bytes "image/png"),
+    (bytes "svg", bytes "image/svg+xml"),
+    (bytes "txt", bytes "text/plain"),
+    (bytes "webp", bytes "image/webp"),
+    (bytes "woff2", bytes "font/woff2") ]
+
+abbrev pub fallback : List ℕ
+fallback = bytes "application/octet-stream"
+
+abbrev pub find : (extension : List ℕ) → List (List ℕ × List ℕ) → List ℕ
+find _ [] = fallback
+find extension (row ∷ rows) = cond (same_but_case extension row.0) row.1 (find extension rows)
+
+abbrev pub media_type : List ℕ → List ℕ
+media_type name = elim (last_extension name) [ None ↦ fallback | Some extension ↦ find extension table ]
+
+-- A media type of the rows or the fallback.
+abbrev pub Listed : List ℕ → List (List ℕ × List ℕ) → Type 0
+Listed media [] = media ≡ fallback
+Listed media (row ∷ rows) = (media ≡ row.1) ⊎ Listed media rows

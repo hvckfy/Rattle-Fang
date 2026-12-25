@@ -3,6 +3,8 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Framing
 pub mod HeadLines
+pub mod Html
+pub mod Mime
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
@@ -13,6 +15,8 @@ from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
+from Rattle.fang.crate.proofs.Html use escaped_is_no_shorter
+from Rattle.fang.crate.proofs.Mime use last_dot, no_dot_before, same_but_case_is_tested
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
@@ -34,6 +38,9 @@ pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same
 
 pub ruleset protocol-head_lines-default_tactic = (auto, next_plain_byte)
+pub ruleset html-escaping-default_tactic = (auto, append-nil, append_assoc, escaped_is_no_shorter)
+pub ruleset mime-lookup-last_extension-default_tactic = (auto, last_dot, no_dot_before)
+pub ruleset mime-lookup-media_type-default_tactic = (auto, same_but_case_is_tested)
 
 pub protocol-head_lines-impl-Lines-run-returns {𝓁} : needs.protocol-head_lines-impl-Lines-run-returns-goal {𝓁}
 protocol-head_lines-impl-Lines-run-returns known =

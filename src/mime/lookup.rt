@@ -1,0 +1,43 @@
+#![dialect(Rattle)]
+
+/// The bytes after the last `.`, or `None` without one.
+#[total]
+fn last_extension(name: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ specs.mime.last_extension name.now ≡ None
+          | Some extension ↦ specs.mime.last_extension name.now ≡ Some extension.now
+        ]
+    }
+{
+    let mut start = name.len();
+    while start > 0 {
+        if name[start - 1] == b'.' { return Some(name.split_at(start).1); }
+        start -= 1;
+    }
+    None
+}
+
+#[total]
+pub(super) fn media_type(name: &[u8]) -> &'static [u8]
+    ensures { result.now ≡ specs.mime.media_type name.now }
+{
+    if let Some(extension) = last_extension(name) {
+        if extension.eq_ignore_ascii_case(b"css") { return b"text/css"; }
+        if extension.eq_ignore_ascii_case(b"csv") { return b"text/csv"; }
+        if extension.eq_ignore_ascii_case(b"gif") { return b"image/gif"; }
+        if extension.eq_ignore_ascii_case(b"htm") { return b"text/html"; }
+        if extension.eq_ignore_ascii_case(b"html") { return b"text/html"; }
+        if extension.eq_ignore_ascii_case(b"jpeg") { return b"image/jpeg"; }
+        if extension.eq_ignore_ascii_case(b"jpg") { return b"image/jpeg"; }
+        if extension.eq_ignore_ascii_case(b"js") { return b"text/javascript"; }
+        if extension.eq_ignore_ascii_case(b"json") { return b"application/json"; }
+        if extension.eq_ignore_ascii_case(b"pdf") { return b"application/pdf"; }
+        if extension.eq_ignore_ascii_case(b"png") { return b"image/png"; }
+        if extension.eq_ignore_ascii_case(b"svg") { return b"image/svg+xml"; }
+        if extension.eq_ignore_ascii_case(b"txt") { return b"text/plain"; }
+        if extension.eq_ignore_ascii_case(b"webp") { return b"image/webp"; }
+        if extension.eq_ignore_ascii_case(b"woff2") { return b"font/woff2"; }
+    }
+    b"application/octet-stream"
+}
