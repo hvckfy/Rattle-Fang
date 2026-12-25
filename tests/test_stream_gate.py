@@ -941,6 +941,20 @@ class Published(unittest.TestCase):
                     gate.toolchain(graph)
                 (folder / name).write_text(name)
             self.assertEqual(gate.toolchain(graph), found)
+            # The real repository has folders of its proof library as links to others that no list names.
+            (folder / "third_party/port").mkdir(parents=True)
+            (folder / "third_party/port/p.antt").write_text("one")
+            (folder / "antt/port").symlink_to("../third_party/port")
+            linked = gate.toolchain(graph)
+            self.assertEqual(linked["files"], 8)
+            (folder / "third_party/port/p.antt").write_text("two")
+            self.assertNotEqual(gate.toolchain(graph), linked)
+            (folder / "third_party/port/p.antt").unlink()
+            (folder / "library/std/again").symlink_to("..")
+            with self.assertRaisesRegex(AssertionError, "a link to one that it is in"):
+                gate.toolchain(graph)
+            (folder / "library/std/again").unlink()
+            self.assertEqual(gate.toolchain(graph), found)
             del os.environ["RATTLE_WORKSPACE"]
             self.assertIsNone(gate.toolchain(graph))
 

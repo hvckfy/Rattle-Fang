@@ -490,13 +490,24 @@ def sources_digest(root, equivalent=False):
     return digest_of(files)
 
 
+def files_below(path):
+    """Every file here and below, also behind a link to a folder: the compiler's repository has its proof library that way."""
+    if path.is_dir():
+        if path.is_symlink() and path.resolve() in path.parent.resolve().joinpath("x").parents:
+            raise AssertionError("a folder of the compiler's repository is a link to one that it is in")
+        for inner in path.iterdir():
+            yield from files_below(inner)
+    elif path.is_file():
+        yield path
+
+
 def toolchain(graph):
     """How many files the compiler's repository has for a build, and one digest over the path and content of each: all of its sources
     for one, and what the steps of this graph read there. None where that repository is not at hand."""
     if "RATTLE_WORKSPACE" not in os.environ:
         return None
     root, found = Path(os.environ["RATTLE_WORKSPACE"]), hashlib.sha256()
-    paths = {path.relative_to(root).as_posix() for name in COMPILER for path in (root / name, *(root / name).rglob("*")) if path.is_file()}
+    paths = {path.relative_to(root).as_posix() for name in COMPILER for path in files_below(root / name)}
     paths |= set(guard.toolchain_of(graph))
     missing = sum(not (root / path).is_file() for path in (*paths, *COMPILER[:2]))
     if missing:
