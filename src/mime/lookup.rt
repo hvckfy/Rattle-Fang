@@ -18,26 +18,35 @@ fn last_extension(name: &[u8]) -> Option<&[u8]>
     None
 }
 
+/// Whether `extension` is `name` in any ASCII letter case.
+#[total]
+#[inline]
+fn is_spelled(extension: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ specs.mime.same_but_case extension.now name.now }
+{
+    extension.eq_ignore_ascii_case(name)
+}
+
 #[total]
 pub(super) fn media_type(name: &[u8]) -> &'static [u8]
     ensures { result.now ≡ specs.mime.media_type name.now }
 {
     if let Some(extension) = last_extension(name) {
-        if extension.eq_ignore_ascii_case(b"css") { return b"text/css"; }
-        if extension.eq_ignore_ascii_case(b"csv") { return b"text/csv"; }
-        if extension.eq_ignore_ascii_case(b"gif") { return b"image/gif"; }
-        if extension.eq_ignore_ascii_case(b"htm") { return b"text/html"; }
-        if extension.eq_ignore_ascii_case(b"html") { return b"text/html"; }
-        if extension.eq_ignore_ascii_case(b"jpeg") { return b"image/jpeg"; }
-        if extension.eq_ignore_ascii_case(b"jpg") { return b"image/jpeg"; }
-        if extension.eq_ignore_ascii_case(b"js") { return b"text/javascript"; }
-        if extension.eq_ignore_ascii_case(b"json") { return b"application/json"; }
-        if extension.eq_ignore_ascii_case(b"pdf") { return b"application/pdf"; }
-        if extension.eq_ignore_ascii_case(b"png") { return b"image/png"; }
-        if extension.eq_ignore_ascii_case(b"svg") { return b"image/svg+xml"; }
-        if extension.eq_ignore_ascii_case(b"txt") { return b"text/plain"; }
-        if extension.eq_ignore_ascii_case(b"webp") { return b"image/webp"; }
-        if extension.eq_ignore_ascii_case(b"woff2") { return b"font/woff2"; }
+        if is_spelled(extension, b"css") { return b"text/css"; }
+        if is_spelled(extension, b"csv") { return b"text/csv"; }
+        if is_spelled(extension, b"gif") { return b"image/gif"; }
+        if is_spelled(extension, b"htm") { return b"text/html"; }
+        if is_spelled(extension, b"html") { return b"text/html"; }
+        if is_spelled(extension, b"jpeg") { return b"image/jpeg"; }
+        if is_spelled(extension, b"jpg") { return b"image/jpeg"; }
+        if is_spelled(extension, b"js") { return b"text/javascript"; }
+        if is_spelled(extension, b"json") { return b"application/json"; }
+        if is_spelled(extension, b"pdf") { return b"application/pdf"; }
+        if is_spelled(extension, b"png") { return b"image/png"; }
+        if is_spelled(extension, b"svg") { return b"image/svg+xml"; }
+        if is_spelled(extension, b"txt") { return b"text/plain"; }
+        if is_spelled(extension, b"webp") { return b"image/webp"; }
+        if is_spelled(extension, b"woff2") { return b"font/woff2"; }
     }
     b"application/octet-stream"
 }

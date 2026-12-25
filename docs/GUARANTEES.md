@@ -106,6 +106,7 @@ Verification requires the proof-enabled Fang build and protocol tests on the exa
 | --- | --- |
 | `escaping::escape` | For invalid UTF-8, returns `None`. For valid UTF-8, returns the whole `escaped` text of [specs/Html.antt](../specs/Html.antt) exactly when it has at most `cap` bytes, and otherwise `None`. `escaped` replaces `&`, `<`, `>`, `"` and `'` with `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#x27;` and keeps every other byte in its place. |
 | `lookup::last_extension` | Returns the bytes after the last `.`, or `None` for a name without one. |
+| `lookup::is_spelled` | Holds exactly when both byte strings have the same length and the same bytes but for ASCII letter case. |
 | `lookup::media_type` | Returns the media type that the `table` of [specs/Mime.antt](../specs/Mime.antt) gives for the last extension, compared without regard to ASCII letter case, and `application/octet-stream` without a match or an extension. |
 
 | Theorem | Statement |

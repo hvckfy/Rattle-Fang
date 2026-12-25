@@ -127,11 +127,13 @@ lookup_ignores_case extension (row ∷ rows) =
 
 found_is_listed : (extension : List ℕ) (rows : List (List ℕ × List ℕ)) → Listed (find extension rows) rows
 found_is_listed _ [] = refl
-found_is_listed extension (row ∷ rows) = pick (same_but_case extension row.0)
+found_is_listed extension (row ∷ rows) = pick (found_is_listed extension rows) (same_but_case extension row.0)
   where
-    pick : (same : Bool) → Listed (cond same row.1 (find extension rows)) (row ∷ rows)
-    pick true = inl refl
-    pick false = inr (found_is_listed extension rows)
+    pick : Listed (find extension rows) rows
+        → (same : Bool)
+        → Listed (cond same row.1 (find extension rows)) (row ∷ rows)
+    pick _ true = inl refl
+    pick later false = inr later
 
 fallback_is_listed : (rows : List (List ℕ × List ℕ)) → Listed fallback rows
 fallback_is_listed [] = refl
