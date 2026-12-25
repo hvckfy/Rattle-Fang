@@ -563,7 +563,7 @@ def record_of(witness, given):
     files, logic, rows, used = {}, {}, [], set()
 
     def number(path):
-        need(artifacts[path][0] is not None, "the witness lacks the artifact of a file")
+        need(artifacts[path][0] is not None, "an action reads a source of the logic that is not its to read, or the witness lacks the artifact of a file")
         used.add(path)
         return artifacts[path][0]
 

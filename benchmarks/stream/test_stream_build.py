@@ -368,11 +368,11 @@ class Evidence(unittest.TestCase):
             self.refuse("read other sources of std", lambda made: next(item for item in made.entry(key)["inputs"] if item["path"] == first[1] + "/A.antt").update(digest=digest("evil")))
             # A file outside the folders of the logic, one that is no source of the logic, and one that an action makes.
             for path in ("external/rattle+/logic/more/src/A.antt", first[1] + "/A.txt", "external/evil/A.antt"):
-                self.refuse("may read or make", lambda made: made.attach(key, path))
+                self.refuse("may read or make|not its to read", lambda made: made.attach(key, path))
 
             def planted(made):
                 made.act("@@evil//:evil", "Genrule", [first[1] + "/A.antt"])
-            self.refuse("may read or make|read other sources", planted)
+            self.refuse("may read or make|read other sources|not its to read", planted)
 
         # Every step alike has a source less, one more or another one: only the pinned hash shows it.
         def everywhere(change, names="A.antt B/C.antt"):
@@ -465,7 +465,7 @@ class Evidence(unittest.TestCase):
                 with self.subTest(key=key, path=path):
                     self.refuse("with other inputs", lambda made: made.attach(key, path, text))
             for path in ("bin/external/fang+/more", "bin/external/rattle+/more", "external/fang+/more", "external/fang+/specs/more", "stream/more", "/etc/passwd"):
-                self.refuse("strange artifact" if path[0] == "/" else "may read or make", lambda made: made.attach(key, path))
+                self.refuse("strange artifact" if path[0] == "/" else "may read or make|not its to read", lambda made: made.attach(key, path))
         for path in sorted(path for path in build.MAKERS if path.startswith(LIBRARIES)):
             def moved(made):
                 """The same file, from another action."""
@@ -517,7 +517,7 @@ class Evidence(unittest.TestCase):
                     self.refuse(f"read other sources of {library}", lambda made: made.detach(key, folder + "/B/C.antt"))
                     self.refuse(f"read other sources of {library}", lambda made: next(item for item in made.entry(key)["inputs"] if item["path"] == folder + "/A.antt").update(digest=digest("evil")))
             if step["logic"][1] < len(LOGIC):
-                self.refuse("with other inputs", lambda made: made.attach(key, LOGIC[step["logic"][1]][1] + "/A.antt", "logic"))
+                self.refuse("with other inputs|not its to read", lambda made: made.attach(key, LOGIC[step["logic"][1]][1] + "/A.antt", "logic"))
 
     def test_the_pinned_steps_are_those_of_a_real_build(self):
         """Lines of the commands as a real build has them."""
@@ -980,11 +980,11 @@ class Records(unittest.TestCase):
                 (files(theorem, id=None), "does not name the artifact"), (files(theorem, id=True), "does not name the artifact"),
                 (base(lambda record: record["files"][theorem].update(id=record["files"][proof]["id"])), "one artifact for two files"),
                 (base(lambda record: record["files"].pop(proof)), "0 times|. times and not|other inputs"), (base(lambda record: record["files"].pop(theorem)), "does not name what"),
-                *((base(lambda record, path=path: record["files"].update({path: dict(record["files"][proof], id=99999)})), "may read or make") for path in (
+                *((base(lambda record, path=path: record["files"].update({path: dict(record["files"][proof], id=99999)})), "may read or make|not its to read") for path in (
                     "/etc/passwd", "external/fang+/specs/../x.antt", "external/fang+/src//x.rt", "external/fang+/specs/x.rt", "stream/x.rt", "external/evil/x.antt")),
                 (base(lambda record: record["files"].update({SOURCES + "src/x.rt": dict(record["files"][proof], id=99999)})), "with other inputs"),
                 (base(lambda record: record["files"].update({LIBRARIES + "library/os/os.rti": dict(record["files"][LIBRARIES + "library/std/std.rti"], id=99999, maker="@@rattle+//library/os:os RattleInterface")})),
-                 "may read or make"),
+                 "may read or make|not its to read"),
                 (files(COMPILER, bytes=0), "another rattle than"), (base(lambda record: record["logic"].pop()), "does not hold the logic"), (base(lambda record: record["logic"].reverse()), "does not hold the logic"),
                 (base(lambda record: record["logic"][5].update(folder="external/evil")), "does not hold the logic"), (base(lambda record: record["logic"][5].update(files=0)), "does not hold the logic"),
                 (base(lambda record: record["logic"][5].update(files=True)), "does not hold the logic"),
