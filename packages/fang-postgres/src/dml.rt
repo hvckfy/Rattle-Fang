@@ -1,7 +1,5 @@
 #![dialect(Rattle)]
 
-use crate::TransactionStatus;
-
 /// Explicit acceptance policy for a trusted single DML statement. This is
 /// a command-tag policy, not SQL parsing or permission to execute a statement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,14 +8,6 @@ pub enum DmlPolicy {
     InsertOne,
     /// Canonical DELETE count in the inclusive caller-declared range.
     Delete { minimum: u64, maximum: u64 },
-}
-
-/// Owned DML acknowledgement, published only after exact CommandComplete
-/// and ReadyForQuery. It is not a transaction commit acknowledgement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DmlResult {
-    pub affected_rows: u64,
-    pub status: TransactionStatus,
 }
 
 #[total]

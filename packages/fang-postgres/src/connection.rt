@@ -1,6 +1,6 @@
 use crate::accounting::{self, Budget};
 use crate::protocol::{authentication_ok, ready, Complete, Phase, Startup, StartupAction};
-use crate::{dml, wire, DmlPolicy, DmlResult, Error, Parameter, QueryResult};
+use crate::{dml, wire, DmlPolicy, Error, Parameter, QueryResult};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -14,6 +14,14 @@ pub enum TransactionStatus { Idle, InTransaction, Failed }
 #[derive(Debug, PartialEq, Eq)]
 pub struct CommandResult {
     pub command: Vec<u8>,
+    pub status: TransactionStatus,
+}
+
+/// Owned DML acknowledgement, published only after exact CommandComplete
+/// and ReadyForQuery. It is not a transaction commit acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmlResult {
+    pub affected_rows: u64,
     pub status: TransactionStatus,
 }
 
