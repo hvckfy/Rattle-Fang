@@ -468,7 +468,7 @@ class Evidence(unittest.TestCase):
                 with self.subTest(key=key, path=path):
                     self.refuse("with other inputs", lambda made: made.attach(key, path, text))
             for path in ("bin/external/fang+/more", "bin/external/rattle+/more", "external/fang+/more", "external/fang+/specs/more", "stream/more", "/etc/passwd"):
-                self.refuse("strange artifact" if path[0] == "/" else "may read or make|not its to read", lambda made: made.attach(key, path))
+                self.refuse("not a plain relative one" if path[0] == "/" else "may read or make|not its to read", lambda made: made.attach(key, path))
         for path in sorted(path for path in build.MAKERS if path.startswith(LIBRARIES)):
             def moved(made):
                 """The same file, from another action."""
@@ -659,6 +659,79 @@ class Evidence(unittest.TestCase):
                                                         for item in entry.get(rows, ()) if item["path"].startswith(full(TREES[0]) + "/")])
         self.assertNotIn("hidden", inside[1] + json.dumps(inside[0]))
         self.assertEqual(build.shown([theorem.rsplit("/", 1)[1], "hidden", COMPILER, "a/stream_server"]), f"{COMPILER}, stream_server.theorem, 2 that the rules do not have")
+
+    def test_no_reason_repeats_a_hash(self):
+        """A build in which a file has another hash wherever it is named gets as far as the pins, and their refusals don't say which hash."""
+        canary, good = "c0ffee5ec7e7" * 5 + "beef", Build("base-1")
+        paths = sorted({item["path"] for entry in good.entries for rows in ("inputs", "actualOutputs") for item in entry.get(rows, ())} - set(good.logic[2:]))
+
+        def planted(*wanted):
+            def change(made):
+                found = [item for entry in made.entries for rows in ("inputs", "actualOutputs") for item in entry.get(rows, ()) if item["path"] in wanted]
+                self.assertTrue(found)
+                for item in found:
+                    item["digest"] = dict(item["digest"], hash=canary)
+            return change
+        reasons = []
+        for wanted in ((full(COMPILER), build.BUILT), *((path,) for path in paths)):
+            with self.subTest(wanted):
+                try:
+                    pair_of("base-1", change=planted(*wanted))
+                except build.Refused as refused:
+                    reasons.append(str(refused))
+                    self.assertNotRegex(str(refused), "c0ffee|[0-9a-f]{12}")
+        self.assertEqual(reasons[0], "base-1 has another compiler than the pinned one")
+        self.assertIn("base-1 has other sources of the logic than the pinned compiler", reasons)
+        # The same through the command, whose words are in the public log of the job.
+        for wanted in ((full(COMPILER), build.BUILT), (SOURCES + "src/lib.rt",), (good.logic[0],)):
+            with self.subTest(command=wanted), tempfile.TemporaryDirectory() as name:
+                folder, made = Path(name), Build("base-1")
+                planted(*wanted)(made)
+                for part, text in (("log", made.log()), ("graph", json.dumps(made.graph)), ("server", "server")):
+                    (folder / part).write_text(text)
+                with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(output):
+                    code = build.main(["--log", str(folder / "log"), "--graph", str(folder / "graph"), "--fang", str(made.check_out(name)), "--server", str(folder / "server"), "--arm", "base-1",
+                                       "--revision", "1" * 40, "--tree", "4" * 40, "--rattle-commit", RATTLE, "--run-id", "123", "--run-attempt", "1", "--output", name])
+                self.assertEqual((code, list(folder.glob("*.json*"))), (1, []))
+                self.assertRegex(output.getvalue(), "^the build base-1 is refused: .+\n$")
+                self.assertNotRegex(output.getvalue(), "c0ffee|[0-9a-f]{12}")
+
+    def test_a_path_has_one_plain_spelling_before_it_belongs_to_a_folder(self):
+        """What lies below a cache is dropped and what lies in checked logic becomes a part of one hash, so nothing may only seem to."""
+        cache, logic, logic_step = full(PROOF_CACHE), full(TREES[0]), (PRODUCERS[-2]["owner"], PRODUCERS[-2]["mnemonic"])
+        inner = Build("base-1").entry(logic_step)["actualOutputs"][0]["path"]
+        self.assertTrue(inner.startswith(logic + "/"))
+        reason = "has a path that is not a plain relative one"
+        for path in (f"{cache}/../outside", f"{cache}/..", f"{cache}/a/../../outside", f"{cache}/./part", f"{cache}//part", f"{cache}/part/", f"./{cache}/more", f"/{cache}/more", "", ".", "..", "/", 1, None):
+            self.refuse(reason, lambda made: made.entry(SERVED)["actualOutputs"].append(dict(file("x", "x"), path=path)))
+            self.refuse(reason, lambda made: made.entry(SERVED)["listedOutputs"].append(path))
+        for path in (f"{logic}/../outside", f"{logic}/records/../../outside", f"{logic}/records/../more", f"{logic}/./more", f"{logic}//more", f"{logic}/more/", f"./{logic}/more", f"/{logic}/more"):
+            # In the step that makes the logic and in those that read it alike, so that they agree, and in one of them alone.
+            def everywhere(made):
+                for entry in made.entries:
+                    for rows in ("inputs", "actualOutputs"):
+                        if any(item["path"] == inner for item in entry.get(rows, ())):
+                            entry[rows].append(file(path, "x"))
+            self.refuse(reason, everywhere)
+            self.refuse(reason, lambda made: made.entry(logic_step)["actualOutputs"].append(file(path, "x")))
+            self.refuse(reason, lambda made: made.entry(SERVED)["inputs"].append(file(path, "x")))
+
+        def respelled(made, log=True):
+            """The declared folder of checked logic with another spelling, the same everywhere in the graph and in the log, or in the graph alone."""
+            folder, _, name = logic.rpartition("/")
+            more = "/../" + folder.rpartition("/")[2]
+            made.graph["pathFragments"][2 * made.ids[TREES[0]] - 2]["label"] += more
+            for entry in made.entries if log else ():
+                if "listedOutputs" in entry:
+                    entry["listedOutputs"] = [f"{folder}{more}/{name}" if path == logic else path for path in entry["listedOutputs"]]
+                for item in (*entry.get("inputs", ()), *entry.get("actualOutputs", ())):
+                    if item["path"].startswith(logic + "/"):
+                        item["path"] = f"{folder}{more}/{name}" + item["path"].removeprefix(logic)
+        self.refuse(reason, respelled)
+        self.refuse(reason, lambda made: respelled(made, log=False))
+        # Dots that are a part of a name lead nowhere.
+        for name in ("..more", "more..", "...", ".more", "a..b/.c"):
+            self.assertTrue(record("base-1", change=lambda made: made.entry(SERVED)["actualOutputs"].append(file(f"{cache}/{name}", "x"))))
 
     def test_the_log_lists_exactly_the_outputs_of_the_graph(self):
         """A listed folder does not stand for what is in it."""

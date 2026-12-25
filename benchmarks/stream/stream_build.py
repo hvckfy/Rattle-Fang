@@ -10,7 +10,7 @@ import argparse
 import hashlib
 import json
 import lzma
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sys
 import traceback
@@ -427,11 +427,19 @@ STARTED = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z")
 RUNNERS = ("processwrapper-sandbox", "linux-sandbox", "local", "disk cache hit", "remote cache hit")
 
 
+def canonical(path):
+    """Whether this is a relative path in its only spelling: no `..`, no `.`, no empty part and no slash at an end."""
+    return type(path) is str and bool(PurePosixPath(path).parts) and not path.startswith("/") and ".." not in path.split("/") and path == PurePosixPath(path).as_posix()
+
+
 def ran_of(entry, step, trees):
     """What the witness keeps of a log's entry for an action of the graph, after the checks that need the rest of it. The log names the
     files of a directory and the graph the directory, so its files become one image here, and otherwise both name the same files."""
     what = step_of((entry["targetLabel"], entry["mnemonic"]))
     need(type(entry["exitCode"]) is int and entry["exitCode"] == 0 and entry["status"] == "", f"{what} did not end well")
+    # Before any path is taken for one below another. What is dropped as a cache or becomes a part of one hash is not looked at again.
+    need(all(map(canonical, (*step["inputs"], *step["outputs"], *entry["listedOutputs"], *(row["path"] for name in ("inputs", "actualOutputs") for row in entry[name])))),
+         f"{what} has a path that is not a plain relative one")
 
     def files(rows, doing):
         for row in rows:
@@ -701,7 +709,7 @@ def check_producers(record, arm):
     numbers = {path: value["id"] for path, value in (files | made | sources).items()}
     need(len(set(numbers.values())) == len(numbers), f"{arm} has one artifact for two files")
     need(all(made[COMPILER][name] == sources[BUILT][name] for name in ("bytes", "sha256")), f"the compiler of {arm} is not the one that its own build made")
-    need(made[COMPILER]["sha256"] == COMPILED, f"{arm} has another compiler than the pinned one: {made[COMPILER]['sha256']}")
+    need(made[COMPILER]["sha256"] == COMPILED, f"{arm} has another compiler than the pinned one")
 
 
 def check_record(record, arm):
@@ -719,7 +727,7 @@ def check_record(record, arm):
          and [(row["name"], row["folder"]) for row in logic] == list(LOGIC), f"{arm} does not hold the logic of the pinned compiler")
     need(all(isinstance(row["sources"], dict) and all(map(is_image, row["sources"].values())) and tree_of(row["sources"]) == {name: row[name] for name in ("files", "bytes", "sha256")}
              for row in logic), f"{arm} does not list the sources of its logic")
-    need(logic_images(logic) == LOGIC_IMAGES, f"{arm} has other sources of the logic than the pinned compiler: {logic_images(logic)}")
+    need(logic_images(logic) == LOGIC_IMAGES, f"{arm} has other sources of the logic than the pinned compiler")
     check_producers(record, arm)
     paths = {value["id"]: path for path, value in files.items()}
     for row in rows:
