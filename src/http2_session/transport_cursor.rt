@@ -1,0 +1,38 @@
+#![dialect(Rattle)]
+
+/// Only a positive count accepted within the current frame changes its offset.
+#[total]
+pub(super) fn advance(offset: usize, accepted: usize, total: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (ltb total offset) None
+            (cond (eqb accepted 0) None
+                (cond (ltb (total - offset) accepted) None (Some (offset + accepted))))
+    }
+{
+    if offset > total || accepted == 0 || accepted > total - offset { return None; }
+    Some(offset + accepted)
+}
+
+/// Reselection is allowed only before either commitment mechanism has fired.
+#[total]
+pub(super) fn replaceable(started: bool, offset: usize) -> bool
+    ensures { result ≡ cond started false (eqb offset 0) }
+{
+    !started && offset == 0
+}
+
+/// 0 denotes a fresh prefix; a retry may use only the very same positive
+/// width, without truncating it to a smaller cap or frame suffix.
+#[total]
+pub(super) fn prefix(remaining: usize, cap: usize, retry: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (eqb remaining 0) None (cond (eqb cap 0) None
+            (cond (eqb retry 0) (Some (cond (ltb remaining cap) remaining cap))
+                (cond (ltb remaining retry) None (cond (ltb cap retry) None (Some retry)))))
+    }
+{
+    if remaining == 0 || cap == 0 { return None; }
+    if retry == 0 { return Some(if remaining < cap { remaining } else { cap }); }
+    if retry > remaining || retry > cap { return None; }
+    Some(retry)
+}

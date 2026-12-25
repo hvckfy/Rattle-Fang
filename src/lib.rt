@@ -46,6 +46,8 @@ pub use crate::context::{ApplicationError, RequestValues, RequestValuesError};
 pub use crate::cors::Cors;
 pub use crate::html::escape_html_text;
 pub use crate::http2_server::{Http2Config, Http2Server};
+// Trusted optional transport adapter integration surface; not a stable application API.
+pub use crate::http2_server::transport::{Http2TlsStep, Http2TlsTransport};
 pub use crate::http2_session::Http2Context;
 pub use crate::mime::mime_type_for_name;
 pub use crate::input_error::{InputError, InputErrorKind, InputErrors};

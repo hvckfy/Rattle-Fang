@@ -278,7 +278,16 @@ done:
 // membership and a single borrow flag, never network I/O. SSL_new retains a
 // reference to its immutable SSL_CTX, so releasing an older certificate generation
 // cannot invalidate an admitted session.
+enum { H2_READ_BYTES = 4096, H2_WRITE_BYTES = 16384, H2_WANT_READ = -6, H2_WANT_WRITE = -7,
+       H2_TRANSPORT_UNAVAILABLE = -8 };
+typedef struct h2_stage {
+    unsigned char input[H2_READ_BYTES], output[H2_WRITE_BYTES];
+    size_t input_next, input_end, output_len;
+    bool read_needs_write, peer_closed, shutting_down;
+} h2_stage;
+
 typedef struct context {
+    bool h2;
     uint64_t id;
     SSL_CTX *ctx;
     struct context *next;
@@ -288,6 +297,7 @@ typedef struct session {
     uint64_t id;
     SSL *ssl;
     int fd;
+    h2_stage *h2; /* never allocated on the HTTP/1 path */
     bool busy;
     bool closing;
     bool established;
@@ -298,24 +308,211 @@ static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t last_id = 0;
 static context *contexts = NULL;
 static session *sessions = NULL;
+static uint64_t live_h2 = 0; /* protected by registry_lock */
 
-uint64_t fang_https_context(const uint8_t *chain, size_t chain_len,
-                            const uint8_t *key, size_t key_len, int32_t *error) {
+#if defined(FANG_HTTPS_H2)
+#include <openssl/bio.h>
+/* An application-owned, loopback-or-network connected nonblocking socket.
+ * Exactly one SSL adopts this BIO. Its only fd operations are recv/send,
+ * never close, dup, shutdown, fcntl or any changes to signal disposition. */
+typedef struct h2_socket {
+    int fd;
+    bool eof;
+} h2_socket;
+
+static BIO_METHOD *h2_socket_method;
+static pthread_once_t h2_socket_once = PTHREAD_ONCE_INIT;
+
+static int h2_socket_create(BIO *bio) {
+    BIO_set_data(bio, NULL);
+    BIO_set_init(bio, 0);
+    BIO_set_shutdown(bio, BIO_NOCLOSE);
+    return 1;
+}
+
+static int h2_socket_destroy(BIO *bio) {
+    if (!bio) return 0;
+    free(BIO_get_data(bio));
+    BIO_set_data(bio, NULL);
+    BIO_set_init(bio, 0);
+    BIO_set_shutdown(bio, BIO_NOCLOSE);
+    return 1;
+}
+
+static bool h2_socket_retry(int error) {
+    return error == EAGAIN || error == EWOULDBLOCK || error == EINTR;
+}
+
+static int h2_socket_read(BIO *bio, char *out, int length) {
+    BIO_clear_retry_flags(bio);
+    h2_socket *socket = BIO_get_data(bio);
+    if (!socket || !BIO_get_init(bio) || !out || length < 0) { errno = EINVAL; return -1; }
+    errno = 0;
+    if (!length || socket->eof) return 0;
+    ssize_t n = recv(socket->fd, out, (size_t)length, 0);
+    int saved = errno;
+    if (n == 0) socket->eof = true;
+    if (n < 0 && h2_socket_retry(saved)) BIO_set_retry_read(bio);
+    errno = saved;
+    return (int)n; /* recv cannot exceed the positive int request */
+}
+
+static int h2_socket_write(BIO *bio, const char *input, int length) {
+    BIO_clear_retry_flags(bio);
+    h2_socket *socket = BIO_get_data(bio);
+    if (!socket || !BIO_get_init(bio) || !input || length < 0) { errno = EINVAL; return -1; }
+    errno = 0;
+    if (!length) return 0;
+    ssize_t n = send(socket->fd, input, (size_t)length, MSG_NOSIGNAL);
+    int saved = errno;
+    if (n < 0 && h2_socket_retry(saved)) BIO_set_retry_write(bio);
+    if (n == 0) { errno = EIO; return -1; }
+    errno = saved;
+    return (int)n;
+}
+
+static long h2_socket_ctrl(BIO *bio, int command, long number, void *pointer) {
+    h2_socket *socket = BIO_get_data(bio);
+    switch (command) {
+        case BIO_CTRL_FLUSH: return socket && BIO_get_init(bio) ? 1 : 0;
+        case BIO_CTRL_PENDING:
+        case BIO_CTRL_WPENDING: return 0; /* no native buffering */
+        case BIO_CTRL_EOF: return socket && socket->eof ? 1 : 0;
+        case BIO_CTRL_GET_CLOSE: return BIO_NOCLOSE;
+        case BIO_CTRL_SET_CLOSE: return number == BIO_NOCLOSE ? 1 : 0;
+        case BIO_C_GET_FD:
+            if (!socket || !BIO_get_init(bio)) return -1;
+            if (pointer) *(int *)pointer = socket->fd;
+            return socket->fd;
+        default: return 0; /* includes replace-fd, duplicate, KTLS and offload */
+    }
+}
+
+static void h2_socket_initialize(void) {
+    int type = BIO_get_new_index();
+    if (type < 0) return;
+    BIO_METHOD *method = BIO_meth_new(type | BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR,
+                                      "fang h2 nonowning TCP");
+    if (!method) return;
+    if (!BIO_meth_set_create(method, h2_socket_create) ||
+        !BIO_meth_set_destroy(method, h2_socket_destroy) ||
+        !BIO_meth_set_read(method, h2_socket_read) ||
+        !BIO_meth_set_write(method, h2_socket_write) ||
+        !BIO_meth_set_ctrl(method, h2_socket_ctrl)) {
+        BIO_meth_free(method);
+        return;
+    }
+    /* Immutable and shared for process lifetime; no races with live SSLs. */
+    h2_socket_method = method;
+}
+static bool h2_transport_available(void) {
+    return pthread_once(&h2_socket_once, h2_socket_initialize) == 0 && h2_socket_method != NULL;
+}
+static bool h2_bind_transport(SSL *ssl, int fd) {
+    if (!h2_transport_available() || SSL_get_rbio(ssl) || SSL_get_wbio(ssl) || !connected_socket(fd))
+        return false;
+    BIO *bio = BIO_new(h2_socket_method);
+    if (!bio) return false;
+    h2_socket *socket = calloc(1, sizeof *socket);
+    if (!socket) { BIO_free(bio); return false; }
+    socket->fd = fd;
+    BIO_set_data(bio, socket);
+    BIO_set_init(bio, 1);
+    /* Both previous BIOs are NULL. SSL_set_bio adopts the one reference
+     * for the matching rbio/wbio pair; only SSL_free will release it. */
+    SSL_set_bio(ssl, bio, bio);
+    return SSL_get_rbio(ssl) == bio && SSL_get_wbio(ssl) == bio;
+}
+#else
+static bool h2_transport_available(void) { return false; }
+static bool h2_bind_transport(SSL *ssl, int fd) { (void)ssl; (void)fd; return false; }
+#endif
+
+static int select_h2(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                     const unsigned char *in, unsigned int inlen, void *arg) {
+    (void)ssl; (void)arg;
+    const unsigned char *match = NULL;
+    for (unsigned int p = 0; p < inlen;) {
+        unsigned int n = in[p++];
+        if (!n || n > inlen - p) return SSL_TLSEXT_ERR_ALERT_FATAL;
+        if (n == 2 && memcmp(in + p, "h2", 2) == 0) match = in + p;
+        p += n;
+    }
+    if (!match) return SSL_TLSEXT_ERR_ALERT_FATAL;
+    *out = match; *outlen = 2;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+/* Return a bit for each exact TLS wire suite (1.2 ECDHE/AEAD, or the three
+ * existing classical TLS 1.3 suites). Cipher names never determine admission. */
+static unsigned h2_suite_bit(const SSL_CIPHER *suite) {
+    if (!suite) return 0;
+    switch (SSL_CIPHER_get_protocol_id(suite)) {
+        case 0xc02b: return 1u << 0; case 0xc02c: return 1u << 1;
+        case 0xc02f: return 1u << 2; case 0xc030: return 1u << 3;
+        case 0xcca8: return 1u << 4; case 0xcca9: return 1u << 5;
+        case 0x1301: return 1u << 6; case 0x1302: return 1u << 7;
+        case 0x1303: return 1u << 8;
+        default: return 0;
+    }
+}
+
+static unsigned h2_original_suites(SSL_CTX *ctx) {
+    const STACK_OF(SSL_CIPHER) *suites = SSL_CTX_get_ciphers(ctx);
+    unsigned mask = 0;
+    if (suites) for (int i = 0; i < sk_SSL_CIPHER_num(suites); ++i)
+        mask |= h2_suite_bit(sk_SSL_CIPHER_value(suites, i));
+    return mask;
+}
+
+static bool h2_configure(SSL_CTX *ctx, unsigned original) {
+    char v12[512] = "", v13[256] = "";
+    size_t n12 = 0, n13 = 0;
+    int low = 0, high = 0;
+    const STACK_OF(SSL_CIPHER) *suites = SSL_CTX_get_ciphers(ctx);
+    if (!suites || !fang_profile_bounds(ctx, &low, &high)) return false;
+    for (int i = 0; i < sk_SSL_CIPHER_num(suites); ++i) {
+        const SSL_CIPHER *c = sk_SSL_CIPHER_value(suites, i);
+        unsigned bit = h2_suite_bit(c);
+        if (!(bit & original)) continue;
+        const char *name = SSL_CIPHER_get_name(c);
+        if (bit < (1u << 6)) {
+            if (!fang_profile_append_cipher(v12, sizeof v12, &n12, name)) return false;
+        } else if (!fang_profile_append_cipher(v13, sizeof v13, &n13, name)) return false;
+    }
+    if (!n12 && low < TLS1_3_VERSION) low = TLS1_3_VERSION;
+    if (!n13 && high > TLS1_2_VERSION) high = TLS1_2_VERSION;
+    if (low > high || (low == TLS1_2_VERSION && SSL_CTX_set_cipher_list(ctx, v12) != 1)
+        || (high == TLS1_3_VERSION && SSL_CTX_set_ciphersuites(ctx, v13) != 1)
+        || !fang_profile_apply_bounds(ctx, low, high)) return false;
+    /* The custom socket has no KTLS/offload control or foreign async completion. */
+    const uint64_t disabled = SSL_OP_ENABLE_KTLS;
+    if (SSL_CTX_clear_options(ctx, disabled) & disabled) return false;
+    SSL_CTX_set_quiet_shutdown(ctx, 0);
+    SSL_CTX_set_alpn_select_cb(ctx, select_h2, NULL);
+    return SSL_CTX_get_quiet_shutdown(ctx) == 0;
+}
+
+static uint64_t make_context(bool h2, const uint8_t *chain, size_t chain_len,
+                             const uint8_t *key, size_t key_len, int32_t *error) {
     *error = INVALID;
     if (!chain || !key || !chain_len || !key_len ||
         chain_len > MAX_PEM_BYTES || key_len > MAX_KEY_BYTES ||
         memchr(chain, 0, chain_len) || memchr(key, 0, key_len)) return 0;
+    if (h2 && !h2_transport_available()) { *error = H2_TRANSPORT_UNAVAILABLE; return 0; }
     *error = FAILURE;
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) return 0;
     uint64_t id = 0;
-    if (!configure(ctx)) goto done;
+    unsigned original = h2 ? h2_original_suites(ctx) : 0;
+    if (!configure(ctx) || (h2 && !h2_configure(ctx, original))) goto done;
     *error = VERIFY;
     if (!load_chain(ctx, chain, chain_len) || !load_key(ctx, key, key_len)) goto done;
     *error = FAILURE;
     context *entry = calloc(1, sizeof *entry);
     if (!entry) goto done;
     entry->ctx = ctx;
+    entry->h2 = h2;
     pthread_mutex_lock(&registry_lock);
     if (last_id != UINT64_MAX) {
         entry->id = ++last_id;
@@ -331,6 +528,15 @@ done:
     ERR_clear_error();
     return id;
 }
+
+uint64_t fang_https_context(const uint8_t *chain, size_t n, const uint8_t *key, size_t k, int32_t *error) {
+    return make_context(false, chain, n, key, k, error);
+}
+#if defined(FANG_HTTPS_H2)
+uint64_t fang_https_context_alpn_h2(const uint8_t *chain, size_t n, const uint8_t *key, size_t k, int32_t *error) {
+    return make_context(true, chain, n, key, k, error);
+}
+#endif
 
 void fang_https_context_close(uint64_t id) {
     pthread_mutex_lock(&registry_lock);
@@ -348,27 +554,42 @@ uint64_t fang_https_session(uint64_t context_id, int32_t fd, int32_t *error) {
     pthread_mutex_lock(&registry_lock);
     context *ctx = contexts;
     while (ctx && ctx->id != context_id) ctx = ctx->next;
+    bool h2 = ctx && ctx->h2;
     SSL *ssl = ctx ? SSL_new(ctx->ctx) : NULL;
     pthread_mutex_unlock(&registry_lock);
     if (!ssl) return 0;
     *error = FAILURE;
-    // The fd stays Rattle-owned: SSL_set_fd creates a BIO_NOCLOSE socket BIO.
-    if (SSL_set_fd(ssl, fd) != 1) { SSL_free(ssl); return 0; }
-    SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
+    // Both paths retain the caller-owned fd; H2 never enters SSL_set_fd.
+    if (h2 ? !h2_bind_transport(ssl, fd) : SSL_set_fd(ssl, fd) != 1) { SSL_free(ssl); return 0; }
+    if (h2) {
+        long required = SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_AUTO_RETRY;
+        SSL_clear_mode(ssl, SSL_MODE_ASYNC | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+        SSL_set_read_ahead(ssl, 0);
+        if ((SSL_set_mode(ssl, required) & required) != required || SSL_get_read_ahead(ssl) != 0 ||
+            (SSL_get_mode(ssl) & (SSL_MODE_ASYNC | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER))) {
+            SSL_free(ssl); return 0;
+        }
+    } else SSL_set_mode(ssl, SSL_MODE_ENABLE_PARTIAL_WRITE);
     session *entry = calloc(1, sizeof *entry);
     if (!entry) { SSL_free(ssl); return 0; }
+    if (h2 && !(entry->h2 = calloc(1, sizeof *entry->h2))) { SSL_free(ssl); free(entry); return 0; }
     entry->ssl = ssl;
     entry->fd = fd;
     uint64_t id = 0;
     pthread_mutex_lock(&registry_lock);
-    if (last_id != UINT64_MAX) {
+    bool duplicate = false;
+    if (h2 || live_h2 != 0) for (session *p = sessions; p; p = p->next) {
+        if (p->fd == fd && (h2 || p->h2)) { duplicate = true; break; }
+    }
+    if (!duplicate && last_id != UINT64_MAX) {
         entry->id = ++last_id;
         entry->next = sessions;
         sessions = entry;
+        if (h2) ++live_h2;
         id = entry->id;
     }
     pthread_mutex_unlock(&registry_lock);
-    if (!id) { SSL_free(ssl); free(entry); }
+    if (!id) { SSL_free(ssl); free(entry->h2); free(entry); }
     else *error = 0;
     ERR_clear_error();
     return id;
@@ -387,11 +608,12 @@ static session *acquire(uint64_t id) {
 static void remove_locked(session *entry) {
     session **link = &sessions;
     while (*link && *link != entry) link = &(*link)->next;
-    if (*link) *link = entry->next;
+    if (*link) { *link = entry->next; if (entry->h2) --live_h2; }
 }
 
 static void destroy(session *entry) {
     SSL_free(entry->ssl);
+    if (entry->h2) { OPENSSL_cleanse(entry->h2, sizeof *entry->h2); free(entry->h2); }
     free(entry);
 }
 
@@ -419,10 +641,16 @@ void fang_https_session_close(uint64_t id) {
     destroy(entry);
 }
 
+static session *acquire_mode(uint64_t id, bool h2) {
+    session *s = acquire(id);
+    if (s && (s->h2 != NULL) != h2) { release(s, false); return NULL; }
+    return s;
+}
+
 int32_t fang_https_handshake(uint64_t id, uint64_t timeout_ms) {
     uint64_t end;
     if (!deadline(timeout_ms, &end)) return INVALID;
-    session *entry = acquire(id);
+    session *entry = acquire_mode(id, false);
     if (!entry) return INVALID;
     int32_t result = PROTOCOL;
     if (entry->established) goto done;
@@ -456,8 +684,16 @@ static int32_t transfer(uint64_t id, uint8_t *out, const uint8_t *in,
                         size_t len, uint64_t timeout_ms) {
     uint64_t end;
     if (!deadline(timeout_ms, &end) || len > MAX_CHUNK || (!out && !in && len)) return INVALID;
-    if (!len) return 0;
-    session *entry = acquire(id);
+    if (!len) {
+        /* Retain the old zero-length no-op except on a live H2 session. */
+        pthread_mutex_lock(&registry_lock);
+        session *located = sessions;
+        while (located && located->id != id) located = located->next;
+        bool wrong_mode = located && located->h2;
+        pthread_mutex_unlock(&registry_lock);
+        return wrong_mode ? INVALID : 0;
+    }
+    session *entry = acquire_mode(id, false);
     if (!entry) return INVALID;
     int32_t result = PROTOCOL;
     if (!entry->established) goto done;
@@ -501,7 +737,7 @@ int32_t fang_https_write(uint64_t id, const uint8_t *in, size_t len, uint64_t ti
 int32_t fang_https_shutdown(uint64_t id, uint64_t timeout_ms) {
     uint64_t end;
     if (!deadline(timeout_ms, &end)) return INVALID;
-    session *entry = acquire(id);
+    session *entry = acquire_mode(id, false);
     if (!entry) return INVALID;
     int32_t result = PROTOCOL;
     if (!entry->established) goto done;
@@ -525,3 +761,138 @@ done:
     release(entry, true);
     return result;
 }
+
+#if defined(FANG_HTTPS_H2)
+/* Owner contract: one SSL operation, no poll, no blocking, and no use of
+ * SSL_get_error after other OpenSSL calls or on a different thread. An
+ * unexpected EOF and SSL_ERROR_SYSCALL are fatal, not clean close. */
+static int32_t h2_outcome(int how) {
+    if (how == SSL_ERROR_WANT_READ) return H2_WANT_READ;
+    if (how == SSL_ERROR_WANT_WRITE) return H2_WANT_WRITE;
+    return PROTOCOL;
+}
+static bool h2_fatal(int32_t n) { return n < 0 && n != H2_WANT_READ && n != H2_WANT_WRITE; }
+static int32_t h2_finish(session *s, int32_t n) {
+    ERR_clear_error();
+    release(s, h2_fatal(n));
+    return n;
+}
+static bool h2_negotiated(SSL *ssl) {
+    const unsigned char *selected = NULL;
+    unsigned int length = 0;
+    SSL_get0_alpn_selected(ssl, &selected, &length);
+    if (!selected || length != 2 || memcmp(selected, "h2", 2) != 0 ||
+        SSL_session_reused(ssl) || SSL_get_current_compression(ssl) != NULL) return false;
+    unsigned bit = h2_suite_bit(SSL_get_current_cipher(ssl));
+    int version = SSL_version(ssl);
+    return bit && ((version == TLS1_2_VERSION && bit < (1u << 6)) ||
+                   (version == TLS1_3_VERSION && bit >= (1u << 6)));
+}
+
+int32_t fang_https_handshake_step(uint64_t id) {
+    session *s = acquire_mode(id, true);
+    if (!s) return INVALID;
+    if (s->established) return h2_finish(s, PROTOCOL);
+    ERR_clear_error();
+    int r = SSL_accept(s->ssl);
+    if (r != 1) return h2_finish(s, h2_outcome(SSL_get_error(s->ssl, r)));
+    if (!h2_negotiated(s->ssl)) return h2_finish(s, PROTOCOL);
+    s->established = true;
+    return h2_finish(s, 0);
+}
+
+/* Read into the same address/length on every call, even if a different
+ * caller slice is offered after WANT. Retain surplus decrypted bytes within
+ * the fixed stage. Neither consuming a slice nor pending() reads the socket. */
+int32_t fang_https_read_step(uint64_t id, uint8_t *out, size_t length) {
+    if (!out || !length || length > H2_READ_BYTES) return INVALID;
+    session *s = acquire_mode(id, true);
+    if (!s) return INVALID;
+    h2_stage *st = s->h2;
+    if (!s->established || st->output_len || st->shutting_down) return h2_finish(s, PROTOCOL);
+    if (st->peer_closed) return h2_finish(s, 0);
+    if (st->input_next == st->input_end) {
+        size_t n = 0;
+        ERR_clear_error();
+        int r = SSL_read_ex(s->ssl, st->input, sizeof st->input, &n);
+        if (r != 1) {
+            int how = SSL_get_error(s->ssl, r);
+            /* Once this read has needed outbound protocol work, a later
+             * WANT_READ is the same exclusive continuation, not a new idle read. */
+            if (how == SSL_ERROR_WANT_WRITE) st->read_needs_write = true;
+            if (how == SSL_ERROR_ZERO_RETURN) {
+                st->read_needs_write = false;
+                st->peer_closed = true;
+                return h2_finish(s, 0);
+            }
+            return h2_finish(s, h2_outcome(how));
+        }
+        st->read_needs_write = false;
+        if (!n || n > sizeof st->input) return h2_finish(s, PROTOCOL);
+        st->input_next = 0; st->input_end = n;
+    }
+    size_t take = st->input_end - st->input_next;
+    if (take > length) take = length;
+    memcpy(out, st->input + st->input_next, take);
+    st->input_next += take;
+    return h2_finish(s, (int32_t)take);
+}
+
+int32_t fang_https_write_step(uint64_t id, const uint8_t *in, size_t length) {
+    if (!in || !length || length > H2_WRITE_BYTES) return INVALID;
+    session *s = acquire_mode(id, true);
+    if (!s) return INVALID;
+    h2_stage *st = s->h2;
+    if (!s->established || st->read_needs_write || st->shutting_down || st->peer_closed)
+        return h2_finish(s, PROTOCOL);
+    if (st->output_len) {
+        if (length != st->output_len || memcmp(st->output, in, length) != 0)
+            return h2_finish(s, PROTOCOL);
+    } else {
+        memcpy(st->output, in, length);
+        st->output_len = length;
+    }
+    size_t n = 0;
+    ERR_clear_error();
+    int r = SSL_write_ex(s->ssl, st->output, st->output_len, &n);
+    if (r != 1) return h2_finish(s, h2_outcome(SSL_get_error(s->ssl, r)));
+    if (!n || n > st->output_len) return h2_finish(s, PROTOCOL);
+    st->output_len = 0;
+    return h2_finish(s, (int32_t)n);
+}
+
+int32_t fang_https_pending(uint64_t id) {
+    session *s = acquire_mode(id, true);
+    if (!s) return 0;
+    h2_stage *st = s->h2;
+    int32_t available = 0;
+    if (s->established && !st->output_len && !st->shutting_down && !st->peer_closed && !st->read_needs_write)
+        available = st->input_next < st->input_end || SSL_pending(s->ssl) > 0;
+    release(s, false);
+    return available;
+}
+
+int32_t fang_https_shutdown_step(uint64_t id) {
+    session *s = acquire_mode(id, true);
+    if (!s) return INVALID;
+    h2_stage *st = s->h2;
+    if (!s->established || st->output_len || st->read_needs_write) return h2_finish(s, PROTOCOL);
+    st->shutting_down = true;
+    ERR_clear_error();
+    int r = SSL_shutdown(s->ssl);
+    if (r < 0) return h2_finish(s, h2_outcome(SSL_get_error(s->ssl, r)));
+    /* The pinned ordinary TLS engines return negative for blocked dispatch.
+     * Zero is not success of a reciprocal shutdown; do not call SSL_get_error
+     * on it. Wait for bounded reciprocal completion when flags/SSL_want on
+     * a provider still indicate unfinished I/O. Never claim peer delivery. */
+    if (r == 0) {
+        if (SSL_want_write(s->ssl)) return h2_finish(s, H2_WANT_WRITE);
+        if (SSL_want_read(s->ssl)) return h2_finish(s, H2_WANT_READ);
+        if (!(SSL_get_shutdown(s->ssl) & SSL_SENT_SHUTDOWN)) return h2_finish(s, PROTOCOL);
+    } else if (r != 1) return h2_finish(s, PROTOCOL);
+    ERR_clear_error();
+    release(s, true);
+    return 0;
+}
+
+#endif /* FANG_HTTPS_H2 */

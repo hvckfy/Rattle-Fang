@@ -1,0 +1,163 @@
+[
+  {
+    "name": "advance/zero-fabrication",
+    "path": "src/http2_session/transport_cursor.rt",
+    "old": "if offset > total || accepted == 0 || accepted > total - offset",
+    "new": "if offset > total || accepted > total - offset",
+    "witness": "dual-owner theorem advance"
+  },
+  {
+    "name": "advance/exact-fit-rejected",
+    "path": "src/http2_session/transport_cursor.rt",
+    "old": "accepted > total - offset",
+    "new": "accepted >= total - offset",
+    "witness": "dual-owner theorem advance"
+  },
+  {
+    "name": "replaceable/offset-zero-reselect",
+    "path": "src/http2_session/transport_cursor.rt",
+    "old": "!started && offset == 0",
+    "new": "offset == 0",
+    "witness": "dual-owner theorem replaceable"
+  },
+  {
+    "name": "prefix/retry-length-substitution",
+    "path": "src/http2_session/transport_cursor.rt",
+    "old": "    Some(retry)\n",
+    "new": "    Some(cap)\n",
+    "witness": "dual-owner theorem prefix"
+  },
+  {
+    "name": "prefix/retry-exact-fit-refused",
+    "path": "src/http2_session/transport_cursor.rt",
+    "old": "if retry > remaining || retry > cap",
+    "new": "if retry >= remaining || retry >= cap",
+    "witness": "dual-owner theorem prefix"
+  },
+  {
+    "name": "session/no-early-start",
+    "path": "src/http2_session.rt",
+    "old": "        self.start_output()?;\n        let current = self.current.as_ref()",
+    "new": "        // mutant: forget commitment\n        let current = self.current.as_ref()",
+    "witness": "native tls_started_header_survives_reset_and_forbids_fatal_goaway_at_offset_zero and tls_want_before_plaintext_cannot_refund_or_reselect_data"
+  },
+  {
+    "name": "session/treat-offset0-as-unstarted",
+    "path": "src/http2_session.rt",
+    "old": "transport_cursor::replaceable(current.started, current.offset)",
+    "new": "transport_cursor::replaceable(false, current.offset)",
+    "witness": "native tls_want_before_plaintext_cannot_refund_or_reselect_data"
+  },
+  {
+    "name": "session/expire-bypasses-commit",
+    "path": "src/http2_session.rt",
+    "old": "Some(current) if current.started\n                    && matches!(current.sent, Sent::Data",
+    "new": "Some(current) if current.offset != 0\n                    && matches!(current.sent, Sent::Data",
+    "witness": "native tls_data_settings_cannot_refund_at_offset_zero_and_timeout_is_terminal; verify stays fatal-CANCEL rather than false positive on unrelated error"
+  },
+  {
+    "name": "session/fatal-goaway-may-splice",
+    "path": "src/http2_session.rt",
+    "old": "Some(current) if current.started) { return false; }",
+    "new": "Some(current) if current.offset != 0) { return false; }",
+    "witness": "native tls_want_before_plaintext_cannot_refund_or_reselect_data; ensure assert!(!session.fail(INTERNAL)) is actual failing line"
+  },
+  {
+    "name": "session/restart-credit",
+    "path": "src/http2_session.rt",
+    "old": "        if !current.started {\n            match current.sent",
+    "new": "        if current.offset == 0 {\n            match current.sent",
+    "witness": "native tls_data_settings_cannot_refund_at_offset_zero_and_timeout_is_terminal rejects duplicate start"
+  },
+  {
+    "name": "owner/write-cross-direction",
+    "path": "src/http2_server.rt",
+    "old": "if dir.matches(read, write) { self.write_turn(time)?; }",
+    "new": "if dir.matches(write, read) { self.write_turn(time)?; }",
+    "witness": "native tls_write_retry_owns_direction_range_and_offset_until_positive_result"
+  },
+  {
+    "name": "owner/read-cross-released-on-wantread",
+    "path": "src/http2_server.rt",
+    "old": "self.read_retry = Some((dir, count));",
+    "new": "self.read_retry = Some((dir, count)); if dir == Dir::Read { self.read_cross = None; }",
+    "witness": "native tls_ordinary_wait_allows_response_but_cross_read_is_exclusive_and_bounded"
+  },
+  {
+    "name": "equivalent/advance-commuted",
+    "path": "src/http2_session/transport_cursor.rt",
+    "old": "if offset > total || accepted == 0 || accepted > total - offset",
+    "new": "if accepted == 0 || offset > total || accepted > total - offset",
+    "witness": "both proof owners and full native controls pass; restored independently reruns original"
+  },
+  {
+    "name": "equivalent/prefix-positive",
+    "path": "src/http2_session/transport_cursor.rt",
+    "old": "if retry > remaining || retry > cap",
+    "new": "if remaining < retry || cap < retry",
+    "witness": "both proof owners and full native controls pass; restored independently reruns original"
+  },
+  {
+    "name": "owner/authenticated-closed-keeps-cross-lock",
+    "path": "src/http2_server.rt",
+    "old": "if T::TLS { self.read_retry = None; self.read_cross = None; }",
+    "new": "if T::TLS { self.read_retry = None; }",
+    "witness": "native tls_cross_read_close_notify_releases_retry_before_shutdown rejects retained read_cross"
+  },
+  {
+    "name": "owner/RDHUP-mistaken-for-terminal",
+    "path": "src/readiness.rt",
+    "old": "events & (FAILED | HUNG_UP) != 0)\n}",
+    "new": "events & (FAILED | HUNG_UP | PEER_CLOSED) != 0)\n}",
+    "witness": "native tls_read_half_close_is_readable_but_not_full_terminal_hup must reject actual RDHUP classified as end"
+  },
+  {
+    "name": "owner/missed-buffered-probe-step-quota",
+    "path": "src/http2_server.rt",
+    "old": "|| frames == TURN_FRAMES || bytes == TURN_BYTES || steps == TLS_STEPS);",
+    "new": "|| frames == TURN_FRAMES || bytes == TURN_BYTES);",
+    "witness": "native tls_read_half_close_keeps_bounded_followup_until_authenticated_end rejects lost runnable after 16th positive step"
+  },
+  {
+    "name": "owner/scheme-caller-must-be-https",
+    "path": "src/http2_server.rt",
+    "old": "Session::with_scheme(identity, budget, Some(address), time, Scheme::Https)",
+    "new": "Session::with_scheme(identity, budget, Some(address), time, Scheme::Http)",
+    "witness": "actual optional listener signed CA h2 request acceptance only, both scheme pseudoheaders equal explicit authority/Host; do not accept a session-only witness"
+  },
+  {
+    "name": "owner/full-HUP-false-success",
+    "path": "src/http2_server.rt",
+    "old": "        if T::TLS && end { return Err(PeerError::Close); }\n        self.tick(time)?;",
+    "new": "        self.tick(time)?;",
+    "witness": "native tls_full_hup_or_error_never_calls_provider_or_rearms_retry rejects inappropriate turn/success"
+  },
+  {
+    "name": "owner/terminal-HUP-after-fatal-tick",
+    "path": "src/http2_server.rt",
+    "old": "        if T::TLS && end { return Err(PeerError::Close); }\n        self.tick(time)?;",
+    "new": "        self.tick(time)?;\n        if T::TLS && end { return Err(PeerError::Close); }",
+    "witness": "native tls_full_terminal_event_wins_over_fatal_session_timeout on incomplete HEADERS and actual Fatal from tick; reject if terminal error not PeerError::Close or slot retired via graceful/shutdown/rearm"
+  },
+  {
+    "name": "profiler/TLS-MOD-extra-call-undetected",
+    "path": "tools/fang-prof/prepare_core.py",
+    "old": "    if text.count(original) != expected:\n        raise ValueError(f\"expected {expected} exact epoll MOD callsites\")",
+    "new": "    if text.count(original) < expected:\n        raise ValueError(f\"expected {expected} exact epoll MOD callsites\")",
+    "witness": "test_mod_anchors_require_exact_tls_method_and_four_calls rejects fifth MOD"
+  },
+  {
+    "name": "profiler/mixed-prior-current-anchors",
+    "path": "tools/fang-prof/prepare_core.py",
+    "old": "    if current == [1, 1, 1] and previous == [0, 0, 0]:",
+    "new": "    if current == [1, 1, 1]:",
+    "witness": "test_h2_session_variants_pin_context_and_positive_write_progress rejects simultaneous complete variants"
+  },
+  {
+    "name": "profiler/MOD-branch-not-exact",
+    "path": "tools/fang-prof/prepare_core.py",
+    "old": "or text.count(TLS_SOCKET_ARM) != 1",
+    "new": "",
+    "witness": "test_mod_anchors_require_exact_tls_method_and_four_calls rejects altered half-close interest despite 4 callsites"
+  }
+]

@@ -1550,6 +1550,26 @@
       "path": "fang::Http2Server::local_addr",
       "scope": "experimental_transport"
     },
+    "fang::Http2Server::run_tls_h2|method|impl Http2Server": {
+      "attributes": [],
+      "bindings": {
+        "AtomicBool": "std::sync::atomic::AtomicBool",
+        "Http2Server": "crate::http2_server::Http2Server",
+        "Http2TlsTransport": "crate::http2_server::transport::Http2TlsTransport",
+        "Router": "crate::routing::Router",
+        "TcpStream": "std::net::TcpStream",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl Http2Server ; pub fn run_tls_h2 < F : Fn ( & TcpStream ) -> io :: Result < T > , T : Http2TlsTransport > ( self , router : & Router , stop : & AtomicBool , open : F ) -> io :: Result < ( ) >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Http2Server"
+      },
+      "kind": "method",
+      "origin": "crate::http2_server::Http2Server",
+      "path": "fang::Http2Server::run_tls_h2",
+      "scope": "experimental_transport"
+    },
     "fang::Http2Server::run|method|impl Http2Server": {
       "attributes": [],
       "bindings": {
@@ -1581,6 +1601,176 @@
       "path": "fang::Http2Server",
       "reexport": "crate::http2_server::Http2Server",
       "scope": "experimental_transport"
+    },
+    "fang::Http2TlsStep::Bytes|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Bytes ( usize )",
+      "details": {
+        "index": 1,
+        "shape": "tuple"
+      },
+      "kind": "variant",
+      "origin": "crate::http2_server::transport::Http2TlsStep",
+      "path": "fang::Http2TlsStep::Bytes",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsStep::Closed|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Closed",
+      "details": {
+        "index": 4,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::http2_server::transport::Http2TlsStep",
+      "path": "fang::Http2TlsStep::Closed",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsStep::Fatal|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Fatal",
+      "details": {
+        "index": 5,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::http2_server::transport::Http2TlsStep",
+      "path": "fang::Http2TlsStep::Fatal",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsStep::Ready|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "Ready",
+      "details": {
+        "index": 0,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::http2_server::transport::Http2TlsStep",
+      "path": "fang::Http2TlsStep::Ready",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsStep::WantRead|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "WantRead",
+      "details": {
+        "index": 2,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::http2_server::transport::Http2TlsStep",
+      "path": "fang::Http2TlsStep::WantRead",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsStep::WantWrite|variant": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "WantWrite",
+      "details": {
+        "index": 3,
+        "shape": "unit"
+      },
+      "kind": "variant",
+      "origin": "crate::http2_server::transport::Http2TlsStep",
+      "path": "fang::Http2TlsStep::WantWrite",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsStep|enum": {
+      "attributes": [
+        "derive ( Clone , Copy , PartialEq , Eq )"
+      ],
+      "bindings": {},
+      "declaration": "pub enum Http2TlsStep",
+      "details": {},
+      "kind": "enum",
+      "origin": "crate::http2_server::transport::Http2TlsStep",
+      "path": "fang::Http2TlsStep",
+      "reexport": "crate::http2_server::transport::Http2TlsStep",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsTransport::handshake|method": {
+      "attributes": [],
+      "bindings": {
+        "Http2TlsStep": "crate::http2_server::transport::Http2TlsStep"
+      },
+      "declaration": "fn handshake ( & mut self ) -> Http2TlsStep",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::http2_server::transport::Http2TlsTransport",
+      "path": "fang::Http2TlsTransport::handshake",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsTransport::pending|method": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "fn pending ( & self ) -> bool",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::http2_server::transport::Http2TlsTransport",
+      "path": "fang::Http2TlsTransport::pending",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsTransport::read|method": {
+      "attributes": [],
+      "bindings": {
+        "Http2TlsStep": "crate::http2_server::transport::Http2TlsStep"
+      },
+      "declaration": "fn read ( & mut self , out : & mut [ u8 ] ) -> Http2TlsStep",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::http2_server::transport::Http2TlsTransport",
+      "path": "fang::Http2TlsTransport::read",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsTransport::shutdown|method": {
+      "attributes": [],
+      "bindings": {
+        "Http2TlsStep": "crate::http2_server::transport::Http2TlsStep"
+      },
+      "declaration": "fn shutdown ( & mut self ) -> Http2TlsStep",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::http2_server::transport::Http2TlsTransport",
+      "path": "fang::Http2TlsTransport::shutdown",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsTransport::write|method": {
+      "attributes": [],
+      "bindings": {
+        "Http2TlsStep": "crate::http2_server::transport::Http2TlsStep"
+      },
+      "declaration": "fn write ( & mut self , input : & [ u8 ] ) -> Http2TlsStep",
+      "details": {
+        "provided": false
+      },
+      "kind": "method",
+      "origin": "crate::http2_server::transport::Http2TlsTransport",
+      "path": "fang::Http2TlsTransport::write",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Http2TlsTransport|trait": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub trait Http2TlsTransport",
+      "details": {},
+      "kind": "trait",
+      "origin": "crate::http2_server::transport::Http2TlsTransport",
+      "path": "fang::Http2TlsTransport",
+      "reexport": "crate::http2_server::transport::Http2TlsTransport",
+      "scope": "experimental_pre_1_core"
     },
     "fang::InputError::kind|method|impl InputError": {
       "attributes": [],

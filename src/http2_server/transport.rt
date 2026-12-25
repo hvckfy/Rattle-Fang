@@ -1,0 +1,71 @@
+//! Adapter-only integration surface; not a general authentication mechanism.
+//! The caller trusts its concrete TLS provider, including exact h2 verification.
+use super::{io, readiness, TcpStream};
+
+/// Result of ONE nonblocking adapter call. No 0-byte success or ambiguous EOF.
+/// This does not bound inner provider instructions, TLS records, CPU or wall time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Http2TlsStep { Ready, Bytes(usize), WantRead, WantWrite, Closed, Fatal }
+
+/// Trusted optional-package boundary. A user-provided implementation is NOT evidence
+/// of authentication. The supported listener instantiates the concrete OpenSSL adapter.
+/// Own only the SSL handle, never the descriptor; do not retain caller slices or
+/// a borrowed socket. Drop SSL before its independently owned socket is closed.
+/// Ready from handshake certifies the configured TLS policy and exact negotiated h2.
+/// For reads/writes only positive Bytes <= supplied length is valid. Closed on read
+/// means authenticated close_notify, not unclean EOF. Retry the same data/length.
+/// The adapter owns stable provider-side buffers across WANT; the caller owns
+/// its temporary slices, which MUST NOT be retained. AUTO_RETRY can process
+/// multiple foreign records in one call; deadlines sample only between calls.
+/// A normal read WANT_READ can be parked across application output; a read WANT_WRITE
+/// must be resumed before ANY write. A pending write excludes all other SSL I/O.
+/// shutdown Ready is a terminal result, not a guarantee of peer delivery.
+pub trait Http2TlsTransport {
+    fn handshake(&mut self) -> Http2TlsStep;
+    fn read(&mut self, out: &mut [u8]) -> Http2TlsStep;
+    fn write(&mut self, input: &[u8]) -> Http2TlsStep;
+    fn shutdown(&mut self) -> Http2TlsStep;
+    /// True only for actual immediately readable plaintext, not buffered TLS records.
+    fn pending(&self) -> bool;
+}
+
+pub(super) trait Wire {
+    const TLS: bool;
+    fn handshake(&mut self) -> Http2TlsStep;
+    fn read(&mut self, socket: &TcpStream, out: &mut [u8]) -> Http2TlsStep;
+    fn write(&mut self, socket: &TcpStream, data: &[u8]) -> Http2TlsStep;
+    fn shutdown(&mut self) -> Http2TlsStep;
+    fn pending(&self) -> bool;
+}
+
+pub(super) struct Raw;
+fn socket_result(result: io::Result<usize>, want: Http2TlsStep) -> Http2TlsStep {
+    match result {
+        Ok(0) => Http2TlsStep::Closed,
+        Ok(n) => Http2TlsStep::Bytes(n),
+        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => want,
+        Err(_) => Http2TlsStep::Fatal,
+    }
+}
+impl Wire for Raw {
+    const TLS: bool = false;
+    fn handshake(&mut self) -> Http2TlsStep { Http2TlsStep::Ready }
+    fn read(&mut self, s: &TcpStream, b: &mut [u8]) -> Http2TlsStep {
+        socket_result(readiness::receive(s, b), Http2TlsStep::WantRead)
+    }
+    fn write(&mut self, s: &TcpStream, b: &[u8]) -> Http2TlsStep {
+        socket_result(readiness::send(s, b), Http2TlsStep::WantWrite)
+    }
+    fn shutdown(&mut self) -> Http2TlsStep { Http2TlsStep::Ready }
+    fn pending(&self) -> bool { false }
+}
+
+pub(super) struct Secure<T>(pub(super) T);
+impl<T: Http2TlsTransport> Wire for Secure<T> {
+    const TLS: bool = true;
+    fn handshake(&mut self) -> Http2TlsStep { self.0.handshake() }
+    fn read(&mut self, _: &TcpStream, b: &mut [u8]) -> Http2TlsStep { self.0.read(b) }
+    fn write(&mut self, _: &TcpStream, b: &[u8]) -> Http2TlsStep { self.0.write(b) }
+    fn shutdown(&mut self) -> Http2TlsStep { self.0.shutdown() }
+    fn pending(&self) -> bool { self.0.pending() }
+}

@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "add58de3b84ee71d9740f89b00c391878e9703a47d49b0c6e099f72782d99d84",
+  "candidate_manifest_sha256": "556f036c3b1f86a555b63ed296d44bbebe0a976fa530f4d2fb64db55c45bda50",
+  "classification": "potentially_breaking",
+  "issue": 403,
+  "reason": "Intentional additive pre-1 transport adapter surface for an optional dedicated HTTP/2 TLS listener only. The new enum variants and required transport methods conservatively receive the existing scanner classification. Existing public declarations remain unchanged; implementing the trusted adapter is not proof of authentication nor a stable application API.",
+  "schema_version": 1
+}

@@ -1,5 +1,5 @@
-//! Separate opt-in cleartext HTTP/2 listener. The I/O owner alone holds
-//! sockets and session state. Scoped workers receive only complete requests.
+//! Separate opt-in HTTP/2 owner: raw prior knowledge or a trusted optional TLS adapter.
+//! The I/O owner alone holds sockets and session state. Scoped workers receive only complete requests.
 
 use crate::body_budget::BodyBudget;
 use crate::http2_session::{Completion, Fatal, Identity, Session, Work};
@@ -15,6 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod closing;
+pub(super) mod transport;
+use transport::{Http2TlsStep as Step, Http2TlsTransport, Raw, Secure, Wire};
+use crate::http2_fields::Scheme;
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_WORKERS: usize = 16;
@@ -26,6 +29,9 @@ const IDLE_TIMEOUT: u64 = 30000;
 const TURN_FRAMES: usize = 4;
 const TURN_BYTES: usize = 65536;
 const ACCEPT_TURN: usize = 8;
+// Limit foreign calls per direction/turn, not their inner provider instructions,
+// records, CPU cost or runtime. Owner deadlines are sampled between calls.
+const TLS_STEPS: usize = 16;
 const LISTENER: u64 = 1;
 const MAILBOX: u64 = 2;
 const SLOT_BITS: u32 = 6;
@@ -61,8 +67,10 @@ impl Http2Config {
     }
 }
 
-/// A distinct prior-knowledge HTTP/2 listener for trusted cleartext networks.
-/// No HTTP/1 Upgrade, protocol guessing, ALPN or TLS occurs on this listener.
+/// A distinct HTTP/2 listener. The ordinary `run` entry point is prior knowledge
+/// on trusted cleartext networks; no TLS, ALPN, HTTP/1 Upgrade or protocol guessing.
+/// The trusted optional-package `run_tls_h2` entry point serves a separate H2-only
+/// TLS listener through an explicitly provided authenticated transport adapter.
 pub struct Http2Server {
     listener: TcpListener,
     config: Http2Config,
@@ -85,6 +93,19 @@ impl Http2Server {
     /// application callback cannot be forcibly interrupted, so joining workers
     /// may still wait for it to return. No hard process-stop guarantee.
     pub fn run(self, router: &Router, stop: &AtomicBool) -> io::Result<()> {
+        self.run_wire(router, stop, |_| Ok(Raw))
+    }
+
+    /// Optional-package seam only: `open` must produce a trusted nonblocking
+    /// TLS adapter, borrowing the descriptor solely to bind a non-owning BIO.
+    /// No auth claim follows merely from implementing the trait.
+    pub fn run_tls_h2<F: Fn(&TcpStream) -> io::Result<T>, T: Http2TlsTransport>(self, router: &Router,
+        stop: &AtomicBool, open: F) -> io::Result<()> {
+        self.run_wire(router, stop, |socket| open(socket).map(Secure))
+    }
+
+    fn run_wire<F,T>(self, router: &Router, stop: &AtomicBool, open: F) -> io::Result<()>
+        where F: Fn(&TcpStream) -> io::Result<T>, T: Wire {
         let Http2Server { listener, config } = self;
         let origin = Instant::try_now()?;
         let budget = BodyBudget::new(APPLICATION_BYTES);
@@ -100,7 +121,7 @@ impl Http2Server {
                     return Err(error);
                 }
             }
-            let answer = serve(listener, &config, &readiness, &wake, &mailbox, &budget, stop, origin);
+            let answer = serve(listener, &config, &readiness, &wake, &mailbox, &budget, stop, origin, &open);
             mailbox.close();
             answer
         })
@@ -252,8 +273,22 @@ enum PeerError {
     Fatal(Fatal),
 }
 
-struct Peer<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dir { Read, Write }
+impl Dir {
+    fn matches(self, read: bool, write: bool) -> bool {
+        match self { Self::Read => read, Self::Write => write }
+    }
+}
+
+struct Peer<'a,T: Wire> {
+    // Drop order matters: release native session before the socket descriptor.
+    wire: T,
     socket: TcpStream,
+    read_retry: Option<(Dir, usize)>,
+    read_cross: Option<u64>,
+    write_retry: Option<(Dir, usize)>,
+    immediate: bool,
     session: Session<'a>,
     input: Vec<u8>,
     phase: Input,
@@ -269,10 +304,18 @@ struct Peer<'a> {
     ended: bool,
 }
 
-impl<'a> Peer<'a> {
-    fn new(socket: TcpStream, address: SocketAddr, identity: Identity, budget: &'a BodyBudget, time: u64) -> Result<Self, Fatal> {
-        let session = Session::new(identity, budget, Some(address), time)?;
-        Ok(Self { socket, session, input: Vec::new(), phase: Input::Preface,
+impl<'a,T: Wire> Peer<'a,T> {
+    fn new(wire: T, socket: TcpStream, address: SocketAddr, identity: Identity, budget: &'a BodyBudget, time: u64) -> Result<Self, Fatal> {
+        // Reachable for TLS only after provider handshake Ready acknowledged exact h2.
+        let result = if T::TLS { Session::with_scheme(identity, budget, Some(address), time, Scheme::Https) }
+            else { Session::new(identity, budget, Some(address), time) };
+        let session = match result {
+            Ok(session) => session,
+            Err(error) => { drop(wire); drop(socket); return Err(error); }
+        };
+        // A successful handshake can leave records buffered even without a new epoll wake.
+        let immediate = T::TLS;
+        Ok(Self { wire, socket, session, immediate, read_retry: None, read_cross: None, write_retry: None, input: Vec::new(), phase: Input::Preface,
             want: crate::http2_frame::PREFACE.len(), accepted: time, activity: time,
             read_started: Some(time), write_started: None, armed: true,
             read_interest: true, write_interest: false, ended: false })
@@ -284,6 +327,9 @@ impl<'a> Peer<'a> {
         let mut frames = 0;
         let mut bytes = 0;
         let mut scratch = [0u8; 4096];
+        let mut read_progress = false;
+        let mut steps = 0;
+        self.immediate = false;
         while self.session.can_read() && frames < TURN_FRAMES {
             if self.input.len() == self.want {
                 match self.phase {
@@ -313,39 +359,75 @@ impl<'a> Peer<'a> {
                 }
                 continue;
             }
-            if bytes >= TURN_BYTES { break; }
-            let count = (self.want - self.input.len()).min(scratch.len()).min(TURN_BYTES - bytes);
-            if count == 0 { break; }
-            match readiness::receive(&self.socket, &mut scratch[..count]) {
-                Ok(0) => return Err(PeerError::Close),
-                Ok(received) => {
-                    if received > count { return Err(PeerError::Close); }
+            if bytes >= TURN_BYTES || (T::TLS && steps == TLS_STEPS) { break; }
+            if T::TLS { steps += 1; }
+            let cap = (self.want - self.input.len()).min(scratch.len()).min(TURN_BYTES - bytes);
+            let count = self.read_retry.map(|(_, n)| n).unwrap_or(cap);
+            if count == 0 || count > cap { return Err(PeerError::Close); }
+            match self.wire.read(&self.socket, &mut scratch[..count]) {
+                Step::Bytes(received) => {
+                    if received == 0 || received > count { return Err(PeerError::Close); }
+                    self.read_retry = None;
+                    self.read_cross = None;
+                    read_progress = true;
                     if self.read_started.is_none() { self.read_started = Some(time); }
                     self.input.extend_from_slice(&scratch[..received]);
                     self.activity = time;
                     bytes += received;
                 }
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => break,
-                Err(_) => return Err(PeerError::Close),
+                Step::WantRead | Step::WantWrite if !T::TLS => break,
+                step @ (Step::WantRead | Step::WantWrite) => {
+                    let dir = if step == Step::WantRead { Dir::Read } else { Dir::Write };
+                    // Ordinary WANT_READ parks without excluding an app write. Once
+                    // SSL_read has reported WANT_WRITE, retain exclusive continuation
+                    // through every WANT, including a later WANT_READ. The foreign
+                    // API does not expose a proof that a cross-direction operation
+                    // relinquished all pending protocol work. Fail closed at its
+                    // original bounded deadline rather than promise universal liveness.
+                    if dir == Dir::Write && self.read_cross.is_none() { self.read_cross = Some(time); }
+                    self.read_retry = Some((dir, count));
+                    // Even if pending() was stale, WANT may not requeue this peer.
+                    return Ok(());
+                }
+                Step::Closed => {
+                    // Authenticated close_notify ends the read continuation; even
+                    // a previously cross-direction read may now answer the alert.
+                    // Raw EOF takes the unchanged non-graceful path. Fatal remains
+                    // distinct and never attempts a new provider operation.
+                    if T::TLS { self.read_retry = None; self.read_cross = None; }
+                    self.ended = T::TLS && self.write_retry.is_none() && !self.session.output_started();
+                    return Err(PeerError::Close);
+                }
+                _ => return Err(PeerError::Close),
             }
         }
+        // Grant one follow-up when application bytes moved but this turn ended by its
+        // quota. A WANT returns above without requeue even on provider buffered records.
+        self.immediate = T::TLS && read_progress && self.session.can_read()
+            && (self.wire.pending() || frames == TURN_FRAMES || bytes == TURN_BYTES || steps == TLS_STEPS);
         Ok(())
     }
 
     fn write_turn(&mut self, time: u64) -> Result<(), PeerError> {
         let mut frames = 0;
         let mut bytes = 0;
-        while frames < TURN_FRAMES && bytes < TURN_BYTES {
-            let output = self.session.output().map_err(PeerError::Fatal)?;
+        let mut steps = 0;
+        while frames < TURN_FRAMES && bytes < TURN_BYTES && (!T::TLS || steps < TLS_STEPS) {
+            if T::TLS { steps += 1; }
+            let cap = TURN_BYTES - bytes;
+            let cap = if T::TLS { cap.min(16384) } else { cap };
+            let retry = self.write_retry.map(|(_, n)| n).unwrap_or(0);
+            let output = if T::TLS { self.session.tls_output(cap, retry) } else { self.session.output() }.map_err(PeerError::Fatal)?;
             let Some(output) = output else { self.write_started = None; break; };
             if self.write_started.is_none() { self.write_started = Some(time); }
-            let count = output.len().min(TURN_BYTES - bytes);
-            if count == 0 { return Err(PeerError::Close); }
-            match readiness::send(&self.socket, &output[..count]) {
-                Ok(0) => return Err(PeerError::Close),
-                Ok(written) => {
-                    if written > count { return Err(PeerError::Close); }
+            let count = output.len().min(cap);
+            if count == 0 || matches!(self.write_retry, Some((_, n)) if n != count) { return Err(PeerError::Close); }
+            match self.wire.write(&self.socket, &output[..count]) {
+                Step::Bytes(written) => {
+                    if written == 0 || written > count { return Err(PeerError::Close); }
+                    self.write_retry = None;
                     self.session.wrote(written).map_err(PeerError::Fatal)?;
+                    if T::TLS && self.session.can_read() { self.immediate = true; }
                     self.activity = time;
                     bytes += written;
                     if !self.session.has_current_output() {
@@ -353,9 +435,37 @@ impl<'a> Peer<'a> {
                         self.write_started = None;
                     }
                 }
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => break,
-                Err(_) => return Err(PeerError::Close),
+                Step::WantRead | Step::WantWrite if !T::TLS => break,
+                step @ (Step::WantRead | Step::WantWrite) => {
+                    self.write_retry = Some((if step == Step::WantRead { Dir::Read } else { Dir::Write }, count));
+                    self.immediate = false;
+                    break;
+                }
+                _ => return Err(PeerError::Close),
             }
+        }
+        Ok(())
+    }
+
+    fn io_turn(&mut self, read: bool, write: bool, end: bool, mailbox: &Mailbox<'a>, time: u64) -> Result<(), PeerError> {
+        // Full HUP/ERR wins even over an expired application deadline, whose
+        // Fatal result could otherwise trigger rearming or GOAWAY after death.
+        // RDHUP remains read readiness in socket_event, never terminal here.
+        if T::TLS && end { return Err(PeerError::Close); }
+        self.tick(time)?;
+        if !T::TLS {
+            self.read_turn(time)?;
+            self.submit(mailbox, time)?;
+            return self.write_turn(time);
+        }
+        if let Some((dir, _)) = self.write_retry {
+            if dir.matches(read, write) { self.write_turn(time)?; }
+        } else if self.read_cross.is_some() {
+            if matches!(self.read_retry, Some((dir, _)) if dir.matches(read, write)) { self.read_turn(time)?; }
+        } else {
+            if read { self.read_turn(time)?; }
+            self.submit(mailbox, time)?;
+            if self.read_cross.is_none() && write { self.write_turn(time)?; }
         }
         Ok(())
     }
@@ -374,6 +484,7 @@ impl<'a> Peer<'a> {
     }
 
     fn tick(&mut self, time: u64) -> Result<(), PeerError> {
+        if matches!(self.read_cross, Some(start) if expired(start, time, WIRE_TIMEOUT)) { return Err(PeerError::Close); }
         if !self.session.handshake_ready() && expired(self.accepted, time, WIRE_TIMEOUT) {
             return Err(PeerError::Close);
         }
@@ -392,8 +503,9 @@ impl<'a> Peer<'a> {
         match error {
             PeerError::Close => false,
             PeerError::Fatal(fatal) => {
+                if T::TLS && (self.write_retry.is_some() || self.read_cross.is_some()) { return false; }
                 if !self.session.fail(fatal.0) {
-                    self.ended = true;
+                    self.ended = !T::TLS;
                     return false;
                 }
                 self.input.clear();
@@ -419,12 +531,18 @@ impl<'a> Peer<'a> {
                 self.session.output().map_err(|_| io::ErrorKind::InvalidData)?.is_some()
             }
         };
-        let read = self.session.can_read();
         if write && self.write_started.is_none() { self.write_started = Some(time); }
         if !write { self.write_started = None; }
+        let read = self.session.can_read();
+        let exclusive = self.write_retry.map(|(dir, _)| dir)
+            .or_else(|| if self.read_cross.is_some() { self.read_retry.map(|(dir, _)| dir) } else { None });
+        let (read, write) = match exclusive {
+            Some(Dir::Read) => (true, false), Some(Dir::Write) => (false, true), None => (read, write),
+        };
         if !read && !write { return Ok(false); }
         if !self.armed || read != self.read_interest || write != self.write_interest {
-            readiness.arm_socket(self.fd(), token, read, write)?;
+            if T::TLS { readiness.arm_tls_socket(self.fd(), token, read, write)?; }
+            else { readiness.arm_socket(self.fd(), token, read, write)?; }
             self.armed = true;
             self.read_interest = read;
             self.write_interest = write;
@@ -463,42 +581,120 @@ impl Closing {
     }
 }
 
-/// Holds a connection in use, a closing one, or none.
-struct Slot<'a> {
+// Each slot admits at most one descriptor across the handshake, active, shutdown
+// and raw-discard phases. The provider field is declared before the socket.
+struct Opening<T: Wire> {
+    wire: T, socket: TcpStream, address: SocketAddr, since: u64, dir: Dir,
+}
+struct Shutting<T: Wire> { wire: T, socket: TcpStream, since: u64, dir: Dir }
+struct Slot<'a,T: Wire> {
     generation: u64,
-    peer: Option<Peer<'a>>,
+    opening: Option<Opening<T>>,
+    peer: Option<Peer<'a,T>>,
+    shutting: Option<Shutting<T>>,
     closing: Option<Closing>,
 }
 
 fn token(index: usize, generation: u64) -> u64 { (generation << SLOT_BITS) | index as u64 }
 
-fn retire(slot: &mut Slot<'_>, readiness: &Readiness, token: u64, time: u64) -> io::Result<()> {
-    // Dropping the owned socket removes epoll registration; dropping its
-    // Session cancels queued application gates without freeing running Work.
-    let Some(peer) = slot.peer.take() else { return Ok(()); };
-    let Peer { socket, ended, .. } = peer;
-    if ended && socket.shutdown(Shutdown::Write).is_ok() {
-        readiness.arm(socket.as_raw_fd(), token)?;
-        slot.closing = Some(Closing { socket, since: time, left: CLOSE_DRAIN_BYTES });
+fn discard_after_write(socket: TcpStream, readiness: &Readiness, token: u64, since: u64) -> io::Result<Option<Closing>> {
+    if socket.shutdown(Shutdown::Write).is_err() { return Ok(None); }
+    readiness.arm(socket.as_raw_fd(), token)?;
+    Ok(Some(Closing { socket, since, left: CLOSE_DRAIN_BYTES }))
+}
+
+fn finish_alert<T: Wire>(slot: &mut Slot<'_,T>, readiness: &Readiness, token: u64, time: u64,
+    read: bool, write: bool, end: bool) -> io::Result<()> {
+    let Some(mut item) = slot.shutting.take() else { return Ok(()); };
+    if end || expired(item.since, time, CLOSE_DRAIN_MILLIS) { return Ok(()); }
+    if !item.dir.matches(read, write) {
+        readiness.arm_tls_socket(item.socket.as_raw_fd(), token, item.dir == Dir::Read, item.dir == Dir::Write)?;
+        slot.shutting = Some(item);
+        return Ok(());
+    }
+    match item.wire.shutdown() {
+        Step::Ready => {
+            // Terminal per provider, not evidence that the peer received the alert.
+            let Shutting { wire, socket, since, .. } = item;
+            drop(wire);
+            slot.closing = discard_after_write(socket, readiness, token, since)?;
+        }
+        step @ (Step::WantRead | Step::WantWrite) if !end => {
+            item.dir = if step == Step::WantRead { Dir::Read } else { Dir::Write };
+            readiness.arm_tls_socket(item.socket.as_raw_fd(), token, item.dir == Dir::Read, item.dir == Dir::Write)?;
+            slot.shutting = Some(item);
+        }
+        _ => (), // no SSL operation after a fatal result
     }
     Ok(())
 }
 
-/// A slot for a new connection. When all are taken, the oldest closing connection gives way.
-fn free_slot(slots: &mut [Slot<'_>], time: u64) -> Option<usize> {
+fn retire<T: Wire>(slot: &mut Slot<'_,T>, readiness: &Readiness, token: u64, time: u64) -> io::Result<()> {
+    let Some(peer) = slot.peer.take() else { return Ok(()); };
+    let graceful = peer.ended && (!T::TLS || (peer.read_cross.is_none() && peer.write_retry.is_none()
+        && !peer.session.output_started()));
+    let Peer { wire, socket, session, .. } = peer;
+    drop(session); // cancel app work at retirement, not after close_notify
+    if !graceful { drop(wire); drop(socket); return Ok(()); }
+    if T::TLS {
+        slot.shutting = Some(Shutting { wire, socket, since: time, dir: Dir::Write });
+        finish_alert(slot, readiness, token, time, true, true, false)?;
+    } else {
+        drop(wire);
+        slot.closing = discard_after_write(socket, readiness, token, time)?;
+    }
+    Ok(())
+}
+
+/// Active handshakes and transports are never evicted. A closing slot may
+/// give way; dropping a shutdown in progress does NOT issue another SSL call.
+fn free_slot<T: Wire>(slots: &mut [Slot<'_,T>], time: u64) -> Option<usize> {
     let mut oldest: Option<(usize, u64)> = None;
     for (index, slot) in slots.iter().enumerate() {
-        if slot.peer.is_some() || slot.generation >= MAX_GENERATION { continue; }
-        let Some(closing) = &slot.closing else { return Some(index); };
-        if !matches!(oldest, Some((_, since)) if since <= closing.since) { oldest = Some((index, closing.since)); }
+        if slot.opening.is_some() || slot.peer.is_some() || slot.generation >= MAX_GENERATION { continue; }
+        let since = match (&slot.shutting, &slot.closing) {
+            (Some(item), _) => item.since, (_, Some(item)) => item.since, _ => return Some(index),
+        };
+        if !matches!(oldest, Some((_, other)) if other <= since) { oldest = Some((index, since)); }
     }
     let (index, _) = oldest?;
+    slots[index].shutting = None;
     if let Some(mut closing) = slots[index].closing.take() { let _ = closing.discard(time); }
     Some(index)
 }
 
-fn accept_peers<'a>(listener: &TcpListener, slots: &mut [Slot<'a>], readiness: &Readiness,
-    budget: &'a BodyBudget, time: u64) -> io::Result<bool> {
+fn handshake<'a,T: Wire>(slot: &mut Slot<'a,T>, index: usize, budget: &'a BodyBudget, ready: &Readiness,
+    time: u64, read: bool, write: bool, end: bool) -> io::Result<()> {
+    let Some(mut item) = slot.opening.take() else { return Ok(()); };
+    let key = token(index, slot.generation);
+    if end || expired(item.since, time, WIRE_TIMEOUT) { return Ok(()); }
+    if !item.dir.matches(read, write) {
+        ready.arm_tls_socket(item.socket.as_raw_fd(), key, item.dir == Dir::Read, item.dir == Dir::Write)?;
+        slot.opening = Some(item);
+        return Ok(());
+    }
+    match item.wire.handshake() {
+        Step::Ready if !end => {
+            let Opening { wire, socket, address, .. } = item;
+            let identity = Identity::new(index, slot.generation);
+            if let Ok(mut peer) = Peer::new(wire, socket, address, identity, budget, time) {
+                peer.armed = false;
+                if peer.arm(ready, key, time)? { slot.peer = Some(peer); }
+            }
+        }
+        step @ (Step::WantRead | Step::WantWrite) if !end => {
+            item.dir = if step == Step::WantRead { Dir::Read } else { Dir::Write };
+            ready.arm_tls_socket(item.socket.as_raw_fd(), key, item.dir == Dir::Read, item.dir == Dir::Write)?;
+            slot.opening = Some(item);
+        }
+        _ => (), // no H2 session before genuine negotiated h2
+    }
+    Ok(())
+}
+
+fn accept_peers<'a,F,T>(listener: &TcpListener, slots: &mut [Slot<'a,T>], readiness: &Readiness,
+    budget: &'a BodyBudget, time: u64, open: &F) -> io::Result<bool>
+    where F: Fn(&TcpStream) -> io::Result<T>, T: Wire {
     for _ in 0..ACCEPT_TURN {
         let (socket, address) = match listener.accept() {
             Ok(pair) => pair,
@@ -511,15 +707,25 @@ fn accept_peers<'a>(listener: &TcpListener, slots: &mut [Slot<'a>], readiness: &
         let slot = &mut slots[index];
         slot.generation += 1;
         if socket.set_nonblocking(true).is_err() || socket.set_nodelay(true).is_err() { continue; }
-        let identity = Identity::new(index, slot.generation);
-        let peer = match Peer::new(socket, address, identity, budget, time) { Ok(peer) => peer, Err(_) => continue };
-        readiness.add(peer.fd(), token(index, slot.generation))?;
-        slot.peer = Some(peer);
+        let Ok(wire) = open(&socket) else { continue; };
+        let key = token(index, slot.generation);
+        if T::TLS {
+            readiness.add_tls_socket(socket.as_raw_fd(), key)?;
+            slot.opening = Some(Opening { wire, socket, address, since: time, dir: Dir::Read });
+            // First attempt is deferred to EPOLLIN. Slow peers hold an admitted
+            // slot, not a worker, and the absolute timer starts at accept.
+        } else {
+            let identity = Identity::new(index, slot.generation);
+            if let Ok(peer) = Peer::new(wire, socket, address, identity, budget, time) {
+                readiness.add(peer.fd(), key)?;
+                slot.peer = Some(peer);
+            }
+        }
     }
     Ok(true)
 }
 
-fn complete<'a>(slots: &mut [Slot<'a>], mailbox: &Mailbox<'a>, readiness: &Readiness, time: u64) -> io::Result<()> {
+fn complete<'a,T: Wire>(slots: &mut [Slot<'a,T>], mailbox: &Mailbox<'a>, readiness: &Readiness, time: u64) -> io::Result<()> {
     while let Some(completion) = mailbox.take() {
         let index = completion.identity.slot();
         let generation = completion.identity.generation();
@@ -537,24 +743,28 @@ fn complete<'a>(slots: &mut [Slot<'a>], mailbox: &Mailbox<'a>, readiness: &Readi
     Ok(())
 }
 
-fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness, wake: &Wake,
-    mailbox: &Mailbox<'a>, budget: &'a BodyBudget, stop: &AtomicBool, origin: Instant) -> io::Result<()> {
+fn serve<'a,F,T>(listener: TcpListener, config: &Http2Config, readiness: &Readiness, wake: &Wake,
+    mailbox: &Mailbox<'a>, budget: &'a BodyBudget, stop: &AtomicBool, origin: Instant, open: &F) -> io::Result<()>
+    where F: Fn(&TcpStream) -> io::Result<T>, T: Wire {
     let mut listener = Some(listener);
     let mut listener_backoff = false;
     let mut slots = Vec::new();
-    for _ in 0..config.connections { slots.push(Slot { generation: 0, peer: None, closing: None }); }
+    for _ in 0..config.connections { slots.push(Slot { generation: 0, opening: None, peer: None, shutting: None, closing: None }); }
     let mut drain: Option<u64> = None;
     let mut tick = 0;
     let mut scan_start = 0;
+    let mut run_start = 0;
     loop {
         let time = now(origin)?;
         if mailbox.failed() { return Err(io::ErrorKind::Other.into()); }
         if drain.is_none() && stop.load(Ordering::Acquire) {
             if let Some(listener) = listener.take() { let _ = readiness.remove(listener.as_raw_fd()); }
             drain = Some(time.saturating_add(config.drain_timeout.as_millis() as u64));
+            if T::TLS && matches!(drain, Some(end) if time >= end) { return Ok(()); }
             for index in 0..slots.len() {
                 let slot = &mut slots[index];
                 let generation = slot.generation;
+                slot.opening = None; // stop never promotes a new handshake
                 let keep = if let Some(peer) = &mut slot.peer {
                     let keep = match peer.session.begin_drain() {
                         Ok(()) => true, Err(error) => peer.handle(PeerError::Fatal(error)),
@@ -565,7 +775,7 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
             }
         }
         if matches!(drain, Some(end) if time >= end) { return Ok(()); }
-        if listener.is_none() && slots.iter().all(|slot| slot.peer.is_none() && slot.closing.is_none()) { return Ok(()); }
+        if listener.is_none() && slots.iter().all(|slot| slot.opening.is_none() && slot.peer.is_none() && slot.shutting.is_none() && slot.closing.is_none()) { return Ok(()); }
         complete(&mut slots, mailbox, readiness, time)?;
         if time >= tick {
             tick = time.saturating_add(TICK);
@@ -580,6 +790,8 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
                 let index = (scan_start + offset) % slots.len();
                 let slot = &mut slots[index];
                 let generation = slot.generation;
+                if matches!(&slot.opening, Some(item) if expired(item.since, time, WIRE_TIMEOUT)) { slot.opening = None; }
+                if matches!(&slot.shutting, Some(item) if expired(item.since, time, CLOSE_DRAIN_MILLIS)) { slot.shutting = None; }
                 let ended = if let Some(closing) = &mut slot.closing { !closing.discard(time) } else { false };
                 if ended { slot.closing = None; }
                 let keep = if let Some(peer) = &mut slot.peer {
@@ -595,12 +807,36 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
             // deadline/reset/retirement must release never-dequeued work.
             mailbox.prune_cancelled();
         }
-        let Some(event) = readiness.wait_for(TICK as u32)? else { continue; };
+        // One coalescing runnable bit per active slot. Alternate at most one
+        // bounded plaintext turn with an actual kernel event; scan round-robin.
+        // No queue of stale slot IDs; generation is the slot's current generation.
+        let mut ran = false;
+        if T::TLS {
+            for offset in 0..slots.len() {
+                let index = (run_start + offset) % slots.len();
+                let slot = &mut slots[index];
+                let key = token(index, slot.generation);
+                let Some(peer) = &mut slot.peer else { continue; };
+                if !peer.immediate || peer.write_retry.is_some() || peer.read_cross.is_some() { continue; }
+                peer.immediate = false;
+                let keep = match peer.io_turn(true, false, false, mailbox, time) {
+                    Ok(()) => true, Err(error) => peer.handle(error),
+                };
+                if !keep || !peer.arm(readiness, key, time)? { retire(slot, readiness, key, time)?; }
+                run_start = (index + 1) % slots.len();
+                ran = true;
+                break;
+            }
+        }
+        let event = if T::TLS { readiness.socket_event(if ran { 0 } else { TICK as u32 })? }
+            else { readiness.wait_for(TICK as u32)?.map(|token| (token, true, true, false)) };
+        let Some((event, read, write, end)) = event else { continue; };
         let time = now(origin)?;
+        if T::TLS && matches!(drain, Some(last) if time >= last) { return Ok(()); }
         if event == LISTENER {
             if let Some(listener) = &listener {
                 if !stop.load(Ordering::Acquire) {
-                    if accept_peers(listener, &mut slots, readiness, budget, time)? {
+                    if accept_peers(listener, &mut slots, readiness, budget, time, open)? {
                         readiness.arm(listener.as_raw_fd(), LISTENER)?;
                     } else { listener_backoff = true; }
                 }
@@ -614,14 +850,19 @@ fn serve<'a>(listener: TcpListener, config: &Http2Config, readiness: &Readiness,
             let generation = event >> SLOT_BITS;
             if index >= slots.len() || slots[index].generation != generation { continue; }
             let slot = &mut slots[index];
+            if slot.opening.is_some() {
+                if stop.load(Ordering::Acquire) { slot.opening = None; }
+                else { handshake(slot, index, budget, readiness, time, read, write, end)?; }
+                continue;
+            }
+            if slot.shutting.is_some() { finish_alert(slot, readiness, event, time, read, write, end)?; continue; }
             if let Some(closing) = &mut slot.closing {
                 if closing.discard(time) { readiness.arm(closing.socket.as_raw_fd(), event)?; } else { slot.closing = None; }
                 continue;
             }
             let keep = if let Some(peer) = &mut slot.peer {
                 peer.armed = false;
-                let keep = match peer.tick(time).and_then(|_| peer.read_turn(time))
-                    .and_then(|_| peer.submit(mailbox, time)).and_then(|_| peer.write_turn(time)) {
+                let keep = match peer.io_turn(read, write, end, mailbox, time) {
                     Ok(()) => true, Err(error) => peer.handle(error),
                 };
                 keep && peer.arm(readiness, token(index, generation), time)?
@@ -738,7 +979,7 @@ fn a_new_connection_takes_a_free_slot_or_the_oldest_closing_one() {
     for since in [30, 10, 20, 10] {
         let (client, closing) = closing_pair(since);
         clients.push(client);
-        slots.push(Slot { generation: 1, peer: None, closing: Some(closing) });
+        slots.push(Slot::<Raw> { generation: 1, opening: None, peer: None, shutting: None, closing: Some(closing) });
     }
     assert_eq!(free_slot(&mut slots, 40), Some(1));
     assert!(slots[1].closing.is_none());
@@ -753,4 +994,179 @@ fn a_new_connection_takes_a_free_slot_or_the_oldest_closing_one() {
     assert_eq!(free_slot(&mut slots, 40), Some(0));
     slots[0].generation = MAX_GENERATION;
     assert_eq!(free_slot(&mut slots, 40), None);
+}
+
+#[cfg(test)]
+struct Scripted {
+    input: Vec<u8>, position: usize,
+    reads: Vec<Step>, writes: Vec<Step>, seen_reads: Vec<usize>, seen_writes: Vec<Vec<u8>>,
+}
+#[cfg(test)]
+impl Wire for Scripted {
+    const TLS: bool = true;
+    fn handshake(&mut self) -> Step { Step::Ready }
+    fn read(&mut self, _: &TcpStream, out: &mut [u8]) -> Step {
+        self.seen_reads.push(out.len());
+        let step = self.reads.remove(0);
+        if let Step::Bytes(count) = step {
+            out[..count].copy_from_slice(&self.input[self.position..self.position + count]);
+            self.position += count;
+        }
+        step
+    }
+    fn write(&mut self, _: &TcpStream, input: &[u8]) -> Step {
+        self.seen_writes.push(input.to_vec());
+        self.writes.remove(0)
+    }
+    fn shutdown(&mut self) -> Step { Step::Ready }
+    fn pending(&self) -> bool { false }
+}
+
+#[cfg(test)]
+fn scripted<'a>(budget: &'a BodyBudget, reads: Vec<Step>, writes: Vec<Step>) -> (TcpStream, Peer<'a,Scripted>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (socket, addr) = listener.accept().unwrap();
+    let wire = Scripted { input: Vec::new(), position: 0, reads, writes, seen_reads: Vec::new(), seen_writes: Vec::new() };
+    let mut peer = Peer::new(wire, socket, addr, Identity::new(0, 1), budget, 0).unwrap();
+    peer.session.preface(crate::http2_frame::PREFACE).unwrap();
+    peer.phase = Input::Header;
+    peer.want = crate::http2_frame::HEADER_BYTES;
+    peer.read_started = None;
+    peer.immediate = false;
+    (client, peer)
+}
+
+#[test]
+fn tls_write_retry_owns_direction_range_and_offset_until_positive_result() {
+    let budget = BodyBudget::new(APPLICATION_BYTES);
+    let (_client, mut peer) = scripted(&budget, vec![], vec![Step::WantRead, Step::WantWrite, Step::Bytes(27)]);
+    let wake = Wake::new().unwrap();
+    let mailbox = Mailbox::new(&wake, 1);
+    assert!(peer.io_turn(false, true, false, &mailbox, 1).is_ok());
+    assert!(peer.io_turn(false, true, false, &mailbox, 2).is_ok());
+    assert_eq!(peer.wire.seen_writes.len(), 1);
+    assert!(peer.io_turn(true, false, false, &mailbox, 3).is_ok());
+    assert!(peer.io_turn(true, false, false, &mailbox, 4).is_ok());
+    assert_eq!(peer.wire.seen_writes.len(), 2);
+    assert!(peer.io_turn(false, true, false, &mailbox, 5).is_ok());
+    assert!(peer.wire.seen_reads.is_empty());
+    assert_eq!(peer.wire.seen_writes.len(), 3);
+    assert_eq!(peer.wire.seen_writes[0], peer.wire.seen_writes[1]);
+    assert_eq!(peer.wire.seen_writes[0], peer.wire.seen_writes[2]);
+    assert_eq!(peer.wire.seen_writes[0].len(), 27);
+    assert!(peer.write_retry.is_none());
+}
+
+#[test]
+fn tls_ordinary_wait_allows_response_but_cross_read_is_exclusive_and_bounded() {
+    let budget = BodyBudget::new(APPLICATION_BYTES);
+    let wake = Wake::new().unwrap();
+    let mailbox = Mailbox::new(&wake, 1);
+    let (_client, mut peer) = scripted(&budget, vec![Step::WantRead, Step::WantWrite, Step::WantRead], vec![Step::Bytes(27)]);
+    assert!(peer.io_turn(true, false, false, &mailbox, 1).is_ok());
+    assert!(peer.read_cross.is_none());
+    assert!(peer.io_turn(false, true, false, &mailbox, 2).is_ok());
+    assert_eq!(peer.wire.seen_writes.len(), 1);
+    peer.session.receive(&[0,0,0,4,0,0,0,0,0], 2).unwrap();
+    peer.session.receive(&[0,0,0,4,1,0,0,0,0], 2).unwrap();
+    assert!(peer.session.handshake_ready());
+    assert!(peer.io_turn(true, false, false, &mailbox, 3).is_ok());
+    assert!(peer.io_turn(true, false, false, &mailbox, 4).is_ok());
+    assert_eq!(peer.wire.seen_reads.len(), 2);
+    assert!(peer.io_turn(false, true, false, &mailbox, 5).is_ok());
+    assert_eq!(peer.wire.seen_reads, vec![9,9,9]);
+    assert_eq!(peer.read_cross, Some(3));
+    assert!(peer.tick(2 + WIRE_TIMEOUT).is_ok());
+    assert!(peer.tick(3 + WIRE_TIMEOUT).is_err());
+}
+
+#[test]
+fn tls_cross_read_close_notify_releases_retry_before_shutdown() {
+    let budget = BodyBudget::new(APPLICATION_BYTES);
+    let (_client, mut peer) = scripted(&budget, vec![Step::WantWrite, Step::Closed], vec![]);
+    let wake = Wake::new().unwrap();
+    let mailbox = Mailbox::new(&wake, 1);
+    assert!(peer.io_turn(true, false, false, &mailbox, 1).is_ok());
+    assert_eq!(peer.read_cross, Some(1));
+    assert!(peer.io_turn(false, true, false, &mailbox, 2).is_err());
+    assert!(peer.ended && peer.read_cross.is_none() && peer.read_retry.is_none());
+    assert!(peer.write_retry.is_none());
+    // An authenticated terminal read permits a shutdown alert when no write
+    // remains committed; uncertainty from the previous WANT is over.
+    assert!(peer.handle(PeerError::Close) == false);
+    let ready = Readiness::new().unwrap();
+    ready.add_tls_socket(peer.fd(), token(0, 1)).unwrap();
+    let mut slot = Slot { generation: 1, opening: None, peer: Some(peer), shutting: None, closing: None };
+    retire(&mut slot, &ready, token(0, 1), 2).unwrap();
+    assert!(slot.peer.is_none() && slot.shutting.is_none() && slot.closing.is_some());
+}
+
+#[test]
+fn tls_read_half_close_keeps_bounded_followup_until_authenticated_end() {
+    let budget = BodyBudget::new(APPLICATION_BYTES);
+    let mut reads = Vec::new();
+    for _ in 0..17 { reads.push(Step::Bytes(1)); }
+    reads.push(Step::Closed);
+    let (_client, mut peer) = scripted(&budget, reads, vec![]);
+    // Complete ordinary H2 initial settings without touching the foreign mock.
+    assert_eq!(peer.session.output().unwrap().unwrap().len(), 27);
+    peer.session.wrote(27).unwrap();
+    peer.session.receive(&[0,0,0,4,0,0,0,0,0], 0).unwrap();
+    assert_eq!(peer.session.output().unwrap().unwrap().len(), 9);
+    peer.session.wrote(9).unwrap();
+    peer.session.receive(&[0,0,0,4,1,0,0,0,0], 0).unwrap();
+    peer.wire.input = vec![0,0,8,6,0,0,0,0,0,1,2,3,4,5,6,7,8];
+    let wake = Wake::new().unwrap();
+    let mailbox = Mailbox::new(&wake, 1);
+    // RDHUP is represented as read=true, end=false; do not treat as full HUP.
+    assert!(peer.io_turn(true, false, false, &mailbox, 1).is_ok());
+    assert_eq!(peer.wire.seen_reads.len(), TLS_STEPS);
+    assert!(peer.immediate && !peer.ended);
+    assert!(peer.io_turn(true, false, false, &mailbox, 2).is_err());
+    assert_eq!(peer.wire.seen_reads.len(), 18); // final plaintext byte and authenticated close
+    assert!(peer.ended && !peer.immediate);
+}
+
+#[test]
+fn tls_full_hup_or_error_never_calls_provider_or_rearms_retry() {
+    let budget = BodyBudget::new(APPLICATION_BYTES);
+    let (_client, mut peer) = scripted(&budget, vec![], vec![]);
+    let wake = Wake::new().unwrap();
+    let mailbox = Mailbox::new(&wake, 1);
+    assert!(peer.io_turn(false, false, true, &mailbox, 1).is_err());
+    assert!(peer.wire.seen_reads.is_empty() && peer.wire.seen_writes.is_empty());
+    assert!(!peer.ended);
+}
+
+#[test]
+fn tls_full_terminal_event_wins_over_fatal_session_timeout() {
+    let budget = BodyBudget::new(APPLICATION_BYTES);
+    let (_client, mut peer) = scripted(&budget, vec![], vec![]);
+    let wake = Wake::new().unwrap();
+    let mailbox = Mailbox::new(&wake, 1);
+    // Initial SETTINGS are on the wire and acknowledged, then an incomplete
+    // request field block expires. Normally this is a protocol Fatal capable
+    // of queuing GOAWAY; full transport HUP must win instead.
+    assert_eq!(peer.session.output().unwrap().unwrap().len(), 27);
+    peer.session.wrote(27).unwrap();
+    peer.session.receive(&[0,0,0,4,0,0,0,0,0], 0).unwrap();
+    assert_eq!(peer.session.output().unwrap().unwrap().len(), 9);
+    peer.session.wrote(9).unwrap();
+    peer.session.receive(&[0,0,0,4,1,0,0,0,0], 0).unwrap();
+    assert!(peer.session.handshake_ready());
+    peer.session.receive(&[0,0,1,1,1,0,0,0,1,0x82], 0).unwrap();
+    assert!(matches!(peer.tick(WIRE_TIMEOUT), Err(PeerError::Fatal(_))));
+    let error = match peer.io_turn(true, true, true, &mailbox, WIRE_TIMEOUT) {
+        Err(error) => error, Ok(()) => panic!("full terminal followed normal turn"),
+    };
+    assert!(matches!(&error, PeerError::Close));
+    assert!(!peer.handle(error));
+    assert!(peer.wire.seen_reads.is_empty() && peer.wire.seen_writes.is_empty());
+    assert!(!peer.ended);
+    let ready = Readiness::new().unwrap();
+    ready.add_tls_socket(peer.fd(), token(0, 1)).unwrap();
+    let mut slot = Slot { generation: 1, opening: None, peer: Some(peer), shutting: None, closing: None };
+    retire(&mut slot, &ready, token(0, 1), WIRE_TIMEOUT).unwrap();
+    assert!(slot.peer.is_none() && slot.shutting.is_none() && slot.closing.is_none());
 }
