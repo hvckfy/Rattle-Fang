@@ -545,7 +545,7 @@ class Evidence(unittest.TestCase):
         self.assertEqual(REAL_COMPILER, "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0")
         # The count and the hash over the folders are those of the hosted A/A run 51781527614.
         self.assertEqual(REAL_IMAGES[:2], (1759, "0bbe1f9e537930b499621864a0ba557136df2e691b5976a519ded5bbe664d86e"))
-        # Each of the three is needed: two sources of a folder exchanged, one byte moved from one to the other, and a source more.
+        # Each of the pinned values is compared: with one of the real ones in its place, the small fixture is refused.
         with unittest.mock.patch.object(build, "COMPILED", REAL_COMPILER):
             self.refuse("another compiler than the pinned one", lambda made: None)
         for place in range(3):
@@ -621,6 +621,9 @@ class Evidence(unittest.TestCase):
             # The same content in another spelling has another hash than the record says.
             with self.assertRaisesRegex(build.Refused, "gives another record"):
                 check(*packed(lambda held: None, sealed=False))
+            for text in ("[" * 200_000, "no JSON", witness.replace('"sizeBytes":"', '"sizeBytes":Infinity,"x":"', 1)):
+                with self.subTest(text[:10]), self.assertRaisesRegex(build.Refused, "is malformed"):
+                    check(lzma.compress(text.encode(), preset=0), dict(found, witness_sha256=hashlib.sha256(text.encode()).hexdigest()))
             for content in (b"", b"no archive", lzma.compress(witness.encode())[:-20], lzma.compress(b"\xff")):
                 with self.subTest(content[:10]), self.assertRaisesRegex(build.Refused, "cannot be read"):
                     check(content)

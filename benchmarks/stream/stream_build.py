@@ -607,7 +607,7 @@ def check_witness(record, folder):
         raise Refused(f"the witness of {record['arm']} cannot be read: {error!r}") from error
     try:
         again = record_of(witness, {name: record[name] for name in GIVEN})
-    except (KeyError, TypeError, IndexError, AttributeError, StopIteration) as error:
+    except (KeyError, TypeError, IndexError, AttributeError, StopIteration, RecursionError, ArithmeticError, json.JSONDecodeError) as error:
         raise Refused(f"the witness of {record['arm']} is malformed: {error!r}") from error
     need(json.loads(json.dumps(again)) == record, f"the witness of {record['arm']} gives another record")
 
