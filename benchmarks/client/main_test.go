@@ -256,6 +256,29 @@ func TestHeartbeatReportsBrokenReads(t *testing.T) {
 	}
 }
 
+func TestHeartbeatFailureIsNotARequestError(t *testing.T) {
+	timer := &fakeTimer{steps: make(chan func([]byte) (int, error)), closed: make(chan struct{})}
+	go func() { timer.steps <- expire(8, 1) }()
+	open := openTimer
+	openTimer = func() (io.ReadCloser, error) { return timer, nil }
+	defer func() { openTimer = open }()
+	var requests atomic.Int32
+	server := plaintextServer(func() {
+		if requests.Add(1) == 1 {
+			timer.steps <- expire(8, 0) // Returns when the reader takes it.
+		}
+	})
+	defer server.Close()
+	want, _ := lookup("plaintext")
+	got := measure(server.Listener.Addr().String(), want, 2, 4, 4, false, 0, 100)
+	if len(got.LatencyNS) != 8 || len(got.Errors) != 0 {
+		t.Fatalf("the requests do not all count as successes: %+v", got)
+	}
+	if got.HeartbeatError == "" || !got.failed() {
+		t.Fatalf("the failed heartbeat is hidden: %+v", got)
+	}
+}
+
 func TestHeartbeatRunsUntilItIsStopped(t *testing.T) {
 	timer, err := periodicTimer(time.Millisecond)
 	if err != nil {
@@ -300,7 +323,8 @@ func TestRateCountsTheDelayBehindASlowResponse(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", got)
 	}
 	// The slow response alone takes many intervals.
-	if got.HeartbeatNS != heartbeatInterval.Nanoseconds() || got.HeartbeatExpirations == 0 {
+	if got.HeartbeatNS != heartbeatInterval.Nanoseconds() || got.HeartbeatExpirations == 0 ||
+		got.HeartbeatError != "" || got.failed() {
 		t.Fatalf("the heartbeat did not run: %+v", got)
 	}
 	for i, latency := range got.LatencyNS {

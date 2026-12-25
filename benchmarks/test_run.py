@@ -8,7 +8,7 @@ from unittest.mock import call, patch
 
 from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
-                 observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections,
+                 observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections, request_phase,
                  run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
                  memory_cases, process_memory, stack_mapping_residency, server_command, sse_cases, trace_overhead, unavailable,
                  verify_backlog, waiting_cases, waiting_async_cases)
@@ -739,6 +739,23 @@ class RateTests(unittest.TestCase):
         raw["late_ns"].pop()
         with self.assertRaisesRegex(ValueError, "incomplete"):
             rate_metrics(raw, 1000, 2)
+
+    def test_a_failed_heartbeat_rejects_the_sample_but_counts_every_request(self):
+        for change, code, status in (({}, 0, "passed"), ({"heartbeat_error": "broken timer"}, 1, "failed"),
+                                     # The generator must not hide the failure behind a clean exit.
+                                     ({"heartbeat_error": "broken timer"}, 0, "failed")):
+            raw = dict(rate_raw(count=8), errors=[], connections=rated_connections(2, 4, 4), **change)
+            with self.subTest(change=change, code=code), tempfile.TemporaryDirectory() as temp, \
+                    patch("run.tcp_snapshot"), patch("run.context_switches"), \
+                    patch("run.pinned", side_effect=lambda command, env, cpus: (command, env)):
+                client = Path(temp) / "client"
+                client.write_text(f"#!{sys.executable}\nprint({json.dumps(json.dumps(raw))})\nraise SystemExit({code})\n")
+                client.chmod(0o755)
+                result, _ = request_phase(str(client), 1, "plaintext", 2, 4, 4, Path(temp), "measurement", {}, cpus=[0, 1],
+                                          diagnostic={"trace": False, "stagger_ms": 0, "rate": 1000})
+            self.assertEqual((result["status"], result["successes"], result["errors"], result["unattempted"]), (status, 8, 0, 0))
+            self.assertEqual(result.get("heartbeat_error"), change.get("heartbeat_error"))
+            self.assertEqual("load" in result, status == "passed")
 
     def test_the_heartbeat_is_required_and_kept(self):
         load = rate_metrics(rate_raw(), 1000, 2)

@@ -64,6 +64,11 @@ type result struct {
 	// The heartbeat runs only with an offered rate.
 	HeartbeatNS          int64  `json:"heartbeat_ns,omitempty"`          // Its interval.
 	HeartbeatExpirations uint64 `json:"heartbeat_expirations,omitempty"` // Those read while the schedule ran.
+	HeartbeatError       string `json:"heartbeat_error,omitempty"`       // Not a request error, but it fails the sample.
+}
+
+func (out *result) failed() bool {
+	return len(out.Errors) != 0 || out.HeartbeatError != ""
 }
 
 // All offsets use the same monotonic clock origin: batch barrier release.
@@ -304,6 +309,9 @@ func periodicTimer(interval time.Duration) (*os.File, error) {
 	return timer, nil
 }
 
+// Tests replace the timer to make it fail.
+var openTimer = func() (io.ReadCloser, error) { return periodicTimer(heartbeatInterval) }
+
 // heartbeat reads the expirations of a timer in the background until it is stopped.
 type heartbeat struct {
 	timer       io.ReadCloser
@@ -421,7 +429,7 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	var beat *heartbeat
 	var expired uint64
 	if plan != nil {
-		timer, err := periodicTimer(heartbeatInterval)
+		timer, err := openTimer()
 		if err == nil {
 			beat, err = newHeartbeat(timer)
 		}
@@ -443,7 +451,7 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 		out.HeartbeatNS = heartbeatInterval.Nanoseconds()
 		out.HeartbeatExpirations = beat.expirations.Load() - expired
 		if err := beat.stop(); err != nil {
-			out.Errors = append(out.Errors, err.Error())
+			out.HeartbeatError = err.Error()
 		}
 	}
 	out.Workers = traces
@@ -486,7 +494,7 @@ func main() {
 	if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
 		log.Fatal(err)
 	}
-	if len(out.Errors) != 0 {
+	if out.failed() {
 		os.Exit(1)
 	}
 }

@@ -540,6 +540,7 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         completed.returncode == 0 and not raw["errors"]
         and len(times) == expected and raw["connections"] == expected_connections
         and raw["elapsed_ns"] > 0
+        and "heartbeat_error" not in raw
         and (rated or "heartbeat_ns" not in raw)  # Readiness, warm-up and unpaced samples have none.
     )
     mixed_times = None
@@ -568,6 +569,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
                if diagnostic and diagnostic.get("extended_tail") else {}),
         } if correct else None,
     }
+    if "heartbeat_error" in raw:
+        result["heartbeat_error"] = raw["heartbeat_error"]  # Not a request, so not part of the counts above.
     if mixed_times is not None:
         result["mixed_latency"] = mixed_times
     if rated and correct:
