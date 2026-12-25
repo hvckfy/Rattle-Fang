@@ -322,18 +322,17 @@ type heartbeat struct {
 }
 
 // newHeartbeat returns after the first expiration, so a schedule never starts without a working timer.
-func newHeartbeat(timer io.ReadCloser) (*heartbeat, error) {
+// On an error, the timer is closed and its reader has ended.
+func newHeartbeat(timer io.ReadCloser, limit time.Duration) (*heartbeat, error) {
 	beat := &heartbeat{timer: timer, active: make(chan struct{}), ended: make(chan error, 1)}
 	go func() { beat.ended <- beat.read() }()
 	select {
 	case <-beat.active:
 		return beat, nil
 	case err := <-beat.ended:
-		timer.Close()
-		return nil, err
-	case <-time.After(timeout):
-		timer.Close()
-		return nil, errors.New("the heartbeat timer does not expire")
+		return nil, errors.Join(err, timer.Close())
+	case <-time.After(limit):
+		return nil, errors.Join(errors.New("the heartbeat timer does not expire"), beat.stop())
 	}
 }
 
@@ -433,7 +432,7 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	if plan != nil {
 		timer, err := openTimer()
 		if err == nil {
-			beat, err = newHeartbeat(timer)
+			beat, err = newHeartbeat(timer, timeout)
 		}
 		if err != nil {
 			log.Fatal(err)
