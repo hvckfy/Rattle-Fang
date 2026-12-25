@@ -58,7 +58,7 @@ class Case:
     @property
     def length(self):
         """How many waves one connection carries before the next one follows it."""
-        return min(self.waves, LIFETIME // self.batch) if self.persistent else h.STREAMS // self.batch
+        return self.waves if self.persistent else h.STREAMS // self.batch
 
     def offset(self, lane):
         """Lanes that are staggered start evenly spread over one period, and not all at once."""
@@ -83,7 +83,7 @@ class Case:
             return
         if self.late_bytes or self.hold_ms or self.early_release or self.batch not in (1, 8):
             raise ValueError("invalid stream controls")
-        if self.persistent and self.batch * self.hz > 48:
+        if self.persistent and (self.waves * self.batch > LIFETIME or self.batch * self.hz > 48):
             raise ValueError("persistent schedule has insufficient headroom")
         if not self.persistent and (self.staggered or self.lanes != LANES):
             raise ValueError("only persistent connections are staggered or more than four")
@@ -128,13 +128,16 @@ def unblock(client, streams):
             yield stream
 
 
-def run_streams(case, load, origin, data, cpus):
+def run_streams(case, load, begin, data, cpus):
     # The barrier records actual occupancy with every lane's connection established.
-    # Connection rotation and that observation remain in elapsed time and CPU.
+    # Connection rotation and that observation remain in elapsed time and CPU. Connections that stay open are different:
+    # the clocks and the schedule start behind this barrier, so their setup is neither in the CPU time nor in a first launch.
     def observe():
         observed = load.settle(case.idle + case.lanes)
         data["occupied"].append(observed)
         require(observed == case.idle + case.lanes, f"expected {case.idle + case.lanes} sockets, saw {observed}")
+        if case.persistent:
+            begin()
 
     ready = threading.Barrier(case.lanes, action=observe, timeout=h.TIMEOUT)
     length = case.length
@@ -152,6 +155,7 @@ def run_streams(case, load, origin, data, cpus):
                     block_window(client)
                 established = time.monotonic_ns()
                 ready.wait()
+                origin = data["origin_ns"]
                 earliest = 0
                 for i, (ids, request) in enumerate(batches):
                     due = origin + (first + i) * case.period + case.offset(index)
@@ -162,16 +166,19 @@ def run_streams(case, load, origin, data, cpus):
                         end = time.monotonic_ns()
                         data["streams"].append([index, first, sid, due - origin, start - origin, end - origin])
                     if case.persistent:
-                        # Never catch up after a stall by spending the stream
-                        # allowance twice. Pace from the last completed batch.
-                        earliest = time.monotonic_ns() + case.batch * SECOND // 56
+                        # After a stall, catch up at no more than 56 streams a second, below the server's 64. This counts from
+                        # the send. From the response, every answer slower than 3 ms would delay the next send at 48 a second.
+                        earliest = start + case.batch * SECOND // 56
                 client.finish()
                 data["connections"].append([index, first, opened - origin, established - origin, time.monotonic_ns() - origin])
 
     with ThreadPoolExecutor(max_workers=case.lanes) as pool:
         tasks = [pool.submit(lane, i) for i in range(case.lanes)]
-        for task in tasks:
-            task.result()
+        failures = [error for task in tasks if (error := task.exception())]
+    # A lane that fails breaks the barrier for the others. Name what broke it, and every other failure.
+    causes = [error for error in failures if not isinstance(error, threading.BrokenBarrierError)] or failures
+    data["errors"].extend([h.kind_of(error), str(error)] for error in causes)
+    require(not causes, f"{len(failures)} of {case.lanes} connections failed")
 
 
 def run_closes(case, load, origin, data):
@@ -230,16 +237,22 @@ def exercise(pid, port, case, data, cpus):
         held = [stack.enter_context(h.Client(port)) for _ in range(case.idle)]
         data["idle_before"] = load.occupied()
         require(data["idle_before"] == case.idle, "initial idle count mismatch")
-        before = counters(pid)
-        origin = before["wall_ns"] + 5_000_000
-        data.update(before=before, origin_ns=origin, occupied=[], streams=[], connections=[], ends=[], cohorts=[])
+        data.update(occupied=[], streams=[], connections=[], ends=[], cohorts=[])
+
+        def begin():
+            before = counters(pid)
+            data.update(before=before, origin_ns=before["wall_ns"] + 5_000_000)
+
+        if not case.persistent:
+            begin()
         if case.closing:
-            run_closes(case, load, origin, data)
+            run_closes(case, load, data["origin_ns"], data)
         else:
-            run_streams(case, load, origin, data, cpus)
+            run_streams(case, load, begin, data, cpus)
         data["idle_after"] = load.settle(case.idle)
         finish = time.monotonic_ns()
         # Include the last offer interval. Do not truncate an overrun.
+        before, origin = data["before"], data["origin_ns"]
         wait_until(origin + case.window)
         after = counters(pid)
         data.update(after=after, finish_ns=finish)
@@ -257,6 +270,11 @@ def percentile(values, percent):
 
 def distribution(values):
     return dict(count=len(values), maximum=max(values), **{f"p{pct}": percentile(values, pct) for pct in PERCENTILES})
+
+
+def rate(times):
+    """Events a second between the first and the last of them, without the window's lead and tail."""
+    return (len(times) - 1) * SECOND / (max(times) - min(times))
 
 
 def summarize(case, data):
@@ -297,12 +315,23 @@ def summarize(case, data):
     # Keep the generic single-interpreter CPU limit. Separately mark cases
     # where a full period slips or the offered window overruns materially.
     overrun = max(0, data["finish_ns"] - data["origin_ns"] - case.window)
+    spans = {}
+    if case.persistent and case.batch == 1:
+        lanes = [[row for row in data["streams"] if row[0] == lane] for lane in range(case.lanes)]
+        spans = dict(sent_ops_s=sum(rate([row[4] for row in rows]) for rows in lanes), answered_ops_s=sum(rate([row[5] for row in rows]) for rows in lanes),
+                     closest_sends_ns=min(after[4] - before[4] for rows in lanes for before, after in zip(sorted(rows, key=lambda row: row[2]), sorted(rows, key=lambda row: row[2])[1:])))
     limited = client > h.SATURATED or missed > 0.01 * len(lag) or overrun > 0.01 * case.window
     return dict(expected=expected, completed=completed, requested_ops_s=case.hz * case.per_wave,
                 completed_ops_s=completed / seconds, client_cores=client, server_cores=totals["server_ns"] / wall,
                 server_us=totals["server_ns"] / completed / 1000, client_us=totals["client_ns"] / completed / 1000,
-                missed=missed, launches=len(lag), overrun_ns=overrun, client_saturated=client > h.SATURATED,
+                **spans, late_1ms=sum(delay > 1_000_000 for delay in lag), missed=missed, launches=len(lag), overrun_ns=overrun, client_saturated=client > h.SATURATED,
                 limited=limited, latency_ns={key: distribution(values) for key, values in dict(lag=lag, **series).items()})
+
+
+def topology(cpus):
+    """The socket, core and sibling threads that Linux reports for each logical CPU."""
+    root = Path("/sys/devices/system/cpu")
+    return {cpu: {name: (root / f"cpu{cpu}/topology" / name).read_text().strip() for name in ("physical_package_id", "core_id", "thread_siblings_list")} for cpu in sorted(cpus)}
 
 
 def placements(cpus):
@@ -354,7 +383,8 @@ def sample(binary, case, placement, log):
                 data["exit"] = server.returncode
                 if output:
                     log.with_suffix(".profile").write_bytes(output)
-                require(data["alive"] and server.returncode == 0, "server did not stop normally")
+                if not data["alive"] or server.returncode:
+                    data["errors"].append(["Failure", f"server did not stop normally: exit {server.returncode}, {'running' if data['alive'] else 'gone'} at the end"])
     except Exception as error:
         data["errors"].append([h.kind_of(error), str(error)])
     finally:
@@ -367,13 +397,14 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def run(plan, binaries, directory):
+def run(plan, binaries, directory, declared=None):
     directory.mkdir()
     meta = dict(binaries={arm: sha256(path) for arm, path in binaries.items()},
                 client=h.digests((*h.HARNESS, "h2_paced.py", *h.FIXTURE)),
                 processor=h.processor(Path("/proc/cpuinfo").read_text()), python=sys.version,
                 interpreter=sha256(sys.executable), ticks=os.sysconf("SC_CLK_TCK"), limits=h.kernel_limits(),
-                affinity=sorted(os.sched_getaffinity(0)), server=h.SERVER_LIMITS,
+                affinity=sorted(os.sched_getaffinity(0)), topology=topology(os.sched_getaffinity(0)), kernel=[os.uname().release, os.uname().version],
+                declared=declared or {}, server=h.SERVER_LIMITS,
                 plan=[[rep, placement, arm, asdict(case)] for rep, placement, arm, case in plan])
     (directory / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
     with (directory / "samples.jsonl").open("x") as stream:
@@ -422,44 +453,65 @@ def persistent():
 
 
 def summary(rows):
-    """Every sample, then how far copies of one server differ in the medians of their four samples and in P99.9. Nothing is left out."""
+    """Every sample, failed ones included, then how far copies of one server differ. A mark there says that a limited sample is among them."""
     def ms(value):
         return "n/a" if value is None else f"{value / 1e6:.3f}"
-    lines = ["| Connections | Placement | Copy | Repetition | Offered/s | Achieved/s | Late start P50, P99, max ms | Launches late by a period | Client cores | Server cores "
-             "| Stream P50, P99, P99.9, max ms | From due time P50, P99, P99.9 ms | Limited |", "| --- " * 13 + "|"]
+
+    def tail(series):
+        return ", ".join(ms(series[name]) for name in ("p50", "p99", "p99.9", "maximum"))
+
+    lines = ["| Connections | Placement | Copy | Repetition | Offered/s | Sent/s | Answered/s | Late start P50, P99, P99.9, max ms | Late by 1 ms | Late by a period "
+             "| Client cores | Server cores | Send to response P50, P99, P99.9, max ms | Due time to response P50, P99, P99.9, max ms | Limited |", "| --- " * 15 + "|"]
     rows = [row for row in rows if row["repetition"]]
     for row in rows:
+        name = f"| {row['case']['lanes']} | {row['placement']} | {row['arm']} | {row['repetition']} "
+        if row["errors"]:
+            lines.append(name + "| " * 10 + f"| failed: {'; '.join(': '.join(error) for error in row['errors'])} |".replace("\n", " "))
+            continue
         found, latency = row["metrics"], row["metrics"]["latency_ns"]
-        lag, stream, due = latency["lag"], latency["stream"], latency["scheduled"]
-        lines.append(f"| {row['case']['lanes']} | {row['placement']} | {row['arm']} | {row['repetition']} | {found['requested_ops_s']} | {found['completed_ops_s']:.2f} "
-                     f"| {ms(lag['p50'])}, {ms(lag['p99'])}, {ms(lag['maximum'])} | {found['missed']}/{found['launches']} | {found['client_cores']:.3f} | {found['server_cores']:.3f} "
-                     f"| {ms(stream['p50'])}, {ms(stream['p99'])}, {ms(stream['p99.9'])}, {ms(stream['maximum'])} | {ms(due['p50'])}, {ms(due['p99'])}, {ms(due['p99.9'])} "
-                     f"| {'client CPU' if found['client_saturated'] else 'schedule' if found['limited'] else 'no'} |")
-    lines += ["", "| Connections | Placement | Measure | The four copies | Largest above smallest |", "| --- " * 5 + "|"]
-    measures = {"stream P50 ms": lambda found: found["latency_ns"]["stream"]["p50"] / 1e6, "stream P99 ms": lambda found: found["latency_ns"]["stream"]["p99"] / 1e6,
-                "server CPU us/stream": lambda found: found["server_us"]}
-    for lanes, placement in sorted({(row["case"]["lanes"], row["placement"]) for row in rows}):
-        copies = [[row for row in rows if (row["case"]["lanes"], row["placement"], row["arm"]) == (lanes, placement, arm)] for arm in COPIES]
-        found = {name: [statistics.median(measure(row["metrics"]) for row in own) for own in copies] for name, measure in measures.items()}
-        found["stream P99.9 ms, four samples together"] = [percentile([end - sent for row in own for *_, sent, end in row["streams"]], 99.9) / 1e6 for own in copies]
+        lines.append(f"{name}| {found['requested_ops_s']} | {found['sent_ops_s']:.2f} | {found['answered_ops_s']:.2f} | {tail(latency['lag'])} "
+                     f"| {found['late_1ms']}/{found['launches']} | {found['missed']}/{found['launches']} | {found['client_cores']:.3f} | {found['server_cores']:.3f} "
+                     f"| {tail(latency['stream'])} | {tail(latency['scheduled'])} | {'client CPU' if found['client_saturated'] else 'schedule' if found['limited'] else 'no'} |")
+    lines += ["", "| Connections | Placement | Measure | The four copies | Largest above smallest | Limited samples of each copy |", "| --- " * 6 + "|"]
+    medians = {"send to response P50 ms": lambda found: found["latency_ns"]["stream"]["p50"] / 1e6, "send to response P99 ms": lambda found: found["latency_ns"]["stream"]["p99"] / 1e6,
+               "server CPU us/stream": lambda found: found["server_us"]}
+    together = {"late start": (3, 4), "send to response": (4, 5), "due time to response": (3, 5)}
+    for lanes, placement in dict.fromkeys((row["case"]["lanes"], row["placement"]) for row in rows):
+        copies = [[row for row in rows if (row["case"]["lanes"], row["placement"], row["arm"], row["errors"]) == (lanes, placement, arm, [])] for arm in COPIES]
+        if any(len(own) != len(SQUARE) for own in copies):
+            lines.append(f"| {lanes} | {placement} | incomplete: {', '.join(str(len(own)) for own in copies)} of {len(SQUARE)} samples | | | |")
+            continue
+        found = {f"{name}, median of four samples": [statistics.median(measure(row["metrics"]) for row in own) for own in copies] for name, measure in medians.items()}
+        for name, (first, last) in together.items():
+            found[f"{name} P99.9 ms, four samples together"] = [percentile([stream[last] - stream[first] for row in own for stream in row["streams"]], 99.9) / 1e6 for own in copies]
+        limited = ", ".join(str(sum(row["metrics"]["limited"] for row in own)) for own in copies)
         for name, values in found.items():
-            lines.append(f"| {lanes} | {placement} | {name} | {', '.join(f'{value:.3f}' for value in values)} | {100 * (max(values) / min(values) - 1):.2f}% |")
+            lines.append(f"| {lanes} | {placement} | {name} | {', '.join(f'{value:.3f}' for value in values)} | {100 * (max(values) / min(values) - 1):.2f}% | {limited} |")
     return "\n".join(lines) + "\n"
 
 
-if __name__ == "__main__":
+def main(arguments=None):
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--persistent", action="store_true", help="connections that stay open, with four copies of the server")
-    args = parser.parse_args()
-    if args.persistent:
-        copies = args.directory.with_name(args.directory.name + "-copies")
-        copies.mkdir()
-        run(list(persistent()), {arm: Path(shutil.copy(args.binary, copies / arm)).resolve() for arm in COPIES}, args.directory)
+    parser.add_argument("--provenance", type=Path, help="lines of name=value about the build, kept as declared and not checked")
+    args = parser.parse_args(arguments)
+    declared = h.provenance(args.provenance.read_text()) if args.provenance else {}
+    if not args.persistent:
+        run(list(calibration()), {"ordinary": args.binary.resolve()}, args.directory, declared)
+        return
+    copies = args.directory.with_name(args.directory.name + "-copies")
+    copies.mkdir()
+    try:
+        run(list(persistent()), {arm: Path(shutil.copy(args.binary, copies / arm)).resolve() for arm in COPIES}, args.directory, declared)
+    finally:
+        # A failed sample ends the run. What was measured until then, and the failure, are still summed up.
         with (args.directory / "samples.jsonl").open() as stream:
             (args.directory / "summary.md").write_text(summary(list(map(json.loads, stream))))
-    else:
-        run(list(calibration()), {"ordinary": args.binary.resolve()}, args.directory)
+
+
+if __name__ == "__main__":
+    main()
