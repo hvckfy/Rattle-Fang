@@ -5,7 +5,7 @@ with a synchronous gate and an optional dedicated bounded worker owner. It uses 
 and [randomness, equality, and cleansing adapter](../fang-tls-openssl/README.md)
 without adding a cryptographic implementation, a second provider family,
 or a dependency to core Fang. The fixed synchronous profile was merged in [#488](https://github.com/hvckfy/Rattle-Fang/pull/488).
-The dedicated worker slice of [#379](https://github.com/hvckfy/Rattle-Fang/issues/379) merged in [#515](https://github.com/hvckfy/Rattle-Fang/pull/515) at exact `e37232d116ebff0b89bc7097482b0d6652a3c6cf` after the [hosted provider/worker gate](https://github.com/hvckfy/Rattle-Fang/actions/runs/51716117743). The next prepared-credential owner candidate requires fresh exact hosted proof and compatibility verification; this is not authenticated serving.
+The dedicated worker slice of [#379](https://github.com/hvckfy/Rattle-Fang/issues/379) merged in [#515](https://github.com/hvckfy/Rattle-Fang/pull/515) at exact `e37232d116ebff0b89bc7097482b0d6652a3c6cf` after the [hosted provider/worker gate](https://github.com/hvckfy/Rattle-Fang/actions/runs/51716117743). The prepared-credential owner merged in [#519](https://github.com/hvckfy/Rattle-Fang/pull/519) after [exact hosted provider/ownership gate](https://github.com/hvckfy/Rattle-Fang/actions/runs/51734858747). The consuming coordinator wait candidate below requires fresh exact hosted verification; neither slice is authenticated serving.
 
 ## Supported profile
 
@@ -125,7 +125,7 @@ fn main() {
 }
 ```
 
-### Prepared credential owner (candidate)
+### Prepared credential owner
 
 For a separately decoded credential, `prepare_hash(decoded_len)` or
 `prepare_verify(decoded_len)` checks the same real retained slot,
@@ -166,6 +166,42 @@ after return, then publishes its exact result or drops it if cancelled.
 No new KDF can be admitted using a running cancelled job's refund until
 that actual operation has returned.
 
+### Consuming coordinator wait (candidate)
+
+`PasswordTicket::into_wait(self)` transfers the same unique admitted ticket
+into a move-only `PasswordWait` and one move-only `PasswordCancellation`.
+The latter is inert on drop; consuming its `cancel(self)` explicitly
+invalidates that ticket generation and not a later slot occupant.
+
+On a fixed bounded application coordinator thread, `wait(self)` returns
+`Ok(Some(PasswordCompletion))` once, `Ok(None)` for cancelled/gone or
+`Err(QueueError::Busy)` for a full waiter allowance. Busy consumes and
+cancels the ticket rather than retaining unbounded stale waiters. The
+shared condition variable sleeps and rechecks the exact generation under
+the state lock; producer finish, cancel and owner stop broadcast only
+outside that lock after their actual state transition. Waiter admission
+is bounded by the existing retained slot count, even if a cancelled
+waiter is not yet scheduled. Do not start a thread per ticket.
+
+The caller's separate deadline/peer cancellation owner must invoke the
+paired cancellation handle; this wait does not have an autonomous wall
+clock deadline or forcibly interrupt native work. Cancellation can wake
+a waiting coordinator while the running KDF still owns its real resource
+charges. Never run this consuming wait on a network worker and never hold
+a database lease while committing or awaiting credential work. The
+condition-variable API does not wake a Fang HTTP connection directly.
+
+Cancellation invalidates delivery only while the result is still owned by
+the queue. It cannot revoke a completion already consumed by `wait(self)`.
+When a deadline, peer close or cancellation races Ready, the application
+must revalidate the exact live HTTP slot identity/generation, deadline and
+cancellation authority before publishing a response. A successful wait
+alone is not permission to publish, authenticate or write session state.
+The state mutex may contend and the pinned condition-variable notice
+counter wraps; this interface does not guarantee lock-free or wait-free
+progress, scheduler fairness, a hard deadline, or a global process-memory
+bound. Its charge is scoped to the existing owner and retained waiters.
+
 `drain(self)` closes admission, finishes already queued and running jobs,
 and joins workers; outstanding tickets may still consume their results.
 Uncommitted preparations cannot commit after drain/shutdown, are not
@@ -174,7 +210,7 @@ awaited by worker joins and retain their actual charge until disposal.
 delivery, disables running delivery and joins the actual workers.
 Thread-start refusal returns WorkerStart and already started workers are
 closed and joined. Shutdown/drain can block until native KDF return;
-there is no forced provider abort, retry, deadline or panic recovery.
+there is no forced provider abort, retry, autonomous provider deadline or panic recovery.
 Do not run shutdown, drain, or wait loops on network workers, and do not
 hold a DB lease while awaiting password work. HTTP late-completion wiring
 is a separate #508 task.
@@ -221,7 +257,7 @@ worker/queue slot admission, aggregate credential bounds, queue room,
 exact addition/refund, combined queued/preparing positions and non-wrapping generation/equality. The [dual-owner semantic mutation gate](tests/check_queue_proofs.py) retains the original 13 named defects and adds five combined pending-count defects, with two equivalent and restored positive builds and uncached native tests. Its finite diagnostic parser rejects missing, repeated, misattributed and unrelated errors; only actual dual theorem failures count. Native
 controlled-held-work tests exercise real queue state, cancellation,
 slot reuse/stale completion and the gate permit; actual native worker
-and independent consumer tests exercise the selected real provider. New controlled tests use the same private commit transaction under a distinct lock holder, verify that Busy leaves the exact charge live until disposal, and exercise actual owner drain/cancel joins with an outstanding preparation. Hosted compile-only external controls require the precise move/borrow/Clone-bound rejection after a positive build and restore the positive source afterwards; they are not a concurrent ownership theorem.
+and independent consumer tests exercise the selected real provider. New controlled tests use the same private commit transaction under a distinct lock holder, verify that Busy leaves the exact charge live until disposal, and exercise actual owner drain/cancel joins with an outstanding preparation. Hosted compile-only external controls require the precise move/borrow/Clone-bound rejection after a positive build and restore the positive source afterwards; they are not a concurrent ownership theorem. The consuming wait candidate adds bounded waiter charging using the existing scalar contracts, exact generation rechecks, a two-waiter broadcast/cancel witness, stale cancellation and running resource retention, actual provider delivery through a coordinator and separate external move-only wait/cancel controls. Fresh exact hosted verification for this candidate is required.
 No whole PHC grammar, concurrent ownership, timing, cryptographic
 strength or total erasure theorem is claimed.
 The [exact conditional ledger](expected-axioms.txt) extends the existing
