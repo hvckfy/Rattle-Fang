@@ -2116,6 +2116,7 @@ FANG_SOURCE_PATHS = [
     "src/lib.rt",
     "src/mime.rt",
     "src/pool.rt",
+    "src/pool/identity.rt",
     "src/protocol.rt",
     "src/protocol/chunk_data.rt",
     "src/protocol/framing.rt",
@@ -2174,12 +2175,19 @@ def verify(value, provider, target, ledger, head):
     linux_hash, linux_hash_id = producer("linux_logic.hashes", REPO + r"//bazel:linux_logic", "Action")
     core, core_id = producer("checked_logic", REPO + r"//bazel:checked_logic", "RattleLogic")
     core_hash, core_hash_id = producer("logic.hashes", REPO + r"//bazel:logic", "Action")
+    compiler_hash, compiler_hash_id = producer("compiler_logic.hashes",
+        REPO + r"//bazel:compiler_logic", "Action")
+    stated_hash, stated_hash_id = producer("stated_logic.hashes",
+        REPO + r"//bazel:stated_logic", "Action")
     require(linux_hash_id in graph.inputs(linux) and core_id in graph.inputs(linux)
-            and core_hash_id in graph.inputs(core) and core_hash_id in graph.inputs(linux_hash),
+            and core_hash_id in graph.inputs(core) and core_hash_id in graph.inputs(linux_hash)
+            and stated_hash_id in graph.inputs(core_hash)
+            and compiler_hash_id in graph.inputs(stated_hash),
             "detached checked logic or hash producer")
     records = {name: graph.describe(action, identifier) for name, action, identifier in (
         ("linux_logic", linux, linux_id), ("linux_hash", linux_hash, linux_hash_id),
-        ("core_logic", core, core_id), ("core_hash", core_hash, core_hash_id))}
+        ("core_logic", core, core_id), ("core_hash", core_hash, core_hash_id),
+        ("stated_hash", stated_hash, stated_hash_id), ("compiler_hash", compiler_hash, compiler_hash_id))}
     checked = {}
     compiler = None
     logic_chain = {}
@@ -2361,37 +2369,46 @@ def verify(value, provider, target, ledger, head):
         return entry
 
     def validate_logic_chain(repository):
-        # Actual pinned logic.bzl:_logic_impl enumerates every source
-        # path in each ordered hash_library.sh invocation. Linux hashes
-        # concatenate the exact core predecessor and hash only its host
-        # extension. Bind the real script, roots, source arguments and
-        # declared IDs in both directions, then the checked-logic actions
-        # and every scoped proof consume precisely these logical sources.
+        # Actual pinned bazel/BUILD.bazel has four logic hash layers
+        # (compiler -> stated -> logic -> linux), not two. logic.bzl
+        # concatenates only the immediate base hash and hashes only
+        # that stage's new sources. The two checked-logic actions then
+        # read the complete inherited source inventory and final hash.
         script = "external/" + repository + "/bazel/hash_library.sh"
-        old_sources = set()
-        for is_linux, hash_action, hash_id, logic_action, logic_id, root_name in (
-                (False, core_hash, core_hash_id, core, core_id, "core"),
-                (True, linux_hash, linux_hash_id, linux, linux_id, "linux")):
-            roots = logic_root_specs(repository, is_linux)
-            expected_roots = [name + "=" + place for name, place in roots.items()]
-            require(len(roots) == (42 if is_linux else 41), "wrong pinned logic root count")
-            additions = ({name: roots[name] for name in ("RattleLinuxHost",)}
-                         if is_linux else roots)
+        all_roots = logic_root_specs(repository, True)
+        root_names = tuple(all_roots)
+        require(len(root_names) == 42
+                and root_names[15] == "RattleRoutines"
+                and root_names[16] == "RattleCallTable"
+                and root_names[36] == "RattleSwapping"
+                and root_names[37] == "text"
+                and root_names[40] == "RattleReordering"
+                and root_names[41] == "RattleLinuxHost",
+                "wrong pinned logic stage partitions")
+        stages = (
+            ("compiler_hash", "compiler_logic", compiler_hash, compiler_hash_id,
+             None, root_names[:16], 494, 494),
+            ("stated_hash", "stated_logic", stated_hash, stated_hash_id,
+             compiler_hash_id, root_names[16:37], 1017, 1511),
+            ("core_hash", "logic", core_hash, core_hash_id,
+             stated_hash_id, root_names[37:41], 238, 1749),
+            ("linux_hash", "linux_logic", linux_hash, linux_hash_id,
+             core_hash_id, root_names[41:], 10, 1759),
+        )
+        logical_prefix = directory / "external" / repository / "bazel"
+        normalize = lambda label: "@@" + label.lstrip("@")
+        inherited = set()
+        cumulative_roots = []
+        final_sources = {}
+        for record_name, owner_name, hash_action, hash_id, predecessor, names, added_count, total_count in stages:
+            additions = {name: all_roots[name] for name in names}
             hash_path = graph.path(hash_id)
-            expected_hash_owner = "@@" + repository + "//bazel:" + (
-                "linux_logic" if is_linux else "logic")
-            expected_logic_owner = "@@" + repository + "//bazel:" + (
-                "checked_linux_logic" if is_linux else "checked_logic")
-            normalize = lambda label: "@@" + label.lstrip("@")
-            require(normalize(graph.owner(hash_action)) == expected_hash_owner
-                    and normalize(graph.owner(logic_action)) == expected_logic_owner
-                    and hash_path == str(directory / "external" / repository / "bazel" /
-                                         ("linux_logic.hashes" if is_linux else "logic.hashes"))
-                    and graph.path(logic_id) == str(directory / "external" / repository / "bazel" /
-                                                  ("checked_linux_logic" if is_linux else "checked_logic"))
+            expected_owner = "@@" + repository + "//bazel:" + owner_name
+            require(normalize(graph.owner(hash_action)) == expected_owner
+                    and hash_path == str(logical_prefix / (owner_name + ".hashes"))
                     and {int(i) for i in hash_action["outputIds"]} == {hash_id}
-                    and {int(i) for i in logic_action["outputIds"]} == {logic_id},
-                    "wrong exact logic/hash producer outputs")
+                    and hash_id not in graph.inputs(hash_action),
+                    "wrong exact logical hash producer output role")
             script_id = declared(hash_action, script, source=True)
             hash_args = graph.command(hash_action)
             header = "set -e\nexec > " + hash_path + "\n"
@@ -2399,13 +2416,14 @@ def verify(value, provider, target, ledger, head):
             require(len(matching) == 1, "wrong exact logical hash action shell")
             commands = matching[0][len(header):].splitlines()
             predecessors = {i for i in graph.inputs(hash_action) if graph.path(i).endswith(".hashes")}
-            if is_linux:
-                require(predecessors == {core_hash_id} and commands
-                        and commands[0] == "cat " + graph.path(core_hash_id),
+            if predecessor is None:
+                require(not predecessors, "unexpected compiler logical hash predecessor")
+            else:
+                require(predecessors == {predecessor} and commands
+                        and commands[0] == "cat " + graph.path(predecessor)
+                        and len(output_producers.get(predecessor, [])) == 1,
                         "detached exact logical hash predecessor")
                 commands = commands[1:]
-            else:
-                require(not predecessors, "unexpected core logical hash predecessor")
             require(len(commands) == len(additions), "wrong exact logical hash root count")
             current = set()
             by_root = {}
@@ -2429,13 +2447,42 @@ def verify(value, provider, target, ledger, head):
             require(current == {i for i in graph.inputs(hash_action)
                                 if graph.path(i).endswith(".antt")},
                     "unselected or detached logical hash sources")
-            require(not old_sources.intersection(current), "repeated inherited logical hash source")
-            sources = old_sources | current
-            require(len(sources) == (1759 if is_linux else 1749),
-                    "wrong exact pinned logical source count")
+            require(not inherited.intersection(current) and len(current) == added_count,
+                    "repeated or inconsistent exact stage logical hash source")
+            inherited |= current
+            cumulative_roots.extend(name + "=" + place for name, place in additions.items())
+            require(len(inherited) == total_count, "wrong exact pinned logical source count")
+            records[record_name].update(script_id=script_id, source_ids_by_root=by_root,
+                predecessor_id=predecessor, added_source_count=added_count,
+                cumulative_source_count=total_count, cumulative_root_count=len(cumulative_roots),
+                arguments_sha256=hashlib.sha256(json.dumps(hash_args, separators=(",", ":")).encode()).hexdigest())
+            if record_name in ("core_hash", "linux_hash"):
+                final_sources[record_name] = (set(inherited), list(cumulative_roots))
+
+        # Only the final core and Linux hashes have checked-logic
+        # producers. The Linux proof cache copies the exact checked core
+        # predecessor, not either of the unhashed/intermediate stages.
+        for is_linux, hash_id, logic_action, logic_id, root_name in (
+                (False, core_hash_id, core, core_id, "core"),
+                (True, linux_hash_id, linux, linux_id, "linux")):
+            sources, expected_roots = final_sources[root_name + "_hash"]
+            roots = logic_root_specs(repository, is_linux)
+            require(expected_roots == [name + "=" + place for name, place in roots.items()]
+                    and len(roots) == (42 if is_linux else 41)
+                    and len(sources) == (1759 if is_linux else 1749),
+                    "wrong complete pinned logical source closure")
+            expected_logic_owner = "@@" + repository + "//bazel:" + (
+                "checked_linux_logic" if is_linux else "checked_logic")
+            require(normalize(graph.owner(logic_action)) == expected_logic_owner
+                    and graph.path(logic_id) == str(logical_prefix / (
+                        "checked_linux_logic" if is_linux else "checked_logic"))
+                    and {int(i) for i in logic_action["outputIds"]} == {logic_id}
+                    and logic_id not in graph.inputs(logic_action),
+                    "wrong exact checked-logic output role")
             logic_args = graph.command(logic_action)
             require(flag_value(logic_args, "--output") == graph.path(logic_id)
-                    and graph.flag_input(logic_action, logic_args, "--logic-hashes", hash_id) == hash_path
+                    and graph.flag_input(logic_action, logic_args, "--logic-hashes", hash_id) == graph.path(hash_id)
+                    and {i for i in graph.inputs(logic_action) if graph.path(i).endswith(".hashes")} == {hash_id}
                     and values(logic_args, "--logic") == expected_roots
                     and sources == {i for i in graph.inputs(logic_action)
                                     if graph.path(i).endswith(".antt")},
@@ -2444,21 +2491,23 @@ def verify(value, provider, target, ledger, head):
                                   if Path(graph.path(i)).name in ("checked_logic", "checked_linux_logic")}
             require(logic_predecessors == ({core_id} if is_linux else set()),
                     "wrong exact checked logic predecessor")
-            # Validate the actual compiler shell also from the same
-            # producer; the unselected raw command is never retained.
             executable, eid = compiler
             require(eid in graph.inputs(logic_action)
                     and sum(word.count('exec ' + executable + ' "$@"')
                             for word in logic_args) == 1,
                     "checked logic does not use exact compiler")
+            if is_linux:
+                # The exact pinned _checked_logic_impl copies the checked
+                # base cache before invoking the same compiler.
+                copy_word = "cp -RL " + graph.path(core_id) + "/. " + graph.path(logic_id)
+                chmod_word = "chmod -R u+w " + graph.path(logic_id)
+                require(sum(word.count(copy_word) for word in logic_args) == 1
+                        and sum(word.count(chmod_word) for word in logic_args) == 1,
+                        "checked Linux logic does not copy exact checked base")
             logic_chain[is_linux] = {"roots": expected_roots, "sources": sources}
             records[root_name + "_logic"].update(compiler=eid, logic_root_count=len(roots),
                 logic_source_ids=sorted(sources), hash_id=hash_id,
                 predecessor_id=core_id if is_linux else None)
-            records[root_name + "_hash"].update(script_id=script_id, source_ids_by_root=by_root,
-                predecessor_id=core_hash_id if is_linux else None,
-                arguments_sha256=hashlib.sha256(json.dumps(hash_args, separators=(",", ":")).encode()).hexdigest())
-            old_sources = sources
 
     def checked_action(name, action, identifier, step, crate, tests=False):
         nonlocal compiler
@@ -3564,7 +3613,9 @@ def controls(value, provider, target, ledger, head):
         reject("changed-actual-named-logic-root-" + name, args_change(index,
                lambda a, r=selected_root: a.__setitem__(a.index(r), r + "/other")),
                "wrong exact named logic root selection")
-    for record_name, filename in (("core_hash", "logic.hashes"), ("linux_hash", "linux_logic.hashes")):
+    for record_name, filename in (("compiler_hash", "compiler_logic.hashes"),
+            ("stated_hash", "stated_logic.hashes"), ("core_hash", "logic.hashes"),
+            ("linux_hash", "linux_logic.hashes")):
         record = baseline["producer_records"][record_name]
         idx = action_index(filename)
         bad = copy.deepcopy(value)
@@ -3600,12 +3651,49 @@ def controls(value, provider, target, ledger, head):
             words[i] = "\n".join(lines)
         reject("omitted-hash-root-command-" + record_name, args_change(idx, drop_hash_root),
                "wrong exact logical hash root count")
-    predecessor = baseline["producer_records"]["core_hash"]["artifact_id"]
-    reject("detached-linux-hash-predecessor", inputs_change(action_index("linux_logic.hashes"),
-           lambda ids: ids.remove(predecessor)))
+    for record_name, filename, predecessor_name in (
+            ("stated_hash", "stated_logic.hashes", "compiler_hash"),
+            ("core_hash", "logic.hashes", "stated_hash"),
+            ("linux_hash", "linux_logic.hashes", "core_hash")):
+        predecessor = baseline["producer_records"][predecessor_name]["artifact_id"]
+        predecessor_path = baseline["producer_records"][predecessor_name]["output"]
+        stage_id = baseline["producer_records"][record_name]["artifact_id"]
+        stage_path = baseline["producer_records"][record_name]["output"]
+        idx = action_index(filename)
+        reject("detached-hash-predecessor-" + record_name, inputs_change(idx,
+               lambda ids, p=predecessor: ids.remove(p)))
+        reject("hash-own-output-as-input-" + record_name, inputs_change(idx,
+               lambda ids, p=stage_id: ids.add(p)), "wrong exact logical hash producer output role")
+        def drop_stage_cat(words, path=stage_path, prior=predecessor_path):
+            i = next(i for i, word in enumerate(words) if word.startswith("set -e\nexec > " + path + "\n"))
+            old = "cat " + prior + "\n"
+            require(words[i].count(old) == 1, "wrong real stage predecessor command")
+            words[i] = words[i].replace(old, "", 1)
+        reject("omitted-real-hash-predecessor-cat-" + record_name, args_change(idx, drop_stage_cat),
+               "detached exact logical hash predecessor")
+        def wrong_stage_cat(words, path=stage_path, prior=predecessor_path):
+            i = next(i for i, word in enumerate(words) if word.startswith("set -e\nexec > " + path + "\n"))
+            old = "cat " + prior + "\n"
+            require(words[i].count(old) == 1, "wrong real stage predecessor command")
+            words[i] = words[i].replace(old, "cat " + path + "\n", 1)
+        reject("wrong-real-hash-predecessor-cat-" + record_name, args_change(idx, wrong_stage_cat),
+               "detached exact logical hash predecessor")
+    compiler_hash_index = action_index("compiler_logic.hashes")
+    false_predecessor = baseline["producer_records"]["stated_hash"]["artifact_id"]
+    reject("invented-compiler-hash-predecessor", inputs_change(compiler_hash_index,
+           lambda ids: ids.add(false_predecessor)), "unexpected compiler logical hash predecessor")
     logic_id = baseline["producer_records"]["core_logic"]["artifact_id"]
     reject("detached-linux-checked-predecessor", inputs_change(action_index("checked_linux_logic"),
            lambda ids: ids.remove(logic_id)))
+    exact_core_logic = baseline["producer_records"]["core_logic"]["output"]
+    exact_linux_logic = baseline["producer_records"]["linux_logic"]["output"]
+    def wrong_checked_base_copy(words):
+        original = "cp -RL " + exact_core_logic + "/. " + exact_linux_logic
+        i = next(i for i, word in enumerate(words) if original in word)
+        require(words[i].count(original) == 1, "wrong real checked base command")
+        words[i] = words[i].replace(original, "cp -RL decoy/. " + exact_linux_logic, 1)
+    reject("wrong-real-checked-linux-base-copy", args_change(action_index("checked_linux_logic"),
+           wrong_checked_base_copy), "checked Linux logic does not copy exact checked base")
     reject("detached-logic-producer-source", inputs_change(action_index("checked_logic"),
            lambda ids: ids.remove(logic_source_id)), "wrong exact checked logic roots or source inputs")
 
@@ -3688,6 +3776,7 @@ def controls(value, provider, target, ledger, head):
         for name,suffix in (("fang.contracts","specs/HeadLines.antt"),
                             ("fang.theorem","proofs/Invariants.antt"),
                             ("fang.rti","src/protocol/head_lines.rt"),
+                            ("fang.rti","src/pool/identity.rt"),
                             ("fang_jose.rti","src/policy.rt")):
             drop_source(name,suffix)
 
