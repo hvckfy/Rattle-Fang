@@ -367,6 +367,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
   - **Objective:** Support common content delivery without path traversal or unsafe rendering.
   - **Current slice:** Bounded in-memory attachment responses with an application-chosen ASCII filename. The [consumer fixture](tests/consumer/attachment_example.rt) serves fixed bytes on literal GET and HEAD routes.
   - **MIME slice:** [`mime_type_for_name`](docs/DESIGN.md#mime-types-by-name) maps a fixed extension set on application-provided names and falls back to `application/octet-stream`.
+  - **Embedded asset evaluation (#164):** The [optional generated-source example](docs/STATIC_ASSETS_EVALUATION.md) has an explicit bounded manifest and a separate consumer; exact hosted proof-cost, executable-size and wire evidence is required before acceptance. No runtime filesystem access or new Fang API is introduced.
   - **Planned:** Rooted static files, conditional response behavior as supported, and template integration only with contextual escaping and pinned source.
   - **Dependencies:** FANG-013, FANG-016.
   - **Acceptance:** Hosted tests cover traversal/encoded paths, symlink and root policy, missing files, response limits, and HTML escaping. Do not expose arbitrary filesystem paths.

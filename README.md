@@ -22,6 +22,8 @@ The descriptions below cover `master`. Download the `v0.2.0` source archive and 
 
 ## Optional packages and developer tools
 
+The [build-time embedded static asset evaluation](docs/STATIC_ASSETS_EVALUATION.md) is an opt-in generated-source consumer example, not a Fang runtime feature, default build step or package dependency. Its hosted proof-cost and executable-size measurements require independent review.
+
 The independent experimental modules below are available from the default-branch checkout, not bundled dependencies of the core or separately published registry releases. Their package documentation specifies compatible toolchains, limits, and verified scope.
 
 | Module | Scope |

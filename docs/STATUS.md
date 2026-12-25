@@ -124,6 +124,8 @@ FANG-024's filesystem-backed serving is blocked at pinned Rattle revision [`3237
 
 Do not use a pathname-prefix check, pre-open metadata check, nonblocking flag, or successful runner probe as a confinement guarantee. Reopen rooted serving only with a contract or verified wrapper that anchors lookup to a retained directory object, fails closed on unsupported resolution, and provides a safe regular-file handle without first opening a special file. Any operator-controlled publication-tree, permissions, writer, or mount policy remains an explicit deployment assumption until separately established. HTML-text escaping is independent of filesystem access and does not complete FANG-024.
 
+The [build-time embedded static asset evaluation](STATIC_ASSETS_EVALUATION.md) is a separate generated-source consumer experiment. Its build-only file acquisition and hosted proof/size measurements do not establish runtime file confinement or clear #110.
+
 ## Transport integration evaluation
 
 FANG-026 evaluates transport integration at pinned Rattle revision [`3237c1496bb7566637d2bacf51c67d8c984d4e56`](https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56). Fang implements explicit bounded WebSocket upgrades over HTTP/1.1 in the concurrent server. A separate optional buffered HTTPS module with opt-in bounded persistence exists; the bounded cleartext HTTP/2 listener passed hosted pilot verification.
