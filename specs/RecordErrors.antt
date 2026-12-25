@@ -13,17 +13,17 @@ status _ = Status.BadRequest
 abbrev pub Text : Type 0
 Text = RefValue (List ℕ)
 
-abbrev pub text : List ℕ → Text
-text spelled = record { now = spelled }
+abbrev pub borrow : List ℕ → Text
+borrow spelled = record { now = spelled }
 
 -- The code and the field name. The name is the application's own, so no submitted byte is reported.
 abbrev pub described : RecordError → Option (Text × Option Text)
-described RecordError.Document = Some (text (bytes "invalid_document"), None)
-described RecordError.NotObject = Some (text (bytes "not_an_object"), None)
-described RecordError.TooManyFields = Some (text (bytes "too_many_fields"), None)
-described (RecordError.Missing name) = Some (text (bytes "missing"), Some name)
-described (RecordError.Duplicate name) = Some (text (bytes "duplicate"), Some name)
-described (RecordError.WrongType name) = Some (text (bytes "wrong_type"), Some name)
-described (RecordError.OutOfRange name) = Some (text (bytes "out_of_range"), Some name)
-described (RecordError.Invalid name) = Some (text (bytes "invalid"), Some name)
+described RecordError.Document = Some (borrow (bytes "invalid_document"), None)
+described RecordError.NotObject = Some (borrow (bytes "not_an_object"), None)
+described RecordError.TooManyFields = Some (borrow (bytes "too_many_fields"), None)
+described (RecordError.Missing name) = Some (borrow (bytes "missing"), Some name)
+described (RecordError.Duplicate name) = Some (borrow (bytes "duplicate"), Some name)
+described (RecordError.WrongType name) = Some (borrow (bytes "wrong_type"), Some name)
+described (RecordError.OutOfRange name) = Some (borrow (bytes "out_of_range"), Some name)
+described (RecordError.Invalid name) = Some (borrow (bytes "invalid"), Some name)
 described RecordError.Internal = None
