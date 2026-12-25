@@ -32,11 +32,70 @@ TESTS = {
     "owner/terminal-HUP-after-fatal-tick": ("tls_full_terminal_event_wins_over_fatal_session_timeout",),
 }
 SCHEME = "owner/scheme-caller-must-be-https"
+# The insufficient-count mutant weakens all three supported MOD-count
+# variants; the actual hosted witness fails both TLS and legacy/lasting
+# tests. Bind exact per-mutant failure tuples, never an allowed failure set.
 PROF = {
-    "profiler/TLS-MOD-extra-call-undetected": "test_mod_anchors_require_exact_tls_method_and_four_calls",
-    "profiler/mixed-prior-current-anchors": "test_h2_session_variants_pin_context_and_positive_write_progress",
-    "profiler/MOD-branch-not-exact": "test_mod_anchors_require_exact_tls_method_and_four_calls",
+    "profiler/TLS-MOD-extra-call-undetected": (
+        "test_mod_anchors_require_exact_tls_method_and_four_calls",
+        "test_mod_anchors_require_expected_legacy_and_lasting_counts",
+    ),
+    "profiler/mixed-prior-current-anchors": ("test_h2_session_variants_pin_context_and_positive_write_progress",),
+    "profiler/MOD-branch-not-exact": ("test_mod_anchors_require_exact_tls_method_and_four_calls",),
 }
+# Complete 49-case inventory reconciled to source and the actual positive
+# profiler gate on this branch. A missing test cannot hide in all mutants.
+PROFILER_INVENTORY = (
+    "test_actual_h2_source_has_all_selected_instrumentation_anchors",
+    "test_anchor_rejects_missing_or_ambiguous_source",
+    "test_body_socket_span_wraps_read_once",
+    "test_churn_and_counter_decrease",
+    "test_collection_bound",
+    "test_cpu_uses_ticks_and_wall_seconds",
+    "test_deferred_publication_and_disposal_scope_anchors",
+    "test_deferred_wait_completion_and_pipeline_identity",
+    "test_generated_meter_proof_import_precedes_definitions",
+    "test_grpc_bridge_and_terminal_cursor_boundary",
+    "test_grpc_domain_and_exact_pre_grpc_vocabulary",
+    "test_h2_session_variants_pin_context_and_positive_write_progress",
+    "test_head_buffer_span_is_outside_the_head_loop",
+    "test_head_loop_is_instrumented_once_and_the_scanner_never",
+    "test_hpack_push_scope_is_only_the_call_and_keeps_stage_order",
+    "test_http2_explicit_domains_and_queue_dispositions",
+    "test_http2_queue_scope_stays_with_work_owner",
+    "test_identity_validation_rejects_dead_or_unreadable_process",
+    "test_legacy_actual_websocket_vocabulary_and_mixed_rejection",
+    "test_logical_counter_anchors_observe_actual_mutation",
+    "test_logical_counter_schema_loss_and_bounds",
+    "test_logical_target_checks_complete_rows_even_with_other_loss",
+    "test_logical_target_retains_prior_incomplete_attempt_on_fatal_failure",
+    "test_mapping_summary_discards_names_addresses",
+    "test_matched_websocket_zero_retained_session_pairs",
+    "test_memory_fields_do_not_invent_pss",
+    "test_mod_anchors_require_exact_tls_method_and_four_calls",
+    "test_mod_anchors_require_expected_legacy_and_lasting_counts",
+    "test_numbered_stage_identifiers_include_protocol_digit",
+    "test_paired_statistics_not_ratio_of_unpaired_medians",
+    "test_perf_counters_and_symbols",
+    "test_perf_discards_data_after_pid_reuse",
+    "test_perf_discards_even_if_intermediate_identity_was_lost",
+    "test_perf_refuses_reused_pid_before_attach",
+    "test_perf_stat_report_requires_measured_counters",
+    "test_perf_subprocess_limit_errors_fall_back",
+    "test_perf_syscall_counter_vocabulary",
+    "test_pipelined_response_parser_is_bounded_and_exact",
+    "test_schedstat_and_cpu_identity",
+    "test_schedstats_control_unavailable_is_not_zero_wait",
+    "test_shared_and_split_cpu_selection",
+    "test_stat_comm_parentheses",
+    "test_tail_handoffs_end_old_request_context",
+    "test_timeline_bounds_correlation_and_distribution",
+    "test_tls_bridge_stages_and_request_boundary",
+    "test_tls_domains_and_exact_prior_h2_vocabulary",
+    "test_trace_config_and_supported_readiness_anchors",
+    "test_websocket_correlation_is_session_only",
+    "test_websocket_lifetime_uses_separate_owner",
+)
 EXPECTED_THEOREMS = {"advance/zero-fabrication", "advance/exact-fit-rejected",
     "replaceable/offset-zero-reselect", "prefix/retry-length-substitution", "prefix/retry-exact-fit-refused"}
 EQUIVALENTS = {"equivalent/advance-commuted", "equivalent/prefix-positive"}
@@ -440,18 +499,23 @@ def profiler(work, witness=None):
     s = result.stdout
     total = re.findall(r"(?m)^Ran (\d+) tests? in [0-9.]+s$", s)
     names = re.findall(r"(?m)^(\w+) \(test_fang_prof\.\w+\.\w+\) \.\.\. (ok|FAIL|ERROR)$", s)
-    if len(total) != 1 or len(names) != int(total[0]) or len(set(n for n, _ in names)) != len(names):
-        raise AssertionError("profiler control inventory missing or duplicate")
-    failed = [n for n, status in names if status != "ok"]
+    if (total != [str(len(PROFILER_INVENTORY))]
+            or tuple(sorted(n for n, _ in names)) != PROFILER_INVENTORY):
+        raise AssertionError("profiler control inventory missing, duplicate or unexpected")
+    failed = tuple(n for n, status in names if status != "ok")
+    footers = re.findall(r"(?m)^(?:OK|FAILED[^\n]*)$", s)
+    errors = re.findall(r"(?m)^ERROR: (\w+) ", s)
+    failure_headers = tuple(re.findall(r"(?m)^FAIL: (\w+) ", s))
     if witness:
-        if (result.returncode != 1 or failed != [witness]
-                or re.findall(r"(?m)^FAIL: (\w+) ", s) != [witness]
-                or not re.search(r"(?m)^FAILED \(failures=1\)$", s)
-                or re.search(r"(?m)^ERROR:", s)):
-            raise AssertionError("profiler mutation not rejected by exact assertion")
-    elif result.returncode != 0 or failed or not re.search(r"(?m)^OK$", s):
+        if (result.returncode != 1 or failed != witness or failure_headers != witness
+                or footers != [f"FAILED (failures={len(witness)})"]
+                or errors or any(status == "ERROR" for _, status in names)):
+            raise AssertionError("profiler mutation not rejected by exact assertions")
+    elif result.returncode != 0 or failed or footers != ["OK"] or failure_headers or errors:
         raise AssertionError("profiler positive control failed")
-    return {"inventory": sorted(n for n, _ in names), "failed": failed}
+    if s.rstrip().splitlines()[-1] != footers[0]:
+        raise AssertionError("unexpected trailing profiler output")
+    return {"inventory": sorted(n for n, _ in names), "failed": list(failed)}
 
 def regular(path):
     if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:

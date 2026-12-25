@@ -144,7 +144,7 @@
     "path": "tools/fang-prof/prepare_core.py",
     "old": "    if text.count(original) != expected:\n        raise ValueError(f\"expected {expected} exact epoll MOD callsites\")",
     "new": "    if text.count(original) < expected:\n        raise ValueError(f\"expected {expected} exact epoll MOD callsites\")",
-    "witness": "test_mod_anchors_require_exact_tls_method_and_four_calls rejects fifth MOD"
+    "witness": "test_mod_anchors_require_exact_tls_method_and_four_calls rejects fifth MOD; test_mod_anchors_require_expected_legacy_and_lasting_counts rejects third legacy MOD"
   },
   {
     "name": "profiler/mixed-prior-current-anchors",

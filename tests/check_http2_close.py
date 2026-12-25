@@ -51,10 +51,13 @@ RUNTIME = (
      "closing::rest(self.left, received - received, elapsed,"),
 )
 
-# Both replace the oldest slot so far when there is none or this one is
-# strictly older, so the first of two equally old slots still wins.
-EQUIVALENT_SERVER = ("if !matches!(oldest, Some((_, since)) if since <= closing.since) {",
-                     "if oldest.map_or(true, |(_, since)| closing.since < since) {")
+# The TLS-capable owner compares the same sampled closing/shutdown time for
+# both slot variants. Preserve strictly oldest and first-equal choice in
+# the exact live free_slot match, without changing either transport arm.
+EQUIVALENT_SERVER = (
+    "        if !matches!(oldest, Some((_, other)) if other <= since) { oldest = Some((index, since)); }",
+    "        if oldest.map_or(true, |(_, other)| since < other) { oldest = Some((index, since)); }",
+)
 
 ERROR = re.compile(r"^error: (.*)\n[ ]+--> (\S+?):(\d+):\d+$", re.MULTILINE)
 ACTION = re.compile(

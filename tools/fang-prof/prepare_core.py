@@ -205,8 +205,8 @@ TAIL_HANDOFFS = {
 DEFERRED_LIFECYCLE = {
     "struct Suspended {\n    active: crate::suspend::Active,":
         "struct Suspended {\n    profile_wait: Option<crate::profile_meter::Scope>,\n    active: crate::suspend::Active,",
-    "Suspended { active, buffered, registered: false }":
-        "Suspended { active, buffered, registered: false, profile_wait: None }",
+    "Suspended { active, buffered, registered: false, permit }":
+        "Suspended { active, buffered, registered: false, permit, profile_wait: None }",
     "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
     "            slot.parked = Some(lease.connection);":
         "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
@@ -217,14 +217,12 @@ DEFERRED_LIFECYCLE = {
         "            }\n"
         "            slot.parked = Some(lease.connection);\n"
         "            crate::profile_meter::note_deferred_publication();",
-    "        let Some(pending) = lease.connection.deferred.take() else { return self.release(lease); };":
-        "        let Some(mut pending) = lease.connection.deferred.take() else { return self.release(lease); };\n"
+    "        if !refunded { drop(pending); return self.release(lease); }":
+        "        if !refunded { drop(pending); return self.release(lease); }\n"
         "        if let Some(mut wait) = pending.profile_wait.take() {\n"
         "            wait.set_completion(crate::profile_meter::Completion::Resumed);\n"
         "            drop(wait);\n"
         "        }",
-    "        let Lease { index, turn, connection } = lease;\n        let upgraded = connection.session.is_some();":
-        "        let Lease { index, turn, mut connection } = lease;\n        let upgraded = connection.session.is_some();",
     "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }":
         "        if let Some(pending) = &mut connection.deferred { drop(pending.profile_wait.take()); }\n"
         "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }",
@@ -249,10 +247,10 @@ WS_POOL = {
         "        let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
         "        let lifetime = crate::profile_meter::span(&crate::profile_meter::WS_SESSION, 0);\n"
         "        let buffered = input.bytes[input.next..input.end].to_vec();\n        input.next = 0;",
-    "        lease.connection.session = Some(Box::new(Session::new(handler, buffered, start)));":
+    "        lease.connection.session = Some(Box::new(UpgradedSession { session: Session::new(handler, buffered, start), permit }));":
         "        let mut session = Session::new(handler, buffered, start);\n"
         "        session.profile_lifetime = Some(lifetime);\n"
-        "        lease.connection.session = Some(Box::new(session));",
+        "        lease.connection.session = Some(Box::new(UpgradedSession { session, permit }));",
     "        if write_response(&mut lease.connection.stream, &head, true,\n"
     "            || remaining(start, self.config.write_timeout, self.config.write_timeout)) != Some(true) {":
         "        let written = {\n"
@@ -267,16 +265,16 @@ WS_POOL = {
     "        let upgraded = connection.session.is_some();":
         "        let upgraded = connection.session.is_some();\n"
         "        let _ws_context = if upgraded { Some(crate::profile_meter::enter_ws(index, connection.profile_generation)) } else { None };\n"
-        "        if let Some(session) = &mut connection.session { drop(session.profile_lifetime.take()); }\n"
+        "        if let Some(session) = &mut connection.session { drop(session.session.profile_lifetime.take()); }\n"
         "        let _ws_release = if upgraded { Some(crate::profile_meter::span(&crate::profile_meter::WS_RELEASE, 0)) } else { None };",
     "        if let Some(session) = &mut lease.connection.session {\n            if !self.may_continue()":
         "        if let Some(session) = &mut lease.connection.session {\n"
         "            let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
         "            if !self.may_continue()",
-    "            if let Some(session) = &mut connection.session {\n                session.abort":
+    "            if let Some(session) = &mut connection.session {\n                session.session.abort":
         "            if let Some(session) = &mut connection.session {\n"
         "                let _ws_context = crate::profile_meter::enter_ws(index, connection.profile_generation);\n"
-        "                session.abort",
+        "                session.session.abort",
 }
 
 WS_SESSION = {
