@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -99,6 +100,31 @@ class RSSDiagnostic(unittest.TestCase):
                 return ci.check_logs(root,expected)
             self.assertEqual(set(attempt(go,fang)),ci.LOG_NAMES)
             self.assertEqual(set(attempt(go,fang,expected=None)),ci.LOG_NAMES)
+            # Actual first invocation on a cold hosted Bazelisk installation,
+            # job160243684634. The literal pinned download line is allowed
+            # once, at the base version preface only, not as compiler output.
+            download=("2026/12/25 18:54:48 Downloading "
+                      "https://releases.bazel.build/9.3.1/release/bazel-9.3.1-linux-x86_64...\n")
+            version="bazel 9.3.1\n"
+            cold=fang.replace(version,download+version,1)
+            self.assertEqual(set(attempt(go,cold)),ci.LOG_NAMES)
+            self.assertEqual(set(attempt(go,cold.replace("2026/12/25 18:54:48","2027/01/02 00:01:02",1))),
+                             ci.LOG_NAMES)
+            wrong=(download.replace("9.3.1","9.3.2"),download.replace("linux-x86_64","linux-arm64"),
+                   download.replace("releases.bazel.build","untrusted.example.invalid"),
+                   download.replace("https://","http://"),download.replace("18:54:48","24:54:48"),
+                   download.replace("2026/12/25","2026/02/31"),download.replace("2026/12/25","2026/2/5"),
+                   download.replace("18:54:48 ","18:54:48  "),download.rstrip()+" extra\n")
+            for bad in wrong:
+                with self.assertRaises(ValueError):attempt(go,fang.replace(version,bad+version,1))
+            for bad in (fang.replace(version,download+download+version,1),
+                        fang.replace(version,version+download,1),
+                        envelopes[0]+envelopes[1].replace(version,download+version,1),
+                        download+fang,fang+download,
+                        cold.replace(version,version+download,1),
+                        fang.replace("INFO: Found 1 target...",download+"INFO: Found 1 target...",1)):
+                with self.assertRaises(ValueError):attempt(go,bad)
+
             for bad in (go.replace("RSS_GO_BUILD_OK","RSS_GO_BUILD_NO"),
                         go.replace("ok  \tcommand-line-arguments\t0.131s\n",""),
                         go.replace("0.131s","(cached)"),go.replace("0.131s","00.131s"),
@@ -130,6 +156,37 @@ class RSSDiagnostic(unittest.TestCase):
                         fang.replace("INFO: Found 1 target...","INFO: Found 1 target...\n"+terminal,1)):
                 with self.assertRaises(ValueError):attempt(go,bad)
             with self.assertRaises(ValueError):attempt(go,fang,expected="/other/controlled-bin")
+
+    def test_seal_refusal_reports_only_fixed_phase(self):
+        raw_marker="synthetic-private-log-or-path-marker"
+        with patch.object(ci.d,"hosted",side_effect=ValueError(raw_marker)):
+            with self.assertRaises(ci.SealRefusal) as failure:ci.manifest(None)
+        self.assertEqual(ci.refusal_message("seal-build",failure.exception),
+                         "RSS_CI_EVIDENCE_REFUSED stage=seal-build phase=hosted-checkout kind=SealRefusal")
+        self.assertNotIn(raw_marker,str(failure.exception))
+        self.assertNotIn(raw_marker,ci.refusal_message("seal-build",ValueError(raw_marker)))
+        self.assertIn("phase=unknown",ci.refusal_message("seal-build",ci.SealRefusal(raw_marker)))
+        self.assertNotIn(raw_marker,ci.refusal_message(raw_marker,ci.SealRefusal(raw_marker)))
+        # Later stage fixture: stub only preceding trusted checks, then
+        # deliberately refuse log validation; no compilation is performed.
+        with tempfile.TemporaryDirectory() as work:
+            root=Path(work);bundle=root/"bundle";bundle.mkdir();(bundle/"images").mkdir()
+            for name in ci.LOG_NAMES:(bundle/name).write_text("synthetic-log\n")
+            for name in ("run.json","jobs.json"):(root/name).write_text("{}\n")
+            env={"GITHUB_SHA":"b"*40,"RATTLE_COMMIT":ci.RATTLE,"RUNNER_TEMP":str(root)}
+            identity={"event":"pull_request","run_head_sha":"b"*40,"base_sha":"d"*40}
+            args=argparse.Namespace(repo=root,bundle=bundle,run_meta=root/"run.json",jobs_meta=root/"jobs.json")
+            with patch.dict(os.environ,env,clear=True), \
+                 patch.object(ci.d,"hosted",return_value=("8","1")), \
+                 patch.object(ci.d,"git",side_effect=[b"a"*40,b"b"*40]), \
+                 patch.object(ci,"run_identity",return_value=identity), \
+                 patch.object(ci,"event_checkout"), \
+                 patch.object(ci.subprocess,"check_output",side_effect=[b"bazel 9.3.1\n",b"go1.26.12\n"]), \
+                 patch.object(ci,"check_logs",side_effect=ValueError(raw_marker)):
+                with self.assertRaises(ci.SealRefusal) as failure:ci.manifest(args)
+            message=ci.refusal_message("seal-build",failure.exception)
+            self.assertEqual(message,"RSS_CI_EVIDENCE_REFUSED stage=seal-build phase=build-logs kind=SealRefusal")
+            self.assertNotIn(raw_marker,message)
 
     def build_metadata(self,manual=False):
         api_repo={"full_name":ci.REPO,"id":ci.REPO_ID}
@@ -361,6 +418,41 @@ class RSSDiagnostic(unittest.TestCase):
         ticks=iter(([0,1,2,3],[0,1,2]))
         with self.assertRaises(ValueError):
             m.observed_affinity(7,cohort,[0,1,2,3],f,Path("/unused"),lambda:next(ticks))
+
+    def test_pinned_helpers_restore_import_state(self):
+        # The ordinary suite imports run.py before executing tests. A
+        # permanent rebind makes patch("run.foo") miss those functions.
+        # Exercise both existing and absent bindings, success and failure.
+        missing=object();outer=sys.modules.get("run",missing);before=sys.path[:]
+        prior_values=(object(),None,missing)
+        try:
+            for prior in prior_values:
+                with self.subTest(present=prior is not missing,none=prior is None):
+                    if prior is missing:sys.modules.pop("run",None)
+                    else:sys.modules["run"]=prior
+                    run,ctl,prof=m.helpers()
+                    self.assertIs(ctl.run,run)
+                    self.assertIsNot(run,prior)
+                    self.assertTrue(callable(prof.snapshot))
+                    self.assertIs(sys.modules.get("run",missing),prior)
+                    self.assertEqual(sys.path,before)
+                    real=m.import_module
+                    for failed in ("rss_controlled","rss_fang_prof"):
+                        def refuse(name,path):
+                            if name==failed:
+                                self.assertIsNot(sys.modules["run"],prior)
+                                sys.path.insert(0,"synthetic-transient-path")
+                                raise RuntimeError("synthetic pinned helper import refusal")
+                            return real(name,path)
+                        with patch.object(m,"import_module",side_effect=refuse):
+                            with self.assertRaisesRegex(RuntimeError,"synthetic pinned helper import refusal"):
+                                m.helpers()
+                        self.assertIs(sys.modules.get("run",missing),prior)
+                        self.assertEqual(sys.path,before)
+        finally:
+            sys.path[:]=before
+            if outer is missing:sys.modules.pop("run",None)
+            else:sys.modules["run"]=outer
 
     def test_actual_receipt_and_physical_renewal(self):
         # Finite harmless ELF-shaped bytes; not an executable fixture or a

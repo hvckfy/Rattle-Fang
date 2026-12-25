@@ -337,13 +337,24 @@ def helpers():
     for path,expected in ((HERE/"run.py",RUN_SHA),(HERE/"controlled.py",CONTROLLED_SHA),
                           (PROJECT/"tools/fang-prof/fang_prof.py",PROF_SHA)):
         require(sha(regular(path))==expected,"original trusted benchmark/profiler helper changed")
-    sys.path.insert(0,str(HERE))
-    run=import_module("run",HERE/"run.py");sys.modules["run"]=run
-    ctl=import_module("rss_controlled",HERE/"controlled.py")
-    prof=import_module("rss_fang_prof",PROJECT/"tools/fang-prof/fang_prof.py")
-    require(ctl.ARMS==ARMS and ctl.SQUARE==SQUARE and ctl.REQUESTS==65536 and
-            (WORKLOAD,CLIENTS) in ctl.CELLS,"different original ordinary cell")
-    return run,ctl,prof
+    # controlled.py imports its adjacent "run" once and keeps that module
+    # object. Bind only while loading the exact pinned helper, then restore
+    # the caller's module/path state even if an import or check raises.
+    # Otherwise unittest discovery retains functions from its old run
+    # module while patch("run...") silently targets our replacement.
+    missing=object();previous_run=sys.modules.get("run",missing);previous_path=sys.path[:]
+    try:
+        sys.path.insert(0,str(HERE))
+        run=import_module("run",HERE/"run.py");sys.modules["run"]=run
+        ctl=import_module("rss_controlled",HERE/"controlled.py")
+        prof=import_module("rss_fang_prof",PROJECT/"tools/fang-prof/fang_prof.py")
+        require(ctl.run is run and ctl.ARMS==ARMS and ctl.SQUARE==SQUARE and ctl.REQUESTS==65536 and
+                (WORKLOAD,CLIENTS) in ctl.CELLS,"different original ordinary cell/helper binding")
+        return run,ctl,prof
+    finally:
+        sys.path[:]=previous_path
+        if previous_run is missing:sys.modules.pop("run",None)
+        else:sys.modules["run"]=previous_run
 
 def field(mapping,name):
     x=mapping.get(name)

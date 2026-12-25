@@ -5,6 +5,7 @@ No project execution here. The workflow runs original compilation separately;
 the admitted diagnostic images must be the exact original measured bytes.
 """
 import argparse
+from datetime import datetime
 import io
 import os
 from pathlib import Path
@@ -50,6 +51,14 @@ def check_log(path):
 
 GO_OK=re.compile(r"ok +\tcommand-line-arguments\t(?:0|[1-9][0-9]*)\.[0-9]{3}s\Z")
 BAZEL_OK=re.compile(r"INFO: Build completed successfully, [1-9][0-9]* total actions\Z")
+# Bazelisk can download the pinned Bazel on the FIRST version check.
+# This exact stderr shape was present in actual job160243684634 before
+# the first "bazel 9.3.1"; it is neither a compiler terminal nor an error.
+BAZELISK_FETCH=re.compile(r"[1-9][0-9]{3}/(?:0[1-9]|1[0-2])/(?:0[1-9]|[12][0-9]|3[01]) "
+                          r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] Downloading "
+                          r"https://releases\.bazel\.build/9\.3\.1/release/bazel-9\.3\.1-linux-x86_64\.\.\.\Z")
+BAZELISK_HINT=re.compile(r"(?i)(?:^\s*[0-9]{4}/[0-9]{1,2}/[0-9]{1,2} [0-9:]+ Downloading\b|"
+                         r"Downloading https://releases\.bazel\.build/)")
 # Refuse actual compiler/tool terminal failures, including progress-prefix
 # diagnostics. The original scope is fallback-default, not a proof claim.
 FATAL=re.compile(r"(?i)^(?:\[[0-9]+ / [0-9]+\] )?(?:(?:INFO|WARNING): )?"
@@ -70,14 +79,23 @@ def digest_path(line,kind):
               "wrong exact built binary digest path suffix")
     return "/"+"/".join(parts[:-1])
 
+def bazelisk_fetch(line):
+    if BAZELISK_FETCH.fullmatch(line) is None:return False
+    try:datetime.strptime(line[:19],"%Y/%m/%d %H:%M:%S")
+    except ValueError:return False
+    return True
+
 def envelope(side,rows):
     rev={"base":d.BASE,"head":d.HEAD}[side]
     suffix=f"revision={rev} tree={d.TREES[side]}"
     d.require(len(rows)>=7 and rows[0]=="RSS_SERVER_BUILD_BEGIN "+suffix and
-              rows[1]=="bazel "+BAZEL and rows[-1]=="RSS_SERVER_BUILD_OK "+suffix,
-              "wrong ordered original Bazel envelope")
+              rows[-1]=="RSS_SERVER_BUILD_OK "+suffix,"wrong ordered original Bazel envelope")
+    version_at=1
+    if side=="base" and bazelisk_fetch(rows[1]):
+        version_at=2
+    d.require(rows[version_at]=="bazel "+BAZEL,"wrong exact original Bazel version preface")
     parent=digest_path(rows[-2],side)
-    compile_rows=rows[2:-2]
+    compile_rows=rows[version_at+1:-2]
     targets=[i for i,line in enumerate(compile_rows) if line=="Target //:fang_server up-to-date:"]
     success=[i for i,line in enumerate(compile_rows) if BAZEL_OK.fullmatch(line)]
     d.require(len(targets)==len(success)==1 and targets[0]+1<success[0] and
@@ -90,7 +108,8 @@ def envelope(side,rows):
     for i,line in enumerate(compile_rows):
         d.require(FATAL.search(line.lstrip()) is None and
                   (TERMINAL_HINT.search(line) is None or i in (targets[0],targets[0]+1,success[0])) and
-                  line!="bazel "+BAZEL and PATH_LINE.fullmatch(line) is None,
+                  line!="bazel "+BAZEL and PATH_LINE.fullmatch(line) is None and
+                  BAZELISK_HINT.search(line) is None,
                   "unexpected fatal, malformed or misplaced Bazel terminal")
     return parent
 
@@ -221,40 +240,64 @@ def event_checkout(root,identity,workflow_sha):
                   payload["ref"]=="refs/heads/master" and payload["inputs"]["stage"]=="build",
                   "wrong actual default-master manual build event")
 
+SEAL_PHASES={"hosted-checkout","run-job","event-checkout","toolchain","bundle-inventory","build-logs",
+             "image-receipt","member-ledger","runner-source","manifest-write"}
+
+class SealRefusal(ValueError):
+    def __init__(self,phase):
+        self.phase=phase if phase in SEAL_PHASES else "unknown"
+        super().__init__("original-build evidence refused")
+
 def manifest(args):
-    build_run,attempt=d.hosted(build_only=True)
-    root=args.repo.resolve(strict=True)
-    workflow_sha=os.environ.get("GITHUB_SHA","")
-    tree=d.git(root,"rev-parse","HEAD^{tree}").decode()
-    d.require(d.COMMIT.fullmatch(workflow_sha) is not None and d.COMMIT.fullmatch(tree) is not None and
-              d.git(root,"rev-parse","HEAD").decode()==workflow_sha,"wrong actual build workflow checkout")
-    identity=run_identity(d.exact_json(d.regular(args.run_meta,1024*1024)),
-                          d.exact_json(d.regular(args.jobs_meta,1024*1024)),build_run,attempt,False)
-    event_checkout(root,identity,workflow_sha)
-    event=identity["event"];branch_head=identity["run_head_sha"];branch_base=identity["base_sha"]
-    d.require(os.environ.get("RATTLE_COMMIT")==RATTLE,"wrong actual original toolchain pin")
-    bazel=subprocess.check_output(["bazel","--version"],timeout=60).strip().decode()
-    go=subprocess.check_output(["go","env","GOVERSION"],timeout=60).strip().decode()
-    d.require(bazel=="bazel "+BAZEL and go==GO,"wrong actual original toolchain version")
-    bundle=args.bundle
-    d.require({p.name for p in bundle.iterdir()}==LOG_NAMES|{"images"},"wrong build artifact inventory")
-    logs=check_logs(bundle,str(Path(os.environ["RUNNER_TEMP"])/"controlled-bin"))
-    image_dir=bundle/"images";receipt_raw=d.regular(image_dir/"receipt.json",65536)
-    _,receipt=d.verified_images(image_dir,d.sha(receipt_raw))
-    d.require(receipt["admission_run"]==build_run and receipt["admission_attempt"]==attempt and
-              receipt["provenance"]["kind"]=="original-byte-equivalent","wrong actual original build receipt")
-    records={name:d.identity(d.regular(bundle/name,MAX_LOG if name in LOG_NAMES else d.MAX_FILE)) for name in FILES}
-    d.require(all(records[k]==v for k,v in logs.items()),"changed actual build logs")
-    result={"schema":"rss-original-build-2","repository":REPO,"workflow":WORKFLOW,
-            "run":build_run,"attempt":attempt,"event":event,"workflow_sha":workflow_sha,"workflow_tree":tree,
-            "branch_head":branch_head,"branch_base":branch_base,"event_identity":identity,"original_origin":d.ORIGIN,
-            "base":d.BASE,"head":d.HEAD,"trees":d.TREES,"binaries":d.ORIGINAL_BINARIES,
-            "original_recipe":d.ORIGINAL_INPUTS[".github/workflows/controlled-benchmark.yml"],
-            "proof_scope":"historical proof-enabled O3, fallback default; byte-equivalence only",
-            "toolchain":{"rattle":RATTLE,"bazel":BAZEL,"go":GO},"runner":runner(),
-            "diagnostic_sources":code_identity(root),"files":records,"receipt_sha256":d.sha(receipt_raw)}
-    d.write(bundle/"build.json",d.canonical(result))
-    print("Exact original image identities and actual build log ledger retained; separate review before sampling.")
+    phase="hosted-checkout"
+    try:
+        build_run,attempt=d.hosted(build_only=True)
+        root=args.repo.resolve(strict=True)
+        workflow_sha=os.environ.get("GITHUB_SHA","")
+        tree=d.git(root,"rev-parse","HEAD^{tree}").decode()
+        d.require(d.COMMIT.fullmatch(workflow_sha) is not None and d.COMMIT.fullmatch(tree) is not None and
+                  d.git(root,"rev-parse","HEAD").decode()==workflow_sha,"wrong actual build workflow checkout")
+        phase="run-job"
+        identity=run_identity(d.exact_json(d.regular(args.run_meta,1024*1024)),
+                              d.exact_json(d.regular(args.jobs_meta,1024*1024)),build_run,attempt,False)
+        phase="event-checkout"
+        event_checkout(root,identity,workflow_sha)
+        event=identity["event"];branch_head=identity["run_head_sha"];branch_base=identity["base_sha"]
+        phase="toolchain"
+        d.require(os.environ.get("RATTLE_COMMIT")==RATTLE,"wrong actual original toolchain pin")
+        bazel=subprocess.check_output(["bazel","--version"],timeout=60).strip().decode()
+        go=subprocess.check_output(["go","env","GOVERSION"],timeout=60).strip().decode()
+        d.require(bazel=="bazel "+BAZEL and go==GO,"wrong actual original toolchain version")
+        phase="bundle-inventory"
+        bundle=args.bundle
+        d.require({p.name for p in bundle.iterdir()}==LOG_NAMES|{"images"},"wrong build artifact inventory")
+        phase="build-logs"
+        logs=check_logs(bundle,str(Path(os.environ["RUNNER_TEMP"])/"controlled-bin"))
+        phase="image-receipt"
+        image_dir=bundle/"images";receipt_raw=d.regular(image_dir/"receipt.json",65536)
+        _,receipt=d.verified_images(image_dir,d.sha(receipt_raw))
+        d.require(receipt["admission_run"]==build_run and receipt["admission_attempt"]==attempt and
+                  receipt["provenance"]["kind"]=="original-byte-equivalent","wrong actual original build receipt")
+        phase="member-ledger"
+        records={name:d.identity(d.regular(bundle/name,MAX_LOG if name in LOG_NAMES else d.MAX_FILE)) for name in FILES}
+        d.require(all(records[k]==v for k,v in logs.items()),"changed actual build logs")
+        phase="runner-source"
+        result={"schema":"rss-original-build-2","repository":REPO,"workflow":WORKFLOW,
+                "run":build_run,"attempt":attempt,"event":event,"workflow_sha":workflow_sha,"workflow_tree":tree,
+                "branch_head":branch_head,"branch_base":branch_base,"event_identity":identity,"original_origin":d.ORIGIN,
+                "base":d.BASE,"head":d.HEAD,"trees":d.TREES,"binaries":d.ORIGINAL_BINARIES,
+                "original_recipe":d.ORIGINAL_INPUTS[".github/workflows/controlled-benchmark.yml"],
+                "proof_scope":"historical proof-enabled O3, fallback default; byte-equivalence only",
+                "toolchain":{"rattle":RATTLE,"bazel":BAZEL,"go":GO},"runner":runner(),
+                "diagnostic_sources":code_identity(root),"files":records,"receipt_sha256":d.sha(receipt_raw)}
+        phase="manifest-write"
+        d.write(bundle/"build.json",d.canonical(result))
+        print("Exact original image identities and actual build log ledger retained; separate review before sampling.")
+    except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError,RuntimeError,subprocess.SubprocessError):
+        # Only a fixed checker phase leaves the process. Never emit an
+        # exception's raw metadata, repository paths or log payload.
+        raise SealRefusal(phase) from None
+
 
 def approved(args):
     value={"run":args.build_run,"attempt":args.build_attempt,"artifact_id":args.artifact_id,
@@ -396,8 +439,15 @@ def main():
         sys.stdout.buffer.write(check_log(args.log));sys.stdout.buffer.flush()
     else:{"seal-build":manifest,"verify-origin":metadata,"verify-bundle":validate_bundle}[args.command](args)
 
+def refusal_message(stage,error):
+    stage=stage if stage in ("show-log","seal-build","verify-origin","verify-bundle") else "unknown"
+    phase=""
+    if stage=="seal-build" and type(error) is SealRefusal:
+        phase=" phase="+(error.phase if error.phase in SEAL_PHASES else "unknown")
+    return "RSS_CI_EVIDENCE_REFUSED stage="+stage+phase+" kind="+type(error).__name__
+
 if __name__=="__main__":
     try:main()
     except (OSError,ValueError,TypeError,KeyError,IndexError,AttributeError,RuntimeError,subprocess.SubprocessError,zipfile.BadZipFile) as error:
-        stage=sys.argv[1] if len(sys.argv)>1 and sys.argv[1] in ("show-log","seal-build","verify-origin","verify-bundle") else "unknown"
-        print("RSS_CI_EVIDENCE_REFUSED stage="+stage+" kind="+type(error).__name__,file=sys.stderr);sys.exit(1)
+        stage=sys.argv[1] if len(sys.argv)>1 else "unknown"
+        print(refusal_message(stage,error),file=sys.stderr);sys.exit(1)
