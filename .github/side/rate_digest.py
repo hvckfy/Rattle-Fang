@@ -19,3 +19,6 @@ for place, clients, share in dict.fromkeys(k[:3] for k in runs):
             v = [100 * (value(runs[place, clients, share, n, server]) / value(runs[place, clients, share, n, "fang"]) - 1) for n in (1, 2, 3, 4)]
             out.append(f"{st.median(v):+.0f} [{min(v):+.0f}, {max(v):+.0f}]")
         print("DIGEST", place, clients, share, server, *out, sep=" | ")
+for (place, clients, share, n, server), m in runs.items():
+    print("ROW", json.dumps(dict(place=place, clients=clients, share=share, n=n, server=server, p99=m["latency_ms"]["p99"], p50=m["latency_ms"]["p50"],
+                                 exchange_p99=m["load"]["exchange_p99_ms"], met=m["load"]["rate_met"], limits=m["load"]["client_limits"])))

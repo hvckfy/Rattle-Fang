@@ -2,7 +2,7 @@ name: Rate summary
 
 on:
   push:
-    branches: [chore/396-rate-summary]
+    branches: [chore/425-rate-summary]
 
 permissions:
   actions: read
@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 10
     strategy:
       matrix:
-        run: [51308689938, 51308696875]
+        run: [51806520575, 51806524359, 51806528357]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
