@@ -10,6 +10,9 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | --- | --- |
 | [README](../README.md) | What Fang is and what this repository currently contains. |
 | [Code style and review](CODE_STYLE.md) | Naming, review boundaries, proof assumptions and scoped exceptions. |
+| [Dependency-aware CI routing](CI_IMPACT.md) | Exact affected codec gates, strict fallback, existing branch checks and the staged CI measurement policy. |
+| [Readiness proof CI sharding](ci-proof-sharding.md) | Independent readiness and extra-budget mutation shards, exact receipts, aggregate gate and timing acceptance. |
+| [Trusted standard-proof cache pilot](ci-cache-pilot.md) | Protected-master read-only cache eligibility, cold/native proof witnesses and measured warm smoke and lint comparisons. |
 | [Project plan](../PLAN.md) | MVP, framework feature-parity matrix, tasks, dependencies, and acceptance criteria. |
 | [Status](STATUS.md) | Factual current state of the repository and planned work. |
 | [Guarantee and evidence matrix](GUARANTEES.md) | Current functional contracts, proof-enabled safety checks, tests, assumptions and unproved guarantees. |
@@ -38,7 +41,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts and bounded buffered/persistent HTTP/1 HTTPS; separate from core. |
 | [Crypto provider](../packages/fang-crypto/README.md) | Optional bounded HMAC-SHA-256 key ownership, verification and independent consumer; no asymmetric or post-quantum capability; JWT is a separate optional package. |
 | [Bounded HS256 JWT](../packages/fang-jose/README.md) | Optional configured compact-token profile; fresh shared-backend evidence pending, no general JOSE or OAuth. |
-| [Opaque token primitives](../packages/fang-api-auth/README.md) | Optional fixed-profile CSPRNG issuance, canonical wire admission and keyed API-token digests; no store, session policy or authorization. |
+| [Opaque token primitives](../packages/fang-api-auth/README.md) | Optional fixed-profile CSPRNG issuance, canonical wire admission and separate keyed CLI/API-token digests; no store, historical migration, session policy or authorization. |
 | [Password profile](../packages/fang-password/README.md) | Fixed Argon2id password hash/verify and dedicated bounded workers; optional prepared credential owner and consuming coordinator wait candidate, separate provider boundary; no general historical compatibility. |
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
 | [UUID values](../packages/fang-uuid/README.md) | Optional fixed 16-octet value, exact ASCII parse/format, four-form compatibility and checked explicit UUIDv7 fields with [hosted proof and fixture evidence](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361). |

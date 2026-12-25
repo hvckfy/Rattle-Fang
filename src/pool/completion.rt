@@ -591,6 +591,7 @@ mod tests {
         use crate::{CompletionConfig, Input, RouterBuilder, ServerConfig, Service};
         use crate::server::{assert_unanswered, requested, wait_for_test_flag};
         use std::net::TcpListener;
+        use std::time::Duration;
 
         // Three deterministic orderings: a publisher blocked on the real
         // short mailbox lock; a Ready publication still parked; a Ready
