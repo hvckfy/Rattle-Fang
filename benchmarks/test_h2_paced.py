@@ -27,6 +27,22 @@ HOST = [seen(), seen(3, 1)]
 PLACES = {cpu: dict(physical_package_id="0", core_id=str(cpu // 2), thread_siblings_list=f"{cpu // 2 * 2}-{cpu // 2 * 2 + 1}") for cpu in range(4)}
 
 
+# What the job says to a run. A test sets one of these, so that it does the same on a runner of GitHub's as anywhere else.
+HOSTED = dict(GITHUB_RUN_ID="51813207160", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="a" * 40, RUNNER_NAME="GitHub Actions 7", RUNNER_ENVIRONMENT="github-hosted", ImageOS="ubuntu24", ImageVersion="20261215.1.0")
+OTHER = dict(HOSTED, RUNNER_NAME="the machine of somebody", RUNNER_ENVIRONMENT="self-hosted")
+
+
+def differences(was, now, at="record"):
+    """Each place where two records differ, with what stands there now."""
+    if was is now or type(was) is type(now) and type(was) in (int, str) and was == now:
+        return []
+    if type(was) is type(now) is dict:
+        return [found for name in {**was, **now} for found in (differences(was[name], now[name], f"{at}.{name}") if name in was and name in now else [f"{at}.{name} {'gone' if name in was else 'added'}"])]
+    if type(was) is type(now) is list and len(was) == len(now):
+        return [found for number, pair in enumerate(zip(was, now)) for found in differences(*pair, f"{at}[{number}]")]
+    return [] if p.alike(was, now) else [f"{at} = {now!r}"[:160]]
+
+
 class Schedule(unittest.TestCase):
     def test_full_ladder(self):
         plan = list(p.calibration())
@@ -839,6 +855,7 @@ class Host(unittest.TestCase):
 
 class Records(unittest.TestCase):
     change = image = None
+    job = OTHER
     note = "server commit=abc\n"
 
     def setUp(self):
@@ -892,7 +909,7 @@ class Records(unittest.TestCase):
         arms = []
         note = directory / "note"
         note.write_text(self.note)
-        with unittest.mock.patch.object(p, "sample", sample), contextlib.redirect_stdout(io.StringIO()) as output, \
+        with unittest.mock.patch.dict(os.environ, self.job), unittest.mock.patch.object(p, "sample", sample), contextlib.redirect_stdout(io.StringIO()) as output, \
                 unittest.mock.patch.object(p, "topology", lambda cpus: PLACES), unittest.mock.patch.object(p.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}), \
                 unittest.mock.patch.object(p, "control_groups", lambda: self.groups), unittest.mock.patch.object(p, "hierarchy", lambda: dict(mounted=True, member=bool(self.groups))):
             p.main(["--persistent", "--provenance", str(note), *map(str, binaries), str(directory / "out")])
@@ -911,6 +928,22 @@ class Records(unittest.TestCase):
             self.assertEqual(meta["kernel"][0], os.uname().release)
             self.assertEqual(len((out / "samples.jsonl").read_text().splitlines()), 66)
             self.assertEqual((out / "summary.md").read_text().count("| no |"), 64)
+
+    def test_the_runner_of_a_run(self):
+        """A runner's name is in the record only if GitHub hosts it, also when these tests run on such a runner."""
+        for job, kept in ((HOSTED, HOSTED), (OTHER, dict(OTHER, RUNNER_NAME="unavailable"))):
+            self.job = job
+            with self.subTest(job["RUNNER_ENVIRONMENT"]), tempfile.TemporaryDirectory() as name:
+                self.fake(Path(name))
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    p.replay(Path(name) / "out")
+                meta = json.loads((Path(name) / "out" / "metadata.json").read_text())
+                found = json.loads(output.getvalue())
+                self.assertEqual((meta["run"], {key: found[key] for key in kept}), (kept, kept))
+        for where, name, good in (("github-hosted", "GitHub Actions 7", True), ("github-hosted", "unavailable", True), ("github-hosted", "GitHub Actions of somebody", False), ("github-hosted", "the machine of somebody", False),
+                                  ("self-hosted", "unavailable", True), ("self-hosted", "GitHub Actions 7", False), ("unavailable", "unavailable", True), ("unavailable", "GitHub Actions 7", False)):
+            with self.subTest(RUNNER_ENVIRONMENT=where, RUNNER_NAME=name), contextlib.nullcontext() if good else self.assertRaisesRegex(p.h.Failure, "other things about itself"):
+                p.described(dict(meta, run=dict(meta["run"], RUNNER_ENVIRONMENT=where, RUNNER_NAME=name)))
 
     def test_a_host_that_shows_nothing(self):
         """The whole command with small samples, whose host has none of the files. That stays `unavailable` up to the replay."""
@@ -1028,9 +1061,8 @@ class Records(unittest.TestCase):
         self.assertEqual((first["samples"], first["streams"], first["server"], first["servers_given"]), (66, 32 * 128 * (4 + 16), hashlib.sha256(b"server").hexdigest(), 1))
         self.assertEqual(p.accept(meta, rows, text, end, samples), {key: value for key, value in first.items() if key != "samples_sha256"})
 
-        # A hosted runner has a name, and a host may leave out what this driver can do without.
-        hosted = dict(GITHUB_RUN_ID="51813207160", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="a" * 40, RUNNER_NAME="GitHub Actions 7", RUNNER_ENVIRONMENT="github-hosted", ImageOS="ubuntu24", ImageVersion="20261215.1.0")
-        for new in (dict(run=hosted), dict(machine=dict(meta["machine"], **{"model name": p.UNAVAILABLE}), processor=dict(model=None, logical_cpus=None, cores=None, sockets=None)),
+        # A host may leave out what this driver can do without.
+        for new in (dict(machine=dict(meta["machine"], **{"model name": p.UNAVAILABLE}), processor=dict(model=None, logical_cpus=None, cores=None, sockets=None)),
                     dict(limits=dict.fromkeys(meta["limits"])), dict(kernel=[p.UNAVAILABLE] * 2, python=p.UNAVAILABLE)):
             with self.subTest(new=list(new)):
                 self.assertEqual(p.accept(dict(meta, **new), rows, text, end, samples)["samples"], 66)
@@ -1189,6 +1221,8 @@ class Records(unittest.TestCase):
                 (row(lambda found: found["streams"].pop()), "completed 511 of 512")):
             changed = copy.deepcopy(meta), [copy.deepcopy(row) if number == 2 else row for number, row in enumerate(rows)]
             change(*changed)
+            found = differences(dict(metadata=meta, samples=rows), dict(metadata=changed[0], samples=changed[1]))
+            what = f"{found[0] if found else 'the order'}, {len(found)} in all"
             # The end speaks of the servers as changed, so that the change is refused for its own reason.
             # The metrics and the order are those of the changed record, so that nothing but its values can give it away.
             if reason not in ("other metrics", "in another order"):
@@ -1196,7 +1230,7 @@ class Records(unittest.TestCase):
                     with contextlib.suppress(p.h.Failure, LookupError, TypeError, ValueError, ArithmeticError, AttributeError):
                         own.update(p.by_end(own))
                         own["metrics"] = json.loads(json.dumps(p.summarize(p.Case(**own["case"]), own)))
-            with self.subTest(reason), self.assertRaisesRegex(p.h.Failure, reason):
+            with self.subTest(what, reason=reason), self.assertRaisesRegex(p.h.Failure, reason):
                 p.accept(*changed, text, dict(end, binaries=changed[0]["binaries"], **{name: changed[0][name] for name in ("boot", "group", "cpu_limits", "cgroup", "affinity")}), samples)
         for wrong in (dict(end, affinity=[float(cpu) for cpu in end["affinity"]]), dict(end, affinity=[False, True, *end["affinity"][2:]]), dict(end, cgroup=dict(mounted=1, member=1)), dict(end, samples_sha256="0" * 64), dict(end, binaries=dict(end["binaries"], **{"copy-2": "0" * 64})), dict(end, boot="another"), dict(end, group="x"), dict(end, cpu_limits=[]), dict(end, affinity=[0]), dict(end, cgroup=dict(mounted=True, member=False)), {}):
             with self.assertRaisesRegex(p.h.Failure, "did not end with these"):
