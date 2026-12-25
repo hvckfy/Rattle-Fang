@@ -662,7 +662,8 @@ def rate_raw(count=200, blocked=0, late=1000, connect=0, exchange=9000, cpu=0.5,
     """Timings in which every request has the same parts, at exactly the offered rate."""
     elapsed = count * 10**9 // rate
     return dict(latency_ns=[blocked + late + connect + exchange] * count, blocked_ns=[blocked] * count,
-                late_ns=[late] * count, dial_ns=[connect] * count, elapsed_ns=elapsed, cpu_ns=int(elapsed * cpu * client_cpus))
+                late_ns=[late] * count, dial_ns=[connect] * count, elapsed_ns=elapsed, cpu_ns=int(elapsed * cpu * client_cpus),
+                heartbeat_ns=100000, heartbeat_expirations=elapsed // 100000)
 
 
 class RateTests(unittest.TestCase):
@@ -738,6 +739,14 @@ class RateTests(unittest.TestCase):
         raw["late_ns"].pop()
         with self.assertRaisesRegex(ValueError, "incomplete"):
             rate_metrics(raw, 1000, 2)
+
+    def test_the_heartbeat_is_required_and_kept(self):
+        load = rate_metrics(rate_raw(), 1000, 2)
+        self.assertEqual((load["heartbeat_ns"], load["heartbeat_expirations"]), (100000, 2000))
+        for name in ("heartbeat_ns", "heartbeat_expirations"):
+            for value in (None, 0, -1, True, 1.5):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, "heartbeat"):
+                    rate_metrics(dict(rate_raw(), **{name: value}), 1000, 2)
 
     def test_the_slowest_server_sets_the_rate_of_every_server(self):
         rows = [dict(framework=arm, clients=clients, diagnostic={"placement": place},

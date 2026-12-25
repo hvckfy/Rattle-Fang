@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,6 +15,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -20,8 +23,8 @@ import (
 
 const timeout = 8 * time.Second
 
-// heartbeat bounds how long an idle process sleeps while a schedule runs.
-const heartbeat = 100 * time.Microsecond
+// heartbeatInterval bounds how long an idle process sleeps while a schedule runs.
+const heartbeatInterval = 100 * time.Microsecond
 
 type workload struct {
 	path        string
@@ -57,6 +60,10 @@ type result struct {
 	LateNS    []int64 `json:"late_ns,omitempty"`    // The worker was free, but woke up late.
 	DialNS    []int64 `json:"dial_ns,omitempty"`    // The worker opened a new connection.
 	CPUNS     int64   `json:"cpu_ns,omitempty"`     // CPU time of this process while the schedule ran.
+
+	// The heartbeat runs only with an offered rate.
+	HeartbeatNS          int64  `json:"heartbeat_ns,omitempty"`          // Its interval.
+	HeartbeatExpirations uint64 `json:"heartbeat_expirations,omitempty"` // Those read while the schedule ran.
 }
 
 // All offsets use the same monotonic clock origin: batch barrier release.
@@ -297,14 +304,54 @@ func periodicTimer(interval time.Duration) (*os.File, error) {
 	return timer, nil
 }
 
-// drain reads the expirations of a periodic timer until it is closed.
-func drain(timer *os.File) {
-	var expirations [8]byte
+// heartbeat reads the expirations of a timer in the background until it is stopped.
+type heartbeat struct {
+	timer       io.ReadCloser
+	expirations atomic.Uint64
+	active      chan struct{} // Closed after the first expiration.
+	ended       chan error    // Receives the reason why the reader ended, or nil after a stop.
+}
+
+// newHeartbeat returns after the first expiration, so a schedule never starts without a working timer.
+func newHeartbeat(timer io.ReadCloser) (*heartbeat, error) {
+	beat := &heartbeat{timer: timer, active: make(chan struct{}), ended: make(chan error, 1)}
+	go func() { beat.ended <- beat.read() }()
+	select {
+	case <-beat.active:
+		return beat, nil
+	case err := <-beat.ended:
+		timer.Close()
+		return nil, err
+	case <-time.After(timeout):
+		timer.Close()
+		return nil, errors.New("the heartbeat timer does not expire")
+	}
+}
+
+func (beat *heartbeat) read() error {
 	for {
-		if _, err := timer.Read(expirations[:]); err != nil {
-			return
+		var data [8]byte
+		n, err := beat.timer.Read(data[:])
+		if errors.Is(err, os.ErrClosed) {
+			return nil // Only stop closes an active timer.
+		}
+		if err != nil {
+			return fmt.Errorf("heartbeat timer: %w", err)
+		}
+		expired := binary.NativeEndian.Uint64(data[:])
+		if n != len(data) || expired == 0 {
+			return fmt.Errorf("heartbeat timer: read %d bytes with %d expirations", n, expired)
+		}
+		if beat.expirations.Add(expired) == expired {
+			close(beat.active)
 		}
 	}
+}
+
+// stop ends the reader, waits for it, and reports whether it failed earlier.
+func (beat *heartbeat) stop() error {
+	closed := beat.timer.Close()
+	return errors.Join(<-beat.ended, closed)
 }
 
 func processCPU() int64 {
@@ -371,15 +418,19 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 		}()
 	}
 	ready.Wait()
-	cpu := processCPU()
+	var beat *heartbeat
+	var expired uint64
 	if plan != nil {
-		timer, err := periodicTimer(heartbeat)
+		timer, err := periodicTimer(heartbeatInterval)
+		if err == nil {
+			beat, err = newHeartbeat(timer)
+		}
 		if err != nil {
 			log.Fatal(err)
 		}
-		defer timer.Close()
-		go drain(timer)
+		expired = beat.expirations.Load()
 	}
+	cpu := processCPU()
 	begin = time.Now()
 	if plan != nil {
 		plan.begin = begin
@@ -389,6 +440,11 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	out := result{ElapsedNS: time.Since(begin).Nanoseconds(), LatencyNS: []int64{}, Errors: []string{}}
 	if plan != nil {
 		out.CPUNS = processCPU() - cpu
+		out.HeartbeatNS = heartbeatInterval.Nanoseconds()
+		out.HeartbeatExpirations = beat.expirations.Load() - expired
+		if err := beat.stop(); err != nil {
+			out.Errors = append(out.Errors, err.Error())
+		}
 	}
 	out.Workers = traces
 	for _, worker := range results {
