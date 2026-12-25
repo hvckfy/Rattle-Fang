@@ -829,7 +829,7 @@ class Records(unittest.TestCase):
             self.assertFalse((Path(name) / "out").exists())
 
     def test_the_command_line(self):
-        for words in (["one"], ["--persistent", "a", "b", "out"], ["--persistent", "out"], ["a", "b", "out"], ["--replay", "a", "out"], ["--replay", "--persistent", "out"]):
+        for words in (["one"], ["a", "b", "c", "d", "out"], ["--persistent", "a", "b", "out"], ["--persistent", "out"], ["a", "b", "out"], ["--replay", "a", "out"], ["--replay", "--persistent", "out"]):
             with self.subTest(words), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 p.main(words)
 
