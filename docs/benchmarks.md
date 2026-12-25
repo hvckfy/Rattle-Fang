@@ -184,6 +184,35 @@ In the stream, idle and active cases any error, missing response or wrong body m
 
 **Limitations.** It covers plain HTTP/2 only: not TLS, dynamic-table stress, flow-control stalls, or more load than this generator is known to produce. `fang-http2-comparison-<attempt>` contains `summary.md`, `results.json` with the order, every latency, ending and counter, `hashes.txt` with the digests of both, and the server's standard error for each sample. A run that was stopped early leaves its samples in `progress.jsonl`.
 
+### Paced HTTP/2 client calibration
+
+The separate [paced driver](../benchmarks/h2_paced.py) uses the raw HTTP/2 comparison client and one ordinary proof-enabled `h2_server` image. It measures client headroom under a fixed offer. Run it on an isolated four-logical-CPU Linux CI runner with the same build and verdict checks as the comparison. The output directory must be new. This is an optional diagnostic for [#513](https://github.com/hvckfy/Rattle-Fang/issues/513). The regular comparison schedule stays unchanged.
+
+```sh
+python3 -I -m unittest discover -s benchmarks -p 'test_h2*.py'
+python3 -I benchmarks/h2_paced.py /path/to/h2_server /path/to/new-output
+```
+
+Each of two repetitions covers all four CPUs shared and a disjoint two for the server and two for the client. The order alternates. The split keeps reported sibling threads together. Each sample starts a fresh server. The first case in each repetition is a separate warm-up. The driver checks the observed listener queue, thread placement and established socket counts. It records start and end CPU ticks beside Linux process CPU clocks. The client clock includes the four Python workers and their coordination. The measured window includes a 5 ms lead, all paced work, connection rotation and the final offer interval or any overrun. Initial idle connections and their final teardown lie outside that window.
+
+| Work | Waves per second | Offer per wave |
+| --- | --- | --- |
+| Sequential | 100, 200, 400, 800 | One GET on each of four connections |
+| Multiplexed | 50, 100, 200, 400 | Eight GETs together on each of four connections |
+| Closing | 5, 10, 20, 40 | 64 connections ending on a protocol error and a new one-request probe |
+| Idle occupancy | 100 | Sequential work beside 32 or 60 silent connections |
+| Persistent | 5 | Eight GETs on each of four connections for 12 waves |
+| Flow control | 50 | Multiplexed with zero initial stream credit, then two bytes per stream after all eight response headers arrive on that connection |
+| Partial closing occupancy | 5 | 32 or 63 closing connections and one probe |
+
+Ordinary stream connections rotate after 32 streams. Persistent connections carry 96 each at 40 per second and wait after each completed batch to avoid catching up too fast. Each lane waits for its prior responses. A delayed wave keeps its original due time. The driver records both due-to-response and send-to-response latency, including client-side parsing. The socket census at the four-lane barrier observes connections, not concurrent execution of handlers. This is paced batch traffic with a finite number of clients.
+
+The closing workload checks the protocol-error GOAWAY and clean EOF on every challenged connection before it counts server sockets and sends the probe. Its setup interval ends on the last EOF. The original comparison may start a probe at GOAWAY. The unit of work for rates and CPU is one challenged connection, including an amortized share of the probe and cleanup. Each probe contributes exactly one separate latency. The clean-close byte and time bounds, capacity and admission policy belong to the server.
+
+`metadata.json` records hashes, the host and the planned order. `samples.jsonl` retains completed rows and the first failure. Stream arrays contain lane, first wave on this connection, stream ID, due, send and completion. Connection arrays contain lane, first wave, open, SETTINGS completion and finish. Close cohort arrays contain due, start, first error send, last EOF, probe start, SETTINGS completion and response. These times are nanoseconds relative to `origin_ns`. Ending arrays contain wave, relative send, absolute GOAWAY and end clocks, send error, GOAWAY code and end kind. The two clock functions use Linux's monotonic clock.
+
+Mark a sample limited when client CPU exceeds 0.85 cores, more than 1% of launches slip at least one whole interval or the tail overrun exceeds 1% of the offer window. Report the CPU flag separately. A slipped interval can also reflect server delay or scheduling. Keep all samples, apply the same percentile floors as the comparison and make no capacity ranking from paced rates. The [driver tests](../benchmarks/test_h2_paced.py) exercise schedule bounds, count failures, timing and credit controls.
+
 ## Latency matrix
 
 Select `matrix=latency` to judge a scheduling change. On a pull request, the `benchmark-regression` label instead compares its head with the event's exact base commit on the same runner. It runs both payloads and connection modes at 16, 64, 256 and 1,024 clients with 65,536 requests per sample, 16 times the routine volume. `revisions` lists other Fang commits by full hash, separated by spaces. One job builds the dispatched commit and every listed commit with the same proof-enabled target, then runs all of them, Gin and Axum on the same runner:
