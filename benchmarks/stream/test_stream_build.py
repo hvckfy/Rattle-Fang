@@ -121,6 +121,8 @@ class Build:
         self.graph["targets"] = [dict(id=value, label=name) for name, value in self.owners.items()]
         self.graph["depSetOfFiles"] += [dict(id=number, directArtifactIds=read[::2], transitiveDepSetIds=[number + 1]), dict(id=number + 1, directArtifactIds=read[1::2])]
         self.graph["actions"].append(dict(targetId=target, mnemonic=mnemonic, arguments=list(arguments), inputDepSetIds=[number], outputIds=[self.artifact(path) for path in outputs]))
+        if (owner, mnemonic) in ACTIONS and (owner, mnemonic) != PUBLISH:
+            self.graph["actions"][-1]["environmentVariables"] = [dict(key=item["name"], value=item["value"]) for item in build.ENVIRONMENT]
 
     def entry(self, key):
         return next(item for item in self.entries if (item["targetLabel"], item["mnemonic"]) == key)
@@ -551,6 +553,15 @@ class Evidence(unittest.TestCase):
             pins[place] = REAL_IMAGES[place]
             with self.subTest(place), unittest.mock.patch.object(build, "LOGIC_IMAGES", tuple(pins)):
                 self.refuse("other sources of the logic than the pinned compiler", lambda made: None)
+
+    def test_the_graph_has_the_environment_too(self):
+        """Another environment of an own action in the graph alone, although the log has the pinned one."""
+        more = dict(key="RATTLE_FALLBACK", value="1")
+        for key in ACTIONS:
+            for change in (lambda found: found.update(environmentVariables=[*found.get("environmentVariables", ()), more]), lambda found: found.update(environmentVariables=[more]),
+                           *(() if key == PUBLISH else (lambda found: found.pop("environmentVariables"),))):
+                with self.subTest(key):
+                    self.refuse("environment that is not the graph's", lambda made: change(made.action(key)))
 
     def test_a_directory_is_no_file(self):
         """What a rule declares a directory or a file is one in the graph too, whatever the log has below its path."""

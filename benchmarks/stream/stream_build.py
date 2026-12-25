@@ -425,6 +425,7 @@ def record_of(witness, given):
         need(entry["cacheHit"] is False and entry["runner"] and not re.search("cache|remote", entry["runner"]), f"{what} came from a cache")
         need(type(entry["exitCode"]) is int and entry["exitCode"] == 0 and entry["status"] == "", f"{what} did not end well")
         need(entry["environmentVariables"] == ([] if mnemonic == "RattlePublish" else ENVIRONMENT), f"{what} ran in another environment")
+        need(entry["environmentVariables"] == step["environment"], f"{what} ran in an environment that is not the graph's")
         need(entry["commandArgs"] == step["arguments"], f"{what} ran a command that is not the graph's")
         need(sorted(entry["listedOutputs"]) == sorted(step["outputs"]) and step["outputs"] == {f"{out}/{(folder_of(owner) + name).removeprefix('bin/')}" for name in ACTIONS[key]},
              f"{what} makes other files: {entry['listedOutputs']}")
