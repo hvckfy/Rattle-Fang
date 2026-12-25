@@ -221,7 +221,7 @@ A run ends with a replay, and `--replay` repeats it on the saved files with the 
 
 `--provenance FILE` keeps lines of `name=value` about the build in the metadata. They are declared, not checked: the driver itself checks only the server files. A value with a slash is refused, because it can be a path.
 
-What a server prints can hold anything, so it is kept in the directory named after the output with `-logs` at the end, and not in the record. Do not upload it. The record repeats neither that nor the text of a Python error, and a replay refuses a field that the driver doesn't write.
+What a server prints can hold anything, so it is kept in the directory named after the output with `-logs` at the end, and not in the record. Do not upload it. The record repeats neither that nor the text of a Python error, and a replay refuses a field that the driver doesn't write, anywhere in a sample or at the top of the metadata.
 
 **Diagnostics that decide nothing:** a sample also has the server's memory at its end and at its peak, and six TCP counters of the whole host before and after it. The replay checks that the memory is positive and the end no higher than the peak, that no counter goes back over the run, and that the recorded change is the difference. It does not check the counters against the traffic, and they include that of other programs. They support no statement about memory or about dropped connections.
 
