@@ -5,8 +5,7 @@ with a synchronous gate and an optional dedicated bounded worker owner. It uses 
 and [randomness, equality, and cleansing adapter](../fang-tls-openssl/README.md)
 without adding a cryptographic implementation, a second provider family,
 or a dependency to core Fang. The fixed synchronous profile was merged in [#488](https://github.com/hvckfy/Rattle-Fang/pull/488).
-The dedicated worker slice of [#379](https://github.com/hvckfy/Rattle-Fang/issues/379)
-requires fresh exact hosted proof and compatibility verification before merge.
+The dedicated worker slice of [#379](https://github.com/hvckfy/Rattle-Fang/issues/379) merged in [#515](https://github.com/hvckfy/Rattle-Fang/pull/515) at exact `e37232d116ebff0b89bc7097482b0d6652a3c6cf` after the [hosted provider/worker gate](https://github.com/hvckfy/Rattle-Fang/actions/runs/51716117743). The next prepared-credential owner candidate requires fresh exact hosted proof and compatibility verification; this is not authenticated serving.
 
 ## Supported profile
 
@@ -88,7 +87,7 @@ RSS, provider allocation instrumentation or an absolute time bound.
 `PasswordWorkers::new(WorkerConfig { workers, queue_capacity,
 memory_budget_kib, credential_budget_bytes })` is separate from the
 synchronous `PasswordGate`. It owns exactly 1–8 joinable CPU workers, an
-explicit 1–64 FIFO of waiting jobs, at most workers + queue_capacity
+explicit 1–64 FIFO of waiting jobs (including reserved future positions), at most workers + queue_capacity
 allocated state/result slots, and a caller-selected aggregate initialized
 credential-byte budget from 1 through 80,712 bytes. The algorithm budget
 must independently cover workers × 19,456 KiB; this is not physical RSS.
@@ -126,6 +125,34 @@ fn main() {
 }
 ```
 
+### Prepared credential owner (candidate)
+
+For a separately decoded credential, `prepare_hash(decoded_len)` or
+`prepare_verify(decoded_len)` checks the same real retained slot,
+waiting/preparing queue allowance, non-wrapping generation and combined
+credential-byte budget before allocating an initialized password slice
+(and exactly 97 PHC bytes for verify). A non-cloneable
+`PreparedPassword` owns the issuer, reservation and zero-initialized
+buffers. There is no separate uncharged scratch copy. Its
+`password_mut()` and `stored_mut()` borrow exactly those admitted slices.
+The caller must fill the complete slices with its successfully decoded
+input; on decode/error, dispose without commit. No callback under the
+state lock, arbitrary Vec adoption, request borrow, database lease,
+KDF or queue publication occurs during preparation.
+
+`commit(self)` consumes the owner and moves the initialized credentials
+into its already reserved queue position, without a second copy, returning
+the existing one-shot ticket. Release any database lease before committing:
+the provider may begin immediately. Busy/Closed consumes and disposes the
+owner rather than transparently retrying. `cancel(self)` or drop wipes
+and drops both initialized buffers before refunding the actual slot/byte
+charge. Cleanup can briefly acquire the same scalar state lock; it does
+not wait on a KDF. Closing admission (drain/shutdown) prevents late commit
+but does not return the live preparation's charge until the owner actually
+disposes of it. A forgotten preparation fails closed by retaining its
+finite charge. This is a logical initialized byte/slot bound, not physical
+memory, allocator, whole-process erasure or thread-lifetime proof.
+
 `PasswordTicket::poll` tries a short state lock and returns Pending,
 Ready(PasswordCompletion), or Gone (already consumed/cancelled/stale).
 The result is taken once; a monotonically increasing, non-wrapping job
@@ -141,6 +168,8 @@ that actual operation has returned.
 
 `drain(self)` closes admission, finishes already queued and running jobs,
 and joins workers; outstanding tickets may still consume their results.
+Uncommitted preparations cannot commit after drain/shutdown, are not
+awaited by worker joins and retain their actual charge until disposal.
 `shutdown(self)` (also owner drop) closes admission, cancels queued/ready
 delivery, disables running delivery and joins the actual workers.
 Thread-start refusal returns WorkerStart and already started workers are
@@ -189,12 +218,10 @@ require an accepted equivalent guard, each named semantic rejection
 The finite codec tests exercise the production parser and encoding
 boundaries. The [queue scalar contracts](src/queue_policy.rt) specify
 worker/queue slot admission, aggregate credential bounds, queue room,
-exact addition/refund and non-wrapping generation/equality. A separate
-[dual-owner semantic mutation gate](tests/check_queue_proofs.py) checks
-13 named defects plus equivalent and restored positives. Native
+exact addition/refund, combined queued/preparing positions and non-wrapping generation/equality. The [dual-owner semantic mutation gate](tests/check_queue_proofs.py) retains the original 13 named defects and adds five combined pending-count defects, with two equivalent and restored positive builds and uncached native tests. Its finite diagnostic parser rejects missing, repeated, misattributed and unrelated errors; only actual dual theorem failures count. Native
 controlled-held-work tests exercise real queue state, cancellation,
 slot reuse/stale completion and the gate permit; actual native worker
-and independent consumer tests exercise the selected real provider.
+and independent consumer tests exercise the selected real provider. New controlled tests use the same private commit transaction under a distinct lock holder, verify that Busy leaves the exact charge live until disposal, and exercise actual owner drain/cancel joins with an outstanding preparation. Hosted compile-only external controls require the precise move/borrow/Clone-bound rejection after a positive build and restore the positive source afterwards; they are not a concurrent ownership theorem.
 No whole PHC grammar, concurrent ownership, timing, cryptographic
 strength or total erasure theorem is claimed.
 The [exact conditional ledger](expected-axioms.txt) extends the existing
@@ -202,10 +229,10 @@ ten adapter assumptions by one borrowed-call KDF contract; its output,
 pointer lifetime and native provider behavior are trusted, not proved.
 
 The [dedicated hosted workflow](../../.github/workflows/fang-password.yml)
-pins Rattle, Bazel and the selected OpenSSL provider. It runs the native
+pins Rattle, Bazel and the selected OpenSSL provider. The [exact graph checker](tests/check_proof_graph.py) associates each native and separate consumer source/contract/theorem/typing/body producer, the selected actual conditional image, exact eleven foreign assumptions and no fallback with the published executable bytes. Only sanitized artifact IDs, digests and fixed roles are retained; each hosted graph is independently challenged by finite malformed-analysis controls, then rechecked. It runs the native
 tests and both exact conditional verdicts, a separate module consumer, and
 [CI-only RustCrypto](tests/oracle/Cargo.toml) with the locked crate
-checksums in [Cargo.lock](tests/oracle/Cargo.lock). The consumer also verifies real queue execution, one-shot delivery and provider unavailability; its first generated row comes from the dedicated worker and is independently decoded by the existing RustCrypto oracle. The two-direction
+checksums in [Cargo.lock](tests/oracle/Cargo.lock). The consumer retains real direct-queue execution, one-shot delivery and provider unavailability controls; all four generated synthetic rows now come from the real prepared-worker path and are independently decoded by the existing RustCrypto oracle. The prepared path also verifies the independent rows, rejects wrong passwords and exercises fail-closed provider unavailability. The two-direction
 [synthetic PHC bridge](tests/cross_verify.py) uses captured pipes and
 never logs passwords, hashes, salts or provider details; the four fixed
 fixture inputs include empty, NUL/UTF-8 and the exact password byte cap.
