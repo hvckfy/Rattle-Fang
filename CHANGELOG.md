@@ -16,6 +16,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 ### Changed
 
 - Concurrent HTTP/1 readiness turns no longer wrap. A slot reaching the terminal 32-bit value is permanently unavailable to admission; existing suspended work that cannot obtain a successor turn closes without invoking its continuation. Other slots remain usable; if all slots are exhausted, a new pool (server restart) is required for admission. Ordinary socket/end and deferred source identities retain the wire-independent packed layout, with invalid report forms rejected before lease transfer. No public API change or HTTP/2 token change. See [#321](https://github.com/hvckfy/Rattle-Fang/issues/321).
+- Concurrent HTTP/1 suspended continuations and WebSocket sessions now use private issuer-owned move-only permits under their existing shared extra allowance. Selected admissions and refunds check bounded combined counts; an inconsistent ledger fails closed. Legacy deferral releases its waiting charge before callback execution; upgraded sessions keep their charge until release. Fixed and adaptive policies and public configuration are unchanged. See [#325](https://github.com/hvckfy/Rattle-Fang/issues/325).
 
 ### Fixed
 
