@@ -56,20 +56,59 @@ def build(directory, negative=False):
     return completed
 
 
+# The pinned Rattle plain harness publishes its internal .verdict via
+# RattlePublish. The verdict is not a top-level DefaultInfo output.
+# Bazel 9.3.1 defaults to top-level cache downloads, so force both exact
+# configured artifact names to be materialized (also for disk-cache hits).
+NATIVE_DOWNLOAD = (
+    "--remote_download_regex=^bazel-out/[^/]+/bin/protocol_test_harness([.]verdict)?$"
+)
+
+
 def test(directory):
-    command = [
-        "bazel", "test",
+    options = [
         "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"],
         "--sandbox_default_allow_network=false", "--color=no", "--curses=no",
-        "--nocache_test_results", "--test_output=all", "//:protocol_test",
+        NATIVE_DOWNLOAD,
     ]
+
+    # Request the actual plain harness, not a fake copy or a declared
+    # source-file label for the rule's dynamically created verdict.
+    publication = subprocess.run(
+        ["bazel", "build", *options, "//:protocol_test_harness"],
+        cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=1200,
+    )
+    print(publication.stdout, flush=True)
+    if publication.returncode != 0:
+        return publication
+
     completed = subprocess.run(
-        command, cwd=directory, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, timeout=1200,
+        ["bazel", "test", *options, "--nocache_test_results",
+         "--test_output=all", "//:protocol_test"],
+        cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, timeout=1200,
     )
     print(completed.stdout, flush=True)
     if completed.returncode == 0:
-        require_published_bytes(directory)
+        # Bind this snapshot's real configured artifacts, not just its
+        # convenience aliases; no prior snapshot's graph or raw cache
+        # metadata is trusted as proof of this publication.
+        graph = subprocess.run(
+            ["bazel", "aquery", *options, "--output=jsonproto",
+             "--include_commandline=true", "--include_artifacts=true",
+             "--include_param_files=true",
+             "deps(//:fang + //:protocol_test_harness)"],
+            cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=1200,
+        )
+        if graph.returncode != 0:
+            raise AssertionError("positive native publication graph query failed")
+        print("Positive snapshot raw action graph SHA256: "
+              + hashlib.sha256(graph.stdout).hexdigest(), flush=True)
+        records = check_graph_data(json.loads(graph.stdout))
+        verdict, = (record for record in records if record["step"] == "verdict")
+        require_published_bytes(directory, verdict)
     return completed
 
 

@@ -58,23 +58,11 @@ def build(directory, negative=False):
 
 
 def test(directory):
-    command = [
-        "bazel", "test", "--nocache_test_results",
-        "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"],
-        "--sandbox_default_allow_network=false", "--color=no", "--curses=no",
-        "--test_output=all", "//:protocol_test",
-    ]
-    completed = subprocess.run(
-        command, cwd=directory, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, timeout=1200,
-    )
-    print(completed.stdout, flush=True)
-    if completed.returncode == 0:
-        # Use the same exact byte comparator as the initial proof graph
-        # and identity positives; -I does not import from the test directory.
-        comparator = runpy.run_path(str(ROOT / "tests/readiness_identity/check_proofs.py"))
-        comparator["require_published_bytes"](directory)
-    return completed
+    # Use the same explicit cached-output materialization, uncached native
+    # test, configured graph association and exact byte comparison as the
+    # readiness identity positives. -I does not import from this directory.
+    checker = runpy.run_path(str(ROOT / "tests/readiness_identity/check_proofs.py"))
+    return checker["test"](directory)
 
 
 def replace_one(source, old, new):
