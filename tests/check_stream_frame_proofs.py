@@ -193,7 +193,7 @@ RUNTIME = (
         "        Ending::Abandoned => None,\n", '        Ending::Abandoned => writer.bytes(b"0\\r\\n\\r\\n").ok(),\n'),
     ("producer runs for a HEAD request", HEAD, (NEVER_RUN,),
         "    let produced = if is_head { false } else {\n", "    let produced = if false { false } else {\n"),
-    ("size line of an event from the length of its text", EVENTS, (FITS, LARGE, ENDS, SERVER_EVENT),
+    ("size line of an event from the length of its text", EVENTS, (FITS, LARGE, ENDS, TERMINAL, SERVER_EVENT),
         "        self.prefix(size)?;\n", "        self.prefix(data.len())?;\n"),
     ("line feed between two lines not offered", EVENTS, (FITS,),
         "            self.bytes(piece)?;\n", "            if !matches!(part, Part::Break) { self.bytes(piece)?; }\n"),
