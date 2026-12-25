@@ -550,6 +550,34 @@ def logic_root_specs(repo, verdict):
 
 
 
+def require_scoped_record_bindings(graph, records, output_dir):
+    # The redacted role records are also inputs to the real negative
+    # controls and materialized verdict checks. Bind their primary IDs
+    # independently of interface IDs or any nested loop variable.
+    require(len(output_dir.parts) == 3 and output_dir.parts[0] == "bazel-out"
+            and output_dir.parts[-1] == "bin" and set(records) == set(SCOPED),
+            "wrong exact scoped record inventory or directory")
+    primary_ids = [record["output_id"] for record in records.values()]
+    require(len(primary_ids) == len(set(primary_ids)) == len(SCOPED),
+            "competing exact scoped record output IDs")
+    for name, (target, mnemonic, step) in SCOPED.items():
+        record = records[name]
+        output_id = record["output_id"]
+        expected_path = str(output_dir / name)
+        require(record["role"] == name and graph.path(output_id) == expected_path,
+                "wrong exact scoped record primary output path")
+        action = graph.producer(output_id)
+        require(graph.owner(action) == "//:" + target and action["mnemonic"] == mnemonic,
+                "wrong exact scoped record primary producer")
+        sides = record["side_ids"]
+        expected_paths = {expected_path + suffix for suffix in (SIDE if step == "contracts" else (".cache",))}
+        require(len(sides) == len(set(sides)) == len(expected_paths)
+                and {graph.path(i) for i in sides} == expected_paths
+                and all(graph.producer(i) is action for i in sides)
+                and {int(i) for i in action["outputIds"]} == {output_id, *sides},
+                "wrong exact scoped record primary/side artifact association")
+
+
 def check(value):
     graph = Graph(value)
     by_name = {}
@@ -1010,12 +1038,12 @@ def check(value):
     # Validate the ten proof roles and two local contract support actions
     # before traversing their actual declared contract dependencies.
     for name, (target, mnemonic, step) in SCOPED.items():
-        number, action = by_name[name]
-        output = graph.path(number)
-        require(graph.producer(number) is action and graph.owner(action) == "//:" + target
+        role_output_id, action = by_name[name]
+        output = graph.path(role_output_id)
+        require(graph.producer(role_output_id) is action and graph.owner(action) == "//:" + target
                 and action["mnemonic"] == mnemonic and output == str(output_dir / name),
                 "wrong scoped producer/owner/directory")
-        sides = output_set(action, number, SIDE if step == "contracts" else (".cache",))
+        sides = output_set(action, role_output_id, SIDE if step == "contracts" else (".cache",))
         arguments = expanded_args(action)
         require(len(arguments) >= 3 and arguments[1] == step
                 and one(arguments, "--output") == output
@@ -1100,15 +1128,15 @@ def check(value):
                         for j, (i, _) in enumerate(iface_words)), "bare or wrong-selector interface argument")
         interface_ids, codegen_ids = [], []
         for crate, (expected_owner, path) in zip(crates, expected):
-            number = graph.declared(action, path)
-            interface = graph.producer(number)
+            interface_id = graph.declared(action, path)
+            interface = graph.producer(interface_id)
             args = expanded_args(interface)
             side_path = path.removesuffix(".rti") + ".rtc"
             side = [int(i) for i in interface["outputIds"] if graph.path(i) == side_path]
             require(graph.owner(interface).lstrip("@") == expected_owner.lstrip("@")
                     and interface["mnemonic"] == "RattleInterface" and len(side) == 1
                     and graph.producer(side[0]) is interface
-                    and {int(i) for i in interface["outputIds"]} == {number, side[0]}
+                    and {int(i) for i in interface["outputIds"]} == {interface_id, side[0]}
                     and len(args) >= 3 and args[1] == "interface"
                     and graph.declared(interface, args[0]) == compiler_id
                     and one(args, "--crate-name") == crate.split(".")[0]
@@ -1117,8 +1145,8 @@ def check(value):
                     and args.count("--tests") == int(crate == TEST)
                     and not any(a.startswith("--tests=") for a in args),
                     "detached or wrong actual scoped interface producer")
-            verify_interface(crate, number)
-            interface_ids.append(number)
+            verify_interface(crate, interface_id)
+            interface_ids.append(interface_id)
             if source_step and target in (LIB, TEST):
                 codegen_ids.append(side[0])
         require(paths_of(graph, declared, ".rti") == set(interface_ids),
@@ -1158,7 +1186,7 @@ def check(value):
                     "unexpected detached proof source argument")
         require(paths_of(graph, declared, ".antt") == exact_logic_sources | set(local_antt_ids),
                 "unexpected declared scoped proof or logical source")
-        records[name] = {"role": name, "output_id": number,
+        records[name] = {"role": name, "output_id": role_output_id,
                          "side_ids": list(sides.values()), "source_ids": source_ids,
                          "io_interface_ids": io_interface_ids,
                          "interface_ids": interface_ids, "codegen_interface_ids": codegen_ids,
@@ -1169,6 +1197,10 @@ def check(value):
                          "compiler_id": compiler, "compiler_source_id": compiler_source_id,
                          "checked_logic_id": logic_id,
                          "logic_hash_id": hash_id}
+
+    require_scoped_record_bindings(graph, records, output_dir)
+    require(all(records[name]["output_id"] == by_name[name][0] for name in SCOPED),
+            "detached exact configured scoped record ID")
 
     def role_id(name):
         return by_name[name][0]
@@ -1500,6 +1532,40 @@ def actual_graph_controls(value, baseline):
     external_proofs = baseline["external_proof_records"]
     logic = baseline["logic_stage_records"]
     passed = []
+    record_controls = []
+    directory = PurePosixPath(graph.path(records[LIB + ".theorem"]["output_id"])).parent
+    require_scoped_record_bindings(graph, records, directory)
+
+    def reject_record(name, bad):
+        require(bad != records, "non-mutating scoped record control")
+        try:
+            require_scoped_record_bindings(graph, bad, directory)
+        except AssertionError:
+            record_controls.append(name)
+        else:
+            raise AssertionError("accepted corrupt scoped record")
+
+    # Use each actual role and the exact real interface ID that the
+    # previous source-loop variable could have overwritten the output
+    # record with. These are record integrity controls, not graph mutations.
+    interface_id = interfaces["std"]["interface_id"]
+    for role, record in records.items():
+        bad = copy.deepcopy(records)
+        bad[role]["output_id"] = interface_id
+        reject_record("actual-interface-instead-of-role-output-" + role, bad)
+        bad = copy.deepcopy(records)
+        bad[role]["side_ids"][0] = interface_id
+        reject_record("actual-interface-instead-of-role-side-" + role, bad)
+    first, second = sorted(records)[:2]
+    bad = copy.deepcopy(records)
+    bad[first]["output_id"], bad[second]["output_id"] = bad[second]["output_id"], bad[first]["output_id"]
+    reject_record("swapped-real-distinct-role-outputs", bad)
+    bad = copy.deepcopy(records)
+    bad[first]["output_id"] = bad[second]["output_id"]
+    reject_record("duplicated-real-role-output-id", bad)
+    bad = copy.deepcopy(records)
+    del bad[first]
+    reject_record("missing-real-role-record", bad)
 
     def action_index(number):
         action = graph.producer(number)
@@ -1947,7 +2013,7 @@ def actual_graph_controls(value, baseline):
     record = check(hidden)
     require(record == baseline and marker not in json.dumps(record),
             "unselected metadata escaped redacted exact record")
-    return passed
+    return passed, record_controls
 
 
 def materialized_digest(root, package, program, verdict_path, published_path):
@@ -1981,6 +2047,7 @@ def materialized_digest(root, package, program, verdict_path, published_path):
 def verify_publications(value, record, root, package):
     graph = Graph(value)
     scoped = {entry["role"]: entry for entry in record["scoped"]}
+    require_scoped_record_bindings(graph, scoped, PurePosixPath(graph.path(scoped[LIB + ".theorem"]["output_id"])).parent)
     check_ledger(root)
     verified = {}
     for program in PROGRAMS:
@@ -2015,7 +2082,8 @@ def safe_failure(stage, error):
     trace = error.__traceback__
     while trace is not None:
         code = trace.tb_frame.f_code
-        if code.co_filename == __file__ and code.co_name != "require" and 1 <= trace.tb_lineno <= 9999:
+        if (code.co_filename == __file__ and code.co_name not in ("require", "rejected", "reject_record")
+                and 1 <= trace.tb_lineno <= 9999):
             line = trace.tb_lineno
         trace = trace.tb_next
     return "TRACE_GRAPH_FAILURE stage=" + stage + " kind=" + kind + " source_line=" + str(line)
@@ -2038,7 +2106,9 @@ def main():
         stage = "check"
         record = check(value)
         stage = "controls"
-        record["rejected_actual_graph_controls"] = actual_graph_controls(value, record)
+        graph_controls, record_controls = actual_graph_controls(value, record)
+        record["rejected_actual_graph_controls"] = graph_controls
+        record["rejected_actual_record_controls"] = record_controls
         stage = "publication"
         root = Path(sys.argv[2])
         verified = verify_publications(value, record, root, Path.cwd())

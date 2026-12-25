@@ -1,4 +1,4 @@
-name: Fang HTTP/1 readiness identity
+name: Fang HTTP/1 readiness identity and extra budget
 
 on:
   pull_request:
@@ -9,6 +9,7 @@ on:
       - 'proofs/**'
       - 'specs/**'
       - 'tests/readiness_identity/**'
+      - 'tests/extra_budget/**'
       - 'BUILD.bazel'
       - 'MODULE.bazel*'
       - '.bazelversion'
@@ -25,7 +26,7 @@ concurrency:
 jobs:
   identity-contracts:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -62,13 +63,17 @@ jobs:
           test "$(cat .bazelversion)" = 9.3.1
           test "$(bazel --version)" = "bazel 9.3.1"
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          # The internal verdict is not a top-level DefaultInfo file; force
+          # exact verdict/publication materialization even for disk-cache hits.
+          download='--remote_download_regex=^bazel-out/[^/]+/bin/protocol_test_harness([.]verdict)?$'
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false //:fang
+            --sandbox_default_allow_network=false "$download" //:fang //:protocol_test_harness
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --test_output=all //:protocol_test
+            --sandbox_default_allow_network=false "$download" --nocache_test_results --test_output=all //:protocol_test
           # Select the actual configured production and plain harness closure,
           # including the crate-with-tests and its distinct linked theorem.
-          # The checker ties each producer and consumer by artifact identity.
+          # The checker ties each producer and consumer by artifact identity,
+          # then compares the actual published harness bytes to its proved verdict.
           bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false --output=jsonproto \
             --include_commandline=true --include_artifacts=true --include_param_files=true \
@@ -77,12 +82,15 @@ jobs:
           python3 -I tests/readiness_identity/check_proofs.py --proof-graph "$RUNNER_TEMP/readiness-identity-proof-graph.json" \
             --proof-report "$RUNNER_TEMP/readiness-identity-proof-evidence/graph.json"
           rm -f "$RUNNER_TEMP/readiness-identity-proof-graph.json"
-          if test -e bazel-bin/protocol_test_harness.verdict.axioms; then
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms || test -L bazel-bin/protocol_test_harness.verdict.axioms; then
             test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -L bazel-bin/protocol_test_harness.verdict.axioms
             test ! -s bazel-bin/protocol_test_harness.verdict.axioms
           fi
       - name: Reject each planted readiness identity defect and accept both positive controls
         run: python3 -I tests/readiness_identity/check_proofs.py
+      - name: Reject each planted extra budget defect and accept both positive controls
+        run: python3 -I tests/extra_budget/check_proofs.py
       - name: Retain the scrubbed exact proof graph record
         if: ${{ !cancelled() && steps.graph.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
