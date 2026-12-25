@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as slots-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as connection-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as accounting-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as dml-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as dml-insert_rows-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as dml-decimal_count-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as dml-parse-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use with_lists as protocol-level-default_tactic
+
+from RattleGenerated.Prelude use List, Some, length, take, ◌++◌, ◌+◌, ◌-◌, ◌≡◌, ◌∷◌, []
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.core.specs.Lemmas.Auto use auto
+from native.List use get_elem?, take_of_length-le
+from std.Path use sym, ◌∙◌
+
+pub popped : {A : Type 0} (xs : List A) (x : A)
+    → get_elem? xs (length xs - 1) ≡ Some x
+    → xs ≡ take (length xs - 1) xs ++ [ x ]
+popped xs x hit =
+    sym (take_of_length-le xs {i = length xs - 1 + 1} omega)
+    ∙ take_next xs (length xs - 1) hit
+
+pub ruleset slots-impl-Slots-T-acquire-default_tactic = (auto, popped)

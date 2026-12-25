@@ -9,7 +9,9 @@ const HEX: &[u8] = b"0123456789abcdef";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PropagationError { Missing, Duplicate, Invalid, Limit }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// IDs correlate requests across systems. Do not derive Debug: explicit wire
+// and ID accessors are the only supported value-disclosure boundary.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Context { trace: [u8; 16], span: [u8; 8], sampled: bool }
 
 fn nonzero(bytes: &[u8]) -> bool { bytes.iter().any(|b| *b != 0) }
@@ -88,7 +90,9 @@ fn trim(mut s: &[u8]) -> &[u8] {
     while !s.is_empty() && ows(s[s.len()-1]) { s = &s[..s.len()-1]; }
     s
 }
-#[derive(Clone, PartialEq, Eq, Debug)]
+// Vendor state can contain credentials or identifiers. Do not derive Debug,
+// Display or implicit serialization. Explicit trusted propagation only.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TraceState { bytes: Vec<u8> }
 impl TraceState {
     /// Only forward to an explicitly trusted destination; never use as a metric label.

@@ -1,0 +1,79 @@
+#![dialect(Rust)]
+
+use fang::{JsonFieldError, JsonText, quote_json_string};
+use fang_nats::{Client, Credentials, Error, Options};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::time::Duration;
+
+fn alphabet() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for byte in 32u8..=126 { bytes.push(byte); }
+    bytes
+}
+
+// The application already depends on both packages. Compare the real
+// CONNECT value with Fang's independent JSON encoder and decoder here.
+fn main() {
+    let info = b"{\"max_payload\":4096,\"unknown\":[-0.5e+2,\"\\uD834\\uDD1E\"]}";
+    let limit = JsonText::parse(info).unwrap().field_i64("max_payload").unwrap().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.write_all(b"INFO ").unwrap();
+        socket.write_all(info).unwrap();
+        socket.write_all(b"\r\n").unwrap();
+
+        let mut command = Vec::new();
+        for _ in 0..1024 {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            command.push(byte[0]);
+            if command.ends_with(b"\r\n") { break; }
+        }
+        assert!(command.starts_with(b"CONNECT {") && command.ends_with(b"}\r\n"));
+        let document = JsonText::parse(&command[8..command.len()-2]).unwrap();
+        let token = document.field("auth_token").unwrap().unwrap();
+        let input = alphabet();
+        assert_eq!(token.as_bytes(), quote_json_string(&input).unwrap().as_slice());
+        assert_eq!(token.decode_string().unwrap(), input);
+        let mut ping = [0; 6];
+        socket.read_exact(&mut ping).unwrap();
+        assert_eq!(ping.as_slice(), b"PING\r\n");
+        socket.write_all(b"PONG\r\n").unwrap();
+    });
+    let options = Options::new(Duration::from_secs(3)).unwrap()
+        .with_credentials(Credentials::Token(alphabet()));
+    let client = Client::connect(address, &options).unwrap();
+    assert_eq!(client.max_payload().unwrap(), limit as usize);
+    peer.join().unwrap();
+
+    // General JSON lookup decodes key escapes. NATS rejects an escaped
+    // root key even when no other spelling of that key is present.
+    // Keep the required payload limit literal. Ignoring the optional
+    // escaped key would send CONNECT and fail the silent peer check.
+    let alias = b"{\"max_payload\":4096,\"he\\u0061ders\":true}";
+    let headers = JsonText::parse(alias).unwrap().field("headers").unwrap().unwrap();
+    assert_eq!(headers.as_bytes(), b"true");
+    let duplicate = b"{\"max_payload\":1,\"max\\u005fpayload\":4096}";
+    assert!(matches!(JsonText::parse(duplicate).unwrap().field("max_payload"), Err(JsonFieldError::DuplicateField)));
+    for &value in &[alias.as_slice(), duplicate.as_slice()] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut frame = b"INFO ".to_vec();
+        frame.extend_from_slice(value);
+        frame.extend_from_slice(b"\r\n");
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            socket.write_all(&frame).unwrap();
+            let mut byte = [0];
+            assert_eq!(socket.read(&mut byte).unwrap(), 0);
+        });
+        assert!(matches!(Client::connect(address, &options), Err(Error::Protocol)));
+        peer.join().unwrap();
+    }
+    println!("NATS metadata and Fang JSON checks passed");
+}

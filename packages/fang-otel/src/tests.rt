@@ -7,19 +7,19 @@ fn span(id: u8) -> Span {
 #[test]
 fn parent_roundtrip_children_and_future_version() {
     let p = parse_parent(&[H]).unwrap();
-    assert_eq!(p.traceparent().as_slice(), H);
+    assert!(p.traceparent().as_slice() == H);
     assert!(p.sampled());
     let c = p.child([42;8], false).unwrap();
-    assert_eq!(c.trace_id(), p.trace_id()); assert_ne!(c.span_id(),p.span_id()); assert!(!c.sampled());
+    assert!(c.trace_id() == p.trace_id()); assert!(c.span_id() != p.span_id()); assert!(!c.sampled());
     assert!(p.child(*p.span_id(), true).is_err());
     let mut plus = H.to_vec(); plus[1] = b'1'; plus.extend_from_slice(b"-extension");
-    assert_eq!(parse_parent(&[&plus]).unwrap(), p);
+    assert!(parse_parent(&[&plus]).unwrap() == p);
     plus[55] = b'*'; assert!(parse_parent(&[&plus]).is_err());
     plus[55] = b'-'; plus[1] = b'0'; assert!(parse_parent(&[&plus]).is_err());
     let mut flags=H.to_vec(); flags[53]=b'f'; flags[54]=b'e';
     assert!(!parse_parent(&[&flags]).unwrap().sampled());
-    assert_eq!(parse_parent(&[]),Err(PropagationError::Missing));
-    assert_eq!(parse_parent(&[H,H]),Err(PropagationError::Duplicate));
+    assert!(parse_parent(&[]) == Err(PropagationError::Missing));
+    assert!(parse_parent(&[H,H]) == Err(PropagationError::Duplicate));
     let mut invalid=H.to_vec(); invalid[3]=b'A'; assert!(parse_parent(&[&invalid]).is_err());
     assert!(Context::new([0;16],[1;8],true).is_err()); assert!(Context::new([1;16],[0;8],true).is_err());
     let mut invalid=H.to_vec(); invalid[0]=b'f'; invalid[1]=b'f'; assert!(parse_parent(&[&invalid]).is_err());
@@ -27,20 +27,47 @@ fn parent_roundtrip_children_and_future_version() {
 }
 #[test]
 fn ordered_tracestate_validation_and_boundaries() {
-    assert_eq!(parse_state(&[b"  vendor=a , ",b"1key@sys= b",b""]).unwrap().as_bytes(),b"vendor=a,1key@sys= b");
-    assert_eq!(parse_state(&[b", \t ,"]).unwrap().as_bytes(),b"");
+    assert!(crate::cap::add_within(511, 1, 512) == Some(512));
+    assert!(crate::cap::add_within(512, 0, 512) == Some(512));
+    assert!(crate::cap::add_within(512, 1, 512).is_none());
+    assert!(crate::cap::add_within(4_294_967_295, 1, 4_294_967_295).is_none());
+    assert!(parse_state(&[b"  vendor=a , ",b"1key@sys= b",b""]).unwrap().as_bytes() == b"vendor=a,1key@sys= b");
+    assert!(parse_state(&[b", \t ,"]).unwrap().as_bytes() == b"");
     for invalid in [b"Vendor=a".as_slice(),b"1simple=bad",b"k=",b"k=v,k=z",b"a@b@c=v",b"a=v=v",b"a=v\nv"] {
         assert!(parse_state(&[invalid]).is_err());
     }
     let mut max=b"a=".to_vec(); max.extend_from_slice(&[b'x';256]); assert!(parse_state(&[&max]).is_ok());
     max.push(b'x'); assert!(parse_state(&[&max]).is_err());
-    let a=vec![b'x';513]; assert_eq!(parse_state(&[&a]),Err(PropagationError::Limit));
+    let a=vec![b'x';513]; assert!(parse_state(&[&a]) == Err(PropagationError::Limit));
     assert!(parse_state(&[b",".as_slice();32]).is_err());
     assert!(extract_remote(InboundTrust::Ignore,&[H],&[b"k=v"]).is_none());
     assert!(extract_remote(InboundTrust::ParentOnly,&[H],&[b"k=v"]).unwrap().state.is_none());
     assert!(extract_remote(InboundTrust::ParentAndState,&[],&[b"k=v"]).is_none());
     assert!(extract_remote(InboundTrust::ParentAndState,&[H],&[b"bad"]).unwrap().state.is_none());
-    assert_eq!(extract_remote(InboundTrust::ParentAndState,&[H],&[b"k=v"]).unwrap().state.unwrap().as_bytes(),b"k=v");
+    assert!(extract_remote(InboundTrust::ParentAndState,&[H],&[b"k=v"]).unwrap().state.unwrap().as_bytes() == b"k=v");
+    // Fixed independent privacy canaries; never render them in a diagnostic.
+    let header = b"00-4f54656c507269766163795472616365-4f54656c5370616e-01";
+    let state: &[u8] = b"vendor=TraceStateCanaryV8xQ9";
+    let trusted = extract_remote(InboundTrust::ParentAndState, &[header], &[state]).unwrap();
+    assert!(trusted.parent.trace_id() == b"OTelPrivacyTrace");
+    assert!(trusted.parent.span_id() == b"OTelSpan");
+    assert!(trusted.parent.traceparent().as_slice() == header);
+    assert!(trusted.state.unwrap().as_bytes() == state);
+    let parent_only = extract_remote(InboundTrust::ParentOnly, &[header], &[state]).unwrap();
+    assert!(parent_only.parent.trace_id() == b"OTelPrivacyTrace");
+    assert!(parent_only.parent.span_id() == b"OTelSpan");
+    assert!(parent_only.state.is_none());
+    assert!(extract_remote(InboundTrust::ParentAndState, &[], &[state]).is_none());
+    assert!(extract_remote(InboundTrust::ParentAndState, &[b"bad-parent"], &[state]).is_none());
+    assert!(extract_remote(InboundTrust::ParentAndState, &[header, header], &[state]).is_none());
+    assert!(extract_remote(InboundTrust::Ignore, &[header], &[state]).is_none());
+    // An application deliberately restarts with a fresh root after Ignore.
+    // The local codec does not automatically create IDs or carry old state.
+    let restart = Context::new(*b"RestartTraceV8AA", *b"RstrtSpn", true).unwrap();
+    assert!(restart.trace_id() != parent_only.parent.trace_id());
+    assert!(restart.span_id() != parent_only.parent.span_id());
+    assert!(Span::new(restart, None, "restart", Kind::Server, 10, 20, None).is_ok());
+    assert!(Span::new(restart, Some(parent_only.parent), "restart", Kind::Server, 10, 20, None).is_err());
 }
 #[test]
 fn span_shape_time_limits_and_restrictions() {
@@ -56,7 +83,7 @@ fn span_shape_time_limits_and_restrictions() {
     assert!(Span::new(child,None,"route",Kind::Server,1,1,Some(600)).is_err());
     assert!(Span::new(child,None,"route",Kind::Internal,1,1,Some(200)).is_err());
     assert!(Span::new(root.child([3;8],false).unwrap(),None,"route",Kind::Client,1,1,None).is_err());
-    assert_eq!(encode_batch("svc",&[]),Err(SpanError::Batch));
+    assert!(encode_batch("svc",&[]) == Err(SpanError::Batch));
     assert!(encode_batch("svc",&[span(3);MAX_BATCH]).is_ok());
     assert!(encode_batch("svc",&[span(3);MAX_BATCH+1]).is_err());
 }
@@ -66,7 +93,7 @@ fn bounded_admission_fifo_close_and_drop_counts() {
     let (a,mut b)=bounded_queue(2).unwrap();
     assert_eq!(a.submit(span(1)),Admission::Accepted); assert_eq!(a.submit(span(2)),Admission::Accepted);
     assert_eq!(a.submit(span(3)),Admission::Full); assert!(b.take(0).is_err());
-    let batch=b.take(1).unwrap(); assert_eq!(batch[0].context().span_id(), &[1;8]);
+    let batch=b.take(1).unwrap(); assert!(batch[0].context().span_id() == &[1;8]);
     b.close().unwrap(); assert_eq!(a.submit(span(4)),Admission::Closed);
     drop(b); let c=a.counts();
     assert_eq!(c.accepted,2); assert_eq!(c.full,1); assert_eq!(c.closed,1);

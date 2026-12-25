@@ -15,9 +15,11 @@ mod http2_session;
 mod http2_server;
 mod input_error;
 mod hpack;
+mod hpack_context;
 mod hpack_integer;
 mod hpack_table;
 mod json;
+mod json_bounds;
 mod json_record;
 mod json_tree;
 mod mime;
@@ -25,6 +27,7 @@ mod pool;
 mod protocol;
 mod readiness;
 mod referrer_policy;
+mod request_log;
 mod http2_fields;
 mod routing;
 mod server;
@@ -46,12 +49,13 @@ pub use crate::http2_server::{Http2Config, Http2Server};
 pub use crate::http2_session::Http2Context;
 pub use crate::mime::mime_type_for_name;
 pub use crate::input_error::{InputError, InputErrorKind, InputErrors};
-pub use crate::json::{quote_json_string, JsonError, JsonFieldError, JsonIntegerError, JsonText};
+pub use crate::json::{quote_json_string, quote_json_string_with_limits, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText};
 pub use crate::json_record::{JsonArray, JsonObject, JsonRecordError, JsonWriter};
 pub use crate::json_tree::{JsonTree, JsonValue};
 pub use crate::protocol::{Interruption, MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Redirect,
     Request, Response, Status, StatusCode};
 pub use crate::referrer_policy::ReferrerPolicy;
+pub use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute};
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
 pub use crate::server::{AdaptiveConfig, ConcurrentConfig, Server, ServerConfig};
@@ -151,6 +155,8 @@ fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &
     loop {
         input.ready(stream, start, config, &may_read)?;
         while input.next < input.end {
+            input.next += head.run(&input.bytes[input.next..input.end]);
+            if input.next == input.end { break; }
             let byte = input.bytes[input.next];
             input.next += 1;
             match head.push(byte) {

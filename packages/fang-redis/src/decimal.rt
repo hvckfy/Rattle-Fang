@@ -1,0 +1,58 @@
+#![dialect(Rattle)]
+
+use crate::resp::Error;
+
+// Reject the first bad digit or excessive prefix. In a length field a
+// later malformed byte must not turn an earlier limit error into Protocol.
+#[total]
+fn digits(text: &[u8], limit: u64) -> Result<u64, Error>
+    ensures { result ≡ specs.decimal_digits limit text.now }
+    ensures { elim result [ Ok n ↦ n ≤ limit | Err _ ↦ ⊤ ] }
+{
+    if text.is_empty() { return Err(Error::Protocol); }
+    let mut value = 0u64;
+    for &byte in text {
+        if byte < b'0' || byte > b'9' { return Err(Error::Protocol); }
+        let next = 10 * value as u128 + (byte - b'0') as u128;
+        if next > limit as u128 { return Err(Error::Limit); }
+        value = next as u64;
+    }
+    Ok(value)
+}
+
+#[total]
+fn signed(text: &[u8], negative: bool) -> Result<i64, Error>
+    ensures { result ≡ specs.decimal_signed negative text.now }
+{
+    // The magnitude of i64::MIN is one larger than i64::MAX.
+    let limit = if negative { i64::MAX as u64 + 1 } else { i64::MAX as u64 };
+    let Ok(n) = digits(text, limit) else { return Err(Error::Protocol); };
+    if negative { return Ok((0i128 - n as i128) as i64); }
+    Ok(n as i64)
+}
+
+#[total]
+pub(crate) fn integer(bytes: &[u8]) -> Result<i64, Error>
+    ensures { result ≡ specs.decimal_integer bytes.now }
+{
+    let Some((first, rest)) = bytes.split_first() else { return Err(Error::Protocol); };
+    if *first == b'-' { return signed(rest, true); }
+    if *first == b'+' { return signed(rest, false); }
+    signed(bytes, false)
+}
+
+#[total]
+pub(crate) fn length(bytes: &[u8], max: usize) -> Result<Option<usize>, Error>
+    ensures {
+        elim result [
+            Ok count ↦ elim count [
+                None ↦ bytes.now ≡ [ 45, 49 ]
+              | Some n ↦ (n ≤ max) × (specs.decimal_digits max bytes.now ≡ Ok n)
+            ]
+          | Err reason ↦ (bytes.now ≢ [ 45, 49 ]) × (specs.decimal_digits max bytes.now ≡ Err reason)
+        ]
+    }
+{
+    if bytes == b"-1".as_slice() { return Ok(None); }
+    Ok(Some(digits(bytes, max as u64)? as usize))
+}

@@ -1,0 +1,2 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+rattle_binary(name = "resilience_example", root = "main.rt", srcs = ["main.rt"], deps = ["@fang_resilience//:fang_resilience", "@rattle//library/std"])

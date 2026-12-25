@@ -1,0 +1,120 @@
+#![dialect(Rattle)]
+
+use crate::{Error, MAX_FRAME_BYTES, MAX_RESULT_BYTES, MAX_ROWS};
+use std::time::Duration;
+
+const MAX_OPERATION: Duration = Duration::from_secs(60);
+const STARTUP_MESSAGES: usize = 64;
+const QUERY_MESSAGES: usize = MAX_ROWS + 128;
+
+#[total]
+pub(crate) fn validate(timeout: Duration) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ (0 < specs.nanos timeout) × (specs.nanos timeout ≤ 60 * 10 ^ 9)
+          | Err reason ↦ (reason ≡ types.Error.InvalidInput)
+                × ((specs.nanos timeout ≡ 0) ⊎ (60 * 10 ^ 9 < specs.nanos timeout))
+        ]
+    }
+{
+    if timeout.is_zero() || timeout.as_nanos() > MAX_OPERATION.as_nanos() { return Err(Error::InvalidInput); }
+    Ok(())
+}
+
+// Elapsed readings use the same origin. With a monotonic clock this identity
+// means a later successful call cannot offer more time, even after an interrupt.
+#[total]
+pub(crate) fn remaining(timeout: Duration, elapsed: Duration) -> Result<Duration, Error>
+    ensures {
+        elim result [
+            Ok left ↦ (0 < specs.nanos left) × (specs.nanos left + specs.nanos elapsed ≡ specs.nanos timeout)
+          | Err reason ↦ (specs.nanos timeout ≤ specs.nanos elapsed) × (reason ≡ types.Error.Timeout)
+        ]
+    }
+{
+    if elapsed.as_nanos() >= timeout.as_nanos() { return Err(Error::Timeout); }
+    Ok(timeout - elapsed)
+}
+
+// The caller passes only the unread or unwritten suffix to each transport call.
+#[total]
+pub(crate) fn advance(total: usize, offset: usize, count: usize) -> Result<usize, Error>
+    ensures {
+        elim result [
+            Ok next ↦ (offset < next) × (next ≡ offset + count) × (next ≤ total)
+          | Err reason ↦ ((count ≡ 0) × (reason ≡ types.Error.Io))
+                ⊎ ((0 < count) × (total < offset + count) × (reason ≡ types.Error.Protocol))
+        ]
+    }
+{
+    if count == 0 { return Err(Error::Io); }
+    if offset > total || count > total - offset { return Err(Error::Protocol); }
+    Ok(offset + count)
+}
+
+#[derive(Drop)]
+pub(crate) struct Budget {
+    bytes: usize,
+    messages: usize,
+}
+
+impl Budget {
+    #[total]
+    pub(crate) fn startup() -> Self
+        ensures { (result.bytes ≡ types.wire-MAX_FRAME_BYTES) × (result.messages ≡ 64) }
+    {
+        Self { bytes: MAX_FRAME_BYTES, messages: STARTUP_MESSAGES }
+    }
+
+    #[total]
+    pub(crate) fn query() -> Self
+        ensures { (result.bytes ≡ types.wire-MAX_RESULT_BYTES) × (result.messages ≡ types.wire-MAX_ROWS + 128) }
+    {
+        Self { bytes: MAX_RESULT_BYTES, messages: QUERY_MESSAGES }
+    }
+
+    // Reject an exhausted count before reading another header.
+    #[total]
+    pub(crate) fn begin(&mut self) -> Result<(), Error>
+        ensures {
+            elim result [
+                Ok _ ↦ (self.new.messages + 1 ≡ self.old.messages) × (self.new.bytes ≡ self.old.bytes)
+              | Err reason ↦ (self.old.messages ≡ 0) × (self.new ≡ self.old) × (reason ≡ types.Error.Limit)
+            ]
+        }
+    {
+        if self.messages == 0 { return Err(Error::Limit); }
+        self.messages -= 1;
+        Ok(())
+    }
+
+    // Reserve the whole frame, including tag and length word, before allocating.
+    #[total]
+    pub(crate) fn body(&mut self, size: usize) -> Result<Vec<u8>, Error>
+        ensures {
+            elim result [
+                Ok bytes ↦ (length bytes ≡ size) × (size + 4 ≤ types.wire-MAX_FRAME_BYTES)
+                    × (self.new.bytes + size + 5 ≡ self.old.bytes) × (self.new.messages ≡ self.old.messages)
+              | Err reason ↦ ((self.old.bytes < size + 5) ⊎ (types.wire-MAX_FRAME_BYTES < size + 4))
+                    × (self.new ≡ self.old) × (reason ≡ types.Error.Limit)
+            ]
+        }
+    {
+        if size > MAX_FRAME_BYTES - 4 || size + 5 > self.bytes { return Err(Error::Limit); }
+        self.bytes -= size + 5;
+        Ok(vec![0; size])
+    }
+}
+
+#[total]
+pub(crate) fn admit_row(rows: usize) -> Result<(), Error>
+    ensures {
+        elim result [
+            Ok _ ↦ rows < types.wire-MAX_ROWS
+          | Err reason ↦ (types.wire-MAX_ROWS ≤ rows) × (reason ≡ types.Error.Limit)
+        ]
+    }
+{
+    if rows >= MAX_ROWS { return Err(Error::Limit); }
+    Ok(())
+}

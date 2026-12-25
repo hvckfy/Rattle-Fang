@@ -5,12 +5,24 @@ on:
     paths:
       - 'packages/fang-nats/**'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-nats-tls.yml'
   push:
     branches: [master]
     paths:
       - 'packages/fang-nats/**'
       - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
       - '.github/workflows/fang-nats-tls.yml'
   workflow_dispatch:
 
@@ -23,7 +35,11 @@ concurrency:
 
 jobs:
   tls:
-    name: NATS TLS-first integration
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [isolated, system]
+    name: NATS TLS-first integration (${{ matrix.provider }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -46,7 +62,7 @@ jobs:
       - name: Reuse checked standard library proofs
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Install exact approved OpenSSL package
+      - name: Install pinned independent peer and system-mode reference
         run: |
           bash packages/fang-tls-openssl/ci/install-openssl.sh
           for package in openssl libssl-dev libssl3t64; do
@@ -57,7 +73,7 @@ jobs:
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_nats_tls //:backend_tls
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false //:fang_nats_tls //:backend_tls
           test -s bazel-bin/backend_tls.verdict.axioms
           cat bazel-bin/backend_tls.verdict.axioms
       - name: Verify authenticated TLS-first NATS

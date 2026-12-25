@@ -26,7 +26,7 @@ concurrency:
 jobs:
   native:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -51,21 +51,119 @@ jobs:
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Reuse checked standard library proofs
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Prove and test trace package and bounded consumer
+      - name: Prove exact production and test crates and native verdicts
         working-directory: packages/fang-otel
         run: |
+          set -euo pipefail
           test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --test_output=errors //:codec_test
-          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false //:example
-          bazel-bin/example > "$RUNNER_TEMP/trace-codec/request.pb"
-          python3 -I tests/verify.py "$RUNNER_TEMP/trace-codec/request.pb"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          flags=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false
+                 '--remote_download_regex=^bazel-out/[^/]+/bin/(codec_test_harness|codec_test_io_harness|example)([.]verdict)?$')
+          build_log="$(mktemp "$RUNNER_TEMP/trace-build.XXXXXX.log")"
+          native_log="$(mktemp "$RUNNER_TEMP/trace-native.XXXXXX.log")"
+          trap 'rm -f -- "$build_log" "$native_log"' EXIT
+          build_status=0
+          bazel build "${flags[@]}" --color=no --curses=no //:fang_otel //:fang_otel.tests //:codec_test_harness //:codec_test_io_harness //:example >"$build_log" 2>&1 || build_status=$?
+          python3 -I tests/check_privacy.py --log "$build_log"
+          test "$build_status" = 0
+          native_status=0
+          bazel test "${flags[@]}" --nocache_test_results --test_output=all --color=no --curses=no //:codec_test >"$native_log" 2>&1 || native_status=$?
+          python3 -I tests/check_privacy.py --log "$native_log"
+          test "$native_status" = 0
+          python3 -I tests/check_cap_proofs.py --native-log "$native_log"
+          rm -f -- "$build_log" "$native_log"
+          for name in codec_test_harness codec_test_io_harness example; do
+            ledger="bazel-bin/$name.verdict.axioms"
+            if test -e "$ledger" || test -L "$ledger"; then
+              test -f "$ledger"
+              test ! -L "$ledger"
+              test ! -s "$ledger"
+            fi
+          done
+      - name: Record actual proof and zero-allowlist verdict action associations
+        working-directory: packages/fang-otel
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
+        run: |
+          set -euo pipefail
+          flags=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false
+                 '--remote_download_regex=^bazel-out/[^/]+/bin/(codec_test_harness|codec_test_io_harness|example)([.]verdict)?$')
+          evidence="$RUNNER_TEMP/trace-codec/proof-actions"
+          mkdir -p "$evidence"
+          printf '%s\n' "$(git rev-parse HEAD)" > "$evidence/commit.txt"
+          printf '%s\n' "$RATTLE_COMMIT" > "$evidence/rattle.txt"
+          sha256sum src/cap.rt proofs/Lib.antt BUILD.bazel > "$evidence/proof-inputs.sha256"
+          # The full actual dependency graph lets the checker bind exact
+          # artifact-ID producers, including compiler/logic and contract sides.
+          # Never publish this raw graph (arguments/environment can be sensitive).
+          graph="$(mktemp "$RUNNER_TEMP/trace-proof.XXXXXX.json")"
+          diagnostic="$(mktemp "$RUNNER_TEMP/trace-graph.XXXXXX.log")"
+          trap 'rm -f -- "$graph" "$diagnostic"' EXIT
+          control_status=0
+          python3 -I -B -m unittest discover -s tests -p 'test_proof_controls.py' >"$diagnostic" 2>&1 || control_status=$?
+          python3 -I tests/check_privacy.py --log "$diagnostic"
+          test "$control_status" = 0
+          graph_status=0
+          bazel aquery "${flags[@]}" --output=jsonproto --include_commandline=true \
+            --include_artifacts=true --include_param_files=true \
+            'deps(set(//:fang_otel //:fang_otel.tests //:codec_test_harness //:codec_test_io_harness //:example))' \
+            >"$graph" 2>"$diagnostic" || graph_status=$?
+          python3 -I tests/check_privacy.py --log "$diagnostic"
+          test "$graph_status" = 0
+          record_status=0
+          python3 -I tests/check_proof_actions.py "$graph" bazel-bin "$evidence/record.json" "$(git rev-parse HEAD)" "$PR_BASE" >"$diagnostic" 2>&1 || record_status=$?
+          python3 -I tests/check_privacy.py --log "$diagnostic"
+          test "$record_status" = 0
+          rm -f -- "$graph" "$diagnostic"
+          for name in codec_test_harness codec_test_io_harness example; do
+            ledger="bazel-bin/$name.verdict.axioms"
+            if test -e "$ledger" || test -L "$ledger"; then
+              test -f "$ledger"
+              test ! -L "$ledger"
+              test ! -s "$ledger"
+            fi
+            sha256sum "bazel-bin/$name"
+          done > "$evidence/native-verdict-binaries.sha256"
+      - name: Check external privacy-format refusals and restored source
+        working-directory: packages/fang-otel
+        run: python3 -I tests/check_privacy.py "$RUNNER_TEMP/trace-codec/proof-actions/privacy.json"
+      - name: Decode the exact independent consumer output
+        working-directory: packages/fang-otel
+        run: |
+          set -euo pipefail
+          diagnostic="$(mktemp "$RUNNER_TEMP/trace-wire.XXXXXX.log")"
+          trap 'rm -f -- "$diagnostic"' EXIT
+          fixture_status=0
+          bazel-bin/example > "$RUNNER_TEMP/trace-codec/request.pb" 2>"$diagnostic" || fixture_status=$?
+          python3 -I tests/check_privacy.py --log "$diagnostic"
+          test "$fixture_status" = 0
+          decoder_status=0
+          python3 -I tests/verify.py "$RUNNER_TEMP/trace-codec/request.pb" >"$diagnostic" 2>&1 || decoder_status=$?
+          python3 -I tests/check_privacy.py --log "$diagnostic"
+          test "$decoder_status" = 0
+          rm -f -- "$diagnostic"
       - name: Retain the checked synthetic OTLP request
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: fang-trace-codec-${{ github.run_attempt }}
           path: ${{ runner.temp }}/trace-codec/request.pb
+          if-no-files-found: error
+          retention-days: 7
+      - name: Reject planted semantic defects and rerun native positive controls
+        if: github.event_name != 'push'
+        run: python3 -I packages/fang-otel/tests/check_cap_proofs.py "$RUNNER_TEMP/trace-codec/proof-actions/mutations.json"
+      - name: Retain redacted proof evidence only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-trace-proof-actions-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/trace-codec/proof-actions/record.json
+            ${{ runner.temp }}/trace-codec/proof-actions/commit.txt
+            ${{ runner.temp }}/trace-codec/proof-actions/rattle.txt
+            ${{ runner.temp }}/trace-codec/proof-actions/proof-inputs.sha256
+            ${{ runner.temp }}/trace-codec/proof-actions/native-verdict-binaries.sha256
+            ${{ runner.temp }}/trace-codec/proof-actions/mutations.json
+            ${{ runner.temp }}/trace-codec/proof-actions/privacy.json
           if-no-files-found: error
           retention-days: 7
