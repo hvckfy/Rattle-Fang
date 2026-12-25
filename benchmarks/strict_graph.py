@@ -767,10 +767,20 @@ def verify(value, manifest):
             interface_ids = set()
             require(not any(graph.path(i).endswith((".rt", ".rs", ".rti", ".rtc"))
                             for i in graph.inputs(action)), "unexpected typing source/interface")
-            positional = [graph.path(theorems[role])]
-            require(theorems[role] in graph.inputs(action) and words[-1] == positional[0]
+            theorem_input = theorems[role]
+            theorem_path = graph.path(theorem_input)
+            positional = [theorem_path]
+            # The pinned prove_crate shared typing arguments place the
+            # input theorem BEFORE the terminal --sliced for every standard
+            # crate. Unsliced Fang ends with the theorem itself. Never
+            # confuse the new .typing primary output with this input.
+            sliced_typing = role in STD and not tests
+            typing_tail = positional + (["--sliced"] if sliced_typing else [])
+            require(identifier != theorem_input and path_ids.get(theorem_path) == [theorem_input]
+                    and theorem_input in graph.inputs(action) and words.count(theorem_path) == 1
+                    and words[-len(typing_tail):] == typing_tail
                     and {i for i in graph.inputs(action) if graph.path(i).endswith((".theorem", ".typing", ".linked-theorem"))}
-                    == {theorems[role]}, "wrong exact shared typing theorem")
+                    == {theorem_input}, "wrong exact shared typing theorem")
         require(named_ids == {i for i in graph.inputs(action) if graph.path(i).endswith(".antt")} - logic_ids - src_ids,
                 "wrong declared proof/spec source set")
         require(not any(graph.path(i).endswith(".rtb") for i in graph.inputs(action)),
@@ -791,8 +801,11 @@ def verify(value, manifest):
             if not tests:
                 (theorems if step == "theorem" else typings)[role] = identifier
         role_key = role + (".tests" if tests else "") + suffix
-        remember(role_key, action, identifier).update(exact_source_ids=sorted(src_ids),
-            contract_input_ids=sorted(primary_ids), contract_side_ids=sorted(side_ids))
+        record = remember(role_key, action, identifier)
+        record.update(exact_source_ids=sorted(src_ids), contract_input_ids=sorted(primary_ids),
+                      contract_side_ids=sorted(side_ids))
+        if step == "typing":
+            record.update(typing_theorem_input_id=theorem_input, typing_sliced=sliced_typing)
 
     # Visit exact dependencies before the consuming proof. Program and
     # tests have their nonshared theorem, not an invented own typing edge.
@@ -891,6 +904,12 @@ CONTROL_NAMES = (
     "detached-core.theorem",
     "detached-fang-contract-record",
     "detached-fang-typing-theorem",
+    "std-typing-detached-theorem",
+    "std-typing-missing-sliced",
+    "std-typing-early-sliced",
+    "std-typing-output-as-input",
+    "std-typing-duplicate-theorem",
+    "fang-typing-extra-sliced",
     "detached-verdict-fang-typing",
     "detached-verdict-main-theorem",
     "detached-verdict-stdlib-proof",
@@ -975,11 +994,15 @@ def controls(value, manifest, clean):
     def reject(name, corrupt):
         try:
             verify(corrupt, manifest)
-        except (ValueError, KeyError, IndexError, TypeError):
+        except (ValueError, KeyError, IndexError, TypeError) as error:
+            if name.startswith("std-typing-") or name == "fang-typing-extra-sliced":
+                require(type(error) is ValueError and str(error) == "wrong exact shared typing theorem",
+                        "typing corruption failed outside exact theorem-input/suffix guard: " + name)
             return name
         raise ValueError("corrupt strict configured graph accepted: " + name)
-    accepted, _ = verify(rewrite("fang_server.verdict", lambda _: None), manifest)
-    require(accepted == clean, "equivalent expanded verdict changed verification")
+    for equivalent_role in ("fang_server.verdict", "core.typing", "fang.typing"):
+        accepted, _ = verify(rewrite(equivalent_role, lambda _: None), manifest)
+        require(accepted == clean, "equivalent expanded command changed verification: " + equivalent_role)
     verdict_role = "fang_server.verdict"
     cases = []
     for missing in ("-O3", "--no-fallback"):
@@ -1001,6 +1024,23 @@ def controls(value, manifest, clean):
     cases.append(("detached-fang-contract-record", detach("fang.theorem",
                   next(i for i in case if graph.path(i).endswith("fang.contracts.records")))))
     cases.append(("detached-fang-typing-theorem", detach("fang.typing", rows["fang.theorem"]["artifact_id"])))
+    core_theorem = rows["core.theorem"]["artifact_id"]
+    core_typing = rows["core.typing"]["artifact_id"]
+    require(rows["core.typing"]["typing_theorem_input_id"] == core_theorem
+            and rows["core.typing"]["typing_sliced"] is True and core_typing != core_theorem
+            and rows["fang.typing"]["typing_theorem_input_id"] == rows["fang.theorem"]["artifact_id"]
+            and rows["fang.typing"]["typing_sliced"] is False
+            and rows["fang.typing"]["artifact_id"] != rows["fang.theorem"]["artifact_id"],
+            "typing controls require exact distinct standard/nonstandard positive input and output")
+    cases.append(("std-typing-detached-theorem", detach("core.typing", core_theorem)))
+    cases.append(("std-typing-missing-sliced", rewrite("core.typing", lambda w: w.remove("--sliced"))))
+    cases.append(("std-typing-early-sliced", rewrite("core.typing",
+                  lambda w: w.__setitem__(slice(-2, None), [w[-1], w[-2]]))))
+    cases.append(("std-typing-output-as-input", rewrite("core.typing",
+                  lambda w: replace_word(w, graph.path(core_theorem), graph.path(core_typing)))))
+    cases.append(("std-typing-duplicate-theorem", rewrite("core.typing",
+                  lambda w: w.insert(len(w) - 2, graph.path(core_theorem)))))
+    cases.append(("fang-typing-extra-sliced", rewrite("fang.typing", lambda w: w.append("--sliced"))))
     cases.append(("detached-verdict-fang-typing", detach(verdict_role, rows["fang.typing"]["artifact_id"])))
     cases.append(("detached-verdict-main-theorem", detach(verdict_role, rows["fang_server.theorem"]["artifact_id"])))
     cases.append(("detached-verdict-stdlib-proof", detach(verdict_role, rows["core.theorem"]["artifact_id"])))
