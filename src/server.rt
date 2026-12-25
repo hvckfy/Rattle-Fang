@@ -1351,8 +1351,10 @@ fn completion_route_actual_wire_precedence_and_one_worker_progress() {
     let calls = Arc::new(AtomicUsize::new(0));
     let logged = Arc::new(AtomicUsize::new(0));
     let mut builder = RouterBuilder::new(&[]);
+    // GET is already one of the CORS-safelisted defaults; explicitly
+    // inserting it again would reject the duplicate, before serving.
     builder.enable_cors(Cors::new().allow_origin(b"https://app.test").unwrap()
-        .allow_method(b"GET").unwrap().expose_header(b"X-App").unwrap().allow_credentials().unwrap());
+        .expose_header(b"X-App").unwrap().allow_credentials().unwrap());
     builder.enable_nosniff();
     builder.enable_referrer_policy(ReferrerPolicy::NoReferrer);
     builder.enable_request_id();

@@ -378,7 +378,7 @@ mod tests {
             pool.serve(pool.claim(first).unwrap(), &mut input);
             let cell = held.lock().unwrap().take().unwrap();
             let source = cell.wake().fd();
-            let token = pool.readiness.wait_for(1000).unwrap().unwrap();
+            let token = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
             let turn = pool.slots[0].lock().unwrap().turn;
             assert_eq!(token, identity::pack(0, turn, true).unwrap());
             assert!(pool.claim(first).is_none());
@@ -391,7 +391,7 @@ mod tests {
                 }
                 assert_eq!(pool.slots[0].lock().unwrap().turn, turn);
                 assert!(pool.slots[0].lock().unwrap().parked.is_some());
-                assert_eq!(pool.readiness.wait_for(1000).unwrap(), Some(token));
+                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
                 pool.resume_completion(pool.claim(token).unwrap(), &mut input);
                 let mut wire = Vec::new();
                 client.read_to_end(&mut wire).unwrap();
@@ -438,7 +438,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let (mut client, stream) = requested(&listener);
             pool.admit(stream, None, Instant::now());
-            let first = pool.readiness.wait_for(1000).unwrap().unwrap();
+            let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
             let lease = pool.claim(first).unwrap();
             let mut admission = pool.completion_admission(&lease).unwrap();
             admission.set_deadline(None, Duration::from_secs(5)).unwrap();
@@ -517,7 +517,7 @@ mod tests {
             let mut sender = loop {
                 if let Some(sender) = handoff.lock().unwrap().take() { break sender; }
                 assert!(started.elapsed() < Duration::from_secs(5));
-                if let Some(token) = pool.readiness.wait_for(1000).unwrap() {
+                if let Some(token) = pool.readiness.wait_for_http1_test(1000).unwrap() {
                     if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input); }
                 }
             };
@@ -544,7 +544,7 @@ mod tests {
                 let start = Instant::now();
                 let lease = loop {
                     assert!(start.elapsed() < Duration::from_secs(5));
-                    if let Some(token) = pool.readiness.wait_for(1000).unwrap() {
+                    if let Some(token) = pool.readiness.wait_for_http1_test(1000).unwrap() {
                         if token == peer_token { break pool.claim(token).unwrap(); }
                         assert!(pool.claim(token).is_none());
                     }
@@ -559,7 +559,7 @@ mod tests {
                 // A client that has stopped sending may still be reading.
                 client.shutdown(Shutdown::Write).unwrap();
                 let start = Instant::now();
-                while let Some(stale) = pool.readiness.wait_for(20).unwrap() {
+                while let Some(stale) = pool.readiness.wait_for_http1_test(20).unwrap() {
                     assert!(start.elapsed() < Duration::from_secs(5));
                     assert_ne!(stale, peer_token);
                     assert!(pool.claim(stale).is_none());
@@ -569,7 +569,7 @@ mod tests {
                 let start = Instant::now();
                 let lease = loop {
                     assert!(start.elapsed() < Duration::from_secs(5));
-                    if let Some(token) = pool.readiness.wait_for(1000).unwrap() {
+                    if let Some(token) = pool.readiness.wait_for_http1_test(1000).unwrap() {
                         if token == source_token { break pool.claim(token).unwrap(); }
                         assert!(pool.claim(token).is_none());
                     }
@@ -612,7 +612,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let (mut client, stream) = requested(&listener);
             pool.admit(stream, None, Instant::now());
-            let first = pool.readiness.wait_for(1000).unwrap().unwrap();
+            let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
             let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
             pool.serve(pool.claim(first).unwrap(), &mut input);
             let mut sender = handoff.lock().unwrap().take().unwrap();
@@ -666,7 +666,7 @@ mod tests {
             } else {
                 assert!(sender.publish().unwrap());
                 let claimed = if case == 2 {
-                    assert_eq!(pool.readiness.wait_for(1000).unwrap(), Some(token));
+                    assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
                     Some(pool.claim(token).unwrap())
                 } else { None };
                 stop.store(true, Ordering::Release);
