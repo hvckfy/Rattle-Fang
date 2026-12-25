@@ -682,6 +682,15 @@ class RateTests(unittest.TestCase):
             self.assertFalse(places["split"]["core_shared_by_sides"])
             self.assertEqual(sorted(places["shared"]["server"]), [0, 1, 2, 3])
             self.assertEqual(places["shared"]["server"], places["shared"]["client"])
+            self.assertTrue(places["shared"]["core_shared_by_sides"])
+
+    def test_single_gives_the_server_one_cpu_and_the_client_the_rest(self):
+        for cores, client, shared in (((0, 0, 1, 1), [1, 2, 3], True), ((0, 1, 0, 1), [2, 1, 3], True),
+                                      ((0, 1, 2, 3), [1, 2, 3], False)):
+            with self.subTest(cores=cores), tempfile.TemporaryDirectory() as temp:
+                single = placements(self.topology(temp, cores), Path(temp))["single"]
+                self.assertEqual((single["server"], single["client"]), ([0], client))
+                self.assertEqual(single["core_shared_by_sides"], shared)
 
     def test_split_reports_a_shared_core_and_rejects_odd_counts(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -742,14 +751,14 @@ class RateTests(unittest.TestCase):
     def test_the_slowest_server_sets_the_rate_of_every_server(self):
         rows = [dict(framework=arm, clients=clients, diagnostic={"placement": place},
                      measurement={"requests_per_second": rps * clients})
-                for place in ("shared", "split") for clients in (64, 256, 1024)
+                for place in ("shared", "split", "single") for clients in (64, 256, 1024)
                 for arm, speeds in (("fang", (900, 1000, 5000)), ("gin", (700, 100, 800))) for rps in speeds]
         capacities = rate_capacities(rows)
         self.assertEqual(capacities["split", 64], 700 * 64)
         arms = ("fang", "gin", "axum", "keratine")
-        places = {name: {"server": [0, 1], "client": [2, 3]} for name in ("shared", "split")}
+        places = {name: {"server": [0, 1], "client": [2, 3]} for name in ("shared", "split", "single")}
         cases = list(rate_cases(arms, places, capacities))
-        self.assertEqual(len(cases), 4 * 2 * 3 * 3 * 4)
+        self.assertEqual(len(cases), 4 * 3 * 3 * 3 * 4)
         positions = {}
         for start in range(0, len(cases), 4):
             block = cases[start:start + 4]
@@ -771,7 +780,7 @@ class RateTests(unittest.TestCase):
                 row["measurement"]["load"] = rate_metrics(rate_raw(late=late, rate=options["rate"]), options["rate"], 2)
             return row
 
-        places = {name: {"server": [0, 1], "client": [2, 3]} for name in ("shared", "split")}
+        places = {name: {"server": [0, 1], "client": [2, 3]} for name in ("shared", "split", "single")}
         with tempfile.TemporaryDirectory() as temp, \
                 patch("run.metadata", return_value={"fang_commit": "test", "cpu_model": "test"}), \
                 patch("run.binary_identity", return_value={}), \
@@ -782,14 +791,14 @@ class RateTests(unittest.TestCase):
             self.assertEqual(main(), 0)
             result = json.loads((Path(temp) / "rate-results.json").read_text())
             text = (Path(temp) / "summary.md").read_text()
-        self.assertEqual((len(result["calibration"]["samples"]), len(result["samples"])), (72, 288))
-        self.assertEqual(len(result["comparisons"]), 72)
+        self.assertEqual((len(result["calibration"]["samples"]), len(result["samples"])), (108, 432))
+        self.assertEqual(len(result["comparisons"]), 108)
         self.assertEqual({cell["requests_per_second"] for cell in result["calibration"]["capacities"]}, {500.0})
         for cell in result["comparisons"]:
             expected = 1 if (cell["placement"], cell["offered_share"]) == ("split", 80) else 0
             self.assertEqual((cell["client_limited"], cell["rate_missed"]), (expected, 0))
         self.assertEqual(text.count("**1/4** `late-sends`"), 12)
-        self.assertEqual(text.count("| 0 | 0/4 |"), 60)
+        self.assertEqual(text.count("| 0 | 0/4 |"), 96)
 
 
 class ListenerTests(unittest.TestCase):
