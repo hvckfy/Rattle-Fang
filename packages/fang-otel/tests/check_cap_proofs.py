@@ -20,9 +20,10 @@ if PRIVACY_SPEC is None or PRIVACY_SPEC.loader is None:
 PRIVACY = importlib.util.module_from_spec(PRIVACY_SPEC)
 PRIVACY_SPEC.loader.exec_module(PRIVACY)
 SOURCE = Path("src/cap.rt")
-# Force the real internal verdicts and publish outputs to be available even
-# on top-level/disk-cache hits, as in the pinned Bazel 9.3.1 readiness gate.
-NATIVE_DOWNLOAD = "--remote_download_regex=^bazel-out/[^/]+/bin/(codec_test_harness|codec_test_io_harness|example)([.]verdict)?$"
+# Force the real internal verdicts, publications and generated test list
+# to be available even on top-level/disk-cache hits, as in the pinned
+# Bazel 9.3.1 readiness gate.
+NATIVE_DOWNLOAD = "--remote_download_regex=^bazel-out/[^/]+/bin/((codec_test_harness|codec_test_io_harness|example)([.]verdict)?|fang_otel[.]tests[.]test-list)$"
 LINE_PREFIX = r"^[ \t]*(?:\[[ \t]*\d[\d,]*[ \t]*/[ \t]*\d[\d,]*[ \t]*\][ \t]*)*"
 ERROR_LINE = LINE_PREFIX + r"error\b[^\n]*"
 FOOTER = LINE_PREFIX + r"found\b[^\n]*\berrors?\b[^\n]*$"
@@ -228,7 +229,7 @@ def positive(root, case):
     args = ["bazel", "aquery", "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"],
             "--sandbox_default_allow_network=false", NATIVE_DOWNLOAD, "--output=jsonproto",
             "--include_commandline=true", "--include_artifacts=true", "--include_param_files=true",
-            "deps(set(//:fang_otel //:fang_otel.tests //:codec_test_harness //:codec_test_io_harness //:example))"]
+            "deps(set(//:fang_otel //:fang_otel.tests //:codec_test //:codec_test_harness //:codec_test_io_harness //:example))"]
     graph = subprocess.run(args, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900)
     PRIVACY.scan(graph.stderr)
     if graph.returncode != 0:
@@ -264,7 +265,8 @@ def positive(root, case):
     print("positive proof, four exact native codec groups and independent decoder: " + case, flush=True)
     return {"groups": groups, "finite_native_log_controls": rejected_native_controls,
             "graph_sha256": hashlib.sha256(graph.stdout).hexdigest(),
-            "published_native_sha256": verified, "fixture_log": fixture_log, "decoder_log": decoder_log}
+            "published_native_sha256": verified, "plain_native_test_witness": record["plain_native_test_witness"],
+             "fixture_log": fixture_log, "decoder_log": decoder_log}
 
 
 def check_named_failure(run, case):

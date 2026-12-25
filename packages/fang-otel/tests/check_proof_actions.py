@@ -6,10 +6,13 @@ is not an independent proof of a dependency, the queue, or collector delivery.
 """
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import stat
+import subprocess
 import sys
 
 LIB = "fang_otel"
@@ -17,6 +20,13 @@ TEST = LIB + ".tests"
 HARNESSES = {"codec_test_harness": "plain.rt",
              "codec_test_io_harness": "with_io.rt"}
 PROGRAMS = {**HARNESSES, "example": "example.rt"}
+IO_HARNESS = "codec_test_io_harness"
+PLAIN_HARNESS = "codec_test_harness"
+TEST_LIST = TEST + ".test-list"
+PLAIN_TEST_GROUPS = {"fang_otel::tests::" + name for name in (
+    "parent_roundtrip_children_and_future_version", "ordered_tracestate_validation_and_boundaries",
+    "span_shape_time_limits_and_restrictions", "bounded_admission_fifo_close_and_drop_counts",
+)}
 PROOF_ROLES = {
     LIB + ".theorem": (LIB, "RattleTheorem", "theorem"),
     LIB + ".typing": (LIB, "RattleTyping", "typing"),
@@ -1503,6 +1513,53 @@ def check(value):
             records[name]["published_arguments_sha256"] = hashlib.sha256(
                 json.dumps(publish_args, separators=(",", ":")).encode()).hexdigest()
 
+    # Bind the actual Rattle-generated inventory needed to establish that
+    # the exact codec slice contains only plain tests. Pinned rules.bzl
+    # _compile/_run_source_step/_run_step use the full with-tests crate,
+    # direct interface+codegen pairs and no --untracked on test-list.
+    list_path = str(output_dir / TEST_LIST)
+    list_claims = [(path, claim) for path, claims in graph.claims.items()
+                   if leaf(path) == TEST_LIST for claim in claims]
+    require(len(list_claims) == 1 and list_claims[0][0] == list_path,
+            "missing or competing exact generated test list")
+    list_id, list_action = list_claims[0][1]
+    require(graph.producer(list_id) is list_action and graph.owner(list_action) == "//:" + TEST
+            and list_action["mnemonic"] == "RattleTestList"
+            and {int(i) for i in list_action["outputIds"]} == {list_id}
+            and len(list_action["outputIds"]) == 1,
+            "wrong exact generated test-list producer")
+    list_source_ids = {graph.source(list_action, path) for path in SOURCE_FILES}
+    list_interfaces, list_codegen = [], []
+    for crate in direct_crates(TEST):
+        _, path = interface_spec(crate, rattle_repo)
+        interface_id = graph.declared(list_action, path)
+        interface = verify_interface(crate, interface_id)
+        codegen_id = graph.declared(list_action, path.removesuffix(".rti") + ".rtc")
+        require(interface["codegen_id"] == codegen_id
+                and graph.producer(codegen_id) is graph.producer(interface_id),
+                "wrong exact test-list interface side")
+        list_interfaces.append(interface_id)
+        list_codegen.append(codegen_id)
+    require(list_interfaces == records[TEST + ".theorem"]["interface_ids"]
+            and list_codegen == records[TEST + ".theorem"]["codegen_interface_ids"]
+            and list_source_ids == {i for i in records[TEST + ".theorem"]["source_ids"]
+                                    if graph.path(i).endswith(".rt")},
+            "generated test list detached from actual test theorem source/interface closure")
+    list_words = [graph.path(compiler_id), "test-list", "--crate-name", LIB, "--tests",
+                  "--threads", "1", "--output", list_path]
+    for flag, ids in (("--interface", list_interfaces), ("--codegen-interface", list_codegen)):
+        for identifier in ids:
+            list_words.extend([flag, graph.path(identifier)])
+    list_words.append("src/lib.rt")
+    require(expanded_args(list_action) == list_words
+            and graph.action_inputs(list_action) == list_source_ids | set(list_interfaces) | set(list_codegen) | {compiler_id},
+            "wrong exact generated test-list command or input closure")
+    require_environment(list_action, MALLOC_ENV, "wrong exact generated test-list environment")
+    native_test_list = {"output_id": list_id, "compiler_id": compiler_id,
+                        "source_ids": sorted(list_source_ids), "interface_ids": list_interfaces,
+                        "codegen_interface_ids": list_codegen,
+                        "arguments_sha256": hashlib.sha256(json.dumps(list_words, separators=(",", ":")).encode()).hexdigest()}
+
     # Only IDs, fixed role names and counts are retained, never paths, raw
     # arguments, graph contents or action environment. Actual checks above
     # still bind the exact resolved input and producer IDs.
@@ -1516,6 +1573,7 @@ def check(value):
             ],
             "scoped": [records[name] for name in sorted(records)],
             "bootstrapped_compiler": compiler_record,
+            "native_test_list": native_test_list,
             "logic_stage_records": logic_records,
             "actual_interface_producers": [actual_interface_records[i] for i in sorted(actual_interface_records)],
             "external_contract_records": external_contract_records,
@@ -1633,6 +1691,32 @@ def actual_graph_controls(value, baseline):
     drop_producer("missing-real-compiler-maker", compiler["output_id"])
     rejected("detached-real-compiler-input", remove_input(compiler_index, compiler["source_id"]))
     rejected("detached-real-compiler-setup", remove_input(compiler_index, compiler["setup_id"]))
+    test_list = baseline["native_test_list"]
+    test_list_index = action_index(test_list["output_id"])
+    drop_producer("missing-real-generated-test-list-maker", test_list["output_id"])
+    for role, identifier in (("source", test_list["source_ids"][0]),
+                             ("interface", test_list["interface_ids"][0]),
+                             ("codegen", test_list["codegen_interface_ids"][0]),
+                             ("compiler", test_list["compiler_id"])):
+        rejected("detached-real-generated-test-list-" + role, remove_input(test_list_index, identifier))
+    rejected("wrong-generated-test-list-positional-root", args_change(test_list_index,
+             lambda a: a.__setitem__(-1, "src/other.rt")))
+    rejected("wrong-generated-test-list-step", args_change(test_list_index,
+             lambda a: a.__setitem__(1, "theorem")))
+    rejected("generated-test-list-extra-input", extra_input(test_list_index, normal["output_id"]))
+    bad = copy.deepcopy(value)
+    bad["actions"][test_list_index].setdefault("environmentVariables", []).append(
+        {"key": "TOKEN", "value": "synthetic-unsupported-environment"})
+    rejected("unexpected-generated-test-list-environment", bad)
+    bad = copy.deepcopy(value)
+    bad["actions"][test_list_index]["targetId"] = graph.producer(normal["output_id"])["targetId"]
+    rejected("wrong-generated-test-list-owner", bad)
+    bad = copy.deepcopy(value)
+    bad["actions"][test_list_index]["mnemonic"] = "FileWrite"
+    rejected("wrong-generated-test-list-mnemonic", bad)
+    bad = copy.deepcopy(value)
+    bad["actions"].append(copy.deepcopy(bad["actions"][test_list_index]))
+    rejected("competing-generated-test-list-producer", bad)
     native_index = action_index(normal["output_id"])
     names = expanded_args(graph.actions[native_index])
     io = records["codec_test_io_harness.theorem"]
@@ -1993,6 +2077,7 @@ def actual_graph_controls(value, baseline):
     selected |= {row["output_id"] for row in baseline["logic_stage_records"].values()}
     selected.add(compiler["output_id"])
     selected.add(protobuf["theorem_id"])
+    selected.add(test_list["output_id"])
     selected |= {row["interface_id"] for row in baseline["actual_interface_producers"]}
     for row in records.values():
         selected.update(row.get("body_input_ids", []))
@@ -2016,32 +2101,160 @@ def actual_graph_controls(value, baseline):
     return passed, record_controls
 
 
-def materialized_digest(root, package, program, verdict_path, published_path):
+def configured_file(root, package, relative, name):
+    rel = PurePosixPath(relative)
+    require(len(rel.parts) == 4 and rel.parts[0] == "bazel-out"
+            and re.fullmatch(r"[A-Za-z0-9._+~-]+", rel.parts[1]) is not None
+            and rel.parts[1] not in (".", "..") and rel.parts[2] == "bin" and rel.name == name
+            and all(part not in ("", ".", "..") for part in rel.parts),
+            "unexpected configured native artifact path")
+    declared, alias = package / rel, root / name
+    require(root.resolve(strict=True) == declared.parent.resolve(strict=True),
+            "native output alias not the actual configured artifact directory")
+    require(declared.is_file() and alias.is_file(),
+            "missing or detached configured native artifact")
+    require(not declared.is_symlink() and not alias.is_symlink(),
+            "missing or detached configured native artifact is linked")
+    require(declared.samefile(alias), "missing or detached configured native physical alias")
+    return declared, alias
+
+
+def regular_handle(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise AssertionError("configured native artifact cannot be opened regularly") from None
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise AssertionError("configured native artifact is not regular")
+    return os.fdopen(descriptor, "rb")
+
+
+def file_witness(handle):
+    info = os.fstat(handle.fileno())
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode)
+
+
+def stable_alias(declared, alias, before):
+    require(declared.is_file() and alias.is_file() and not declared.is_symlink()
+            and not alias.is_symlink() and declared.samefile(alias),
+            "configured native artifact alias changed")
+    info = declared.stat()
+    require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode) == before,
+            "configured native artifact was replaced or changed")
+
+
+def materialized_digest(root, package, program, verdict_path, published_path, *, plain_only=False):
+    require(program in PROGRAMS and (not plain_only or program == IO_HARNESS),
+            "unexpected empty native role authorization")
     verdict_rel, published_rel = PurePosixPath(verdict_path), PurePosixPath(published_path)
-    for path, name in ((verdict_rel, program + ".verdict"), (published_rel, program)):
-        require(len(path.parts) == 4 and path.parts[0] == "bazel-out"
-                and path.parts[2] == "bin" and path.name == name
-                and all(part not in ("", ".", "..") for part in path.parts),
-                "unexpected configured native artifact path")
     require(verdict_rel.parent == published_rel.parent,
             "different configured native output directories")
-    configured = package / verdict_rel.parent
-    require(root.resolve(strict=True) == configured.resolve(strict=True),
-            "native output alias not the actual configured artifact directory")
-    verdict, binary = package / verdict_rel, package / published_rel
-    for actual, alias in ((verdict, root / verdict_rel.name), (binary, root / published_rel.name)):
-        require(actual.is_file() and alias.is_file() and not actual.is_symlink() and not alias.is_symlink()
-                and actual.samefile(alias) and actual.stat().st_size > 0,
-                "missing or detached configured native verdict/publication")
-    digest = hashlib.sha256()
-    with verdict.open("rb") as proved, binary.open("rb") as published:
+    verdict, verdict_alias = configured_file(root, package, verdict_rel, program + ".verdict")
+    binary, binary_alias = configured_file(root, package, published_rel, program)
+    digest, size = hashlib.sha256(), 0
+    with regular_handle(verdict) as proved, regular_handle(binary) as published:
+        before = (file_witness(proved), file_witness(published))
+        stable_alias(verdict, verdict_alias, before[0])
+        stable_alias(binary, binary_alias, before[1])
+        if plain_only:
+            # Pinned compiler/cli/rattle/src/main.rt returns disk::write
+            # with [] for --if-io-tests when testing::has_io_test is false.
+            # Only the actual no-IO witness authorizes these two empty files.
+            require(before[0][2] == before[1][2] == 0,
+                    "plain-only IO harness must contain the exact empty verdict and publication")
+        else:
+            require(before[0][2] > 4 and before[1][2] > 4,
+                    "missing nonempty executable verdict or publication")
+            require(before[1][4] & 0o111, "native published output is not executable")
         while True:
             left, right = proved.read(1024 * 1024), published.read(1024 * 1024)
             require(left == right, "published executable differs byte-for-byte from exact verdict")
             if not left:
                 break
+            if size == 0:
+                require(left.startswith(b"\x7fELF") and not plain_only,
+                        "native executable is not ELF or an empty IO role")
             digest.update(left)
+            size += len(left)
+        require((file_witness(proved), file_witness(published)) == before
+                and size == before[0][2] == before[1][2],
+                "configured native artifact changed during byte comparison")
+        stable_alias(verdict, verdict_alias, before[0])
+        stable_alias(binary, binary_alias, before[1])
     return digest.hexdigest()
+
+
+def exact_test_list(raw):
+    # Pinned compiler/cli/rattle/src/testing.rt list_of writes each
+    # 16-hex ID, name and LF; ignored/panic rows have explicit suffixes.
+    # This codec has exactly four returning, non-ignored groups.
+    require(0 < len(raw) <= 16384 and raw.isascii() and raw.endswith(b"\n")
+            and b"\r" not in raw and raw.count(b"\n") == len(PLAIN_TEST_GROUPS),
+            "invalid exact generated test-list envelope")
+    rows = raw.decode("ascii").split("\n")[:-1]
+    require(len(rows) == len(PLAIN_TEST_GROUPS), "wrong exact generated test-list count")
+    entries = []
+    for row in rows:
+        found = re.fullmatch(r"([0-9a-f]{16}) (fang_otel::tests::[A-Za-z_][A-Za-z0-9_]*)", row)
+        require(found is not None, "invalid returning generated test-list row")
+        entries.append((found[1], found[2]))
+    require({name for _, name in entries} == PLAIN_TEST_GROUPS
+            and len({identifier for identifier, _ in entries}) == len(PLAIN_TEST_GROUPS),
+            "wrong exact generated test-list names or duplicate IDs")
+    return entries
+
+
+def read_test_list(graph, record, root, package):
+    number = record["native_test_list"]["output_id"]
+    selected = graph.path(number)
+    action = graph.producer(number)
+    directory = PurePosixPath(graph.path(next(row["output_id"] for row in record["scoped"]
+                                       if row["role"] == TEST + ".theorem"))).parent
+    require(selected == str(directory / TEST_LIST) and graph.owner(action) == "//:" + TEST
+            and action["mnemonic"] == "RattleTestList" and len(action["outputIds"]) == 1
+            and {int(i) for i in action["outputIds"]} == {number},
+            "generated test-list record detached from actual producer")
+    declared, alias = configured_file(root, package, selected, TEST_LIST)
+    with regular_handle(declared) as handle:
+        before = file_witness(handle)
+        stable_alias(declared, alias, before)
+        raw = handle.read(16385)
+        require(file_witness(handle) == before and len(raw) == before[2],
+                "generated test list changed during read")
+        stable_alias(declared, alias, before)
+    return exact_test_list(raw), hashlib.sha256(raw).hexdigest()
+
+
+def require_plain_outcome(status, stdout, stderr, scan):
+    # Pinned plain.rt only dispatches with_tests (no io clauses);
+    # protocol.rt returns 50 after a real test, 52 for a missing ID.
+    # Scan any actual diagnostics privately before requiring them empty.
+    scan(stdout)
+    scan(stderr)
+    require(status == 50 and not stdout and not stderr,
+            "actual plain harness did not return the exact successful test outcome")
+
+
+def witness_plain_tests(entries, binary, package, list_digest):
+    require(len(entries) == len(PLAIN_TEST_GROUPS)
+            and {name for _, name in entries} == PLAIN_TEST_GROUPS
+            and len({identifier for identifier, _ in entries}) == len(PLAIN_TEST_GROUPS)
+            and all(re.fullmatch(r"[0-9a-f]{16}", identifier) for identifier, _ in entries),
+            "wrong exact plain replay inventory")
+    spec = importlib.util.spec_from_file_location("trace_publication_privacy",
+                                                Path(__file__).with_name("check_privacy.py"))
+    require(spec is not None and spec.loader is not None, "publication privacy scanner unavailable")
+    privacy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(privacy)
+    for identifier, _ in entries:
+        run = subprocess.run([str(binary.resolve(strict=True)), identifier], cwd=package,
+                             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TZ": "UTC"},
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, timeout=60)
+        require_plain_outcome(run.returncode, run.stdout, run.stderr, privacy.scan)
+    return {"test_list_sha256": list_digest, "groups": sorted(name for _, name in entries),
+            "plain_return_status": 50, "io_tests_required": 0}
 
 
 def verify_publications(value, record, root, package):
@@ -2050,14 +2263,35 @@ def verify_publications(value, record, root, package):
     require_scoped_record_bindings(graph, scoped, PurePosixPath(graph.path(scoped[LIB + ".theorem"]["output_id"])).parent)
     check_ledger(root)
     verified = {}
-    for program in PROGRAMS:
+
+    def pair(program, plain_only=False):
         role = scoped[program + ".verdict"]
         verdict_path = graph.path(role["output_id"])
         published_path = graph.path(role["published_output_id"])
         require(role["published_verdict_input_id"] == role["output_id"],
                 "configured publication is detached from its verdict")
-        verified[program] = materialized_digest(root, package, program, verdict_path, published_path)
-    return verified
+        verified[program] = materialized_digest(root, package, program, verdict_path, published_path,
+                                                plain_only=plain_only)
+
+    # Every name from the actual generated test list must return success
+    # directly from the independently byte-checked plain executable. A
+    # missing test (52) may not be satisfied by an IO fallback. The prior
+    # full uncached native/terminal gate still runs independently.
+    pair(PLAIN_HARNESS)
+    pair("example")
+    entries, list_digest = read_test_list(graph, record, root, package)
+    original_plain = verified[PLAIN_HARNESS]
+    witness = witness_plain_tests(entries, root / PLAIN_HARNESS, package, list_digest)
+    pair(PLAIN_HARNESS)
+    require(verified[PLAIN_HARNESS] == original_plain, "plain executable changed across direct test replay")
+    require(witness["io_tests_required"] == 0 and set(witness["groups"]) == PLAIN_TEST_GROUPS,
+            "missing actual plain-only native test witness")
+    # Only now accept the two regular, physically aliased, exactly empty
+    # IO harness files; this is not an executable or a proved IO run.
+    pair(IO_HARNESS, plain_only=True)
+    require(verified[IO_HARNESS] == hashlib.sha256(b"").hexdigest(), "wrong empty IO harness digest")
+    record["plain_native_test_witness"] = witness | {"io_verdict_publication_empty": True}
+    return {program: verified[program] for program in PROGRAMS}
 
 
 # Safe diagnostic transport: only fixed stage/kind and a static checker

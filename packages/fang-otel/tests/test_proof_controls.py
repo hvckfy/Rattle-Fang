@@ -1,5 +1,6 @@
 """Finite controls for the hosted checker, never a substitute for native proof."""
 import copy
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -138,8 +139,9 @@ class HelperControls(unittest.TestCase):
             alias.symlink_to(configured, target_is_directory=True)
             verdict = configured / "example.verdict"
             binary = configured / "example"
-            verdict.write_bytes(b"synthetic executable")
-            binary.write_bytes(b"synthetic executable")
+            verdict.write_bytes(b"\x7fELF synthetic executable")
+            binary.write_bytes(b"\x7fELF synthetic executable")
+            binary.chmod(0o700)
             args = (alias, root, "example", "bazel-out/k8-fastbuild/bin/example.verdict",
                     "bazel-out/k8-fastbuild/bin/example")
             self.assertEqual(len(proof.materialized_digest(*args)), 64)
@@ -151,7 +153,8 @@ class HelperControls(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "missing or detached"):
                 proof.materialized_digest(*args)
             binary.unlink()
-            binary.write_bytes(b"synthetic executable")
+            binary.write_bytes(b"\x7fELF synthetic executable")
+            binary.chmod(0o700)
             alias.unlink()
             wrong = root / "wrong"
             wrong.mkdir()
@@ -161,6 +164,115 @@ class HelperControls(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "unexpected configured native artifact path"):
                 proof.materialized_digest(alias, root, "example", "bazel-out/k8-fastbuild/bin/decoy.verdict",
                                           "bazel-out/k8-fastbuild/bin/example")
+
+    def test_plain_only_io_publication_exact_empty_and_wrong_role_controls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configured = root / "bazel-out/k8-fastbuild/bin"
+            configured.mkdir(parents=True)
+            alias = root / "bazel-bin"
+            alias.symlink_to(configured, target_is_directory=True)
+            io = proof.IO_HARNESS
+            verdict, binary = configured / (io + ".verdict"), configured / io
+            args = (alias, root, io, BIN + io + ".verdict", BIN + io)
+            verdict.touch()
+            binary.touch()
+            self.assertEqual(proof.materialized_digest(*args, plain_only=True),
+                             hashlib.sha256(b"").hexdigest())
+            verdict.unlink()
+            with self.assertRaisesRegex(AssertionError, "missing or detached"):
+                proof.materialized_digest(*args, plain_only=True)
+            verdict.symlink_to(binary)
+            with self.assertRaisesRegex(AssertionError, "linked"):
+                proof.materialized_digest(*args, plain_only=True)
+            verdict.unlink()
+            verdict.touch()
+            with self.assertRaisesRegex(AssertionError, "missing nonempty"):
+                proof.materialized_digest(*args)
+            for program in (proof.PLAIN_HARNESS, "example"):
+                (configured / (program + ".verdict")).touch()
+                (configured / program).touch()
+                wrong = (alias, root, program, BIN + program + ".verdict", BIN + program)
+                with self.assertRaisesRegex(AssertionError, "unexpected empty native role"):
+                    proof.materialized_digest(*wrong, plain_only=True)
+                with self.assertRaisesRegex(AssertionError, "missing nonempty"):
+                    proof.materialized_digest(*wrong)
+            binary.unlink()
+            with self.assertRaisesRegex(AssertionError, "missing or detached"):
+                proof.materialized_digest(*args, plain_only=True)
+            binary.symlink_to(verdict)
+            with self.assertRaisesRegex(AssertionError, "linked"):
+                proof.materialized_digest(*args, plain_only=True)
+            binary.unlink()
+            binary.mkdir()
+            with self.assertRaisesRegex(AssertionError, "missing or detached"):
+                proof.materialized_digest(*args, plain_only=True)
+            binary.rmdir()
+            binary.write_bytes(b"\x7fELF decoy")
+            with self.assertRaisesRegex(AssertionError, "plain-only IO harness"):
+                proof.materialized_digest(*args, plain_only=True)
+            verdict.write_bytes(binary.read_bytes())
+            with self.assertRaisesRegex(AssertionError, "plain-only IO harness"):
+                proof.materialized_digest(*args, plain_only=True)
+            # Restore the legitimate exact empty pair independently.
+            verdict.write_bytes(b"")
+            binary.write_bytes(b"")
+            self.assertEqual(proof.materialized_digest(*args, plain_only=True),
+                             hashlib.sha256(b"").hexdigest())
+
+    def test_native_publication_rejects_nonelf_or_nonexecutable_equal_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configured = root / "bazel-out/k8-fastbuild/bin"
+            configured.mkdir(parents=True)
+            alias = root / "bazel-bin"
+            alias.symlink_to(configured, target_is_directory=True)
+            verdict, binary = configured / "example.verdict", configured / "example"
+            args = (alias, root, "example", BIN + "example.verdict", BIN + "example")
+            for path in (verdict, binary):
+                path.write_bytes(b"nonelf synthetic")
+            binary.chmod(0o700)
+            with self.assertRaisesRegex(AssertionError, "not ELF"):
+                proof.materialized_digest(*args)
+            for path in (verdict, binary):
+                path.write_bytes(b"\x7fELF synthetic")
+            binary.chmod(0o600)
+            with self.assertRaisesRegex(AssertionError, "not executable"):
+                proof.materialized_digest(*args)
+            binary.chmod(0o700)
+            self.assertEqual(proof.materialized_digest(*args),
+                             hashlib.sha256(b"\x7fELF synthetic").hexdigest())
+
+    def test_exact_generated_plain_inventory(self):
+        self.assertEqual(proof.PLAIN_TEST_GROUPS, mutants.NATIVE_GROUPS)
+        names = sorted(proof.PLAIN_TEST_GROUPS)
+        rows = [f"{i:016x} {name}" for i, name in enumerate(names, 1)]
+        raw = ("\n".join(rows) + "\n").encode("ascii")
+        entries = proof.exact_test_list(raw)
+        self.assertEqual({name for _, name in entries}, proof.PLAIN_TEST_GROUPS)
+        self.assertEqual(set(proof.exact_test_list(("\n".join(reversed(rows)) + "\n").encode("ascii"))),
+                         set(entries))
+        variants = (raw[:-1], raw.replace(b"\n", b"\r\n"), raw.replace(b"\n", b"\v", 1),
+                    raw.replace(b"0000000000000001", b"0000000000000002", 1),
+                    raw.replace(names[0].encode(), names[1].encode(), 1),
+                    raw.replace(names[0].encode(), b"fang_otel::tests::other", 1),
+                    raw.replace(b"0000000000000001", b"g000000000000001", 1),
+                    raw.replace(b"\n", b" ignored\n", 1),
+                    raw.replace(b"\n", b" panics 41\n", 1),
+                    raw + b"0000000000000005 fang_otel::tests::extra\n",
+                    ("\n".join(rows[1:]) + "\n").encode("ascii"),
+                    raw.replace(b"0", b"\xff", 1))
+        for bad in variants:
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                proof.exact_test_list(bad)
+
+    def test_plain_replay_status_and_privacy_controls(self):
+        proof.require_plain_outcome(50, b"", b"", privacy.scan)
+        for status, stdout, stderr in ((52, b"", b""), (0, b"", b""), (51, b"", b""),
+                                       (132, b"", b""), (50, b"unexpected", b""),
+                                       (50, b"", b"unexpected"), (50, privacy.CANARIES[0], b"")):
+            with self.subTest(status=status), self.assertRaises(AssertionError):
+                proof.require_plain_outcome(status, stdout, stderr, privacy.scan)
 
     def test_exact_native_count(self):
         logs = ["ok " + name for name in sorted(mutants.NATIVE_GROUPS)]
