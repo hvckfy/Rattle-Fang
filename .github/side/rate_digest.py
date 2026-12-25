@@ -21,4 +21,8 @@ for place, clients, share in dict.fromkeys(k[:3] for k in runs):
         print("DIGEST", place, clients, share, server, *out, sep=" | ")
 for (place, clients, share, n, server), m in runs.items():
     print("ROW", json.dumps(dict(place=place, clients=clients, share=share, n=n, server=server, p99=m["latency_ms"]["p99"], p50=m["latency_ms"]["p50"],
-                                 exchange_p99=m["load"]["exchange_p99_ms"], met=m["load"]["rate_met"], limits=m["load"]["client_limits"])))
+                                 exchange_p99=m["load"]["exchange_p99_ms"], met=m["load"]["rate_met"], limits=m["load"]["client_limits"], rps=m["requests_per_second"], late=m["load"].get("late_p99_ms"),
+                                 beat_ns=m["load"].get("heartbeat_ns"), cover=m["load"].get("heartbeat_expirations", 0) * 1e5 / (1e9 * m["successes"] / m["requests_per_second"]))))
+covers = [r["measurement"]["load"]["heartbeat_expirations"] * 1e5 / (1e9 * r["measurement"]["successes"] / r["measurement"]["requests_per_second"]) for r in report["samples"]]
+print("HEARTBEAT intervals", {r["measurement"]["load"]["heartbeat_ns"] for r in report["samples"]}, "coverage", min(covers), st.median(covers), max(covers), "below half", sum(c < 0.5 for c in covers))
+print("STATUS", {r["status"] for r in report["samples"]}, "KEYS", sorted(report["samples"][0]["measurement"]), sorted(report["samples"][0]["measurement"]["load"]))
