@@ -20,8 +20,10 @@ pub(super) fn reserve_slot(count: u32, capacity: u32) -> Option<u32>
 
 #[total]
 pub(super) fn advance(position: u32, length: u32) -> Option<u32>
-    ensures { result ≡ cond (ltb position length && leb length 64)
-        (Some (cond (eqb (position + 1) length) 0 (position + 1))) None }
+    ensures {
+        result ≡ cond (ltb position length && leb length 64)
+            (Some (cond (eqb (position + 1) length) 0 (position + 1))) None
+    }
 {
     if length > 64 || position >= length { return None; }
     prove! { position + 1 ≤ length };
@@ -45,8 +47,10 @@ pub(super) fn ipv4_first_octet(first: u8) -> bool
 
 #[total]
 pub(super) fn ipv6_scope(first: u8, second: u8, compatible: bool, mapped: bool) -> bool
-    ensures { result ≡ cond (compatible || mapped || eqb first 255
-        || (eqb first 254 && leb 128 second && ltb second 192)) false true }
+    ensures {
+        result ≡ cond (compatible || mapped || eqb first 255
+            || (eqb first 254 && leb 128 second && ltb second 192)) false true
+    }
 {
     !(compatible || mapped || first == 255 || (first == 254 && second >= 128 && second < 192))
 }
