@@ -41,6 +41,9 @@ def full(path):
     return f"{BIN}/{path.removeprefix('bin/')}" if path.startswith("bin/") else path
 
 
+RULES = LIBRARIES + "bazel/"
+
+
 class Build:
     """One build: the entries of its log, its action graph and the commit, and ways to plant the same change in all of them."""
 
@@ -214,6 +217,9 @@ class Evidence(unittest.TestCase):
         commit = [SOURCES + name for name in ("src/lib.rt", "specs/Lib.antt", "proofs/Lib.antt")]
         self.assertEqual([len(build.reads_of(key, commit)) for key in ACTIONS], [6, 6, 21, 24, 22, 18, 8, 23, 23, 21, 1])
         self.assertEqual(len(build.inventory()), 45)
+        self.assertEqual({path: maker for path, maker in build.MAKERS.items() if path.startswith(RULES)} | {COMPILER: build.MAKERS[COMPILER]}, {
+            COMPILER: "@@rattle+//:bootstrapped Genrule", RULES + "logic.hashes": "@@rattle+//bazel:logic Action", RULES + "linux_logic.hashes": "@@rattle+//bazel:linux_logic Action",
+            RULES + "checked_logic": "@@rattle+//bazel:checked_logic RattleLogic", RULES + "checked_linux_logic": "@@rattle+//bazel:checked_linux_logic RattleLogic"})
         self.assertEqual(build.command_of(TESTS, commit), {
             "--crate-name": ["fang"], "--output": ["bin/external/fang+/fang.tests.theorem"], "--tests": [""], "--untracked": ["external/fang+/src/lib.rt"],
             "--logic-hashes": ["bin/external/rattle+/bazel/logic.hashes"], "--checked-logic": ["bin/external/rattle+/bazel/checked_logic"],
@@ -442,6 +448,27 @@ class Evidence(unittest.TestCase):
             self.refuse(f"has {build.re.escape(path)} from @@evil//:evil Genrule", moved)
             self.refuse("from None", nobody)
 
+    def test_a_file_may_not_be_made_in_another_folder(self):
+        """Not even when the log and the graph agree about it, and no other action reads the file."""
+        unread = {path for key, names in ACTIONS.items() for path in (build.folder_of(key[0]) + name for name in names)} - {path for key in ACTIONS for path in build.reads_of(key, [SOURCES + name for name in COMMIT])}
+        self.assertTrue(unread)
+        for old in sorted(unread - {"bin/stream/stream_server"}):
+            def elsewhere(made):
+                new = old.replace("bin/", "bin/evil/", 1)
+                key = next(key for key, names in ACTIONS.items() if old in {build.folder_of(key[0]) + name for name in names})
+                number, action, entry = made.artifact(new), made.action(key), made.entry(key)
+                action["outputIds"] = [number if found == made.ids[old] else found for found in action["outputIds"]]
+                entry["listedOutputs"] = [full(new) if path == full(old) else path for path in entry["listedOutputs"]]
+                for item in entry["actualOutputs"]:
+                    item["path"] = full(new) if item["path"] == full(old) else item["path"]
+            with self.subTest(path=old):
+                self.refuse("makes other files", elsewhere)
+
+    def test_the_hash_of_a_folder_is_that_of_its_sorted_list(self):
+        images = {path: build.image(file(path, path)) for path in ("b", "a")}
+        text = "".join(f"{hashlib.sha256(path.encode()).hexdigest()}  {path}\n" for path in ("a", "b"))
+        self.assertEqual(build.tree_of(images), dict(files=2, bytes=2, sha256=hashlib.sha256(text.encode()).hexdigest()))
+
     def test_the_chain_ends_in_the_installed_file(self):
         def read_other(key, path):
             return lambda made: next(item for item in made.entry(key)["inputs"] if item["path"] == full(path)).update(digest=digest("other"))
@@ -584,7 +611,7 @@ class Records(unittest.TestCase):
                 (files(theorem, id=None), "does not name the artifact"), (files(theorem, id=True), "does not name the artifact"),
                 (base(lambda record: record["files"][theorem].update(id=record["files"][proof]["id"])), "one artifact for two files"),
                 (base(lambda record: record["files"].pop(proof)), "0 times|. times and not|other inputs"), (base(lambda record: record["files"].pop(theorem)), "does not name what"),
-                *((base(lambda record: record["files"].update({path: dict(record["files"][proof], id=99999)})), "may read or make") for path in (
+                *((base(lambda record, path=path: record["files"].update({path: dict(record["files"][proof], id=99999)})), "may read or make") for path in (
                     "/etc/passwd", "external/fang+/specs/../x.antt", "external/fang+/src//x.rt", "external/fang+/specs/x.rt", "stream/x.rt", "external/evil/x.antt")),
                 (base(lambda record: record["files"].update({SOURCES + "src/x.rt": dict(record["files"][proof], id=99999)})), "with other inputs"),
                 (base(lambda record: record["files"].update({LIBRARIES + "library/os/os.rti": dict(record["files"][LIBRARIES + "library/std/std.rti"], id=99999, maker="@@rattle+//library/os:os RattleInterface")})),

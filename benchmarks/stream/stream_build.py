@@ -272,8 +272,7 @@ def read_graph(graph):
             need(paths[number] not in makers, f"two actions of the graph make {name_of(paths[number])}")
             makers[paths[number]] = f"{owner} {mnemonic}"
         steps.append(dict(owner=owner, mnemonic=mnemonic, arguments=arguments, inputs={paths[number] for number in read}, outputs={paths[number] for number in action["outputIds"]}))
-    need(not any(path.endswith(".verdict.axioms") for path in artifacts) and not any(str(part["label"]).endswith(".verdict.axioms") for part in parts.values()),
-         "the verdict declares a list of axioms")
+    need(not any(str(part["label"]).endswith(".verdict.axioms") for part in parts.values()), "the verdict declares a list of axioms")
     return artifacts, makers, steps
 
 

@@ -602,7 +602,7 @@ class Report(SavedRun):
                 ("sendto", "s" * 17, "each once"), (" total", " sum", "each once"), ("100.00", " 99.00", "do not add up"), ("0.001800", "0.001900", "do not add up"),
                 ("0.001800           2", "0.001800           3", "do not fit together"), ("0.001800           2", "0.001800           0", "do not fit together"),
                 ("0.001800", "0.0018000", "malformed line"), ("0.001800  ", "0.001800 ", "malformed line"), (" 84.", " 83.", "share of sendto"),
-                (total, total.replace("      1000", "      1001"), "do not add up"), (total, total.replace("         3 total", "         4 total"), "do not add up"), (total, total * 2, "malformed|whole"),
+                (total, total.replace("      1000", "      1001"), "do not add up"), (total, total.replace("         3 total", "         4 total"), "do not add up"), (total, total * 2, "malformed|whole"), (total, total + "x", "whole table"),
                 (total, total + strace(sendto=1), "malformed|whole"), ("syscall\n", "call\n", "whole table"), (RULE + "\n 8", "-\n 8", "whole table"), (RULE + "\n100", RULE + "-\n100", "whole table"),
                 ("\n", "\r\n", "whole table")):
             with self.subTest(old=old, new=new):
@@ -610,7 +610,7 @@ class Report(SavedRun):
                 with self.assertRaisesRegex(ValueError, reason):
                     pair.strace_calls(good.replace(old, new, 1) if old != "\n" else good.replace(old, new))
         # A call can't fail more often than it was made, and none is listed without a call.
-        for text, reason in ((strace(errors=901, **calls), "do not fit together"), (strace(sendto=900, futex=30).replace("       30", "        0").replace("      930", "      900"), "fit together|add up")):
+        for text, reason in ((strace(errors=901, **calls), "do not fit together"), (strace(sendto=900, futex=0), "numbers of futex do not fit together"), (strace(sendto=900, futex=30).replace("       30", "        0").replace("      930", "      900"), "fit together|add up")):
             with self.assertRaisesRegex(ValueError, reason):
                 pair.strace_calls(text)
         self.assertRaisesRegex(ValueError, "whole table", pair.strace_calls, "strace: attach: Operation not permitted\n")
