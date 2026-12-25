@@ -2,18 +2,29 @@
 
 Do not infer a semantics failure from a failed build alone. All edits are
 isolated in one temporary source snapshot of the exact checked-out commit.
+
+Where the code must be accepted, the programs that ran are tied to their
+verdicts: the action graph of that very snapshot passes `check_stream_graph.py`,
+and each published program on disk has the bytes of the verdict that the graph
+copies it from. `--published RECORD` does the same for the checkout itself.
 """
 import argparse
 import collections
 import hashlib
+import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tarfile
 import tempfile
 
+_SPEC = importlib.util.spec_from_file_location("check_stream_graph", Path(__file__).with_name("check_stream_graph.py"))
+guard = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(guard)
 
 ROOT = Path(__file__).resolve().parents[1]
 FRAME = "src/stream/frame.rt"
@@ -22,7 +33,13 @@ SPEC = "specs/StreamFrame.antt"
 INVARIANTS = "proofs/Invariants.antt"
 THEOREMS = ("proofs/StreamFrame.antt",)
 ANSWERS = "proofs/Lib.antt"
-INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "specs")
+INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "specs", "tests")
+# With a cache Bazel leaves a file that only another step reads out of the output folder. These are kept: each verdict of
+# the two tests, and the program that is published from it.
+DOWNLOAD = "--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness|protocol_test_io_harness|tests/exchange_loopback)([.]verdict)?$"
+# The graph that `check_stream_graph.py` binds, as the workflow asks for it.
+QUERY = ("--output=jsonproto", "--include_commandline=true", "--include_artifacts=true", "--include_param_files=true",
+         "deps(//:protocol_test) union deps(//tests:exchange_loopback_test)")
 METHODS = ("open", "is_shut", "close", "took", "ending")
 
 # A step that offers nothing and stays where it is. It keeps what is still to come, so only the second contract of
@@ -227,8 +244,9 @@ SUMMARY = re.compile(r"(\d+) passed, (\d+) failed")
 # Before a test that fails, the runner prints what its process wrote: a panic with its message, and how it ended.
 PANICKED = "panicked at "
 ENDED = "timeout: the monitored command dumped core"
-# How the bytes of a response are shown by a comparison that fails.
-BYTES = r"\[(?:\d{1,3}(?:, \d{1,3})*)?\]"
+# How the bytes of a response are shown by a comparison that fails: each from 0 to 255, as it is written and no other way.
+BYTE = r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])"
+BYTES = rf"\[(?:{BYTE}(?:, {BYTE})*)?\]"
 # What Bazel prints after the report of a run, whole: nothing may stand between these lines or follow them. The target's
 # result goes to standard output and the counts to standard error, so it stands after both counts or before them.
 FOUND = (r"INFO: Found 1 test target\.\.\.\nTarget //:protocol_test up-to-date:\n  bazel-bin/protocol_test\.sh\n"
@@ -245,7 +263,8 @@ BUILD_ERROR = re.compile(r"^(?:error(?:\[\w+\])?: |ERROR: ).*", re.MULTILINE)
 
 # A diagnostic of the compiler: its message, the place, the line of the source there, and a mark below it. Notes follow,
 # each indented, up to an empty line.
-PLACE = re.compile(r" +--> (\S+?):(\d+):\d+")
+# Lines and columns count from one.
+PLACE = re.compile(r" +--> (\S+?):([1-9][0-9]*):[1-9][0-9]*")
 BAR, EXCERPT, MARK = re.compile(r" +\|"), re.compile(r" *(\d+) \| ?(.*)"), re.compile(r" +\| +\^+")
 NOTE = re.compile(r" {4,}\S.*")
 ACTION = re.compile(
@@ -306,11 +325,11 @@ UNPROVED = re.compile(
     r"|expected type `.*`, but this has type `.*`")
 
 
-def bazel(directory, command, *arguments):
+def bazel(directory, command, *arguments, errors=subprocess.STDOUT):
     return subprocess.run(
         ["bazel", command, "--override_module=rattle=" + os.environ["RATTLE_WORKSPACE"],
-         "--sandbox_default_allow_network=false", "--color=no", "--curses=no", *arguments],
-        cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1800,
+         "--sandbox_default_allow_network=false", "--color=no", "--curses=no", DOWNLOAD, *arguments],
+        cwd=directory, stdout=subprocess.PIPE, stderr=errors, text=True, timeout=1800,
     )
 
 
@@ -344,6 +363,71 @@ def run_tests(directory):
     return completed
 
 
+def same_bytes(verdict, program):
+    """The program is a file of its own with exactly the bytes of the verdict, and may be run. Returns their count and digest."""
+    def opened(path, what):
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as error:
+            raise AssertionError(f"{what} is missing or a link: {path.name}") from error
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            os.close(descriptor)
+            raise AssertionError(f"{what} is not a file: {path.name}")
+        return os.fdopen(descriptor, "rb")
+
+    def state(handle):
+        now = os.fstat(handle.fileno())
+        return now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_mode
+
+    with opened(verdict, "the verdict") as proved, opened(program, "the published program") as published:
+        before, digest, size = (state(proved), state(published)), hashlib.sha256(), 0
+        if not before[1][4] & stat.S_IXUSR:
+            raise AssertionError(f"the published program can't be run: {program.name}")
+        while True:
+            left, right = proved.read(1 << 20), published.read(1 << 20)
+            if left != right:
+                raise AssertionError(f"the published program differs from its verdict: {program.name}")
+            if not left:
+                break
+            digest.update(left)
+            size += len(left)
+        if not size or before != (state(proved), state(published)):
+            raise AssertionError(f"the published program is empty, or changed while it was read: {program.name}")
+    return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+def require_published(directory, rows, tests):
+    """The programs that these tests ran are their verdicts, byte for byte. The rows are what `check_stream_graph.py` bound
+    in the graph of this very folder: the exact path and artifact of each verdict and of the program copied from it."""
+    kept = [row for row in rows if row["test"] in tests]
+    wanted = sorted((test, program) for test in tests for program in guard.TESTS[test][0])
+    folders = {row["program"].partition("/bin/")[0] + "/bin" for row in kept}
+    if len(folders) != 1 or sorted((row["test"], row["program"].partition("/bin/")[2]) for row in kept) != wanted:
+        raise AssertionError(f"the graph's record does not have exactly the programs of {sorted(tests)}")
+    if not os.path.samefile(directory / "bazel-bin", directory / folders.pop()):
+        raise AssertionError("bazel-bin is another folder than that of the graph")
+    found = []
+    for row in kept:
+        if row["verdict"] != row["program"] + ".verdict" or row["verdict_id"] == row["id"]:
+            raise AssertionError(f"the graph's record does not tie {row['program']} to its own verdict")
+        found.append(row | same_bytes(directory / row["verdict"], directory / row["program"]))
+        print(f"{row['program']} (artifact {row['id']}), which {row['test']} runs, is byte for byte its verdict (artifact "
+              f"{row['verdict_id']}): {found[-1]['bytes']} bytes, SHA-256 {found[-1]['sha256']}", flush=True)
+    return found
+
+
+def require_proved_programs(directory, name):
+    """What the tests of this folder have just run is what its proofs were checked for: its own action graph is bound as a
+    whole, and the programs on disk are the verdicts of that graph."""
+    # The same options as the run before it, so that the graph is the one that it built from.
+    asked = bazel(directory, "aquery", "--nocache_test_results", *QUERY, errors=subprocess.PIPE)
+    if asked.returncode != 0:
+        raise AssertionError(f"no action graph for {name}: {asked.stderr[-2000:]}")
+    print(f"{name}: SHA-256 of its action graph: {hashlib.sha256(asked.stdout.encode('utf-8')).hexdigest()}", flush=True)
+    rows = guard.check(json.loads(asked.stdout), guard.sources_of(directory))["published"]
+    return require_published(directory, rows, ["//:protocol_test"])
+
+
 def declared_tests(work):
     """The full name of every test that the sources declare, whatever a runner says."""
     found = []
@@ -375,7 +459,8 @@ def printed(panic, read):
     before = text[:text.index(panic.statement)]
     place = f"{PANICKED}{panic.path}:{before.count(chr(10)) + 1}:{len(before) - before.rfind(chr(10))}:"
     kind, _, given = panic.statement.removesuffix(")").partition("(")
-    message = {"assert_eq!": rf"assertion `left == right` failed\n  left: {BYTES}\n right: {BYTES}",
+    # Two sides that are printed alike would not have failed.
+    message = {"assert_eq!": rf"assertion `left == right` failed\n  left: (?P<left>{BYTES})\n right: (?!(?P=left)\n){BYTES}",
                "assert!": re.escape(f"assertion failed: {given}"), "panic!": re.escape(given.strip('"'))}[kind]
     return re.compile(f"{re.escape(place)}\n{message}\n{re.escape(ENDED)}")
 
@@ -578,15 +663,16 @@ def declared_at(function, text):
     return found[0]
 
 
-def contract_of(function, answers):
-    """The contract of one function rejects, or a step of an answer written for that contract."""
-    name = goal(function)
+def contract_of(function, read):
+    """The contract of one function rejects, at the line that declares it, or a step of an answer written for that contract.
+    `read` gives the text of a source as the trial had it."""
+    name, answers, declared = goal(function), read(ANSWERS), declared_at(function, read(FRAME))
     message = f"`{name}` has goals that its tactic doesn't prove"
 
     def accepted(found, path, line):
         if path == ANSWERS:
             return bool(UNPROVED.fullmatch(found)) and (enclosing(answers, line) or "").startswith(name + "-")
-        return found == message and path == FRAME
+        return (found, path, line) == (message, FRAME, declared)
     return accepted
 
 
@@ -654,7 +740,6 @@ def main(part=None):
             return (work / name).read_bytes().decode("utf-8")
 
         originals = {name: read(name) for name in (FRAME, SPEC, INVARIANTS, WRITER)}
-        answers = read(ANSWERS)
         inventory = declared_tests(work)
         unknown = {panic.test for _, panics, _, _ in RUNTIME for panic in panics} - inventory
         if unknown:
@@ -677,7 +762,7 @@ def main(part=None):
                 functions = ", ".join(case[0] for case in cases)
                 run = trial(work)
                 print(run.stdout, flush=True)
-                require_refused(run, [contract_of(function, answers) for function, _, _ in cases], functions, read)
+                require_refused(run, [contract_of(function, read) for function, _, _ in cases], functions, read)
                 print(f"quick trial: each contract rejects its own mistake: {functions}", flush=True)
                 restore()
 
@@ -685,6 +770,7 @@ def main(part=None):
             if build(work).returncode != 0:
                 raise AssertionError("equivalent helper did not prove")
             require_passed_tests(run_tests(work), "equivalent helper", inventory)
+            require_proved_programs(work, "equivalent helper")
             print(f"equivalent helper accepted, and passes all {len(inventory)} tests", flush=True)
             restore()
 
@@ -720,12 +806,14 @@ def main(part=None):
             if build(work).returncode != 0:
                 raise AssertionError("restored original helpers did not prove")
             require_passed_tests(run_tests(work), "restored original helpers", inventory)
+            require_proved_programs(work, "restored original helpers")
             print(f"restored original helpers accepted, and pass all {len(inventory)} tests; rejected {len(CASES)} "
                   f"defects in the quick trial, and {len(NAMED)} named and {len(SHARED_CASES)} shared defects in the "
                   "full build", flush=True)
 
         def check_writer():
             require_passed_tests(run_tests(work), "original writer", inventory)
+            require_proved_programs(work, "original writer")
             print(f"original writer passes all {len(inventory)} tests", flush=True)
 
             for name, panics, old, new in RUNTIME:
@@ -736,6 +824,7 @@ def main(part=None):
                 restore()
 
             require_passed_tests(run_tests(work), "restored original writer", inventory)
+            require_proved_programs(work, "restored original writer")
             print(f"restored original writer passes all {len(inventory)} tests; rejected {len(RUNTIME)} defects of the writer "
                   "by wire test", flush=True)
 
@@ -753,4 +842,13 @@ def main(part=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--part", choices=("helpers", "writer"), help="only this part (default: both)")
-    main(parser.parse_args().part)
+    parser.add_argument("--published", type=Path, metavar="RECORD", help="only compare the programs in this checkout with the verdicts "
+                        "that this record of `check_stream_graph.py` ties them to")
+    parser.add_argument("--record", type=Path, help="with --published: write what was compared, as JSON")
+    options = parser.parse_args()
+    if options.published:
+        rows = require_published(ROOT, json.loads(options.published.read_text(encoding="utf-8"))["published"], sorted(guard.TESTS))
+        if options.record:
+            options.record.write_text(json.dumps(guard.shared.scrubbed(rows), indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    else:
+        main(options.part)

@@ -87,7 +87,8 @@ jobs:
           python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/stream-frame-graph.json" "${sources[@]}"
           # What the checker above does not refuse: anything more or less in the
           # command or the inputs of the twenty steps that the three verdicts
-          # rest on, and a file that another action makes. Then the same graph
+          # rest on, a file that another action makes, and a program that is
+          # published or run in place of its verdict's. Then the same graph
           # with one thing altered at a time.
           python3 -I tests/check_stream_graph.py "$RUNNER_TEMP/stream-frame-graph.json" \
             --record "$RUNNER_TEMP/stream-frame-inputs.json"
@@ -101,21 +102,16 @@ jobs:
           rm "$RUNNER_TEMP/stream-frame-graph.json"
           test -s "$RUNNER_TEMP/stream-frame-proof-chains.json"
           test -s "$RUNNER_TEMP/stream-frame-inputs.json"
-      - name: Keep the record of the bound chains
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: fang-stream-frame-proof-chains
-          path: |
-            ${{ runner.temp }}/stream-frame-proof-chains.json
-            ${{ runner.temp }}/stream-frame-inputs.json
-          if-no-files-found: error
       - name: Build both verdicts of that graph and run their tests
         run: |
           set -euo pipefail
+          # With a cache Bazel leaves a verdict, which only the step that
+          # publishes it reads, out of the output folder. These are kept.
+          keep='--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness|protocol_test_io_harness|tests/exchange_loopback)([.]verdict)?$'
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false //:fang
+            --sandbox_default_allow_network=false "$keep" //:fang
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false --nocache_test_results --test_output=all \
+            --sandbox_default_allow_network=false "$keep" --nocache_test_results --test_output=all \
             //:protocol_test //tests:exchange_loopback_test
           # The files that the checked graph ends in now exist.
           for made in fang.theorem fang.typing fang.tests.theorem fang.tests.linked-theorem; do
@@ -132,6 +128,19 @@ jobs:
               test ! -s "$verdict.axioms"
             fi
           done
+          # The three programs that these tests ran, on disk, against the
+          # verdicts that the checked graph copies them from, byte for byte.
+          python3 -I tests/check_stream_frame_proofs.py --published "$RUNNER_TEMP/stream-frame-inputs.json" \
+            --record "$RUNNER_TEMP/stream-frame-published.json"
+      - name: Keep the record of the bound chains and of the programs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-stream-frame-proof-chains
+          path: |
+            ${{ runner.temp }}/stream-frame-proof-chains.json
+            ${{ runner.temp }}/stream-frame-inputs.json
+            ${{ runner.temp }}/stream-frame-published.json
+          if-no-files-found: error
       - name: Reject planted production semantic defects
         run: python3 -I tests/check_stream_frame_proofs.py --part helpers
 

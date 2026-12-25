@@ -4,14 +4,18 @@ Without arguments: what a refused build and a test run print, each accepted as
 it is and refused with one thing altered. With an action graph: the same for
 the graph, which hosted CI makes. Every refusal must have its own reason.
 """
+import hashlib
 import importlib.util
 import json
 import multiprocessing
+import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 
 
 def load(name):
@@ -47,10 +51,13 @@ STRANGE = ("java.lang.OutOfMemoryError: Java heap space", "rattle: cannot read s
 PROGRESS = "[8 / 9] Checking the theorem of //:fang.tests; 53s disk-cache, processwrapper-sandbox\n"
 
 
+# Places that no compiler prints: lines and columns count from one, in plain digits.
+NOWHERE = (f":{LINE}:0", f":{LINE}:-1", f":{LINE}:01", f":0{LINE}:1", f":-{LINE}:1", f":{LINE}:", f":{LINE}:\u0661", ":\u0667\u0661:1")
+
 # The sources that the diagnostics below quote.
 UNPROVED = "list a lemma about the terms that it did not look into — `grind` found no proof."
 SOURCES = {
-    gate.FRAME: "\n" * (LINE - 1) + "fn plain(text: &[u8]) -> usize\nlet a = 1;\n",
+    gate.FRAME: "\n" * (LINE - 1) + "fn plain(text: &[u8]) -> usize\nlet a = 1;\nfn piece()\n",
     gate.WRITER: "\n" * (LINE - 1) + "fn bytes()\n",
     gate.THEOREMS[0]: "pub first : Set\nfirst = refl\n\npub second : Set\nsecond = refl\n",
     gate.ANSWERS: "pub stream-frame-plain-answer : Set\nstream-frame-plain-answer = refl\n\npub other-answer : Set\nother-answer = refl\n",
@@ -121,6 +128,9 @@ class Refusals(unittest.TestCase):
                 ("without its place", refused(production=one.replace("   | ^\n", "")), 1),
                 ("without its place", refused(production=one.replace(f":{LINE}:1", ":999:1")), 1),
                 ("without its place", refused(production=one.replace(gate.FRAME, "src/none.rt")), 1),
+                *(("without its place", refused(production=one.replace(f":{LINE}:1", place)), 1) for place in NOWHERE),
+                # Line 0 is not the last line of the file, whatever it shows.
+                ("without its place", refused(production=diagnostic(line=0)), 1), ("without its place", refused(production=diagnostic(line=-1)), 1),
                 *(("unexpected output", refused(production=text), 1) for line in (*FATAL, *STRANGE, f"{LINE + 1} | let a = 1;", "   | ^") for text in (
                     line + "\n" + one, one + line + "\n", one.rstrip("\n") + "\n" + line + "\n\n")),
                 *(("unexpected output", refused(production=diagnostic(note="     goal returns\n" + line + "\n")), 1) for line in (
@@ -154,7 +164,7 @@ class Refusals(unittest.TestCase):
         """The trial's own output: Bazel starts it, it refuses the code, counts its errors, and ends with exit code 1."""
         head = "INFO: Found 1 target...\nINFO: 9 processes: 6 internal, 3 processwrapper-sandbox.\nINFO: Build completed successfully, 9 total actions\n"
         start, one, count = gate.STARTED + "\n", diagnostic(), "found 1 error\n"
-        contracts = [gate.contract_of("plain", read(gate.ANSWERS))]
+        contracts = [gate.contract_of("plain", read)]
         good = head + start + one + count
 
         def trial(text, code=1, contracts=contracts):
@@ -162,15 +172,20 @@ class Refusals(unittest.TestCase):
 
         trial(good)
         trial(good + "\n")
-        two = one + diagnostic(CONTRACT.replace("plain", "piece"))
-        trial(head + start + two + "found 2 errors\n", contracts=[*contracts, gate.contract_of("piece", "")])
+        other = diagnostic(CONTRACT.replace("plain", "piece"), line=LINE + 2)
+        two = one + other
+        trial(head + start + two + "found 2 errors\n", contracts=[*contracts, gate.contract_of("piece", read)])
         cases = [("exit code 0", good, 0), ("exit code 37", good, 37), ("exit code -11", good, -11), ("exit code 101", good, 101),
                  ("started 0", head + one + count, 1), ("started 2", head + start + start + one + count, 1),
                  ("no end", head + start + one, 1), ("no end", head + start, 1), ("with 0 at a place", head + start + count, 1),
                  ("with 1 at a place", head + start + one + "found 2 errors\n", 1), ("with 2 at a place", head + start + one + one + "found 2 errors\n", 1),
                  ("without its place", head + start + one + "error: no place\n" + "found 2 errors\n", 1), ("more follows", good + count, 1),
                  ("more follows", good + one, 1), ("exactly the contracts", head + start + two + "found 2 errors\n", 1),
-                 ("exactly the contracts", head + start + diagnostic(CONTRACT.replace("plain", "piece")) + count, 1)]
+                 ("exactly the contracts", head + start + other + count, 1),
+                 # The contract refuses at the line that declares the function, and at no other line of the file.
+                 *(("exactly the contracts", head + start + diagnostic(line=line) + count, 1) for line in (1, LINE - 1, LINE + 1, LINE + 2)),
+                 ("exactly the contracts", head + start + diagnostic(path=gate.WRITER) + count, 1),
+                 *(("without its place", head + start + one.replace(f":{LINE}:1", place) + count, 1) for place in NOWHERE)]
         for trouble in ("INFO: fatal: unexpected failure", "fatal: unexpected failure", "thread 'main' panicked at src/check.rs:1:1:",
                         "rattle: internal compiler error", "Segmentation fault (core dumped)", "ERROR: another action failed"):
             cases += [("trouble before", head + trouble + "\n" + start + one + count, 1), ("more follows", good + trouble + "\n", 1),
@@ -187,7 +202,7 @@ class Refusals(unittest.TestCase):
             with self.subTest(reason=reason, text=text[-300:]), self.assertRaisesRegex(AssertionError, reason):
                 trial(text, code)
         with self.assertRaisesRegex(AssertionError, "exactly the contracts"):
-            trial(good, contracts=[*contracts, gate.contract_of("piece", "")])
+            trial(good, contracts=[*contracts, gate.contract_of("piece", read)])
 
     def test_the_quick_trial_that_accepts(self):
         """Exit code 0 alone shows nothing: the trial must have run, and said that it accepts these helpers."""
@@ -318,6 +333,27 @@ class Tests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "this statement once"):
                 gate.printed(gate.Panic("a", "src/a.rt", statement), source)
 
+    def test_the_bytes_of_the_two_sides(self):
+        """Each side is a list of bytes as the compiler prints them, and the two differ."""
+        wanted, one = frozenset(self.NAMES), self.NAMES[1]
+        text, panic, values = self.report([one]), self.PANICS[one], "  left: [1, 20]\n right: []\n"
+
+        def sides(left, right):
+            self.assertEqual(panic.count(values), 1)
+            self.failed(text.replace(panic, panic.replace(values, f"  left: {left}\n right: {right}\n")), 3, (one,), wanted)
+
+        every = ", ".join(map(str, range(256)))
+        for left, right in (("[]", "[0]"), (f"[{every}]", "[]"), ("[]", f"[{every}]"), ("[1, 2]", "[1, 20]"), ("[1, 20]", "[1, 2]"), ("[1]", "[1, 1]"), ("[1, 1]", "[1]")):
+            with self.subTest(left=left, right=right):
+                sides(left, right)
+        wrong = [f"[{item}]" for item in (256, 260, 299, 300, 999, 1000, "00", "01", "007", "020", "-1", "+1", "1.0", "0x1", " 1", "1 ", "", "1,", "1,2", "1,  2", ", 1", "\u0661", "a")
+                 if item != ""] + ["1", "", "[", "[1", "1]", "[[1]]"]
+        cases = [pair for item in wrong for pair in ((item, "[7]"), ("[7]", item), (item.replace("[", "[7, "), "[7]"))]
+        cases += [(same, same) for same in ("[]", "[0]", "[1, 20]", f"[{every}]")]
+        for left, right in cases:
+            with self.subTest(left=left[:80], right=right[:80]), self.assertRaisesRegex(AssertionError, "must fail at"):
+                sides(left, right)
+
     def test_the_statements_that_the_writers_mistakes_reach(self):
         texts = lambda path: (guard.ROOT / path).read_text(encoding="utf-8")
         for name, panics, _, _ in gate.RUNTIME:
@@ -419,6 +455,114 @@ class Tests(unittest.TestCase):
             (source / "lib.rt").write_text("#[test]\nfn a() {}\n#[test]\nfn a() {}\n")
             with self.assertRaisesRegex(AssertionError, "two of one name"):
                 gate.declared_tests(Path(folder))
+
+
+class Published(unittest.TestCase):
+    """The programs on disk against the verdicts that the graph's record ties them to."""
+    FOLDER = "bazel-out/k8-fastbuild/bin"
+
+    def setUp(self):
+        held = tempfile.TemporaryDirectory()
+        self.addCleanup(held.cleanup)
+        self.root = Path(held.name)
+        self.rows = [{"test": test, "program": f"{self.FOLDER}/{name}", "verdict": f"{self.FOLDER}/{name}.verdict", "id": 2 * at + 1, "verdict_id": 2 * at + 2}
+                     for test, (names, _, _) in guard.TESTS.items() for at, name in enumerate(names)]
+        self.bytes = b"\x7fELF" + bytes(range(256)) * 9000  # More than two of the blocks that are read at a time.
+        for row in self.rows:
+            for name in (row["verdict"], row["program"]):
+                (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.root / name).write_bytes(self.bytes)
+                (self.root / name).chmod(0o555)
+        (self.root / "bazel-bin").symlink_to(self.root / self.FOLDER)
+        self.verdict, self.program = (self.root / self.rows[0][name] for name in ("verdict", "program"))
+
+    def compare(self, rows=None, tests=tuple(guard.TESTS)):
+        return gate.require_published(self.root, self.rows if rows is None else rows, tests)
+
+    def write(self, path, content, mode=0o555):
+        path.unlink()
+        path.write_bytes(content)
+        path.chmod(mode)
+
+    def refused(self, reason, **given):
+        with self.assertRaisesRegex(AssertionError, reason):
+            self.compare(**given)
+
+    def test_equal_bytes(self):
+        digest = hashlib.sha256(self.bytes).hexdigest()
+        self.assertEqual(self.compare(), [row | {"bytes": len(self.bytes), "sha256": digest} for row in self.rows])
+        self.assertEqual([row["program"] for row in self.compare(tests=["//:protocol_test"])], [row["program"] for row in self.rows[:2]])
+        guard.shared.scrubbed(self.compare())
+        # A cache may leave the verdict without the right to run it: only the program is run.
+        self.write(self.verdict, self.bytes, 0o444)
+        self.compare()
+
+    def test_other_bytes(self):
+        for at in (0, len(self.bytes) // 2, len(self.bytes) - 1):
+            changed = bytearray(self.bytes)
+            changed[at] ^= 1
+            for content in (bytes(changed), self.bytes[:at], self.bytes + b"\0"):
+                for path in (self.program, self.verdict):
+                    self.write(path, content)
+                    with self.subTest(at=at, path=path.name, size=len(content)):
+                        self.refused("differs from its verdict")
+                    self.write(path, self.bytes)
+        self.compare()
+        for path in (self.program, self.verdict):
+            self.write(path, b"")
+        self.refused("is empty")
+
+    def test_what_is_not_a_file_of_its_own(self):
+        for path, what in ((self.program, "the published program"), (self.verdict, "the verdict")):
+            path.unlink()
+            self.refused(f"{what} is missing or a link")
+            other = self.verdict if path == self.program else self.program
+            path.symlink_to(other)
+            self.refused(f"{what} is missing or a link")
+            path.unlink()
+            path.mkdir()
+            self.refused(f"{what} is not a file")
+            path.rmdir()
+            os.mkfifo(path)
+            self.refused(f"{what} is not a file")
+            self.write(path, self.bytes)
+        self.write(self.program, self.bytes, 0o444)
+        self.refused("can't be run")
+
+    def test_a_file_that_changes_while_it_is_read(self):
+        stats = []
+
+        def changing(descriptor, true=os.fstat):
+            found = true(descriptor)
+            stats.append(found)
+            return found if len(stats) < 5 else os.stat_result((*found[:6], found.st_size + 1, *found[7:]))
+
+        with unittest.mock.patch.object(gate.os, "fstat", changing):
+            self.refused("changed while it was read")
+
+    def test_another_record_or_folder(self):
+        first, second, third = self.rows
+        self.refused("exactly the programs", rows=self.rows[:2])
+        self.refused("exactly the programs", rows=[*self.rows, first])
+        self.refused("exactly the programs", rows=[first, second | {"program": f"{self.FOLDER}/other"}, third])
+        self.refused("exactly the programs", rows=[first, second, third | {"test": "//:protocol_test"}])
+        self.refused("exactly the programs", rows=[first, second, third | {"program": "bazel-out/k8-opt/bin/tests/exchange_loopback"}])
+        self.refused("exactly the programs", rows=[], tests=["//:protocol_test"])
+        self.refused("to its own verdict", rows=[first | {"verdict": second["verdict"]}, second, third])
+        self.refused("to its own verdict", rows=[first | {"verdict": first["program"]}, second, third])
+        self.refused("to its own verdict", rows=[first | {"verdict_id": first["id"]}, second, third])
+        (self.root / "bazel-bin").unlink()
+        (self.root / "bazel-bin").symlink_to(self.root)
+        self.refused("another folder")
+
+    def test_the_files_that_a_cache_must_leave(self):
+        """The pattern that Bazel gets names each verdict and program that is compared, and nothing else."""
+        pattern = gate.DOWNLOAD.partition("=")[2]
+        self.assertIn(f"keep='{gate.DOWNLOAD}'\n", (guard.ROOT / ".github/workflows/stream-frame.yml").read_text(encoding="utf-8"))
+        self.assertTrue(all(re.search(pattern, row[name]) for row in self.rows for name in ("verdict", "program")))
+        for path in (f"{self.FOLDER}/protocol_test_harness.theorem", f"{self.FOLDER}/protocol_test_harness.verdict.cache", f"{self.FOLDER}/x/protocol_test_harness",
+                     f"{self.FOLDER}/tests/protocol_test_harness", f"{self.FOLDER}/protocol_test_harnessXverdict", f"x/{self.FOLDER}/protocol_test_harness"):
+            self.assertFalse(re.search(pattern, path), path)
 
 
 class Writer(unittest.TestCase):
@@ -807,6 +951,65 @@ def graph_controls(text):
     for output in ("protocol_test_io_harness.tests.linked-theorem", "tests/exchange_loopback.contracts"):
         cases += [("is made with", words(output, *more)) for flag in (*guard.NARROWING, "--axiom", "--if-io-tests")
                   for more in ((flag,), (flag + "=x",))]
+
+    # The programs: each is the copy of its own verdict, by the pinned rules' command, and its test gets that very file.
+    for test, (names, given, scripts) in guard.TESTS.items():
+        script = test[2:].replace(":", "/").lstrip("/") + ".sh"
+        tree, step = f"{script}.runfiles", lambda edit, test=test: next(
+            action for action in edit.raw["actions"] if action["mnemonic"] == "TestRunner" and edit.view.owner(action) == test)
+        for program in names:
+            verdict, other = f"{program}.verdict", next(name for name in guard.TESTS["//:protocol_test"][0] if name != program)
+            command, reads = f"the command that publishes {program} is not", f"what the step that publishes {program} reads"
+            cases += [(command, word(program, "=" + verdict, new)) for new in (f"={other}.verdict", f"={program}.theorem", "=" + program, "/bin/true", None)]
+            cases += [(command, word(program, "=" + program, new)) for new in (f"={program}_other", "=" + verdict, None)]
+            cases += [(command, word(program, guard.COPY[2], new)) for new in ("true", 'cp "$2" "$1"', 'cp /bin/true "$2"', guard.COPY[2] + "; true")]
+            cases += [(command, swapped(program, verdict, program)), (command, words(program, "x")), (command, word(program, "/bin/bash", "/bin/true")),
+                      (reads, unread(program, "=" + verdict)), (reads, read(program, "external/evil+/program")),
+                      (reads, both(unread(program, "=" + verdict), read_known(program, "src/lib.rt"))),
+                      (reads, lambda edit, program=program, verdict=f"{other}.verdict": edit.inputs(program).append(edit.artifact(edit.path(verdict)))),
+                      # Both words and inputs alike: a copy of another verdict, or of another action's file.
+                      (command, lambda edit, program=program, verdict=verdict, other=f"{other}.verdict": (
+                          word(program, "=" + verdict, "=" + other)(edit), unread(program, "=" + verdict)(edit), edit.inputs(program).append(edit.artifact(edit.path(other))))),
+                      ("the verdicts of the graph", copied(program, verdict)),
+                      (f"unexpected producer of {program}: ", graphs.owner(program, "//:other")),
+                      ("the published programs of the graph", lambda edit, program=program: edit.action(program).update(mnemonic="Genrule")),
+                      ("the environment", lambda edit, program=program: edit.action(program).update(mnemonic="RattleVerdictCopy")),
+                      ("competing producer", made_by(program, *(guard.maker_of(verdict)[0], "RattlePublish"), beside=True)),
+                      ("another artifact has this path", own_path(program)), ("the environment", variables(program, lambda found: found.append({"key": "PATH", "value": "/evil"}))),
+                      (f"what {test}'s files reads", unread(tree, "=" + program))]
+            # The test gets the verdict itself, or a program that another step published.
+            cases += [(f"what {test}'s files reads", both(unread(tree, "=" + program), lambda edit, tree=tree, verdict=verdict: edit.inputs(tree).append(edit.artifact(edit.path(verdict)))))]
+            cases += [("the published programs of the graph", lambda edit, tree=tree, program=program: edit.inputs(tree).append(stranger(edit, program, "external/evil+/program")))]
+        cases += [(f"what {test}'s files reads", unread(tree, "=" + name)) for name in (script, *given)]
+        cases += [(f"what {test}'s files reads", unread(tree, name)) for name in scripts]
+        cases += [(f"what {test}'s files reads", read(tree, "external/evil+/run.sh")),
+                  (f"0 actions RunfilesTree of {test}", graphs.owner(tree, "//:other")),
+                  (f"2 actions RunfilesTree of {test}", lambda edit, tree=tree: edit.raw["actions"].append(dict(edit.action(tree), outputIds=[edit.new(edit.path("other.runfiles"))]))),
+                  (f"the folder of {test}'s files", lambda edit, tree=tree: edit.action(tree)["outputIds"].append(edit.new(edit.path("other.runfiles")))),
+                  *((f"repeated artifact of {test}'s files", twin(tree, name)) for name in scripts),
+                  *((f"{test}'s files reads a source that an action makes", made_source(name)) for name in scripts),
+                  ("the tests of the graph", lambda edit, step=step: edit.raw["actions"].append(dict(step(edit), targetId=edit.target("//:other_test"), outputIds=[edit.new("bazel-out/evil/x")]))),
+                  ("the tests of the graph", lambda edit, step=step: edit.raw["actions"].remove(step(edit))),
+                  ("the tests of the graph", lambda edit, step=step: edit.raw["actions"].append(dict(step(edit), outputIds=[edit.new("bazel-out/evil/x")]))),
+                  *((f"the command of {test}", lambda edit, step=step, change=change: change(step(edit)["arguments"])) for change in (
+                      lambda found: found.append("x"), lambda found: found.pop(), lambda found: found.__setitem__(1, "./other.sh"), lambda found: found.__setitem__(0, "/bin/true")))]
+
+        def of_runner(change, step=step):
+            """Alter the inputs of the test's own step."""
+            def changed(edit):
+                row = {"id": edit.fresh(), "directArtifactIds": sorted(edit.view.inputs(step(edit)))}
+                edit.raw["depSetOfFiles"].append(row)
+                step(edit)["inputDepSetIds"] = [row["id"]]
+                change(edit, row["directArtifactIds"])
+            return changed
+
+        ran = f"what the step of {test} reads"
+        cases += [(ran, of_runner(lambda edit, found, tree=tree: found.remove(edit.artifact(edit.path(tree))))),
+                  (ran, of_runner(lambda edit, found: found.append(edit.new("external/evil+/run.sh")))),
+                  *((ran, of_runner(lambda edit, found, name=name: found.remove(edit.artifact(name)))) for name in guard.SETUP),
+                  *(("repeated artifact of the step of //", of_runner(lambda edit, found, name=name: found.__setitem__(
+                      found.index(edit.artifact(name)), edit.new(name)))) for name in guard.SETUP)]
+    cases += [("reads a source that an action makes", made_source(name)) for name in guard.SETUP]
 
     def outcome(number):
         reason, change = cases[number]

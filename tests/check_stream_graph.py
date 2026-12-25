@@ -20,7 +20,12 @@ steps from a table (`roles`) and requires exactly those:
   has the one maker that is listed for it, by target and kind;
 - in the environment, the one variable that the pinned rules set;
 - the logic by a pinned count and digest of its names and of its paths, and
-  the steps that hash and check it, whose commands follow from those lists.
+  the steps that hash and check it, whose commands follow from those lists;
+- after each verdict, the step that publishes it as the program, with exactly
+  that verdict as its input and the pinned rules' copy as its command; the
+  files that its test gets, with exactly the published programs among them; and
+  the test's own step. The record keeps the paths and artifact ids, and
+  `check_stream_frame_proofs.py` compares the two files of each on disk.
 
 In the whole graph no path has two makers or two artifacts, no action reads
 what it makes, and every step of the compiler makes its file together with all
@@ -33,8 +38,8 @@ Fang's in the graph may have that flag, another of the shared checker's
 forbidden list, or one that narrows what is proved.
 
 This says which files the steps read and who makes them. It does not say that
-the library's own files or the compiler are right, and it does not bind the
-steps that turn the bodies into the program that runs.
+the library's own files or the compiler are right. It does not bind what the
+scripts say that start a program in its test, which the graph has no text of.
 
 It also reads the text of the stream's sources. It lists what they may do with
 the latch and refuses everything else: the writer declares the type and its
@@ -153,6 +158,13 @@ def roles(code):
              theorems=("fang.typing", "tests/exchange_loopback.theorem"), bodies=("fang.rtb", "tests/exchange_loopback.rtb")),
     )
 
+
+# The tests, each with the programs that it runs, by the name of the verdict that each is a copy of, and with what else it
+# finds beside its script. A program is published by the copy of the pinned rules, word for word.
+TESTS = {"//:protocol_test": (("protocol_test_harness", "protocol_test_io_harness"), ("fang.tests.test-list",), (f"{RATTLE}/bazel/run_tests.sh",)),
+         "//tests:exchange_loopback_test": (("tests/exchange_loopback",), (), ())}
+COPY = ["/bin/bash", "-c", 'cp "$1" "$2"', ""]
+SETUP = ("external/bazel_tools/tools/test/generate-xml.sh", "external/bazel_tools/tools/test/test-setup.sh")
 
 # Flags with which a command proves less, or keeps something else, beside the shared checker's forbidden list. The
 # commands that are bound here have exactly their own words. This refuses the flags in every other step of Fang.
@@ -474,6 +486,50 @@ def check_other_steps(graph, directory, bound):
             refuse_unless(not weak, f"{graph.owner(action)} {action['mnemonic']} is made with {sorted(weak)}")
 
 
+def check_publications(graph, directory):
+    """Each verdict is copied once, whole, to the program of its name, and each test gets exactly those programs.
+
+    Artifact ids tie the three together: what the step that publishes reads is the output of the verdict's own step, and
+    what the test finds is the output of the step that publishes. Returns them for the record."""
+    def only(kind, owner):
+        found = [action for action in graph.actions if (action["mnemonic"], graph.owner(action)) == (kind, owner)]
+        refuse_unless(len(found) == 1, f"{len(found)} actions {kind} of {owner}, not one")
+        return found[0]
+
+    def reads(action, wanted, what):
+        """The action reads these files alone. Returns them by path."""
+        found = {graph.paths[item]: item for item in graph.inputs(action)}
+        same([graph.paths[item] for item in graph.inputs(action)], wanted, f"what {what} reads")
+        odd = [path for path, item in found.items() if graph.only_artifact(path, what) != item
+               or not path.startswith(directory + "/") and graph.producers.get(item)]
+        refuse_unless(not odd, f"{what} reads a source that an action makes: {odd}")
+        return found
+
+    programs = [program for names, _, _ in TESTS.values() for program in names]
+    same([graph.paths[int(item)] for action in graph.actions if action["mnemonic"] == "RattlePublish" for item in action["outputIds"]],
+         [f"{directory}/{program}" for program in programs], "the published programs of the graph")
+    same([graph.owner(action) for action in graph.actions if action["mnemonic"] == "TestRunner"], TESTS, "the tests of the graph")
+    record = []
+    for test, (names, products, sources) in TESTS.items():
+        script = test[2:].replace(":", "/").lstrip("/") + ".sh"
+        for program in names:
+            path, verdict = f"{directory}/{program}", f"{directory}/{program}.verdict"
+            published, proved = graph.only_artifact(path, program), graph.only_artifact(verdict, f"the verdict of {program}")
+            step, owner = graph.only_producer(published, program), maker_of(f"{program}.verdict")[0]
+            refuse_unless(graph.owner(step) == owner, f"unexpected producer of {program}: {graph.owner(step)}")
+            refuse_unless(graph.arguments(step) == [*COPY, verdict, path], f"the command that publishes {program} is not the pinned rules'")
+            reads(step, [verdict], f"the step that publishes {program}")
+            record.append({"program": path, "id": published, "verdict": verdict, "verdict_id": proved, "owner": owner, "test": test})
+        # What the test finds, and what its own step runs.
+        beside = [f"{directory}/{name}" for name in (script, f"{script}.repo_mapping", f"{script}.runfiles/MANIFEST", *products, *names)]
+        tree, runner = only("RunfilesTree", test), only("TestRunner", test)
+        reads(tree, [*beside, *sources], f"{test}'s files")
+        same([graph.paths[int(item)] for item in tree["outputIds"]], [f"{directory}/{script}.runfiles"], f"the folder of {test}'s files")
+        reads(runner, [f"{directory}/{script}.runfiles", *SETUP], f"the step of {test}")
+        refuse_unless(graph.arguments(runner) == [SETUP[1], script if "/" in script else f"./{script}"], f"the command of {test}: {graph.arguments(runner)}")
+    return record
+
+
 def code_of(text):
     """The text of a source with its comments left out and every literal emptied."""
     pieces, place = [], 0
@@ -548,7 +604,7 @@ def check(raw, code):
     check_logic(graph, found[0])
     record = [check_role(graph, found[0], role) for role in bound]
     check_other_steps(graph, found[0], bound)
-    return {"steps": record}
+    return {"steps": record, "published": check_publications(graph, found[0])}
 
 
 if __name__ == "__main__":
@@ -563,5 +619,7 @@ if __name__ == "__main__":
         print(f"{row['output']}: made by {row['owner']} with exactly its {row['words']} words"
               f"{', with --if-io-tests,' if row['if_io_tests'] else ''} from {row['inputs']} files: {row['logic_sources']} of logic, "
               f"{row['code']} of code, {len(row['selected'])} selected, {len(row['products'])} products of their own makers", flush=True)
+    for row in record["published"]:
+        print(f"{row['program']}: published by {row['owner']} from its verdict alone, and run by {row['test']}", flush=True)
     if options.record:
         options.record.write_text(json.dumps(shared.scrubbed(record), indent=1, sort_keys=True) + "\n", encoding="utf-8")
