@@ -122,6 +122,7 @@ jobs:
             git worktree add --detach "$tree" HEAD
             cd benchmarks
             test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+            { echo "bazel=$(bazel --version)"; echo "go=$(go env GOVERSION)"; } | tee -a "$provenance"
             overrides=("--override_module=rattle=$RATTLE_WORKSPACE" "--override_module=fang=$tree")
             options=("${overrides[@]}" --sandbox_default_allow_network=false)
             # Only Rattle's own library may come from a cache. Without a restored one, this checks its proofs once.
@@ -136,7 +137,6 @@ jobs:
               test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
               test -z "$(git -C "$tree" status --porcelain --untracked-files=all)"
               test "$(cat .bazelversion)" = "$(cat "$tree/.bazelversion")"
-              echo "${arm/-/ } tree=$(git rev-parse "$revision^{tree}")" | tee -a "$provenance"
               # Each build has an output base and a copy of the library's cache of its own, so that no build can hand its
               # result to another. Bazel writes a new entry as a new file, so links are enough for the copy.
               cp -al "$library" "$work/cache"
@@ -146,21 +146,21 @@ jobs:
               grep -qF "\"$tree\"" "$RUNNER_TEMP/stream-output/$arm-fang.txt"
               "${bazel[@]}" build "${options[@]}" "--disk_cache=$work/cache" \
                 "--execution_log_json_file=$work/log.json" //stream:stream_server
-              ran=$(python3 -I stream/stream_pair.py independent "$work/log.json")
-              echo "${arm/-/ } build=$ran" | tee -a "$provenance"
-              # The action that proves and links this server may not fall back to a weaker build or assume an axiom.
-              # Of its graph, one line with the count and digest of its arguments is kept.
               "${bazel[@]}" aquery "${options[@]}" --output=jsonproto --include_commandline=true \
-                --include_artifacts=true --include_param_files=true 'mnemonic("RattleVerdict", //stream:stream_server)' \
-                > "$work/verdict.json"
-              verdict=$(python3 -I stream/stream_pair.py verdict "$work/verdict.json")
-              echo "${arm/-/ } verdict=$verdict" | tee -a "$provenance"
+                --include_artifacts=true --include_param_files=true 'mnemonic("Rattle.*", deps(//stream:stream_server))' \
+                > "$work/graph.json"
               test ! -e bazel-bin/stream/stream_server.verdict.axioms
               test ! -L bazel-bin/stream/stream_server.verdict.axioms
               install -m 755 bazel-bin/stream/stream_server "$RUNNER_TEMP/stream-bin/$arm"
+              # Every action of Fang and of this server ran in this build, with the graph's commands and without a flag that
+              # proves less, and the installed file is what the verdict proved. A record of that without paths is kept.
+              python3 -I stream/stream_build.py --log "$work/log.json" --graph "$work/graph.json" \
+                --server "$RUNNER_TEMP/stream-bin/$arm" --arm "$arm" --revision "$revision" \
+                --tree "$(git rev-parse "$revision^{tree}")" --rattle-commit "$RATTLE_COMMIT" \
+                --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --output "$RUNNER_TEMP/stream-output"
               # Bazel makes its outputs read-only.
               chmod -R u+w "$work/$arm"
-              rm -rf "$work/$arm" "$work/cache" "$work/log.json" "$work/verdict.json"
+              rm -rf "$work/$arm" "$work/cache" "$work/log.json" "$work/graph.json"
               df -h "$RUNNER_TEMP" | tail -1
             done
             sha256sum stream/stream_server.rt stream/BUILD.bazel stream/client/main.go "$RUNNER_TEMP/stream-bin/"*
@@ -173,11 +173,19 @@ jobs:
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/stream --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/stream/stream_pair.py measure \
-              --base "$BASE" --head "$CANDIDATE" --provenance "$RUNNER_TEMP/stream-output/provenance.txt" \
+              --base "$BASE" --head "$CANDIDATE" --rattle-commit "$RATTLE_COMMIT" \
               --bin-dir "$RUNNER_TEMP/stream-bin" --output "$RUNNER_TEMP/stream-output" \
               2>&1 | tee "$RUNNER_TEMP/stream-output/harness.log"
       - name: Compute the results again from the raw samples
-        run: python3 -I benchmarks/stream/stream_pair.py replay "$RUNNER_TEMP/stream-output"
+        run: |
+          python3 -I benchmarks/stream/stream_pair.py replay "$RUNNER_TEMP/stream-output"
+          # An A/A run counts only after someone has called `gate` on the downloaded artifact, with values from elsewhere.
+          # So this says what it needs and does not call it.
+          {
+            echo "This job replayed the run. It did not accept it as an A/A run: for that, call \`stream_pair.py gate\` on the"
+            echo "downloaded artifact with run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT, both commits, the compiler's commit and"
+            echo "the SHA-256 of the four servers from the log of the build step."
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Remove the namespace and require that no server is left
         if: ${{ always() }}
         run: |
