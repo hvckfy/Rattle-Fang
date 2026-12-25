@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"io"
 	"net"
 	"net/http"
@@ -187,6 +188,37 @@ func TestAwaitSplitsTheDelay(t *testing.T) {
 	_, blocked, late = plan.await(0, 5, due.Add(-time.Second))
 	if blocked != 0 || late < (time.Hour-6*time.Second).Nanoseconds() {
 		t.Fatalf("free worker: blocked %d, late %d", blocked, late)
+	}
+}
+
+func TestPeriodicTimerExpiresUntilItIsClosed(t *testing.T) {
+	timer, err := periodicTimer(time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		var expirations [8]byte
+		if n, err := timer.Read(expirations[:]); err != nil || n != 8 || binary.NativeEndian.Uint64(expirations[:]) == 0 {
+			t.Fatalf("read %d bytes, expirations %v, error %v", n, expirations, err)
+		}
+	}
+	timer.Close()
+
+	// Closing the timer also ends a read that waits for an expiration.
+	timer, err = periodicTimer(time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		drain(timer)
+		close(done)
+	}()
+	timer.Close()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		t.Fatal("the timer is still read after it was closed")
 	}
 }
 
