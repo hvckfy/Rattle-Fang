@@ -1495,9 +1495,17 @@ def controls(value, provider, target, ledger, head):
 
     theorem_index = action_index("fang_uuid_random.theorem")
     contracts_index = action_index("fang_uuid_random.contracts")
+
+    def insert_before_root(args, *words):
+        # Preserve the pinned crate step\x27s final --untracked/root pair.
+        # Otherwise a later selector canary would be rejected only for
+        # displacing the root, never exercising its intended guard.
+        require(len(args) >= 2 and args[-2] == "--untracked",
+                "invalid source root for checker control")
+        args[-2:-2] = words
     for option in ("--unproved", "--unproved=decoy", "--if-io-tests", "--if-io-tests=decoy"):
         reject("forbidden-projection-" + option, args_change(theorem_index,
-               lambda a, option=option: a.append(option)),
+               lambda a, option=option: insert_before_root(a, option)),
                "wrong selected proof command: fang_uuid_random.theorem")
 
     # The unmodified real graph already witnesses that the unique own
@@ -1506,11 +1514,11 @@ def controls(value, provider, target, ledger, head):
     primary = baseline["producer_records"]["fang_uuid_random.contracts"]
     own_output, own_id = primary["output"], primary["artifact_id"]
     reject("bare-own-contracts-output", args_change(contracts_index,
-           lambda a: a.append(own_output)), "invalid own contracts output role")
+           lambda a: insert_before_root(a, own_output)), "invalid own contracts output role")
     reject("select-own-contracts-output", args_change(contracts_index,
-           lambda a: a.extend(["--contracts", own_output])), "invalid own contracts output role")
+           lambda a: insert_before_root(a, "--contracts", own_output)), "invalid own contracts output role")
     reject("repeat-own-contracts-output-flag", args_change(contracts_index,
-           lambda a: a.extend(["--output", own_output])), "missing or repeated flag: --output")
+           lambda a: insert_before_root(a, "--output", own_output)), "missing or repeated flag: --output")
     reject("misuse-own-contracts-output-role", args_change(contracts_index,
            lambda a: a.__setitem__(a.index("--output"), "--contracts")),
            "missing or repeated flag: --output")
@@ -1528,7 +1536,7 @@ def controls(value, provider, target, ledger, head):
             lambda a, path=path: a.__delitem__(slice(a.index(path) - 1, a.index(path) + 1))),
             "declared contracts input is unselected")
     reject("extra-unapproved-contract-word", args_change(theorem_index,
-           lambda a: a.append("external/unselected.contracts")),
+           lambda a: insert_before_root(a, "external/unselected.contracts")),
            "bare, repeated or incorrectly selected contracts")
     reject("wrong-axiom-scope", args_change(verdict_index,
            lambda a: a.__setitem__(a.index("--axiom") + 1, "fang_tls_openssl::ffi::*")),
@@ -1576,7 +1584,7 @@ def controls(value, provider, target, ledger, head):
            lambda ids: ids.add(local_sides[own + ".layouts"])),
            "unexpected or unselected contracts side input")
     reject("bare-theorem-side-argument", args_change(theorem_index,
-           lambda a: a.append(own + ".below")), "contracts side artifact used as argument")
+           lambda a: insert_before_root(a, own + ".below")), "contracts side artifact used as argument")
 
     # Verify the exact compiler producer and its use by both checked-logic
     # construction steps, not merely a path on selected theorem commands.
@@ -1609,7 +1617,7 @@ def controls(value, provider, target, ledger, head):
     interface_path = uuid_interface["output"]
     interface_id = uuid_interface["artifact_id"]
     reject("bare-uuid-interface-word", args_change(theorem_index,
-           lambda a: a.append(interface_path)), "bare, repeated or incorrectly selected interface: --interface")
+           lambda a: insert_before_root(a, interface_path)), "bare, repeated or incorrectly selected interface: --interface")
     reject("unselected-uuid-interface-input", args_change(theorem_index,
            lambda a: a.__delitem__(slice(a.index(interface_path) - 1, a.index(interface_path) + 1))),
            "declared interface input is unselected: --interface")
@@ -1642,13 +1650,13 @@ def controls(value, provider, target, ledger, head):
            lambda a: a.__setitem__(a.index(proof), "Lib.antt=detached/Lib.antt")),
            "wrong exact proof/spec inventory: --antt")
     reject("repeat-projection-proof-selector", args_change(theorem_index,
-           lambda a: a.extend(["--antt", proof])), "wrong exact proof/spec inventory: --antt")
+           lambda a: insert_before_root(a, "--antt", proof)), "wrong exact proof/spec inventory: --antt")
     reject("bare-projection-proof-word", args_change(theorem_index,
-           lambda a: a.append(proof)), "bare or incorrectly selected proof/spec file")
+           lambda a: insert_before_root(a, proof)), "bare or incorrectly selected proof/spec file")
     reject("extra-shared-theorem-spec", args_change(theorem_index,
-           lambda a: a.extend(["--spec", spec])), "wrong exact proof/spec inventory: --spec")
+           lambda a: insert_before_root(a, "--spec", spec)), "wrong exact proof/spec inventory: --spec")
     reject("ambiguous-proof-selector-equals", args_change(theorem_index,
-           lambda a: a.append("--antt=" + proof)), "ambiguous flag: --antt")
+           lambda a: insert_before_root(a, "--antt=" + proof)), "ambiguous flag: --antt")
 
     # These are actual named source inputs, not merely the dependency root.
     # Delete one declared ID at a time from the actual selected action.
@@ -1721,12 +1729,15 @@ def controls(value, provider, target, ledger, head):
     reject("omitted-logic-root", args_change(index, lambda a: remove_selector(a, root_arg)))
     reject("wrong-logic-root-path", args_change(index, lambda a:
            a.__setitem__(a.index(root_arg), root_arg + "/wrong")))
-    reject("unexpected-proof-policy-selector", args_change(index, lambda a: a.extend(["--only", "decoy"])))
-    reject("unexpected-proof-policy-assignment", args_change(index, lambda a: a.append("--trial=decoy")))
+    reject("unexpected-proof-policy-selector", args_change(index, lambda a:
+           insert_before_root(a, "--only", "decoy")), "unknown selected package proof flag")
+    reject("unexpected-proof-policy-assignment", args_change(index, lambda a:
+           insert_before_root(a, "--trial=decoy")), "unknown selected package proof flag")
     std_flags_index = face_index("core.theorem")
     reject("extra-standard-unproved", args_change(std_flags_index, lambda a:
-           a.extend(["--unproved-module", "decoy"])))
-    reject("missing-standard-sliced", args_change(std_flags_index, lambda a: a.remove("--sliced")))
+           insert_before_root(a, "--unproved-module", "decoy")), "wrong pinned sliced standard theorem face")
+    reject("missing-standard-sliced", args_change(std_flags_index, lambda a: a.remove("--sliced")),
+           "wrong pinned sliced standard theorem face")
     hash_index = face_index("hash_maker_stated_logic")
     base_id = baseline["producer_records"]["hash_maker_compiler_logic"]["artifact_id"]
     reject("detached-complete-hash-chain", inputs_change(hash_index, lambda ids: ids.remove(base_id)))
