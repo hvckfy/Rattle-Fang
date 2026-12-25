@@ -3,6 +3,7 @@
 Do not infer a semantics failure from a failed build alone. All edits are
 isolated in one temporary source snapshot of the exact checked-out commit.
 """
+import argparse
 import io
 import os
 from pathlib import Path
@@ -22,13 +23,13 @@ ANSWERS = "proofs/Lib.antt"
 INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "specs")
 METHODS = ("open", "is_shut", "close", "took", "ending")
 
-# The broad check: wrong production decisions, with the specification unchanged. The contract of the named function
-# must reject each one in the checker's quick trial.
 # A step that offers nothing and stays where it is. It keeps what is still to come, so only the second contract of
 # `piece` refuses it: every step brings the end nearer. `SHRINKS` is that contract's line.
 STALL = ("piece", 'Part::Label => (b"data: ", Part::Text, rest)', 'Part::Label => (rest.split_at(0).0, Part::Label, rest)')
 SHRINKS = "    ensures shrinks { specs.stream_frame.Shrinks part rest.now result.1 result.2.now }\n"
 
+# The broad check: wrong production decisions, with the specification unchanged. The contract of the named function
+# must reject each one in the checker's quick trial.
 CASES = [
     ("digit", "if low < 10", "if low < 11"),
     ("digit", "b'a' + (low - 10)", "b'A' + (low - 10)"),
@@ -379,7 +380,8 @@ def require_lemma(run, lemma, proofs):
     return ", ".join(sorted(rejecting))
 
 
-def main():
+def main(part=None):
+    """Both parts, or only the controls of the checked helpers or of the writer. Hosted runs do these side by side."""
     missing = [description for description, case in NAMED if case not in CASES]
     if missing:
         raise AssertionError(f"named controls that the broad check does not have: {missing}")
@@ -402,7 +404,7 @@ def main():
             for name, text in originals.items():
                 (work / name).write_bytes(text.encode("utf-8"))
 
-        try:
+        def check_helpers():
             run = trial(work)
             if run.returncode != 0:
                 print(run.stdout, flush=True)
@@ -454,6 +456,12 @@ def main():
                       flush=True)
                 restore()
 
+            if build(work).returncode != 0:
+                raise AssertionError("restored original helpers did not prove")
+            print(f"restored original helpers accepted; rejected {len(CASES)} defects in the quick trial, and "
+                  f"{len(NAMED)} named and {len(SHARED_CASES)} shared defects in the full build", flush=True)
+
+        def check_writer():
             for name, test, others, old, new in RUNTIME:
                 print(f"tests: {name}", flush=True)
                 (work / WRITER).write_bytes(replace_one(originals[WRITER], old, new, WRITER).encode("utf-8"))
@@ -462,16 +470,20 @@ def main():
                 restore()
 
             passed = require_passed_tests(run_tests(work), "restored original writer")
-            print(f"restored original writer passes all {passed} tests", flush=True)
-            if build(work).returncode != 0:
-                raise AssertionError("restored original helpers did not prove")
-            print(f"restored original helpers accepted; rejected {len(CASES)} defects in the quick trial, "
-                  f"{len(NAMED)} named and {len(SHARED_CASES)} shared defects in the full build, and "
-                  f"{len(RUNTIME)} defects of the writer by wire test", flush=True)
+            print(f"restored original writer passes all {passed} tests; rejected {len(RUNTIME)} defects of the writer "
+                  "by wire test", flush=True)
+
+        try:
+            if part != "writer":
+                check_helpers()
+            if part != "helpers":
+                check_writer()
         finally:
             restore()
             subprocess.run(["bazel", "shutdown"], cwd=work, check=False, timeout=60)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--part", choices=("helpers", "writer"), help="only this part (default: both)")
+    main(parser.parse_args().part)
