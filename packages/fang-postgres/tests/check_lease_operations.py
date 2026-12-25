@@ -32,10 +32,13 @@ MOVED = "this value may have been moved"
 BORROWED_MOVE = "this is moved while it is borrowed"
 MUTABLE_ALIAS = "this is mutably borrowed while it is already borrowed"
 LIFETIME = "a borrowed value doesn't live long enough"
-PRIVATE = "a field here is private"
+# This external named-field lookup takes the pinned NoSuchField path,
+# not the type checker's separate PrivateField pattern diagnostic.
+PRIVATE = "`SessionLease<LoopbackTransport>` has no visible field `connection`"
 
 # Exact compiler diagnostic strings are taken from the pinned borrowck and
-# typeck message implementations. No syntax/parser/"some error" acceptance.
+# typeck message implementations, and the actual external named-field
+# witness. No syntax/parser/"some error" acceptance.
 # The same external consumer and actual production package are built each time.
 OWNERSHIP = [
     ("equivalent", None, """    let mut lease = pool.checkout(TIMEOUT)?;
@@ -132,6 +135,56 @@ def proof(work, must_reject):
             return {"result": "rejected", "theorem": THEOREM, "owners": owners}
     fail("Unexpected production proof-control result", run_result.stdout)
 
+BUILD_FAILURE = "ERROR: Build did NOT complete successfully"
+
+
+def ownership_failure_headers(output):
+    """Recognize the complete Bazel failure envelope, not arbitrary failure text."""
+    action_errors = list(re.finditer(r"^ERROR: .*", output, re.MULTILINE))
+    footers = [entry for entry in action_errors if entry.group() == BUILD_FAILURE]
+    # The observed pinned Bazel failure footer terminates the build output.
+    # Require exactly one, after all compiler/action diagnostics. Reject fatal
+    # diagnostics anywhere, and noncanonical error lines (case or spacing).
+    if (len(footers) != 1 or len(action_errors) < 2
+            or footers[0] != action_errors[-1]
+            or output[footers[0].end():].strip()
+            or re.search(r"\bfatal\b", output, re.IGNORECASE)):
+        return None
+    ordinary = re.findall(r"^error: .+$", output, re.MULTILINE)
+    error_lines = re.findall(r"^[ \t]*error\b[^\n]*", output, re.MULTILINE | re.IGNORECASE)
+    if len(error_lines) != len(action_errors) + len(ordinary):
+        return None
+    return action_errors
+
+
+def ownership_failure_envelope_controls():
+    # Finite checker inputs only; these do not substitute for the real
+    # compiler controls below. The actual build still must match its owner,
+    # exact named diagnostic, source span and compiler summary.
+    prefix = ("ERROR: /tmp/fixture/BUILD.bazel:3:14: Running the bodies step of "
+              "//:lease_api_test failed: (Exit 1): rattle failed: error executing "
+              "RattleBodies command (from _binary rule target //:lease_api_test)\n"
+              "error: " + PRIVATE + "\n  --> lease_api.rt:15:31\nfound 1 error\n")
+    good = prefix + BUILD_FAILURE + "\n"
+    if ownership_failure_headers(good) is None:
+        raise SystemExit("Ownership failure envelope rejected its positive control")
+    bad = [
+        prefix,                         # missing terminal footer
+        good + BUILD_FAILURE + "\n",   # repeated footer
+        BUILD_FAILURE + "\n" + prefix, # premature footer
+        good + "error: unrelated\n",   # error after footer
+        good + "ERROR: unrelated\n",   # action after footer
+        "FATAL: unrelated\n" + good,   # fatal before selected action
+        good + "fatal: unrelated\n",   # fatal after footer
+        prefix + "Error: unrelated\n" + BUILD_FAILURE + "\n",
+        prefix + "  error: unrelated\n" + BUILD_FAILURE + "\n",
+        prefix + "found 2 errors\n" + BUILD_FAILURE + "\n" + "found 1 error\n",
+    ]
+    if any(ownership_failure_headers(value) is not None for value in bad):
+        raise SystemExit("Ownership failure envelope accepted an unrelated failure")
+    print("Ownership failure envelope: 1 positive and 10 negative controls", flush=True)
+
+
 def ownership(work, name, required, earliest, latest):
     run_result = run(work, "//:lease_api_test")
     if required is None and run_result.returncode == 0:
@@ -148,13 +201,51 @@ def ownership(work, name, required, earliest, latest):
             allowed.add(MOVED)
         if required == LIFETIME:
             allowed.add("a value is dropped while it is borrowed")
-        if (diags and len(diags) == len(all_errors)
-                and any(msg in ({LIFETIME, "a value is dropped while it is borrowed"} if required == LIFETIME else {required})
-                        for msg, _, _, _ in diags)
-                and all(msg in allowed and Path(path).name == "lease_api.rt"
-                        and earliest <= int(line) <= latest for msg, path, line, _ in diags)):
+        # A compiler error in a dependency, the wrong target, an execution
+        # failure or an extra unrelated action failure is not an ownership
+        # witness. Both the bodies and theorem actions type/borrow-check
+        # the same binary at this pin; either can report the primary
+        # diagnostic first. Bind each compiler diagnostic to its action,
+        # exact source file and the mutated statement/scope.
+        action_errors = ownership_failure_headers(output)
+        if action_errors is None:
+            fail("Incomplete or unrelated external build failure: " + name, output)
+        attributed = []
+        steps = set()
+        for index, error in enumerate(action_errors[:-1]):
+            action = re.search(
+                r"(Running the bodies step of|Checking the theorem of) //:lease_api_test failed: .*"
+                r"error executing (RattleBodies|RattleTheorem) command "
+                r"\(from _binary rule target //:lease_api_test\)", error.group())
+            if not action or (action.group(1), action.group(2)) not in (
+                    ("Running the bodies step of", "RattleBodies"),
+                    ("Checking the theorem of", "RattleTheorem")):
+                fail("Unrelated external ownership action rejection: " + name, output)
+            if action.group(2) in steps:
+                fail("Repeated external ownership action rejection: " + name, output)
+            steps.add(action.group(2))
+            end = action_errors[index + 1].start()
+            segment = output[error.end():end]
+            action_diags = errors(segment)
+            summaries = re.findall(r"^found (\d+) errors?$", segment, re.MULTILINE)
+            if not action_diags or summaries != [str(len(action_diags))]:
+                fail("Incomplete external compiler diagnostics: " + name, output)
+            attributed.extend(action_diags)
+        essential = ({LIFETIME, "a value is dropped while it is borrowed"}
+                     if required == LIFETIME else {required})
+        private_location = (required != PRIVATE or
+                            all(int(line) == earliest + 1 and int(column) == 31
+                                for _, _, line, column in diags))
+        if (steps and diags and attributed == diags and len(diags) == len(all_errors)
+                and any(msg in essential for msg, _, _, _ in diags)
+                and all(msg in allowed and path == "lease_api.rt"
+                        and earliest <= int(line) <= latest for msg, path, line, _ in diags)
+                and private_location):
             print(name + ": " + required, flush=True)
-            return {"result": "rejected", "diagnostics": [msg for msg, _, _, _ in diags]}
+            return {"result": "rejected", "diagnostics": [msg for msg, _, _, _ in diags],
+                    "compiler_actions": sorted(steps),
+                    "locations": [{"file": path, "line": int(line), "column": int(column)}
+                                  for _, path, line, column in diags]}
     fail("Unexpected external ownership-control result: " + name, run_result.stdout)
 
 
@@ -182,6 +273,7 @@ def verify_verdict(work, directory, evidence):
 def main():
     if os.environ.get("RATTLE_COMMIT") != PINNED:
         raise SystemExit("Wrong Rattle compiler")
+    ownership_failure_envelope_controls()
     evidence = Path(os.environ["LEASE_EVIDENCE_DIR"])
     evidence.mkdir(parents=True, exist_ok=False)
     if evidence.is_symlink():
@@ -229,8 +321,11 @@ def main():
         verify_verdict(consumer, directory, evidence / "clean-verdict.json")
         for name, required, replacement in OWNERSHIP:
             fixture.write_text(before + start + replacement + end + after)
-            # Include the following closing brace for end-of-scope errors.
-            latest = earliest + replacement.count("\n") + 4
+            # Scope-exit diagnostics may point at the enclosing function
+            # close, rather than the inner borrowed value's use. For move,
+            # alias and private field controls require a statement inside
+            # the replacement itself.
+            latest = earliest + replacement.count("\n") + (3 if required == LIFETIME else 0)
             report["ownership_controls"].append({"case": name, **ownership(consumer, name, required, earliest, latest)})
         fixture.write_text(original)
         if fixture.read_text() != original:
