@@ -33,6 +33,9 @@ class Schedule(unittest.TestCase):
             case.check()
         self.assertEqual({(rep, placement) for rep, placement, _, _ in plan},
                          {(rep, placement) for rep in (1, 2) for placement in ("shared", "split")})
+        # Each placement goes first for every second case, and for a case in one of the two repetitions.
+        first = [placement for _, placement, _, _ in plan[::2]]
+        self.assertEqual((first[:3], [one != two for one, two in zip(first[:19], first[19:])]), (["shared", "split", "shared"], [True] * 19))
 
     def test_limits(self):
         p.Case("max", 128, 6, batch=8, persistent=True).check()
@@ -138,6 +141,14 @@ class Schedule(unittest.TestCase):
         self.assertEqual(text.count(f"| {', '.join(map(str, marks))} |"), 6)
         self.assertEqual((text.count("| 192 | "), text.count(" | 3 | 1 | no |"), found["stolen_ticks"], found["throttled_periods"]), (32, 62, 3, 1))
         self.assertIn(f" | {128 * 4 * p.SECOND / rows[5]['data']['interval']['wall_ns']:.2f} | ", text)
+        # What the host doesn't show, and what is too little for a percentile, is no number.
+        rows[5]["metrics"].update(stolen_ticks=None, throttled_periods=None)
+        with unittest.mock.patch.dict(p.PERCENTILES, {99: 20, 99.9: 20}):
+            text = p.summary(rows)
+        self.assertEqual((text.count("| unavailable | unavailable |"), text.count("| 3 | 1 |")), (1, 63))
+        rows[5]["metrics"]["latency_ns"]["stream"]["p99.9"] = None
+        with unittest.mock.patch.dict(p.PERCENTILES, {99: 20, 99.9: 20}):
+            self.assertEqual((text.count(", n/a, "), p.summary(rows).count(", n/a, ")), (0, 1))
         # A stream that was due at another lane's time, and an overrun of the longer window.
         case, data = rows[5]["plan"], rows[5]["data"]
         late = dict(data, finish_ns=case.window + case.window // 50)
@@ -435,6 +446,13 @@ class Measuring(unittest.TestCase):
             change(changed["streams"])
             with self.subTest(reason), self.assertRaisesRegex(p.h.Failure, reason):
                 p.summarize(case, changed)
+        # Without a stagger another lane has the same due times, and in a batch the first copy of a launch hides a second one.
+        for case, change, reason in ((p.Case("one", 32, 100), lambda rows: rows[0].__setitem__(0, 4), "schedule"), (p.Case("eight", 32, 100, batch=8), lambda rows: rows.__setitem__(0, rows[1]), "missing launch")):
+            changed, _ = self.run_lanes(case, lambda count: 0.001)
+            change(changed["streams"])
+            with self.subTest(case.name), self.assertRaisesRegex(p.h.Failure, reason):
+                p.summarize(case, changed)
+        case = self.open()
         changed = copy.deepcopy(data)
         changed["connections"].pop()
         with self.assertRaisesRegex(p.h.Failure, "missing stream connection"):
@@ -509,6 +527,8 @@ class Host(unittest.TestCase):
         # One of two groups is shown only once, so what the sum lacks is not known.
         two = dict(seen(), throttled=[seen()["throttled"][0]] * 2)
         self.assertEqual([p.lost(*pair)["throttled_periods"] for pair in ((two, seen()), (seen(), two), (two, two))], [None, None, 0])
+        for pair in ((two, dict(two, throttled=p.UNAVAILABLE)), (dict(two, throttled=p.UNAVAILABLE), two)):
+            self.assertIsNone(p.lost(*pair)["throttled_periods"])
         for unknown in (p.UNAVAILABLE, [p.UNAVAILABLE] * 2):
             for pair in ((dict(seen(), throttled=unknown), seen(9)), (seen(), dict(seen(9), throttled=unknown))):
                 self.assertEqual(p.lost(*pair), dict(stolen_ticks=9, throttled_periods=None))
@@ -656,6 +676,14 @@ class Records(unittest.TestCase):
         for words in (["one"], ["--persistent", "a", "b", "out"], ["--persistent", "out"], ["a", "b", "out"], ["--replay", "a", "out"], ["--replay", "--persistent", "out"]):
             with self.subTest(words), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 p.main(words)
+
+    def test_the_calibration_runs_the_one_server_itself(self):
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.object(p, "run") as run:
+            server = Path(folder).resolve() / "server"
+            server.write_bytes(b"server")
+            p.main([str(server), str(server.with_name("out"))])
+        plan, binaries, directory, original, declared = run.call_args.args
+        self.assertEqual((len(plan), binaries, directory, original, declared), (76, {"ordinary": server}, server.with_name("out"), hashlib.sha256(b"server").hexdigest(), {}))
 
     def test_only_the_whole_planned_run_is_accepted(self):
         """Each change of a run's files is refused for its own reason."""
