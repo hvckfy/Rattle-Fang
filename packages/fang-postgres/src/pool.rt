@@ -1,4 +1,4 @@
-use crate::{connection::Deadline, wire, CommandResult, Connection, Error, LoopbackTransport, Parameter, QueryResult, Session, SessionOperations, TransactionStatus, Transport};
+use crate::{connection::Deadline, wire, CommandResult, Connection, CountedSessionOperations, DmlPolicy, DmlResult, Error, LoopbackTransport, Parameter, QueryResult, Session, SessionOperations, TransactionStatus, Transport};
 use crate::slots::{Admission, Held, Pending, Slots};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
@@ -165,6 +165,15 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         result
     }
 
+    /// Strict counted DML cannot release the lease or replay a statement.
+    /// A malformed acknowledgement closes the underlying transport but the
+    /// lease keeps its real slot until release/drop. Ordinary SQLSTATE is
+    /// preserved for explicit rollback when synchronized.
+    pub fn query_dml_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        policy: DmlPolicy, expected_status: TransactionStatus, timeout: Duration) -> Result<DmlResult, Error> {
+        self.connection()?.query_dml_with_timeout(sql, parameters, policy, expected_status, timeout)
+    }
+
     pub fn begin(&mut self) -> Result<(), Error> { self.connection()?.begin() }
     pub fn commit(&mut self) -> Result<(), Error> { self.connection()?.commit() }
     pub fn rollback(&mut self) -> Result<(), Error> { self.connection()?.rollback() }
@@ -209,6 +218,13 @@ impl<T: Transport + Send + 'static> SessionOperations for SessionLease<'_, T> {
 
     fn begin(&mut self) -> Result<(), Error> { SessionLease::begin(self) }
     fn rollback(&mut self) -> Result<(), Error> { SessionLease::rollback(self) }
+}
+
+impl<T: Transport + Send + 'static> CountedSessionOperations for SessionLease<'_, T> {
+    fn query_dml_with_timeout(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        policy: DmlPolicy, expected_status: TransactionStatus, timeout: Duration) -> Result<DmlResult, Error> {
+        SessionLease::query_dml_with_timeout(self, sql, parameters, policy, expected_status, timeout)
+    }
 }
 
 impl<T: Transport + Send + 'static> Drop for SessionLease<'_, T> {

@@ -28,7 +28,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [URL-encoded form input](FORM_INPUT.md) | Implemented URL-encoded form-body decoding, limits and failure cases. |
 | [WebSocket diagnostics](../benchmarks/websocket/README.md) | Matched echo/session measurements and limits. |
 | [Redis/Valkey](../packages/fang-redis/README.md) and [TLS](../packages/fang-redis/tls/README.md) | Bounded RESP2 client, pipeline and pool; optional authenticated TLS. |
-| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed query and pool; optional TLS and SCRAM. |
+| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed query, strict command/count acknowledgement and pool; optional TLS and SCRAM. |
 | [MySQL / MariaDB](../packages/fang-mysql/README.md) | Experimental native prepared statements, typed values, transactions and bounded pool over mandatory verified TLS. |
 | [SQLite](../packages/fang-sqlite/README.md) | Bounded typed prepared statements, transactions and explicit synchronous storage limits; conditional foreign contracts. |
 | [Resilience policies](../packages/fang-resilience/README.md) | Fixed endpoint registration, circuit and bulkhead admission, deadlines, retry budget and health metrics. |
@@ -39,7 +39,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Crypto provider](../packages/fang-crypto/README.md) | Optional bounded HMAC-SHA-256 key ownership, verification and independent consumer; no asymmetric or post-quantum capability; JWT is a separate optional package. |
 | [Bounded HS256 JWT](../packages/fang-jose/README.md) | Optional configured compact-token profile; fresh shared-backend evidence pending, no general JOSE or OAuth. |
 | [Opaque token primitives](../packages/fang-api-auth/README.md) | Optional fixed-profile CSPRNG issuance, canonical wire admission and keyed API-token digests; no store, session policy or authorization. |
-| [Password profile](../packages/fang-password/README.md) | Fixed Argon2id password hash/verify and dedicated bounded workers; optional prepared credential owner candidate, separate provider boundary; no general historical compatibility. |
+| [Password profile](../packages/fang-password/README.md) | Fixed Argon2id password hash/verify and dedicated bounded workers; optional prepared credential owner and consuming coordinator wait candidate, separate provider boundary; no general historical compatibility. |
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
 | [UUID values](../packages/fang-uuid/README.md) | Optional fixed 16-octet value, exact ASCII parse/format, four-form compatibility and checked explicit UUIDv7 fields with [hosted proof and fixture evidence](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361). |
 | [Random UUIDv7 adapter](../packages/fang-uuid-random/README.md) | Separate optional caller-timestamp generator using the existing canonical provider; dedicated conditional proof, independent and real-failure fixture scope. Results pending. |
