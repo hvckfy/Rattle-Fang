@@ -623,9 +623,9 @@ class Evidence(unittest.TestCase):
                     ("an entry", lambda entry: entry), ("a file", lambda entry: entry["inputs"][-1]), ("a digest", lambda entry: entry["inputs"][-1]["digest"]), ("an output", lambda entry: entry["actualOutputs"][-1]))),
                 ("a variable of the log", lambda made: made.entry(own)["environmentVariables"][0]),
                 ("an entry of another action", lambda made: made.entries.append(dict(targetLabel="@@evil//:hidden", mnemonic="Genrule")) or made.entries[-1])):
-            with self.subTest(name), self.assertRaisesRegex(build.Refused, r"does not know: \['more'\]") as refused:
+            with self.subTest(name), self.assertRaisesRegex(build.Refused, r"does not know: 1$") as refused:
                 pair_of("base-1", change=lambda made: change(made).update(more="hidden"))
-            self.assertNotIn("hidden", str(refused.exception))
+            self.assertNotRegex(str(refused.exception), "hidden|more")
 
     def test_no_reason_quotes_what_the_rules_do_not_have(self):
         """The log of the job is public, so a refusal names files and actions of the rules and only counts the others."""
@@ -638,6 +638,7 @@ class Evidence(unittest.TestCase):
             made.graph["artifacts"].pop()
             next(action for action, key in zip(made.graph["actions"], made.steps()) if key == (SERVER, "RattleMir"))["outputIds"] = [new]
         for name, change in (
+                ("a word for a field", lambda made: made.graph.update({"hidden words": 1})), ("a source from elsewhere", lambda made: (made.attach((FANG, "RattleBodies"), SOURCES + "src/hidden.rt"), made.act("@@evil//:a", "Genrule", [SOURCES + "src/hidden.rt"]))),
                 ("a file read", lambda made: made.entry(SERVED)["inputs"].append(file("home/hidden/token", "x"))), ("a file made", lambda made: made.entry(SERVED)["actualOutputs"].append(file("home/hidden.token", "x"))),
                 ("a file listed", lambda made: made.entry(SERVED)["listedOutputs"].append("home/hidden.cache")), ("a file without a hash", lambda made: made.entry(SERVED)["inputs"].append(dict(path="home/hidden"))),
                 ("a failed step", lambda made: made.entries.append(dict(made.entry(SERVED), targetLabel="//x:hidden", mnemonic="Hidden", exitCode=1))),
@@ -696,7 +697,7 @@ class Evidence(unittest.TestCase):
         found, witness = pair_of("base-1")
         found = json.loads(json.dumps(found))
         held = json.loads(witness)
-        self.assertEqual((set(held), len(held["log"])), ({"artifacts", "actions", "log"}, 18))
+        self.assertEqual((set(held), len(held["log"])), ({"artifacts", "actions", "log", "started"}, 18))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "witness-base-1.json.xz"
 
@@ -728,15 +729,16 @@ class Evidence(unittest.TestCase):
             for name, change, reason in (
                     ("an entry less", lambda held: held["log"].pop(0), "does not hold every action"), ("a producer less", lambda held: held["log"].pop(), "do not have .* once"),
                     ("an entry twice", lambda held: held["log"].append(held["log"][0]), "twice"), ("a producer twice", lambda held: held["log"].append(held["log"][-1]), "twice"),
-                    ("another action", first(lambda row: row.update(owner="@@evil//:evil", mnemonic="Genrule", started=None)), "does not know"),
+                    ("another action", first(lambda row: row.update(owner="@@evil//:evil", mnemonic="Genrule")), "does not know"),
                     ("an action without a file", lambda held: (held["actions"].append(dict(owner="@@hidden//a:b", mnemonic="Hidden", outputs=[])), held["actions"].sort(key=build.order)), "strange action"),
                     ("actions in another order", lambda held: held["actions"].reverse(), "in another order"), ("entries in another order", lambda held: held["log"].reverse(), "in another order"),
                     ("a huge id", lambda held: held["artifacts"][max(held["artifacts"])].__setitem__(0, 10 ** 400), "strange artifact"), ("no id", lambda held: held["artifacts"][max(held["artifacts"])].__setitem__(0, 0), "strange artifact"),
-                    ("a long start", first(lambda row: row.update(started="2026-12-24T10:00:00." + "1" * 500 + "Z")), "strange start"), ("a failed step", first(lambda row: row.update({"exit": 1})), "strange runner"),
-                    ("a cache of a producer", lambda held: next(row for row in held["log"] if row["started"] is None).update(caches=["hidden.cache"]), "makes other files"),
+                    *((f"a start {number}", lambda held, start=start: held.update(started=start), "when the build ran") for number, start in enumerate((["2026-12-24T10:00:00." + "1" * 500 + "Z"] * 2, held["started"][:1], held["started"][::-1], [None, None], "2026", held["started"] + ["2027-12-24T10:00:00Z"]))),
+                    ("an id that the record does not have", lambda held: held["artifacts"][next(path for path, found in held["artifacts"].items() if found[0] is None)].__setitem__(0, 99999), "that no record names"),
+                    ("an id less", lambda held: held["artifacts"][read].__setitem__(0, None), "lacks the artifact"), ("a start for each", first(lambda row: row.update(started="2026-12-24T10:00:00Z")), "strange fields"),
+                    ("a cache of a producer", lambda held: next(row for row in held["log"] if (row["owner"], row["mnemonic"]) not in ACTIONS).update(caches=["hidden.cache"]), "makes other files"),
                     ("an unused output elsewhere", lambda held: elsewhere(held, "RattleMir"), "other actions of Fang or of the server"), ("words for a runner", first(lambda row: row.update(runner="correct horse battery staple")), "strange runner"),
-                    ("another time", first(lambda row: row.update(started="2026-12-24T00:00:00Z")), "gives another record"),
-                    ("a producer's time", lambda held: held["log"][-1].update(started="2026-12-24T00:00:00Z"), "strange start"),
+                    ("another time", lambda held: held["started"].__setitem__(0, "2026-12-24T00:00:00Z"), "gives another record"),
                     ("another runner", lambda held: held["log"][-1].update(runner="remote cache hit", cached=True), "gives another record"),
                     ("another source", lambda held: [row["inputs"][path].update(sha256="0" * 64) for row in held["log"] for path in row["inputs"] if path.endswith("lib.rt")], "gives another record"),
                     # Nothing can stand in a witness that `witness_of` does not put there.
