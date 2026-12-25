@@ -420,9 +420,165 @@ def prerequisite_diagnostic_controls():
         "invalid_traversal_rows":0,"truncated":False,"groups":[]},"wrong no-conflict related image diagnostic")
     return 12
 
+# The only repeated action representation admitted in an unselected
+# transitive image closure. Observed V10 on both native images and both
+# providers: two identical rows for each of 60 ordinary sysroot Symlinks.
+# rules_rust 0.74.0 repository_utils.bzl lines 54-62 and 298-307
+# overlap the rustc_lib and rust_std globs for .rmeta and *.so* files;
+# toolchain.bzl lines 133-168, 238-242, 314-318 creates the same file
+# alias from those same original files. No proof/runtime selected
+# producer may use this exception.
+RUST_SYSROOT_REPO="rules_rust++rust+rust_linux_x86_64__x86_64-unknown-linux-gnu__nightly_tools"
+RUST_SYSROOT_OWNER="@@" + RUST_SYSROOT_REPO + "//:rust_toolchain"
+RUST_SYSROOT_LIB="lib/rustlib/x86_64-unknown-linux-gnu/lib/"
+RUST_SYSROOT_PAIR_LIMITS={"rust-metadata":54,"shared-library":4,"other":2}
+RUST_SYSROOT_OUTPUT=re.compile(r"bazel-out/([A-Za-z0-9._+-]{1,128})/bin/external/"
+    +re.escape(RUST_SYSROOT_REPO)+r"/rust_toolchain/"+re.escape(RUST_SYSROOT_LIB)
+    +r"([A-Za-z0-9_+-][A-Za-z0-9._+-]{0,255})")
+RUST_SYSROOT_PLATFORM=re.compile(r"(?:@@?[A-Za-z0-9._+~-]+)?//[A-Za-z0-9._+/-]*:[A-Za-z0-9._+/-]+")
+
+def exact_numeric_id(value):
+    if type(value) is int:
+        number=value
+    elif type(value) is str and re.fullmatch(r"[1-9][0-9]{0,9}",value):
+        number=int(value)
+    else:
+        raise AssertionError("malformed numeric toolchain symlink identity")
+    require(1<=number<=4294967295,"malformed numeric toolchain symlink identity")
+    return number
+
+def exact_id_list(value):
+    require(type(value) is list,"malformed ordered toolchain symlink identities")
+    return [exact_numeric_id(i) for i in value]
+
+def exact_graph_row(value,field,ident,reason):
+    rows=value.get(field,[])
+    require(type(rows) is list and all(type(row) is dict for row in rows),reason)
+    matches=[row for row in rows if exact_numeric_id(row.get("id"))==ident]
+    require(len(matches)==1,reason)
+    return matches[0]
+
+def exact_toolchain_artifact_path(g,value,ident,expected):
+    # The shared legacy Graph indexes IDs through int(). That is not
+    # sufficient evidence to admit a duplicate representation: validate
+    # the exact raw rows for the selected artifacts and their path chains.
+    # Cache only the inherited lookup indexes for this immutable Graph.
+    # Every selected row is independently checked below; unrelated graph
+    # admission and the existing selected-producer checks stay unchanged.
+    if not hasattr(g,"store_toolchain_path_rows"):
+        g.store_toolchain_path_rows=(base.indexed(value["artifacts"]),
+                                     base.indexed(value["pathFragments"]))
+    artifacts,fragments=g.store_toolchain_path_rows
+    row=artifacts[ident]
+    require(exact_numeric_id(row.get("id"))==ident
+        and {"id","pathFragmentId"}<=set(row)<={"id","pathFragmentId","isTreeArtifact"}
+        and row.get("isTreeArtifact",False) is False,
+        "wrong exact toolchain symlink artifact record")
+    number=exact_numeric_id(row.get("pathFragmentId"))
+    seen=set()
+    # Bazel 9.3.1 KnownPathFragments emits a single basename in each
+    # PathFragment and omits the parent at the root of the relative path.
+    for label in reversed(expected.split("/")):
+        require(number in fragments and number not in seen,
+            "wrong exact toolchain symlink path fragment")
+        seen.add(number)
+        fragment=fragments[number]
+        require(exact_numeric_id(fragment.get("id"))==number
+            and {"id","label"}<=set(fragment)<={"id","label","parentId"}
+            and type(fragment.get("label")) is str and fragment["label"]==label,
+            "wrong exact toolchain symlink path fragment")
+        parent=fragment.get("parentId",0)
+        if (type(parent) is int and parent==0) or (type(parent) is str and parent=="0"):
+            number=0
+        else:
+            number=exact_numeric_id(parent)
+    require(number==0 and g.paths[ident]==expected,
+        "wrong exact toolchain symlink path fragment")
+
+def safe_toolchain_properties(value):
+    return (type(value) is list and len(value)<=256
+        and all(type(row) is dict and set(row)=={"key","value"}
+            and type(row["key"]) is str and re.fullmatch(r"[A-Za-z0-9_.+:-]{1,128}",row["key"])
+            and type(row["value"]) is str and len(row["value"])<=1024
+            and not any(ord(ch)<32 or 127<=ord(ch)<=159 or ch in ("\u2028","\u2029") for ch in row["value"])
+            for row in value)
+        and len({row["key"] for row in value})==len(value))
+
+def exact_toolchain_symlink_pair(g,value,ident,makers):
+    require(len(makers)==2 and makers[0] is not makers[1],"wrong repeated toolchain symlink row count")
+    a,b=makers
+    require(type(a) is dict and type(b) is dict and
+        json.dumps(a,sort_keys=True,separators=(",",":"),ensure_ascii=True)==
+        json.dumps(b,sort_keys=True,separators=(",",":"),ensure_ascii=True),
+        "different toolchain symlink action rows")
+    require(not set(a)-PREREQUISITE_ACTION_FIELDS,"unknown toolchain symlink action field")
+    require(a.get("mnemonic")=="Symlink","wrong toolchain symlink mnemonic")
+    require(type(a.get("actionKey")) is str and re.fullmatch(r"[a-f0-9]{64}",a["actionKey"]),
+        "wrong toolchain symlink action key")
+    require(g.owner(a)==RUST_SYSROOT_OWNER,"wrong exact toolchain symlink owner")
+    owner=exact_graph_row(value,"targets",exact_numeric_id(a.get("targetId")),"wrong exact toolchain symlink target")
+    require(owner.get("label") in (RUST_SYSROOT_OWNER,RUST_SYSROOT_OWNER[1:])
+        and set(owner)<={"id","label","ruleClassId"},"wrong exact toolchain symlink target")
+    rule=exact_graph_row(value,"ruleClasses",exact_numeric_id(owner.get("ruleClassId")),
+        "wrong exact toolchain symlink rule class")
+    require(set(rule)=={"id","name"} and rule.get("name")=="rust_toolchain",
+        "wrong exact toolchain symlink rule class")
+    path=g.paths[ident]
+    match=RUST_SYSROOT_OUTPUT.fullmatch(path)
+    require(match is not None and (match[2].endswith(".rmeta") or ".so" in match[2])
+        and g.ids.get(path)==[ident] and not g.kinds[ident],
+        "wrong exact toolchain symlink output path or kind")
+    exact_toolchain_artifact_path(g,value,ident,path)
+    # Bazel 9.3.1 KnownConfigurations binds this ID to getMnemonic();
+    # OutputDirectories builds its bin root with the very same mnemonic.
+    config=exact_graph_row(value,"configuration",exact_numeric_id(a.get("configurationId")),
+        "wrong exact toolchain symlink configuration")
+    require(set(config)<={"id","mnemonic","checksum","platformName","isTool","fragments","fragmentOptions"}
+        and config.get("fragments",[])==[] and config.get("fragmentOptions",[])==[]
+        and config.get("mnemonic")==match[1]
+        and type(config.get("checksum")) is str and re.fullmatch(r"[a-f0-9]{64}",config["checksum"])
+        and type(config.get("platformName")) is str and re.fullmatch(r"[A-Za-z0-9._+-]{1,128}",config["platformName"])
+        and type(config.get("isTool",False)) is bool,"wrong exact toolchain symlink configuration")
+    platform=a.get("executionPlatform","")
+    require(type(platform) is str and (platform=="" or
+        (len(platform)<=512 and RUST_SYSROOT_PLATFORM.fullmatch(platform)
+         and ".." not in platform.replace(":","/").split("/"))),
+        "wrong toolchain symlink execution platform")
+    # Starlark target_file uses the nonexecuting SymlinkAction; it is not
+    # a CommandAction, does not discover inputs, and has no path-target
+    # symlink, template, parameter file or file contents. Execution
+    # requirements, when present from the actual owner, must be valid,
+    # ordered exactly alike in both complete rows.
+    require(all(a.get(key,[])==[] for key in ("arguments","paramFiles","environmentVariables",
+        "aspectDescriptorIds","substitutions"))
+        and all(a.get(key,"")=="" for key in ("unresolvedSymlinkTarget","templateContent","fileContents"))
+        and a.get("discoversInputs",False) is False and a.get("isExecutable",False) is False
+        and not g.args(a),"unexpected toolchain symlink executable payload")
+    require(safe_toolchain_properties(a.get("executionInfo",[])),"wrong toolchain symlink execution properties")
+    require(exact_id_list(a.get("outputIds"))==[ident] and exact_numeric_id(a.get("primaryOutputId"))==ident,
+        "wrong exact toolchain symlink output family")
+    expected_source="external/"+RUST_SYSROOT_REPO+"/"+RUST_SYSROOT_LIB+match[2]
+    source_ids=g.ids.get(expected_source,[])
+    require(len(source_ids)==1 and source_ids[0]!=ident and not g.kinds[source_ids[0]]
+        and not g.makers.get(source_ids[0]),"wrong exact toolchain symlink source identity or kind")
+    exact_toolchain_artifact_path(g,value,source_ids[0],expected_source)
+    # SymlinkAction.java constructor: one stable-order input and one
+    # output. KnownNestedSets emits that singleton original file leaf.
+    depids=exact_id_list(a.get("inputDepSetIds"))
+    require(len(depids)==1 and depids[0] in g.deps,"wrong exact toolchain symlink input set")
+    dep=g.deps[depids[0]]
+    require(exact_numeric_id(dep.get("id"))==depids[0]
+        and {"id","directArtifactIds"}<=set(dep)<={"id","directArtifactIds","transitiveDepSetIds"}
+        and exact_id_list(dep.get("directArtifactIds",[]))==source_ids
+        and exact_id_list(dep.get("transitiveDepSetIds",[]))==[]
+        and g.inputs(a)==set(source_ids),"wrong exact toolchain symlink input set")
+    category=prerequisite_suffix(path)
+    require(category in RUST_SYSROOT_PAIR_LIMITS,"wrong exact toolchain symlink file class")
+    return a,category
+
 class Checker(base.Checker):
     def __init__(self,value,mode):
-        self.graph,self.mode=Graph(value),mode
+        self.graph,self.mode,self.graph_value=Graph(value),mode,value
         g=self.graph
         roots=[p for p in g.paths.values() if p.endswith("/"+TARGETS[mode][0]+".verdict")
                and base.BUILD_PATH.fullmatch(p.rsplit("/",1)[0])]
@@ -633,6 +789,7 @@ class Checker(base.Checker):
             self.role_record(ga,gi); self.role_record(makers[0],matches[0])
         require({g.paths[i] for i in present if "_shims_crate" in g.paths[i] and g.paths[i].endswith(".rlib")}==set(actual_shims.values()),"unexpected foreign shim archive")
         ancestors,stack=set(),list(present)
+        symlink_pairs={key:0 for key in RUST_SYSROOT_PAIR_LIMITS}
         while stack:
             ident=stack.pop()
             if ident in ancestors:
@@ -640,16 +797,22 @@ class Checker(base.Checker):
             ancestors.add(ident)
             makers=g.makers.get(ident,[])
             if len(makers)>1:
-                # The prior unconditional refusal is unchanged. Record only
-                # finite safe equivalence-class counts of ALL competing
-                # prerequisite makers reachable in this selected image.
                 try:
-                    shape=prerequisite_conflicts(g,present,target)
+                    equivalent,category=exact_toolchain_symlink_pair(g,self.graph_value,ident,makers)
+                    require(symlink_pairs[category]<RUST_SYSROOT_PAIR_LIMITS[category],
+                        "excess observed toolchain symlink pair inventory")
                 except (AssertionError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,RecursionError):
-                    shape={"target_role":PREREQUISITE_TARGET_ROLES[target],"unavailable":True}
-                related=related_prerequisite_shape(g,self.directory,self.mode,target)
-                raise ImagePrerequisiteRefusal("competing selected image prerequisite",shape,related)
-            if makers:
+                    # Nothing outside the exact identical pinned sysroot
+                    # class is admitted. Preserve the V10 safe diagnostic.
+                    try:
+                        shape=prerequisite_conflicts(g,present,target)
+                    except (AssertionError,ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,RecursionError):
+                        shape={"target_role":PREREQUISITE_TARGET_ROLES[target],"unavailable":True}
+                    related=related_prerequisite_shape(g,self.directory,self.mode,target)
+                    raise ImagePrerequisiteRefusal("competing selected image prerequisite",shape,related) from None
+                symlink_pairs[category]+=1
+                stack.extend(g.inputs(equivalent))
+            elif makers:
                 stack.extend(g.inputs(makers[0]))
         archives=[]
         prefix=self.directory+"/external/fang_openssl_backend+/dist/lib/"
@@ -664,7 +827,7 @@ class Checker(base.Checker):
         require({g.paths[i] for i in ancestors if "libfang_openssl35_" in g.paths[i] and g.paths[i].endswith(".a")}==set(archives),"unexpected selected private-provider archive")
         self.role_record(writer,rid); self.role_record(a,iid)
         self.images[target]={"image":path,"root":root,"imports":imports,"shims":actual_shims,"provider_archives":archives,
-            "rust_argument_shape":argument_shape}
+            "rust_argument_shape":argument_shape,"rust_toolchain_symlink_pairs":symlink_pairs}
         return path
 
     def verdict_for(self,target):
@@ -726,6 +889,261 @@ def negative_body(value,name):
     return {"graph":report,"body":c.graph.record(a,artifact),"words":c.graph.args(a),
             "inputs":[c.compiler,root,*rtis,*rtcs],"outputs":[output,c.out(role,".rtg")]}
 
+
+def toolchain_pair_controls(value,mode,baseline):
+    # Select a real prerequisite from the actual checked image, not a
+    # stand-in proof graph. If a reader has already removed duplicate
+    # rows in a consumer dump, plant only a second identical row of an
+    # actual eligible singleton, and first verify that this changes no
+    # selected role. The native V10 evidence contained the real pairs.
+    target=TARGETS[mode][0]
+    g=Graph(value)
+    image_id=g.id(baseline["images"][target]["image"])
+    visited=set();pending=list(g.inputs(g.makers[image_id][0]));pairs=[];singles=[]
+    while pending:
+        ident=pending.pop()
+        if ident in visited:
+            continue
+        visited.add(ident)
+        makers=g.makers.get(ident,[])
+        if len(makers)>1:
+            a,category=exact_toolchain_symlink_pair(g,value,ident,makers)
+            pairs.append(ident);pending.extend(g.inputs(a))
+        elif makers:
+            a=makers[0]
+            if RUST_SYSROOT_OUTPUT.fullmatch(g.paths[ident]):
+                try:
+                    exact_toolchain_symlink_pair(g,value,ident,[a,copy.deepcopy(a)])
+                except (AssertionError,ValueError,TypeError,KeyError,IndexError):
+                    pass
+                else:
+                    singles.append(ident)
+            pending.extend(g.inputs(a))
+    def normalized(report):
+        result=copy.deepcopy(report)
+        for row in result["images"].values():
+            row.pop("rust_toolchain_symlink_pairs")
+        return result
+    chooser=lambda i:(prerequisite_suffix(g.paths[i])!="rust-metadata",g.paths[i])
+    if pairs:
+        ident=min(pairs,key=chooser);working=value
+    else:
+        require(bool(singles),"missing real pinned sysroot symlink control anchor")
+        ident=min(singles,key=chooser);working=copy.deepcopy(value)
+        graph=Graph(working);working["actions"].append(copy.deepcopy(graph.makers[ident][0]))
+        require(normalized(checked(working,mode))==normalized(baseline),
+            "identical actual toolchain symlink control changed selected graph")
+    # Removing a duplicate observation leaves the exact single producer;
+    # every selected role and proof record still has the same identity.
+    deduplicated=copy.deepcopy(working);g_once=Graph(deduplicated)
+    drop=g_once.makers[ident][1]
+    require(sum(item is drop for item in deduplicated["actions"])==1,"wrong exact pair removal anchor")
+    deduplicated["actions"]=[item for item in deduplicated["actions"] if item is not drop]
+    require(normalized(checked(deduplicated,mode))==normalized(baseline),
+        "single-record equivalent toolchain symlink changed selected graph")
+    g=Graph(working)
+    a,category=exact_toolchain_symlink_pair(g,working,ident,g.makers[ident])
+    source_id=next(iter(g.inputs(a)))
+    other_sources=sorted(i for i,p in g.paths.items() if i!=source_id
+        and p.startswith("external/"+RUST_SYSROOT_REPO+"/"+RUST_SYSROOT_LIB)
+        and len(g.ids[p])==1 and not g.kinds[i] and not g.makers.get(i))
+    require(bool(other_sources),"missing real alternative toolchain source control")
+    alternative=other_sources[0]
+    other_target=next(i for i in sorted(g.targets) if i!=exact_numeric_id(a["targetId"]))
+    different_key="f"*64 if a["actionKey"]!="f"*64 else "e"*64
+    result=[]
+    DIFFERENT="different toolchain symlink action rows"
+    PAYLOAD="unexpected toolchain symlink executable payload"
+    INPUT="wrong exact toolchain symlink input set"
+    SOURCE="wrong exact toolchain symlink source identity or kind"
+    OUTPUT="wrong exact toolchain symlink output family"
+    OUTPUT_PATH="wrong exact toolchain symlink output path or kind"
+    COUNT="wrong repeated toolchain symlink row count"
+    def only_one(field,replacement):
+        def mutate(raw,graph,x,y):
+            require(x.get(field)!=replacement,"no-op pair field control")
+            x[field]=copy.deepcopy(replacement)
+        return mutate
+    def both(field,replacement):
+        def mutate(raw,graph,x,y):
+            require(x.get(field)!=replacement,"no-op co-mutated pair field control")
+            x[field]=copy.deepcopy(replacement);y[field]=copy.deepcopy(replacement)
+        return mutate
+    def set_deps(ids,one=False,transitive=()):
+        def mutate(raw,graph,x,y):
+            number=max(graph.deps,default=0)+1
+            row={"id":str(number),"directArtifactIds":[str(i) for i in ids]}
+            if transitive:
+                row["transitiveDepSetIds"]=[str(i) for i in transitive]
+            raw["depSetOfFiles"].append(row)
+            x["inputDepSetIds"]=[str(number)]
+            if not one:
+                y["inputDepSetIds"]=[str(number)]
+        return mutate
+    def row_change(table,selected,field,replacement):
+        def mutate(raw,graph,x,y):
+            row=exact_graph_row(raw,table,selected(x),"missing actual symlink control row")
+            require(type(row.get(field)) is not type(replacement) or row.get(field)!=replacement,
+                "no-op exact row control")
+            row[field]=replacement
+        return mutate
+    def artifact_kind(selected):
+        def mutate(raw,graph,x,y):
+            row=exact_graph_row(raw,"artifacts",selected,"missing actual symlink artifact control")
+            require(not row.get("isTreeArtifact",False),"no-op tree control")
+            row["isTreeArtifact"]=True
+        return mutate
+    def duplicate_identity(selected):
+        def mutate(raw,graph,x,y):
+            row=copy.deepcopy(exact_graph_row(raw,"artifacts",selected,"missing actual symlink duplicate anchor"))
+            row["id"]=str(max(graph.paths)+1);raw["artifacts"].append(row)
+        return mutate
+    def wrong_output_path(raw,graph,x,y):
+        row=exact_graph_row(raw,"artifacts",ident,"missing exact alias output")
+        decoy=exact_graph_row(raw,"artifacts",alternative,"missing exact decoy source")
+        row["pathFragmentId"]=decoy["pathFragmentId"]
+    def generated_source(raw,graph,x,y):
+        raw["actions"].append({"targetId":x["targetId"],"mnemonic":"FileWrite","outputIds":[str(source_id)]})
+    def triple(raw,graph,x,y):
+        raw["actions"].append(copy.deepcopy(x))
+    def refuse(label,edit,reason,integrated=False):
+        raw=copy.deepcopy(working);graph=Graph(raw);x,y=graph.makers[ident]
+        edit(raw,graph,x,y)
+        require(raw!=working or json.dumps(raw,sort_keys=True,separators=(",",":"))!=
+            json.dumps(working,sort_keys=True,separators=(",",":")),
+            "actual toolchain pair control made no change")
+        changed=Graph(raw)
+        try:
+            exact_toolchain_symlink_pair(changed,raw,ident,changed.makers.get(ident,[]))
+        except AssertionError as error:
+            require(str(error)==reason,"wrong exact toolchain pair rejection: "+label)
+        else:
+            raise AssertionError("corrupt actual toolchain pair accepted: "+label)
+        if integrated:
+            try:
+                checked(raw,mode)
+            except AssertionError as error:
+                require(str(error)=="competing selected image prerequisite",
+                    "wrong integrated toolchain pair refusal: "+label)
+            else:
+                raise AssertionError("corrupt toolchain pair integration accepted: "+label)
+        result.append("toolchain-symlink-"+label)
+    # Different complete rows are never merged even if only one
+    # apparently unimportant field differs.
+    differences=(("key","actionKey",different_key),("owner","targetId",str(other_target)),
+        ("configuration","configurationId",str(exact_numeric_id(a["configurationId"])+1)),
+        ("platform","executionPlatform","@@decoy//:platform"),
+        ("argv","arguments",["decoy"]),("params","paramFiles",[{"execPath":"decoy","arguments":[]}]),
+        ("environment","environmentVariables",[{"key":"DECOY","value":"1"}]),
+        ("execution-info","executionInfo",[{"key":"DECOY","value":"1"}]),
+        ("aspect","aspectDescriptorIds",[1]),("discovery","discoversInputs",True),
+        ("primary","primaryOutputId",str(alternative)),("outputs","outputIds",[str(ident),str(alternative)]),
+        ("unknown-field","unknownActionField",True))
+    require(len(differences)==13,"wrong pair mismatch control inventory")
+    for label,field,replacement in differences:
+        refuse("different-"+label,only_one(field,replacement),DIFFERENT,integrated=label=="key")
+    refuse("different-inputs",set_deps([alternative],one=True),DIFFERENT)
+    # Even identical wrong rows must fail their independent source/action
+    # checks, rather than being accepted just because both are the same.
+    identical=(("mnemonic","mnemonic","FileWrite","wrong toolchain symlink mnemonic"),
+        ("key","actionKey","invalid","wrong toolchain symlink action key"),
+        ("owner","targetId",str(other_target),"wrong exact toolchain symlink owner"),
+        ("config","configurationId",0,"malformed numeric toolchain symlink identity"),
+        ("platform","executionPlatform","unsafe platform","wrong toolchain symlink execution platform"),
+        ("argv","arguments",["decoy"],PAYLOAD),
+        ("params","paramFiles",[{"execPath":"decoy","arguments":[]}],PAYLOAD),
+        ("environment","environmentVariables",[{"key":"DECOY","value":"1"}],PAYLOAD),
+        ("properties","executionInfo",[{"key":"X","value":"1"},{"key":"X","value":"2"}],
+            "wrong toolchain symlink execution properties"),
+        ("aspect","aspectDescriptorIds",[1],PAYLOAD),("discovery","discoversInputs",True,PAYLOAD),
+        ("primary","primaryOutputId",str(alternative),OUTPUT),
+        ("outputs","outputIds",[str(ident),str(alternative)],OUTPUT),
+        ("unresolved-target","unresolvedSymlinkTarget","decoy",PAYLOAD),
+        ("file-contents","fileContents","decoy",PAYLOAD),
+        ("unknown-field","unknownActionField",True,"unknown toolchain symlink action field"))
+    require(len(identical)==16,"wrong identical wrong row control inventory")
+    for label,field,replacement,reason in identical:
+        refuse("identical-wrong-"+label,both(field,replacement),reason,integrated=label=="mnemonic")
+    refuse("wrong-rule-class",row_change("ruleClasses",lambda x:exact_numeric_id(
+        exact_graph_row(working,"targets",exact_numeric_id(x["targetId"]),"missing toolchain target")["ruleClassId"]),
+        "name","decoy_rule"),"wrong exact toolchain symlink rule class")
+    refuse("wrong-configuration-record",row_change("configuration",lambda x:exact_numeric_id(x["configurationId"]),
+        "mnemonic","decoy-config"),"wrong exact toolchain symlink configuration")
+    refuse("wrong-output-path",wrong_output_path,OUTPUT_PATH)
+    refuse("output-tree",artifact_kind(ident),OUTPUT_PATH)
+    refuse("duplicate-output-identity",duplicate_identity(ident),OUTPUT_PATH)
+    refuse("source-tree",artifact_kind(source_id),SOURCE)
+    refuse("duplicate-source-identity",duplicate_identity(source_id),SOURCE)
+    refuse("generated-source",generated_source,SOURCE)
+    refuse("wrong-source",set_deps([alternative]),INPUT,integrated=True)
+    refuse("extra-input",set_deps([source_id,alternative]),INPUT)
+    refuse("missing-input",set_deps([]),INPUT)
+    refuse("repeated-input",set_deps([source_id,source_id]),INPUT)
+    refuse("self-input",set_deps([ident]),INPUT)
+    refuse("transitive-input-substitution",set_deps([],transitive=[exact_numeric_id(a["inputDepSetIds"][0])]),INPUT)
+    refuse("third-row",triple,COUNT,integrated=True)
+    refuse("repeated-output",both("outputIds",[str(ident),str(ident)]),COUNT)
+    # Corrupt actual raw protobuf rows while preserving the identities
+    # and paths that the legacy int()-based Graph sees. Refuse them at
+    # the exact newly admitted alias rather than modifying Graph globally.
+    output_row=exact_graph_row(working,"artifacts",ident,"missing exact alias output")
+    source_row=exact_graph_row(working,"artifacts",source_id,"missing exact alias source")
+    output_fragment=exact_numeric_id(output_row["pathFragmentId"])
+    source_fragment=exact_numeric_id(source_row["pathFragmentId"])
+    depid=exact_numeric_id(a["inputDepSetIds"][0])
+    malformed_fields=(
+        ("output-artifact-id","artifacts",ident,"id"),
+        ("source-artifact-id","artifacts",source_id,"id"),
+        ("output-artifact-fragment-id","artifacts",ident,"pathFragmentId"),
+        ("source-artifact-fragment-id","artifacts",source_id,"pathFragmentId"),
+        ("input-depset-id","depSetOfFiles",depid,"id"),
+        ("output-path-fragment-id","pathFragments",output_fragment,"id"),
+        ("source-path-fragment-id","pathFragments",source_fragment,"id"),
+        ("output-path-parent-id","pathFragments",output_fragment,"parentId"),
+        ("source-path-parent-id","pathFragments",source_fragment,"parentId"))
+    NUMERIC="malformed numeric toolchain symlink identity"
+    ARTIFACT="wrong exact toolchain symlink artifact record"
+    FRAGMENT="wrong exact toolchain symlink path fragment"
+    for label,table,selected,field in malformed_fields:
+        raw_row=exact_graph_row(working,table,selected,"missing malformed ID control anchor")
+        original=exact_numeric_id(raw_row[field])
+        for shape,replacement in (("leading-zero","0"+str(original)),("fractional",original+0.5)):
+            refuse(label+"-"+shape,row_change(table,lambda x:selected,field,replacement),
+                NUMERIC,integrated=shape=="leading-zero" and label in (
+                    "output-artifact-id","input-depset-id","output-path-fragment-id"))
+    # bool False is coerced to the same absent-parent sentinel by the
+    # legacy Graph. The known ancestor remains exactly the same path.
+    root=output_fragment
+    path_nodes=set()
+    while True:
+        require(root not in path_nodes,"cyclic exact path control anchor")
+        path_nodes.add(root)
+        row=exact_graph_row(working,"pathFragments",root,"missing exact root path control anchor")
+        parent=row.get("parentId",0)
+        if parent in (0,"0"):
+            break
+        root=exact_numeric_id(parent)
+    refuse("root-parent-boolean",row_change("pathFragments",lambda x:root,"parentId",False),NUMERIC)
+    def collapse_path(selected):
+        def mutate(raw,graph,x,y):
+            leaf=exact_graph_row(raw,"pathFragments",selected,"missing exact leaf path control anchor")
+            parent=exact_graph_row(raw,"pathFragments",exact_numeric_id(leaf["parentId"]),
+                "missing exact parent path control anchor")
+            leaf["label"]=parent["label"]+"/"+leaf["label"]
+            leaf["parentId"]=parent.get("parentId",0)
+        return mutate
+    refuse("collapsed-output-path",collapse_path(output_fragment),FRAGMENT)
+    refuse("collapsed-source-path",collapse_path(source_fragment),FRAGMENT)
+    refuse("unknown-output-artifact-field",row_change("artifacts",lambda x:ident,
+        "unknownArtifactField",True),ARTIFACT)
+    refuse("unknown-source-artifact-field",row_change("artifacts",lambda x:source_id,
+        "unknownArtifactField",True),ARTIFACT)
+    refuse("unknown-path-fragment-field",row_change("pathFragments",lambda x:output_fragment,
+        "unknownPathFragmentField",True),FRAGMENT)
+    refuse("unknown-input-depset-field",row_change("depSetOfFiles",lambda x:depid,
+        "unknownInputDepSetField",True),INPUT)
+    require(len(result)==len(set(result))==71,"wrong exact toolchain symlink control count")
+    return result
 
 def controls(value,mode,baseline):
     d=baseline["directory"]; lib=d+"/"+(ROOT if mode=="native" else "external/"+ROOT+"+/"+ROOT)
@@ -860,11 +1278,19 @@ def controls(value,mode,baseline):
     else:
         check("consumer-store-typing",verdict,inputs(remove=(lib+".typing",)),IN)
         check("consumer-test-theorem-source",lib+".tests.theorem",inputs(remove=(source+"src/tests.rt",)),IN)
+    # Prove the exception cannot reach any selected proof, image or shim.
+    def duplicate_selected(raw,g,a):
+        raw["actions"].append(copy.deepcopy(a))
+    check("selected-image-duplicate",image["image"],duplicate_selected,"wrong exact conditional image producer")
+    check("selected-theorem-duplicate",lib+".theorem",duplicate_selected,"missing or competing producer")
+    check("selected-shim-duplicate",image["shims"]["fang_tls_openssl_shims_crate"],duplicate_selected,
+        "wrong selected foreign shim owner")
+    result.extend(toolchain_pair_controls(value,mode,baseline))
     equivalent=copy.deepcopy(value)
     for field in ("actions","depSetOfFiles","artifacts","pathFragments","targets"):
         equivalent[field].reverse()
     require(checked(equivalent,mode)==baseline,"equivalent graph record order changed admission")
-    require(len(result)==len(set(result))==(84 if mode=="native" else 67),"wrong actual graph control inventory")
+    require(len(result)==len(set(result))==(158 if mode=="native" else 141),"wrong actual graph control inventory")
     return result
 
 def negative_controls(value,name,accepted):

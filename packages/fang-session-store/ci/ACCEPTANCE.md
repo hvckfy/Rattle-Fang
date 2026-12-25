@@ -40,36 +40,72 @@ existing gate. Before any merge or release claim:
    out-of-order forms, with fixed count/order-only failure evidence and
    no raw argument disclosure. Thirteen additional corrupt controls run
    on each actual selected image, yielding 84 native and 67 consumer graph
-   controls while retaining the original 58 and 54, respectively.
+   controls in V9/V10 while retaining the original 58 and 54, respectively.
    The original V9 hosted run reached the subsequent unconditional refusal
    of a competing arbitrary transitive image prerequisite. No build,
-   theorem, native or provider result was reached. The pinned Bazel 9.3.1
-   action model permits shared actions under explicit equivalence rules,
-   but the retained V9 receipt does not identify which actions are involved.
-   Do not assume that a competing maker is a legitimate shared action.
-   This diagnostic-only revision keeps the existing refusal and all
-   selected producer uniqueness checks. On a conflict, it describes every
-   reachable competing maker in a bounded selected-image diagnostic
-   (up to 20,000 artifact visits, 64 grouped count shapes and 64 maker rows
-   per artifact; any exceeded limit is explicit). It separately describes
-   the other configured native image's reachable shape when that image
-   can be associated with an exact owner/mnemonic, without claiming that
-   its full selected-role checks have run. Receipts contain only fixed
-   target/artifact/owner/mnemonic categories and finite equality-class
-   counts for exact rows, action keys, configurations, platform, inputs,
-   ordered outputs, payload arguments/parameters, environment, execution
-   information, repeated outputs, missing primary roles and invalid/tree/self-input
-   shapes. Unknown categories and truncation remain explicit; neither
-   raw values, paths, graph identifiers nor action-key or payload digests
-   are retained. The twelve finite diagnostic-only shape controls and
-   thirty-four independent retention controls include exact duplicated
-   rows, different makers, row-order equivalence, repeated outputs,
-   invalid inputs, self-input, traversal bounds, related image shapes
-   and private-value/category/count corruptions. These new controls do
-   not replace the nineteen prior failure reporter or the 84/67 actual
-   graph controls. No graph equivalence or shared action acceptance is
-   authorized by these diagnostics: the observed exact shape and pinned
-   toolchain semantics must be reviewed independently first.
+   theorem, native or provider result was reached. The diagnostic-only
+   [V10 hosted run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51853366966),
+   exact head `a1463c8b2eeff73169c74ceaa976528357bbeda1`, confirmed the same
+   bounded shape on all four jobs and both configured native images:
+   exactly two completely identical action rows for each of 60 ordinary
+   Rust toolchain Symlink file artifacts, with one path identity, identical
+   canonical action keys, owners, configuration, commands, ordered inputs
+   and outputs, no discovery, tree, duplicate output, self-input or
+   unknown fields. The suffix classes were 54 metadata, four shared
+   libraries and two other. There were no truncated or invalid traversal
+   rows. This is graph evidence before any actual build or proof.
+   
+   The pinned rules_rust 0.74.0 `rustc_lib` and `rust_std` filegroup globs
+   both select the metadata and `*.so*` files from the same x86-64 Linux
+   standard library directory. `_generate_sysroot` creates the same
+   ordinary `target_file` symlink for these overlapping original files.
+   The pinned Bazel 9.3.1 ordinary SymlinkAction has a singleton input and
+   output; its action key alone is not evidence that the input is the
+   same. Admit only the observed repeated representation in the
+   arbitrary transitive selected-image closure: exactly two separate
+   canonical-identical action records, exact pinned nightly toolchain
+   repository/owner/rule class, validated configured bin directory and
+   configuration record, singleton primary output, exact original source
+   file of the same relative library path and basename, no source maker
+   or tree, direct singleton input set, canonical action key, no command,
+   parameter/environment payload, aspect, input discovery or alternate
+   symlink target, valid identical execution platform/properties. The
+   selected source/output artifact and singleton depset raw IDs must be
+   canonical positive uint32 identities (no Boolean, fractional or
+   leading-zero coercion). Each selected artifact has the exact regular-file
+   protobuf fields and exact canonical path-fragment IDs, basename labels
+   and parent chain up to the canonical absent-root sentinel, independently
+   of the original shared Graph's integer lookup. No other graph lookup
+   semantics change. No
+   implicit selection of a conflicting producer is allowed. At most the
+   observed per-image 54 metadata, four shared-library and two other
+   aliases may be traversed; selected compiler, proof, image, shim,
+   native, provider and publication uniqueness checks are unchanged.
+   Receipts retain only the per-image fixed alias counts. The existing
+   twelve finite diagnostic-only shape controls and thirty-four retention
+   controls remain active; any nonmatching pair is still refused with
+   the V10 bounded count-only diagnostic (including the other associated
+   native image, if available), never raw paths, action keys or arguments.
+   
+   Seventy-one exact corruption controls exercise actual configured
+   prerequisite rows (different fields, identical invalid pairs, path,
+   source, output, input/depset, owner/rule/configuration and multiplicity).
+   Twenty-five of these additionally preserve the legacy resolved lookup
+   while corrupting selected raw artifact/depset/path identities, parent
+   IDs, component boundaries or exact protobuf fields; three also exercise
+   the integrated image refusal.
+   If a reader has already removed repeated rows in a consumer dump,
+   the control plants a second identical row of a single actual eligible
+   symlink and verifies that all selected graph records remain unchanged
+   before corrupting it. Removing one of an equivalent pair also preserves
+   every selected record. Seven mismatches additionally exercise the real
+   image traversal rejection. Three actual selected image/theorem/shim
+   duplication controls prove the exception cannot reach those roles.
+   The previous 84 native / 67 consumer graph controls plus these 74
+   negatives yield 158 native / 141 consumer controls. This only tests
+   admission of the observed exact alias representation, not a proof of
+   external Rust toolchain behavior. Fresh V12 hosted checks are required.
+
 2. Review and then run the new dedicated hosted, path-scoped proof/native/consumer workflow with
    the already approved pinned Rattle source and compiler, Bazel 9.3.1,
    existing system and isolated OpenSSL modes. No new FFI symbols, third-party
