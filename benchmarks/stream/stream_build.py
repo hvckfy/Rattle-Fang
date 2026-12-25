@@ -428,8 +428,10 @@ RUNNERS = ("processwrapper-sandbox", "linux-sandbox", "local", "disk cache hit",
 
 
 def canonical(path):
-    """Whether this is a relative path in its only spelling: no `..`, no `.`, no empty part and no slash at an end."""
-    return type(path) is str and bool(PurePosixPath(path).parts) and not path.startswith("/") and ".." not in path.split("/") and path == PurePosixPath(path).as_posix()
+    """Whether this is a relative path in its only spelling: no `..`, no `.`, no empty part and no slash at an end. It has no line break,
+    NUL or other control character either, because the hash of a directory is that of a list with one line for each file. This is wider
+    than PLAIN_PATH, since the proof checker's own files have names like `needs.piece'0.oantt`."""
+    return type(path) is str and path.isprintable() and bool(PurePosixPath(path).parts) and not path.startswith("/") and ".." not in path.split("/") and path == PurePosixPath(path).as_posix()
 
 
 def ran_of(entry, step, trees):

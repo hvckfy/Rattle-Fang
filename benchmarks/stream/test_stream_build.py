@@ -716,6 +716,14 @@ class Evidence(unittest.TestCase):
             self.refuse(reason, lambda made: made.entry(logic_step)["actualOutputs"].append(file(path, "x")))
             self.refuse(reason, lambda made: made.entry(SERVED)["inputs"].append(file(path, "x")))
 
+        # A name with a line break could stand for two lines of the list that a directory's hash is made of.
+        for mark in ("\n", "\r", "\r\n", "\0", "\t", "\x1b", "\x7f", "\x85", "\u2028", "\u2029", "\u202e", "\ud800", f"\n{'0' * 64}  "):
+            for path in (f"{cache}/a{mark}b", f"{cache}/a{mark}", f"{cache}/{mark}b", f"{logic}/a{mark}b", f"{logic}/records{mark}/b"):
+                rows = "actualOutputs", "inputs"
+                for step, row in ((SERVED, rows[0]),) if path.startswith(cache) else ((logic_step, rows[0]), (SERVED, rows[1])):
+                    self.refuse(reason, lambda made: made.entry(step)[row].append(file("x", "x") | dict(path=path)))
+            self.refuse(reason, lambda made: made.entry(SERVED)["listedOutputs"].append(cache + mark))
+
         def respelled(made, log=True):
             """The declared folder of checked logic with another spelling, the same everywhere in the graph and in the log, or in the graph alone."""
             folder, _, name = logic.rpartition("/")
@@ -729,8 +737,8 @@ class Evidence(unittest.TestCase):
                         item["path"] = f"{folder}{more}/{name}" + item["path"].removeprefix(logic)
         self.refuse(reason, respelled)
         self.refuse(reason, lambda made: respelled(made, log=False))
-        # Dots that are a part of a name lead nowhere.
-        for name in ("..more", "more..", "...", ".more", "a..b/.c"):
+        # Dots that are a part of a name lead nowhere, and the proof checker's own names have an apostrophe.
+        for name in ("..more", "more..", "...", ".more", "a..b/.c", "Rattle-fang-crate-needs.piece'0.oantt", "Rattle-std-crate-link-claims-'.piece'0_0_0_0.oantt"):
             self.assertTrue(record("base-1", change=lambda made: made.entry(SERVED)["actualOutputs"].append(file(f"{cache}/{name}", "x"))))
 
     def test_the_log_lists_exactly_the_outputs_of_the_graph(self):
