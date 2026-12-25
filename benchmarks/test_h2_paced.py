@@ -1026,6 +1026,15 @@ class Records(unittest.TestCase):
         self.assertEqual((first["samples"], first["streams"], first["server"], first["servers_given"]), (66, 32 * 128 * (4 + 16), hashlib.sha256(b"server").hexdigest(), 1))
         self.assertEqual(p.accept(meta, rows, text, end, samples), {key: value for key, value in first.items() if key != "samples_sha256"})
 
+        # A hosted runner has a name, and a host may leave out what this driver can do without.
+        hosted = dict(GITHUB_RUN_ID="51813207160", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA="a" * 40, RUNNER_NAME="GitHub Actions 7", RUNNER_ENVIRONMENT="github-hosted", ImageOS="ubuntu24", ImageVersion="20261215.1.0")
+        for new in (dict(run=hosted), dict(machine=dict(meta["machine"], **{"model name": p.UNAVAILABLE}), processor=dict(model=None, logical_cpus=None, cores=None, sockets=None)),
+                    dict(limits=dict.fromkeys(meta["limits"])), dict(kernel=[p.UNAVAILABLE] * 2, python=p.UNAVAILABLE)):
+            with self.subTest(new=list(new)):
+                self.assertEqual(p.accept(dict(meta, **new), rows, text, end, samples)["samples"], 66)
+        # The control group is known here, and only its limits could not be read.
+        p.described(dict(meta, cpu_limits=p.UNAVAILABLE, cgroup=dict(mounted=True, member=True)))
+
         def row(change):
             return lambda meta, rows: change(rows[2])
 
@@ -1118,7 +1127,7 @@ class Records(unittest.TestCase):
                     ("declared", "server path", "/home/somebody", "may not have a path"), ("declared", "/home/somebody", "x", "may not have a path"), ("declared", "server commit", 5, "may not have a path"), ("declared", "server commit", "", "may not have a path"),
                     ("declared", "server commit", "x" * 201, "may not have a path"), (None, "declared", {f"line {number}": "x" for number in range(41)}, "may not have a path"), (None, "declared", ["x"], "may not have a path"),
                     (None, "python", "3.12.3 (main, by somebody)", "in their form"), (None, "python", 3, "in their form"), (None, "interpreter", "/usr/bin/python3", "in their form"), (None, "interpreter", "unavailable", "in their form"),
-                    (None, "kernel", ["6.8.0-155-somebody", "unavailable"], "in their form"), (None, "kernel", ["unavailable", "#1 SMP by somebody"], "in their form"), (None, "kernel", ["unavailable"], "in their form"), (None, "kernel", "un", "in their form"),
+                    (None, "kernel", ["6.8.0-155-somebody", "unavailable"], "in their form"), (None, "kernel", ["unavailable", "#1 SMP by somebody"], "in their form"), (None, "kernel", ["unavailable"], "in their form"), (None, "kernel", [*meta["kernel"], meta["python"]], "in their form"), (None, "kernel", "un", "in their form"),
                     (None, "servers_given", 2, "neither one server nor four"), (None, "servers_given", True, "neither one server nor four"), (None, "servers_given", 1.0, "neither one server nor four"), (None, "servers_given", 0, "neither one server nor four"))),
                 (lambda meta, rows: meta["topology"]["0"].update(thread_siblings_list="0"), "other threads of a core"), (lambda meta, rows: meta["topology"]["0"].update(more="/home"), "not one that Linux reports"),
                 (lambda meta, rows: meta.update(topology={f"0{cpu}": found for cpu, found in meta["topology"].items()}), "not one that Linux reports"),
