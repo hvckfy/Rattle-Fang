@@ -766,11 +766,23 @@ class RateTests(unittest.TestCase):
             self.assertEqual(result.get("heartbeat_error"), change.get("heartbeat_error"))
             self.assertEqual("load" in result, status == "passed")
 
+    def test_a_sample_without_a_rate_has_no_heartbeat(self):
+        for change, status in (({}, "passed"), ({"heartbeat_ns": 100000}, "failed"), ({"heartbeat_expirations": 1}, "failed"),
+                               ({"heartbeat_error": "broken timer"}, "failed")):
+            raw = dict(latency_ns=[1000] * 8, elapsed_ns=8000, errors=[], connections=2, **change)
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temp:
+                client = Path(temp) / "client"
+                client.write_text(f"#!{sys.executable}\nprint({json.dumps(json.dumps(raw))})\n")
+                client.chmod(0o755)
+                result, _ = request_phase(str(client), 1, "plaintext", 2, 4, 4, Path(temp), "warmup", {})
+            self.assertEqual((result["status"], result["errors"], result["unattempted"]), (status, 0, 0))
+
     def test_the_heartbeat_is_required_and_kept(self):
         load = rate_metrics(rate_raw(), 1000, 2)
         self.assertEqual((load["heartbeat_ns"], load["heartbeat_expirations"]), (100000, 2000))
-        for name in ("heartbeat_ns", "heartbeat_expirations"):
-            for value in (None, 0, -1, True, 1.5):
+        rate_metrics(dict(rate_raw(), heartbeat_expirations=1000), 1000, 2)  # Half of the schedule.
+        for name, others in (("heartbeat_ns", (50000, 200000)), ("heartbeat_expirations", (1, 999))):
+            for value in (None, 0, -1, True, 1.5, *others):
                 with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, "heartbeat"):
                     rate_metrics(dict(rate_raw(), **{name: value}), 1000, 2)
 

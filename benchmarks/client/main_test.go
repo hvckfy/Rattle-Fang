@@ -237,14 +237,19 @@ func TestHeartbeatReportsBrokenReads(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			timer := &fakeTimer{steps: make(chan func([]byte) (int, error)), closed: make(chan struct{})}
 			go func() { timer.steps <- step }()
-			if beat, err := newHeartbeat(timer); beat != nil || err == nil {
+			if beat, err := newHeartbeat(timer, timeout); beat != nil || err == nil {
 				t.Fatalf("a timer without a valid expiration starts: %v", err)
+			}
+			select {
+			case <-timer.closed:
+			default:
+				t.Fatal("the rejected timer stays open")
 			}
 
 			// The same read after a valid expiration fails the measurement that is running.
 			timer = &fakeTimer{steps: make(chan func([]byte) (int, error)), closed: make(chan struct{})}
 			go func() { timer.steps <- expire(8, 3) }()
-			beat, err := newHeartbeat(timer)
+			beat, err := newHeartbeat(timer, timeout)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -283,6 +288,20 @@ func TestHeartbeatFailureIsNotARequestError(t *testing.T) {
 	}
 }
 
+func TestHeartbeatThatNeverStartsIsClosed(t *testing.T) {
+	timer, err := periodicTimer(time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// It returns only after the reader has ended.
+	if beat, err := newHeartbeat(timer, time.Millisecond); beat != nil || err == nil {
+		t.Fatalf("a timer without an expiration starts: %v", err)
+	}
+	if err := timer.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("the rejected timer stays open: %v", err)
+	}
+}
+
 func TestHeartbeatMustCoverTheSchedule(t *testing.T) {
 	timer := &fakeTimer{steps: make(chan func([]byte) (int, error)), closed: make(chan struct{})}
 	go func() { timer.steps <- expire(8, 1) }() // The timer never expires again.
@@ -304,7 +323,7 @@ func TestHeartbeatRunsUntilItIsStopped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beat, err := newHeartbeat(timer)
+	beat, err := newHeartbeat(timer, timeout)
 	if err != nil {
 		t.Fatal(err)
 	}

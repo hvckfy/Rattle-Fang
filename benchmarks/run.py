@@ -478,15 +478,20 @@ def rated_connections(clients, per_client, batch):
     return total
 
 
+HEARTBEAT_NS = 100_000  # The interval in the client.
+HEARTBEAT_FIELDS = ("heartbeat_ns", "heartbeat_expirations", "heartbeat_error")
+
+
 def rate_metrics(raw, offered, client_cpus):
     """Split the latency since the due time, and tell whether the request generator limits the sample."""
     count = len(raw["latency_ns"])
     parts = [raw["blocked_ns"], raw["late_ns"], raw["dial_ns"]]
     if any(len(part) != count for part in parts):
         raise ValueError("incomplete request timings")
-    beat = {name: raw.get(name) for name in ("heartbeat_ns", "heartbeat_expirations")}
-    if any(type(value) is not int or value <= 0 for value in beat.values()):
-        raise ValueError(f"the heartbeat of the request generator did not run: {beat}")
+    beat = {name: raw.get(name) for name in HEARTBEAT_FIELDS[:2]}
+    if (any(type(value) is not int or value <= 0 for value in beat.values()) or beat["heartbeat_ns"] != HEARTBEAT_NS
+            or 2 * HEARTBEAT_NS * beat["heartbeat_expirations"] < raw["elapsed_ns"]):
+        raise ValueError(f"the heartbeat of the request generator did not cover the schedule: {beat}")
     exchange = [latency - sum(others) for latency, *others in zip(raw["latency_ns"], *parts)]
     named = dict(zip(("blocked", "late", "connect", "exchange"), (*parts, exchange)))
 
@@ -548,7 +553,7 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         and len(times) == expected and raw["connections"] == expected_connections
         and raw["elapsed_ns"] > 0
         and "heartbeat_error" not in raw
-        and (rated or "heartbeat_ns" not in raw)  # Readiness, warm-up and unpaced samples have none.
+        and (rated or not any(name in raw for name in HEARTBEAT_FIELDS))  # Readiness, warm-up and unpaced samples have none.
     )
     mixed_times = None
     if workload == "mixed":
