@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import types
 import unittest
 import unittest.mock
@@ -17,7 +18,7 @@ import h2_paced as p
 
 def seen(steal=0, throttled=0):
     """What a host with two control groups shows of the time it took. It has no throttling for the root."""
-    return dict(steal={"0": 5 + steal, "1": 7, "2": 0, "3": 0}, throttled=[dict(nr_periods=9, nr_throttled=2 + throttled, throttled_usec=50), p.UNAVAILABLE])
+    return dict(steal={"0": 5 + steal, "1": 7, "2": 0, "3": 0}, throttled=[dict(nr_periods=9 + 2 * throttled, nr_throttled=2 + throttled, throttled_usec=50), p.UNAVAILABLE])
 
 
 HOST = [seen(), seen(3, 1)]
@@ -112,10 +113,11 @@ class Schedule(unittest.TestCase):
             streams = [[lane, first, 2 * i + 1, (first + i) * case.period + case.offset(lane), (first + i) * case.period + case.offset(lane) + late, (first + i) * case.period + case.offset(lane) + late + slow]
                        for lane in range(case.lanes) for first in range(0, case.waves, case.length) for i in range(case.length)]
             end = max(stream[5] for stream in streams)
-            data = dict(host=self.host(number), interval=dict(wall_ns=max(case.window, end) + 5_000_000, server_ns=10 ** 8, client_ns=10 ** 8), origin_ns=0, finish_ns=end, streams=streams,
+            data = dict(host=self.host(number), interval=dict(wall_ns=max(case.window, end) + 5_000_000, server_ns=10 ** 8, client_ns=10 ** 8, ticks=10), origin_ns=0, finish_ns=end, streams=streams,
                         occupied=[case.lanes] * (case.waves // case.length), idle_before=0, idle_after=0, queue=dict(limit=4096, waiting=0), queue_after=dict(limit=4096, waiting=0),
-                        connections=[[lane, first, -2, -1, end] for lane in range(case.lanes) for first in range(0, case.waves, case.length)])
-            rows.append(dict(streams=streams, errors=[], repetition=rep, placement=placement, arm=arm, case=p.asdict(case), data=data, plan=case))
+                        connections=[[lane, first, *((-7_000_000, -5_000_000) if case.persistent else (-2, -1)), end] for lane in range(case.lanes) for first in range(0, case.waves, case.length)])
+            data.update(p.by_end(data))
+            rows.append(dict(streams=data["streams"], errors=[], repetition=rep, placement=placement, arm=arm, case=p.asdict(case), data=data, plan=case))
         return rows
 
     def test_a_staggered_sample_and_the_summary(self):
@@ -474,7 +476,7 @@ class Measuring(unittest.TestCase):
                           (put(0, 2, 0), streams), (put(1, 2, 2), streams), (put(last, 2, 510), streams), (put(0, 2, 3), streams), (put(0, 2, 513), streams), (put(0, 2, -1), streams),
                           (lambda data: data["streams"].__setitem__(0, data["streams"][1]), streams), (lambda data: data["streams"].pop(), "completed 1023 of 1024"),
                           (put(0, 3, 1), "schedule"), (moved(last, 4, -1), "schedule"), (moved(last, 5, -10 ** 9), "schedule"),
-                          (swapped(3, 4), "in another order"), (swapped(3, 4, slice(3, 6)), "schedule"),
+                          (swapped(3, 4, slice(3, 6)), "schedule"),
                           (early(5), "before the answer"), (lambda data: moved(5, 4, 3_000_000)(data) or moved(5, 5, 3_000_000)(data), "closer than the pace"),
                           (lambda data: data["connections"].pop(), "missing stream connection"), (life(0, 1, 4), "missing stream connection"), (life(1, 0, 0), "missing stream connection"),
                           (life(0, 3, 1), "before the answer"), (life(0, 2, 0), "opened before"), (lambda data: life(0, 4, data["streams"][255][5] - 1)(data), "after the end of its connection"))),
@@ -537,8 +539,8 @@ class Host(unittest.TestCase):
         (self.root / "a" / "cpu.max").write_text("150000 100000\n")
         (self.root / "a" / "cpuset.cpus.effective").write_text("0-2\n")
         (self.root / "a" / "b" / "cpu.max").write_text("\n")
-        nothing = {"cpu.max": "unavailable", "cpuset.cpus.effective": "unavailable"}
-        self.assertEqual(p.cpu_limits(self.groups("0::/a/b\n")), [nothing, {"cpu.max": "150000 100000", "cpuset.cpus.effective": "0-2"}, nothing])
+        nothing = dict.fromkeys(p.LIMITS, "unavailable")
+        self.assertEqual(p.cpu_limits(self.groups("0::/a/b\n")), [nothing, nothing | {"cpu.max": "150000 100000", "cpuset.cpus.effective": "0-2"}, nothing])
         self.assertEqual(p.cpu_limits([]), "unavailable")
 
     def test_the_time_that_the_host_took(self):
@@ -573,14 +575,23 @@ class Host(unittest.TestCase):
                 p.lost(*pair)
 
     def test_the_limits_that_hold(self):
-        def group(quota, cpus=p.UNAVAILABLE):
-            return {"cpu.max": quota, "cpuset.cpus.effective": cpus}
+        none = p.UNAVAILABLE
+
+        def group(quota, cpus=none, controllers="cpuset cpu io", kind="domain"):
+            return {"cpu.max": quota, "cpuset.cpus.effective": cpus, "cgroup.type": kind, "cgroup.controllers": controllers}
+
+        def root(cpus=none):
+            return group(none, cpus, kind=none)
         for limits, quota, cpus in (
-                ([group("max 100000", "0-1"), group("150000 100000", "0-3"), group("400000 100000"), group(p.UNAVAILABLE, "0-7")], 1.5, "0-1"), ([group("max 100000"), group(p.UNAVAILABLE, "0-3")], "max", "0-3"),
-                ([group("100000 100000"), group("50000 100000")], 0.5, "unavailable"),
-                # Only the root of a host has no such file. Without one in between the smallest is not known.
-                ([group("100000 100000"), group(p.UNAVAILABLE), group(p.UNAVAILABLE)], "unavailable", "unavailable"), (p.UNAVAILABLE, "unavailable", "unavailable")):
-            self.assertEqual(p.tightest(limits), dict(quota_cpus=quota, cpus=cpus))
+                ([group("max 100000", "0-1"), group("150000 100000", "0-3"), group("400000 100000"), root("0-7")], 1.5, "0-1"), ([group("max 100000"), root("0-3")], "max", "0-3"), ([root("0-3")], "max", "0-3"),
+                ([group("100000 100000"), group("50000 100000"), root()], 0.5, none),
+                # Without its file a group has no quota only if it can have none.
+                ([group("100000 100000"), group(none, controllers="io pids"), root()], 1.0, none), ([group("100000 100000"), group(none), root()], none, none), ([group("100000 100000"), group(none, controllers=none), root()], none, none),
+                # What is above the last group that can be seen is not known, whatever that one says.
+                *(([group("100000 100000", "0"), top], none, "0") for top in (group("max 100000"), group("50000 100000"), group(none), group(none, controllers="io"), group(none, controllers=none, kind=none))),
+                ([group("max 100000", "0-3")], none, "0-3"), ([group(none, controllers=none, kind=none)], none, none), (none, none, none)):
+            with self.subTest(limits):
+                self.assertEqual(p.tightest(limits), dict(quota_cpus=quota, cpus=cpus))
         self.assertEqual(p.cpus_of("0-3,8,10-11"), {0, 1, 2, 3, 8, 10, 11})
 
     def test_a_process_and_what_it_runs(self):
@@ -592,6 +603,26 @@ class Host(unittest.TestCase):
         self.assertEqual((first, first["pid"], first["image"], first["group"]), (again, child.pid, p.sha256(p.sys.executable), p.group_of()))
         self.assertNotEqual((first["pid"], first["started"]), (second["pid"], second["started"]))
         self.assertRegex(first["group"], "^([0-9a-f]{64}|unavailable)$")
+
+    def test_it_is_the_other_process_that_is_described(self):
+        """A program that is not the one of these tests, in a control group that is not theirs."""
+        program = Path(p.shutil.which("cat")).resolve()
+        with p.subprocess.Popen([program], stdin=p.subprocess.PIPE) as child:
+            groups = {f"/proc/{child.pid}/cgroup": "0::/theirs", "/proc/self/cgroup": "0::/ours"}
+            with unittest.mock.patch.object(p, "known", groups.get):
+                found, ours, limit = p.process(child.pid), p.group_of(), time.monotonic() + 10
+                while found["image"] == p.sha256(p.sys.executable) and time.monotonic() < limit:
+                    found = p.process(child.pid)
+                self.assertEqual((found["pid"], found["image"], found["group"]), (child.pid, p.sha256(program), p.group_of(child.pid)))
+            child.communicate(b"")
+        self.assertNotEqual(found["group"], ours)
+        # A hash of the path alone could be found again by trying every user.
+        self.assertNotIn(found["group"], [hashlib.sha256(text).hexdigest() for text in (b"0::/theirs", b"0::/theirs\n")])
+
+    def test_the_name_of_somebodys_machine_is_not_kept(self):
+        for where, name in (("github-hosted", "GitHub Actions 7"), ("self-hosted", "unavailable"), (None, "unavailable")):
+            with unittest.mock.patch.dict(os.environ, dict(RUNNER_NAME="GitHub Actions 7", **dict(RUNNER_ENVIRONMENT=where) if where else {}), clear=True):
+                self.assertEqual((p.runner()["RUNNER_NAME"], p.runner()["RUNNER_ENVIRONMENT"]), (name, where or "unavailable"))
 
     def test_the_kind_of_processor(self):
         text = "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 1\nmodel name\t: AMD EPYC 7763\n\nprocessor\t: 1\nstepping\t: 9\n"
@@ -626,6 +657,8 @@ class Records(unittest.TestCase):
         self.groups = [self.root / "own", self.root]
         self.groups[0].mkdir()
         (self.root / "own" / "cpu.max").write_text("400000 100000\n")
+        (self.root / "own" / "cgroup.type").write_text("domain\n")
+        (self.root / "cgroup.controllers").write_text("cpuset cpu\n")
         (self.root / "cpuset.cpus.effective").write_text("0-3\n")
 
     host = staticmethod(Schedule.host)
@@ -650,10 +683,10 @@ class Records(unittest.TestCase):
             if self.change == number:
                 (directory / "out-copies" / arms[-1]).write_bytes(b"other")
             # The clock of the host goes on too.
-            began = number * 10 ** 12
+            began = (number + 1) * 10 ** 12
             row["data"].update(origin_ns=began, finish_ns=began + row["data"]["finish_ns"])
-            before = dict(wall_ns=began - 5_000_000, server_ns=2, client_ns=3)
-            process = dict(pid=100 + number, started=7, image=self.image or p.sha256(path), group=p.group_of())
+            before = dict(wall_ns=began - 5_000_000, server_ns=2, client_ns=3 + number * 10 ** 9, ticks=1)
+            process = dict(pid=100 + number, started=7 + number, image=self.image or p.sha256(path), group=p.group_of())
             server_cpus, client_cpus = map(sorted, p.placements(PLACES)[placement])
             return dict(row["data"], case=row["case"], placement=placement, errors=[], alive=True, exit=0, process=[process] * 2, server_cpus=server_cpus, client_cpus=client_cpus, affinity_before=[server_cpus] * 2,
                         affinity_after=[server_cpus] * 2, before=before, after={name: value + before[name] for name, value in row["data"]["interval"].items()}, metrics=p.summarize(row["plan"], row["data"]))
@@ -675,13 +708,14 @@ class Records(unittest.TestCase):
             self.assertEqual(meta["binaries"], {arm: hashlib.sha256(b"server").hexdigest() for arm in p.COPIES})
             self.assertEqual((meta["declared"], meta["topology"], len(meta["plan"])), ({"server commit": "abc"}, {str(cpu): found for cpu, found in PLACES.items()}, 66))
             self.assertEqual((meta["servers_given"], set(meta["run"]), set(meta["machine"])), (1, {"GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "RUNNER_NAME", "RUNNER_ENVIRONMENT", "ImageOS", "ImageVersion"}, set(p.machine(""))))
-            self.assertEqual(meta["cpu_limits"], [{"cpu.max": "400000 100000", "cpuset.cpus.effective": "unavailable"}, {"cpu.max": "unavailable", "cpuset.cpus.effective": "0-3"}])
+            self.assertEqual(meta["cpu_limits"], [{"cpu.max": "400000 100000", "cpuset.cpus.effective": "unavailable", "cgroup.type": "domain", "cgroup.controllers": "unavailable"},
+                                                  {"cpu.max": "unavailable", "cpuset.cpus.effective": "0-3", "cgroup.type": "unavailable", "cgroup.controllers": "cpuset cpu"}])
             self.assertEqual(meta["kernel"][0], os.uname().release)
             self.assertEqual(len((out / "samples.jsonl").read_text().splitlines()), 66)
             self.assertEqual((out / "summary.md").read_text().count("| no |"), 64)
 
     def test_a_host_that_shows_nothing(self):
-        """The whole command, from the files of the kernel to the replay. What is not there stays `unavailable` in every step."""
+        """The whole command with small samples, whose host has none of the files. That stays `unavailable` up to the replay."""
         self.groups, absent = [], self.root / "absent"
         self.host = lambda number: [p.taken({0, 1, 2, 3}, self.groups, absent)] * 2
         with tempfile.TemporaryDirectory() as name, unittest.mock.patch.object(p, "group_of", lambda pid="self": p.UNAVAILABLE):
@@ -802,6 +836,38 @@ class Records(unittest.TestCase):
         def update(**new):
             return row(lambda found: found.update(new))
 
+        def shorter(place):
+            """The clocks stop before the last connection is closed, or right behind it and before the end of the window."""
+            def change(found):
+                last = found["origin_ns"] + max(row[4] for row in found["connections"])
+                found.update(finish_ns=last - 1 if place == "finish" else last)
+                wall = last if place == "window" else found["after"]["wall_ns"]
+                if place == "window":
+                    self.assertLess(last - found["origin_ns"], p.Case(**found["case"]).window)
+                found["after"]["wall_ns"], found["interval"]["wall_ns"] = wall, wall - found["before"]["wall_ns"]
+            return row(change)
+
+        def longer(finish_ns=0, after=0):
+            """The clocks go on for so many seconds, which makes the processes look less busy."""
+            def change(found):
+                found["finish_ns"] += finish_ns * p.SECOND
+                found["after"]["wall_ns"] = max(found["after"]["wall_ns"], found["finish_ns"]) + after * p.SECOND
+                found["interval"]["wall_ns"] = found["after"]["wall_ns"] - found["before"]["wall_ns"]
+            return row(change)
+
+        def used(**new):
+            def change(found):
+                for name, value in new.items():
+                    found["interval"][name], found["after"][name] = value, found["before"][name] + value
+            return row(change)
+
+        def hidden_then_back(meta, rows):
+            rows[3] = copy.deepcopy(rows[3])
+            for part in rows[2]["host"]:
+                part["steal"]["0"] = p.UNAVAILABLE
+            for part in rows[3]["host"]:
+                part["steal"]["0"] = 1
+
         for change, reason in (
                 (lambda meta, rows: meta["client"].update({"h2_paced.py": "0" * 64}), "client that measured"),
                 (lambda meta, rows: meta["plan"].pop(), "another plan"),
@@ -820,9 +886,9 @@ class Records(unittest.TestCase):
                 (update(host=[rows[2]["host"][0]] * 2), "other metrics"),
                 (update(host=[seen(), seen(3, 1)]), "went back"), (row(lambda found: found["host"][1]["throttled"].pop()), "what the host took"), (update(host=[dict(seen(), throttled=p.UNAVAILABLE)] * 2), "what the host took"),
                 (row(lambda found: [part["throttled"].pop() for part in found["host"]]), "what the host took"),
-                (row(lambda found: found["process"].pop()), "another program or process"), *((row(lambda found, new=new: found["process"][1].update(new)), "another program or process") for new in (dict(pid=9), dict(started=9), dict(image="0" * 64), dict(group="x"))),
+                (row(lambda found: found["process"].pop()), "another program or process"), *((row(lambda found, new=new: found["process"][1].update(new)), "another program or process") for new in (dict(pid=9), dict(started=99), dict(image="0" * 64), dict(group="x"))),
                 *((row(lambda found, new=new: [part.update(new) for part in found["process"]]), "another program or process") for new in (dict(image="0" * 64), dict(group="x"), dict(group=p.UNAVAILABLE))),
-                (update(process=rows[1]["process"]), "of one process"), (lambda meta, rows: meta.update(group="x"), "another control group"),
+                (update(process=rows[1]["process"]), "of one process"), (lambda meta, rows: meta.update(group="0" * 64), "another control group"),
                 (row(lambda found: [found[part].update(wall_ns=found[part]["wall_ns"] - 10 ** 12) for part in ("before", "after")] and found.update(origin_ns=found["origin_ns"] - 10 ** 12, finish_ns=found["finish_ns"] - 10 ** 12)), "began before"),
                 (lambda meta, rows: meta.update(affinity=[0, 1, 2]), "topology"), (lambda meta, rows: meta["topology"].pop("3"), "topology"), (lambda meta, rows: meta["cpu_limits"][1].update({"cpuset.cpus.effective": "0-2"}), "control group does not"),
                 (lambda meta, rows: meta["cpu_limits"].pop(0), "what the host took"),
@@ -830,12 +896,21 @@ class Records(unittest.TestCase):
                 *((update(**new), "another listener queue") for new in (dict(queue=dict(limit=1, waiting=0)), dict(queue=dict(limit=None), queue_after=dict(limit=None)))),
                 *((update(**new), "connections open") for new in (dict(idle_before=1), dict(idle_after=1), dict(occupied=[3]), dict(occupied=[]))),
                 *((row(lambda found, new=new: found["connections"].__setitem__(1, new)), reason) for new, reason in (
-                    ([0, 0, -2, -1, 2], "missing stream connection"), ([1, 9, -2, -1, 2], "missing stream connection"), ([1, 0, -1, -2, rows[2]["connections"][1][4]], "opened before"),
-                    ([1, 0, -2, -1, -3], "after the end"), ([1, 0, -2, 1, rows[2]["connections"][1][4]], "not open when the clocks started"))),
+                    ([0, 0, -2, -1, 2], "missing stream connection"), ([1, 9, -2, -1, 2], "missing stream connection"), ([1, 0, -5_000_000, -7_000_000, rows[2]["connections"][1][4]], "opened before"),
+                    ([1, 0, -7_000_000, -5_000_000, -3], "after the end"), ([1, 0, -7_000_000, -4_999_999, rows[2]["connections"][1][4]], "opened at another time"), ([1, 0, -10 ** 12, -5_000_000, rows[2]["connections"][1][4]], "opened at another time"))),
                 (row(lambda found: found["connections"].pop()), "missing stream connection"), (row(lambda found: found["streams"][0].__setitem__(2, 0)), "other streams"),
                 *((update(**new), "ended before") for new in (dict(finish_ns=rows[2]["origin_ns"]), dict(origin_ns=rows[2]["origin_ns"] + 1), dict(origin_ns=rows[2]["origin_ns"] - 1))),
                 (row(lambda found: [found[name].update(wall_ns=found[name]["wall_ns"] - 1) for name in ("before", "after")]), "ended before"),
-                (row(lambda found: (found["after"].update(wall_ns=found["origin_ns"] + 5), found["interval"].update(wall_ns=5_000_005))), "ended before"),
+                *((shorter(place), "ended before") for place in ("finish", "window")), (longer(finish_ns=6), "measured for longer"), (longer(after=2), "measured for longer"),
+                *((used(**new), "no process can have") for new in (dict(server_ns=-1), dict(client_ns=-1), dict(ticks=-1), dict(server_ns=10 ** 12), dict(client_ns=10 ** 12), dict(ticks=10 ** 6))),
+                (row(lambda found: [found[part].update(client_ns=found[part]["client_ns"] - 2 * 10 ** 9 + 10 ** 6) for part in ("before", "after")]), "began before"),
+                *((row(lambda found, new=new: [part.update(new) for part in found["process"]]), "started before the one before it") for new in (dict(started=7), dict(pid=0), dict(pid=-4), dict(pid="9"))),
+                (row(lambda found: found["streams"].__setitem__(slice(3, 5), found["streams"][4:2:-1])), "in another order"), (row(lambda found: found["connections"].reverse()), "in another order"),
+                *((update(queue=queue, queue_after=queue), "queue that cannot be") for queue in (dict(limit=0, waiting=0), dict(limit=5, waiting=6), dict(limit=5, waiting=-1), dict(limit="5", waiting=0))),
+                *((lambda meta, rows, new=new: meta.update(new), "does not name its boot") for new in (dict(boot="somebody"), dict(boot=7), dict(group="/user/somebody"), dict(boot=None))),
+                (row(lambda found: found["host"][1]["steal"].update({"0": 10 ** 8})), "lost more time"), (row(lambda found: [part["throttled"][0].update(nr_periods=20) for part in found["host"]]), "lost more time"),
+                # A counter is compared with its last known value, also over a sample that does not have it, and at the end of the one before.
+                (update(host=[seen(5, 2), seen(12, 3)]), "went back"), (update(host=[seen(9, 2), seen(8, 3)]), "went back"), (hidden_then_back, "went back"), (update(host=[seen(-60, 2), seen(12, 3)]), "went back"),
                 (row(lambda found: found["metrics"].update(completed_ops_s=1)), "other metrics"),
                 (row(lambda found: found["streams"][7].__setitem__(5, found["streams"][7][5] + 10 ** 6)), "other metrics"),
                 (row(lambda found: [stream.__setitem__(0, 4) for stream in found["streams"] if stream[0] == 0]), "other streams"),
@@ -844,6 +919,12 @@ class Records(unittest.TestCase):
             changed = copy.deepcopy(meta), [copy.deepcopy(row) if number == 2 else row for number, row in enumerate(rows)]
             change(*changed)
             # The end speaks of the servers as changed, so that the change is refused for its own reason.
+            # The metrics and the order are those of the changed record, so that nothing but its values can give it away.
+            if reason not in ("other metrics", "in another order"):
+                for own in changed[1][2:4]:
+                    with contextlib.suppress(p.h.Failure, KeyError, TypeError, ValueError):
+                        own.update(p.by_end(own))
+                        own["metrics"] = json.loads(json.dumps(p.summarize(p.Case(**own["case"]), own)))
             with self.subTest(reason), self.assertRaisesRegex(p.h.Failure, reason):
                 p.accept(*changed, text, dict(end, binaries=changed[0]["binaries"], **{name: changed[0][name] for name in ("boot", "group", "cpu_limits", "affinity")}), samples)
         for wrong in (dict(end, samples_sha256="0" * 64), dict(end, binaries=dict(end["binaries"], **{"copy-2": "0" * 64})), dict(end, boot="another"), dict(end, group="x"), dict(end, cpu_limits=[]), dict(end, affinity=[0]), {}):
