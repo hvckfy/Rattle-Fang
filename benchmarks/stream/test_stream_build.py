@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stream_build as build
@@ -186,6 +187,12 @@ def swap(flag, first, second):
     return edit
 
 
+# The fixture's folders hold two small sources each.
+REAL_IMAGE = build.LOGIC_IMAGE
+build.LOGIC_IMAGE = build.logic_image([dict(name=name, folder=folder, **build.tree_of({path: build.image(file(path, "logic")) for path in ("A.antt", "B/C.antt")}))
+                                       for name, folder in LOGIC])
+
+
 class Evidence(unittest.TestCase):
     def refuse(self, reason, change, **more):
         with self.subTest(reason=reason), self.assertRaisesRegex((ValueError, KeyError), reason):
@@ -230,7 +237,7 @@ class Evidence(unittest.TestCase):
                     (field("targetLabel", key[0] + "x"), "does not know"), (field("mnemonic", "RattleMir"), "does not know"),
                     (lambda made: made.entry(key)["commandArgs"].append("x"), "not the graph's"), (lambda made: made.action(key)["arguments"].append("x"), "not the graph's"),
                     (lambda made: made.edit(key, add("--trial")), "must not have|not published by a copy"),
-                    (field("environmentVariables", [dict(name="RATTLE_FALLBACK", value="1")]), "another environment"), (field("actualOutputs", []), "fang|stream_server"),
+                    (field("environmentVariables", [dict(name="RATTLE_FALLBACK", value="1")]), "another environment"), (field("actualOutputs", []), f"KeyError|{BIN}/"),
                     (lambda made: made.entry(key)["inputs"].append(made.entry(key)["inputs"][0]), "read a file twice"),
                     # The log and the graph must name the same files.
                     (lambda made: made.entry(key)["inputs"].pop(0), "exactly the files of the graph|read another checked_logic"),
@@ -284,6 +291,9 @@ class Evidence(unittest.TestCase):
         for key, edit, reason in (
                 *((VERDICT, add(*more), "must not have") for more in (("--fallback",), ("--axiom", "x"), ("--axiom=x",), ("--no-fallback=x",), ("--only", "x"), ("-O0",), ("-O3=x",),
                                                                       ("--unproved-module", "x"), ("--trial",), ("--tests",))),
+                # The short form of a record is no path of the build.
+                *((SERVED, value(flag, found), "starts with bin/") for flag, found in (("--checked-logic", TREES[0]), ("--output", "bin/stream/stream_server.theorem"),
+                                                                                      ("--untracked", "x=bin/stream/stream_server.rt"))),
                 (SERVED, add("--tests"), "must not have"), (TESTS, drop("--tests", 0), "--tests 0 times"), (TYPING, drop("--contracts"), "--contracts 0 times"),
                 (VERDICT, add("-O3"), "-O3 2 times"), (VERDICT, add("--no-fallback"), "--no-fallback 2 times"), (VERDICT, add("--output", "x"), "--output 2 times"),
                 (VERDICT, drop("-O3", 0), "-O3 0 times"), (VERDICT, drop("--no-fallback", 0), "--no-fallback 0 times"), (VERDICT, drop("--bodies"), "--bodies 0 times"),
@@ -328,6 +338,19 @@ class Evidence(unittest.TestCase):
             def planted(made):
                 made.act("@@evil//:evil", "Genrule", [first[1] + "/A.antt"])
             self.refuse("may read or make|read other sources", planted)
+
+        # Every step alike has a source less, one more or another one: only the pinned hash shows it.
+        def everywhere(change):
+            def edit(made):
+                for key in (key for key in ACTIONS if build.logic_of(key)):
+                    change(made, key)
+            return edit
+        path = LOGIC[0][1] + "/B/C.antt"
+        for change in (lambda made, key: made.detach(key, path), lambda made, key: made.attach(key, LOGIC[0][1] + "/D.antt"),
+                       lambda made, key: next(item for item in made.entry(key)["inputs"] if item["path"] == path).update(digest=digest("evil"))):
+            self.refuse("other sources of the logic than the pinned compiler", everywhere(change))
+        with unittest.mock.patch.object(build, "LOGIC_IMAGE", REAL_IMAGE):
+            self.refuse("other sources of the logic than the pinned compiler", lambda made: None)
         self.refuse("logic of the pinned compiler", lambda made: made.edit((SERVER, "RattleBodies"), add("--logic", "=".join(first))))
 
     def test_a_commit_may_add_specifications_and_proofs_where_the_rules_find_them(self):
@@ -337,6 +360,15 @@ class Evidence(unittest.TestCase):
                 found = record("base-1", commit=COMMIT | {name: "more"})
                 self.assertEqual(found["files"][SOURCES + name] | dict(id=0), dict(id=0, maker=None, files=1, bytes=4, sha256=digest("more")["hash"]))
         record("base-1", commit={"src/lib.rt": "", "specs/Lib.antt": "", "proofs/Lib.antt": ""})
+        # A commit without specifications, without proofs or without both gives the steps no flag for them.
+        for names in (("specs/Lib.antt",), ("proofs/Lib.antt",), ()):
+            commit = {name: "" for name in ("src/lib.rt", *names)}
+            found = record("base-1", commit=commit)
+            self.assertEqual({path.removeprefix(SOURCES) for path, value in found["files"].items() if value["maker"] is None and path != FIXTURE}, set(commit))
+            for key, roles in build.ROLES.items():
+                for flag, role in roles.items():
+                    if not build.antt_of(map(SOURCES.__add__, commit), role):
+                        self.refuse(f"{flag} 1 times and not 0 times", lambda made: made.edit(key, add(flag, "x")), commit=commit)
         self.assertEqual(build.antt_of(map(SOURCES.__add__, COMMIT), "specs"), {
             SOURCES + "specs/Lib.antt": "Lib.antt", SOURCES + "specs/Http2/Frames.antt": "Http2/Frames.antt", SOURCES + "lemmas/Bytes.antt": "Lemmas/Bytes.antt",
             SOURCES + "proofs/Impls.antt": "../proofs/Impls.antt", SOURCES + "proofs/Impls/A.antt": "../proofs/Impls/A.antt"})
@@ -506,11 +538,11 @@ class Records(unittest.TestCase):
                 (lambda records, kept: records["head-1"].update(run=dict(id="122", attempt="1")), "another run"), (lambda records, kept: records["base-1"].update(run=None), "another run"),
                 (lambda records, kept: records["head-1"].update(rattle_commit="5" * 40), "another commit"),
                 (lambda records, kept: records["base-2"].update(tree="5" * 40), "other sources"),
-                *((other("base-2", SOURCES + name), "other sources") for name in COMMIT), (other("base-2", FIXTURE), "another library, logic or server's source"),
+                *((other("base-2", SOURCES + name), "other sources") for name in COMMIT), (other("base-2", FIXTURE), "another library, checked logic or server's source"),
                 (lambda records, kept: records["base-2"]["actions"][3]["arguments"].__setitem__(3, "5"), "other commands"),
-                (other("head-2", COMPILER), "one compiler"), (other("head-1", LIBRARIES + "bazel/linux_logic.hashes"), "another library, logic"),
-                (other("head-1", TREES[1]), "another library, logic"), (lambda records, kept: records["head-1"]["files"][TREES[0]].update(files=3), "another library, logic"),
-                (other("base-2", LIBRARIES + "library/std/std.theorem"), "another library, logic"), (lambda records, kept: records["head-2"]["logic"][7].update(sha256="5" * 64), "another library, logic"),
+                (other("head-2", COMPILER), "one compiler"), (other("head-1", LIBRARIES + "bazel/linux_logic.hashes"), "another library, checked logic"),
+                (other("head-1", TREES[1]), "another library, checked logic"), (lambda records, kept: records["head-1"]["files"][TREES[0]].update(files=3), "another library, checked logic"),
+                (other("base-2", LIBRARIES + "library/std/std.theorem"), "another library, checked logic"), (lambda records, kept: records["head-2"]["logic"][7].update(sha256="5" * 64), "other sources of the logic"),
                 (lambda records, kept: kept["binaries"].update({"head-2": dict(bytes=6, sha256="5" * 64)}), "not the server that its build made")):
             with self.subTest(reason=reason):
                 self.refuse(change, reason)
@@ -537,7 +569,7 @@ class Records(unittest.TestCase):
                 (top(server=dict(bytes=6, sha256="5" * 64)), "not the one that its verdict proved"), (files(verdict, sha256="5" * 64), "not the one that its verdict proved"),
                 (files("bin/stream/stream_server", bytes=7), "not the one that its verdict proved"),
                 (base(lambda record: record["actions"].pop()), "every action"), (base(lambda record: record["actions"].append(record["actions"][0])), "every action"),
-                (actions(3, runner="disk cache hit"), "does not show"), (actions(3, runner=None), "does not show"), (actions(3, extra=1), "malformed action"),
+                (actions(3, runner="disk cache hit"), "does not show"), *((actions(3, runner=runner), "does not show") for runner in (None, "", True, 1, ["sandbox"])), (actions(3, extra=1), "malformed action"),
                 (actions(3, outputs=[]), "does not name what"), (base(lambda record: record["actions"][3].update(outputs=record["actions"][4]["outputs"])), "does not name what"),
                 (actions(3, arguments=None), "not a list of words"), (actions(3, arguments=[COMPILER, "theorem", None]), "not a list of words"), (actions(3, arguments=[]), "not that of the compiler"),
                 (actions(3, logic=42), "another part of the logic"), (actions(3, logic=41.0), "another part of the logic"), (actions(9, logic=41), "another part of the logic"), (actions(0, logic=41), "another part of the logic"),

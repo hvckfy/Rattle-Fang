@@ -278,7 +278,8 @@ def window(row):
 
 def check_capacity(row, machine):
     """No processes can use more processor time than the CPUs have, neither alone nor together. The server's window holds the
-    client's requests, so both must fit into it, and everything that both ever used must fit into a sample's whole time.
+    client's requests, so both must fit into it. The server up to its second reading, and the client in its warm-up and its
+    requests, must fit into a sample's whole time.
 
     A difference of two readings can be too large by less than two ticks, because each reading drops a part of a tick of the
     user and of the system time, and by a tick for each CPU, because the kernel books a running thread's time only at its ticks."""

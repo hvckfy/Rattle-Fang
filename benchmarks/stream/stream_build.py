@@ -47,6 +47,8 @@ LOGIC = tuple((name, "external/rattle+" + folder) for name, folder in (
     ("text", "/antt/lib/native-text/src"), ("RattleChecker", "/logic/checker/src"), ("RattleLinuxDescriptors", "/logic/linux/descriptors/src"),
     ("RattleReordering", "/logic/reordering/src"), ("RattleLinuxHost", "/logic/linux/host/src"),
 ))
+# How many sources these folders have, and the SHA-256 over all of them: `logic_image`. Another compiler needs new values here.
+LOGIC_IMAGE = (1759, "0bbe1f9e537930b499621864a0ba557136df2e691b5976a519ded5bbe664d86e")
 LIBRARY = ("core", "os", "access", "global", "alloc", "heap", "std")
 ALONE = ("-O3", "--no-fallback", "--tests")
 THREADS = r"[1-9]\d*"
@@ -227,11 +229,11 @@ def check_command(key, arguments, files):
     found, wanted = values_of(arguments[2:]), command_of(key, files)
     need(set(found) <= {*wanted, "--threads"}, f"{what} has a flag that this build must not have: {sorted(set(found) - {*wanted, '--threads'})}")
     for flag, values in (wanted | {"--threads": [None]}).items():
-        need(values and len(found.get(flag, ())) == len(values), f"{what} has {flag} {len(found.get(flag, ()))} times and not {len(values)} times")
+        need(len(found.get(flag, ())) == len(values), f"{what} has {flag} {len(found.get(flag, ()))} times and not {len(values)} times")
     need(re.fullmatch(THREADS, found["--threads"][0] or ""), f"{what} has a strange number of threads")
     for flag, values in wanted.items():
         # Only the order of specifications and proofs is that of the rules' search.
-        need((sorted(found[flag], key=str) if flag in ROLES.get(key, ()) else found[flag]) == values, f"{what} has other values of {flag}")
+        need((sorted(found[flag], key=str) if flag in ROLES.get(key, ()) and values else found.get(flag, [])) == values, f"{what} has other values of {flag}")
 
 
 def by_id(items, what):
@@ -293,6 +295,12 @@ def tree_of(images):
     return dict(files=len(images), bytes=sum(value["bytes"] for value in images.values()), sha256=hashlib.sha256(lines.encode()).hexdigest())
 
 
+def logic_image(rows):
+    """How many sources the folders of the logic have together, and the hash over their names, folders and contents."""
+    lines = "".join(f"{row['name']}={row['folder']} {row['files']} {row['bytes']} {row['sha256']}\n" for row in rows)
+    return sum(row["files"] for row in rows), hashlib.sha256(lines.encode()).hexdigest()
+
+
 def checkout_of(fang):
     """The SHA-256 of every source, specification and proof of the checked-out commit, as the pinned rules find them, and of the server's source."""
     found = {SOURCES + path.relative_to(fang).as_posix(): path for folder, pattern in (("src", "*"), ("specs", "*.antt"), ("lemmas", "*.antt"), ("proofs", "*.antt"))
@@ -322,6 +330,8 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
     files, logic, rows = {}, {}, []
 
     def short(word):
+        # What already looks like a path of a record would be taken for one of the build's.
+        need(not re.search(r"(?:^|=)bin/", word), f"the build names a path that starts with bin/: {word[:200]}")
         return "bin/" + word.removeprefix(out + "/") if word.startswith(out + "/") else word
 
     def keep(path, value, what):
@@ -409,11 +419,12 @@ def check_record(record, arm):
     need([(row["owner"], row["mnemonic"]) for row in rows] == list(ACTIONS), f"{arm} does not hold every action of Fang and of the server once")
     need(all(is_image({name: value for name, value in row.items() if name not in ("name", "folder")}, "files") and type(row["files"]) is int and row["files"] > 0 for row in logic)
          and [(row["name"], row["folder"]) for row in logic] == list(LOGIC), f"{arm} does not hold the logic of the pinned compiler")
+    need(logic_image(logic) == LOGIC_IMAGE, f"{arm} has other sources of the logic than the pinned compiler: {logic_image(logic)}")
     paths = {value["id"]: path for path, value in files.items()}
     for row in rows:
         key, outputs = (row["owner"], row["mnemonic"]), [folder_of(row["owner"]) + name for name in ACTIONS[row["owner"], row["mnemonic"]] if not name.endswith(".cache")]
         need(set(row) == {"owner", "mnemonic", "runner", "arguments", "logic", "inputs", "outputs"}, f"{arm} has a malformed action")
-        need(row["runner"] and not re.search("cache|remote", str(row["runner"])), f"{arm} does not show that {key[1]} of {key[0]} ran")
+        need(type(row["runner"]) is str and row["runner"] and not re.search("cache|remote", row["runner"]), f"{arm} does not show that {key[1]} of {key[0]} ran")
         check_command(key, row["arguments"], files)
         need(type(row["logic"]) is int and row["logic"] == logic_of(key), f"{arm} has {key[1]} of {key[0]} with another part of the logic")
         need([paths.get(number) for number in row["outputs"]] == outputs, f"{arm} does not name what {key[1]} of {key[0]} made")
@@ -439,7 +450,7 @@ def check_records(records, metadata):
         need(record["server"] == metadata["binaries"][arm], f"{arm} is not the server that its build made")
         need(record["files"][COMPILER]["sha256"] == records["base-1"]["files"][COMPILER]["sha256"], "the builds did not have one compiler")
         first, second = (images(found, lambda path, _: path.startswith(RATTLE) or path == FIXTURE) for found in (record, records["base-1"]))
-        need(first == second and record["logic"] == records["base-1"]["logic"], f"{arm} was built with another library, logic or server's source than base-1")
+        need(first == second, f"{arm} was built with another library, checked logic or server's source than base-1")
         twin = records[f"{build}-1"]
         first, second = (images(found, lambda _, value: value["maker"] is None) for found in (record, twin))
         need(record["tree"] == twin["tree"] and first == second, f"the two builds of the {build} commit had other sources")
