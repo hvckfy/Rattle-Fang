@@ -317,7 +317,8 @@ type heartbeat struct {
 	timer       io.ReadCloser
 	expirations atomic.Uint64
 	active      chan struct{} // Closed after the first expiration.
-	ended       chan error    // Receives the reason why the reader ended, or nil after a stop.
+	stopping    atomic.Bool
+	ended       chan error // Receives the reason why the reader ended, or nil after a stop.
 }
 
 // newHeartbeat returns after the first expiration, so a schedule never starts without a working timer.
@@ -340,8 +341,8 @@ func (beat *heartbeat) read() error {
 	for {
 		var data [8]byte
 		n, err := beat.timer.Read(data[:])
-		if errors.Is(err, os.ErrClosed) {
-			return nil // Only stop closes an active timer.
+		if errors.Is(err, os.ErrClosed) && beat.stopping.Load() {
+			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("heartbeat timer: %w", err)
@@ -358,6 +359,7 @@ func (beat *heartbeat) read() error {
 
 // stop ends the reader, waits for it, and reports whether it failed earlier.
 func (beat *heartbeat) stop() error {
+	beat.stopping.Store(true)
 	closed := beat.timer.Close()
 	return errors.Join(<-beat.ended, closed)
 }
@@ -448,9 +450,16 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	out := result{ElapsedNS: time.Since(begin).Nanoseconds(), LatencyNS: []int64{}, Errors: []string{}}
 	if plan != nil {
 		out.CPUNS = processCPU() - cpu
+	}
+	if beat != nil {
 		out.HeartbeatNS = heartbeatInterval.Nanoseconds()
 		out.HeartbeatExpirations = beat.expirations.Load() - expired
-		if err := beat.stop(); err != nil {
+		err := beat.stop()
+		if err == nil && 2*int64(out.HeartbeatExpirations)*out.HeartbeatNS < out.ElapsedNS {
+			// The timer counts missed expirations too, so it covers the whole schedule if it runs.
+			err = fmt.Errorf("heartbeat timer: only %d expirations in %d ns", out.HeartbeatExpirations, out.ElapsedNS)
+		}
+		if err != nil {
 			out.HeartbeatError = err.Error()
 		}
 	}

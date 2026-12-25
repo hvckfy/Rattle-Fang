@@ -42,9 +42,6 @@ func TestMeasureConnectionPolicies(t *testing.T) {
 			server.Start()
 			defer server.Close()
 			plain := measure(server.Listener.Addr().String(), want, 2, 5, tc.batch, false, 0, 0)
-			if plain.HeartbeatNS != 0 || plain.HeartbeatExpirations != 0 {
-				t.Fatalf("a measurement without a rate has a heartbeat: %+v", plain)
-			}
 			if len(plain.LatencyNS) != 10 || len(plain.Workers) != 0 || len(plain.Errors) != 0 ||
 				plain.Connections != tc.connections || int(accepted.Load()) != tc.connections {
 				t.Fatalf("unexpected untraced result: %+v, accepted=%d", plain, accepted.Load())
@@ -53,6 +50,11 @@ func TestMeasureConnectionPolicies(t *testing.T) {
 			if len(got.LatencyNS) != 10 || len(got.Errors) != 0 ||
 				got.Connections != tc.connections || int(accepted.Load()) != 2*tc.connections {
 				t.Fatalf("unexpected result: %+v, accepted=%d", got, accepted.Load())
+			}
+			for _, unpaced := range []result{plain, got} {
+				if unpaced.HeartbeatNS != 0 || unpaced.HeartbeatExpirations != 0 || unpaced.HeartbeatError != "" {
+					t.Fatalf("a measurement without a rate has a heartbeat: %+v", unpaced)
+				}
 			}
 			if len(got.Workers) != 2 {
 				t.Fatal("missing worker timelines")
@@ -230,6 +232,7 @@ func TestHeartbeatReportsBrokenReads(t *testing.T) {
 		"ended":  func([]byte) (int, error) { return 0, io.EOF },
 		"short":  expire(4, 1),
 		"zero":   expire(8, 0),
+		"closed": func([]byte) (int, error) { return 0, os.ErrClosed }, // Without a stop.
 	} {
 		t.Run(name, func(t *testing.T) {
 			timer := &fakeTimer{steps: make(chan func([]byte) (int, error)), closed: make(chan struct{})}
@@ -246,6 +249,7 @@ func TestHeartbeatReportsBrokenReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			timer.steps <- step
+			beat.ended <- <-beat.ended // The reader ends before the stop.
 			if err := beat.stop(); err == nil {
 				t.Fatal("stop hides the failed read")
 			}
@@ -276,6 +280,22 @@ func TestHeartbeatFailureIsNotARequestError(t *testing.T) {
 	}
 	if got.HeartbeatError == "" || !got.failed() {
 		t.Fatalf("the failed heartbeat is hidden: %+v", got)
+	}
+}
+
+func TestHeartbeatMustCoverTheSchedule(t *testing.T) {
+	timer := &fakeTimer{steps: make(chan func([]byte) (int, error)), closed: make(chan struct{})}
+	go func() { timer.steps <- expire(8, 1) }() // The timer never expires again.
+	open := openTimer
+	openTimer = func() (io.ReadCloser, error) { return timer, nil }
+	defer func() { openTimer = open }()
+	server := plaintextServer(func() {})
+	defer server.Close()
+	want, _ := lookup("plaintext")
+	got := measure(server.Listener.Addr().String(), want, 1, 4, 4, false, 0, 100)
+	if len(got.LatencyNS) != 4 || len(got.Errors) != 0 || got.HeartbeatExpirations != 0 ||
+		got.HeartbeatError == "" || !got.failed() {
+		t.Fatalf("the stalled heartbeat is hidden: %+v", got)
 	}
 }
 
