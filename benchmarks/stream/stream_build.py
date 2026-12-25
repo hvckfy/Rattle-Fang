@@ -74,6 +74,40 @@ MAKERS |= {f"{RATTLE}library/{name}/{name}.{ending}": f"@@rattle+//library/{name
 MAKERS |= {COMPILER: "@@rattle+//:bootstrapped Genrule", RATTLE + "bazel/logic.hashes": "@@rattle+//bazel:logic Action",
            RATTLE + "bazel/linux_logic.hashes": "@@rattle+//bazel:linux_logic Action", **{path: f"@@rattle+//bazel:{Path(path).name} RattleLogic" for path in TREES}}
 
+# What stands behind these: the compiler is a copy of the one that its own build made, four steps hash the logic, each the one before
+# with so many more of the folders behind it, and two check it. Both scripts among their inputs are pinned by their contents.
+HASHES = (("compiler_logic", 16), ("stated_logic", 21), ("logic", 4), ("linux_logic", 1))
+SETUP, HASHER, BUILT = "external/bazel_tools/tools/genrule/genrule-setup.sh", "external/rattle+/bazel/hash_library.sh", "external/rattle+/build/rattle"
+SCRIPTS = {SETUP: "2138ccc4608e0a41291680587baced12bb80379b6924c3c4c2d9ef272f99139f", HASHER: "83f38f16f496d135fde6b4e1bdedbbac22f57911d9fbf4d5a7f679937a2c77d5"}
+PATH = [dict(name="PATH", value="/bin:/usr/bin:/usr/local/bin")]
+
+
+def producers(sources):
+    """The seven actions that make the compiler, the hashes of the logic and the checked logic, in their order, with the logic's
+    sources by name. In their commands `{bin}` stands for Bazel's folder of outputs, and None for the number of threads."""
+    rules = RATTLE + "bazel/"
+
+    def full(path):
+        return "{bin}/" + path.removeprefix("bin/")
+    found = [dict(owner="@@rattle+//:bootstrapped", mnemonic="Genrule", arguments=["/bin/bash", "-c", f"source {SETUP}; cp {BUILT} {full(COMPILER)}"],
+                  environment=PATH, reads=[SETUP, BUILT], logic=[0, 0], output=COMPILER)]
+    first, before = 0, None
+    for name, count in HASHES:
+        output = f"{rules}{name}.hashes"
+        lines = ["set -e", f"exec > {full(output)}", *([f"cat {full(before)}"] if before else [])]
+        lines += [f"bash {HASHER} {library} '{folder}' {' '.join(sources[library])}" for library, folder in LOGIC[first:first + count]]
+        found.append(dict(owner=f"@@rattle+//bazel:{name}", mnemonic="Action", arguments=["/bin/bash", "-c", "\n".join(lines)], environment=[],
+                          reads=[HASHER, *([before] if before else [])], logic=[first, first + count], output=output))
+        first, before = first + count, output
+    for output, hashes, count in zip(TREES, ("logic", "linux_logic"), (len(LOGIC) - 1, len(LOGIC))):
+        # The second starts from a copy of what the first one checked.
+        copied = "" if output == TREES[0] else f"cp -RL {full(TREES[0])}/. {full(output)}\nchmod -R u+w {full(output)}\n"
+        found.append(dict(owner=f"@@rattle+//bazel:{name_of(output)}", mnemonic="RattleLogic", environment=ENVIRONMENT, arguments=[
+            "/bin/bash", "-c", f'set -e\n{copied}exec {full(COMPILER)} "$@"', "", "logic", "--crate-name", name_of(output), "--output", full(output), "--threads", None,
+            "--logic-hashes", full(f"{rules}{hashes}.hashes"), *(word for library, folder in LOGIC[:count] for word in ("--logic", f"{library}={folder}"))],
+            reads=[COMPILER, f"{rules}{hashes}.hashes", *([TREES[0]] if copied else [])], logic=[0, count], output=output))
+    return found
+
 
 def inventory():
     """Every action that the pinned rules give Fang, the server and the tests of both, with its outputs. Those that are not in
@@ -271,7 +305,8 @@ def read_graph(graph):
         for number in action["outputIds"]:
             need(paths[number] not in makers, f"two actions of the graph make {name_of(paths[number])}")
             makers[paths[number]] = f"{owner} {mnemonic}"
-        steps.append(dict(owner=owner, mnemonic=mnemonic, arguments=arguments, inputs={paths[number] for number in read}, outputs={paths[number] for number in action["outputIds"]}))
+        steps.append(dict(owner=owner, mnemonic=mnemonic, arguments=arguments, inputs={paths[number] for number in read}, outputs={paths[number] for number in action["outputIds"]},
+                          environment=[dict(name=item["key"], value=item["value"]) for item in action.get("environmentVariables", ())]))
     need(not any(str(part["label"]).endswith(".verdict.axioms") for part in parts.values()), "the verdict declares a list of axioms")
     return artifacts, makers, steps
 
@@ -311,19 +346,23 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
     """Check one build and return its record. `log` is the text of the execution log, `graph` the action graph of the whole
     server with command lines, `fang` the checkout of the commit, `server` the installed file and `run` the id and attempt
     of the run that built it."""
-    entries, cached = {}, 0
+    entries, behind, cached = {}, {}, 0
     artifacts, makers, steps = read_graph(graph)
+    made_before = {(step["owner"], step["mnemonic"]) for step in producers({name: [] for name, _ in LOGIC})}
     for entry in spawns(log):
         owner = entry.get("targetLabel", "")
         if not owner.startswith(("//", "@@fang")):
             cached += bool(entry.get("cacheHit"))
+            if (owner, entry.get("mnemonic")) in made_before:
+                need((owner, entry["mnemonic"]) not in behind, f"the build ran {entry['mnemonic']} of {owner} twice")
+                behind[owner, entry["mnemonic"]] = entry
             continue
         key = owner, entry.get("mnemonic")
         need(key in ACTIONS, f"the build ran {key[1]} of {owner}, which this harness does not know")
         need(key not in entries, f"the build ran {key[1]} of {owner} twice")
         entries[key] = entry
     need(set(entries) == set(ACTIONS), f"the log does not hold every action of Fang and of the server: {sorted(set(ACTIONS) - set(entries))}")
-    steps = chosen(steps)
+    others, steps = steps, chosen(steps)
     out = next(iter(steps[SERVER, "RattlePublish"]["outputs"])).removesuffix("/stream/stream_server")
     need(re.fullmatch(r"bazel-out/[\w-]+/bin", out), "the server is not in Bazel's folder of outputs")
     files, logic, rows = {}, {}, []
@@ -337,6 +376,20 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
         """Keep a file with its artifact and maker. Whoever reads it again must find the same one."""
         found = dict(id=artifacts[path]["id"], maker=makers.get(path), **dict(files=1) | value)
         need(files.setdefault(short(path), found) == found, f"{what} read another {name_of(path)} than another action read or made")
+    def read_by(entry, step, what):
+        """What an action read, by the paths of the graph, each with the files that the log has there."""
+        # The log names the files of a directory and the graph names the directory. Otherwise both name the same files.
+        read = {file["path"]: image(file) for file in entry["inputs"]}
+        need(len(read) == len(entry["inputs"]), f"{what} read a file twice")
+        named = {path: {path: read.pop(path)} if path in read else {} for path in step["inputs"] if not artifacts[path].get("isTreeArtifact")}
+        for path in step["inputs"] - set(named):
+            named[path] = {file: read.pop(file) for file in [file for file in read if file.startswith(path + "/")]}
+        need(not read and all(named.values()), f"{what} did not read exactly the files of the graph: {sorted(map(short, [*read, *(path for path, found in named.items() if not found)]))[:3]}")
+        return named
+
+    def image_of(path, found):
+        """The image of a file, or of a directory with the files that the log has in it."""
+        return tree_of({file.removeprefix(path + "/"): value for file, value in found.items()}) if artifacts[path].get("isTreeArtifact") else dict(files=1) | found[path]
     for key in ACTIONS:
         entry, step, (owner, mnemonic) = entries[key], steps[key], key
         what = f"{mnemonic} of {owner}"
@@ -351,13 +404,7 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
         for path in sorted(step["outputs"]):
             if not path.endswith(".cache"):
                 keep(path, image(made[path]), what)
-        # The log names the files of a directory and the graph names the directory. Otherwise both name the same files.
-        read = {file["path"]: image(file) for file in entry["inputs"]}
-        need(len(read) == len(entry["inputs"]), f"{what} read a file twice")
-        named = {path: {path: read.pop(path)} if path in read else {} for path in step["inputs"] if not artifacts[path].get("isTreeArtifact")}
-        for path in step["inputs"] - set(named):
-            named[path] = {file: read.pop(file) for file in [file for file in read if file.startswith(path + "/")]}
-        need(not read and all(named.values()), f"{what} did not read exactly the files of the graph: {sorted(map(short, [*read, *(path for path, found in named.items() if not found)]))[:3]}")
+        named = read_by(entry, step, what)
         words, count = [], logic_of(key)
         pairs = []
         rest = iter(step["arguments"])
@@ -369,15 +416,42 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
             found = {path: named.pop(path)[path] for path in texts if path.startswith(folder + "/")}
             need(found and logic.setdefault(name, found) == found, f"{what} read other sources of {name}")
         for path, found in sorted(named.items()):
-            keep(path, tree_of({file.removeprefix(path + "/"): value for file, value in found.items()}) if artifacts[path].get("isTreeArtifact") else found[path], what)
+            keep(path, image_of(path, found), what)
         rows.append(dict(owner=owner, mnemonic=mnemonic, runner=entry["runner"], arguments=words, logic=count, inputs=sorted(artifacts[path]["id"] for path in named),
                          outputs=[files[folder_of(owner) + name]["id"] for name in ACTIONS[key] if not name.endswith(".cache")]))
+    # What made the compiler, the hashes and the checked logic. These may come from the cache, which the record says, and the log then
+    # still has the command, the environment, and every file that was read and made with its hash.
+    sources, making = {name: sorted(path.removeprefix(folder + "/") for path in logic[name]) for name, folder in LOGIC}, []
+    for wanted in producers(sources):
+        key = wanted["owner"], wanted["mnemonic"]
+        what = f"{key[1]} of {key[0]}"
+        found = [step for step in others if (step["owner"], step["mnemonic"]) == key]
+        need(len(found) == 1 and key in behind, f"the log and the graph do not have {what} once")
+        step, entry, output = found[0], behind[key], f"{out}/{wanted['output'].removeprefix('bin/')}"
+        need(type(entry["exitCode"]) is int and entry["exitCode"] == 0 and entry["status"] == "", f"{what} did not end well")
+        need(entry["environmentVariables"] == step["environment"], f"{what} ran in an environment that is not the graph's")
+        need(entry["commandArgs"] == step["arguments"], f"{what} ran a command that is not the graph's")
+        need(step["outputs"] == {output} and entry["listedOutputs"] == [output], f"{what} makes other files: {entry['listedOutputs']}")
+        need(not any("{bin}" in word for word in step["arguments"]), f"{what} has a word that a record uses for Bazel's folder")
+        named = read_by(entry, step, what)
+        for name, folder in LOGIC[slice(*wanted["logic"])]:
+            images = {path: named.pop(path)[path] for path in logic[name] if path in named}
+            need(images == logic[name], f"{what} read other sources of {name}")
+        images = {file["path"]: image(file) for file in entry["actualOutputs"]}
+        need(images and len(images) == len(entry["actualOutputs"]) and all(path == output or artifacts[output].get("isTreeArtifact") and path.startswith(output + "/") for path in images),
+             f"{what} made other files than the graph says")
+        making.append(dict(owner=key[0], mnemonic=key[1], runner=entry["runner"], cached=entry["cacheHit"], arguments=[word.replace(out + "/", "{bin}/") for word in step["arguments"]],
+                           environment=entry["environmentVariables"], logic=wanted["logic"],
+                           inputs={short(path): dict(id=artifacts[path]["id"], maker=makers.get(path), **image_of(path, read)) for path, read in sorted(named.items())},
+                           output=dict(path=wanted["output"], id=artifacts[output]["id"], **image_of(output, images))))
     need(server.is_file() and not server.is_symlink(), "the installed server is not a plain file")
     starts = [entry["metrics"]["startTime"] for entry in entries.values()]
     record = dict(
         arm=arm, run=run, revision=revision, tree=tree, rattle_commit=rattle, library_actions_from_a_cache=cached,
         log_sha256=hashlib.sha256(log.encode()).hexdigest(), started=min(starts), last_started=max(starts), actions=rows,
-        files=dict(sorted(files.items())), logic=[dict(name=name, folder=folder, **tree_of({path.removeprefix(folder + "/"): value for path, value in logic[name].items()})) for name, folder in LOGIC],
+        files=dict(sorted(files.items())), producers=making,
+        logic=[dict(name=name, folder=folder, **tree_of(found), sources=dict(sorted(found.items()))) for name, folder in LOGIC
+               for found in [{path.removeprefix(folder + "/"): value for path, value in logic[name].items()}]],
         server=dict(bytes=server.stat().st_size, sha256=hashlib.sha256(server.read_bytes()).hexdigest()))
     check_record(record, arm)
     commit, found = checkout_of(fang), {path: value["sha256"] for path, value in files.items() if value["maker"] is None}
@@ -385,7 +459,7 @@ def evidence(log, graph, fang, server, arm, revision, tree, rattle, run):
     return record
 
 
-KEYS = {"arm", "run", "revision", "tree", "rattle_commit", "library_actions_from_a_cache", "log_sha256", "started", "last_started", "actions", "files", "logic", "server"}
+KEYS = {"arm", "run", "revision", "tree", "rattle_commit", "library_actions_from_a_cache", "log_sha256", "started", "last_started", "actions", "files", "producers", "logic", "server"}
 
 
 def is_image(value, *more):
@@ -405,6 +479,39 @@ def check_files(files, arm):
     need(len({value["id"] for value in files.values()}) == len(files), f"{arm} has one artifact for two files")
 
 
+def check_producers(record, arm):
+    """What made the compiler, the hashes of the logic and the checked logic: the exact command, environment and inputs that the pinned
+    rules give each, with the sources of the logic by name. What one makes is what the next one and the build of Fang read."""
+    rows, files = record["producers"], record["files"]
+    wanted = producers({row["name"]: sorted(row["sources"]) for row in record["logic"]})
+    need(isinstance(rows, list) and len(rows) == len(wanted), f"{arm} does not say how its compiler and its logic were made")
+    made, sources = {}, {}
+    for row, rule in zip(rows, wanted):
+        what, output = f"{rule['mnemonic']} of {rule['owner']}", rule["output"]
+        need(isinstance(row, dict) and set(row) == {"owner", "mnemonic", "runner", "cached", "arguments", "environment", "logic", "inputs", "output"}
+             and (row["owner"], row["mnemonic"]) == (rule["owner"], rule["mnemonic"]), f"{arm} does not have {what} in its place")
+        need(type(row["runner"]) is str and row["runner"] and type(row["cached"]) is bool, f"{arm} does not say how {what} ran")
+        words = row["arguments"]
+        need(len(words) == len(rule["arguments"]) and all(type(word) is str and (word == given if given is not None else re.fullmatch(THREADS, word))
+                                                          for word, given in zip(words, rule["arguments"])), f"{arm} has another command of {what}")
+        need(row["environment"] == rule["environment"], f"{arm} has another environment of {what}")
+        need(row["logic"] == rule["logic"], f"{arm} has {what} with another part of the logic")
+        need(set(row["inputs"]) == set(rule["reads"]) and all(is_image(value, "id", "maker", "files") for value in row["inputs"].values()), f"{arm} has {what} with other inputs")
+        for path, value in row["inputs"].items():
+            if path.startswith("bin/"):
+                need(value == made.get(path), f"{arm} has {what} with another {name_of(path)} than the one made before")
+            else:
+                need(value["maker"] is None and value["files"] == 1 and type(value["id"]) is int and sources.setdefault(path, value) == value, f"{arm} has {what} with another {name_of(path)}")
+                need(value["sha256"] == SCRIPTS.get(path, value["sha256"]), f"{arm} has another {name_of(path)} than the pinned rules")
+        found = dict(row["output"])
+        need(found.pop("path", None) == output and is_image(found, "id", "files") and type(found["id"]) is int and found["bytes"] > 0, f"{arm} does not name what {what} made")
+        made[output] = found | dict(maker=f"{row['owner']} {row['mnemonic']}")
+        need(output not in files or files[output] == made[output], f"{arm} was built with another {name_of(output)} than {what} made")
+    numbers = {path: value["id"] for path, value in (files | made | sources).items()}
+    need(len(set(numbers.values())) == len(numbers), f"{arm} has one artifact for two files")
+    need(all(made[COMPILER][name] == sources[BUILT][name] for name in ("bytes", "sha256")), f"the compiler of {arm} is not the one that its own build made")
+
+
 def check_record(record, arm):
     """Check a record by itself, when it is made and again in every replay: every command, and that what each action read and made
     is what the pinned rules give it, by artifact, maker and hash."""
@@ -416,9 +523,12 @@ def check_record(record, arm):
     files, rows, logic = record["files"], record["actions"], record["logic"]
     check_files(files, arm)
     need([(row["owner"], row["mnemonic"]) for row in rows] == list(ACTIONS), f"{arm} does not hold every action of Fang and of the server once")
-    need(all(is_image({name: value for name, value in row.items() if name not in ("name", "folder")}, "files") and type(row["files"]) is int and row["files"] > 0 for row in logic)
+    need(all(is_image({name: value for name, value in row.items() if name not in ("name", "folder", "sources")}, "files") and type(row["files"]) is int and row["files"] > 0 for row in logic)
          and [(row["name"], row["folder"]) for row in logic] == list(LOGIC), f"{arm} does not hold the logic of the pinned compiler")
     need(logic_image(logic) == LOGIC_IMAGE, f"{arm} has other sources of the logic than the pinned compiler: {logic_image(logic)}")
+    need(all(isinstance(row["sources"], dict) and all(map(is_image, row["sources"].values())) and tree_of(row["sources"]) == {name: row[name] for name in ("files", "bytes", "sha256")}
+             for row in logic), f"{arm} does not list the sources of its logic")
+    check_producers(record, arm)
     paths = {value["id"]: path for path, value in files.items()}
     for row in rows:
         key, outputs = (row["owner"], row["mnemonic"]), [folder_of(row["owner"]) + name for name in ACTIONS[row["owner"], row["mnemonic"]] if not name.endswith(".cache")]
@@ -450,6 +560,9 @@ def check_records(records, metadata):
         need(record["files"][COMPILER]["sha256"] == records["base-1"]["files"][COMPILER]["sha256"], "the builds did not have one compiler")
         first, second = (images(found, lambda path, _: path.startswith(RATTLE) or path == FIXTURE) for found in (record, records["base-1"]))
         need(first == second, f"{arm} was built with another library, checked logic or server's source than base-1")
+        first, second = ([(row["arguments"], {path: value["sha256"] for path, value in row["inputs"].items()}, row["output"]["sha256"]) for row in found["producers"]]
+                         for found in (record, records["base-1"]))
+        need(first == second, f"the compiler or the logic of {arm} was made in another way than that of base-1")
         twin = records[f"{build}-1"]
         first, second = (images(found, lambda _, value: value["maker"] is None) for found in (record, twin))
         need(record["tree"] == twin["tree"] and first == second, f"the two builds of the {build} commit had other sources")

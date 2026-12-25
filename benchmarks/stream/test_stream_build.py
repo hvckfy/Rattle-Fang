@@ -42,6 +42,8 @@ def full(path):
 
 
 RULES = LIBRARIES + "bazel/"
+PRODUCERS = build.producers({name: ["A.antt", "B/C.antt"] for name, _ in LOGIC})
+REAL_SCRIPTS, build.SCRIPTS = build.SCRIPTS, dict.fromkeys(build.SCRIPTS, digest("library")["hash"])
 
 
 class Build:
@@ -82,9 +84,19 @@ class Build:
         for owner, mnemonic, outputs in build.inventory():
             if ACTIONS.get((owner, mnemonic), ("",))[0] not in outputs:
                 self.act(owner, mnemonic, [build.folder_of(owner) + name for name in outputs])
+        for number, step in enumerate(PRODUCERS):
+            def files(path):
+                return [file(f"{full(path)}/{name}", "library") for name in ("A.oantt", "records/built-in")] if path in TREES else [file(full(path), content(path))]
+            words, part = ["4" if word is None else word.replace("{bin}", BIN) for word in step["arguments"]], self.logic[2 * step["logic"][0]:2 * step["logic"][1]]
+            self.entries.append(dict(
+                commandArgs=words, environmentVariables=copy.deepcopy(step["environment"]), inputs=[found for path in step["reads"] for found in files(path)] + [file(path, "logic") for path in part],
+                listedOutputs=[full(step["output"])], mnemonic=step["mnemonic"], runner="disk cache hit" if number else "processwrapper-sandbox", cacheHit=bool(number), status="", exitCode=0,
+                targetLabel=step["owner"], actualOutputs=files(step["output"])))
+            self.act(step["owner"], step["mnemonic"], [step["output"]], [*step["reads"], *part], list(words))
+            self.graph["actions"][-1]["environmentVariables"] = [dict(key=item["name"], value=item["value"]) for item in step["environment"]]
         makers = {}
         for path, maker in build.MAKERS.items():
-            if path.startswith(LIBRARIES) and path in self.ids:
+            if path.startswith(LIBRARIES) and path in self.ids and path not in {step["output"] for step in PRODUCERS}:
                 makers.setdefault(maker, []).append(path)
         for maker, paths in makers.items():
             self.act(*maker.split(" "), paths)
@@ -110,8 +122,12 @@ class Build:
     def entry(self, key):
         return next(item for item in self.entries if (item["targetLabel"], item["mnemonic"]) == key)
 
+    def steps(self):
+        owners = {number: owner for owner, number in self.owners.items()}
+        return [(owners[action["targetId"]], action["mnemonic"]) for action in self.graph["actions"]]
+
     def action(self, key):
-        return self.graph["actions"][list(ACTIONS).index(key)]
+        return next(action for action, step in zip(self.graph["actions"], self.steps()) if step == key)
 
     def edit(self, key, change):
         """The same change of a command in the log and in the graph, as another rule would make it."""
@@ -204,7 +220,8 @@ class Evidence(unittest.TestCase):
     def test_a_good_build_leaves_a_record_without_paths_of_the_machine(self):
         found = record("base-1")
         self.assertEqual(found["server"], dict(bytes=6, sha256=hashlib.sha256(b"server").hexdigest()))
-        self.assertEqual((len(found["actions"]), found["library_actions_from_a_cache"], len(found["logic"])), (11, 1, 42))
+        self.assertEqual((len(found["actions"]), found["library_actions_from_a_cache"], len(found["logic"])), (11, 7, 42))
+        self.assertEqual([(row["owner"], row["cached"]) for row in found["producers"]], [(step["owner"], bool(number)) for number, step in enumerate(PRODUCERS)])
         self.assertEqual([row["logic"] for row in found["actions"]], [0, 0, 41, 41, 41, 41, 0, 41, 41, 42, 0])
         self.assertEqual((found["started"], found["last_started"]), ("2026-12-25T00:00:00.5Z", "2026-12-25T00:00:10.5Z"))
         self.assertNotIn("bazel-out", json.dumps(found))
@@ -346,15 +363,16 @@ class Evidence(unittest.TestCase):
             self.refuse("may read or make|read other sources", planted)
 
         # Every step alike has a source less, one more or another one: only the pinned hash shows it.
-        def everywhere(change):
+        def everywhere(change, names="A.antt B/C.antt"):
             def edit(made):
-                for key in (key for key in ACTIONS if build.logic_of(key)):
+                for key in [key for key in ACTIONS if build.logic_of(key)] + [(step["owner"], step["mnemonic"]) for step in PRODUCERS if step["logic"][0] == 0 != step["logic"][1]]:
                     change(made, key)
+                made.edit(("@@rattle+//bazel:compiler_logic", "Action"), lambda words: words.__setitem__(2, words[2].replace(f"'{LOGIC[0][1]}' A.antt B/C.antt", f"'{LOGIC[0][1]}' {names}")))
             return edit
         path = LOGIC[0][1] + "/B/C.antt"
-        for change in (lambda made, key: made.detach(key, path), lambda made, key: made.attach(key, LOGIC[0][1] + "/D.antt"),
-                       lambda made, key: next(item for item in made.entry(key)["inputs"] if item["path"] == path).update(digest=digest("evil"))):
-            self.refuse("other sources of the logic than the pinned compiler", everywhere(change))
+        for change, names in ((lambda made, key: made.detach(key, path), "A.antt"), (lambda made, key: made.attach(key, LOGIC[0][1] + "/D.antt"), "A.antt B/C.antt D.antt"),
+                              (lambda made, key: next(item for item in made.entry(key)["inputs"] if item["path"] == path).update(digest=digest("evil")), "A.antt B/C.antt")):
+            self.refuse("other sources of the logic than the pinned compiler", everywhere(change, names))
         with unittest.mock.patch.object(build, "LOGIC_IMAGE", REAL_IMAGE):
             self.refuse("other sources of the logic than the pinned compiler", lambda made: None)
         self.refuse("logic of the pinned compiler", lambda made: made.edit((SERVER, "RattleBodies"), add("--logic", "=".join(first))))
@@ -445,8 +463,67 @@ class Evidence(unittest.TestCase):
 
             def nobody(made):
                 made.graph["actions"] = [action for action in made.graph["actions"] if made.ids[path] not in action["outputIds"]]
-            self.refuse(f"has {build.re.escape(path)} from @@evil//:evil Genrule", moved)
-            self.refuse("from None", nobody)
+            behind = path in {step["output"] for step in PRODUCERS}
+            self.refuse("makes other files" if behind else f"has {build.re.escape(path)} from @@evil//:evil Genrule", moved)
+            self.refuse("do not have .* once" if behind else "from None", nobody)
+
+    def test_the_compiler_and_the_logic_are_made_by_the_pinned_steps(self):
+        """Each of the seven steps behind the build, with one thing changed in the log, in the graph or in both."""
+        for step in PRODUCERS:
+            key = step["owner"], step["mnemonic"]
+            name = build.re.escape(f"{key[1]} of {key[0]}")
+
+            def twice(made):
+                made.act(*key, ["bin/evil/more"])
+            for change, reason in (
+                    (lambda made: made.entries.remove(made.entry(key)), f"do not have {name} once"), (lambda made: made.entries.append(copy.deepcopy(made.entry(key))), f"ran {name} twice"),
+                    (lambda made: made.action(key).update(mnemonic="Other"), f"do not have {name} once"), (twice, f"do not have {name} once"),
+                    (lambda made: made.entry(key).update(exitCode=1), "did not end well"), (lambda made: made.entry(key).update(exitCode=False), "did not end well"),
+                    (lambda made: made.entry(key).update(status="TIMEOUT"), "did not end well"), (lambda made: made.entry(key).update(cacheHit=None), "does not say how"),
+                    (lambda made: made.entry(key).update(runner=""), "does not say how"),
+                    (lambda made: made.entry(key)["environmentVariables"].append(dict(name="A", value="b")), "environment that is not the graph's"),
+                    (lambda made: made.action(key)["environmentVariables"].append(dict(key="A", value="b")), "environment that is not the graph's"),
+                    (lambda made: (made.entry(key)["environmentVariables"].append(dict(name="A", value="b")), made.action(key)["environmentVariables"].append(dict(key="A", value="b"))), f"another environment of {name}"),
+                    (lambda made: made.entry(key)["commandArgs"].append("x"), "command that is not the graph's"), (lambda made: made.action(key)["arguments"].append("x"), "command that is not the graph's"),
+                    (lambda made: made.edit(key, add("x")), f"another command of {name}"), (lambda made: made.edit(key, add("{bin}/x")), "word that a record uses"),
+                    (lambda made: made.edit(key, lambda words: words.__setitem__(2, words[2] + "; true")), f"another command of {name}"),
+                    (lambda made: made.edit(key, lambda words: words.__setitem__(2, words[2].replace("external/rattle+/", "external/evil/").replace("/rattle ", "/evil "))), f"another command of {name}"),
+                    (lambda made: made.edit(key, word(0, "/bin/sh")), f"another command of {name}"),
+                    (lambda made: made.attach(key, "external/evil/x"), f"{name} with other inputs"), (lambda made: made.entry(key)["inputs"].append(file("external/evil/x", "x")), "did not read exactly"),
+                    (lambda made: made.entry(key)["inputs"].append(copy.deepcopy(made.entry(key)["inputs"][0])), "read a file twice"),
+                    (lambda made: made.entry(key)["listedOutputs"].append("x"), "makes other files"), (lambda made: made.action(key)["outputIds"].append(made.artifact("bin/evil/more")), "makes other files"),
+                    (lambda made: made.entry(key)["actualOutputs"].append(file(f"{BIN}/evil", "x")), "made other files than the graph says"), (lambda made: made.entry(key)["actualOutputs"].clear(), "made other files"),
+                    (lambda made: made.entry(key)["actualOutputs"].append(copy.deepcopy(made.entry(key)["actualOutputs"][0])), "made other files"),
+                    (lambda made: made.entry(key)["actualOutputs"][0].update(digest=digest("evil")), "than the one made before|was built with another|not the one that its own build made")):
+                self.refuse(reason, change)
+            for path in step["reads"]:
+                self.refuse("with other inputs", lambda made: made.detach(key, path))
+                self.refuse("than the one made before|with another|than the pinned rules|not the one that its own build", lambda made: next(
+                    item for item in made.entry(key)["inputs"] if item["path"].startswith(full(path))).update(digest=digest("evil")))
+            for library, folder in LOGIC[slice(*step["logic"])]:
+                with self.subTest(key=key, library=library):
+                    self.refuse(f"read other sources of {library}", lambda made: made.detach(key, folder + "/B/C.antt"))
+                    self.refuse(f"read other sources of {library}", lambda made: next(item for item in made.entry(key)["inputs"] if item["path"] == folder + "/A.antt").update(digest=digest("evil")))
+            if step["logic"][1] < len(LOGIC):
+                self.refuse("with other inputs", lambda made: made.attach(key, LOGIC[step["logic"][1]][1] + "/A.antt", "logic"))
+
+    def test_the_pinned_steps_are_those_of_a_real_build(self):
+        """Lines of the commands as a real build has them."""
+        first, second, *_, last = PRODUCERS
+        self.assertEqual(first["arguments"], ["/bin/bash", "-c", "source external/bazel_tools/tools/genrule/genrule-setup.sh; cp external/rattle+/build/rattle {bin}/external/rattle+/rattle"])
+        self.assertTrue(second["arguments"][2].startswith("set -e\nexec > {bin}/external/rattle+/bazel/compiler_logic.hashes\nbash external/rattle+/bazel/hash_library.sh std 'external/rattle+/antt/lib/src' A.antt B/C.antt\n"))
+        self.assertTrue(PRODUCERS[2]["arguments"][2].startswith("set -e\nexec > {bin}/external/rattle+/bazel/stated_logic.hashes\ncat {bin}/external/rattle+/bazel/compiler_logic.hashes\nbash "))
+        self.assertEqual(last["arguments"][2], "set -e\ncp -RL {bin}/external/rattle+/bazel/checked_logic/. {bin}/external/rattle+/bazel/checked_linux_logic\n"
+                         "chmod -R u+w {bin}/external/rattle+/bazel/checked_linux_logic\nexec {bin}/external/rattle+/rattle \"$@\"")
+        self.assertEqual([step["logic"] for step in PRODUCERS], [[0, 0], [0, 16], [16, 37], [37, 41], [41, 42], [0, 41], [0, 42]])
+        self.assertEqual([len(step["arguments"]) for step in PRODUCERS], [3, 3, 3, 3, 3, 95, 97])
+        self.assertEqual({step["owner"]: step["environment"] for step in PRODUCERS if step["environment"] != build.ENVIRONMENT}, {
+            "@@rattle+//:bootstrapped": [dict(name="PATH", value="/bin:/usr/bin:/usr/local/bin")], **{f"@@rattle+//bazel:{name}": [] for name in ("compiler_logic", "stated_logic", "logic", "linux_logic")}})
+        self.assertEqual(REAL_SCRIPTS, {"external/bazel_tools/tools/genrule/genrule-setup.sh": "2138ccc4608e0a41291680587baced12bb80379b6924c3c4c2d9ef272f99139f",
+                                        "external/rattle+/bazel/hash_library.sh": "83f38f16f496d135fde6b4e1bdedbbac22f57911d9fbf4d5a7f679937a2c77d5"})
+        for path in REAL_SCRIPTS:
+            with unittest.mock.patch.dict(build.SCRIPTS, {path: REAL_SCRIPTS[path]}):
+                self.refuse(f"another {path.rpartition('/')[2]} than the pinned rules", lambda made: None)
 
     def test_a_file_may_not_be_made_in_another_folder(self):
         """Not even when the log and the graph agree about it, and no other action reads the file."""
@@ -477,7 +554,8 @@ class Evidence(unittest.TestCase):
                 (lambda made: made.made("bin/stream/stream_server", "other"), "other", "not the one"),
                 (lambda made: made.made("bin/stream/stream_server.verdict", "other"), None, "read another stream_server.verdict"),
                 (lambda made: made.made("bin/external/fang+/fang.typing", "other"), None, "read another fang.typing"),
-                (read_other(THEOREM, COMPILER), None, "read another rattle"), (read_other(VERDICT, LIBRARIES + "bazel/linux_logic.hashes"), None, None),
+                (read_other(THEOREM, COMPILER), None, "read another rattle"), (read_other(VERDICT, LIBRARIES + "bazel/linux_logic.hashes"), None, "another linux_logic.hashes than"),
+                (read_other(VERDICT, LIBRARIES + "library/std/std.theorem"), None, None),
                 (read_other(TYPING, LIBRARIES + "bazel/logic.hashes"), None, "read another logic.hashes"), (read_other(SERVED, FIXTURE), None, "read another stream_server.rt"),
                 (lambda made: made.entry(TYPING)["inputs"][1].update(digest=digest("other")), None, "read another")):
             if reason:
@@ -520,6 +598,22 @@ class Evidence(unittest.TestCase):
             self.assertEqual(json.loads((folder / "build-head-1.json").read_text()), record("head-1"))
 
 
+def producer_damage(number):
+    """One field of a step behind the build changed in a record, and why that is refused."""
+    def row(change):
+        return lambda record: change(record["producers"][number])
+    path = PRODUCERS[number]["reads"][-1]
+    return ((row(lambda found: found.update(more=1)), "in its place"), (row(lambda found: found.pop("cached")), "in its place"), (row(lambda found: found.update(owner="@@evil//:evil")), "in its place"),
+            (row(lambda found: found.update(runner="")), "does not say how"), (row(lambda found: found.update(cached=1)), "does not say how"), (row(lambda found: found["arguments"].append("x")), "another command"),
+            (row(lambda found: found["arguments"].__setitem__(2, None)), "another command"), (row(lambda found: found["arguments"].__setitem__(-1, "x")), "another command"),
+            (row(lambda found: found.update(environment=[dict(name="A", value="b")])), "another environment"), (row(lambda found: found.update(logic=[1, 1])), "another part of the logic"),
+            (row(lambda found: found["inputs"].pop(path)), "with other inputs"), (row(lambda found: found["inputs"].update(x=dict(found["inputs"][path]))), "with other inputs"),
+            (row(lambda found: found["inputs"][path].update(sha256="x")), "with other inputs"), (row(lambda found: found["inputs"][path].update(id=None)), "the one made before|with another"),
+            (row(lambda found: found["inputs"][path].update(maker="@@evil//:evil Genrule")), "the one made before|with another"), (row(lambda found: found["inputs"][path].update(files=9)), "the one made before|with another"),
+            (row(lambda found: found["output"].update(path="bin/x")), "does not name what"), (row(lambda found: found["output"].update(bytes=0)), "does not name what"),
+            (row(lambda found: found["output"].update(id=None)), "does not name what"), (row(lambda found: found["output"].update(sha256="5" * 64)), "the one made before|was built with another"))
+
+
 class Records(unittest.TestCase):
     def setUp(self):
         self.records = {arm: record(arm) for arm in ARMS}
@@ -557,6 +651,16 @@ class Records(unittest.TestCase):
 
         def other(arm, path):
             return lambda records, kept: records[arm]["files"][path].update(sha256="5" * 64)
+
+        def alike(arm, *paths):
+            """A file has another hash wherever the record of a build has it."""
+            def change(records, kept):
+                for path in paths:
+                    found = [records[arm]["files"].get(path, {})] + [row["inputs"].get(path, {}) for row in records[arm]["producers"]] + [
+                        row["output"] for row in records[arm]["producers"] if row["output"]["path"] == path]
+                    for item in filter(None, found):
+                        item.update(sha256="5" * 64)
+            return change
         for change, reason in (
                 (lambda records, kept: records.pop("head-2"), "four builds"), (lambda records, kept: records.update(other=records["base-1"]), "four builds"),
                 (lambda records, kept: records.update({"base-2": records["base-1"]}), "missing or malformed"), (renamed("base-1", "base-2"), "copy of another"),
@@ -567,8 +671,12 @@ class Records(unittest.TestCase):
                 (lambda records, kept: records["base-2"].update(tree="5" * 40), "other sources"),
                 *((other("base-2", SOURCES + name), "other sources") for name in COMMIT), (other("base-2", FIXTURE), "another library, checked logic or server's source"),
                 (lambda records, kept: records["base-2"]["actions"][3]["arguments"].__setitem__(3, "5"), "other commands"),
-                (other("head-2", COMPILER), "one compiler"), (other("head-1", LIBRARIES + "bazel/linux_logic.hashes"), "another library, checked logic"),
-                (other("head-1", TREES[1]), "another library, checked logic"), (lambda records, kept: records["head-1"]["files"][TREES[0]].update(files=3), "another library, checked logic"),
+                (alike("head-2", COMPILER, build.BUILT), "one compiler"), (alike("head-1", LIBRARIES + "bazel/linux_logic.hashes"), "another library, checked logic"),
+                (alike("head-1", TREES[1]), "another library, checked logic"), (other("head-1", TREES[1]), "another checked_linux_logic than"), (other("head-2", COMPILER), "another rattle than"),
+                (lambda records, kept: records["head-1"]["files"][TREES[0]].update(files=3), "another checked_logic than"),
+                # The two lists that no step of Fang reads.
+                (alike("head-1", LIBRARIES + "bazel/compiler_logic.hashes"), "made in another way"), (alike("base-2", LIBRARIES + "bazel/stated_logic.hashes"), "made in another way"),
+                (lambda records, kept: [row["arguments"].__setitem__(row["arguments"].index("--threads") + 1, "5") for row in records["head-1"]["producers"] if "--threads" in row["arguments"]], "made in another way"),
                 (other("base-2", LIBRARIES + "library/std/std.theorem"), "another library, checked logic"), (lambda records, kept: records["head-2"]["logic"][7].update(sha256="5" * 64), "other sources of the logic"),
                 (lambda records, kept: kept["binaries"].update({"head-2": dict(bytes=6, sha256="5" * 64)}), "not the server that its build made")):
             with self.subTest(reason=reason):
@@ -616,9 +724,12 @@ class Records(unittest.TestCase):
                 (base(lambda record: record["files"].update({SOURCES + "src/x.rt": dict(record["files"][proof], id=99999)})), "with other inputs"),
                 (base(lambda record: record["files"].update({LIBRARIES + "library/os/os.rti": dict(record["files"][LIBRARIES + "library/std/std.rti"], id=99999, maker="@@rattle+//library/os:os RattleInterface")})),
                  "may read or make"),
-                (files(COMPILER, bytes=0), "does not name its compiler"), (base(lambda record: record["logic"].pop()), "does not hold the logic"), (base(lambda record: record["logic"].reverse()), "does not hold the logic"),
+                (files(COMPILER, bytes=0), "another rattle than"), (base(lambda record: record["logic"].pop()), "does not hold the logic"), (base(lambda record: record["logic"].reverse()), "does not hold the logic"),
                 (base(lambda record: record["logic"][5].update(folder="external/evil")), "does not hold the logic"), (base(lambda record: record["logic"][5].update(files=0)), "does not hold the logic"),
-                (base(lambda record: record["logic"][5].update(files=True)), "does not hold the logic"), (base(lambda record: record["logic"][5].update(sha256=None)), "does not hold the logic")):
+                (base(lambda record: record["logic"][5].update(files=True)), "does not hold the logic"),
+                (base(lambda record: record["logic"][5]["sources"].pop("A.antt")), "does not list the sources"), (base(lambda record: record["logic"][5]["sources"].update(x=None)), "does not list the sources"),
+                (base(lambda record: record["logic"][5].update(sources=[])), "does not list the sources"), (top(producers=None), "does not say how its compiler"), (base(lambda record: record["producers"].pop()), "does not say how its compiler"),
+                (base(lambda record: record["producers"].reverse()), "in its place"), *((base(change), reason) for number in range(7) for change, reason in producer_damage(number)), (base(lambda record: record["logic"][5].update(sha256=None)), "does not hold the logic")):
             with self.subTest(reason=reason):
                 self.refuse(change, reason)
 
