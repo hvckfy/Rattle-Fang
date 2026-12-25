@@ -6,6 +6,11 @@ on:
       - 'src/pool.rt'
       - 'src/pool/**'
       - 'src/readiness.rt'
+      - 'src/lib.rt'
+      - 'src/protocol.rt'
+      - 'src/routing.rt'
+      - 'src/cors.rt'
+      - 'src/server.rt'
       - 'proofs/**'
       - 'specs/**'
       - 'tests/readiness_identity/**'
@@ -69,7 +74,9 @@ jobs:
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false "$download" //:fang //:protocol_test_harness
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false "$download" --nocache_test_results --test_output=all //:protocol_test
+            --sandbox_default_allow_network=false "$download" --color=no --curses=no \
+            --nocache_test_results --test_output=all //:protocol_test 2>&1 | tee "$RUNNER_TEMP/completion-native.log"
+          python3 -I tests/readiness_identity/check_proofs.py --native-log "$RUNNER_TEMP/completion-native.log"
           # Select the actual configured production and plain harness closure,
           # including the crate-with-tests and its distinct linked theorem.
           # The checker ties each producer and consumer by artifact identity,

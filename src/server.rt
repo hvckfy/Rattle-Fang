@@ -105,6 +105,17 @@ pub struct ConcurrentConfig {
     pub drain_timeout: Duration,
 }
 
+/// Fixed, opt-in completion allowance. All suspended, upgraded and
+/// completion owners share the same count; initialized completion response
+/// and wire bytes are charged separately. This is not a physical RSS cap.
+pub struct CompletionConfig {
+    /// Shared owner count, 1..=1024, never more than the fixed queue capacity.
+    pub extra_count: usize,
+    /// Aggregate initialized logical bytes, at least 16512. One grant of
+    /// body ceiling B charges 2*B + 16512 until its last owner is disposed.
+    pub initialized_bytes: usize,
+}
+
 /// Opt-in adaptive concurrent serving limits. The existing fixed-worker path
 /// is unchanged. The configured maximum bounds both worker reservations and
 /// the number of connection slots allocated at startup.
@@ -187,6 +198,19 @@ impl Server {
         // The accept closure owns the descriptor until admit finishes waiting.
         let fd = listener.as_raw_fd();
         concurrent(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests)
+    }
+
+    /// Serve compiled completion routes only on this fixed concurrent HTTP/1
+    /// listener. The external producer must be separately bounded; it never
+    /// owns the socket. Wait from dispatch is at most read_timeout or the
+    /// earlier handler_timeout (sampled, not hard real-time). No normal,
+    /// adaptive, serial, HTTP/2 or buffered transport implicitly enables it.
+    pub fn run_concurrent_with_completion(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig,
+        completion: CompletionConfig) -> io::Result<()> {
+        let Server { listener, config, max_requests } = self;
+        let fd = listener.as_raw_fd();
+        concurrent_mode(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests,
+            Some(completion))
     }
 
     /// Serve with an explicit bounded worker range. The acceptor adds workers
@@ -277,11 +301,21 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
 fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
     accept: F, poll: P, config: &ServerConfig,
     router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
+    concurrent_mode(accept, poll, config, router, stop, limits, max_requests, None)
+}
+
+fn concurrent_mode<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
+    accept: F, poll: P, config: &ServerConfig, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig,
+    max_requests: usize, completion: Option<CompletionConfig>) -> io::Result<()> {
     if limits.workers == 0 || limits.workers > MAX_WORKERS || limits.queue_capacity == 0
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut pool = Pool::new(limits.workers + limits.queue_capacity, Service::Compiled(router), config, stop, max_requests)?;
+    if let Some(completion) = completion {
+        if completion.extra_count > limits.queue_capacity { return Err(io::ErrorKind::InvalidInput.into()); }
+        pool.enable_completion(completion)?;
+    }
     if router.websocket_enabled() { pool.enable_websockets(limits.queue_capacity); }
     pool.enable_deferred(limits.queue_capacity);
     // Workers beyond the number of CPUs take turns. Without a count nobody does.
@@ -1278,5 +1312,221 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
         served.join().unwrap().unwrap();
         for mut client in pending { assert_unanswered(&mut client); }
         assert_eq!(completed.load(Ordering::Acquire), 1);
+    });
+}
+
+#[test]
+fn completion_route_actual_wire_precedence_and_one_worker_progress() {
+    use crate::{ApplicationError, CompletionSender, ContextLayer, Cors, ReferrerPolicy, Request, RequestLogDraft,
+        RequestLogEvent, RequestLogRoute, RequestValues, Response, RouterBuilder, Status};
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::AtomicUsize;
+
+    fn auth(request: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+        let fields = request.header_values(b"Authorization");
+        if fields.len() == 1 && fields[0] == b"Bearer fixture" { return Ok(None); }
+        Ok(Some(Response::new(Status::Forbidden, b"denied".to_vec()).unwrap()))
+    }
+
+    fn post(_: &Request, _: &mut RequestValues, _: &mut Response) -> Result<(), ApplicationError> {
+        panic!("no completion post runs without a final response");
+    }
+
+    fn connect(address: SocketAddr, bytes: &[u8]) -> TcpStream {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(bytes).unwrap();
+        client
+    }
+
+    fn all(mut client: TcpStream) -> Vec<u8> {
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        wire
+    }
+
+    let pending: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let logged = Arc::new(AtomicUsize::new(0));
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_cors(Cors::new().allow_origin(b"https://app.test").unwrap()
+        .allow_method(b"GET").unwrap().expose_header(b"X-App").unwrap().allow_credentials().unwrap());
+    builder.enable_nosniff();
+    builder.enable_referrer_policy(ReferrerPolicy::NoReferrer);
+    builder.enable_request_id();
+    let seen = logged.clone();
+    builder.set_request_log_sink(move |event: &RequestLogEvent<'_>| {
+        if event.draft == RequestLogDraft::Deferred {
+            assert_eq!(event.status, None);
+            assert!(matches!(event.route, RequestLogRoute::Matched { method: b"GET", pattern: b"/jobs/safe" }));
+            seen.fetch_add(1, Ordering::Release);
+        }
+    });
+    builder.add_pattern_with_context(b"GET", b"/jobs/:id", |_, _| Response::text("wrong route"), &[]).unwrap();
+    let handoff = pending.clone();
+    let called = calls.clone();
+    builder.add_pattern_with_completion(b"GET", b"/jobs/safe", 3, move |request, _, sender| {
+        assert_eq!(request.path(), b"/jobs/safe");
+        assert!(request.param(b"id").is_none());
+        let mut slot = handoff.lock().unwrap();
+        assert!(slot.is_none());
+        *slot = Some(sender);
+        called.fetch_add(1, Ordering::Release);
+        Ok(())
+    }, &[ContextLayer { pre: Some(auth), post: None }]).unwrap();
+    builder.add_pattern_with_completion(b"GET", b"/posts", 3, |_, _, _| {
+        panic!("entered post must refuse before producer")
+    }, &[ContextLayer { pre: None, post: Some(post) }]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/health", |_, _| Response::text("ok"), &[]).unwrap();
+    let router = builder.build().unwrap();
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 2).unwrap();
+    let address = server.local_addr().unwrap();
+    let stop = AtomicBool::new(false);
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+    }
+    thread::scope(|scope| {
+        let guard = StopOnDrop(&stop);
+        let stop_ref = &stop;
+        let router_ref = &router;
+        let running = scope.spawn(move || server.run_concurrent_with_completion(router_ref, stop_ref,
+            ConcurrentConfig { workers: 1, queue_capacity: 4, drain_timeout: Duration::ZERO },
+            CompletionConfig { extra_count: 1, initialized_bytes: 16518 }));
+        let denied = all(connect(address, b"GET /jobs/safe HTTP/1.0\r\n\r\n"));
+        assert!(denied.starts_with(b"HTTP/1.0 403 Forbidden\r\n") && denied.ends_with(b"denied"));
+        let cors = all(connect(address, b"OPTIONS /jobs/safe HTTP/1.0\r\nOrigin: https://app.test\r\nAccess-Control-Request-Method: GET\r\n\r\n"));
+        assert!(cors.starts_with(b"HTTP/1.0 204 No Content\r\n"));
+        let posts = all(connect(address, b"GET /posts HTTP/1.0\r\n\r\n"));
+        assert!(posts.starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        const REQUEST: &[u8] = b"GET /jobs/safe HTTP/1.1\r\nHost:x\r\nAuthorization: Bearer fixture\r\nOrigin: https://app.test\r\n\r\n";
+        let mut pipeline = REQUEST.to_vec();
+        pipeline.extend_from_slice(b"GET /health HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n");
+        let mut client = connect(address, &pipeline);
+        let start = Instant::now();
+        let mut sender = loop {
+            let item = pending.lock().unwrap().take();
+            if let Some(sender) = item { break sender; }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(1));
+        };
+        client.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let mut probe = [0; 1];
+        match client.read(&mut probe) {
+            Err(error) => assert!(matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+            Ok(_) => panic!("a preliminary completion response or close arrived"),
+        }
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(all(connect(address, REQUEST)).starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(all(connect(address, b"GET /health HTTP/1.0\r\n\r\n")).ends_with(b"ok"));
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(logged.load(Ordering::Acquire), 1);
+        assert!(!sender.append(b"a"));
+        assert!(sender.set_status(Status::Unauthorized));
+        assert!(!sender.set_status(Status::Ok));
+        for name in [b"vArY".as_slice(), b"access-control-other".as_slice(), b"SEC-WEBSOCKET-extra".as_slice(),
+            b"x-request-id".as_slice(), b"www-authenticate".as_slice(), b"Retry-After".as_slice(), b"Content-Length".as_slice(),
+            b"AuThOrIzAtIoN".as_slice(), b"Authentication-Info".as_slice(), b"proxy-authentication-info".as_slice(),
+            b"SET-cookie2".as_slice(), b"CoOkIe".as_slice(), b"Cookie2".as_slice()] {
+            assert!(sender.add_header(name, b"fake").is_err());
+        }
+        sender.add_header(b"X-App", b"yes").unwrap();
+        assert!(sender.add_header(b"x-app", b"again").is_err());
+        sender.content_type(b"text/plain").unwrap();
+        assert!(sender.retry_after(3).is_err());
+        assert!(sender.append(b"abc"));
+        assert!(!sender.append(b"d"));
+        assert!(sender.publish().unwrap());
+        let expected = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nX-App: yes\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: https://app.test\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Expose-Headers: X-App\r\nVary: Origin\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Request-ID: 2\r\nContent-Length: 3\r\n\r\nabc";
+        let mut wire = vec![0; expected.len()];
+        client.read_exact(&mut wire).unwrap();
+        assert_eq!(wire.as_slice(), expected);
+        // The unread suffix stays on this connection and only runs after
+        // the first complete terminal wire has been disposed.
+        let tail = all(client);
+        assert!(tail.starts_with(b"HTTP/1.1 200 OK\r\n") && tail.ends_with(b"ok"));
+        assert_eq!(logged.load(Ordering::Acquire), 1);
+        drop(guard);
+        running.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn completion_timeout_holds_real_charge_until_external_owner_drops() {
+    use crate::{CompletionSender, Request, RequestValues, RouterBuilder, Status};
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    fn request(address: SocketAddr) -> TcpStream {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(b"GET /held HTTP/1.0\r\n\r\n").unwrap();
+        client
+    }
+
+    fn finish(mut client: TcpStream) -> Vec<u8> {
+        let mut wire = Vec::new();
+        if let Err(error) = client.read_to_end(&mut wire) {
+            assert!(wire.is_empty() && error.kind() == io::ErrorKind::ConnectionReset);
+        }
+        wire
+    }
+
+    let pending: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+    let handoff = pending.clone();
+    let mut builder = RouterBuilder::new(&[]);
+    builder.add_pattern_with_completion(b"GET", b"/held", 0, move |_: &Request, _: &mut RequestValues, sender| {
+        let mut slot = handoff.lock().unwrap();
+        assert!(slot.is_none());
+        *slot = Some(sender);
+        Ok(())
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let config = ServerConfig { handler_timeout: Some(Duration::from_secs(1)), ..ServerConfig::default() };
+    let server = Server::bind("127.0.0.1:0", config).unwrap();
+    let address = server.local_addr().unwrap();
+    let stop = AtomicBool::new(false);
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+    }
+    thread::scope(|scope| {
+        let guard = StopOnDrop(&stop);
+        let router_ref = &router;
+        let stop_ref = &stop;
+        let running = scope.spawn(move || server.run_concurrent_with_completion(router_ref, stop_ref,
+            ConcurrentConfig { workers: 1, queue_capacity: 2, drain_timeout: Duration::ZERO },
+            CompletionConfig { extra_count: 1, initialized_bytes: 16512 }));
+        let client = request(address);
+        let start = Instant::now();
+        let mut sender = loop {
+            if let Some(sender) = pending.lock().unwrap().take() { break sender; }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert!(sender.set_status(Status::NoContent));
+        assert!(!sender.append(b"x"));
+        assert!(finish(client).is_empty());
+        assert!(sender.is_cancelled());
+        // The HTTP slot is free but the actual external owner is still
+        // live. Neither count nor bytes can be reused by the next request.
+        assert!(finish(request(address)).starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
+        assert!(!sender.publish().unwrap());
+        // Once the last owner is gone, the exact same capacity is usable.
+        let client = request(address);
+        let start = Instant::now();
+        let mut sender = loop {
+            if let Some(sender) = pending.lock().unwrap().take() { break sender; }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert!(sender.set_status(Status::NoContent));
+        assert!(sender.publish().unwrap());
+        assert_eq!(finish(client).as_slice(), b"HTTP/1.0 204 No Content\r\nConnection: close\r\n\r\n");
+        drop(guard);
+        running.join().unwrap().unwrap();
     });
 }

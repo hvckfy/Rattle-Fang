@@ -115,3 +115,109 @@ not subsequent source revisions or arbitrary database/future workloads.
 ## Final ordinary HTTP regression
 
 The final synchronized merged implementation `61ab3eefdb29440b0cf43b5f8881880663234225` is compared with base `1e34c56cc68cf96c482f8d3a55b8c2d5c244d103` in [run 51157463293](https://github.com/hvckfy/Rattle-Fang/actions/runs/51157463293), with [raw artifact](https://github.com/hvckfy/Rattle-Fang/actions/runs/51157463293/artifacts/17591435705). All 384 matched samples and 25,165,824 measured requests passed with zero errors or unattempted requests. Geometric means of the 16 paired cell medians changed throughput −0.322%, P99 +0.339%, CPU/request +0.233% and RSS +0.837% (approximately 32 KiB). Cell medians varied. This matched runner did not establish a material ordinary default-path slowdown. The earlier 300-sample waiting/mixed result remains scoped to its exact recorded revision, not this later regression run. The ordinary synchronous API and defaults are unchanged.
+
+
+## Owned result completion
+
+The separate [#508](https://github.com/hvckfy/Rattle-Fang/issues/508) source
+candidate adds an explicitly configured fixed-concurrent HTTP/1 listener, not
+another kind of synchronous deferred callback. Fresh hosted verification of
+this exact source, proofs, native wire/ownership cases and matched performance
+is required before release. It does not activate on ordinary fixed, adaptive,
+serial, HTTP/2 or buffered HTTPS serving. The old timer/readable continuation
+API is unchanged.
+
+Register a buffered-request route with
+`RouterBuilder::add_pattern_with_completion(method, pattern, body_cap, handler, layers)`.
+The actual compiled winning route executes its global and route pre middleware
+first. An early response is ordinary and never receives a completion producer.
+When no early response exists, any entered contextual post callback rejects
+this profile before admission. The framework does not run posts on a pretend
+response or re-run request authorization at resume.
+
+Use `Server::run_concurrent_with_completion(router, stop, limits, completion)`
+with the existing `ConcurrentConfig` and an explicit `CompletionConfig`.
+`extra_count` is 1–1,024 and cannot exceed the queue capacity. It is the one
+shared count for legacy suspended, upgraded and completion owners;
+`initialized_bytes` bounds the sum of completion reservations. A route body
+ceiling B (0–64 MiB, also within the actual listener response limit) charges
+2×B + 16,512 logical initialized bytes before copying protected response
+fields or allocating a wake source. The reservation accounts for response
+body, combined metadata and eventual serialized wire; it is not a bound on
+allocator capacity, RSS, kernel buffers, borrowed request bytes or independently
+retained application allocations. Refusal issues no external producer.
+
+The selected handler receives a borrowed request, request-local values and one
+owned `CompletionSender`. It must do only short admission/handoff work and
+return; the application must own a separately bounded coordinator. Copy only
+explicitly necessary inputs under that coordinator's admission policy. No
+request object, raw descriptor, credentials, database session, or callback
+is retained by the framework producer. A database lease must be released
+before a coordinator invokes or waits for a password KDF; reacquire a scoped
+lease only for the later transactional work. The core itself never invokes
+a database or cryptographic provider.
+
+A coordinator chooses a status exactly once with `set_status(Status)`. This
+profile accepts named Status variants; the Other constructor is not accepted.
+`append(&[u8])` checks the already charged body limit before copying, and 204,
+205 and 304 reject nonempty bodies. `add_header` accepts the ordinary ASCII
+field grammar but rejects case-fold duplicates, framing/helper fields,
+Access-Control and Sec-WebSocket prefixes, Vary, fixed policy fields,
+standard cookies, Location and authorization/authentication/challenge fields
+(including Authorization, Authentication-Info, Proxy-Authentication-Info,
+WWW-Authenticate, Cookie, Set-Cookie and their standardized variants).
+Application body and custom-field confidentiality remain the application's
+responsibility; generic custom fields are not an authentication guarantee.
+Content-Type has one validated helper; 401 has a fixed Bearer challenge; `retry_after` only
+accepts typed 0–86,400 seconds on 429/503. Combined app and protected policy
+metadata is at most 32 fields and 8,192 initialized bytes. The actual matched
+CORS, nosniff, Referrer-Policy and request ID are captured during the admitted
+dispatch, not supplied by the coordinator. App fields precede protected fields
+in the real response. HEAD validates the body cap and uses the existing
+serializer's no-content wire behavior.
+
+`publish(self)` consumes the producer and returns whether its private result
+was published, not whether a peer received it. There is only one matching
+eventfd, one actual slot generation and one private issuer nonce. A ready
+publication before epoll ADD stays observable. The worker takes only the
+matching source; short mailbox contention rearms without draining or creating
+another grant. The exact source is removed before ownership transfer/closure,
+and an uncertain removal permanently retires the slot. The final status and
+body travel through the ordinary bounded HTTP/1 serializer/write owner, with
+no earlier 200, no external callback on a resumed network worker, no second
+dispatch log and no reuse before the final response. The actual consumed
+result retains the charge through the wire's disposal. The dispatch log uses
+Deferred with no invented status, not a notification of final wire delivery.
+
+The pending deadline starts at dispatch and is the earlier of read_timeout
+and the configured handler_timeout, if present. Stop, expiration or an observed
+terminal socket event invalidates delivery; a read-half close alone does not.
+A producer can inspect `is_cancelled()`, but this is not interruption of a
+running KDF/DB call and it cannot revoke an already consumed application
+result. Dropping an unpublished producer invalidates delivery and wakes the
+owner. A discarded connection can leave an external producer alive, so the
+shared count and bytes remain charged until the last real owner disposes its
+payload and notification resource. Short mutex operations can contend;
+the wait never holds a network worker waiting for the producer. Sampling and
+scheduler delays mean there is no hard real-time deadline or fairness promise.
+
+The production ledger checks widened count, byte, nonwrapping nonce and
+initialized append relations in Rattle. Those scalar proofs, the independent
+actual-source graph, native wire/ownership tests and mutation controls do not
+prove all mutex interleavings, destructor/unwind execution, epoll delivery,
+physical allocation, external coordinator safety, authentication or an entire
+application. Ordinary matched HTTP and separate configured completion
+performance must be evaluated independently. This is not a general Future
+executor, automatic DB lease manager, or complete Fang-Atuin auth/session
+implementation. This first serving slice captures only the built-in router
+policy fields and fixes the completion challenge to Bearer. It has no
+configured protected static application-field policy (such as Atuin-Version
+or X-Clacks-Overhead), Token-versus-Bearer challenge profile, or pinned stock
+Atuin client interoperability oracle. Adding a normal custom response field
+does not make it an immutable protected policy field. Those broader #508
+acceptance items remain open; the existing ordinary response/challenge
+behavior is unchanged.
+
+The native pool controls use real epoll ADD and MOD failures, a real TCP reset after an unread response, a read-half close that still receives its answer, and stop before a blocked, parked-Ready or already-claimed publication can reach the wire. They check retained producer charge and source removal separately from socket-slot release. Exact hosted execution of these new controls is pending.
+
+The independent [public API consumer fixture](../tests/consumer/completion_example.rt) exercises the actual opt-in listener, a result published before source registration and the exact final status/field/body wire, with the original no-fallback consumer test profile.

@@ -228,6 +228,66 @@ DEFERRED_LIFECYCLE = {
         "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }",
 }
 
+# The completion-enabled source uses the same legacy Suspended owner in
+# a distinct private Pending variant. Historical exact sources still use
+# the untagged owner. Select the whole coherent layout, never a partial guess.
+DEFERRED_PUBLISH_OLD = (
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            slot.parked = Some(lease.connection);"
+)
+DEFERRED_RELEASE_OLD = "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }"
+DEFERRED_RELEASE_NEW = "                Pending::Legacy(pending) => self.remove_wait(pending),"
+DEFERRED_LAYOUT_NEW = "    deferred: Option<Box<Pending>>,"
+DEFERRED_LAYOUT_OLD = "    deferred: Option<Box<Suspended>>,"
+DEFERRED_COMPLETION_PUBLISH = (
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            if let Some(pending) = &mut lease.connection.deferred {\n"
+    "                if let Pending::Legacy(pending) = &mut **pending {\n"
+    "                    let mut wait = crate::profile_meter::span(&crate::profile_meter::DEFERRED_WAIT, 0);\n"
+    "                    wait.set_completion(crate::profile_meter::Completion::Terminal);\n"
+    "                    pending.profile_wait = Some(wait);\n"
+    "                }\n"
+    "            }\n"
+    "            slot.parked = Some(lease.connection);\n"
+    "            crate::profile_meter::note_deferred_publication();"
+)
+DEFERRED_COMPLETION_RELEASE = (
+    "                Pending::Legacy(pending) => {\n"
+    "                    drop(pending.profile_wait.take());\n"
+    "                    self.remove_wait(pending);\n"
+    "                },"
+)
+DISPATCH_MODE = (
+    "pub(super) fn dispatch_mode(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize,\n"
+    "        admission: Option<&CompletionAdmission<'_>>) -> Result<DispatchOutcome, ApplicationError> {"
+)
+
+def dispatch_anchor(text, original):
+    # The formerly direct public(super) entry is now only the no-capability
+    # adapter. Instrument its actual shared dispatch rather than miss HTTP/1.
+    old, new = text.count(original), text.count(DISPATCH_MODE)
+    if old != 1 or new > 1:
+        raise ValueError("ambiguous dispatch source layout")
+    if new == 1:
+        adapter = "match self.dispatch_mode(request, body, response_limit, None)? {"
+        if text.count(adapter) != 1:
+            raise ValueError("incomplete completion dispatch adapter")
+        return DISPATCH_MODE
+    return original
+
+
+def deferred_layout(text):
+    old, new = text.count(DEFERRED_LAYOUT_OLD), text.count(DEFERRED_LAYOUT_NEW)
+    if (old, new) == (1, 0) and text.count(DEFERRED_RELEASE_OLD) == 1 and not text.count(DEFERRED_RELEASE_NEW):
+        return DEFERRED_LIFECYCLE
+    if (old, new) == (0, 1) and not text.count(DEFERRED_RELEASE_OLD) and text.count(DEFERRED_RELEASE_NEW) == 1:
+        return {key if key != DEFERRED_RELEASE_OLD else DEFERRED_RELEASE_NEW:
+                DEFERRED_COMPLETION_PUBLISH if key == DEFERRED_PUBLISH_OLD else
+                DEFERRED_COMPLETION_RELEASE if key == DEFERRED_RELEASE_OLD else value
+                for key, value in DEFERRED_LIFECYCLE.items()}
+    raise ValueError("ambiguous deferred owner layout")
+
+
 DEFERRED_CALLBACKS = {
     "                resume()":
         "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
@@ -1031,6 +1091,8 @@ def transform(root, sample_rate=16, capacity=16384):
                 continue
             if stage == "READINESS":
                 anchor = readiness_anchor(text, anchor)
+            if stage == "DISPATCH":
+                anchor = dispatch_anchor(text, anchor)
             if stage in SPECIAL:
                 replacement = SPECIAL[stage]
             else:
@@ -1064,7 +1126,7 @@ def transform(root, sample_rate=16, capacity=16384):
                 text = replace_once(text, old, new)
             stages.extend(WS_SESSION_STAGES)
         if path == "src/pool.rt":
-            for old, new in DEFERRED_LIFECYCLE.items():
+            for old, new in deferred_layout(text).items():
                 text = replace_once(text, old, new)
             stages.append("DEFERRED_WAIT")
             for old, new in WS_POOL.items():

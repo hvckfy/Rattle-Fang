@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+
+use fang::{ApplicationError, CompletionConfig, CompletionSender, ConcurrentConfig, Request, RequestValues,
+    RouterBuilder, Server, ServerConfig, Status};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn publish(_: &Request, _: &mut RequestValues, mut sender: CompletionSender) -> Result<(), ApplicationError> {
+    // This finite example completes immediately; a real asynchronous
+    // application hands the same move-only owner to its bounded coordinator.
+    if !sender.set_status(Status::Created) { return Err(ApplicationError::Internal); }
+    sender.content_type(b"text/plain").map_err(|_| ApplicationError::Internal)?;
+    if sender.add_header(b"X-Request-ID", b"forged").is_ok() { return Err(ApplicationError::Internal); }
+    sender.add_header(b"X-App", b"example").map_err(|_| ApplicationError::Internal)?;
+    if !sender.append(b"yes") || sender.append(b"x") { return Err(ApplicationError::Internal); }
+    match sender.publish() {
+        Ok(true) => Ok(()),
+        _ => Err(ApplicationError::Internal),
+    }
+}
+
+fn client(address: &SocketAddr) -> io::Result<()> {
+    let timeout = Duration::from_secs(5);
+    let mut stream = TcpStream::connect_timeout(address, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(b"POST /result HTTP/1.0\r\nContent-Length: 0\r\n\r\n")?;
+    let mut wire = Vec::new();
+    stream.read_to_end(&mut wire)?;
+    assert_eq!(wire.as_slice(), b"HTTP/1.0 201 Created\r\nConnection: close\r\nContent-Type: text/plain\r\nX-App: example\r\nX-Content-Type-Options: nosniff\r\nX-Request-ID: 1\r\nContent-Length: 3\r\n\r\nyes");
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let mut routes = RouterBuilder::new(&[]);
+    routes.enable_nosniff();
+    routes.enable_request_id();
+    routes.add_pattern_with_completion(b"POST", b"/result", 3, publish, &[]).unwrap();
+    let router = routes.build().unwrap();
+    let server = Server::bind("127.0.0.1:0", ServerConfig::default())?;
+    let address = server.local_addr()?;
+    let stop = AtomicBool::new(false);
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+    }
+    thread::scope(|scope| -> io::Result<()> {
+        let external = scope.spawn(|| {
+            let _guard = StopOnDrop(&stop);
+            client(&address)
+        });
+        let result = server.run_concurrent_with_completion(&router, &stop,
+            ConcurrentConfig { workers: 1, queue_capacity: 2, drain_timeout: Duration::ZERO },
+            CompletionConfig { extra_count: 1, initialized_bytes: 16518 });
+        external.join().unwrap()?;
+        result
+    })
+}

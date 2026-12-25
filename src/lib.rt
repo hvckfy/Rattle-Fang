@@ -52,13 +52,14 @@ pub use crate::input_error::{InputError, InputErrorKind, InputErrors};
 pub use crate::json::{quote_json_string, quote_json_string_with_limits, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText};
 pub use crate::json_record::{JsonArray, JsonObject, JsonRecordError, JsonWriter};
 pub use crate::json_tree::{JsonTree, JsonValue};
+pub use crate::pool::completion::CompletionSender;
 pub use crate::protocol::{Interruption, MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Redirect,
     Request, Response, Status, StatusCode};
 pub use crate::referrer_policy::ReferrerPolicy;
 pub use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute};
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
-pub use crate::server::{AdaptiveConfig, ConcurrentConfig, Server, ServerConfig};
+pub use crate::server::{AdaptiveConfig, CompletionConfig, ConcurrentConfig, Server, ServerConfig};
 pub use crate::stream::StreamWriter;
 pub use crate::text_input::{TextValue, TextValues};
 pub use crate::websocket::{WebSocketError, WebSocketEvent, WebSocketMessage, WebSocketWriter};
@@ -250,7 +251,7 @@ fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, peer: Option<SocketA
             Some(Next::Request) => wrote = true,
             Some(Next::Close) => return result,
             Some(Next::StagedClose) => { wrote = true; break; }
-            Some(Next::Upgrade(_, _)) | Some(Next::Deferred(_)) => return None,
+            Some(Next::Upgrade(_, _)) | Some(Next::Deferred(_)) | Some(Next::Completion(_)) => return None,
             None => { result = None; break; }
         }
     }
@@ -266,6 +267,7 @@ enum Next {
     StagedClose,
     Upgrade(Vec<u8>, websocket::EventHandler),
     Deferred(Box<suspend::Reply>),
+    Completion(Box<pool::completion::Reply>),
 }
 
 /// The instant from which `Request::interruption` reports `Deadline`, measured from dispatch.
@@ -280,13 +282,14 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
     exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
-        may_continue, may_dispatch, false, false, None)
+        may_continue, may_dispatch, false, false, None, None)
 }
 
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
-    allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>) -> Option<Next> {
+    allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>,
+    mut completion: Option<pool::CompletionAdmission<'_>>) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -312,7 +315,11 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     if !may_dispatch() { return None; }
     if let Progress::Complete(_, request) = &mut decision {
         request.set_peer(peer);
-        request.set_signal(protocol::Signal::new(Some(stream.as_raw_fd()), open.cloned(), handler_deadline(config).ok()?));
+        let deadline = handler_deadline(config).ok()?;
+        request.set_signal(protocol::Signal::new(Some(stream.as_raw_fd()), open.cloned(), deadline));
+        if let Some(admission) = &mut completion {
+            admission.set_deadline(deadline, config.read_timeout)?;
+        }
     }
     let mut body = match limits {
         Some(limits) if head.length() > limits.bytes => {
@@ -324,7 +331,8 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         Some(limits) => BodyReader::wire(stream, input, &head, limits, config.idle_timeout)?,
         None => BodyReader::memory(&[]),
     };
-    let wire = response_wire(decision, service, config.response_body_limit, &mut body, || below_cap && may_continue())?;
+    let wire = response_wire_mode(decision, service, config.response_body_limit, &mut body,
+        || below_cap && may_continue(), completion.as_ref())?;
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
@@ -343,6 +351,7 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
             Some(Next::StagedClose)
         }
         Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
+        Wire::Completion(reply) => Some(Next::Completion(reply)),
         Wire::Deferred(reply) if allow_deferred => Some(Next::Deferred(reply)),
         Wire::Deferred(reply) => {
             let wire = protocol::application_error(reply.version, ApplicationError::ServiceUnavailable, reply.is_head)?;
@@ -359,17 +368,24 @@ enum Wire {
     Stream(Vec<u8>, bool, protocol::Producer),
     Upgrade(Vec<u8>, websocket::EventHandler),
     Deferred(Box<suspend::Reply>),
+    Completion(Box<pool::completion::Reply>),
 }
 
 fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
     body: &mut BodyReader, may_reuse: F) -> Option<Wire> {
-    use crate::routing::Outcome;
+    response_wire_mode(decision, service, response_body_limit, body, may_reuse, None)
+}
+
+fn response_wire_mode<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
+    body: &mut BodyReader, may_reuse: F, completion: Option<&pool::CompletionAdmission<'_>>) -> Option<Wire> {
+    use crate::routing::{DispatchOutcome, Outcome};
     let mut next = Next::StagedClose;
     let wire = match decision {
         Progress::Complete(version, mut request) => {
             let result = match service {
-                Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, response_body_limit).map(Outcome::Normal)),
-                Service::Compiled(router) => Some(router.dispatch(&mut request, body, response_body_limit)),
+                Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, response_body_limit)
+                    .map(|response| DispatchOutcome::Response(Outcome::Normal(response)))),
+                Service::Compiled(router) => Some(router.dispatch_mode(&mut request, body, response_body_limit, completion)),
                 Service::Fixed => None,
             };
             // The handler may have started its answer before the body turned out to be bad.
@@ -385,7 +401,19 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
             if request.is_last() && body.has_ended() { next = Next::Close; }
             match result {
                 None => protocol::response(Some(version)),
-                Some(Ok(outcome)) => {
+                Some(Ok(DispatchOutcome::Completion(owner))) => {
+                    // Only the actual fixed, non-reading route can return an
+                    // issued owner. No preliminary response or second matcher.
+                    if completion.is_none() || !body.has_ended() || request.upgrade {
+                        return None;
+                    }
+                    let is_head = request.method() == b"HEAD";
+                    let reuse = may_reuse() && request.permits_reuse(version);
+                    return Some(Wire::Completion(Box::new(pool::completion::Reply {
+                        owner, version, is_head, reuse, may_close: matches!(next, Next::Close),
+                    })));
+                }
+                Some(Ok(DispatchOutcome::Response(outcome))) => {
                     let (mut response, normal) = match outcome {
                         Outcome::Normal(r) => (r, true), Outcome::Terminal(r) => (r, false),
                     };
@@ -1116,7 +1144,8 @@ pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
             match response_wire(decision, &Service::Compiled(router), config.response_body_limit, &mut body,
                 || index + 1 < max_requests && may_continue()).ok_or(io::ErrorKind::InvalidData)? {
                 Wire::Buffered(response, next) => (response, matches!(next, Next::Request)),
-                Wire::Stream(_, _, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) => (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false),
+                Wire::Stream(_, _, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) | Wire::Completion(_) =>
+                    (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false),
             }
         };
         drop(held);
@@ -1162,7 +1191,7 @@ pub mod testing {
         let mut body = BodyReader::memory(&complete);
         match response_wire(decision, &Service::Compiled(router), BODY_LIMIT, &mut body, || false)? {
             Wire::Buffered(wire, _) | Wire::Stream(wire, true, _) => Some(wire),
-            Wire::Stream(_, false, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) => None,
+            Wire::Stream(_, false, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) | Wire::Completion(_) => None,
         }
     }
 
