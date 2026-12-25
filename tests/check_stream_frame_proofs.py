@@ -7,6 +7,9 @@ Where the code must be accepted, the programs that ran are tied to their
 verdicts: the action graph of that very snapshot passes `check_stream_graph.py`,
 and each published program on disk has the bytes of the verdict that the graph
 copies it from. `--published RECORD` does the same for the checkout itself.
+With `--keep DIRECTORY` each of them leaves its whole action graph, its verdicts
+and its programs there, and `--replay DIRECTORY` checks all of it again from
+those files alone, on any machine with this checkout.
 """
 import argparse
 import collections
@@ -14,9 +17,11 @@ import hashlib
 import importlib.util
 import io
 import json
+import lzma
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -40,6 +45,10 @@ DOWNLOAD = "--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness|
 # The graph that `check_stream_graph.py` binds, as the workflow asks for it.
 QUERY = ("--output=jsonproto", "--include_commandline=true", "--include_artifacts=true", "--include_param_files=true",
          "deps(//:protocol_test) union deps(//tests:exchange_loopback_test)")
+# The runs whose code must be accepted, by the job that has them: the checkout's own, and those of the snapshot. Each keeps
+# its evidence in a folder of this name.
+CHECKOUT, SAME = "checkout", "equivalent helper"
+KEPT_RUNS = {"helpers": (CHECKOUT, SAME, "restored original helpers"), "writer": ("original writer", "restored original writer")}
 METHODS = ("open", "is_shut", "close", "took", "ending")
 
 # A step that offers nothing and stays where it is. It keeps what is still to come, so only the second contract of
@@ -363,7 +372,7 @@ def run_tests(directory):
     return completed
 
 
-def same_bytes(verdict, program, may_be_empty=False):
+def same_bytes(verdict, program, may_be_empty=False, runnable=True):
     """The program is a plain file with exactly the bytes of the verdict, and may be run. Returns their count and digest."""
     def opened(path, what):
         try:
@@ -381,7 +390,7 @@ def same_bytes(verdict, program, may_be_empty=False):
 
     with opened(verdict, "the verdict") as proved, opened(program, "the published program") as published:
         before, digest, size = (state(proved), state(published)), hashlib.sha256(), 0
-        if not before[1][4] & stat.S_IXUSR:
+        if runnable and not before[1][4] & stat.S_IXUSR:
             raise AssertionError(f"the published program can't be run: {program.name}")
         while True:
             left, right = proved.read(1 << 20), published.read(1 << 20)
@@ -398,38 +407,103 @@ def same_bytes(verdict, program, may_be_empty=False):
     return {"bytes": size, "sha256": digest.hexdigest()}
 
 
-def require_published(directory, rows, tests):
-    """The programs that these tests ran are their verdicts, byte for byte. The rows are what `check_stream_graph.py` bound
-    in the graph of this very folder: the exact path and artifact of each verdict and of the program copied from it."""
+def programs_of(rows, tests):
+    """The rows of these tests: exactly their programs, all in one folder of Bazel's, each tied to its own verdict. Returns the folder too."""
     kept = [row for row in rows if row["test"] in tests]
     wanted = sorted((test, program) for test in tests for program in guard.TESTS[test][0])
     folders = {row["program"].partition("/bin/")[0] + "/bin" for row in kept}
     if len(folders) != 1 or sorted((row["test"], row["program"].partition("/bin/")[2]) for row in kept) != wanted:
         raise AssertionError(f"the graph's record does not have exactly the programs of {sorted(tests)}")
-    if not os.path.samefile(directory / "bazel-bin", directory / folders.pop()):
-        raise AssertionError("bazel-bin is another folder than that of the graph")
-    found = []
     for row in kept:
         if row["verdict"] != row["program"] + ".verdict" or row["verdict_id"] == row["id"]:
             raise AssertionError(f"the graph's record does not tie {row['program']} to its own verdict")
-        # Fang has no tests with `io` clauses, and the pinned rules then leave the program for them as an empty file.
-        beside = row["program"].endswith("/" + guard.IO_TARGET.rpartition(":")[2])
-        found.append(row | same_bytes(directory / row["verdict"], directory / row["program"], may_be_empty=beside))
+    return kept, folders.pop()
+
+
+def compared(row, directory, runnable=True):
+    """The row with the size and digest of its program, which has the bytes of its verdict. Both are files below this folder."""
+    # Fang has no tests with `io` clauses, and the pinned rules then leave the program for them as an empty file.
+    beside = row["program"].endswith("/" + guard.IO_TARGET.rpartition(":")[2])
+    return row | same_bytes(directory / row["verdict"], directory / row["program"], beside, runnable)
+
+
+def require_published(directory, rows, tests):
+    """The programs that these tests ran are their verdicts, byte for byte. The rows are what `check_stream_graph.py` bound
+    in the graph of this very folder: the exact path and artifact of each verdict and of the program copied from it."""
+    (kept, folder), found = programs_of(rows, tests), []
+    if not os.path.samefile(directory / "bazel-bin", directory / folder):
+        raise AssertionError("bazel-bin is another folder than that of the graph")
+    for row in kept:
+        found.append(compared(row, directory))
         print(f"{row['program']} (artifact {row['id']}), which {row['test']} runs, is byte for byte its verdict (artifact "
               f"{row['verdict_id']}): {found[-1]['bytes']} bytes, SHA-256 {found[-1]['sha256']}", flush=True)
     return found
 
 
-def require_proved_programs(directory, name):
+def head():
+    """The commit that is checked out, whose snapshot is judged."""
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, stdout=subprocess.PIPE, text=True, timeout=60, check=True).stdout.strip()
+
+
+def keep_run(kept, name, graph, rows, directory):
+    """Keep all that ties the programs of one run to their verdicts: the graph as Bazel printed it, and both files of each."""
+    folder = kept / name.replace(" ", "-")
+    folder.mkdir(parents=True)
+    (folder / "graph.json.xz").write_bytes(lzma.compress(graph.encode("utf-8")))
+    for row in rows:
+        for path in (row["verdict"], row["program"]):
+            (folder / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(directory / path, folder / path)
+    record = {"head": head(), "graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(), "programs": rows}
+    (folder / "record.json").write_text(json.dumps(guard.shared.scrubbed(record), indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def replay(kept):
+    """Check what the runs of one job have kept, from its files alone: each graph again as a whole, and both files of each program.
+    The unchanged sources must have given the same programs each time, and the equivalent helper another one."""
+    names = {name.replace(" ", "-"): name for part in KEPT_RUNS.values() for name in part}
+    found = {path.name for path in kept.iterdir()}
+    if found not in [{name.replace(" ", "-") for name in part} for part in KEPT_RUNS.values()]:
+        raise AssertionError(f"these are not the kept runs of one job: {sorted(found)}")
+    programs = {}
+    for folder, name in names.items():
+        if folder not in found:
+            continue
+        where, tests = kept / folder, sorted(guard.TESTS) if name == CHECKOUT else ["//:protocol_test"]
+        graph = lzma.decompress((where / "graph.json.xz").read_bytes()).decode("utf-8")
+        rows, _ = programs_of(guard.check(json.loads(graph), guard.sources_of(ROOT))["published"], tests)
+        files = {"graph.json.xz", "record.json", *(row[file] for row in rows for file in ("verdict", "program"))}
+        held = {path.relative_to(where).as_posix() for path in where.rglob("*") if path.is_symlink() or not path.is_dir()}
+        if held != files:
+            raise AssertionError(f"{name} keeps other files than its graph names: {sorted(held ^ files)}")
+        # An artifact that was downloaded has lost the right to run a file. The run itself has checked that.
+        rows = [compared(row, where, runnable=False) for row in rows]
+        record = {"head": head(), "graph_sha256": hashlib.sha256(graph.encode("utf-8")).hexdigest(), "programs": rows}
+        if json.loads((where / "record.json").read_text(encoding="utf-8")) != record:
+            raise AssertionError(f"the record of {name} does not follow from the files that it keeps, at this commit")
+        programs[name] = {row["program"]: row["sha256"] for row in rows if row["test"] == "//:protocol_test"}
+        print(f"{name}: its graph is accepted again, and {', '.join(row['program'].rpartition('/')[2] + ' ' + row['sha256'] for row in rows)}", flush=True)
+    changed = programs.pop(SAME, None)
+    first, *others = programs.values()
+    if any(other != first for other in others):
+        raise AssertionError("the same sources gave different programs")
+    if changed == first:
+        raise AssertionError("the equivalent helper gave the program of the unchanged one, so it was not built")
+
+
+def require_proved_programs(directory, name, kept=None):
     """What the tests of this folder have just run is what its proofs were checked for: its own action graph is bound as a
-    whole, and the programs on disk are the verdicts of that graph."""
+    whole, and the programs on disk are the verdicts of that graph. `kept` is where the evidence stays."""
     # The same options as the run before it, so that the graph is the one that it built from.
     asked = bazel(directory, "aquery", "--nocache_test_results", *QUERY, errors=subprocess.PIPE)
     if asked.returncode != 0:
         raise AssertionError(f"no action graph for {name}: {asked.stderr[-2000:]}")
     print(f"{name}: SHA-256 of its action graph: {hashlib.sha256(asked.stdout.encode('utf-8')).hexdigest()}", flush=True)
     rows = guard.check(json.loads(asked.stdout), guard.sources_of(directory))["published"]
-    return require_published(directory, rows, ["//:protocol_test"])
+    found = require_published(directory, rows, ["//:protocol_test"])
+    if kept:
+        keep_run(kept, name, asked.stdout, found, directory)
+    return found
 
 
 def declared_tests(work):
@@ -727,8 +801,9 @@ def require_lemmas(run, lemmas, read):
             raise AssertionError(f"{owner} must reject {sorted(lemmas)}, and rejects {sorted(rejecting)}, {other}")
 
 
-def main(part=None):
-    """Both parts, or only the controls of the checked helpers or of the writer. Hosted runs do these side by side."""
+def main(part=None, kept=None):
+    """Both parts, or only the controls of the checked helpers or of the writer. Hosted runs do these side by side. `kept` is a
+    folder for the evidence of the runs that must be accepted."""
     missing = [description for description, case in NAMED if case not in CASES]
     if missing:
         raise AssertionError(f"named controls that the broad check does not have: {missing}")
@@ -774,7 +849,7 @@ def main(part=None):
             if build(work).returncode != 0:
                 raise AssertionError("equivalent helper did not prove")
             require_passed_tests(run_tests(work), "equivalent helper", inventory)
-            require_proved_programs(work, "equivalent helper")
+            require_proved_programs(work, "equivalent helper", kept)
             print(f"equivalent helper accepted, and passes all {len(inventory)} tests", flush=True)
             restore()
 
@@ -810,14 +885,14 @@ def main(part=None):
             if build(work).returncode != 0:
                 raise AssertionError("restored original helpers did not prove")
             require_passed_tests(run_tests(work), "restored original helpers", inventory)
-            require_proved_programs(work, "restored original helpers")
+            require_proved_programs(work, "restored original helpers", kept)
             print(f"restored original helpers accepted, and pass all {len(inventory)} tests; rejected {len(CASES)} "
                   f"defects in the quick trial, and {len(NAMED)} named and {len(SHARED_CASES)} shared defects in the "
                   "full build", flush=True)
 
         def check_writer():
             require_passed_tests(run_tests(work), "original writer", inventory)
-            require_proved_programs(work, "original writer")
+            require_proved_programs(work, "original writer", kept)
             print(f"original writer passes all {len(inventory)} tests", flush=True)
 
             for name, panics, old, new in RUNTIME:
@@ -828,7 +903,7 @@ def main(part=None):
                 restore()
 
             require_passed_tests(run_tests(work), "restored original writer", inventory)
-            require_proved_programs(work, "restored original writer")
+            require_proved_programs(work, "restored original writer", kept)
             print(f"restored original writer passes all {len(inventory)} tests; rejected {len(RUNTIME)} defects of the writer "
                   "by wire test", flush=True)
 
@@ -849,10 +924,19 @@ if __name__ == "__main__":
     parser.add_argument("--published", type=Path, metavar="RECORD", help="only compare the programs in this checkout with the verdicts "
                         "that this record of `check_stream_graph.py` ties them to")
     parser.add_argument("--record", type=Path, help="with --published: write what was compared, as JSON")
+    parser.add_argument("--graph", type=Path, help="with --published and --keep: the graph that the record was made from")
+    parser.add_argument("--keep", type=Path, metavar="DIRECTORY", help="leave the graph, the verdicts and the programs of each accepted run there")
+    parser.add_argument("--replay", type=Path, metavar="DIRECTORY", help="only check what the runs of one job have left there")
     options = parser.parse_args()
-    if options.published:
+    if bool(options.published and options.keep) != bool(options.graph):
+        parser.error("--graph belongs to --published with --keep")
+    if options.replay:
+        replay(options.replay)
+    elif options.published:
         rows = require_published(ROOT, json.loads(options.published.read_text(encoding="utf-8"))["published"], sorted(guard.TESTS))
         if options.record:
             options.record.write_text(json.dumps(guard.shared.scrubbed(rows), indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        if options.keep:
+            keep_run(options.keep, CHECKOUT, options.graph.read_text(encoding="utf-8"), rows, ROOT)
     else:
-        main(options.part)
+        main(options.part, options.keep)

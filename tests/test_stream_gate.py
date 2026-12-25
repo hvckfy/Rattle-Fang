@@ -4,13 +4,17 @@ Without arguments: what a refused build and a test run print, each accepted as
 it is and refused with one thing altered. With an action graph: the same for
 the graph, which hosted CI makes. Every refusal must have its own reason.
 """
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
+import lzma
 import multiprocessing
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 import types
@@ -567,6 +571,102 @@ class Published(unittest.TestCase):
         (self.root / "bazel-bin").unlink()
         (self.root / "bazel-bin").symlink_to(self.root)
         self.refused("another folder")
+
+    def kept(self, part="helpers"):
+        """What the runs of one job leave, with a stand-in for the graph and for the check of it."""
+        folder, runs = self.root / "kept", self.root / "runs"
+        shutil.rmtree(folder, ignore_errors=True)
+        for name in gate.KEPT_RUNS[part]:
+            rows = self.rows if name == gate.CHECKOUT else self.rows[:2]
+            shutil.rmtree(runs, ignore_errors=True)
+            for row in rows:
+                for path in (row["verdict"], row["program"]):
+                    (runs / path).parent.mkdir(parents=True, exist_ok=True)
+                    (runs / path).write_bytes(b"" if "_io_" in path else self.bytes + (b"same" if name == gate.SAME else b""))
+                    (runs / path).chmod(0o555)
+            gate.keep_run(folder, name, json.dumps({"published": self.rows, "of": name}), [gate.compared(row, runs) for row in rows], runs)
+        return folder
+
+    def replay(self, folder):
+        found = io.StringIO()
+        with contextlib.redirect_stdout(found), unittest.mock.patch.object(guard, "check", lambda graph, code: graph), \
+                unittest.mock.patch.object(gate.guard, "check", lambda graph, code: graph):
+            gate.replay(folder)
+        return found.getvalue()
+
+    def test_what_a_run_leaves_is_accepted_again(self):
+        for part, names in gate.KEPT_RUNS.items():
+            folder = self.kept(part)
+            self.assertEqual([line.partition(": its graph is accepted again")[0] for line in self.replay(folder).splitlines()], list(names))
+            # A second run of the same name may not take the place of the first.
+            with self.assertRaises(FileExistsError):
+                gate.keep_run(folder, names[0], "{}", [], self.root)
+            # A download does not keep the right to run a file.
+            for path in folder.rglob("*"):
+                if path.is_file():
+                    path.chmod(0o444)
+            self.replay(folder)
+
+    def test_whatever_is_changed_in_what_a_run_left_is_refused(self):
+        name, base, same = "restored-original-helpers", self.FOLDER, "equivalent-helper"
+
+        def files(run, content, *names):
+            def change(folder):
+                for one in names:
+                    self.write(folder / run / base / one, content)
+            return change
+
+        def record(edit):
+            def change(folder):
+                path = folder / name / "record.json"
+                found = json.loads(path.read_text())
+                edit(found)
+                path.write_text(json.dumps(found))
+            return change
+
+        def graph(edit, sealed):
+            """Another graph, whose digest the record may have too."""
+            def change(folder):
+                path = folder / name / "graph.json.xz"
+                found = json.loads(lzma.decompress(path.read_bytes()))
+                edit(found)
+                text = json.dumps(found).encode()
+                path.write_bytes(lzma.compress(text))
+                if sealed:
+                    record(lambda held: held.update(graph_sha256=hashlib.sha256(text).hexdigest()))(folder)
+            return change
+
+        def everywhere(run, content):
+            """Both files of the program and the record, all changed alike."""
+            def change(folder):
+                files(run, content, "protocol_test_harness", "protocol_test_harness.verdict")(folder)
+                path = folder / run / "record.json"
+                found = json.loads(path.read_text())
+                found["programs"][0].update(bytes=len(content), sha256=hashlib.sha256(content).hexdigest())
+                path.write_text(json.dumps(found))
+            return change
+        both = ("protocol_test_harness", "protocol_test_harness.verdict")
+        for change, reason in (
+                (files(name, b"x", both[0]), "differs from its verdict"), (files(name, b"x", both[1]), "differs from its verdict"), (files(name, b"x", *both), "does not follow from the files"),
+                (files(name, b"", *both), "is empty"), (everywhere(name, b"other"), "the same sources gave different programs"), (everywhere(same, self.bytes), "so it was not built"),
+                (lambda folder: (folder / name / base / both[0]).unlink(), "keeps other files"), (lambda folder: (folder / name / "more").write_text("x"), "keeps other files"),
+                (lambda folder: (folder / name / "link").symlink_to("record.json"), "keeps other files"), (lambda folder: shutil.rmtree(folder / name), "not the kept runs of one job"),
+                (lambda folder: (folder / "original-writer").mkdir(), "not the kept runs of one job"),
+                (lambda folder: ((folder / name / base / both[1]).unlink(), (folder / name / base / both[1]).symlink_to(both[0])), "missing or a link"),
+                (record(lambda found: found.update(head="0" * 40)), "does not follow from the files"), (record(lambda found: found.update(more=1)), "does not follow from the files"),
+                (record(lambda found: found["programs"][0].update(sha256="0" * 64)), "does not follow from the files"), (record(lambda found: found["programs"].pop()), "does not follow from the files"),
+                (graph(lambda found: found.update(of="x"), False), "does not follow from the files"),
+                (graph(lambda found: found["published"][0].update(id=99), True), "does not follow from the files"),
+                (graph(lambda found: found["published"].pop(0), True), "exactly the programs")):
+            folder = self.kept()
+            change(folder)
+            with self.subTest(reason=reason), self.assertRaisesRegex(AssertionError, reason):
+                self.replay(folder)
+
+    def test_a_replay_checks_the_graph_itself(self):
+        """The stand-in of the other tests has no part in this: what is kept there is no graph that the guard accepts."""
+        with self.assertRaises((AssertionError, KeyError)):
+            gate.replay(self.kept())
 
     def test_the_files_that_a_cache_must_leave(self):
         """The pattern that Bazel gets names each verdict and program that is compared, and nothing else."""
