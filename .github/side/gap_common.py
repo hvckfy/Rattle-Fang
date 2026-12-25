@@ -80,8 +80,19 @@ def load(client, port, cpus, clients, batch, total, rate=0, extra=(), env=None):
     if report["errors"] or not rate:
         return seconds, count, {"errors": len(report["errors"]), "rps": round(count / seconds)}
     latency = sorted(report["latency_ns"])
+    # A request with a dial time is the first one of its connection.
+    first = sorted(t for t, dial in zip(report["latency_ns"], report["dial_ns"]) if dial)
+    kept = sorted(t for t, dial in zip(report["latency_ns"], report["dial_ns"]) if not dial)
+    dials = sorted(filter(None, report["dial_ns"]))
+    edge, per = latency[math.ceil(count * 0.99) - 1], total // clients
+    slow = [i for i, t in enumerate(report["latency_ns"]) if t >= edge]
+    after = [i for i in slow if i % per and report["dial_ns"][i - 1]]
+    kinds = {"first": len(first), "slow_first": sum(report["dial_ns"][i] != 0 for i in slow) / len(slow), "slow_second": len(after) / len(slow),
+             "slow_early": sum(i % per < 4 for i in slow) / len(slow)}
+    for name, values in (("first", first), ("kept", kept), ("dial", dials)):
+        kinds.update({f"{name}_p{q}": values[math.ceil(len(values) * q / 100) - 1] / 1e6 for q in (50, 90, 99) if values})
     load = harness.rate_metrics(report, rate, len(cpus.split(",")))
-    return seconds, count, {"errors": 0, "rps": round(count / seconds), "connections": report["connections"],
+    return seconds, count, {"errors": 0, "rps": round(count / seconds), "connections": report["connections"], "kinds": kinds,
                             **{f"p{q}_ms": latency[math.ceil(count * q / 100) - 1] / 1e6 for q in (50, 95, 99, 99.9)},
                             "client_us": round(report["cpu_ns"] / count / 1000, 2), "client_peak_kb": usage.ru_maxrss, "load": load,
                             # The whole client process, with its start and the JSON report.
