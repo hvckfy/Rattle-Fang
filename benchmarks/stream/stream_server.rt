@@ -1,0 +1,69 @@
+#![dialect(Rust)]
+
+use fang::{App, ConcurrentConfig, Response, Server, ServerConfig, StreamWriter};
+use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+/// Every stream has this many units. The load client knows the number and the bytes on its own.
+const UNITS: usize = 512;
+
+/// Call `write` until it fails or the stream has all its units, and add the number of successes on every way out.
+fn submit<F: FnMut() -> bool>(submitted: &AtomicUsize, mut write: F) -> bool {
+    let mut done = 0;
+    while done < UNITS && write() { done += 1; }
+    submitted.fetch_add(done, Ordering::Relaxed);
+    done == UNITS
+}
+
+/// The payload lies behind an `Arc`, so that the compiler cannot build a writer for one constant text.
+fn events(app: &mut App, path: &[u8], text: String, submitted: &Arc<AtomicUsize>) -> io::Result<()> {
+    let (text, submitted) = (Arc::new(text), submitted.clone());
+    app.get(path, move |_, _| {
+        let (text, submitted) = (text.clone(), submitted.clone());
+        Ok(Response::sse(move |stream: &mut StreamWriter| {
+            if submit(&submitted, || stream.send_data(text.as_str()).is_ok()) { Ok(()) } else { Err("stream ended early") }
+        }))
+    })
+}
+
+fn main() -> io::Result<()> {
+    let submitted = Arc::new(AtomicUsize::new(0));
+    let mut app = App::new();
+    app.get(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
+    let total = submitted.clone();
+    let mut unit = Vec::new();
+    for _ in 0..4 { unit.extend_from_slice(b"0123456789abcdef"); }
+    let unit = Arc::new(unit);
+    app.get(b"/raw", move |_, _| {
+        let (unit, submitted) = (unit.clone(), total.clone());
+        Ok(Response::stream(move |stream: &mut StreamWriter| {
+            if submit(&submitted, || stream.write(unit.as_slice()).is_ok()) { Ok(()) } else { Err("stream ended early") }
+        }))
+    })?;
+    events(&mut app, b"/lines", String::from("first line\nsecond line\nthird line"), &submitted)?;
+    let mut line = String::new();
+    for _ in 0..64 { line.push_str("0123456789abcdef"); }
+    events(&mut app, b"/long", line, &submitted)?;
+    let router = app.into_router()?;
+    // The settings of the ordinary benchmark server.
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let limits = ConcurrentConfig { workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO };
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            // The harness writes one byte after all clients have disconnected.
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, limits);
+        control.join().unwrap()?;
+        println!("SUBMITTED {}", submitted.load(Ordering::Relaxed));
+        served
+    })
+}

@@ -184,6 +184,50 @@ In the stream, idle and active cases any error, missing response or wrong body m
 
 **Limitations.** It covers plain HTTP/2 only: not TLS, dynamic-table stress, flow-control stalls, or more load than this generator is known to produce. `fang-http2-comparison-<attempt>` contains `summary.md`, `results.json` with the order, every latency, ending and counter, `hashes.txt` with the digests of both, and the server's standard error for each sample. A run that was stopped early leaves its samples in `progress.jsonl`.
 
+## Stream comparison
+
+Use the [stream comparison](../.github/workflows/stream-comparison.yml) when a change touches how Fang writes [chunked responses or server-sent events](../src/stream.rt). The routine matrix only holds idle event streams beside other requests. This one is opt-in, and its samples do not mix with those of another matrix.
+
+- On a pull request, the `benchmark-stream` label compares the event's exact base commit with the exact head. The label starts the run at once, and each later push starts a new one until the label is removed.
+- For a fixed pair, give two full commit hashes to a manual run:
+
+```sh
+gh workflow run stream-comparison.yml --repo hvckfy/Rattle-Fang --ref <branch> -f base=<full-commit> -f head=<full-commit>
+```
+
+| Workload | One response | Requests in a sample |
+| --- | --- | ---: |
+| `raw` | 512 chunks of 64 bytes, 70 on the wire | 1,024 |
+| `lines` | 512 events of three short lines, 59 bytes each on the wire | 1,024 |
+| `long` | 512 events of one 1,024-byte line, 1,039 bytes each on the wire | 1,024 |
+| `plaintext` | the plain keep-alive response, 16 on each connection, as the ordinary control | 65,536 |
+
+Sixteen clients each send one request at a time to a fresh [server](../benchmarks/stream/stream_server.rt) with the settings of the routine one. Fang ends the connection after a stream, so each stream has a connection of its own. The [client](../benchmarks/stream/client/main.go) has its own definition of every response and compares each byte: the head, all units, the terminal chunk, the end of the connection and nothing after it.
+
+**Two independent builds of each commit.** Each of the four builds runs its own compiler and proof actions for Fang and the server. Only the proofs of Rattle's own library may come from a cache, and Bazel's execution log must show that. The two builds of a commit must be identical byte for byte, or the run stops. Every server needs the no-fallback, zero-axiom verdict of the [HTTP/2 comparison](#http2-comparison). Each repetition uses new copies of the four files.
+
+**The order** is balanced as in the [controlled comparison](#controlled-comparison): within a workload one build runs, then the other twice, then the first again. A recorded seed shuffles which copy goes where, and the order of the rows and of the workloads.
+
+**Three counts must agree in every sample.** Offered is what the workload asks for. Submitted is how often the writer returned success, counted by the server's own handler, with the warm-up. Received is what the client compared. Any error, timeout, cancelled request or difference makes the sample invalid, and the first invalid sample ends the run.
+
+**System calls** are counted with `strace` after all timed samples, if the runner has it. Otherwise the summary says that they are unavailable. The count of a request is the difference of two runs of different length, so that starting and stopping the server does not take part.
+
+**Start with an A/A run.** Take a pair whose library is the same, for example a pull request that changes no library code. Its `results.json` must pass the gate, which computes everything again from the raw latencies and requires identical servers:
+
+```sh
+python3 -I benchmarks/stream/stream_pair.py gate <artifact-directory>
+```
+
+The gate decides whether the run is valid, and not whether it is quiet: about one interval in twenty misses zero by chance. For each metric the summary gives the **resolution**, half the width of the A/B interval. A real change smaller than that would likely go unnoticed. `replay` does the same for a run with two different servers.
+
+**Reading the result.**
+
+- One run on a shared runner is not a performance claim and shows no cause.
+- Client and server share all CPUs over loopback, so a change of the server's cost moves rates and latencies by less than its own size. Server CPU per request is the more direct measure. Per unit, it is that of the whole stream divided by 512.
+- If the client used more CPU time than the server, or both together less than 85% of all CPUs, the summary does not compare rates.
+- When single units arrive is not measured. One read returns many of them, so that would describe the client. A submitted unit is not a delivered one.
+- P99.9 needs ten observations beyond it. For streams the summary shows it over all samples of a build, without an interval.
+
 ## Latency matrix
 
 Select `matrix=latency` to judge a scheduling change. On a pull request, the `benchmark-regression` label instead compares its head with the event's exact base commit on the same runner. It runs both payloads and connection modes at 16, 64, 256 and 1,024 clients with 65,536 requests per sample, 16 times the routine volume. `revisions` lists other Fang commits by full hash, separated by spaces. One job builds the dispatched commit and every listed commit with the same proof-enabled target, then runs all of them, Gin and Axum on the same runner:
