@@ -57,7 +57,7 @@ import collections
 import functools
 import importlib.util
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 
 _SPEC = importlib.util.spec_from_file_location("check_proof_graph", Path(__file__).with_name("check_proof_graph.py"))
@@ -790,7 +790,11 @@ def reduced(raw, code, kept=False):
 def toolchain_of(text):
     """The files of the compiler's repository that a graph names, by their path in that repository."""
     graph = Graph(json.loads(text))
-    return sorted(path.removeprefix(RATTLE + "/") for path in graph.paths.values() if path.startswith(RATTLE + "/"))
+    found = sorted(path.removeprefix(RATTLE + "/") for path in graph.paths.values() if path.startswith(RATTLE + "/"))
+    # Each is opened below that repository, so none may climb out of it or be another spelling of a path.
+    strange = sum(path.startswith("/") or path != PurePosixPath(path).as_posix() or ".." in path.split("/") or not path.isprintable() for path in found)
+    refuse_unless(not strange, f"paths of the compiler's repository that are not plain: {strange}")
+    return found
 
 
 if __name__ == "__main__":

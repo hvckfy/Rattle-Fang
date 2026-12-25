@@ -490,14 +490,26 @@ def sources_digest(root, equivalent=False):
     return digest_of(files)
 
 
-def files_below(path):
+def inside(root, path):
+    """Where this really is, once every link on the way is followed. Nothing outside of the root is looked at or read."""
+    try:
+        real = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise AssertionError("the compiler's repository at hand lacks a file of this build, or has a link that leads nowhere") from None
+    if not real.is_relative_to(root):
+        raise AssertionError("a path in the compiler's repository leads out of it")
+    return real
+
+
+def files_below(root, path):
     """Every file here and below, also behind a link to a folder: the compiler's repository has its proof library that way."""
-    if path.is_dir():
-        if path.is_symlink() and path.resolve() in path.parent.resolve().joinpath("x").parents:
+    real = inside(root, path)
+    if real.is_dir():
+        if path.is_symlink() and real in path.parent.resolve().joinpath("x").parents:
             raise AssertionError("a folder of the compiler's repository is a link to one that it is in")
         for inner in path.iterdir():
-            yield from files_below(inner)
-    elif path.is_file():
+            yield from files_below(root, inner)
+    elif real.is_file():
         yield path
 
 
@@ -506,14 +518,14 @@ def toolchain(graph):
     for one, and what the steps of this graph read there. None where that repository is not at hand."""
     if "RATTLE_WORKSPACE" not in os.environ:
         return None
-    root, found = Path(os.environ["RATTLE_WORKSPACE"]), hashlib.sha256()
-    paths = {path.relative_to(root).as_posix() for name in COMPILER for path in files_below(root / name)}
+    root, found = Path(os.environ["RATTLE_WORKSPACE"]).resolve(strict=True), hashlib.sha256()
+    paths = {path.relative_to(root).as_posix() for name in COMPILER if os.path.lexists(root / name) for path in files_below(root, root / name)}
     paths |= set(guard.toolchain_of(graph))
-    missing = sum(not (root / path).is_file() for path in (*paths, *COMPILER[:2]))
+    missing = sum(not os.path.lexists(root / path) or not inside(root, root / path).is_file() for path in (*paths, *COMPILER[:2]))
     if missing:
         raise AssertionError(f"the compiler's repository at hand lacks files of this build: {missing}")
     for path in sorted(paths):
-        with open(root / path, "rb") as handle:
+        with open(inside(root, root / path), "rb") as handle:
             found.update(f"{hashlib.file_digest(handle, 'sha256').hexdigest()}  {path}\n".encode("utf-8"))
     return {"files": len(paths), "sha256": found.hexdigest()}
 
@@ -594,7 +606,8 @@ def replay(kept):
         printed, compiler = (json.loads(text).get(key) for key in ("printed_graph_sha256", "toolchain"))
         if type(printed) is not str or not re.fullmatch("[0-9a-f]{64}", printed):
             raise AssertionError(f"{name} does not say which graph Bazel printed")
-        if type(compiler) is not dict or set(compiler) != {"files", "sha256"} or type(compiler["files"]) is not int or not re.fullmatch("[0-9a-f]{64}", str(compiler["sha256"])):
+        if type(compiler) is not dict or set(compiler) != {"files", "sha256"} or type(compiler["files"]) is not int or compiler["files"] <= 0 \
+                or type(compiler["sha256"]) is not str or not re.fullmatch("[0-9a-f]{64}", compiler["sha256"]):
             raise AssertionError(f"{name} does not say which files of the compiler's repository it had")
         if toolchain(graph) not in (None, compiler):
             raise AssertionError(f"the compiler's repository at hand is not the one that {name} was built with")

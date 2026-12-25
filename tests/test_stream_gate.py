@@ -785,6 +785,17 @@ class Published(unittest.TestCase):
         record(lambda found: found["toolchain"].update(files=4))(folder)
         with self.assertRaisesRegex(AssertionError, "had other files of the compiler's repository"):
             self.replay(folder, None)
+        # Nor can the runs vouch for each other with something that is no count and no digest, the same in each of them.
+        for wrong in (dict(files=0), dict(files=-1), dict(files=True), dict(files=3.0), dict(files="3"), dict(files=None), dict(sha256=int("1" * 64)), dict(sha256="C" * 64), dict(sha256="c" * 63), dict(sha256="c" * 65),
+                      dict(sha256="c" * 64 + "\n"), dict(sha256=["c" * 64]), dict(sha256=None)):
+            folder = self.kept()
+            for path in folder.glob("*/record.json"):
+                found = json.loads(path.read_text())
+                found["toolchain"].update(wrong)
+                path.write_text(json.dumps(found, indent=1, sort_keys=True) + "\n")
+            for compiler in (None, {"files": 3, "sha256": "c" * 64}):
+                with self.subTest(wrong=wrong, at_hand=compiler is not None), self.assertRaisesRegex(AssertionError, "which files of the compiler's repository"):
+                    self.replay(folder, compiler)
         for path in ("s3cr3t", "s3cr3t/more"):
             folder = self.kept()
             (folder / Path(path).parts[0] if "/" not in path else folder / name / path).mkdir(parents=True)
@@ -955,6 +966,36 @@ class Published(unittest.TestCase):
                 gate.toolchain(graph)
             (folder / "library/std/again").unlink()
             self.assertEqual(gate.toolchain(graph), found)
+            # A link may lead to another place in the repository, and nowhere else. What it leads to there is neither read nor named.
+            outside = self.root / "rattle-s3cr3t"
+            (outside / "more").mkdir(parents=True)
+            (outside / "file.rt").write_text("s3cr3t")
+            (outside / "more/file.rt").write_text("s3cr3t")
+            opened = []
+            for name, target in (("library/std/out.rt", outside / "file.rt"), ("library/std/out.rt", "../../../rattle-s3cr3t/file.rt"), ("antt/out", outside), ("antt/out", "../../rattle-s3cr3t/more"), ("logic/none", "s3cr3t"),
+                                 ("logic/none", outside / "s3cr3t"), ("logic/none", "none"), ("build/rattle", outside / "file.rt"), ("bazel/run_tests.sh", outside / "file.rt"), ("MODULE.bazel", outside / "file.rt")):
+                content = (folder / name).read_text() if (folder / name).is_file() else None
+                if content is not None:
+                    (folder / name).unlink()
+                (folder / name).symlink_to(target)
+                with self.subTest(name=name, target=target), unittest.mock.patch.object(gate, "open", lambda path, mode: opened.append(Path(path)) or open(path, mode), create=True), \
+                        self.assertRaisesRegex(AssertionError, "leads nowhere" if "none" in name else "leads out of it$") as caught:
+                    gate.toolchain(graph)
+                self.assertNotIn("s3cr3t", str(caught.exception))
+                (folder / name).unlink()
+                if content is not None:
+                    (folder / name).write_text(content)
+            self.assertFalse([path for path in opened if not path.is_relative_to(folder.resolve())])
+            self.assertEqual(gate.toolchain(graph), found)
+            # The repository itself may be behind a link.
+            (self.root / "behind").symlink_to(folder)
+            with unittest.mock.patch.dict(os.environ, {"RATTLE_WORKSPACE": str(self.root / "behind")}):
+                self.assertEqual(gate.toolchain(graph), found)
+            # The graph is not trusted for its paths either.
+            for wrong in ("..", ".", "", "run_tests.sh/../../../rattle-s3cr3t/file.rt", "../../rattle-s3cr3t/file.rt", "/run_tests.sh", "./run_tests.sh", "run_tests.sh/", "run_tests.sh\n"):
+                self.assertEqual(graph.count('"run_tests.sh"'), 1)
+                with self.subTest(wrong=wrong), self.assertRaisesRegex(AssertionError, "that are not plain: 1$") as caught:
+                    gate.toolchain(graph.replace('"run_tests.sh"', json.dumps(wrong)))
             del os.environ["RATTLE_WORKSPACE"]
             self.assertIsNone(gate.toolchain(graph))
 
