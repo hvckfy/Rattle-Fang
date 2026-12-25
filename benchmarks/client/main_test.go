@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,6 +50,11 @@ func TestMeasureConnectionPolicies(t *testing.T) {
 			if len(got.LatencyNS) != 10 || len(got.Errors) != 0 ||
 				got.Connections != tc.connections || int(accepted.Load()) != 2*tc.connections {
 				t.Fatalf("unexpected result: %+v, accepted=%d", got, accepted.Load())
+			}
+			for _, unpaced := range []result{plain, got} {
+				if unpaced.HeartbeatNS != 0 || unpaced.HeartbeatExpirations != 0 || unpaced.HeartbeatError != "" {
+					t.Fatalf("a measurement without a rate has a heartbeat: %+v", unpaced)
+				}
 			}
 			if len(got.Workers) != 2 {
 				t.Fatal("missing worker timelines")
@@ -191,34 +198,131 @@ func TestAwaitSplitsTheDelay(t *testing.T) {
 	}
 }
 
-func TestPeriodicTimerExpiresUntilItIsClosed(t *testing.T) {
+// fakeTimer returns one read per step and waits for Close after the last one.
+type fakeTimer struct {
+	steps  chan func([]byte) (int, error)
+	closed chan struct{}
+}
+
+func (timer *fakeTimer) Read(p []byte) (int, error) {
+	select {
+	case step := <-timer.steps:
+		return step(p)
+	case <-timer.closed:
+		return 0, os.ErrClosed
+	}
+}
+
+func (timer *fakeTimer) Close() error {
+	close(timer.closed)
+	return nil
+}
+
+func expire(n int, count uint64) func([]byte) (int, error) {
+	return func(p []byte) (int, error) {
+		binary.NativeEndian.PutUint64(p, count)
+		return n, nil
+	}
+}
+
+func TestHeartbeatReportsBrokenReads(t *testing.T) {
+	broken := errors.New("broken timer")
+	for name, step := range map[string]func([]byte) (int, error){
+		"failed": func([]byte) (int, error) { return 0, broken },
+		"ended":  func([]byte) (int, error) { return 0, io.EOF },
+		"short":  expire(4, 1),
+		"zero":   expire(8, 0),
+		"closed": func([]byte) (int, error) { return 0, os.ErrClosed }, // Without a stop.
+	} {
+		t.Run(name, func(t *testing.T) {
+			timer := &fakeTimer{steps: make(chan func([]byte) (int, error)), closed: make(chan struct{})}
+			go func() { timer.steps <- step }()
+			if beat, err := newHeartbeat(timer); beat != nil || err == nil {
+				t.Fatalf("a timer without a valid expiration starts: %v", err)
+			}
+
+			// The same read after a valid expiration fails the measurement that is running.
+			timer = &fakeTimer{steps: make(chan func([]byte) (int, error)), closed: make(chan struct{})}
+			go func() { timer.steps <- expire(8, 3) }()
+			beat, err := newHeartbeat(timer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			timer.steps <- step
+			beat.ended <- <-beat.ended // The reader ends before the stop.
+			if err := beat.stop(); err == nil {
+				t.Fatal("stop hides the failed read")
+			}
+			if got := beat.expirations.Load(); got != 3 {
+				t.Fatalf("counted %d expirations, want 3", got)
+			}
+		})
+	}
+}
+
+func TestHeartbeatFailureIsNotARequestError(t *testing.T) {
+	timer := &fakeTimer{steps: make(chan func([]byte) (int, error)), closed: make(chan struct{})}
+	go func() { timer.steps <- expire(8, 1) }()
+	open := openTimer
+	openTimer = func() (io.ReadCloser, error) { return timer, nil }
+	defer func() { openTimer = open }()
+	var requests atomic.Int32
+	server := plaintextServer(func() {
+		if requests.Add(1) == 1 {
+			timer.steps <- expire(8, 0) // Returns when the reader takes it.
+		}
+	})
+	defer server.Close()
+	want, _ := lookup("plaintext")
+	got := measure(server.Listener.Addr().String(), want, 2, 4, 4, false, 0, 100)
+	if len(got.LatencyNS) != 8 || len(got.Errors) != 0 {
+		t.Fatalf("the requests do not all count as successes: %+v", got)
+	}
+	if got.HeartbeatError == "" || !got.failed() {
+		t.Fatalf("the failed heartbeat is hidden: %+v", got)
+	}
+}
+
+func TestHeartbeatMustCoverTheSchedule(t *testing.T) {
+	timer := &fakeTimer{steps: make(chan func([]byte) (int, error)), closed: make(chan struct{})}
+	go func() { timer.steps <- expire(8, 1) }() // The timer never expires again.
+	open := openTimer
+	openTimer = func() (io.ReadCloser, error) { return timer, nil }
+	defer func() { openTimer = open }()
+	server := plaintextServer(func() {})
+	defer server.Close()
+	want, _ := lookup("plaintext")
+	got := measure(server.Listener.Addr().String(), want, 1, 4, 4, false, 0, 100)
+	if len(got.LatencyNS) != 4 || len(got.Errors) != 0 || got.HeartbeatExpirations != 0 ||
+		got.HeartbeatError == "" || !got.failed() {
+		t.Fatalf("the stalled heartbeat is hidden: %+v", got)
+	}
+}
+
+func TestHeartbeatRunsUntilItIsStopped(t *testing.T) {
 	timer, err := periodicTimer(time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 3 {
-		var expirations [8]byte
-		if n, err := timer.Read(expirations[:]); err != nil || n != 8 || binary.NativeEndian.Uint64(expirations[:]) == 0 {
-			t.Fatalf("read %d bytes, expirations %v, error %v", n, expirations, err)
-		}
-	}
-	timer.Close()
-
-	// Closing the timer also ends a read that waits for an expiration.
-	timer, err = periodicTimer(time.Hour)
+	beat, err := newHeartbeat(timer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() {
-		drain(timer)
-		close(done)
-	}()
-	timer.Close()
+	first := beat.expirations.Load()
+	for deadline := time.Now().Add(timeout); beat.expirations.Load() == first; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the timer expired only once")
+		}
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- beat.stop() }()
 	select {
-	case <-done:
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
 	case <-time.After(timeout):
-		t.Fatal("the timer is still read after it was closed")
+		t.Fatal("stop does not end the reader")
 	}
 }
 
@@ -237,6 +341,11 @@ func TestRateCountsTheDelayBehindASlowResponse(t *testing.T) {
 	if len(got.Errors) != 0 || got.Connections != 2 || len(got.LatencyNS) != 8 ||
 		len(got.BlockedNS) != 8 || len(got.LateNS) != 8 || len(got.DialNS) != 8 || got.CPUNS <= 0 {
 		t.Fatalf("unexpected result: %+v", got)
+	}
+	// The slow response alone takes many intervals.
+	if got.HeartbeatNS != heartbeatInterval.Nanoseconds() || got.HeartbeatExpirations == 0 ||
+		got.HeartbeatError != "" || got.failed() {
+		t.Fatalf("the heartbeat did not run: %+v", got)
 	}
 	for i, latency := range got.LatencyNS {
 		parts := got.BlockedNS[i] + got.LateNS[i] + got.DialNS[i]

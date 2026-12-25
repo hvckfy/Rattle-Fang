@@ -484,6 +484,9 @@ def rate_metrics(raw, offered, client_cpus):
     parts = [raw["blocked_ns"], raw["late_ns"], raw["dial_ns"]]
     if any(len(part) != count for part in parts):
         raise ValueError("incomplete request timings")
+    beat = {name: raw.get(name) for name in ("heartbeat_ns", "heartbeat_expirations")}
+    if any(type(value) is not int or value <= 0 for value in beat.values()):
+        raise ValueError(f"the heartbeat of the request generator did not run: {beat}")
     exchange = [latency - sum(others) for latency, *others in zip(raw["latency_ns"], *parts)]
     named = dict(zip(("blocked", "late", "connect", "exchange"), (*parts, exchange)))
 
@@ -499,7 +502,8 @@ def rate_metrics(raw, offered, client_cpus):
     return dict(offered_rps=offered, achieved_ratio=achieved, rate_met=achieved >= RATE_MET, client_cpu_share=cpu,
                 late_p50_ms=at(raw["late_ns"], 50), late_p99_ms=at(raw["late_ns"], 99),
                 exchange_p50_ms=at(exchange, 50), exchange_p99_ms=at(exchange, 99),
-                connects=sum(connect > 0 for connect in raw["dial_ns"]), slowest_percent_share=tail, client_limits=limits)
+                connects=sum(connect > 0 for connect in raw["dial_ns"]), slowest_percent_share=tail, client_limits=limits,
+                **beat)
 
 
 def request_phase(client, port, workload, clients, per_client, batch, logs, phase, env, pid=None, diagnostic=None,
@@ -543,6 +547,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         completed.returncode == 0 and not raw["errors"]
         and len(times) == expected and raw["connections"] == expected_connections
         and raw["elapsed_ns"] > 0
+        and "heartbeat_error" not in raw
+        and (rated or "heartbeat_ns" not in raw)  # Readiness, warm-up and unpaced samples have none.
     )
     mixed_times = None
     if workload == "mixed":
@@ -570,6 +576,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
                if diagnostic and diagnostic.get("extended_tail") else {}),
         } if correct else None,
     }
+    if "heartbeat_error" in raw:
+        result["heartbeat_error"] = raw["heartbeat_error"]  # Not a request, so not part of the counts above.
     if mixed_times is not None:
         result["mixed_latency"] = mixed_times
     if rated and correct:

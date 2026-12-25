@@ -402,7 +402,7 @@ It sends `GET /plaintext` over keep-alive connections with up to 64 requests eac
 
 **The schedule.** With `-rate`, the [client](../benchmarks/client/main.go) gives each request a fixed start time and counts latency from that time. A late response therefore also delays the next request of that client, and the result includes this delay. The clients do not reconnect at the same moment, and each opens its first connection before the schedule starts. The client records four parts of the latency: the wait for its previous response, its own late send, the connect, and the exchange.
 
-**Sends on time.** An idle Go process sleeps for whole milliseconds, so it would send a request that is due earlier up to 1 ms late. While a schedule runs, the client therefore holds a timer that ends this sleep every 100 µs. [Its effect](#effect-of-the-client-timer) is large when the client is mostly idle.
+**Sends on time.** An idle Go process sleeps for whole milliseconds, so it would send a request that is due earlier up to 1 ms late. While a schedule runs, the client therefore holds a timer that ends this sleep every 100 µs. Readiness checks, warm-up and unpaced samples have no timer. Each fixed-rate result records the interval and the expirations read (`heartbeat_ns`, `heartbeat_expirations`). The sample fails if a read of the timer fails or if the expirations cover less than half of the schedule; `heartbeat_error` names the failure and is not a request error. [Its effect](#effect-of-the-client-timer) is large when the client is mostly idle.
 
 **Client-limited cells.** The summary marks a sample when the load generator can determine its result. Do not read such a cell as a difference between servers:
 
@@ -436,7 +436,7 @@ These are two runs on two shared runners. They do not establish a general rankin
 
 #### Effect on the measured tail
 
-[Run 51308382881](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308382881) compares this client with the earlier fixed-rate client of the diagnostic branches on four runners (one Xeon 8573C, two Xeon 6975P-C, one EPYC 7763), with 16 pairs per cell and server. In the earlier client, all clients reconnect at the same moment after every 64 requests. All 2,304 samples reached the rate without a failed request. P99 for Fang at 80% rate, as medians with the quartiles of the paired changes:
+[Run 51308382881](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308382881) compares this client, before it had its [timer](#effect-of-the-client-timer), with the earlier fixed-rate client of the diagnostic branches on four runners (one Xeon 8573C, two Xeon 6975P-C, one EPYC 7763), with 16 pairs per cell and server. In the earlier client, all clients reconnect at the same moment after every 64 requests. All 2,304 samples reached the rate without a failed request. P99 for Fang at 80% rate, as medians with the quartiles of the paired changes:
 
 | Placement | Clients | Earlier client, ms | This client, ms | Change |
 | --- | ---: | ---: | ---: | ---: |
