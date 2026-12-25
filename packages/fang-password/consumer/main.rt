@@ -5,6 +5,7 @@
 use fang_password::{Error, PasswordGate, PasswordWorkers, PasswordTicket, PasswordCompletion, TicketPoll,
     QueueError, WorkerConfig, MAX_CREDENTIAL_BYTES, MAX_PASSWORD_BYTES, MEMORY_KIB, PHC_BYTES};
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -85,6 +86,41 @@ fn prepared(workers:&PasswordWorkers,password:&[u8],stored:Option<&[u8]>) -> Pas
     }
 }
 
+// Independent CI-only use of the consuming wait from a separate fixed
+// coordinator thread; the fixture's owner drives its deadline externally.
+fn coordinated_verify(workers: &PasswordWorkers, password: &[u8], phc: &[u8]) -> PasswordCompletion {
+    let start = Instant::now();
+    let ticket = loop {
+        match workers.submit_verify(password, phc) {
+            Ok(ticket) => break ticket,
+            Err(QueueError::Busy) => {
+                assert!(start.elapsed() < Duration::from_secs(30));
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => panic!("synthetic coordinator admission failed"),
+        }
+    };
+    let (waiting, cancellation) = ticket.into_wait();
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let finished = &done;
+        let worker = scope.spawn(move || {
+            let result = waiting.wait();
+            finished.store(true, Ordering::Release);
+            result
+        });
+        let start = Instant::now();
+        while !done.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let completed = done.load(Ordering::Acquire);
+        if !completed { cancellation.cancel(); }
+        let result = worker.join().unwrap();
+        assert!(completed, "synthetic coordinator deadline");
+        result.unwrap().expect("synthetic coordinator result missing")
+    })
+}
+
 fn main() -> io::Result<()> {
     let mut args = std::env::args();
     let _ = args.next_bytes();
@@ -116,6 +152,8 @@ fn main() -> io::Result<()> {
             if password == b"synthetic password" {
                 assert!(matches!(queued(&workers,password,Some(phc)),
                     PasswordCompletion::Verify(Err(Error::Unavailable))));
+                assert!(matches!(coordinated_verify(&workers,password,phc),
+                    PasswordCompletion::Verify(Err(Error::Unavailable))));
                 assert!(matches!(queued(&workers,password,None),
                     PasswordCompletion::Hash(Err(Error::Unavailable)) | PasswordCompletion::Hash(Err(Error::Backend))));
             }
@@ -135,6 +173,8 @@ fn main() -> io::Result<()> {
             let new_hash = if password == b"synthetic password" {
                 assert!(matches!(queued(&workers,password,Some(phc)),PasswordCompletion::Verify(Ok(true))));
                 assert!(matches!(queued(&workers,b"wrong",Some(phc)),PasswordCompletion::Verify(Ok(false))));
+                assert!(matches!(coordinated_verify(&workers,password,phc),PasswordCompletion::Verify(Ok(true))));
+                assert!(matches!(coordinated_verify(&workers,b"wrong",phc),PasswordCompletion::Verify(Ok(false))));
                 let PasswordCompletion::Hash(Ok(from_worker)) = queued(&workers,password,None)
                     else { panic!("synthetic queue hash failed"); };
                 assert!(from_worker.as_bytes()!=phc);
