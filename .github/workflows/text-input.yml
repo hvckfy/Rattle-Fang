@@ -22,6 +22,7 @@ on:
       - 'tests/check_text_input_proofs.py'
       - 'tests/check_head_lines_proofs.py'
       - 'tests/check_proof_graph.py'
+      - 'tests/readiness_identity/check_proofs.py'
       - '.github/workflows/text-input.yml'
 
 permissions:
@@ -76,9 +77,10 @@ jobs:
             'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/text-input-graph.json"
           sources=(--code src/text_input/values.rt --code src/protocol/unsigned.rt
                    --code src/input_error/report.rt --code src/json_record/summary.rt
+                   --code src/text_input.rt --code src/input_error.rt --code src/json_record.rt
                    --spec specs/TextInput.antt --spec specs/InputErrors.antt --spec specs/RecordErrors.antt
                    --spec specs/Lib.antt --proof proofs/TextInput.antt --proof proofs/InputErrors.antt
-                   --proof proofs/Lib.antt)
+                   --proof proofs/Invariants.antt --proof proofs/Lib.antt)
           python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/text-input-graph.json" "${sources[@]}" \
             --record "$RUNNER_TEMP/text-input-proof-chains.json" --head "$HEAD_SHA" --base "$BASE_SHA" \
             --toolchain "rattle=$RATTLE_COMMIT" --toolchain "bazel=$(cat .bazelversion)"
@@ -110,5 +112,7 @@ jobs:
               test ! -s "$verdict.axioms"
             fi
           done
+          # The controls below compare the root harness with its verdict in the same way.
+          cmp bazel-bin/tests/exchange_loopback bazel-bin/tests/exchange_loopback.verdict
       - name: Reject planted production semantic defects
         run: python3 -I tests/check_text_input_proofs.py
