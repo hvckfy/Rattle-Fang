@@ -1,0 +1,138 @@
+{
+  "protocol": "fang-189-radix-pair-v1.3",
+  "parents": {
+    "1d9f740dca1430ea5ce5086a0c7fe2598274ce6e": "a5d1b89ca3440a4740a3581afc2e43d5f0dfd74d",
+    "974daeb1ef7d3ab68ea3c85b6af1b844d3971cbe": "d72dd47f7e6f7bf4cd2ccfb1d63e90fc1bc79121"
+  },
+  "overlay_trees": {
+    "base": "57da1c14617b4dd1572441ce804e8f257235cc4a",
+    "indexed": "a6f98dae937e5d0914663ba8431b80240031dda1"
+  },
+  "copied_sha256": {
+    "dispatch_bench.rt": "9e80eea6ca1424826521b37f808f14ae770d5a9a9c0faf258cfac2a101fbc8b3",
+    "primary.bzl": "c913b3822800a51aa3731004837fedf5d3b188ce6c6661707459dd98481d3fb4",
+    "check.py": "d8540bd84aec2aa8e66b56c7aef79ff39addf6f717ff6e2714c33fab55cec956",
+    "test_check.py": "c72d16e3187181ef53360ac890c87ac1a2c0e6ded988b51174dfe45021ea0b81"
+  },
+  "overlay_files": {
+    "base": [
+      {
+        "path": "BUILD.bazel",
+        "mode": "100644",
+        "bytes": 611,
+        "blob": "2510576970bea689951bfb63a68ed7f1d032d88c",
+        "sha256": "45aa7fd466e6526bf85bb7ed768169bb5b8a6faf0963cf9b5b23a436fb793cf0"
+      },
+      {
+        "path": "src/routing.rt",
+        "mode": "100644",
+        "bytes": 37872,
+        "blob": "8ff9602e34974911e886bf294ba9d9757f31bbcb",
+        "sha256": "94e478902e6a625cf8eeae1c1d0bbb9c11626c542bd61a9d713eb5f0c6a69bb3"
+      },
+      {
+        "path": "src/routing/dispatch_bench.rt",
+        "mode": "100644",
+        "bytes": 23287,
+        "blob": "365c873890130783963bcd6da3c82a1fd456ff8a",
+        "sha256": "9e80eea6ca1424826521b37f808f14ae770d5a9a9c0faf258cfac2a101fbc8b3"
+      },
+      {
+        "path": "tests/route_dispatch/primary.bzl",
+        "mode": "100644",
+        "bytes": 2446,
+        "blob": "5c51164a812522d6e68d932b555866f1d724fc17",
+        "sha256": "c913b3822800a51aa3731004837fedf5d3b188ce6c6661707459dd98481d3fb4"
+      },
+      {
+        "path": "tests/route_dispatch/check.py",
+        "mode": "100644",
+        "bytes": 44360,
+        "blob": "10a15d406d8c6a3972df55ef76701fb0a8c7905e",
+        "sha256": "d8540bd84aec2aa8e66b56c7aef79ff39addf6f717ff6e2714c33fab55cec956"
+      },
+      {
+        "path": "tests/route_dispatch/test_check.py",
+        "mode": "100644",
+        "bytes": 20873,
+        "blob": "20b6f7f310fe6694fc7c80d4abda0e591cbac92a",
+        "sha256": "c72d16e3187181ef53360ac890c87ac1a2c0e6ded988b51174dfe45021ea0b81"
+      }
+    ],
+    "indexed": [
+      {
+        "path": "BUILD.bazel",
+        "mode": "100644",
+        "bytes": 611,
+        "blob": "2510576970bea689951bfb63a68ed7f1d032d88c",
+        "sha256": "45aa7fd466e6526bf85bb7ed768169bb5b8a6faf0963cf9b5b23a436fb793cf0"
+      },
+      {
+        "path": "src/routing.rt",
+        "mode": "100644",
+        "bytes": 69448,
+        "blob": "21603b96f2517a4315dcae16a9357831d146ec9d",
+        "sha256": "9fd715bec401b1ebb9b30d6216dfcf9170c53fe78cdb030b4089d572c5de7935"
+      },
+      {
+        "path": "src/routing/dispatch_bench.rt",
+        "mode": "100644",
+        "bytes": 23287,
+        "blob": "365c873890130783963bcd6da3c82a1fd456ff8a",
+        "sha256": "9e80eea6ca1424826521b37f808f14ae770d5a9a9c0faf258cfac2a101fbc8b3"
+      },
+      {
+        "path": "tests/route_dispatch/primary.bzl",
+        "mode": "100644",
+        "bytes": 2446,
+        "blob": "5c51164a812522d6e68d932b555866f1d724fc17",
+        "sha256": "c913b3822800a51aa3731004837fedf5d3b188ce6c6661707459dd98481d3fb4"
+      },
+      {
+        "path": "tests/route_dispatch/check.py",
+        "mode": "100644",
+        "bytes": 44360,
+        "blob": "10a15d406d8c6a3972df55ef76701fb0a8c7905e",
+        "sha256": "d8540bd84aec2aa8e66b56c7aef79ff39addf6f717ff6e2714c33fab55cec956"
+      },
+      {
+        "path": "tests/route_dispatch/test_check.py",
+        "mode": "100644",
+        "bytes": 20873,
+        "blob": "20b6f7f310fe6694fc7c80d4abda0e591cbac92a",
+        "sha256": "c72d16e3187181ef53360ac890c87ac1a2c0e6ded988b51174dfe45021ea0b81"
+      }
+    ]
+  },
+  "rosters": {
+    "base": {
+      "count": 293,
+      "sha": "604ff3ccdefad200ee2399c6c4f7c589039cf739a3321f8d87cac689cb89198d",
+      "full_count": 300,
+      "full_sha": "f5d77188106df77a20ed49d4418677b12827cb634ca6aa218bf6e10567dc6f5b"
+    },
+    "indexed": {
+      "count": 299,
+      "sha": "8fbf4d412053055ab7b6b17a44e478318d5d3af374f970d1e29a5f1a4964e412",
+      "full_count": 306,
+      "full_sha": "c6eb0dfc0c7a24da04fc4268a3302bd8086a8e52c1149d53ff025426d44d8105"
+    },
+    "extra": [
+      "fang::routing::dispatch_bench::router_dispatch_oracle",
+      "fang::routing::dispatch_bench::router_dispatch_bench_2",
+      "fang::routing::dispatch_bench::router_dispatch_bench_50",
+      "fang::routing::dispatch_bench::router_dispatch_bench_200",
+      "fang::routing::dispatch_bench::router_dispatch_bench_1000",
+      "fang::routing::dispatch_bench::router_index_wire_receipt",
+      "fang::routing::dispatch_bench::router_index_setup_receipt"
+    ],
+    "candidate": [
+      "fang::routing::radix_generated_winners_equal_original_scan",
+      "fang::routing::radix_complete_match_fallback_and_raw_capture_identity",
+      "fang::routing::radix_method_allow_upgrade_reader_and_mounted_policy",
+      "fang::routing::radix_pending_bound_falls_back_to_complete_scan",
+      "fang::routing::radix_preflight_keeps_path_any_and_observer_route",
+      "fang::routing::radix_visit_and_construction_bounds_keep_original_scan"
+    ]
+  }
+}
