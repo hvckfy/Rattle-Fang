@@ -1,0 +1,387 @@
+// Private in-process dispatch diagnostics; ordinary builds erase this module.
+use super::*;
+use core::hint::black_box;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case { Literal, Param, Wild, PathMiss, MethodMiss, Reader, ReaderOther, Error, Logged, LoggedMiss, Preflight, PreflightMiss, First, Last }
+
+const CASES: [Case; 14] = [Case::Literal, Case::Param, Case::Wild, Case::PathMiss, Case::MethodMiss,
+    Case::Reader, Case::ReaderOther, Case::Error, Case::Logged, Case::LoggedMiss, Case::Preflight,
+    Case::PreflightMiss, Case::First, Case::Last];
+
+fn label(case: Case) -> &'static str {
+    match case {
+        Case::Literal => "literal", Case::Param => "param", Case::Wild => "wild",
+        Case::PathMiss => "404", Case::MethodMiss => "405", Case::Reader => "reader", Case::ReaderOther => "reader-other",
+        Case::Error => "callback-error", Case::Logged => "logged", Case::LoggedMiss => "logged-miss",
+        Case::Preflight => "preflight", Case::PreflightMiss => "preflight-miss",
+        Case::First => "first", Case::Last => "last",
+    }
+}
+
+fn pass(request: &Request) -> Result<Option<Response>, RequestError> {
+    black_box(request.path());
+    Ok(None)
+}
+
+fn unreachable_callback(_: &Request) -> Result<Option<Response>, RequestError> {
+    panic!("preflight entered a callback")
+}
+
+fn selected_error(_: &Request, _: ErrorClass, response: &mut Response) -> Option<()> {
+    response.set_body(b"selected".to_vec()).ok()
+}
+
+fn wrong_error(_: &Request, _: ErrorClass, response: &mut Response) -> Option<()> {
+    response.set_body(b"wrong".to_vec()).ok()
+}
+
+fn full_path(local: &[u8], mounted: bool) -> Vec<u8> {
+    let mut path = if mounted { Vec::new() } else { b"/api".to_vec() };
+    path.extend_from_slice(local);
+    path
+}
+
+fn filler(id: usize) -> Vec<u8> {
+    let mut path = b"/item/".to_vec();
+    path.extend_from_slice(id.to_string().as_bytes());
+    path
+}
+
+fn answer(id: usize) -> Result<Response, ApplicationError> {
+    Response::new(Status::Ok, vec![(id >> 8) as u8, id as u8]).ok_or(ApplicationError::Internal)
+}
+
+fn add(builder: &mut RouterBuilder, method: &[u8], local: &[u8], id: usize, mounted: bool, case: Case) {
+    let pattern = full_path(local, mounted);
+    if (case == Case::Reader && id == 1) || (case == Case::ReaderOther && id == 2) {
+        builder.add_pattern_with_reader(method, &pattern, BodyLimits { bytes: 64, time: Duration::from_secs(1) },
+            move |_, _, _| answer(id)).unwrap();
+    } else {
+        builder.add_pattern_with_context(method, &pattern, move |_, _| {
+            assert!(!matches!(case, Case::Preflight | Case::PreflightMiss));
+            if case == Case::Error && id == 1 { Err(ApplicationError::Conflict) } else { answer(id) }
+        }, &[]).unwrap();
+    }
+}
+
+fn build(case: Case, count: usize, depth: usize, mounted: bool) -> Router {
+    let callback: Middleware = if matches!(case, Case::Preflight | Case::PreflightMiss) { unreachable_callback } else { pass };
+    let callbacks: Vec<Middleware> = vec![callback; depth];
+    let chain: &[Middleware] = if mounted { &[] } else { &callbacks };
+    let mut routes = RouterBuilder::new(chain);
+    if case == Case::Error {
+        routes.set_error_handlers(ErrorHandlers { on_error: Some(selected_error), ..ErrorHandlers::default() });
+    }
+
+    if case == Case::First || case == Case::Last {
+        for id in 1..=count { add(&mut routes, b"GET", &filler(id), id, mounted, case); }
+    } else {
+        let first: &[u8] = match case {
+            Case::Param | Case::Reader | Case::Error | Case::MethodMiss => b"/focus/:id",
+            _ => b"/focus/fixed",
+        };
+        let second: &[u8] = match case {
+            Case::Literal | Case::PathMiss | Case::Logged | Case::LoggedMiss => b"/focus/:id",
+            Case::MethodMiss => first,
+            _ => b"/focus/*tail",
+        };
+        add(&mut routes, b"GET", first, 1, mounted, case);
+        let method: &[u8] = if case == Case::MethodMiss { b"POST" } else { b"GET" };
+        add(&mut routes, method, second, 2, mounted, case);
+        for id in 3..=count {
+            let path = if case == Case::MethodMiss && id == 3 { b"/focus/*tail".to_vec() } else { filler(id) };
+            add(&mut routes, b"GET", &path, id, mounted, case);
+        }
+    }
+
+    let mut owner = RouterBuilder::new(&callbacks);
+    if mounted {
+        if case == Case::Error {
+            owner.set_error_handlers(ErrorHandlers { on_error: Some(wrong_error), ..ErrorHandlers::default() });
+        }
+        owner.mount(b"/api", &[], routes).unwrap();
+    } else { owner = routes; }
+    if matches!(case, Case::Logged | Case::LoggedMiss | Case::Preflight | Case::PreflightMiss) {
+        owner.set_request_log_sink(|event| { black_box(event.route); });
+    }
+    if matches!(case, Case::Preflight | Case::PreflightMiss) {
+        owner.enable_cors(Cors::new().allow_origin(b"https://example.test").unwrap());
+    }
+    let router = owner.build().unwrap();
+    assert_eq!(router.entries.len(), count);
+    router
+}
+
+fn request_bytes(case: Case, router: &Router) -> (Vec<u8>, Vec<u8>, usize) {
+    let (path, pattern, id) = match case {
+        Case::Literal | Case::Logged | Case::ReaderOther => (b"/api/focus/fixed".to_vec(), b"/api/focus/fixed".to_vec(), 1),
+        Case::Param | Case::Reader | Case::Error => (b"/api/focus/raw%2Fvalue".to_vec(), b"/api/focus/:id".to_vec(), 1),
+        Case::Wild => (b"/api/focus/raw/a".to_vec(), b"/api/focus/*tail".to_vec(), 2),
+        Case::PathMiss | Case::LoggedMiss | Case::PreflightMiss => (b"/api/absent".to_vec(), Vec::new(), 0),
+        Case::MethodMiss => (b"/api/focus/raw".to_vec(), Vec::new(), 0),
+        Case::Preflight => (b"/api/focus/fixed".to_vec(), Vec::new(), 0),
+        Case::First | Case::Last => {
+            // Do not assume sort_unstable preserves the insertion order.
+            let index = if case == Case::First { 0 } else { router.entries.len() - 1 };
+            let entry = &router.entries[index];
+            let mut path = Vec::new();
+            for segment in &entry.segments {
+                let Segment::Literal(value) = segment else { panic!("literal fixture"); };
+                path.push(b'/');
+                path.extend_from_slice(value);
+            }
+            let Segment::Literal(value) = entry.segments.last().unwrap() else { panic!("numeric fixture"); };
+            let id = core::str::from_utf8(value).unwrap().parse::<usize>().unwrap();
+            (path.clone(), path, id)
+        }
+    };
+    let method: &[u8] = match case { Case::MethodMiss => b"DELETE", Case::Preflight | Case::PreflightMiss => b"OPTIONS", _ => b"GET" };
+    let mut wire = method.to_vec();
+    wire.push(b' ');
+    wire.extend_from_slice(&path);
+    wire.extend_from_slice(b"?q=x HTTP/1.1\r\nHost:x\r\n");
+    if matches!(case, Case::Preflight | Case::PreflightMiss) {
+        wire.extend_from_slice(b"Origin: https://example.test\r\nAccess-Control-Request-Method: GET\r\n");
+    }
+    wire.extend_from_slice(b"\r\n");
+    (wire, pattern, id)
+}
+
+fn parsed(wire: &[u8]) -> Request {
+    let mut head = protocol::Head::new(true);
+    for (index, &byte) in wire.iter().enumerate() {
+        match head.push(byte) {
+            protocol::Progress::More => (),
+            protocol::Progress::Complete(_, mut request) => {
+                assert_eq!(index + 1, wire.len());
+                assert!(head.reserve(&mut request, crate::BODY_LIMIT));
+                assert!(request.body().is_empty());
+                return request;
+            }
+            _ => panic!("invalid benchmark request"),
+        }
+    }
+    panic!("incomplete benchmark request")
+}
+
+fn expected_status(case: Case) -> u16 {
+    match case {
+        Case::PathMiss | Case::LoggedMiss | Case::PreflightMiss => 404, Case::MethodMiss => 405, Case::Error => 409, Case::Preflight => 204,
+        _ => 200,
+    }
+}
+
+fn check_response(case: Case, response: Response, id: usize) {
+    assert_eq!(response.request_log_status(), Some(expected_status(case)));
+    let (_, headers, body, trailers) = response.into_http2_parts().unwrap();
+    assert!(trailers.is_empty());
+    if expected_status(case) == 200 { assert_eq!(body.as_slice(), &[(id >> 8) as u8, id as u8]); }
+    if case == Case::Error { assert_eq!(body.as_slice(), b"selected"); }
+    if case == Case::MethodMiss {
+        let mut allow = 0;
+        for (name, value) in &headers {
+            if name.eq_ignore_ascii_case(b"Allow") { assert_eq!(value.as_slice(), b"GET, POST"); allow += 1; }
+        }
+        assert_eq!(allow, 1);
+    }
+    if case == Case::Preflight {
+        assert!(headers.iter().any(|(name, value)| name.eq_ignore_ascii_case(b"Access-Control-Allow-Origin")
+            && value.as_slice() == b"https://example.test"));
+    }
+}
+
+fn expected_entry<'a>(router: &'a Router, request: &Request, pattern: &[u8]) -> Option<&'a Entry> {
+    if pattern.is_empty() { return None; }
+    let segments = compile(pattern, 1).unwrap();
+    router.entries.iter().find(|entry| entry.method.as_slice() == request.method()
+        && same_shape(&entry.segments, &segments))
+}
+
+fn checked_winner(router: &Router, request: &Request, expected: Option<&Entry>, id: usize) -> u64 {
+    match (black_box(router).winner(black_box(request)), expected) {
+        (None, None) => 0,
+        (Some(actual), Some(wanted)) => {
+            assert!(core::ptr::eq(actual, wanted));
+            id as u64
+        }
+        _ => panic!("wrong route identity"),
+    }
+}
+
+fn dispatch(router: &Router, request: &mut Request) -> Outcome {
+    black_box(router).dispatch(black_box(request), &mut BodyReader::memory(&[]), crate::BODY_LIMIT).unwrap()
+}
+
+fn validate(router: &Router, wire: &[u8], pattern: &[u8], id: usize, case: Case) {
+    let mut request = parsed(wire);
+    let expected = expected_entry(router, &request, pattern);
+    assert_eq!(expected.is_some(), !pattern.is_empty());
+    assert_eq!(checked_winner(router, &request, expected, id), id as u64);
+    let limits = router.body_limits(&request);
+    if case == Case::Reader {
+        let limits = limits.unwrap();
+        assert_eq!(limits.bytes, 64);
+        assert_eq!(limits.time, Duration::from_secs(1));
+    } else { assert!(limits.is_none()); }
+    match dispatch(router, &mut request) {
+        Outcome::Normal(response) => { assert!(case != Case::Error); check_response(case, response, id); }
+        Outcome::Terminal(response) => { assert!(case == Case::Error); check_response(case, response, id); }
+    }
+    match case {
+        Case::Param | Case::Reader | Case::Error => assert_eq!(request.param(b"id"), Some(b"raw%2Fvalue".as_slice())),
+        Case::Wild => assert_eq!(request.param(b"tail"), Some(b"raw/a".as_slice())),
+        _ => assert!(request.captures.is_empty()),
+    }
+}
+
+fn work<F: FnMut() -> u64>(count: usize, depth: usize, case: Case, layout: &str, mode: &str, rep: usize,
+    expected: u64, mut one: F) {
+    if let Some(selected) = std::env::var_bytes(b"FANG_ROUTER_MODE") {
+        assert!([b"winner".as_slice(), b"body-limits".as_slice(), b"route-policy".as_slice(),
+            b"log-label".as_slice(), b"entry-run".as_slice(), b"dispatch".as_slice()].contains(&selected));
+        if selected != mode.as_bytes() { return; }
+    }
+    // Constant-cost controls need more samples than the full-table scans at large N.
+    let constant = mode == "entry-run" || (mode == "body-limits" && !matches!(case, Case::Reader | Case::ReaderOther));
+    let operations: usize = if constant { 4096 } else {
+        match count { 2 => 8192, 50 => 2048, 200 => 512, 1000 => 128, _ => panic!("unknown route count") }
+    };
+    let warmup = if constant { 128 } else { (operations / 4).min(256) };
+    for _ in 0..warmup { assert_eq!(one(), expected); }
+    let start = Instant::try_now().unwrap();
+    let mut checksum = 0;
+    for _ in 0..operations { checksum += black_box(one()); }
+    let end = Instant::try_now().unwrap();
+    assert_eq!(checksum, expected * operations as u64);
+    assert!(end > start);
+    println!("ROUTER_SAMPLE {} {} {} {} {} {} {} {} {} {}", count, depth, label(case), layout, mode, rep,
+        operations, warmup, end.duration_since(start).as_nanos(), checksum);
+}
+
+fn receipt(response: Response) -> u64 {
+    let status = response.request_log_status().unwrap() as u64;
+    let (_, _, body, _) = response.into_http2_parts().unwrap();
+    let decoded = if status == 200 { assert_eq!(body.len(), 2); body[0] as u64 * 256 + body[1] as u64 } else { 0 };
+    status * 65536 + decoded
+}
+
+fn diagnostic(case: Case, count: usize, depth: usize, rep: usize, mounted: bool, router: &Router, wire: &[u8], pattern: &[u8], id: usize) {
+    let layout = if mounted { "mounted" } else { "flat" };
+    let mut request = parsed(wire);
+    let expected = expected_entry(router, &request, pattern);
+    work(count, depth, case, layout, "winner", rep, id as u64, || checked_winner(router, &request, expected, id));
+    let limit = if case == Case::Reader { 64 } else { 0 };
+    work(count, depth, case, layout, "body-limits", rep, limit, || {
+        black_box(router).body_limits(black_box(&request)).map(|limit| limit.bytes as u64).unwrap_or(0)
+    });
+    if case == Case::Error {
+        work(count, depth, case, layout, "route-policy", rep, mounted as u64, || {
+            black_box(router).route_policy(black_box(&request)).is_some() as u64
+        });
+    }
+    if let Some((_, patterns)) = &router.request_log {
+        let want = match case {
+            Case::Preflight => RequestLogRoute::CorsPreflight,
+            Case::LoggedMiss | Case::PreflightMiss => RequestLogRoute::NotFound,
+            _ => RequestLogRoute::Matched { method: b"GET", pattern },
+        };
+        work(count, depth, case, layout, "log-label", rep, 1, || {
+            (black_box(router).request_log_route(black_box(&request), patterns) == want) as u64
+        });
+    }
+    // Run the matched entry with precomputed captures, without route selection.
+    // The callback-response and receipt work is identical across depths.
+    if let Some(entry) = expected {
+        if case != Case::Error {
+            let mut captures = Vec::new();
+            assert!(entry.matches(request.path(), Some(&mut captures)));
+            request.captures = captures;
+            work(count, depth, case, layout, "entry-run", rep, 200 * 65536 + id as u64, || {
+                let mut body = BodyReader::memory(&[]);
+                let response = match black_box(entry).run(black_box(router.global.as_slice()), black_box(&request), &mut body) {
+                    Ok(response) => response, Err(_) => panic!("entry-run failed"),
+                };
+                receipt(response)
+            });
+            request.captures = Vec::new();
+        }
+    }
+    // Dispatch timing includes response ownership/cleanup and a fixed status/ID receipt,
+    // but no request parsing, response serialization, sockets, or registration.
+    let status = expected_status(case) as u64;
+    let wanted = status * 65536 + if status == 200 { id as u64 } else { 0 };
+    work(count, depth, case, layout, "dispatch", rep, wanted, || {
+        let response = match dispatch(router, &mut request) {
+            Outcome::Normal(response) => { assert!(case != Case::Error); response }
+            Outcome::Terminal(response) => { assert!(case == Case::Error); response }
+        };
+        request.captures = Vec::new();
+        receipt(response)
+    });
+}
+
+fn matrix(count: usize, depth: usize, timed: bool) {
+    for case in CASES {
+        if timed {
+            if let Some(only) = std::env::var_bytes(b"FANG_ROUTER_CASE") {
+                assert!(CASES.iter().any(|case| label(*case).as_bytes() == only));
+                if only != label(case).as_bytes() { continue; }
+            }
+        }
+        let flat = build(case, count, depth, false);
+        let mounted = build(case, count, depth, true);
+        let (wire, pattern, id) = request_bytes(case, &flat);
+        validate(&flat, &wire, &pattern, id, case);
+        validate(&mounted, &wire, &pattern, id, case);
+        assert_eq!(crate::testing::exchange(&flat, &wire).unwrap(), crate::testing::exchange(&mounted, &wire).unwrap());
+        if timed {
+            // First/last refer to actual entries in each built table, not a presumed shared ordering.
+            let (other_wire, other_pattern, other_id) = request_bytes(case, &mounted);
+            validate(&flat, &other_wire, &other_pattern, other_id, case);
+            validate(&mounted, &other_wire, &other_pattern, other_id, case);
+            assert_eq!(crate::testing::exchange(&flat, &other_wire).unwrap(),
+                crate::testing::exchange(&mounted, &other_wire).unwrap());
+            for rep in 0..6 {
+                // Alternate layout order; pair on the same host and repetition.
+                if rep % 2 == 0 {
+                    diagnostic(case, count, depth, rep, false, &flat, &wire, &pattern, id);
+                    diagnostic(case, count, depth, rep, true, &mounted, &other_wire, &other_pattern, other_id);
+                } else {
+                    diagnostic(case, count, depth, rep, true, &mounted, &other_wire, &other_pattern, other_id);
+                    diagnostic(case, count, depth, rep, false, &flat, &wire, &pattern, id);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn router_dispatch_oracle() {
+    matrix(2, 0, false);
+    matrix(50, 4, false);
+}
+
+fn measured(count: usize) {
+    if std::env::var_bytes(b"FANG_ROUTER_BENCH") != Some(b"1".as_slice()) { return; }
+    for depth in [0, 4, 16] {
+        if let Some(only) = std::env::var_bytes(b"FANG_ROUTER_DEPTH") {
+            assert!([b"0".as_slice(), b"4".as_slice(), b"16".as_slice()].contains(&only));
+            if only != depth.to_string().as_bytes() { continue; }
+        }
+        matrix(count, depth, true);
+    }
+}
+
+#[test]
+fn router_dispatch_bench_2() { measured(2); }
+
+#[test]
+fn router_dispatch_bench_50() { measured(50); }
+
+#[test]
+fn router_dispatch_bench_200() { measured(200); }
+
+#[test]
+fn router_dispatch_bench_1000() { measured(1000); }

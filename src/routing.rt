@@ -772,3 +772,6 @@ fn aggregate_allow_boundary_counts_only_distinct_tokens() {
         assert_eq!(builder.build().is_ok(), extra == 0);
     }
 }
+
+#[cfg(test)]
+mod dispatch_bench;

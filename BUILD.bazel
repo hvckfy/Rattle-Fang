@@ -1,4 +1,5 @@
 load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("//tests:route_dispatch/primary.bzl", "router_primary_test")
 
 rattle_library(
     name = "fang",
@@ -9,4 +10,21 @@ rattle_test(
     name = "protocol_test",
     crate = ":fang",
     fallback = False,
+)
+
+rattle_test(
+    name = "routing_benchmark",
+    crate = ":fang",
+    o3 = True,
+    fallback = False,
+    tags = ["manual"],
+    timeout = "long",
+    args = ["180"],
+)
+
+router_primary_test(
+    name = "routing_benchmark_primary",
+    original = ":routing_benchmark",
+    tags = ["manual"],
+    timeout = "long",
 )
