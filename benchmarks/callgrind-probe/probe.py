@@ -26,6 +26,8 @@ def request(connection, name):
 
 def run(binary, name, requests, output):
     command = ["valgrind", "--tool=callgrind", "--cache-sim=yes", "--branch-sim=yes",
+               # Valgrind copies the cache of the host by default, and hosted runners differ.
+               "--I1=32768,8,64", "--D1=32768,8,64", "--LL=33554432,16,64",
                f"--callgrind-out-file={output}", str(Path(sys.argv[3]).resolve()), str(binary), "fang_server"]
     log = output.with_suffix(".log")
     with log.open("wb") as errors:

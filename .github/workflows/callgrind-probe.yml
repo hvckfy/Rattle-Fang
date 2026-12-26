@@ -18,9 +18,13 @@ jobs:
       matrix:
         include:
           - { arm: base, run: '52003171613' }
-          - { arm: completion, run: '52003171613' }
-          - { arm: candidate, run: '52003171613' }
           - { arm: read-noinline, run: '52011034381' }
+          - { arm: fix, run: '52021106397' }
+          - { arm: routing, run: '52021106397' }
+          - { arm: handshake, run: '52021106397' }
+          - { arm: parking, run: '52021106397' }
+          - { arm: completion-wrap, run: '52021467008' }
+          - { arm: special, run: '52021467008' }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
