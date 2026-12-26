@@ -1,0 +1,306 @@
+#![dialect(Rust)]
+
+//! Optional historical read-only observation of the fixed A1 PostgreSQL
+//! catalogue/role face. No raw SQL capability, session I/O or migration.
+//! The caller owns external maintenance exclusion throughout inspection.
+mod catalog;
+mod policy;
+#[cfg(test)]
+mod tests;
+
+use fang_postgres::{Field, Parameter, QueryResult, SessionLease, TransactionStatus};
+use fang_postgres_secure::{Config, SecureTransport, pool};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Redacted failures: never carry database messages, SQL, credentials,
+/// names, observed object identifiers or row values.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    InvalidScope, Deadline, Cancelled, Backend, Identity, LockBusy, LockUnknown,
+    UnexpectedReply, Catalogue, Marker, Changed, Finish,
+}
+
+fn identifier(value: &str) -> bool {
+    if !policy::identity_bytes(value.len()) { return false; }
+    let bytes = value.as_bytes();
+    if bytes[0] < b'a' || bytes[0] > b'z' || (bytes.len()>=3 && bytes[0]==b'p' && bytes[1]==b'g' && bytes[2]==b'_') { return false; }
+    for byte in bytes {
+        let c = *byte;
+        if !(c >= b'a' && c <= b'z' || c >= b'0' && c <= b'9' || c == b'_') { return false; }
+    }
+    true
+}
+
+/// One caller-trusted endpoint/identity/CA for both actual secure
+/// configurations. No caller-supplied pool, Session or arbitrary connector.
+/// Names are a deliberately narrow unquoted ASCII profile, bound as values.
+/// Passwords are owned by the existing cleansing secure configurations.
+pub struct AuthorityConfig {
+    database: String,
+    owner_name: String,
+    service_name: String,
+    installation: i64,
+    owner: Config,
+    service: Config,
+}
+
+impl AuthorityConfig {
+    pub fn new(address: SocketAddr, identity: &str, ca_file: &str, database: &str,
+        owner_name: &str, owner_password: &[u8], service_name: &str,
+        service_password: &[u8], installation: i64) -> Result<Self, Error> {
+        if !identifier(database) || !identifier(owner_name) || !identifier(service_name)
+            || owner_name == service_name || owner_password == service_password || installation <= 0
+            || !policy::positive_installation(installation as u64) {
+            return Err(Error::InvalidScope);
+        }
+        let owner = Config::new(address, identity, ca_file, owner_name, database, owner_password)
+            .map_err(|_| Error::InvalidScope)?;
+        let service = Config::new(address, identity, ca_file, service_name, database, service_password)
+            .map_err(|_| Error::InvalidScope)?;
+        Ok(Self {
+            database: String::from(database), owner_name: String::from(owner_name),
+            service_name: String::from(service_name), installation, owner, service,
+        })
+    }
+}
+
+/// Historical, one-shot A1 observation. Both actual leases and secret-owning
+/// pools were retired before it was returned. It may immediately be stale.
+/// It is not a principal, grant, credential check, store admission for
+/// writes, maintenance token or permission to serve a request. No raw
+/// connection, pool, scope, roles, row values or credentials escape.
+pub struct CatalogObservation { profile_version: i32 }
+
+impl CatalogObservation {
+    pub fn profile_version(&self) -> i32 { self.profile_version }
+}
+
+struct Budget<'a> {
+    start: Instant,
+    limit: Duration,
+    cancelled: &'a AtomicBool,
+}
+
+impl<'a> Budget<'a> {
+    fn new(limit: Duration, cancelled: &'a AtomicBool) -> Result<Self, Error> {
+        if limit == Duration::ZERO || limit > Duration::from_secs(60) { return Err(Error::Deadline); }
+        Ok(Self { start: Instant::now(), limit, cancelled })
+    }
+
+    fn remaining(&self, cleanup: bool) -> Result<Duration, Error> {
+        if !cleanup && self.cancelled.load(Ordering::Acquire) { return Err(Error::Cancelled); }
+        let elapsed = self.start.elapsed();
+        if elapsed >= self.limit { return Err(Error::Deadline); }
+        Ok(self.limit - elapsed)
+    }
+}
+
+struct Scope<'a> {
+    database: &'a str,
+    owner: &'a str,
+    service: &'a str,
+    installation: i64,
+}
+
+struct Stamp { ids: [u64; 11] }
+
+impl Stamp {
+    fn matches(&self, other: &Self) -> bool {
+        for i in 0..11 {
+            if !policy::same_oid(self.ids[i], other.ids[i]) { return false; }
+        }
+        true
+    }
+}
+
+fn one<'a>(reply: &'a QueryResult, expected: &[(&[u8],u32)]) -> Result<&'a [Field], Error> {
+    if reply.columns.len()!=expected.len() || reply.command.as_slice()!=b"SELECT 1"
+        || !policy::one_row(reply.rows.len()) {
+        return Err(Error::UnexpectedReply);
+    }
+    for i in 0..expected.len() {
+        let column=&reply.columns[i];
+        if column.name.as_slice()!=expected[i].0 || column.oid!=expected[i].1 {
+            return Err(Error::UnexpectedReply);
+        }
+    }
+    match reply.rows.as_slice() {
+        [row] if row.len()==expected.len()=>Ok(row.as_slice()),
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+fn boolean(reply: &QueryResult, name: &[u8]) -> Result<bool, Error> {
+    match one(reply,&[(name,16)])? {
+        [Field::Bool(value)]=>Ok(*value),
+        _=>Err(Error::UnexpectedReply),
+    }
+}
+
+fn decode_catalogue(reply: &QueryResult) -> Result<Stamp, Error> {
+    let shape: [(&[u8],u32);12]=[
+        (b"admitted",16),(b"database_oid",20),(b"owner_oid",20),(b"service_oid",20),(b"schema_oid",20),
+        (b"meta_oid",20),(b"account_oid",20),(b"session_oid",20),(b"meta_pk_oid",20),
+        (b"account_pk_oid",20),(b"session_pk_oid",20),(b"cleanup_oid",20),
+    ];
+    let row=one(reply,&shape)?;
+    if !matches!(&row[0],Field::Bool(true)) { return Err(Error::Catalogue); }
+    let mut ids=[0u64;11];
+    for i in 0..11 {
+        let value=match &row[i+1] { Field::I64(value)=>*value, _=>return Err(Error::UnexpectedReply) };
+        if value<=0 || !policy::positive_oid(value as u64) { return Err(Error::Identity); }
+        ids[i]=value as u64;
+    }
+    if policy::same_oid(ids[1],ids[2]) { return Err(Error::Identity); }
+    Ok(Stamp { ids })
+}
+
+fn decode_marker(reply: &QueryResult, installation: i64) -> Result<(), Error> {
+    match one(reply,&[(b"singleton".as_slice(),23),(b"schema_version".as_slice(),23),(b"installation_id".as_slice(),20)])? {
+        [Field::I32(1),Field::I32(1),Field::I64(value)] if *value==installation=>Ok(()),
+        _=>Err(Error::Marker),
+    }
+}
+
+struct Run<'p,'b,'c> {
+    lease: SessionLease<'p, SecureTransport>,
+    budget: &'b Budget<'c>,
+}
+
+impl Run<'_,'_,'_> {
+    fn query(&mut self, sql: &str, params: &[Parameter<'_>], state: TransactionStatus,
+        cleanup: bool) -> Result<QueryResult, Error> {
+        let timeout=self.budget.remaining(cleanup)?;
+        let reply=self.lease.query_with_timeout(sql,params,timeout).map_err(|_| Error::Backend)?;
+        if self.lease.transaction_status()!=Some(state) { return Err(Error::UnexpectedReply); }
+        self.budget.remaining(cleanup)?;
+        Ok(reply)
+    }
+
+    fn command(&mut self, sql: &str, tag: &[u8], state: TransactionStatus, cleanup: bool) -> Result<(),Error> {
+        let timeout=self.budget.remaining(cleanup)?;
+        let result=self.lease.query_command_with_timeout(sql,&[],tag,state,timeout).map_err(|_| Error::Backend)?;
+        if self.lease.transaction_status()!=Some(state) || result.status!=state || result.command.as_slice()!=tag {
+            return Err(Error::UnexpectedReply);
+        }
+        self.budget.remaining(cleanup)?;
+        Ok(())
+    }
+
+    fn identity(&mut self, scope: &Scope<'_>, role: &str) -> Result<(), Error> {
+        if self.lease.transaction_status()!=Some(TransactionStatus::Idle) { return Err(Error::Identity); }
+        let reply=self.query(catalog::IDENTITY,&[],TransactionStatus::Idle,false)?;
+        match one(&reply,&[
+            (b"database_name".as_slice(),25),(b"role_name".as_slice(),25),(b"session_role".as_slice(),25),
+            (b"server_version".as_slice(),25),(b"client_encoding".as_slice(),25),(b"server_encoding".as_slice(),25),
+            (b"no_temp".as_slice(),16),(b"no_advisory".as_slice(),16),(b"primary_node".as_slice(),16),(b"tls".as_slice(),16)])? {
+            [Field::Text(db),Field::Text(current),Field::Text(session),Field::Text(version),
+                Field::Text(client),Field::Text(server),Field::Bool(true),Field::Bool(true),Field::Bool(true),Field::Bool(true)]
+                if db.as_slice()==scope.database.as_bytes() && current.as_slice()==role.as_bytes()
+                && session.as_slice()==role.as_bytes() && version.as_slice()==b"170006"
+                && client.as_slice()==b"UTF8" && server.as_slice()==b"UTF8"=>(),
+            _=>return Err(Error::Identity),
+        };
+        // The separate service phase must actually observe zero owner
+        // sessions, not infer backend retirement from a local socket drop.
+        // A residual or unexpected actor refuses; no waiting/retry.
+        let census=self.query(catalog::ROLE_CENSUS,&[Parameter::Text(scope.owner),Parameter::Text(scope.service)],
+            TransactionStatus::Idle,false)?;
+        match one(&census,&[(b"owner_sessions".as_slice(),20),(b"service_sessions".as_slice(),20)])? {
+            [Field::I64(1),Field::I64(0)] if role==scope.owner=>Ok(()),
+            [Field::I64(0),Field::I64(1)] if role==scope.service=>Ok(()),
+            _=>Err(Error::Identity),
+        }
+    }
+
+    fn acquire(&mut self) -> Result<(),Error> {
+        // Exactly one nonblocking try. Preserve a known positive lock
+        // reply even if cancellation arrives after it; the next operation
+        // then refuses and the explicit cleanup path gets its chance.
+        let timeout=self.budget.remaining(false)?;
+        let reply=self.lease.query_with_timeout(catalog::LOCK,&[Parameter::I64(catalog::LOCK_KEY)],timeout)
+            .map_err(|_| Error::LockUnknown)?;
+        if self.lease.transaction_status()!=Some(TransactionStatus::Idle) { return Err(Error::LockUnknown); }
+        match boolean(&reply,b"locked").map_err(|_|Error::LockUnknown)? {
+            true=>Ok(()),false=>Err(Error::LockBusy),
+        }
+    }
+
+    fn snapshot(&mut self, scope: &Scope<'_>) -> Result<Stamp,Error> {
+        self.command("BEGIN",b"BEGIN",TransactionStatus::InTransaction,false)?;
+        self.command("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",b"SET",TransactionStatus::InTransaction,false)?;
+        self.command("SET LOCAL search_path TO pg_catalog",b"SET",TransactionStatus::InTransaction,false)?;
+        self.command("SET LOCAL row_security TO off",b"SET",TransactionStatus::InTransaction,false)?;
+        let settings=self.query(catalog::SETTINGS,&[],TransactionStatus::InTransaction,false)?;
+        match one(&settings,&[(b"isolation".as_slice(),25),(b"read_only".as_slice(),25),(b"path".as_slice(),25),(b"row_security".as_slice(),25)])? {
+            [Field::Text(iso),Field::Text(readonly),Field::Text(path),Field::Text(rls)]
+                if iso.as_slice()==b"repeatable read" && readonly.as_slice()==b"on"
+                && path.as_slice()==b"pg_catalog" && rls.as_slice()==b"off"=>(),
+            _=>return Err(Error::UnexpectedReply),
+        };
+        let face=self.query(catalog::CATALOG,&[Parameter::Text(scope.database),Parameter::Text(scope.owner),
+            Parameter::Text(scope.service)],TransactionStatus::InTransaction,false)?;
+        let stamp=decode_catalogue(&face)?;
+        let marker=self.query(catalog::MARKER,&[],TransactionStatus::InTransaction,false)?;
+        decode_marker(&marker,scope.installation)?;
+        Ok(stamp)
+    }
+
+    fn finish(&mut self, positive: bool) -> Result<(),Error> {
+        // Never allow an apparently positive snapshot to escape unless an
+        // actual transaction rollback and explicit session unlock are both
+        // acknowledged. A failed begin may leave the known-held lock idle.
+        match self.lease.transaction_status() {
+            Some(TransactionStatus::InTransaction)|Some(TransactionStatus::Failed)=>{
+                self.command("ROLLBACK",b"ROLLBACK",TransactionStatus::Idle,true).map_err(|_|Error::Finish)?;
+            },
+            Some(TransactionStatus::Idle) if !positive=>(),
+            _=>return Err(Error::Finish),
+        };
+        let unlock=self.query(catalog::UNLOCK,&[Parameter::I64(catalog::LOCK_KEY)],TransactionStatus::Idle,true)
+            .map_err(|_|Error::Finish)?;
+        if !boolean(&unlock,b"unlocked").map_err(|_|Error::Finish)? { return Err(Error::Finish); }
+        Ok(())
+    }
+}
+
+fn observe(config: Config, scope: &Scope<'_>, role: &str, budget: &Budget<'_>) -> Result<Stamp,Error> {
+    let connection_pool=pool(config,1,budget.remaining(false)?).map_err(|_|Error::Backend)?;
+    let lease=connection_pool.checkout(budget.remaining(false)?).map_err(|_|Error::Backend)?;
+    let mut run=Run { lease, budget };
+    run.identity(scope,role)?;
+    run.acquire()?;
+    let result=run.snapshot(scope);
+    let positive=result.is_ok();
+    let finished=run.finish(positive);
+    // Drop an unreleased lease closes the socket, never returns it to an
+    // idle pool. Then retire the pool/owned connector and its password.
+    drop(run);
+    drop(connection_pool);
+    finished?;
+    budget.remaining(false)?;
+    result
+}
+
+/// Observe the exact read-only A1 face twice, on distinct authenticated
+/// role configurations to one caller-trusted primary endpoint. The caller
+/// must hold independent operator maintenance exclusion across both
+/// snapshots and the gap between them. The scoped advisory lock is only
+/// cooperative and does not establish that external obligation. No
+/// mutable DB data, privilege grant or live service is created.
+/// Timeout and cancellation are cooperative at explicit boundaries.
+pub fn inspect_with_maintenance_exclusion(config: AuthorityConfig, timeout: Duration,
+    cancelled: &AtomicBool) -> Result<CatalogObservation, Error> {
+    let budget=Budget::new(timeout,cancelled)?;
+    let AuthorityConfig { database, owner_name, service_name, installation, owner, service }=config;
+    let scope=Scope { database:database.as_str(), owner:owner_name.as_str(), service:service_name.as_str(), installation };
+    // Observe and retire owner before the distinct service pool exists.
+    let first=observe(owner,&scope,scope.owner,&budget)?;
+    budget.remaining(false)?;
+    let second=observe(service,&scope,scope.service,&budget)?;
+    if !first.matches(&second) { return Err(Error::Changed); }
+    budget.remaining(false)?;
+    Ok(CatalogObservation { profile_version:1 })
+}
