@@ -438,7 +438,8 @@ LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
-                     "src/pool/extra_tests.rt")
+                     "src/pool/extra_tests.rt",
+                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt")
 
 
 def local_antt_sources(name):

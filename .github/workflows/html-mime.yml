@@ -18,6 +18,7 @@ on:
       - 'tests/check_html_mime_proofs.py'
       - 'tests/check_head_lines_proofs.py'
       - 'tests/check_proof_graph.py'
+      - 'tests/readiness_identity/check_proofs.py'
       - '.github/workflows/html-mime.yml'
 
 permissions:
@@ -91,5 +92,11 @@ jobs:
           for made in fang.theorem fang.typing fang.tests.theorem fang.tests.linked-theorem; do
             test -f "bazel-bin/$made"
           done
-      - name: Reject planted production semantic defects
-        run: python3 -I tests/check_html_mime_proofs.py
+      - name: Reject planted defects, and publish and run both positive controls
+        run: python3 -I tests/check_html_mime_proofs.py --record "$RUNNER_TEMP/html-mime-controls.json"
+      - name: Keep the record of the controls
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-html-mime-controls
+          path: ${{ runner.temp }}/html-mime-controls.json
+          if-no-files-found: error
