@@ -30,6 +30,7 @@ const WATCHERS: usize = 2;
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 
 mod identity;
+mod due_policy;
 mod extra_budget;
 #[cfg(test)]
 mod extra_tests;
@@ -816,7 +817,7 @@ impl<'a> Pool<'a> {
         let failure = self.failure.lock().unwrap().take();
         if let Some(error) = failure { return Err(error); }
         // Before that time only a stop can end a connection here.
-        let is_due = !self.may_continue() || self.millis(now) >= self.due.load(Ordering::Acquire);
+        let is_due = due_policy::needs_visit(self.millis(now), self.due.load(Ordering::Acquire), self.may_continue());
         if is_due && !self.is_empty() {
             self.due.store(u64::MAX, Ordering::Release);
             for index in 0..self.slots.len() {
@@ -854,9 +855,8 @@ impl<'a> Pool<'a> {
         let first = if connection.deferred.is_some() || connection.session.is_some() {
             0 // These have deadlines of their own, so every sweep looks at them.
         } else {
-            let idle = self.config.idle_timeout;
-            let wait = if connection.served != 0 { idle } else { idle.min(self.config.read_timeout) };
-            self.millis(connection.since).saturating_add(wait.as_millis() as u64)
+            due_policy::first_visit(self.millis(connection.since), self.config.idle_timeout.as_millis() as u64,
+                self.config.read_timeout.as_millis() as u64, connection.served != 0)
         };
         // Most connections expire later than the oldest one, so this rarely writes.
         if first < self.due.load(Ordering::Acquire) { self.due.fetch_min(first, Ordering::AcqRel); }

@@ -27,6 +27,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-def
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as pool-due_policy-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
 
