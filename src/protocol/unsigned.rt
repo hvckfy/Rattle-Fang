@@ -1,0 +1,26 @@
+#![dialect(Rattle)]
+
+use super::QueryIntegerError;
+
+/// Convert ASCII digits in the full `u64` range. A byte that is not a digit is reported before the range.
+#[total]
+pub(crate) fn parse_u64(digits: &[u8]) -> Result<u64, QueryIntegerError>
+    ensures { result ≡ specs.unsigned digits.now }
+{
+    if digits.is_empty() { return Err(QueryIntegerError::Empty); }
+    // `None` once the number is above the range, while the rest is still checked for other bytes.
+    let mut number: Option<u64> = Some(0);
+    for &byte in digits {
+        if byte < b'0' || byte > b'9' { return Err(QueryIntegerError::NotInteger); }
+        if let Some(n) = number {
+            number = match 10u64.checked_mul(n) {
+                Some(tens) => tens.checked_add((byte - b'0') as u64),
+                None => None,
+            };
+        }
+    }
+    match number {
+        Some(n) => Ok(n),
+        None => Err(QueryIntegerError::OutOfRange),
+    }
+}

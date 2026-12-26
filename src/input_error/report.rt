@@ -1,0 +1,95 @@
+#![dialect(Rattle)]
+
+//! Which errors are kept, and the status and the `error` code that report them.
+
+use crate::{InputError, InputErrorKind, JsonArray, JsonError, JsonWriter, Status};
+
+pub(super) const ERROR_LIMIT: usize = 32;
+
+/// Pass an accepted value on. Keep an error while fewer than `ERROR_LIMIT` are kept.
+#[total]
+pub(super) fn keep<T>(errors: &mut Vec<InputError>, outcome: Result<T, InputError>) -> Option<T>
+    ensures {
+        elim outcome [
+            Ok value ↦ (result ≡ Some value) × (errors.new ≡ errors.old)
+          | Err error ↦ (result ≡ None) × (errors.new ≡ specs.input_errors.kept errors.old error)
+        ]
+    }
+{
+    match outcome {
+        Ok(value) => Some(value),
+        Err(error) => {
+            if errors.len() < ERROR_LIMIT { errors.push(error); }
+            None
+        }
+    }
+}
+
+#[total]
+fn is_rule(kind: InputErrorKind) -> bool
+    ensures { result ≡ specs.input_errors.is_rule kind }
+{
+    match kind {
+        InputErrorKind::Invalid => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn status(only_rules: bool) -> Status
+    ensures { result ≡ specs.input_errors.status only_rules }
+{
+    if only_rules { Status::UnprocessableContent } else { Status::BadRequest }
+}
+
+#[total]
+fn code(kind: InputErrorKind) -> &'static str
+    ensures { result.now ≡ specs.input_errors.code kind }
+{
+    match kind {
+        InputErrorKind::Document => "invalid_document",
+        InputErrorKind::Missing => "missing",
+        InputErrorKind::Duplicate => "duplicate",
+        InputErrorKind::WrongType => "wrong_type",
+        InputErrorKind::OutOfRange => "out_of_range",
+        InputErrorKind::Invalid => "invalid",
+    }
+}
+
+fn object(error: &InputError) -> Result<JsonWriter, JsonError> {
+    let writer = JsonWriter::new().string("error", code(error.kind).as_bytes())?;
+    if error.path.is_empty() { Ok(writer) } else { writer.string("field", error.path.as_slice()) }
+}
+
+/// The status and the body for one error.
+pub(super) fn one(error: &InputError) -> Result<(Status, Vec<u8>), JsonError>
+    ensures {
+        elim result [
+            Ok answer ↦ answer.0 ≡ specs.input_errors.status (specs.input_errors.is_rule error.now.kind)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let body = object(error)?.finish();
+    Ok((status(is_rule(error.kind)), body))
+}
+
+/// The status and the body for a list of errors, in order.
+pub(super) fn several(errors: &[InputError]) -> Result<(Status, Vec<u8>), JsonError>
+    ensures {
+        elim result [
+            Ok answer ↦ answer.0 ≡ specs.input_errors.status (specs.input_errors.only_rules errors.now)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    let mut list = JsonArray::new();
+    let mut only_rules = true;
+    for error in errors {
+        if !is_rule(error.kind) { only_rules = false; }
+        let item = object(error)?;
+        list = list.object(item)?;
+    }
+    let body = JsonWriter::new().array("errors", list)?.finish();
+    Ok((status(only_rules), body))
+}

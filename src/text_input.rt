@@ -1,5 +1,6 @@
-use crate::protocol::parse_u64;
-use crate::{InputError, InputErrorKind, QueryIntegerError};
+mod values;
+
+use crate::{InputError, InputErrorKind};
 
 /// One named text value of a request. Its errors carry the name and never the value.
 pub struct TextValue {
@@ -14,33 +15,16 @@ impl TextValue {
     pub fn as_bytes(&self) -> &[u8] { &self.value }
 
     /// Copy the value if it is UTF-8. It can be empty.
-    pub fn string(&self) -> Result<Vec<u8>, InputError> {
-        if std::str::from_utf8(&self.value).is_err() { return Err(self.error(InputErrorKind::WrongType)); }
-        Ok(self.value.clone())
-    }
+    pub fn string(&self) -> Result<Vec<u8>, InputError> { values::string(self) }
 
     /// Convert ASCII digits in the full `u64` range. Leading zeros are allowed; a sign is not.
-    pub fn unsigned(&self) -> Result<u64, InputError> {
-        match parse_u64(&self.value) {
-            Ok(value) => Ok(value),
-            Err(QueryIntegerError::OutOfRange) => Err(self.error(InputErrorKind::OutOfRange)),
-            Err(_) => Err(self.error(InputErrorKind::WrongType)),
-        }
-    }
+    pub fn unsigned(&self) -> Result<u64, InputError> { values::unsigned(self) }
 
     /// Accept exactly `true` or `false`.
-    pub fn boolean(&self) -> Result<bool, InputError> {
-        match self.value.as_slice() {
-            b"true" => Ok(true),
-            b"false" => Ok(false),
-            _ => Err(self.error(InputErrorKind::WrongType)),
-        }
-    }
+    pub fn boolean(&self) -> Result<bool, InputError> { values::boolean(self) }
 
     /// Reject this value because it breaks an application rule.
-    pub fn invalid(&self) -> InputError { self.error(InputErrorKind::Invalid) }
-
-    fn error(&self, kind: InputErrorKind) -> InputError { InputError::new(kind, self.name.clone()) }
+    pub fn invalid(&self) -> InputError { values::refused(InputErrorKind::Invalid, &self.name) }
 }
 
 /// The decoded pairs of one query or form.
@@ -52,28 +36,15 @@ impl TextValues {
     pub(crate) fn new(pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Self { Self { pairs } }
 
     /// Read a value that must occur exactly once.
-    pub fn field(&self, name: &str) -> Result<TextValue, InputError> {
-        match self.optional(name)? {
-            Some(value) => Ok(value),
-            None => Err(InputError::new(InputErrorKind::Missing, name.as_bytes().to_vec())),
-        }
-    }
+    pub fn field(&self, name: &str) -> Result<TextValue, InputError> { values::field(&self.pairs, name.as_bytes()) }
 
     /// Return `None` for an absent name. A repeated name is an error, even with equal values.
     pub fn optional(&self, name: &str) -> Result<Option<TextValue>, InputError> {
-        let mut values = self.all(name);
-        if values.len() > 1 { return Err(InputError::new(InputErrorKind::Duplicate, name.as_bytes().to_vec())); }
-        Ok(values.pop())
+        values::optional(&self.pairs, name.as_bytes())
     }
 
     /// Every value of a name that may repeat, in wire order.
-    pub fn all(&self, name: &str) -> Vec<TextValue> {
-        let mut values = Vec::new();
-        for (key, value) in &self.pairs {
-            if key.as_slice() == name.as_bytes() { values.push(TextValue::new(name, value)); }
-        }
-        values
-    }
+    pub fn all(&self, name: &str) -> Vec<TextValue> { values::all(&self.pairs, name.as_bytes()) }
 }
 
 #[test]
@@ -94,4 +65,61 @@ fn text_conversions_name_the_field() {
     assert_eq!(TextValue::new("s", b"").string().unwrap().as_slice(), b"");
     assert_eq!(TextValue::new("s", b"\xff").string().unwrap_err().kind(), InputErrorKind::WrongType);
     assert_eq!(TextValue::new("s", b"\xff").as_bytes(), b"\xff");
+}
+
+#[cfg(test)]
+fn pairs(list: &[(&str, &[u8])]) -> TextValues {
+    let mut pairs = Vec::new();
+    for (name, value) in list { pairs.push((name.as_bytes().to_vec(), value.to_vec())); }
+    TextValues::new(pairs)
+}
+
+#[test]
+fn lookup_counts_exact_names_in_order() {
+    let values = pairs(&[("a", b"1"), ("b", b"\xff"), ("a", b""), ("A", b"2"), ("ab", b"3"), ("a", b"1"), ("\u{e9}", b"4")]);
+    let all = values.all("a");
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].as_bytes(), b"1");
+    assert_eq!(all[1].as_bytes(), b"");
+    assert_eq!(all[2].as_bytes(), b"1");
+    assert!(values.all("").is_empty());
+    assert_eq!(values.field("A").ok().unwrap().as_bytes(), b"2");
+    assert_eq!(values.optional("b").ok().unwrap().unwrap().as_bytes(), b"\xff");
+    assert_eq!(values.field("\u{e9}").ok().unwrap().unsigned().unwrap(), 4);
+    // The letter and a combining accent spell the same text with other bytes.
+    assert!(values.optional("e\u{301}").ok().unwrap().is_none());
+    let missing = values.field("e\u{301}").err().unwrap();
+    assert_eq!(missing.kind(), InputErrorKind::Missing);
+    assert_eq!(missing.path(), "e\u{301}".as_bytes());
+}
+
+#[test]
+fn repeated_names_are_refused_without_their_values() {
+    for second in [b"secret".as_slice(), b"other", b""] {
+        let values = pairs(&[("x", b"0"), ("k", b"secret"), ("y", b"0"), ("k", second)]);
+        for error in [values.optional("k").err().unwrap(), values.field("k").err().unwrap()] {
+            assert_eq!(error.kind(), InputErrorKind::Duplicate);
+            assert_eq!(error.path(), b"k");
+        }
+    }
+}
+
+#[cfg(test)]
+fn number(value: &[u8]) -> Result<u64, InputError> { TextValue::new("n", value).unsigned() }
+
+#[test]
+fn conversions_read_the_whole_value() {
+    // A later byte that is not a digit is reported even when the number is already too large.
+    assert_eq!(number(b"99999999999999999999999x").unwrap_err().kind(), InputErrorKind::WrongType);
+    assert_eq!(number(&vec![b'9'; 4096]).unwrap_err().kind(), InputErrorKind::OutOfRange);
+    let mut padded = vec![b'0'; 4096];
+    padded.extend_from_slice(b"18446744073709551615");
+    assert_eq!(number(&padded).unwrap(), u64::MAX);
+    assert_eq!(number("\u{661}".as_bytes()).unwrap_err().kind(), InputErrorKind::WrongType);
+    for value in [b"".as_slice(), b"True", b"true ", b"tru", b"truefalse", b"0"] {
+        assert_eq!(TextValue::new("b", value).boolean().unwrap_err().kind(), InputErrorKind::WrongType);
+    }
+    let text = "\u{e9}\u{1f980}\0".as_bytes();
+    assert_eq!(TextValue::new("s", text).string().unwrap().as_slice(), text);
+    assert!(TextValue::new("s", b"\xed\xa0\x80").string().is_err());
 }

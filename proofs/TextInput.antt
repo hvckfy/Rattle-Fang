@@ -1,0 +1,100 @@
+-- What lookup and conversion of decoded pairs guarantee for every sequence of pairs. How the pairs are decoded
+-- from a request is a separate matter.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself, same_if_list_eq
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.fang.specs use all_digits, decimal, unsigned
+from Rattle.fang.specs.TextInput use at_most_one, boolean, field, optional, refused, required, same, values
+use Rattle.fang.specs.TextInput as text_input
+from Rattle.fang.types use input_error-InputError as InputError, input_error-InputErrorKind as Kind,
+    protocol-QueryIntegerError as QueryIntegerError, text_input-TextValue as TextValue
+from RattleGenerated.Prelude use Err, Ok, Result
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌, ◌≢◌
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+
+pub same_itself : (x : List ℕ) → same x x ≡ true
+same_itself x = list_eq_itself (λ a b. is_eq (nat_cmp a b)) x (λ a. grind)
+
+pub same_is_equal : (x y : List ℕ) → same x y ≡ true → x ≡ y
+same_is_equal x y alike = same_if_list_eq (λ a b. is_eq (nat_cmp a b)) x y alike (λ a b equal. grind)
+
+-- Lookup goes through the pairs in order, and a pair counts exactly when its key is the name. These two facts
+-- determine the values of a name in every sequence of pairs.
+pub values_keep_the_order : (name : List ℕ) (before after : List (List ℕ × List ℕ))
+    → values name (before ++ after) ≡ values name before ++ values name after
+values_keep_the_order name [] after = refl
+values_keep_the_order name (pair ∷ before) after = grind (values_keep_the_order name before after)
+
+pub values_match_the_name : (name key value : List ℕ)
+    → (key ≡ name → values name ((key, value) ∷ []) ≡ value ∷ [])
+        × (key ≢ name → values name ((key, value) ∷ []) ≡ [])
+values_match_the_name name key value = grind (same_itself name, same_is_equal key name)
+
+two_values_are_refused : (name first second : List ℕ) (before between after : List (List ℕ))
+    → at_most_one name (before ++ (first ∷ (between ++ (second ∷ after)))) ≡ Err (refused Kind.Duplicate name)
+two_values_are_refused name first second [] [] after = refl
+two_values_are_refused name first second [] (_ ∷ _) after = refl
+two_values_are_refused name first second (_ ∷ []) between after = refl
+two_values_are_refused name first second (_ ∷ _ ∷ _) between after = refl
+
+-- A name that occurs twice is a duplicate wherever it occurs. The two values may be equal.
+pub repeated_name_is_refused : (name first second : List ℕ) (before between after : List (List ℕ × List ℕ))
+    → (optional name (before ++ ((name, first) ∷ (between ++ ((name, second) ∷ after))))
+            ≡ Err (refused Kind.Duplicate name))
+        × (field name (before ++ ((name, first) ∷ (between ++ ((name, second) ∷ after))))
+            ≡ Err (refused Kind.Duplicate name))
+repeated_name_is_refused name first second before between after =
+    grind (values_keep_the_order name before ((name, first) ∷ (between ++ ((name, second) ∷ after))),
+        values_keep_the_order name between ((name, second) ∷ after), same_itself name,
+        two_values_are_refused name first second (values name before) (values name between) (values name after))
+
+pub absent_name_is_missing : (name : List ℕ) (pairs : List (List ℕ × List ℕ))
+    → values name pairs ≡ []
+    → field name pairs ≡ Err (refused Kind.Missing name)
+absent_name_is_missing name pairs absent = grind
+
+lookup_refusals : (name : List ℕ) (found : List (List ℕ)) (error : InputError)
+    → required name (at_most_one name found) ≡ Err error
+    → (error ≡ refused Kind.Missing name) ⊎ (error ≡ refused Kind.Duplicate name)
+lookup_refusals name [] error failed = grind
+lookup_refusals name (_ ∷ []) error failed = grind
+lookup_refusals name (_ ∷ _ ∷ _) error failed = grind
+
+-- A refused lookup is one of two errors that the name alone determines, so it says nothing about a value.
+pub refused_lookup_tells_no_value : (name : List ℕ) (pairs : List (List ℕ × List ℕ)) (error : InputError)
+    → field name pairs ≡ Err error
+    → (error ≡ refused Kind.Missing name) ⊎ (error ≡ refused Kind.Duplicate name)
+refused_lookup_tells_no_value name pairs error failed = lookup_refusals name (values name pairs) error failed
+
+-- The path of a refused conversion is the name of the value.
+pub refused_number_names_the_field : (name : List ℕ) (read : Result ℕ QueryIntegerError) (error : InputError)
+    → text_input.unsigned name read ≡ Err error
+    → error.path ≡ name
+refused_number_names_the_field name (Ok _) error failed = grind
+refused_number_names_the_field name (Err QueryIntegerError.InvalidQuery) error failed = grind
+refused_number_names_the_field name (Err QueryIntegerError.Repeated) error failed = grind
+refused_number_names_the_field name (Err QueryIntegerError.Empty) error failed = grind
+refused_number_names_the_field name (Err QueryIntegerError.NotInteger) error failed = grind
+refused_number_names_the_field name (Err QueryIntegerError.OutOfRange) error failed = grind
+
+pub boolean_is_exact : (value : TextValue)
+    → (boolean value ≡ Ok true → value.value ≡ bytes "true")
+        × (boolean value ≡ Ok false → value.value ≡ bytes "false")
+        × (value.value ≡ bytes "true" → boolean value ≡ Ok true)
+        × (value.value ≡ bytes "false" → boolean value ≡ Ok false)
+boolean_is_exact value =
+    grind (same_is_equal value.value (bytes "true"), same_is_equal value.value (bytes "false"))
+
+pub accepted_number_is_exact : (text : List ℕ) (number : ℕ)
+    → unsigned text ≡ Ok number
+    → (all_digits text ≡ true) × (number ≡ decimal 0 text) × (number < 2 ^ 64)
+accepted_number_is_exact text number accepted = grind
+
+pub digits_in_range_are_accepted : (byte : ℕ) (rest : List ℕ)
+    → all_digits (byte ∷ rest) ≡ true
+    → (decimal 0 (byte ∷ rest) < 2 ^ 64 → unsigned (byte ∷ rest) ≡ Ok (decimal 0 (byte ∷ rest)))
+        × (2 ^ 64 ≤ decimal 0 (byte ∷ rest) → unsigned (byte ∷ rest) ≡ Err QueryIntegerError.OutOfRange)
+digits_in_range_are_accepted byte rest digits = grind

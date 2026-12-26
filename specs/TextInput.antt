@@ -1,0 +1,70 @@
+-- Lookup of one name in decoded pairs, and the conversions of one named value.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.fang.types use input_error-InputError as InputError, input_error-InputErrorKind as Kind,
+    protocol-QueryIntegerError as QueryIntegerError, text_input-TextValue as TextValue
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from RattleOwnership.References use RefValue
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same x y = list_eq (λ a b. is_eq (nat_cmp a b)) x y
+
+abbrev pub named : (name value : List ℕ) → TextValue
+named name value = record { name = name; value = value }
+
+-- An error has no part that could hold the value it is about.
+abbrev pub refused : Kind → (name : List ℕ) → InputError
+refused kind name = record { kind = kind; path = name }
+
+-- The values of a name, in the order of the pairs.
+abbrev pub values : (name : List ℕ) → List (List ℕ × List ℕ) → List (List ℕ)
+values name [] = []
+values name (pair ∷ rest) = cond (same pair.0 name) (pair.1 ∷ values name rest) (values name rest)
+
+abbrev pub all_named : (name : List ℕ) → List (List ℕ) → List TextValue
+all_named name [] = []
+all_named name (value ∷ rest) = named name value ∷ all_named name rest
+
+abbrev pub all : (name : List ℕ) → List (List ℕ × List ℕ) → List TextValue
+all name pairs = all_named name (values name pairs)
+
+-- A second value is an error, whatever the two values are.
+abbrev pub at_most_one : (name : List ℕ) → List (List ℕ) → Result (Option TextValue) InputError
+at_most_one name [] = Ok None
+at_most_one name (value ∷ []) = Ok (Some (named name value))
+at_most_one name (_ ∷ _ ∷ _) = Err (refused Kind.Duplicate name)
+
+abbrev pub optional : (name : List ℕ) → List (List ℕ × List ℕ) → Result (Option TextValue) InputError
+optional name pairs = at_most_one name (values name pairs)
+
+abbrev pub required : (name : List ℕ) → Result (Option TextValue) InputError → Result TextValue InputError
+required name (Ok None) = Err (refused Kind.Missing name)
+required name (Ok (Some value)) = Ok value
+required name (Err error) = Err error
+
+abbrev pub field : (name : List ℕ) → List (List ℕ × List ℕ) → Result TextValue InputError
+field name pairs = required name (optional name pairs)
+
+-- The values that a lookup has found before the rest of the pairs.
+abbrev pub found_first : Option (RefValue (List ℕ)) → List (List ℕ) → List (List ℕ)
+found_first None rest = rest
+found_first (Some value) rest = value.now ∷ rest
+
+abbrev pub IsString : TextValue → Result (List ℕ) InputError → Type 0
+IsString value (Ok text) = IsUtf8 value.value × (text ≡ value.value)
+IsString value (Err error) = ¬ (IsUtf8 value.value) × (error ≡ refused Kind.WrongType value.name)
+
+abbrev pub unsigned : (name : List ℕ) → Result ℕ QueryIntegerError → Result ℕ InputError
+unsigned name (Ok number) = Ok number
+unsigned name (Err QueryIntegerError.OutOfRange) = Err (refused Kind.OutOfRange name)
+unsigned name (Err _) = Err (refused Kind.WrongType name)
+
+abbrev pub boolean : TextValue → Result Bool InputError
+boolean value =
+    cond (same value.value (bytes "true")) (Ok true)
+        (cond (same value.value (bytes "false")) (Ok false) (Err (refused Kind.WrongType value.name)))

@@ -1,3 +1,5 @@
+mod summary;
+
 use crate::json::DEPTH_LIMIT;
 use crate::json_bounds;
 #[cfg(test)]
@@ -32,19 +34,8 @@ impl JsonRecordError {
     /// Build `{"error":<kind>,"field":<name>}` with status 422 for `Invalid` and 400 otherwise.
     /// The field is omitted for errors of the whole document.
     pub fn response(&self) -> Result<Response, ApplicationError> {
-        let (kind, field) = match self {
-            Self::Document => ("invalid_document", None),
-            Self::NotObject => ("not_an_object", None),
-            Self::TooManyFields => ("too_many_fields", None),
-            Self::Missing(name) => ("missing", Some(*name)),
-            Self::Duplicate(name) => ("duplicate", Some(*name)),
-            Self::WrongType(name) => ("wrong_type", Some(*name)),
-            Self::OutOfRange(name) => ("out_of_range", Some(*name)),
-            Self::Invalid(name) => ("invalid", Some(*name)),
-            Self::Internal => return Err(ApplicationError::Internal),
-        };
-        let status = if matches!(self, Self::Invalid(_)) { Status::UnprocessableContent } else { Status::BadRequest };
-        report(status, kind, field).map_err(|_| ApplicationError::Internal)
+        let (kind, field) = summary::describe(self).ok_or(ApplicationError::Internal)?;
+        report(summary::status(self), kind, field).map_err(|_| ApplicationError::Internal)
     }
 }
 
@@ -341,6 +332,26 @@ fn record_errors_separate_missing_duplicate_and_wrong_fields() {
     for _ in 0..32 { wide.extend_from_slice(b",\"y\":0"); }
     wide.push(b'}');
     assert!(matches!(object(&wide).integer("x"), Err(JsonRecordError::TooManyFields)));
+}
+
+#[test]
+fn record_error_responses_have_exact_status_and_body() {
+    let responses: &[(JsonRecordError, u16, &[u8])] = &[
+        (JsonRecordError::Document, 400, b"{\"error\":\"invalid_document\"}"),
+        (JsonRecordError::NotObject, 400, b"{\"error\":\"not_an_object\"}"),
+        (JsonRecordError::TooManyFields, 400, b"{\"error\":\"too_many_fields\"}"),
+        (JsonRecordError::Missing("a"), 400, b"{\"error\":\"missing\",\"field\":\"a\"}"),
+        (JsonRecordError::Duplicate("b"), 400, b"{\"error\":\"duplicate\",\"field\":\"b\"}"),
+        (JsonRecordError::WrongType("c"), 400, b"{\"error\":\"wrong_type\",\"field\":\"c\"}"),
+        (JsonRecordError::OutOfRange("d"), 400, b"{\"error\":\"out_of_range\",\"field\":\"d\"}"),
+        (JsonRecordError::Invalid("\"e\u{e9}"), 422, b"{\"error\":\"invalid\",\"field\":\"\\\"e\xc3\xa9\"}")];
+    for (error, status, body) in responses {
+        let response = error.response().ok().unwrap();
+        assert_eq!(response.request_log_status(), Some(*status));
+        assert_eq!(response.into_http2_parts().unwrap().2.as_slice(), *body);
+    }
+    // A failure inside Fang has no body to send.
+    assert!(matches!(JsonRecordError::Internal.response(), Err(ApplicationError::Internal)));
 }
 
 #[test]

@@ -1,10 +1,13 @@
 pub mod Framing
 pub mod HeadLines
+pub mod InputErrors
+pub mod RecordErrors
+pub mod TextInput
 
-from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
-from Rattle.fang.types use MAX_STREAM_LIMIT
-from RattleGenerated.Prelude use None, Option, Some
-from native.Bool use leb, ltb
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.fang.types use MAX_STREAM_LIMIT, protocol-QueryIntegerError as QueryIntegerError
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from native.Bool use eqb, leb, ltb
 from native.List use length
 from Rattle.fang.types use hpack-Header
 from std.Bool use Bool, cond, false, true
@@ -13,6 +16,9 @@ from std.Logic use ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
 pub use Rattle.fang.specs.Framing as framing
 pub use Rattle.fang.specs.HeadLines as head_lines
+pub use Rattle.fang.specs.InputErrors as input_errors
+pub use Rattle.fang.specs.RecordErrors as record_errors
+pub use Rattle.fang.specs.TextInput as text_input
 
 abbrev pub all_digits : List ℕ → Bool
 all_digits [] = true
@@ -31,6 +37,20 @@ capped_decimal cap size text = cond (all_digits text) (Some (min (decimal size t
 abbrev pub declared_length : List ℕ → Option ℕ
 declared_length [] = None
 declared_length (byte ∷ rest) = capped_decimal (MAX_STREAM_LIMIT + 1) 0 (byte ∷ rest)
+
+-- What the digits read so far count as when `None` stands for every number from 2 ^ 64 up.
+abbrev pub capped_number : Option ℕ → ℕ
+capped_number None = 2 ^ 64
+capped_number (Some n) = n
+
+-- The number below 2 ^ 64 that decimal text spells. A byte that is not a digit is reported before the range.
+abbrev pub unsigned : List ℕ → Result ℕ QueryIntegerError
+unsigned text =
+    cond (eqb (length text) 0) (Err QueryIntegerError.Empty)
+        (elim (capped_decimal (2 ^ 64) 0 text) [
+            None ↦ Err QueryIntegerError.NotInteger
+          | Some n ↦ cond (ltb n (2 ^ 64)) (Ok n) (Err QueryIntegerError.OutOfRange)
+        ])
 
 -- Charge the actual stored fields in their oldest-first order.
 abbrev pub hpack_sum {ℓ} : {A : Type ℓ} → (A → ℕ) → List A → ℕ

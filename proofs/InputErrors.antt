@@ -1,0 +1,61 @@
+-- Which errors one response reports, and when its status is 422, for every sequence of errors.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.fang.specs.InputErrors use is_rule, kept, kept_all, only_rules, status
+from Rattle.fang.types use input_error-InputError as InputError, input_error-InputErrorKind as Kind,
+    protocol-Status as Status
+from native.List use length, length-append, take
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+take_one_more : (count : ℕ) (error : InputError) (rest : List InputError)
+    → 0 < count
+    → take count (error ∷ rest) ≡ error ∷ take (count - 1) rest
+take_one_more zero error rest some = grind
+take_one_more (suc count) error rest some = grind
+
+-- Any kept errors are followed by exactly as many as the limit of 32 still allows.
+pub room_is_filled : (errors more : List InputError)
+    → length errors ≤ 32
+    → kept_all errors more ≡ errors ++ take (32 - length errors) more
+room_is_filled errors [] fits = grind (append-nil errors)
+room_is_filled errors (error ∷ rest) fits =
+    grind (room_is_filled (kept errors error) rest, take_one_more (32 - length errors) error rest,
+        append_assoc errors (error ∷ []) (take (32 - length errors - 1) rest), length-append)
+
+-- Starting from none, exactly the first 32 errors are kept, in order.
+pub first_errors_are_kept : (errors : List InputError) → kept_all [] errors ≡ take 32 errors
+first_errors_are_kept errors = grind (room_is_filled [] errors)
+
+pub rule_is_invalid : (kind : Kind) → is_rule kind ≡ true → kind ≡ Kind.Invalid
+rule_is_invalid Kind.Document rule = grind
+rule_is_invalid Kind.Missing rule = grind
+rule_is_invalid Kind.Duplicate rule = grind
+rule_is_invalid Kind.WrongType rule = grind
+rule_is_invalid Kind.OutOfRange rule = grind
+rule_is_invalid Kind.Invalid rule = refl
+
+-- One error of another kind, wherever it is, makes the status 400.
+pub other_error_is_bad_request : (before after : List InputError) (error : InputError)
+    → is_rule error.kind ≡ false
+    → status (only_rules (before ++ (error ∷ after))) ≡ Status.BadRequest
+other_error_is_bad_request [] after error other = grind
+other_error_is_bad_request (_ ∷ before) after error other = grind (other_error_is_bad_request before after error)
+
+-- The status 422 means that every error is `Invalid`.
+pub unprocessable_means_invalid : (before after : List InputError) (error : InputError)
+    → status (only_rules (before ++ (error ∷ after))) ≡ Status.UnprocessableContent
+    → error.kind ≡ Kind.Invalid
+unprocessable_means_invalid [] after error reported = grind (rule_is_invalid error.kind)
+unprocessable_means_invalid (_ ∷ before) after error reported =
+    grind (unprocessable_means_invalid before after error)
+
+-- Without any error of another kind, and so for no error at all, the status is 422.
+pub rules_are_unprocessable : (errors : List InputError)
+    → ((before after : List InputError) (error : InputError)
+        → errors ≡ before ++ (error ∷ after) → is_rule error.kind ≡ true)
+    → status (only_rules errors) ≡ Status.UnprocessableContent
+rules_are_unprocessable [] each = refl
+rules_are_unprocessable (error ∷ rest) each =
+    grind (each [] rest error refl,
+        rules_are_unprocessable rest (λ before after other place. each (error ∷ before) after other (grind only place)))
