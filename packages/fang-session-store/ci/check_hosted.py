@@ -679,14 +679,19 @@ def negatives(work,provider,graph,logs,diagnostic,evidence,labels):
         try:
             run=capture(selected["words"],execution,limit=65536,timeout=300,env=FIXED|graph.MALLOC)
             require(not any(x.exists() or x.is_symlink() for x in outputs),"negative compiler left output")
+            phase="validate"
             try:
-                accepted=diagnostic.validate(run,name,original);corrupt=diagnostic.controls(run,name,original)
-            except AssertionError:
+                accepted=diagnostic.validate(run,name,original)
+                phase="corruption-controls"
+                corrupt=diagnostic.controls(run,name,original)
+            except AssertionError as error:
                 lines=run.stdout.splitlines()
                 receipt(evidence/("negative-"+name+"-unclassified.json"),{"fixture":name,"status":run.returncode,"sha256":sha(run.stdout.encode()),
                     "lines":len(lines),"error_starts":sum(x.startswith("error: ") for x in lines),
                     "place_frames":sum(bool(diagnostic.PLACE.fullmatch(x)) for x in lines),
-                    "canonical_count_frames":sum(bool(diagnostic.COUNT.fullmatch(x)) for x in lines)})
+                    "canonical_count_frames":sum(bool(diagnostic.COUNT.fullmatch(x)) for x in lines),
+                    "phase":phase,"predicate":failure_record(error),
+                    "bounded_shape":diagnostic.failure_shape(run,name,original)})
                 raise AssertionError("strict negative type/lifetime diagnostic not established") from None
             source.write_text(repaired,encoding="utf-8")
             positive_run=capture(selected["words"],execution,limit=65536,timeout=300,env=FIXED|graph.MALLOC)
@@ -703,7 +708,8 @@ def negatives(work,provider,graph,logs,diagnostic,evidence,labels):
         for path,digest in hashes.items():
             require(sha((execution/path).read_bytes())==digest,"negative compile fixture dependency changed")
         print("exact negative source and repaired compile counterpart: "+name,flush=True)
-    require(len(results)==8 and all(x["corrupt_controls"]==(14 if x["name"]=="raw_bytes" else 13) and len(x["negative_graph_controls"])==4 for x in results),"wrong negative fixture inventory")
+    require(len(results)==8 and all(x["corrupt_controls"]==diagnostic.expected_controls(x["name"],x["diagnostics"])
+        and len(x["negative_graph_controls"])==4 for x in results),"wrong negative fixture inventory")
     receipt(evidence/"negative-type-boundaries.json",dict(labels,provider=provider,results=results))
 
 def change(pristine,row):
@@ -810,6 +816,10 @@ def main():
         prerequisite_count=graph.prerequisite_diagnostic_controls()
         prerequisite_report_count=prerequisite_reporter_controls(graph)
         require(prerequisite_count==12 and prerequisite_report_count==34,"wrong exact prerequisite diagnostic control inventory")
+        hidden_counts={name:diagnostic.hidden_fixture_controls(name,
+            (work/"consumer"/"negative"/(name+".rt")).read_text(encoding="utf-8"))
+            for name in ("forge_issue","forge_observation")}
+        require(hidden_counts=={"forge_issue":19,"forge_observation":19},"wrong hidden-field diagnostic control inventory")
         mark_stage("native-version")
         native_version=prepare(work)
         mark_stage("consumer-version")
@@ -820,7 +830,8 @@ def main():
             receipt(evidence/"source-association.json",dict(labels,provider=args.provider,part=args.part,snapshot_sha256=exact,rattle=RATTLE,bazel="9.3.1",tracked_rows=len(rows),selected_dependencies=62,
                 bazel_version_shapes={"native":native_version,"consumer":consumer_version},
                 bazel_version_controls=version_count,failure_report_controls=reporter_count,aquery_stream_controls=aquery_count,
-                prerequisite_diagnostic_controls=prerequisite_count,prerequisite_reporter_controls=prerequisite_report_count))
+                prerequisite_diagnostic_controls=prerequisite_count,prerequisite_reporter_controls=prerequisite_report_count,
+                hidden_field_synthetic_controls=hidden_counts))
             baseline=positive(work,args.provider,"baseline",evidence,graph,logs,material,oracle,labels,exact,controls=args.part=="positive")
             if args.part=="positive":
                 negatives(work,args.provider,graph,logs,diagnostic,evidence,labels)

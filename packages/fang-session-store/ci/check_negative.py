@@ -5,6 +5,8 @@ Exact message families come from pinned typeck/message.rt
 7c28a16d99e287ab5f3b18070221b6698ce865fc and borrowck/error.rt
 e8220263439a321aebb042f3c5046f004950e1a3, not generic build failures.
 """
+import hashlib
+import json
 import re
 from types import SimpleNamespace
 TYPES={"raw_cli":("LegacyCliTokenDigest","LegacyCliToken"),"raw_api":("TokenDigest","ApiToken"),
@@ -13,6 +15,20 @@ TYPES={"raw_cli":("LegacyCliTokenDigest","LegacyCliToken"),"raw_api":("TokenDige
 TYPE_LINE={"raw_cli":6,"raw_api":6,"cross_api":6,"cross_cli":6,"raw_bytes":5}
 PRIVATE={"forge_issue":("ProspectiveIssue",("selector","scope","plan")),
          "forge_observation":("StoredSessionObservation",("scope","profile","key_id","lifecycle"))}
+# The pinned interface omits non-visible fields. In the actual forge_issue
+# failure on both providers (run 51864022809), the compiler's first
+# NoSuchField diagnostic exactly names ProspectiveIssue.selector. The
+# observation fixture has the same source-grounded first inaccessible field;
+# that second diagnostic has not yet been observed in a hosted run.
+HIDDEN={
+    "forge_issue":("ProspectiveIssue","selector",24,8,
+                   "    ProspectiveIssue { selector, scope, plan }"),
+    "forge_observation":("StoredSessionObservation","scope",32,5,
+                         "    StoredSessionObservation { scope, profile, key_id, lifecycle }"),
+}
+HIDDEN_KIND="hidden-private-field-construction"
+FORGE_ISSUE_DIAGNOSTIC_SHA256="00f0d79a9baf2cb37433919779d7a9f808107af282d43368486a51f4c8deb8f8"
+NOTE_PLACE=re.compile(r"note: (the borrow is|the move is|the value is|in the macro call) at (negative/[a-z_]+\.rt):([1-9][0-9]*):([1-9][0-9]*)")
 BORROWS=("a borrowed value doesn't live long enough","a value is dropped while it is borrowed","a lifetime may not live long enough")
 PLACE=re.compile(r" +--> (negative/[a-z_]+\.rt):([1-9][0-9]*):([1-9][0-9]*)")
 BAR=re.compile(r" +\|")
@@ -28,6 +44,10 @@ def require(ok,message):
 def type_name(value):
     return re.escape("&"+value) if value.startswith("[") else r"&(?:fang_api_auth::)?"+value
 
+def hidden_message(name):
+    typ,field,*_=HIDDEN[name]
+    return f"`{typ}` has no visible field `{field}`"
+
 def kind(name,msg,line,col,width,source):
     if name in TYPES:
         expected,found=TYPES[name]
@@ -36,6 +56,12 @@ def kind(name,msg,line,col,width,source):
         require(source.index("DigestSelector::")+1<=col<=source.index(", key_id")+1 and col+width-1<=len(source),"wrong typed boundary caret")
         return "mismatched-profile-or-token"
     if name in PRIVATE:
+        if msg==hidden_message(name):
+            typ,field,want_col,want_width,want_source=HIDDEN[name]
+            require(line==6 and col==want_col and width==want_width and source==want_source
+                and source[col-1:col+width-1]==field,
+                "wrong exact hidden-field source or caret")
+            return HIDDEN_KIND
         typ,fields=PRIVATE[name]
         words=("a field here is private","this type has private fields, or may gain more",*("`"+f+"` is private" for f in fields))
         require(msg in words and line==6 and source.strip().startswith(typ+" {"),"wrong private boundary diagnostic")
@@ -77,6 +103,8 @@ def validate(run,name,source):
         raise AssertionError("missing exact negative footer")
     require((name in TYPES and len(out)==1) or (name in PRIVATE and 1<=len(out)<=len(PRIVATE[name][1]))
             or (name=="borrow_escape" and 1<=len(out)<=2),"wrong exact negative count")
+    require(not any(x["kind"]==HIDDEN_KIND for x in out) or len(out)==1,
+            "hidden-field report must have exactly one diagnostic")
     return out
 
 def controls(run,name,source):
@@ -123,7 +151,109 @@ def controls(run,name,source):
         else:
             raise AssertionError("raw-bytes line-6 brace accepted as typed call")
         extra=1
+    if name in HIDDEN and lines[error].rstrip("\n")=="error: "+hidden_message(name):
+        typ,field,col,width,row=HIDDEN[name]
+        sibling=PRIVATE[name][1][1];sibling_col=row.index(sibling)+1
+        def coherent(new_type,new_field,new_col,new_width):
+            bogus=lines.copy()
+            bogus[error]=f"error: `{new_type}` has no visible field `{new_field}`\n"
+            bogus[loc]=f" --> negative/{name}.rt:6:{new_col}\n"
+            bogus[loc+3]="  | "+" "*(new_col-1)+"^"*new_width+"\n"
+            return "".join(bogus)
+        # Exact near misses: wrong type, wrong field, coherent sibling field,
+        # shifted span, truncated width, and a second otherwise valid privacy
+        # report. The last must not hide a mixed or duplicate rejection.
+        hidden_changes=(
+            coherent(typ+"Other",field,col,width),
+            coherent(typ,sibling,col,width),
+            coherent(typ,sibling,sibling_col,len(sibling)),
+            coherent(typ,field,col+1,width-1),
+            coherent(typ,field,col,width-1),
+            "".join(lines[:count])+"error: a field here is private\n"+
+                "".join(lines[loc:loc+4])+"\nfound 2 errors\n",
+        )
+        require(len(set(hidden_changes))==6 and all(x!=text for x in hidden_changes),
+                "duplicate hidden-field corruption")
+        for bad in hidden_changes:
+            try:
+                validate(SimpleNamespace(returncode=1,stdout=bad),name,source)
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError("corrupt exact hidden-field diagnostic accepted")
+        extra+=len(hidden_changes)
     return len(changes)+3+extra
+
+def expected_controls(name,records):
+    return 13+int(name=="raw_bytes")+6*int(any(x["kind"]==HIDDEN_KIND for x in records))
+
+def failure_shape(run,name,source):
+    # No raw message, filename, excerpt, argument, exception string, or
+    # note text leaves this bounded schema. Lookup exact messages internally.
+    original=source.splitlines();lines=run.stdout.splitlines();frames=[]
+    classes={k:0 for k in ("typed","hidden-field","private","borrow","other")}
+    notes={k:0 for k in ("borrow","move","value","macro","other")}
+    for i,line in enumerate(lines):
+        if line.startswith("error: "):
+            message=line[7:]
+            if name in HIDDEN and message==hidden_message(name):
+                key="hidden-field"
+            elif name in PRIVATE and message in ("a field here is private",
+                 "this type has private fields, or may gain more",
+                 *("`"+n+"` is private" for n in PRIVATE[name][1])):
+                key="private"
+            elif name in TYPES and re.fullmatch(r"expected `"+type_name(TYPES[name][0])+r"`, found `"+type_name(TYPES[name][1])+r"`",message):
+                key="typed"
+            elif name=="borrow_escape" and message in BORROWS:
+                key="borrow"
+            else:
+                key="other"
+            classes[key]+=1
+        place=PLACE.fullmatch(line);note=NOTE_PLACE.fullmatch(line)
+        if line.startswith("note:"):
+            roles={"the borrow is":"borrow","the move is":"move","the value is":"value","in the macro call":"macro"}
+            notes[roles[note[1]] if note else "other"]+=1
+        if not (place or note) or len(frames)>=8:
+            continue
+        file,r,c=(place.groups() if place else note.groups()[1:])
+        valid_file=file=="negative/"+name+".rt"
+        # Bound digits before integer conversion; never report arbitrary
+        # claimed locations outside the exact fixture's actual source.
+        row,col=(int(r),int(c)) if len(r)<=4 and len(c)<=4 else (0,0)
+        valid=valid_file and 1<=row<=len(original) and 1<=col<=len(original[row-1])+1
+        caret=CARET.fullmatch(lines[i+3]) if i+3<len(lines) else None
+        width=len(caret[2]) if caret else 0
+        exact=valid and caret is not None and len(caret[1])==col and 1<=width<=len(original[row-1])-col+1
+        frames.append({"role":"error" if place else roles[note[1]],"fixture_path":valid_file,
+                       "line":row if valid else 0,"column":col if valid else 0,
+                       "width":width if exact else 0})
+    return {"message_classes":classes,"note_classes":notes,"source_frames":frames}
+
+def hidden_fixture_controls(name,source):
+    typ,field,col,width,row=HIDDEN[name]
+    require(source.splitlines()[5]==row,"wrong exact hidden-field fixture row")
+    text=(f"error: {hidden_message(name)}\n --> negative/{name}.rt:6:{col}\n  |\n"
+          f"6 | {row}\n  | "+" "*(col-1)+"^"*width+"\n\nfound 1 error\n")
+    # This first reconstructed renderer byte string was independently matched
+    # to the actual equal original CI diagnostic digests from both providers.
+    if name=="forge_issue":
+        require(hashlib.sha256(text.encode()).hexdigest()==FORGE_ISSUE_DIAGNOSTIC_SHA256,
+                "wrong reconstructed hosted forge_issue digest")
+    run=SimpleNamespace(returncode=1,stdout=text)
+    records=validate(run,name,source)
+    require(records==[{"kind":HIDDEN_KIND,"line":6,"column":col,"width":width}],
+            "wrong exact hidden-field synthetic record")
+    count=controls(run,name,source)
+    require(count==19==expected_controls(name,records),"wrong hidden-field finite control inventory")
+    # Prove the optional failure-shape receipt never propagates unknown data.
+    canary="SYNTHETIC_PRIVATE_NEGATIVE_CANARY"
+    sanitized=failure_shape(SimpleNamespace(stdout=text+"error: "+canary+"\nnote: "+canary+"\n"),name,source)
+    require(sanitized["message_classes"]["hidden-field"]==1 and sanitized["message_classes"]["other"]==1
+            and sanitized["note_classes"]["other"]==1 and canary not in json.dumps(sanitized)
+            and sanitized["source_frames"]==[{"role":"error","fixture_path":True,
+                                             "line":6,"column":col,"width":width}],
+            "wrong bounded hidden-field diagnostic shape")
+    return count
 
 def repaired(name,source):
     if name in TYPES:

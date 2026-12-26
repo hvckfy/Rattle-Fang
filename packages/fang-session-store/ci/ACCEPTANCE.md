@@ -54,7 +54,7 @@ existing gate. Before any merge or release claim:
    unknown fields. The suffix classes were 54 metadata, four shared
    libraries and two other. There were no truncated or invalid traversal
    rows. This is graph evidence before any actual build or proof.
-   
+
    The pinned rules_rust 0.74.0 `rustc_lib` and `rust_std` filegroup globs
    both select the metadata and `*.so*` files from the same x86-64 Linux
    standard library directory. `_generate_sysroot` creates the same
@@ -86,7 +86,7 @@ existing gate. Before any merge or release claim:
    controls remain active; any nonmatching pair is still refused with
    the V10 bounded count-only diagnostic (including the other associated
    native image, if available), never raw paths, action keys or arguments.
-   
+
    Seventy-one exact corruption controls exercise actual configured
    prerequisite rows (different fields, identical invalid pairs, path,
    source, output, input/depset, owner/rule/configuration and multiplicity).
@@ -145,8 +145,21 @@ existing gate. Before any merge or release claim:
    and the exact corresponding failure status. The checker uses only the
    pinned compiler message families and fixed source frame/caret forms;
    13 actual diagnostic and four action-graph corruptions per fixture,
-   plus a coherent wrong-line closing-brace corruption for raw_bytes;
-   unobserved shape fails closed. Missing dependency, syntax,
+   plus a coherent wrong-line closing-brace corruption for raw_bytes.
+   The actual forge_issue diagnostic in both providers of run 51864022809
+   was independently reconstructed byte-for-byte from the pinned renderer,
+   fixture, and retained SHA-256. It names the first inaccessible selector
+   field of ProspectiveIssue, exactly line 6, column 24, width 8. The pinned
+   observation source likewise has an inaccessible first scope field,
+   line 6, column 32, width 5 (this second shape is source-grounded, not yet
+   observed in hosted CI). Require one exact hidden-field report, exact
+   type and field, line, column, caret span, source, status, and footer;
+   add six coherent near-miss corruptions for each accepted hidden-field
+   report. Hosted synthetic controls exercise both source-bound shapes;
+   unknown forms remain failures. On refusal retain only fixed predicate
+   location, classification counts, and bounded source-role positions,
+   never raw diagnostic text, unknown paths, or exception messages.
+   Unobserved unrelated shape fails closed. Missing dependency, syntax,
    unsupported syntax, crash, unrelated error, proof weakening or generic
    failed build is not evidence that a typed boundary was enforced. Where
    the compiler's exact diagnostic remains unknown, obtain bounded hosted
