@@ -255,6 +255,7 @@ NATIVE_NAMES = (
     "fang::pool::graceful_release_excludes_first_requests",
     "fang::pool::late_report_does_not_reach_the_next_connection_of_a_slot",
     "fang::pool::lingering_ends_at_the_time_and_byte_limits",
+    "fang::pool::ordinary_fixed_pool_refuses_completion_and_keeps_legacy_pipeline",
     "fang::pool::readiness_identity_preserves_the_raw_layout_and_refuses_exhaustion",
     "fang::pool::requests_behind_a_full_buffer_are_served",
     "fang::pool::suspend_refuses_before_reserving_the_terminal_turn",

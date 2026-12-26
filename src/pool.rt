@@ -574,12 +574,28 @@ impl<'a> Pool<'a> {
         self.exchange_from(lease, input, false);
     }
 
-    fn exchange_from(&self, mut lease: Lease, input: &mut Input, mut followup: bool) {
+    fn exchange_from(&self, lease: Lease, input: &mut Input, followup: bool) {
+        // The extra-owner issuer is selected before workers start and remains
+        // immutable while serving. Legacy deferred/upgraded owners may have
+        // a budget without ever enabling owned completion. Select that mode
+        // once per exchange, not once for every buffered HTTP request.
+        if self.extra.as_ref().map_or(false, |extra| extra.completion_enabled()) {
+            self.exchange_from_mode(lease, input, followup, || true);
+        } else {
+            self.exchange_from_mode(lease, input, followup, || false);
+        }
+    }
+
+    // One exchange implementation with separate zero-capture mode
+    // instantiations. The owned path retains its per-request live admission
+    // checks; the legacy mode never creates an owned issuer.
+    fn exchange_from_mode<C: Fn() -> bool>(&self, mut lease: Lease, input: &mut Input, mut followup: bool,
+        completion_enabled: C) {
         loop {
             let served = lease.connection.served;
             let start = lease.connection.since;
             let peer = lease.connection.peer;
-            let completion = self.completion_admission(&lease);
+            let completion = if completion_enabled() { self.completion_admission(&lease) } else { None };
             let next = exchange_message_mode(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
                 self.budget.as_ref(), followup, served + 1 < self.max_requests, &|| self.may_continue(),
                 &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0,
@@ -594,7 +610,14 @@ impl<'a> Pool<'a> {
                     return self.upgrade(lease, input, head, handler);
                 }
                 Next::Deferred(reply) => return self.suspend(lease, input, reply),
-                Next::Completion(reply) => return self.park_completion(lease, input, reply),
+                Next::Completion(reply) => {
+                    if completion_enabled() { return self.park_completion(lease, input, reply); }
+                    // Without an admission the exchange cannot produce this
+                    // owner. If that invariant fails, dispose it and close
+                    // rather than park an owner in an unconfigured pool.
+                    drop(reply);
+                    return self.finish(lease);
+                }
             }
             if input.next == input.end {
                 let Ok(now) = Instant::try_now() else { return self.finish(lease) };
@@ -1945,5 +1968,55 @@ fn adaptive_retires_only_uncalled_resting_workers() {
         pool.close();
         for worker in workers { worker.join().unwrap(); }
         joined.store(true, Ordering::Release);
+    });
+}
+
+#[test]
+fn ordinary_fixed_pool_refuses_completion_and_keeps_legacy_pipeline() {
+    use crate::{Response, RouterBuilder};
+    use crate::server::{ConcurrentConfig, Server};
+    use std::io::{Read, Write};
+
+    fn request(address: SocketAddr, input: &[u8]) -> Vec<u8> {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(input).unwrap();
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        wire
+    }
+
+    let mut builder = RouterBuilder::new(&[]);
+    builder.add_pattern_with_completion(b"GET", b"/job", 1, |_, _, _| panic!("unissued producer"), &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/timer", |_, _|
+        Response::defer_after(Duration::from_millis(20), || Ok(b"timer".to_vec())), &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/health", |_, _| Response::text("ok"), &[]).unwrap();
+    let router = builder.build().unwrap();
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 4).unwrap();
+    let address = server.local_addr().unwrap();
+    let stop = AtomicBool::new(false);
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+    }
+
+    thread::scope(|scope| {
+        let guard = StopOnDrop(&stop);
+        let stop_ref = &stop;
+        let router_ref = &router;
+        let running = scope.spawn(move || server.run_concurrent(router_ref, stop_ref,
+            ConcurrentConfig { workers: 1, queue_capacity: 4, drain_timeout: Duration::ZERO }));
+        let refusal = request(address, b"GET /job HTTP/1.0\r\n\r\n");
+        assert!(refusal.starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
+
+        // The ordinary pool still has its legacy deferred budget. A real
+        // timerfd continuation writes its complete response, then the
+        // buffered second request is handled on the same legacy mode.
+        let wire = request(address, b"GET /timer HTTP/1.1\r\nHost:x\r\n\r\nGET /health HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n");
+        assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ntimerHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nok");
+        assert!(request(address, b"GET /health HTTP/1.0\r\n\r\n").ends_with(b"\r\n\r\nok"));
+        drop(guard);
+        running.join().unwrap().unwrap();
     });
 }
