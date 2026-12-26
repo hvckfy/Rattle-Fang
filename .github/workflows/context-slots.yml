@@ -13,6 +13,7 @@ on:
       - 'BUILD.bazel'
       - 'tests/check_context_slots_proofs.py'
       - 'tests/check_proof_graph.py'
+      - 'tests/readiness_identity/**'
       - 'tests/test_proof_graph.py'
       - '.github/workflows/context-slots.yml'
 
@@ -68,8 +69,9 @@ jobs:
             --sandbox_default_allow_network=false --output=jsonproto \
             --include_commandline=true --include_artifacts=true --include_param_files=true \
             'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/context-graph.json"
-          sources=(--code src/context/slots.rt --spec specs/ContextSlots.antt --spec specs/Lib.antt
-                   --proof proofs/ContextSlots.antt --proof proofs/Lib.antt)
+          sources=(--code src/context/slots.rt --code src/context.rt
+                   --spec specs/ContextSlots.antt --spec specs/Lib.antt
+                   --proof proofs/ContextSlots.antt --proof proofs/Invariants.antt --proof proofs/Lib.antt)
           python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/context-graph.json" "${sources[@]}" \
             --record "$RUNNER_TEMP/context-proof-chains.json" --head "$HEAD_SHA" --base "$BASE_SHA" \
             --toolchain "rattle=$RATTLE_COMMIT" --toolchain "bazel=$(cat .bazelversion)"
