@@ -902,6 +902,27 @@ fn aggregate_allow_boundary_counts_only_distinct_tokens() {
     }
 }
 
+#[cfg(test)]
+fn no_content_with(enable: fn(&mut RouterBuilder)) -> Vec<u8> {
+    let mut builder = RouterBuilder::new(&[]);
+    enable(&mut builder);
+    builder.add_pattern(b"GET", b"/", |_| Ok(Response::no_content()), &[]).unwrap();
+    crate::testing::exchange(&builder.build().unwrap(), b"GET / HTTP/1.0\r\n\r\n").unwrap()
+}
+
+#[test]
+fn each_optional_policy_alone_reaches_an_ordinary_response() {
+    assert_eq!(no_content_with(|_| ()).as_slice(), b"HTTP/1.0 204 No Content\r\nConnection: close\r\n\r\n");
+    assert_eq!(no_content_with(|builder| builder.enable_cors(Cors::new())).as_slice(),
+        b"HTTP/1.0 204 No Content\r\nConnection: close\r\nVary: Origin\r\n\r\n");
+    assert_eq!(no_content_with(|builder| builder.enable_nosniff()).as_slice(),
+        b"HTTP/1.0 204 No Content\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n");
+    assert_eq!(no_content_with(|builder| builder.enable_referrer_policy(ReferrerPolicy::NoReferrer)).as_slice(),
+        b"HTTP/1.0 204 No Content\r\nConnection: close\r\nReferrer-Policy: no-referrer\r\n\r\n");
+    assert_eq!(no_content_with(|builder| builder.enable_request_id()).as_slice(),
+        b"HTTP/1.0 204 No Content\r\nConnection: close\r\nX-Request-ID: 1\r\n\r\n");
+}
+
 #[test]
 fn completion_route_without_fixed_capability_never_runs_producer() {
     let mut builder = RouterBuilder::new(&[]);
