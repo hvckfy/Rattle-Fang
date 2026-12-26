@@ -3,11 +3,16 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
 from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given,
-    protocol-head_lines-impl-Lines-run-given
+    protocol-head_lines-impl-Lines-run-given, protocol-whitespace-trim_ows-given, trusted_proxies-policy-last_entry-given,
+    trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
 from Rattle.fang.specs use capped_decimal, hpack_trim
 from Rattle.fang.specs.HeadLines use plain
+from Rattle.fang.specs.TrustedProxies use Ip, Selects, commaless, hops, trusts, unread
+from Rattle.fang.specs.Whitespace use trim_end, trim_start, trimmed
 from Rattle.fang.types use MAX_STREAM_LIMIT
-from native.List use length, take
+from Rattle.std.specs.System.NetRanges use canonical
+from RattleGenerated.Prelude use Option
+from native.List use drop, length, take
 from std.Bool use true
 from std.Path use ◌≡◌
 
@@ -24,6 +29,37 @@ protocol-head_lines-impl-Lines-run = record {
   loop-count = λ now.
       now.count ≤ now.most × now.most ≤ length now.bytes.now × plain (take now.count now.bytes.now) ≡ true;
   loop-count-measure = λ now. now.most - now.count;
+}
+
+-- Trimming what is left gives what trimming the whole value does.
+abbrev pub protocol-whitespace-trim_ows {𝓁} : protocol-whitespace-trim_ows-given {𝓁, _}
+protocol-whitespace-trim_ows = record {
+  loop-value = λ now. trim_start now.value.now ≡ trim_start now.args.value.now;
+  loop-value-measure = λ now. length now.value;
+  loop-value-2 = λ now. trim_end now.value.now ≡ trimmed now.args.value.now;
+  loop-value-2-measure = λ now. length now.value;
+}
+
+abbrev pub trusted_proxies-policy-last_entry {𝓁} : trusted_proxies-policy-last_entry-given {𝓁, _}
+trusted_proxies-policy-last_entry = record {
+  loop-start = λ now. now.start ≤ length now.text.now × commaless (drop now.start now.text.now) ≡ true;
+  loop-start-measure = λ now. now.start;
+}
+
+abbrev pub trusted_proxies-policy-impl-Networks-contains {𝓁} :
+    trusted_proxies-policy-impl-Networks-contains-given {𝓁, _}
+trusted_proxies-policy-impl-Networks-contains = record {
+  loop-network = λ now. trusts now.network-iterator now.address ≡ trusts now.self.now.entries now.address;
+}
+
+-- Whatever the walk selects from here, it selects from the peer.
+abbrev pub trusted_proxies-policy-impl-Networks-client_ip {𝓁} :
+    trusted_proxies-policy-impl-Networks-client_ip-given {𝓁, _}
+trusted_proxies-policy-impl-Networks-client_ip = record {
+  walk = λ now.
+      (result : Option Ip)
+      → Selects now.self.now.entries now.nearest (unread now.hops) result
+      → Selects now.self.now.entries (canonical now.peer) (hops now.fields.now) result;
 }
 
 -- Removing the oldest field leaves the same first fitting suffix. Positive

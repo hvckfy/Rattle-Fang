@@ -1,0 +1,206 @@
+-- What membership in a network means bit by bit, how the walk takes hops from the right, and what the selected
+-- address says about the hops.
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.fang.specs.TrustedProxies use Field, Ip, IsMalformed, Selects, Spells, StartsLast, commaless, entries,
+    field_entries, hops, trusts
+from Rattle.fang.specs.Whitespace use trimmed
+from Rattle.fang.types use trusted_proxies-policy-Network as Network
+from Rattle.std.specs.System.NetRanges use canonical
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bits use bit_xor-div-two-pow, bit_xor-eq-zero_iff, eq_of_test_bit-eq, test_bit, test_bit-div-two-pow
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, reverse, reverse-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Membership
+
+-- A shifted difference is zero exactly when the leading bits agree.
+pub difference_shows_prefix : (low a b : ℕ)
+    → eqb (bit_xor a b / 2 ^ low) 0 ≡ eqb (a / 2 ^ low) (b / 2 ^ low)
+difference_shows_prefix low a b =
+    grind (bit_xor-div-two-pow low a b, bit_xor-eq-zero_iff (a / 2 ^ low) (b / 2 ^ low))
+
+-- `contains` compares quotients. They are equal exactly when every bit from `low` up is.
+pub same_prefix_is_same_bits : (low a b : ℕ)
+    → (a / 2 ^ low ≡ b / 2 ^ low) ↔ ((i : ℕ) → test_bit a (low + i) ≡ test_bit b (low + i))
+same_prefix_is_same_bits low a b =
+    (λ same i.
+        sym (test_bit-div-two-pow low a i) ∙ ap (λ n. test_bit n i) same ∙ test_bit-div-two-pow low b i,
+     λ same. eq_of_test_bit-eq (a / 2 ^ low) (b / 2 ^ low)
+        λ i. test_bit-div-two-pow low a i ∙ same i ∙ sym (test_bit-div-two-pow low b i))
+
+-- ---- Entries from the right
+
+pub nothing_has_a_comma : (text : List ℕ) → commaless (drop (length text) text) ≡ true
+nothing_has_a_comma [] = grind
+nothing_has_a_comma (byte ∷ rest) = grind (nothing_has_a_comma rest)
+
+pub one_more_without_comma : (text : List ℕ) (start byte : ℕ)
+    → 0 < start
+    → HasAt text (start - 1) byte
+    → eqb byte 44 ≡ false
+    → commaless (drop start text) ≡ true
+    → commaless (drop (start - 1) text) ≡ true
+one_more_without_comma [] start byte some found other clean = grind
+one_more_without_comma (first ∷ rest) zero byte some found other clean = grind
+one_more_without_comma (first ∷ rest) (suc zero) byte some found other clean = grind
+one_more_without_comma (first ∷ rest) (suc (suc start)) byte some found other clean =
+    grind (one_more_without_comma rest (suc start) byte)
+
+entries_exist : (text : List ℕ) → entries text ≢ []
+entries_exist [] = grind
+entries_exist (byte ∷ rest) = grind (entries_exist rest)
+
+entry_without_comma : (text : List ℕ) → commaless text ≡ true → entries text ≡ text ∷ []
+entry_without_comma [] clean = grind
+entry_without_comma (byte ∷ rest) clean = grind (entry_without_comma rest)
+
+entry_after_comma : (front entry : List ℕ)
+    → commaless entry ≡ true
+    → entries (front ++ (44 ∷ entry)) ≡ entries front ++ (entry ∷ [])
+entry_after_comma [] entry clean = grind (entry_without_comma entry clean)
+entry_after_comma (byte ∷ front) entry clean = grind (entry_after_comma front entry clean, entries_exist front)
+
+split_at : (text : List ℕ) (at byte : ℕ)
+    → HasAt text at byte → text ≡ take at text ++ (byte ∷ drop (at + 1) text)
+split_at [] at byte found = grind
+split_at (first ∷ rest) zero byte found = grind
+split_at (first ∷ rest) (suc at) byte found = grind (split_at rest at byte found)
+
+earlier_entries : (text : List ℕ) (start : ℕ) → List (List ℕ)
+earlier_entries text start = cond (eqb start 0) [] (entries (take (start - 1) text))
+
+last_entry_ends_the_field : (text : List ℕ) (start : ℕ)
+    → StartsLast text start
+    → entries text ≡ earlier_entries text start ++ (drop start text ∷ [])
+unfolding earlier_entries
+last_entry_ends_the_field text zero starts = grind (entry_without_comma text)
+last_entry_ends_the_field text (suc at) starts =
+    grind (split_at text at 44, entry_after_comma (take at text) (drop (suc at) text))
+
+last_entry_is_nearest : (earlier : List (List ℕ)) (text : List ℕ) (start : ℕ)
+    → StartsLast text start
+    → reverse (earlier ++ entries text) ≡ drop start text ∷ reverse (earlier ++ earlier_entries text start)
+last_entry_is_nearest earlier text start starts =
+    ap (λ last. reverse (earlier ++ last)) (last_entry_ends_the_field text start starts)
+    ∙ ap (λ all. reverse all) (sym (append_assoc earlier (earlier_entries text start) (drop start text ∷ [])))
+    ∙ reverse-append (earlier ++ earlier_entries text start) (drop start text ∷ [])
+
+pub only_entry_is_nearest : (earlier : List (List ℕ)) (text : List ℕ)
+    → StartsLast text 0
+    → reverse (earlier ++ entries text) ≡ drop 0 text ∷ reverse (earlier ++ [])
+unfolding earlier_entries
+only_entry_is_nearest earlier text starts = last_entry_is_nearest earlier text 0 starts
+
+pub entry_after_comma_is_nearest : (earlier : List (List ℕ)) (text : List ℕ) (start : ℕ)
+    → StartsLast text start
+    → start ≢ 0
+    → reverse (earlier ++ entries text) ≡ drop start text ∷ reverse (earlier ++ entries (take (start - 1) text))
+unfolding earlier_entries
+entry_after_comma_is_nearest earlier text zero starts later = grind
+entry_after_comma_is_nearest earlier text (suc at) starts later =
+    grind (last_entry_is_nearest earlier text (suc at) starts)
+
+pub last_field_ends_the_list : (fields : List Field) (last : Field)
+    → field_entries (fields ++ (last ∷ [])) ≡ field_entries fields ++ entries last.now
+last_field_ends_the_list [] last = append-nil (entries last.now)
+last_field_ends_the_list (field ∷ fields) last =
+    ap (λ later. entries field.now ++ later) (last_field_ends_the_list fields last)
+    ∙ sym (append_assoc (entries field.now) (field_entries fields) (entries last.now))
+
+-- ---- The walk
+
+pub stops_at_untrusted : (networks : List Network) (nearest : Ip) (left : List (List ℕ))
+    → trusts networks nearest ≡ false
+    → Selects networks nearest left (Some nearest)
+stops_at_untrusted networks nearest [] untrusted = refl
+stops_at_untrusted networks nearest (hop ∷ farther) untrusted = inl (untrusted, refl)
+
+pub stops_at_malformed : (networks : List Network) (nearest : Ip) (hop : List ℕ) (farther : List (List ℕ))
+    → trusts networks nearest ≡ true
+    → IsMalformed (trimmed hop)
+    → Selects networks nearest (hop ∷ farther) None
+stops_at_malformed networks nearest hop farther trusted malformed = inr (inl (trusted, malformed, refl))
+
+pub goes_on : (networks : List Network) (nearest ip : Ip) (hop : List ℕ) (farther : List (List ℕ)) (result : Option Ip)
+    → trusts networks nearest ≡ true
+    → Spells (trimmed hop) ip
+    → Selects networks (canonical ip) farther result
+    → Selects networks nearest (hop ∷ farther) result
+goes_on networks nearest ip hop farther result trusted spelled later = inr (inr (trusted, (ip, spelled, later)))
+
+-- ---- What the selected address says
+
+-- Whatever an untrusted peer sends, it is the client.
+pub untrusted_peer_is_the_client : (networks : List Network) (peer : Ip) (left : List (List ℕ)) (result : Option Ip)
+    → trusts networks peer ≡ false
+    → Selects networks peer left result
+    → result ≡ Some peer
+untrusted_peer_is_the_client networks peer [] result untrusted selected = selected
+untrusted_peer_is_the_client networks peer (hop ∷ farther) result untrusted (inl stopped) = stopped.1
+untrusted_peer_is_the_client networks peer (hop ∷ farther) result untrusted (inr (inl malformed)) =
+    grind only (untrusted, malformed.0)
+untrusted_peer_is_the_client networks peer (hop ∷ farther) result untrusted (inr (inr further)) =
+    grind only (untrusted, further.0)
+
+-- Every address from `nearest` to `farthest` is trusted, and no hop is left after it.
+abbrev pub AllTrusted : List Network → (nearest : Ip) → List (List ℕ) → (farthest : Ip) → Type 0
+AllTrusted networks nearest [] farthest = nearest ≡ farthest
+AllTrusted networks nearest (hop ∷ farther) farthest =
+    (trusts networks nearest ≡ true)
+        × ((ip : Ip) × Spells (trimmed hop) ip × AllTrusted networks (canonical ip) farther farthest)
+
+-- The client is not trusted, or it is the farthest hop behind trusted ones only. With no hop it is the peer.
+pub client_is_untrusted_or_farthest : (networks : List Network) (nearest client : Ip) (left : List (List ℕ))
+    → Selects networks nearest left (Some client)
+    → (trusts networks client ≡ false) ⊎ AllTrusted networks nearest left client
+client_is_untrusted_or_farthest networks nearest client [] selected = inr (grind only selected)
+client_is_untrusted_or_farthest networks nearest client (hop ∷ farther) (inl stopped) =
+    inl (grind only (stopped.0, stopped.1))
+client_is_untrusted_or_farthest networks nearest client (hop ∷ farther) (inr (inl malformed)) =
+    inl (grind only malformed.2)
+client_is_untrusted_or_farthest networks nearest client (hop ∷ farther) (inr (inr (trusted, (ip, spelled, later)))) =
+    elim (client_is_untrusted_or_farthest networks (canonical ip) client farther later) [
+      | inl untrusted ↦ inl untrusted
+      | inr all ↦ inr (trusted, (ip, spelled, all))
+    ]
+
+-- The walk ends within these hops, at an untrusted address or at a malformed hop.
+abbrev pub Settles : List Network → (nearest : Ip) → List (List ℕ) → Option Ip → Type 0
+Settles networks nearest [] result = (trusts networks nearest ≡ false) × (result ≡ Some nearest)
+Settles networks nearest (hop ∷ farther) result =
+    ((trusts networks nearest ≡ false) × (result ≡ Some nearest))
+        ⊎ ((trusts networks nearest ≡ true) × IsMalformed (trimmed hop) × (result ≡ None))
+        ⊎ ((trusts networks nearest ≡ true)
+            × ((ip : Ip) × Spells (trimmed hop) ip × Settles networks (canonical ip) farther result))
+
+farther_hops_are_ignored : (networks : List Network) (nearest : Ip) (near far : List (List ℕ)) (result : Option Ip)
+    → Settles networks nearest near result
+    → Selects networks nearest (near ++ far) result
+farther_hops_are_ignored networks nearest [] [] result settled = settled.1
+farther_hops_are_ignored networks nearest [] (hop ∷ far) result settled = inl settled
+farther_hops_are_ignored networks nearest (hop ∷ near) far result (inl stopped) = inl stopped
+farther_hops_are_ignored networks nearest (hop ∷ near) far result (inr (inl malformed)) = inr (inl malformed)
+farther_hops_are_ignored networks nearest (hop ∷ near) far result (inr (inr (trusted, (ip, spelled, later)))) =
+    inr (inr (trusted, (ip, spelled, farther_hops_are_ignored networks (canonical ip) near far result later)))
+
+fields_continue_one_list : (earlier later : List Field)
+    → field_entries (earlier ++ later) ≡ field_entries earlier ++ field_entries later
+fields_continue_one_list [] later = refl
+fields_continue_one_list (field ∷ earlier) later =
+    ap (λ all. entries field.now ++ all) (fields_continue_one_list earlier later)
+    ∙ sym (append_assoc (entries field.now) (field_entries earlier) (field_entries later))
+
+-- Once the last fields settle the client, no field before them changes it.
+pub earlier_fields_are_ignored : (networks : List Network) (peer : Ip) (earlier later : List Field) (result : Option Ip)
+    → Settles networks peer (hops later) result
+    → Selects networks peer (hops (earlier ++ later)) result
+earlier_fields_are_ignored networks peer earlier later result settled =
+    subst (λ all. Selects networks peer all result)
+        (sym (ap (λ all. reverse all) (fields_continue_one_list earlier later)
+            ∙ reverse-append (field_entries earlier) (field_entries later)))
+        (farther_hops_are_ignored networks peer (hops later) (hops earlier) result settled)

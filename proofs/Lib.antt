@@ -3,6 +3,8 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Framing
 pub mod HeadLines
+pub mod TrustedProxies
+pub mod Whitespace
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
@@ -11,12 +13,19 @@ from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Integers.Bits use one_shifted
+from native.Bits use two-pow-pos
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
+from Rattle.fang.crate.proofs.TrustedProxies use difference_shows_prefix, entry_after_comma_is_nearest, goes_on,
+    last_field_ends_the_list, nothing_has_a_comma, one_more_without_comma, only_entry_is_nearest, stops_at_malformed,
+    stops_at_untrusted
+from Rattle.fang.crate.proofs.Whitespace use leading_byte_stays, leading_ows_goes, trailing_byte_stays, trailing_ows_goes
+from Rattle.fang.specs.TrustedProxies use Spells
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
-from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.core.specs.Lemmas.Auto use with_lists, with_powers
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
@@ -34,6 +43,26 @@ pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same
 
 pub ruleset protocol-head_lines-default_tactic = (auto, next_plain_byte)
+
+pub ruleset protocol-whitespace-default_tactic =
+    (auto, leading_byte_stays, leading_ows_goes, trailing_byte_stays, trailing_ows_goes)
+
+pub ruleset trusted_proxies-policy-default_tactic = (with_powers, difference_shows_prefix)
+pub ruleset trusted_proxies-policy-last_entry-default_tactic = (auto, nothing_has_a_comma, one_more_without_comma)
+pub ruleset trusted_proxies-policy-impl-Hops-default_tactic =
+    (auto, append-nil, entry_after_comma_is_nearest, last_field_ends_the_list, only_entry_is_nearest)
+pub ruleset trusted_proxies-policy-impl-Networks-client_ip-default_tactic =
+    (auto, append-nil, goes_on, stops_at_malformed, stops_at_untrusted)
+
+pub trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits {𝓁} :
+    needs.trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits-goal {𝓁}
+trusted_proxies-policy-impl-Network-new-nonzero_rem-to_bits known =
+    grind (one_shifted (32 - known.args.prefix) 32, two-pow-pos (32 - known.args.prefix))
+
+-- The standard library's contracts say what a text spells.
+pub trusted_proxies-policy-address {𝓁} : needs.trusted_proxies-policy-address-needs {𝓁}
+unfolding Spells
+trusted_proxies-policy-address = grind
 
 pub protocol-head_lines-impl-Lines-run-returns {𝓁} : needs.protocol-head_lines-impl-Lines-run-returns-goal {𝓁}
 protocol-head_lines-impl-Lines-run-returns known =

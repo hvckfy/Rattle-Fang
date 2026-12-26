@@ -1,0 +1,101 @@
+-- Which addresses a proxy policy trusts, and which hop of `X-Forwarded-For` it takes for the client.
+-- An address is the number that its bits spell, with IPv4 on the left and IPv6 on the right.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.fang.specs.Whitespace use trimmed
+from Rattle.fang.types use trusted_proxies-policy-Hops as Hops, trusted_proxies-policy-Network as Network
+from Rattle.std.specs.System.Net use IsIp
+from Rattle.std.specs.System.NetRanges use canonical
+from RattleGenerated.Prelude use None, Option, Some
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub Ip : Type 0
+Ip = ℕ ⊎ ℕ
+
+abbrev pub starts_with_zero : List ℕ → Bool
+starts_with_zero [] = false
+starts_with_zero (byte ∷ rest) = eqb byte 48
+
+-- A network has at least one leading bit, no more than its family has, and no bit set after them. An IPv4
+-- address in its IPv6-mapped form is none.
+abbrev pub admits : Ip → (prefix : ℕ) → Bool
+admits (inl ip) prefix = ltb 0 prefix && leb prefix 32 && eqb (ip % 2 ^ (32 - prefix)) 0
+admits (inr ip) prefix =
+    not (eqb (ip / 2 ^ 32) 0xffff) && ltb 0 prefix && leb prefix 128 && eqb (ip % 2 ^ (128 - prefix)) 0
+
+-- Addresses of one family that agree on their first `prefix` bits.
+abbrev pub shares_prefix : Ip → (prefix : ℕ) → Ip → Bool
+shares_prefix (inl network) prefix (inl ip) = eqb (network / 2 ^ (32 - prefix)) (ip / 2 ^ (32 - prefix))
+shares_prefix (inr network) prefix (inr ip) = eqb (network / 2 ^ (128 - prefix)) (ip / 2 ^ (128 - prefix))
+shares_prefix (inl _) _ (inr _) = false
+shares_prefix (inr _) _ (inl _) = false
+
+abbrev pub contains : Network → Ip → Bool
+contains network ip = shares_prefix network.address network.prefix ip
+
+abbrev pub trusts : List Network → Ip → Bool
+trusts [] _ = false
+trusts (network ∷ rest) ip = contains network ip || trusts rest ip
+
+-- The standard library's own relation between a text and its address.
+unfoldable pub Spells : List ℕ → Ip → Type 0
+Spells text ip = IsUtf8 text × IsIp text ip
+
+abbrev pub IsMalformed : List ℕ → Type 0
+IsMalformed text = (ip : Ip) → Spells text ip → ⊥
+
+-- The entries between the commas of one field, in wire order. An empty field has one empty entry.
+abbrev pub before_entries : ℕ → List (List ℕ) → List (List ℕ)
+before_entries byte [] = (byte ∷ []) ∷ []
+before_entries byte (entry ∷ later) = (byte ∷ entry) ∷ later
+
+abbrev pub entries : List ℕ → List (List ℕ)
+entries [] = [] ∷ []
+entries (byte ∷ rest) = cond (eqb byte 44) ([] ∷ entries rest) (before_entries byte (entries rest))
+
+abbrev pub Field : Type 0
+Field = RefValue (List ℕ)
+
+-- Repeated fields continue one list.
+abbrev pub field_entries : List Field → List (List ℕ)
+field_entries [] = []
+field_entries (field ∷ later) = entries field.now ++ field_entries later
+
+-- The hops from the nearest one to the farthest.
+abbrev pub hops : List Field → List (List ℕ)
+hops fields = reverse (field_entries fields)
+
+abbrev pub rest_entries : Option Field → List (List ℕ)
+rest_entries None = []
+rest_entries (Some text) = entries text.now
+
+-- The hops that a walk has not taken yet.
+abbrev pub unread : Hops → List (List ℕ)
+unread walk = reverse (field_entries walk.fields.now ++ rest_entries walk.rest)
+
+abbrev pub commaless : List ℕ → Bool
+commaless [] = true
+commaless (byte ∷ rest) = not (eqb byte 44) && commaless rest
+
+abbrev pub StartsLast : (text : List ℕ) (start : ℕ) → Type 0
+StartsLast text start =
+    (start ≤ length text)
+        × (commaless (drop start text) ≡ true)
+        × ((start ≡ 0) ⊎ HasAt text (start - 1) 44)
+
+-- The walk stops at the first address that is not trusted, or at the last hop. A malformed hop that it reaches
+-- leaves the client unknown.
+abbrev pub Selects : List Network → (nearest : Ip) → (hops : List (List ℕ)) → Option Ip → Type 0
+Selects networks nearest [] result = result ≡ Some nearest
+Selects networks nearest (hop ∷ farther) result =
+    ((trusts networks nearest ≡ false) × (result ≡ Some nearest))
+        ⊎ ((trusts networks nearest ≡ true) × IsMalformed (trimmed hop) × (result ≡ None))
+        ⊎ ((trusts networks nearest ≡ true)
+            × ((ip : Ip) × Spells (trimmed hop) ip × Selects networks (canonical ip) farther result))
