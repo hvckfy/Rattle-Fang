@@ -3,8 +3,9 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
 from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given,
-    protocol-head_lines-impl-Lines-run-given
+    protocol-chunks-read_line-given, protocol-head_lines-impl-Lines-run-given
 from Rattle.fang.specs use capped_decimal, hpack_trim
+from Rattle.fang.specs.Chunks use line, read
 from Rattle.fang.specs.HeadLines use plain
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from native.List use length, take
@@ -17,6 +18,13 @@ content_length-decode = record {
   loop-byte = λ now.
       capped_decimal (MAX_STREAM_LIMIT + 1) now.size now.byte-iterator
       ≡ capped_decimal (MAX_STREAM_LIMIT + 1) 0 now.field.now;
+}
+
+-- Reading the rest of the line from the current place gives what reading the whole line does.
+abbrev pub protocol-chunks-read_line {𝓁} : protocol-chunks-read_line-given {𝓁, _}
+protocol-chunks-read_line = record {
+  loop-byte = λ now.
+      read now.left now.place now.size now.byte-iterator ≡ line now.left now.line.now;
 }
 
 abbrev pub protocol-head_lines-impl-Lines-run {𝓁} : protocol-head_lines-impl-Lines-run-given {𝓁, _}

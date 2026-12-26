@@ -1,6 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod ChunkBodies
+pub mod Chunks
 pub mod Framing
 pub mod HeadLines
 
@@ -20,6 +22,9 @@ from Rattle.core.specs.Lemmas.Auto use with_lists
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-hex-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-edges-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
@@ -29,6 +34,8 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
+
+pub ruleset protocol-chunks-default_tactic = (auto, append-nil)
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same

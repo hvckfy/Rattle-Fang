@@ -1,0 +1,6 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, ◌||◌
+
+abbrev pub ows : ℕ → Bool
+ows byte = eqb byte 32 || eqb byte 9

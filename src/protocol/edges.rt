@@ -1,0 +1,8 @@
+#![dialect(Rattle)]
+
+#[total]
+pub(super) fn ows(byte: u8) -> bool
+    ensures { result ≡ specs.edges.ows byte }
+{
+    byte == b' ' || byte == b'\t'
+}
