@@ -2116,6 +2116,7 @@ FANG_SOURCE_PATHS = [
     "src/lib.rt",
     "src/mime.rt",
     "src/pool.rt",
+    "src/pool/due_policy.rt",
     "src/pool/extra_budget.rt",
     "src/pool/extra_budget/extra_policy.rt",
     "src/pool/extra_tests.rt",
@@ -3790,23 +3791,24 @@ def controls(value, provider, target, ledger, head):
                             ("fang.rti","src/pool/identity.rt"),
                             ("fang_jose.rti","src/policy.rt")):
             drop_source(name,suffix)
-        # Bind every added extra-permit source to the same actual source
+        # Bind the sweep policy and every extra-permit source to the same actual source
         # identity across contracts, theorem, interface and body producers.
         # Removing it from any one role must fail the exact inventory;
         # adding a real source of another crate cannot widen the allowlist.
         fang_roles = ("fang.contracts", "fang.theorem", "fang.rti", "fang.rtb")
         fang_inputs = baseline["producer_records"]["fang.contracts"]["checked_inputs"]
-        for suffix in ("src/pool/extra_budget.rt",
+        for suffix in ("src/pool/due_policy.rt",
+                       "src/pool/extra_budget.rt",
                        "src/pool/extra_budget/extra_policy.rt",
                        "src/pool/extra_tests.rt"):
             sources = [(p, i) for p, i in fang_inputs.items() if p.endswith(suffix)]
-            require(len(sources) == 1, "missing exact extra-permit source control: " + suffix)
+            require(len(sources) == 1, "missing exact pool source control: " + suffix)
             path, identifier = sources[0]
             for name in fang_roles:
                 idx = action_index(name)
                 require(unique_input(idx, path) == identifier,
-                        "inconsistent actual extra-permit source identity")
-                reject("detached-extra-permit-source-" + name + "-" + suffix,
+                        "inconsistent actual pool source identity")
+                reject("detached-pool-source-" + name + "-" + suffix,
                        inputs_change(idx, lambda ids: ids.remove(identifier)),
                        "detached or ambiguous declared input: " + path)
         foreign = baseline["producer_records"]["fang_jose.rti"]["checked_inputs"]

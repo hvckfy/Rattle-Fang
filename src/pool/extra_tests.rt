@@ -248,3 +248,119 @@ fn ready_and_cancel_orders_refund_once_and_callback_does_not_hold_wait_permit() 
         assert_eq!(pool.extra_counts(), (0, 0, false));
     }
 }
+
+fn long_waits() -> ServerConfig {
+    let mut config = ServerConfig::default();
+    config.read_timeout = Duration::from_secs(60);
+    config.idle_timeout = Duration::from_secs(60);
+    config
+}
+
+fn waits(pool: &Pool<'_>, index: usize) -> bool { pool.slots[index].lock().unwrap().parked.is_some() }
+
+#[test]
+fn a_connection_that_parks_during_a_sweep_keeps_its_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = long_waits();
+    let stop = AtomicBool::new(false);
+    // The held slot stops the sweep before or after the slot of the connection.
+    for index in 0..2 {
+        for drained in [false, true] {
+            let pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
+            let (_client, first) = claimed(&pool, &listener);
+            let (_other, second) = claimed(&pool, &listener);
+            let (mut lease, busy) = if first.index == index { (first, second) } else { (second, first) };
+            lease.connection.drained = drained;
+            let since = lease.connection.since;
+            pool.due.store(0, Ordering::Release);
+            let held = pool.slots[1 - index].lock().unwrap();
+            let pool_ref = &pool;
+            thread::scope(|scope| {
+                let sweep = scope.spawn(move || pool_ref.sweep(since));
+                let start = Instant::now();
+                while pool_ref.due.load(Ordering::Acquire) != u64::MAX {
+                    assert!(start.elapsed() < Duration::from_secs(5), "the sweep did not start");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                pool_ref.park(lease);
+                drop(held);
+                sweep.join().unwrap().unwrap();
+            });
+            let end = since.checked_add(config.read_timeout).unwrap();
+            pool.sweep(end.checked_sub(Duration::from_nanos(1)).unwrap()).unwrap();
+            assert!(waits(&pool, index));
+            pool.sweep(end).unwrap();
+            assert!(!waits(&pool, index));
+            pool.release(busy);
+            assert!(pool.is_empty());
+        }
+    }
+}
+
+#[test]
+fn deferred_replies_and_sessions_end_in_time_beside_an_ordinary_wait() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = long_waits();
+    for is_session in [false, true] {
+        for stops in [false, true] {
+            let stop = AtomicBool::new(false);
+            let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
+            pool.enable_deferred(1);
+            pool.enable_websockets(1);
+            let (_client, special) = claimed(&pool, &listener);
+            let (_other, ordinary) = claimed(&pool, &listener);
+            let index = special.index;
+            let (_peer, source) = source_pair();
+            let called = Arc::new(AtomicBool::new(false));
+            let before = Instant::now();
+            if is_session {
+                let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
+                let handler: EventHandler = Box::new(|_, _| Ok(()));
+                pool.upgrade(special, &mut input(), head, handler);
+            } else {
+                pool.suspend(special, &mut input(), deferred_reply(source, called.clone()));
+            }
+            let after = Instant::now();
+            pool.park(ordinary);
+            // The reply waits 30 seconds and the session 60. Each sweep must ask for the next one.
+            let limit = Duration::from_secs(if is_session { 60 } else { 30 });
+            pool.sweep(before).unwrap();
+            pool.sweep(before.checked_add(limit - Duration::from_nanos(1)).unwrap()).unwrap();
+            assert!(waits(&pool, index));
+            if stops {
+                stop.store(true, Ordering::Release);
+                assert!(pool.end_admission((), Ok(()), Duration::from_secs(60)).is_ok());
+                pool.sweep(before).unwrap();
+            } else {
+                pool.sweep(after.checked_add(limit).unwrap()).unwrap();
+            }
+            assert!(!waits(&pool, index));
+            assert!(!called.load(Ordering::Acquire));
+            assert_eq!(pool.extra_counts(), (0, 0, false));
+            pool.close();
+        }
+    }
+}
+
+#[test]
+fn an_answered_connection_closes_in_time_while_no_slot_is_due() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = long_waits();
+    let stop = AtomicBool::new(false);
+    let pool = Pool::new(2, Service::Fixed, &config, &stop, 2).unwrap();
+    let _silent = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    pool.admit(stream, None, Instant::now());
+    let (mut client, stream) = requested(&listener);
+    pool.admit(stream, None, Instant::now());
+    assert!(pool.step(&mut input()));
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+    let since = pool.room.lock().unwrap().lingering.front().unwrap().since;
+    pool.sweep(since).unwrap();
+    assert_eq!(pool.room.lock().unwrap().lingering.len(), 1);
+    pool.sweep(since.checked_add(close_budget(&config)).unwrap()).unwrap();
+    assert!(pool.room.lock().unwrap().lingering.is_empty());
+    assert!(!pool.is_empty());
+}

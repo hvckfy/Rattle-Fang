@@ -589,7 +589,8 @@ class ProfileTests(unittest.TestCase):
     def test_deferred_publication_and_disposal_scope_anchors(self):
         publish = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "slot.parked" in old)
         self.assertLess(publish.index("arm_cancel"), publish.index("DEFERRED_WAIT"))
-        self.assertLess(publish.index("Completion::Terminal"), publish.index("slot.parked"))
+        self.assertLess(publish.index("Completion::Terminal"), publish.index("self.expect("))
+        self.assertLess(publish.index("self.expect("), publish.index("slot.parked"))
         self.assertLess(publish.index("slot.parked"), publish.index("note_deferred_publication"))
         resume = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "if !refunded" in old)
         self.assertLess(resume.index("if !refunded"), resume.index("Completion::Resumed"))
@@ -602,6 +603,18 @@ class ProfileTests(unittest.TestCase):
         self.assertLess(terminal.index("profile_wait.take()"), terminal.index("remove_wait"))
         for replacement in prepare_core.DEFERRED_CALLBACKS.values():
             self.assertEqual(replacement.count("DEFERRED_CALLBACK"), 1)
+
+    def test_deferred_publication_anchor_matches_the_current_pool(self):
+        source = (Path(__file__).resolve().parents[2] / "src/pool.rt").read_text()
+        anchor, replacement = next(item for item in prepare_core.DEFERRED_LIFECYCLE.items() if "slot.parked" in item[0])
+        prepared = prepare_core.replace_once(source, anchor, replacement)
+        self.assertEqual(prepared.replace(replacement, anchor), source)
+        published = "            self.expect(&lease.connection);\n"
+        self.assertEqual(anchor.count(published), 1)
+        # Without the publication, or with a second match, the copy must not be made.
+        for text in (source.replace(anchor, anchor.replace(published, "")), source + anchor):
+            with self.assertRaises(ValueError):
+                prepare_core.replace_once(text, anchor, replacement)
 
     def test_deferred_wait_completion_and_pipeline_identity(self):
         header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.LEGACY_CORE_NAMES))
