@@ -28,6 +28,12 @@ HIDDEN={
 }
 HIDDEN_KIND="hidden-private-field-construction"
 FORGE_ISSUE_DIAGNOSTIC_SHA256="00f0d79a9baf2cb37433919779d7a9f808107af282d43368486a51f4c8deb8f8"
+# Independent reconstruction from the pinned renderer and both actual
+# provider receipts, run 51881498117. No general note grammar is admitted.
+BORROW_ESCAPE_SOURCE_SHA256="ebc77d1d60ab1d8bf85564fe749760b236ca92be0c44c9df0c5567fc67219def"
+BORROW_ESCAPE_DIAGNOSTIC_SHA256="10495cc0822ca4e81eead274af3d3ff965e102669f77475cd11a9b700f86b0dc"
+BORROW_ESCAPE_KIND="borrowed-local-escape"
+BORROW_ESCAPE_MESSAGE="a value is dropped while it is borrowed"
 NOTE_PLACE=re.compile(r"note: (the borrow is|the move is|the value is|in the macro call) at (negative/[a-z_]+\.rt):([1-9][0-9]*):([1-9][0-9]*)")
 BORROWS=("a borrowed value doesn't live long enough","a value is dropped while it is borrowed","a lifetime may not live long enough")
 PLACE=re.compile(r" +--> (negative/[a-z_]+\.rt):([1-9][0-9]*):([1-9][0-9]*)")
@@ -71,10 +77,33 @@ def kind(name,msg,line,col,width,source):
     require("digest" in source or "DigestSelector" in source or source.strip()=="}","wrong borrowed lifetime source")
     return "borrowed-local-escape"
 
+def borrow_expected(source):
+    rows=source.splitlines()
+    require(hashlib.sha256(source.encode()).hexdigest()==BORROW_ESCAPE_SOURCE_SHA256
+            and len(rows)==8 and rows[7]=="}"
+            and rows[6]=="    DigestSelector::api(&digest, key_id)"
+            and rows[6][24:31]=="&digest","wrong exact borrow escape fixture")
+    text=(f"error: {BORROW_ESCAPE_MESSAGE}\n --> negative/borrow_escape.rt:8:1\n  |\n"
+          "8 | }\n  | ^\n"
+          "note: the borrow is at negative/borrow_escape.rt:7:25\n  |\n"
+          f"7 | {rows[6]}\n  | "+" "*24+"^"*7+"\n\nfound 1 error\n")
+    require(hashlib.sha256(text.encode()).hexdigest()==BORROW_ESCAPE_DIAGNOSTIC_SHA256,
+            "wrong exact reconstructed hosted borrow diagnostic")
+    return text
+
+
 def validate(run,name,source):
     require(run.returncode==1,"wrong exact negative compiler status")
     text=run.stdout
     require(0<len(text.encode())<=65536 and "\r" not in text and "\x1b" not in text,"wrong negative compiler output bounds or encoding")
+    if name=="borrow_escape":
+        # The actual diagnostic has two independently anchored frames and
+        # exactly one terminal error. Require the complete observed bytes
+        # (including the note, source, caret, footer and separation). Do not
+        # admit note-free guesses or a note on any other negative fixture.
+        require(text==borrow_expected(source),"wrong exact borrow escape diagnostic or note")
+        return [{"kind":BORROW_ESCAPE_KIND,"line":8,"column":1,"width":1,
+                 "note":{"role":"borrow","line":7,"column":25,"width":7}}]
     lines,original=text.splitlines(),source.splitlines()
     out=[]; pos=0
     while pos<len(lines):
@@ -182,10 +211,61 @@ def controls(run,name,source):
             else:
                 raise AssertionError("corrupt exact hidden-field diagnostic accepted")
         extra+=len(hidden_changes)
+    if name=="borrow_escape":
+        require(text==borrow_expected(source),"wrong exact borrow corruption anchor")
+        note=loc+4
+        require(NOTE_PLACE.fullmatch(lines[note].rstrip("\n")) is not None
+                and count==note+5,"wrong exact borrow note control frame")
+        original_note="".join(lines[note:note+4])
+        rows=source.splitlines()
+        def with_note(replacement):
+            return "".join(lines[:note])+replacement+"".join(lines[note+4:])
+        def coherent_note(row,col,width):
+            margin=" "*len(str(row))
+            return (f"note: the borrow is at negative/borrow_escape.rt:{row}:{col}\n"
+                    f"{margin} |\n{row} | {rows[row-1]}\n"
+                    f"{margin} | "+" "*(col-1)+"^"*width+"\n")
+        # Every alternative differs from the exact observed bytes. Several
+        # are otherwise valid renderer frames, including a different source
+        # occurrence of digest or key_id: none names this actual borrow.
+        borrow_changes=(
+            with_note(""),
+            with_note(original_note.replace("the borrow is","the move is",1)),
+            with_note(original_note.replace("negative/borrow_escape.rt","src/borrow_escape.rt",1)),
+            with_note(coherent_note(6,9,6)),
+            with_note(coherent_note(7,26,6)),
+            with_note(coherent_note(7,25,6)),
+            with_note(coherent_note(7,34,6)),
+            alt(error,"error: a borrowed value doesn't live long enough"),
+            with_note(original_note+original_note),
+            with_note(original_note.replace("&digest","&DIGEST",1)),
+        )
+        require(len(set(borrow_changes))==10 and all(x!=text for x in borrow_changes)
+                and not (set(borrow_changes)&set(changes)),"duplicate exact borrow corruption")
+        for bad in borrow_changes:
+            try:
+                validate(SimpleNamespace(returncode=1,stdout=bad),name,source)
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError("corrupt exact borrow diagnostic accepted")
+        # Changing a separate declaration while keeping both printed source
+        # lines identical must not bypass the complete fixture source seal.
+        changed_source=source.replace("TokenKey","OtherKey",1)
+        require(changed_source!=source and changed_source.splitlines()[6:8]==rows[6:8],
+                "wrong exact borrow source control")
+        try:
+            validate(run,name,changed_source)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("wrong exact borrow source accepted")
+        extra+=len(borrow_changes)+1
     return len(changes)+3+extra
 
+
 def expected_controls(name,records):
-    return 13+int(name=="raw_bytes")+6*int(any(x["kind"]==HIDDEN_KIND for x in records))
+    return 13+int(name=="raw_bytes")+6*int(any(x["kind"]==HIDDEN_KIND for x in records))+11*int(name=="borrow_escape")
 
 def failure_shape(run,name,source):
     # No raw message, filename, excerpt, argument, exception string, or
@@ -254,6 +334,30 @@ def hidden_fixture_controls(name,source):
                                              "line":6,"column":col,"width":width}],
             "wrong bounded hidden-field diagnostic shape")
     return count
+
+def borrow_fixture_controls(source):
+    text=borrow_expected(source)
+    run=SimpleNamespace(returncode=1,stdout=text)
+    records=validate(run,"borrow_escape",source)
+    require(records==[{"kind":BORROW_ESCAPE_KIND,"line":8,"column":1,"width":1,
+                      "note":{"role":"borrow","line":7,"column":25,"width":7}}],
+            "wrong exact borrowed lifetime synthetic record")
+    count=controls(run,"borrow_escape",source)
+    require(count==24==expected_controls("borrow_escape",records),
+            "wrong exact borrowed lifetime finite control inventory")
+    # Retain only fixed bounded diagnostic classes and actual fixture
+    # positions, even when unrelated untrusted note text is present.
+    canary="SYNTHETIC_PRIVATE_BORROW_CANARY"
+    sanitized=failure_shape(SimpleNamespace(stdout=text+"error: "+canary+"\nnote: "+canary+"\n"),
+                            "borrow_escape",source)
+    require(sanitized["message_classes"]["borrow"]==1 and sanitized["message_classes"]["other"]==1
+            and sanitized["note_classes"]["borrow"]==1 and sanitized["note_classes"]["other"]==1
+            and canary not in json.dumps(sanitized)
+            and sanitized["source_frames"]==[{"role":"error","fixture_path":True,"line":8,"column":1,"width":1},
+                       {"role":"borrow","fixture_path":True,"line":7,"column":25,"width":7}],
+            "wrong bounded borrowed lifetime diagnostic shape")
+    return count
+
 
 def repaired(name,source):
     if name in TYPES:

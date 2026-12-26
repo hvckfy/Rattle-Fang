@@ -155,8 +155,23 @@ existing gate. Before any merge or release claim:
    observed in hosted CI). Require one exact hidden-field report, exact
    type and field, line, column, caret span, source, status, and footer;
    add six coherent near-miss corruptions for each accepted hidden-field
-   report. Hosted synthetic controls exercise both source-bound shapes;
-   unknown forms remain failures. On refusal retain only fixed predicate
+   report. Hosted synthetic controls exercise both source-bound shapes.
+   In both providers of run 51881498117, forge_issue passed its exact
+   compiler refusal and repaired compile-only counterpart. The following
+   borrow_escape failed closed only because an observed borrow note was
+   not yet admitted. Independently reconstruct its exact 252-byte
+   diagnostic from the pinned renderer, fixture and equal retained
+   SHA-256 from both providers: the value is dropped while it is borrowed
+   at line 8, column 1, width 1 and the note names the borrow at line 7,
+   column 25, width 7 (the exact ampersand and digest variable). Require
+   the complete exact source, diagnostic bytes, both source/caret frames,
+   terminal footer and exit 1. Note-free guesses, different notes, other
+   source, mixed/duplicate notes and all unknown forms still fail. Add
+   eleven coherent near-miss controls (including a changed source with
+   identical printed rows) for 24 actual and hosted synthetic borrowed
+   lifetime controls. No broader note grammar, production source, proof
+   or trust-boundary change is introduced.
+   On refusal retain only fixed predicate
    location, classification counts, and bounded source-role positions,
    never raw diagnostic text, unknown paths, or exception messages.
    Unobserved unrelated shape fails closed. Missing dependency, syntax,

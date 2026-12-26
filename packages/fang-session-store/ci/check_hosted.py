@@ -820,6 +820,8 @@ def main():
             (work/"consumer"/"negative"/(name+".rt")).read_text(encoding="utf-8"))
             for name in ("forge_issue","forge_observation")}
         require(hidden_counts=={"forge_issue":19,"forge_observation":19},"wrong hidden-field diagnostic control inventory")
+        borrow_count=diagnostic.borrow_fixture_controls((work/"consumer"/"negative"/"borrow_escape.rt").read_text(encoding="utf-8"))
+        require(borrow_count==24,"wrong exact borrowed lifetime diagnostic control inventory")
         mark_stage("native-version")
         native_version=prepare(work)
         mark_stage("consumer-version")
@@ -831,7 +833,7 @@ def main():
                 bazel_version_shapes={"native":native_version,"consumer":consumer_version},
                 bazel_version_controls=version_count,failure_report_controls=reporter_count,aquery_stream_controls=aquery_count,
                 prerequisite_diagnostic_controls=prerequisite_count,prerequisite_reporter_controls=prerequisite_report_count,
-                hidden_field_synthetic_controls=hidden_counts))
+                hidden_field_synthetic_controls=hidden_counts,borrow_synthetic_controls=borrow_count))
             baseline=positive(work,args.provider,"baseline",evidence,graph,logs,material,oracle,labels,exact,controls=args.part=="positive")
             if args.part=="positive":
                 negatives(work,args.provider,graph,logs,diagnostic,evidence,labels)
