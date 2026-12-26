@@ -20,7 +20,6 @@ fn last_extension(name: &[u8]) -> Option<&[u8]>
 
 /// Whether `extension` is `name` in any ASCII letter case.
 #[total]
-#[inline]
 fn is_spelled(extension: &[u8], name: &[u8]) -> bool
     ensures { result ≡ specs.mime.same_but_case extension.now name.now }
 {
