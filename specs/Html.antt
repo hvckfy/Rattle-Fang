@@ -1,0 +1,53 @@
+-- Ordinary HTML text: how each byte is spelled, and what escaped text may hold.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub amp : List ℕ
+amp = [ 38, b'a', b'm', b'p', 59 ]
+
+abbrev pub lt : List ℕ
+lt = [ 38, b'l', b't', 59 ]
+
+abbrev pub gt : List ℕ
+gt = [ 38, b'g', b't', 59 ]
+
+abbrev pub quot : List ℕ
+quot = [ 38, b'q', b'u', b'o', b't', 59 ]
+
+abbrev pub apos : List ℕ
+apos = [ 38, 35, b'x', b'2', b'7', 59 ]
+
+-- The numbers are those of &, <, >, " and '. Every other byte stays as it is.
+abbrev pub spelled : ℕ → List ℕ
+spelled byte =
+    cond (eqb byte 38) amp
+        (cond (eqb byte 60) lt
+            (cond (eqb byte 62) gt (cond (eqb byte 34) quot (cond (eqb byte 39) apos [ byte ]))))
+
+abbrev pub escaped : List ℕ → List ℕ
+escaped [] = []
+escaped (byte ∷ rest) = spelled byte ++ escaped rest
+
+-- The whole escaped text if it has at most `cap` bytes, and otherwise nothing.
+abbrev pub bounded : (cap : ℕ) → List ℕ → Option (List ℕ)
+bounded cap text = cond (leb (length (escaped text)) cap) (Some (escaped text)) None
+
+abbrev pub starts : (start text : List ℕ) → Bool
+starts [] _ = true
+starts (_ ∷ _) [] = false
+starts (byte ∷ start) (other ∷ text) = eqb byte other && starts start text
+
+abbrev pub starts_entity : List ℕ → Bool
+starts_entity text = starts amp text || starts lt text || starts gt text || starts quot text || starts apos text
+
+-- No byte is <, >, " or ', and each & starts one of the five entities.
+abbrev pub inert : List ℕ → Bool
+inert [] = true
+inert (byte ∷ rest) =
+    not (eqb byte 60 || eqb byte 62 || eqb byte 34 || eqb byte 39)
+    && (not (eqb byte 38) || starts_entity (byte ∷ rest))
+    && inert rest

@@ -1,0 +1,51 @@
+#![dialect(Rattle)]
+
+/// The bytes after the last `.`, or `None` without one.
+#[total]
+fn last_extension(name: &[u8]) -> Option<&[u8]>
+    ensures {
+        elim result [
+            None ↦ specs.mime.last_extension name.now ≡ None
+          | Some extension ↦ specs.mime.last_extension name.now ≡ Some extension.now
+        ]
+    }
+{
+    let mut start = name.len();
+    while start > 0 {
+        if name[start - 1] == b'.' { return Some(name.split_at(start).1); }
+        start -= 1;
+    }
+    None
+}
+
+/// Whether `extension` is `name` in any ASCII letter case.
+#[total]
+fn is_spelled(extension: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ specs.mime.same_but_case extension.now name.now }
+{
+    extension.eq_ignore_ascii_case(name)
+}
+
+#[total]
+pub(super) fn media_type(name: &[u8]) -> &'static [u8]
+    ensures { result.now ≡ specs.mime.media_type name.now }
+{
+    if let Some(extension) = last_extension(name) {
+        if is_spelled(extension, b"css") { return b"text/css"; }
+        if is_spelled(extension, b"csv") { return b"text/csv"; }
+        if is_spelled(extension, b"gif") { return b"image/gif"; }
+        if is_spelled(extension, b"htm") { return b"text/html"; }
+        if is_spelled(extension, b"html") { return b"text/html"; }
+        if is_spelled(extension, b"jpeg") { return b"image/jpeg"; }
+        if is_spelled(extension, b"jpg") { return b"image/jpeg"; }
+        if is_spelled(extension, b"js") { return b"text/javascript"; }
+        if is_spelled(extension, b"json") { return b"application/json"; }
+        if is_spelled(extension, b"pdf") { return b"application/pdf"; }
+        if is_spelled(extension, b"png") { return b"image/png"; }
+        if is_spelled(extension, b"svg") { return b"image/svg+xml"; }
+        if is_spelled(extension, b"txt") { return b"text/plain"; }
+        if is_spelled(extension, b"webp") { return b"image/webp"; }
+        if is_spelled(extension, b"woff2") { return b"font/woff2"; }
+    }
+    b"application/octet-stream"
+}
