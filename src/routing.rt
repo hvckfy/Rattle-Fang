@@ -2,6 +2,7 @@ use crate::cors::{self, Cors};
 use crate::protocol::{self, Request, Response, Status};
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
+use std::cmp::Ordering as CmpOrdering;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -334,6 +335,371 @@ impl Entry {
     }
 }
 
+// Optional compiled winner index. Existing entries and their aligned policy
+// and observer arrays remain the sole owners of route identity. This first
+// factor changes method-and-path winner selection only: capture replay,
+// path-any scans, Allow, errors and observer policy are deliberately separate.
+//
+// 50 is the first larger measured #131 table; the threshold remains a
+// research choice until a paired index comparison. Smaller tables allocate
+// no side index. All limits below are optional index-work limits, NOT route
+// admission limits. If construction or traversal refuses, use the old scan.
+const RADIX_MIN_ENTRIES: usize = 50;
+const RADIX_BUILD_LIMIT: usize = 65536;
+const RADIX_PENDING_LIMIT: usize = 32;
+const RADIX_VISIT_LIMIT: usize = 256;
+const RADIX_NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct RadixNode {
+    first: u32,
+    count: u32,
+    param: u32,
+    wild: u32,
+    terminal: u32,
+}
+
+impl RadixNode {
+    fn empty() -> Self {
+        Self { first: 0, count: 0, param: RADIX_NONE, wild: RADIX_NONE, terminal: RADIX_NONE }
+    }
+}
+
+// A compressed contiguous run of literals referenced in an original entry.
+// Slot ranges are kept lexicographically sorted by the first literal bytes.
+#[derive(Clone, Copy)]
+struct RadixEdge {
+    entry: u32,
+    segment: u16,
+    span: u16,
+    child: u32,
+}
+
+struct RadixMethod {
+    entry: u32,
+    root: u32,
+}
+
+struct RadixJob {
+    first: usize,
+    end: usize,
+    depth: usize,
+    node: u32,
+}
+
+#[derive(Clone, Copy)]
+enum RadixWork {
+    Node(u32, usize),
+    Leaf(u32),
+}
+
+struct WinnerIndex {
+    methods: Vec<RadixMethod>,
+    nodes: Vec<RadixNode>,
+    edges: Vec<RadixEdge>,
+}
+
+fn radix_entry<'a>(entries: &'a [Entry], id: u32) -> Option<&'a Entry> {
+    entries.get(id as usize)
+}
+
+// Compare complete compiled shapes, not origin strings or captured names.
+// The ID tie break is used only to make the temporary permutation total;
+// valid same-method shapes cannot tie after builder conflict validation.
+fn radix_shape_order(a: &Entry, b: &Entry) -> CmpOrdering {
+    let method = a.method.as_slice().cmp(&b.method.as_slice());
+    if method != CmpOrdering::Equal { return method; }
+    for (x, y) in a.segments.iter().zip(b.segments.iter()) {
+        let rank = x.rank().cmp(&y.rank());
+        if rank != CmpOrdering::Equal { return rank; }
+        if let (Segment::Literal(left), Segment::Literal(right)) = (x, y) {
+            let bytes = left.as_slice().cmp(&right.as_slice());
+            if bytes != CmpOrdering::Equal { return bytes; }
+        }
+    }
+    a.segments.len().cmp(&b.segments.len())
+}
+
+fn radix_order(entries: &[Entry], a: u32, b: u32) -> CmpOrdering {
+    match (radix_entry(entries, a), radix_entry(entries, b)) {
+        (Some(left), Some(right)) => {
+            let shape = radix_shape_order(left, right);
+            if shape == CmpOrdering::Equal { a.cmp(&b) } else { shape }
+        }
+        (Some(_), None) => CmpOrdering::Less,
+        (None, Some(_)) => CmpOrdering::Greater,
+        (None, None) => a.cmp(&b),
+    }
+}
+
+fn radix_literal<'a>(entries: &'a [Entry], id: u32, depth: usize) -> Option<&'a [u8]> {
+    match radix_entry(entries, id)?.segments.get(depth)? {
+        Segment::Literal(bytes) => Some(bytes.as_slice()),
+        _ => None,
+    }
+}
+
+// A shape-sorted contiguous equal-first-literal group shares every literal
+// of the longest common literal prefix of its two boundary shapes. Stop at
+// the first end, differing bytes or dynamic token: never skip a branch or
+// a terminal. No labels or capture names are copied into the index.
+fn radix_span(first: &Entry, last: &Entry, depth: usize) -> Option<usize> {
+    let mut end = depth;
+    while let (Some(Segment::Literal(a)), Some(Segment::Literal(b))) =
+        (first.segments.get(end), last.segments.get(end)) {
+        if a != b { break; }
+        end = end.checked_add(1)?;
+    }
+    let span = end.checked_sub(depth)?;
+    if span == 0 || depth > u16::MAX as usize || span > u16::MAX as usize { return None; }
+    Some(span)
+}
+
+impl WinnerIndex {
+    fn new_node(&mut self, bound: usize) -> Option<u32> {
+        let count = self.nodes.len();
+        if count >= bound { return None; }
+        self.nodes.try_push(RadixNode::empty()).ok()?;
+        Some(count as u32)
+    }
+
+    fn build(entries: &[Entry]) -> Option<Box<Self>> {
+        if entries.len() < RADIX_MIN_ENTRIES || entries.len() > RADIX_BUILD_LIMIT { return None; }
+        // At most one node per existing segment consumed plus one per
+        // method root. This conservative bound also limits the temporary
+        // jobs and the edge count. Optional allocation failure drops only
+        // the index; the already admitted immutable entries are untouched.
+        let mut bound = entries.len();
+        for entry in entries {
+            bound = bound.checked_add(entry.segments.len())?;
+            if bound > RADIX_BUILD_LIMIT { return None; }
+        }
+        let mut order = Vec::new();
+        order.try_reserve_exact(entries.len()).ok()?;
+        for i in 0..entries.len() { order.try_push(i as u32).ok()?; }
+        order.sort_unstable_by(|a, b| radix_order(entries, *a, *b));
+
+        let mut index = Self { methods: Vec::new(), nodes: Vec::new(), edges: Vec::new() };
+        let mut jobs = Vec::new();
+        let mut first = 0;
+        while first < order.len() {
+            let id = *order.get(first)?;
+            let method = &radix_entry(entries, id)?.method;
+            let mut end = first + 1;
+            while end < order.len() {
+                if radix_entry(entries, *order.get(end)?)?.method != *method { break; }
+                end += 1;
+            }
+            let root = index.new_node(bound)?;
+            index.methods.try_push(RadixMethod { entry: id, root }).ok()?;
+            jobs.try_push(RadixJob { first, end, depth: 0, node: root }).ok()?;
+            first = end;
+        }
+        // Build descendants iteratively. A child always receives a new,
+        // greater node ID. Jobs only split a nonempty prefix range and
+        // each descent consumes at least one existing compiled segment.
+        while let Some(job) = jobs.pop() {
+            if job.first >= job.end || job.end > order.len() { return None; }
+            let first_edge = index.edges.len();
+            let mut node = RadixNode::empty();
+            node.first = first_edge as u32;
+            let mut at = job.first;
+            while at < job.end {
+                let id = *order.get(at)?;
+                let entry = radix_entry(entries, id)?;
+                if entry.segments.len() == job.depth {
+                    if node.terminal != RADIX_NONE { return None; }
+                    node.terminal = id;
+                    at += 1;
+                    continue;
+                }
+                match entry.segments.get(job.depth)? {
+                    Segment::Wild(_) => {
+                        if node.wild != RADIX_NONE || job.depth.checked_add(1)? != entry.segments.len() { return None; }
+                        node.wild = id;
+                        at += 1;
+                    }
+                    Segment::Param(_) => {
+                        if node.param != RADIX_NONE { return None; }
+                        let mut end = at + 1;
+                        while end < job.end {
+                            let next = radix_entry(entries, *order.get(end)?)?;
+                            if !matches!(next.segments.get(job.depth), Some(Segment::Param(_))) { break; }
+                            end += 1;
+                        }
+                        let child = index.new_node(bound)?;
+                        node.param = child;
+                        jobs.try_push(RadixJob { first: at, end, depth: job.depth.checked_add(1)?, node: child }).ok()?;
+                        at = end;
+                    }
+                    Segment::Literal(key) => {
+                        let mut end = at + 1;
+                        while end < job.end {
+                            let next = radix_entry(entries, *order.get(end)?)?;
+                            match next.segments.get(job.depth) {
+                                Some(Segment::Literal(bytes)) if bytes == key => end += 1,
+                                _ => break,
+                            }
+                        }
+                        let last = radix_entry(entries, *order.get(end - 1)?)?;
+                        let span = radix_span(entry, last, job.depth)?;
+                        let child = index.new_node(bound)?;
+                        if index.edges.len() >= bound { return None; }
+                        index.edges.try_push(RadixEdge { entry: id, segment: job.depth as u16,
+                            span: span as u16, child }).ok()?;
+                        jobs.try_push(RadixJob { first: at, end, depth: job.depth.checked_add(span)?, node: child }).ok()?;
+                        at = end;
+                    }
+                }
+            }
+            node.count = index.edges.len().checked_sub(first_edge)? as u32;
+            *index.nodes.get_mut(job.node as usize)? = node;
+        }
+        // Shrinking is optional; the pinned allocator's refusal keeps the
+        // existing valid buffer. No new retained permutation or job array.
+        index.methods.shrink_to_fit();
+        index.nodes.shrink_to_fit();
+        index.edges.shrink_to_fit();
+        Box::try_new_in(index, std::alloc::Global).ok()
+    }
+
+    // Outer None: invalid/unsupported index operation, use old scan.
+    // Inner None: exact method absent, without scanning unrelated entries.
+    fn method(&self, entries: &[Entry], method: &[u8]) -> Option<Option<u32>> {
+        let mut low = 0;
+        let mut high = self.methods.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let root = self.methods.get(mid)?;
+            match radix_entry(entries, root.entry)?.method.as_slice().cmp(&method) {
+                CmpOrdering::Less => low = mid + 1,
+                CmpOrdering::Greater => high = mid,
+                CmpOrdering::Equal => return Some(Some(root.root)),
+            }
+        }
+        Some(None)
+    }
+
+    fn edge(&self, entries: &[Entry], node: RadixNode, bytes: &[u8]) -> Option<Option<RadixEdge>> {
+        let first = node.first as usize;
+        let end = first.checked_add(node.count as usize)?;
+        // Local adjacency is contiguous and sorted. Zero/one edge takes
+        // no search loop beyond its necessary exact comparison; wider
+        // adjacency uses binary search, never examines unrelated routes.
+        let edges = self.edges.get(first..end)?;
+        let mut low = 0;
+        let mut high = edges.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let edge = *edges.get(mid)?;
+            match radix_literal(entries, edge.entry, edge.segment as usize)?.cmp(&bytes) {
+                CmpOrdering::Less => low = mid + 1,
+                CmpOrdering::Greater => high = mid,
+                CmpOrdering::Equal => return Some(Some(edge)),
+            }
+        }
+        Some(None)
+    }
+
+    // Outer None: exact linear fallback. Some(None): complete no-match.
+    // Some(Some(id)): the original, existing entry ID. No captures are
+    // created during traversal; the old winner capture replay is intact.
+    fn find(&self, entries: &[Entry], method: &[u8], path: &[u8]) -> Option<Option<u32>> {
+        if !path.starts_with(b"/") || path.len() > key_limit() { return None; }
+        let Some(root) = self.method(entries, method)? else { return Some(None); };
+        let mut work = RadixWork::Node(root, 1);
+        let mut pending = [RadixWork::Leaf(RADIX_NONE); RADIX_PENDING_LIMIT];
+        let mut used = 0;
+        let mut visited = 0;
+        loop {
+            let descendant = match work {
+                RadixWork::Leaf(id) => return radix_leaf(entries, method, id),
+                RadixWork::Node(id, start) => {
+                    if visited == RADIX_VISIT_LIMIT { return None; }
+                    visited += 1;
+                    let node = *self.nodes.get(id as usize)?;
+                    if start > path.len() {
+                        // start == len is still an empty final segment.
+                        // Only start == len+1 is completely consumed.
+                        if start != path.len().checked_add(1)? { return None; }
+                        if node.terminal != RADIX_NONE { return radix_leaf(entries, method, node.terminal); }
+                        None
+                    } else {
+                        let end = radix_end(path, start)?;
+                        let after_segment = end.checked_add(1)?;
+                        let param = start != end && node.param != RADIX_NONE;
+                        let wild = start < path.len() && node.wild != RADIX_NONE;
+                        let literal = match self.edge(entries, node, path.get(start..end)?)? {
+                            Some(edge) => match radix_follow(entries, edge, path, after_segment)? {
+                                Some(next) => Some(RadixWork::Node(edge.child, next)),
+                                None => None,
+                            },
+                            None => None,
+                        };
+                        if let Some(next) = literal {
+                            // Push lowest precedence first: a complete
+                            // literal branch beats a parameter branch,
+                            // which beats the terminal wildcard. If the
+                            // literal later dead-ends, revisit both
+                            // viable alternatives in that exact order.
+                            if wild { radix_push(&mut pending, &mut used, RadixWork::Leaf(node.wild))?; }
+                            if param { radix_push(&mut pending, &mut used, RadixWork::Node(node.param, after_segment))?; }
+                            Some(next)
+                        } else if param {
+                            if wild { radix_push(&mut pending, &mut used, RadixWork::Leaf(node.wild))?; }
+                            Some(RadixWork::Node(node.param, after_segment))
+                        } else if wild {
+                            return radix_leaf(entries, method, node.wild);
+                        } else { None }
+                    }
+                }
+            };
+            if let Some(next) = descendant { work = next; }
+            else if used != 0 {
+                used -= 1;
+                work = pending[used];
+            } else { return Some(None); }
+        }
+    }
+}
+
+fn radix_end(path: &[u8], start: usize) -> Option<usize> {
+    let tail = path.get(start..)?;
+    start.checked_add(tail.iter().position(|byte| *byte == b'/').unwrap_or(tail.len()))
+}
+
+// First literal equality was established by edge selection. Consume the
+// remaining compressed literals; an empty final segment remains valid.
+fn radix_follow(entries: &[Entry], edge: RadixEdge, path: &[u8], mut start: usize) -> Option<Option<usize>> {
+    let depth = edge.segment as usize;
+    let span = edge.span as usize;
+    if span == 0 || depth.checked_add(span)? > radix_entry(entries, edge.entry)?.segments.len() {
+        return None;
+    }
+    for offset in 1..span {
+        if start > path.len() { return Some(None); }
+        let end = radix_end(path, start)?;
+        if path.get(start..end)? != radix_literal(entries, edge.entry, depth.checked_add(offset)?)? {
+            return Some(None);
+        }
+        start = end.checked_add(1)?;
+    }
+    Some(Some(start))
+}
+
+fn radix_leaf(entries: &[Entry], method: &[u8], id: u32) -> Option<Option<u32>> {
+    if radix_entry(entries, id)?.method.as_slice() != method { return None; }
+    Some(Some(id))
+}
+
+fn radix_push(pending: &mut [RadixWork; RADIX_PENDING_LIMIT], used: &mut usize, next: RadixWork) -> Option<()> {
+    if *used >= RADIX_PENDING_LIMIT { return None; }
+    pending[*used] = next;
+    *used += 1;
+    Some(())
+}
+
+
 /// Setup-time builder for opt-in pattern routing.
 pub struct RouterBuilder {
     entries: Vec<(Entry, Origin)>,
@@ -529,7 +895,8 @@ impl RouterBuilder {
         let has_readers = entries.iter().any(|entry| matches!(entry.handler, Handler::Reading(_, _)));
         let next_request_id = if self.request_id { Some(AtomicUsize::new(1)) } else { None };
         let websocket = entries.iter().any(|entry| entry.websocket);
-        Ok(Router { entries, route_policies, has_readers, websocket, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
+        let winner_index = WinnerIndex::build(&entries);
+        Ok(Router { entries, winner_index, route_policies, has_readers, websocket, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
             referrer_policy: self.referrer_policy, cors: self.cors, proxies: self.proxies, next_request_id,
             request_log: match (self.request_log, log_patterns) {
                 (Some(sink), Some(patterns)) => Some((sink, patterns)), _ => None,
@@ -537,9 +904,10 @@ impl RouterBuilder {
     }
 }
 
-/// Immutable, reusable flat route table.
+/// Immutable, reusable compiled route table.
 pub struct Router {
     entries: Vec<Entry>,
+    winner_index: Option<Box<WinnerIndex>>,
     // The module error policy of each entry, by index. Only the callback-error path reads it.
     route_policies: Vec<Option<ErrorPolicy>>,
     websocket: bool,
@@ -613,6 +981,14 @@ impl Router {
     }
 
     fn winner(&self, request: &Request) -> Option<&Entry> {
+        if let Some(index) = &self.winner_index {
+            if let Some(selected) = index.find(&self.entries, request.method(), request.path()) {
+                match selected {
+                    None => return None,
+                    Some(id) => if let Some(entry) = radix_entry(&self.entries, id) { return Some(entry); },
+                }
+            }
+        }
         let mut winner: Option<&Entry> = None;
         for entry in &self.entries {
             if entry.method.as_slice() == request.method() && entry.matches(request.path(), None) {
@@ -771,4 +1147,310 @@ fn aggregate_allow_boundary_counts_only_distinct_tokens() {
         builder.add_pattern(&b, b"/", unused, &[]).unwrap();
         assert_eq!(builder.build().is_ok(), extra == 0);
     }
+}
+
+#[cfg(test)]
+fn radix_test_literal(_: &Request) -> Result<Response, RequestError> {
+    Response::new(Status::Ok, b"literal".to_vec()).ok_or("test response")
+}
+
+#[cfg(test)]
+fn radix_test_param(_: &Request) -> Result<Response, RequestError> {
+    Response::new(Status::Ok, b"parameter".to_vec()).ok_or("test response")
+}
+
+#[cfg(test)]
+fn radix_test_wild(_: &Request) -> Result<Response, RequestError> {
+    Response::new(Status::Ok, b"wildcard".to_vec()).ok_or("test response")
+}
+
+#[cfg(test)]
+fn radix_test_error(_: &Request) -> Result<Response, RequestError> { Err("test private label") }
+
+#[cfg(test)]
+fn radix_test_policy(_: &Request, _: ErrorClass, response: &mut Response) -> Option<()> {
+    response.set_body(b"mounted error policy".to_vec()).ok()
+}
+
+// Independent comparison against the original complete-match scan. This
+// oracle never consults any method root, compressed edge or pending state.
+#[cfg(test)]
+fn radix_test_oracle(entries: &[Entry], method: &[u8], path: &[u8]) -> Option<u32> {
+    let mut best: Option<usize> = None;
+    for (id, entry) in entries.iter().enumerate() {
+        if entry.method.as_slice() == method && entry.matches(path, None) {
+            if best.map_or(true, |previous| outranks(&entry.segments, &entries[previous].segments)) {
+                best = Some(id);
+            }
+        }
+    }
+    best.map(|id| id as u32)
+}
+
+#[cfg(test)]
+fn radix_test_request(method: &[u8], target: &[u8]) -> Request {
+    // The test-only fixture uses the existing internal Request constructor,
+    // preserving the raw target and the independently computed query boundary.
+    Request::from_http2_parts(method.to_vec(), target.to_vec(), Vec::new(), Vec::new(), None)
+}
+
+#[cfg(test)]
+fn radix_test_lookup(router: &Router, method: &[u8], target: &[u8]) {
+    let request = radix_test_request(method, target);
+    let expected = radix_test_oracle(&router.entries, request.method(), request.path());
+    if let Some(index) = &router.winner_index {
+        let indexed = index.find(&router.entries, request.method(), request.path()).unwrap();
+        assert_eq!(indexed, expected);
+    }
+    match (expected, router.winner(&request)) {
+        (None, None) => (),
+        (Some(id), Some(actual)) => {
+            let original = &router.entries[id as usize];
+            // Same-method equal shape is unique after builder validation.
+            // Compare the actual selected entry and original capture bytes.
+            assert_eq!(actual.method, original.method);
+            assert!(same_shape(&actual.segments, &original.segments));
+            assert_eq!(actual.websocket, original.websocket);
+            let mut found = Vec::new();
+            let mut baseline = Vec::new();
+            assert!(actual.matches(request.path(), Some(&mut found)));
+            assert!(original.matches(request.path(), Some(&mut baseline)));
+            assert_eq!(found, baseline);
+        }
+        _ => panic!("indexed winner differs from complete-match scan"),
+    }
+}
+
+#[cfg(test)]
+fn radix_test_table(count: usize) -> RouterBuilder {
+    let mut builder = RouterBuilder::new(&[]);
+    for i in 0..count {
+        let mut path = b"/table/".to_vec();
+        path.extend_from_slice((i / 3).to_string().as_bytes());
+        match i % 3 {
+            0 => {
+                path.extend_from_slice(b"/fixed");
+                builder.add_pattern(b"GET", &path, radix_test_literal, &[]).unwrap();
+            }
+            1 => {
+                path.extend_from_slice(b"/:item/end");
+                builder.add_pattern(b"GET", &path, radix_test_param, &[]).unwrap();
+            }
+            _ => {
+                path.extend_from_slice(b"/*tail");
+                builder.add_pattern(b"GET", &path, radix_test_wild, &[]).unwrap();
+            }
+        }
+    }
+    builder
+}
+
+#[test]
+fn radix_generated_winners_equal_original_scan() {
+    // Every generated table uses the same fixed mixed-shape composition;
+    // check first through last groups, partial literal dead ends, misses,
+    // raw empty segments and an absent method. This is native correctness
+    // evidence only, not the performance benchmark.
+    for count in [2, 49, 50, 200, 1000] {
+        let router = radix_test_table(count).build().unwrap();
+        assert_eq!(router.winner_index.is_some(), count >= RADIX_MIN_ENTRIES);
+        for id in 0..(count + 2) / 3 + 1 {
+            let mut prefix = b"/table/".to_vec();
+            prefix.extend_from_slice(id.to_string().as_bytes());
+            for tail in [b"/fixed".as_slice(), b"/value/end", b"/fixed/end", b"/value/other", b"/", b"//x"] {
+                let mut target = prefix.as_slice().to_vec();
+                target.extend_from_slice(tail);
+                radix_test_lookup(&router, b"GET", &target);
+                radix_test_lookup(&router, b"HEAD", &target);
+            }
+        }
+    }
+}
+
+#[test]
+fn radix_complete_match_fallback_and_raw_capture_identity() {
+    let mut builder = radix_test_table(50);
+    builder.add_pattern(b"GET", b"/prefix/literal/deep", radix_test_literal, &[]).unwrap();
+    builder.add_pattern(b"GET", b"/prefix/:id/deeper", radix_test_param, &[]).unwrap();
+    builder.add_pattern(b"GET", b"/prefix/*tail", radix_test_wild, &[]).unwrap();
+    builder.add_pattern(b"GET", b"/empty//", radix_test_literal, &[]).unwrap();
+    builder.add_pattern(b"GET", b"/", radix_test_literal, &[]).unwrap();
+    builder.add_pattern(b"GET", b"/%2F", radix_test_literal, &[]).unwrap();
+    builder.add_pattern(b"GET", b"/%2f", radix_test_param, &[]).unwrap();
+    let group = RouteGroup::new(b"/literal:part/*star", &[]).unwrap();
+    builder.add_group_pattern(&group, b"GET", b"/:id//", radix_test_param, &[]).unwrap();
+    builder.set_request_log_sink(|_| {});
+    let router = builder.build().unwrap();
+    for target in [b"/prefix/literal/deep".as_slice(), b"/prefix/literal/deeper?discard=1",
+        b"/prefix/literal/other", b"/prefix/", b"/prefix//", b"/empty//", b"/empty/",
+        b"/", b"//", b"/%2F", b"/%2f?query", b"/literal:part/*star/value//", b"/literal:part/*star//"] {
+        radix_test_lookup(&router, b"GET", target);
+    }
+
+    let mut request = radix_test_request(b"GET", b"/prefix/literal/deeper?discard=1");
+    let (_, patterns) = router.request_log.as_ref().unwrap();
+    match router.request_log_route(&request, patterns) {
+        RequestLogRoute::Matched { method, pattern } => {
+            assert_eq!(method, b"GET");
+            assert_eq!(pattern, b"/prefix/:id/deeper");
+        }
+        _ => panic!("wrong logged winning pattern"),
+    }
+    let Outcome::Normal(response) = router.dispatch(&mut request, &mut BodyReader::memory(&[]), 4096).unwrap() else {
+        panic!("expected normal winning response");
+    };
+    let (_, _, bytes, _) = response.into_http2_parts().unwrap();
+    assert_eq!(bytes.as_slice(), b"parameter");
+    assert_eq!(request.captures, vec![(b"id".to_vec(), 8, 15)]);
+
+    let mut request = radix_test_request(b"GET", b"/prefix//?query");
+    let Outcome::Normal(response) = router.dispatch(&mut request, &mut BodyReader::memory(&[]), 4096).unwrap() else {
+        panic!("expected wildcard response");
+    };
+    let (_, _, bytes, _) = response.into_http2_parts().unwrap();
+    assert_eq!(bytes.as_slice(), b"wildcard");
+    assert_eq!(request.captures, vec![(b"tail".to_vec(), 8, 9)]);
+}
+
+#[test]
+fn radix_method_allow_upgrade_reader_and_mounted_policy() {
+    let mut builder = radix_test_table(50);
+    builder.add_pattern(b"GET", b"/method/fixed", radix_test_literal, &[]).unwrap();
+    builder.add_pattern(b"GET", b"/method/:id", radix_test_param, &[]).unwrap();
+    builder.add_pattern(b"POST", b"/method/*tail", radix_test_wild, &[]).unwrap();
+    builder.add_pattern(b"get", b"/method/fixed", radix_test_literal, &[]).unwrap();
+    builder.add_websocket_with_context(b"/ws/exact", |_, _| Response::text("upgrade handler"), &[]).unwrap();
+    builder.add_pattern(b"GET", b"/ws/:id", radix_test_param, &[]).unwrap();
+    let limits = BodyLimits { bytes: 42, time: std::time::Duration::from_secs(3) };
+    builder.add_pattern_with_reader(b"GET", b"/reader/:id", limits, |_, _, _| Response::text("reader")).unwrap();
+    builder.add_pattern(b"GET", b"/reader/static", radix_test_literal, &[]).unwrap();
+    let mut module = RouterBuilder::new(&[]);
+    module.set_error_handlers(ErrorHandlers { on_error: Some(radix_test_policy), ..ErrorHandlers::default() });
+    module.add_pattern(b"GET", b"/fixed", radix_test_error, &[]).unwrap();
+    builder.mount(b"/module", &[], module).unwrap();
+    builder.add_pattern(b"GET", b"/module/:id", radix_test_param, &[]).unwrap();
+    let router = builder.build().unwrap();
+
+    let mut head = radix_test_request(b"HEAD", b"/method/fixed");
+    radix_test_lookup(&router, b"HEAD", b"/method/fixed");
+    radix_test_lookup(&router, b"get", b"/method/fixed");
+    let Outcome::Normal(response) = router.dispatch(&mut head, &mut BodyReader::memory(&[]), 4096).unwrap() else {
+        panic!("expected method miss");
+    };
+    assert_eq!(response.request_log_status(), Some(405));
+    let (_, headers, _, _) = response.into_http2_parts().unwrap();
+    let mut allow = None;
+    for (key, value) in &headers {
+        if key.eq_ignore_ascii_case(b"Allow") { assert!(allow.is_none()); allow = Some(value.as_slice()); }
+    }
+    assert_eq!(allow, Some(b"GET, POST, get".as_slice()));
+
+    let mut miss = radix_test_request(b"GET", b"/missing");
+    let Outcome::Normal(response) = router.dispatch(&mut miss, &mut BodyReader::memory(&[]), 4096).unwrap() else {
+        panic!("expected path miss");
+    };
+    assert_eq!(response.request_log_status(), Some(404));
+
+    let mut ws = radix_test_request(b"GET", b"/ws/exact");
+    assert!(matches!(router.dispatch(&mut ws, &mut BodyReader::memory(&[]), 4096), Err(ApplicationError::BadRequest)));
+    assert!(router.winner(&ws).unwrap().websocket);
+    assert!(router.body_limits(&radix_test_request(b"GET", b"/reader/static")).is_none());
+    let selected_limits = router.body_limits(&radix_test_request(b"GET", b"/reader/value")).unwrap();
+    assert_eq!(selected_limits.bytes, 42);
+    assert_eq!(selected_limits.time, std::time::Duration::from_secs(3));
+
+    let mut mounted = radix_test_request(b"GET", b"/module/fixed");
+    let Outcome::Terminal(response) = router.dispatch(&mut mounted, &mut BodyReader::memory(&[]), 4096).unwrap() else {
+        panic!("expected mounted error policy");
+    };
+    assert_eq!(response.request_log_status(), Some(500));
+    let (_, _, bytes, _) = response.into_http2_parts().unwrap();
+    assert_eq!(bytes.as_slice(), b"mounted error policy");
+}
+
+#[test]
+fn radix_pending_bound_falls_back_to_complete_scan() {
+    let mut builder = radix_test_table(50);
+    let mut prefix = b"/branches".to_vec();
+    // Two viable alternatives at each node, while a more-specific literal
+    // continues. This exceeds the actual fixed pending capacity without
+    // exceeding any individual route's capture limit.
+    for _ in 0..RADIX_PENDING_LIMIT {
+        prefix.extend_from_slice(b"/a");
+        let mut param = prefix.as_slice().to_vec();
+        param.extend_from_slice(b"/:id/dead");
+        builder.add_pattern(b"GET", &param, radix_test_param, &[]).unwrap();
+        let mut wild = prefix.as_slice().to_vec();
+        wild.extend_from_slice(b"/*tail");
+        builder.add_pattern(b"GET", &wild, radix_test_wild, &[]).unwrap();
+    }
+    prefix.extend_from_slice(b"/a/end");
+    builder.add_pattern(b"GET", &prefix, radix_test_literal, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let request = radix_test_request(b"GET", &prefix);
+    let index = router.winner_index.as_ref().unwrap();
+    assert!(index.find(&router.entries, request.method(), request.path()).is_none());
+    let expected = radix_test_oracle(&router.entries, request.method(), request.path()).unwrap();
+    let winner = router.winner(&request).unwrap();
+    assert!(same_shape(&winner.segments, &router.entries[expected as usize].segments));
+}
+
+#[test]
+fn radix_preflight_keeps_path_any_and_observer_route() {
+    let mut builder = radix_test_table(50);
+    builder.add_pattern(b"GET", b"/preflight/:id", radix_test_param, &[]).unwrap();
+    builder.enable_cors(Cors::new().allow_any_origin().unwrap().allow_method(b"GET").unwrap());
+    builder.set_request_log_sink(|_| {});
+    let router = builder.build().unwrap();
+    let (_, patterns) = router.request_log.as_ref().unwrap();
+    for target in [b"/preflight/value".as_slice(), b"/missing"] {
+        let headers = vec![(b"Origin".to_vec(), b"https://example.test".to_vec()),
+            (b"Access-Control-Request-Method".to_vec(), b"GET".to_vec())];
+        let mut request = Request::from_http2_parts(b"OPTIONS".to_vec(), target.to_vec(), headers, Vec::new(), None);
+        if target == b"/missing" {
+            assert!(matches!(router.request_log_route(&request, patterns), RequestLogRoute::NotFound));
+        } else {
+            assert!(matches!(router.request_log_route(&request, patterns), RequestLogRoute::CorsPreflight));
+        }
+        let Outcome::Normal(response) = router.dispatch(&mut request, &mut BodyReader::memory(&[]), 4096).unwrap() else {
+            panic!("expected normal preflight or miss response");
+        };
+        assert_eq!(response.request_log_status(), Some(if target == b"/missing" { 404 } else { 204 }));
+    }
+}
+
+#[test]
+fn radix_visit_and_construction_bounds_keep_original_scan() {
+    let mut builder = radix_test_table(50);
+    let mut prefix = b"/visit".to_vec();
+    // Distinct literal branches stop compression at each successive node,
+    // exceeding the actual visit cap without filling the pending stack.
+    for _ in 0..RADIX_VISIT_LIMIT {
+        prefix.extend_from_slice(b"/a");
+        let mut side = prefix.as_slice().to_vec();
+        side.extend_from_slice(b"/b");
+        builder.add_pattern(b"GET", &side, radix_test_param, &[]).unwrap();
+    }
+    prefix.extend_from_slice(b"/a/end");
+    builder.add_pattern(b"GET", &prefix, radix_test_literal, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let request = radix_test_request(b"GET", &prefix);
+    assert!(router.winner_index.as_ref().unwrap().find(&router.entries, request.method(), request.path()).is_none());
+    let expected = radix_test_oracle(&router.entries, request.method(), request.path()).unwrap();
+    assert!(same_shape(&router.winner(&request).unwrap().segments, &router.entries[expected as usize].segments));
+
+    // The setup bound must not reject previously legal routes. Empty
+    // literal segments are valid and can make the conservative optional
+    // index-work bound exceed the cap, even with short legal request keys.
+    let mut large = RouterBuilder::new(&[]);
+    let mut last = Vec::new();
+    for n in 0..RADIX_MIN_ENTRIES {
+        let mut path = vec![b'/'; 1400];
+        path.extend_from_slice(n.to_string().as_bytes());
+        large.add_pattern(b"GET", &path, radix_test_literal, &[]).unwrap();
+        last = path;
+    }
+    let router = large.build().unwrap();
+    assert!(router.winner_index.is_none());
+    radix_test_lookup(&router, b"GET", &last);
 }
