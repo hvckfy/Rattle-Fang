@@ -283,6 +283,21 @@ impl<'a> Cursor<'a> {
 
     pub(crate) fn string(&mut self, mut out: Option<&mut Vec<u8>>, mut name: Option<&[u8]>) -> Result<bool, JsonError> {
         if !self.take(b'"') { return Err(JsonError::Invalid); }
+        if out.is_none() && name.is_none() {
+            // The whole document is already valid UTF-8. Validation alone
+            // need not decode ordinary scalars or encode valid escapes again.
+            loop {
+                let rest = &self.bytes[self.pos..];
+                let ordinary = rest.iter().position(|byte| matches!(*byte, b'"' | b'\\' | 0..=31))
+                    .unwrap_or(rest.len());
+                self.pos += ordinary;
+                match self.peek() {
+                    b'"' => { self.pos += 1; return Ok(false); }
+                    b'\\' => { self.pos += 1; self.escape()?; }
+                    _ => return Err(JsonError::Invalid),
+                }
+            }
+        }
         while !self.take(b'"') {
             let mut buf = [0; 4];
             let scalar = self.string_scalar(&mut buf)?;
@@ -656,5 +671,54 @@ fn quote_credit_matches_all_escape_widths_and_closer() {
             let short = JsonLimits::new(expected.len() - 1).unwrap();
             assert!(matches!(quote_json_string_with_limits(raw, short), Err(JsonError::TooLarge)));
         }
+    }
+}
+
+#[test]
+fn validation_only_string_agrees_with_scalar_cursor() {
+    // All fragments are UTF-8, like the input admitted by both document
+    // constructors. Invalid JSON, including raw control bytes, is deliberate.
+    let pieces: &[&[u8]] = &[b"", b"a", b" ", b"\"", b"\\", b"\x00", b"\x1f", b"\n",
+        b"\x7f", b"\xc3\xa9", b"\xe2\x82\xac", b"\xf0\x9f\x98\x83",
+        b"\\\"", b"\\\\", b"\\/", b"\\b", b"\\f", b"\\n", b"\\r", b"\\t",
+        b"\\u0000", b"\\u00e9", b"\\ud83d\\ude03", b"\\ud800", b"\\udfff",
+        b"\\uD800\\uDC00", b"\\uD800\\u0100", b"\\u12", b"\\u00fg", b"\\q"];
+    for &left in pieces {
+        for &right in pieces {
+            for (opening, closing) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut bytes = b"prefix:".to_vec();
+                let start = bytes.len();
+                if opening { bytes.push(b'"'); }
+                bytes.extend_from_slice(left);
+                bytes.extend_from_slice(right);
+                if closing { bytes.extend_from_slice(b"\",tail"); }
+                assert!(std::str::from_utf8(&bytes).is_ok());
+                let mut validation = Cursor { bytes: &bytes, pos: start };
+                let mut scalar = Cursor { bytes: &bytes, pos: start };
+                let mut decoded = Vec::new();
+                // Some(out) deliberately forces the original, unchanged scalar path.
+                let scanned = validation.string(None, None);
+                let original = scalar.string(Some(&mut decoded), None);
+                assert!(matches!((scanned, original),
+                    (Ok(false), Ok(false)) | (Err(JsonError::Invalid), Err(JsonError::Invalid))));
+                assert_eq!(validation.pos, scalar.pos);
+            }
+        }
+    }
+}
+
+#[test]
+fn validation_only_keeps_document_utf8_size_and_index_bounds() {
+    let raw = b"\"abcdefgh\"";
+    let exact = JsonLimits::new(raw.len()).unwrap();
+    let short = JsonLimits::new(raw.len() - 1).unwrap();
+    assert_eq!(JsonText::parse_with_limits(raw, exact).unwrap().as_bytes(), raw);
+    assert!(matches!(JsonText::parse_with_limits(raw, short), Err(JsonError::TooLarge)));
+    assert!(crate::JsonTree::parse_with_limits(raw, exact).is_ok());
+    assert!(matches!(crate::JsonTree::parse_with_limits(raw, short), Err(JsonError::TooLarge)));
+    for raw in [b"\"\x80\"".as_slice(), b"\"\xc0\x80\"".as_slice(), b"\"\xed\xa0\x80\"".as_slice(),
+        b"\"\xf4\x90\x80\x80\"".as_slice()] {
+        assert!(matches!(JsonText::parse(raw), Err(JsonError::Invalid)));
+        assert!(matches!(crate::JsonTree::parse(raw), Err(JsonError::Invalid)));
     }
 }
