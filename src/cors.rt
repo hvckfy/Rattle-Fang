@@ -7,11 +7,11 @@ mod lists;
 mod origins;
 
 use self::field_list::FieldList;
-use self::origins::Origins;
+use self::origins::{Origins, ORIGIN_LIMIT};
 #[cfg(test)]
 use self::field_list::LIST_LIMIT;
 #[cfg(test)]
-use self::origins::{ORIGIN_COUNT_LIMIT, ORIGIN_LIMIT};
+use self::origins::ORIGIN_COUNT_LIMIT;
 
 const MAX_AGE_LIMIT: u32 = 86400;
 const WILDCARD: &[u8] = b"*";
@@ -59,7 +59,10 @@ impl Cors {
     /// Fails after `allow_any_origin` or for a duplicate.
     pub fn allow_origin(mut self, origin: &[u8]) -> Result<Self, RequestError> {
         if self.origins.any_origin { return Err(ORIGIN_CONFLICT); }
-        if !serialized_origin(origin) || !self.origins.allow(origin) { return Err(INVALID_ORIGIN); }
+        // `allow` checks the length too, but a long input shouldn't be parsed first.
+        if origin.len() > ORIGIN_LIMIT || !serialized_origin(origin) || !self.origins.allow(origin) {
+            return Err(INVALID_ORIGIN);
+        }
         Ok(self)
     }
 
