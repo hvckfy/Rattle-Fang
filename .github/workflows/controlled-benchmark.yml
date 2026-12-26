@@ -1,30 +1,22 @@
-# RESEARCH BRANCH ONLY: one exact owner push, baseline-only generator diagnostic.
-# Neither this workflow nor the research driver is a merge candidate.
-name: 'Fang #189 generator wake-cluster diagnostic (research only)'
+# RESEARCH BRANCH ONLY: decoder admission, no workload or comparison.
+name: 'Fang #189 decoder-only preflight (research only)'
 on:
   push:
     branches:
-      - bench/189-generator-late-cluster-diagnostic-v1
+      - bench/189-generator-trace-decoder-preflight-v2
 permissions:
   contents: read
 concurrency:
-  group: fang-radix-generator-diagnostic-v1
+  group: fang-radix-generator-trace-decoder-preflight-v2
   cancel-in-progress: false
-env:
-  GOTOOLCHAIN: local
-  GOOS: linux
-  GOARCH: amd64
-  GOAMD64: v1
-  CGO_ENABLED: '0'
-  BASE: 1d9f740dca1430ea5ce5086a0c7fe2598274ce6e
-  BASE_TREE: a5d1b89ca3440a4740a3581afc2e43d5f0dfd74d
-  PRIOR_RESEARCH: 2686f00d45d976c6af1837465bb5f6d710bf8910
 defaults:
   run:
     shell: bash
+env:
+  GOTOOLCHAIN: local
 jobs:
-  sample:
-    name: Exact original Fang image, separate U/I client diagnostic
+  decoder:
+    name: Exact pinned Go decoder smoke (no HTTP or benchmark)
     if: >-
       github.repository == 'hvckfy/Rattle-Fang' &&
       github.repository_id == '1503609059' &&
@@ -37,16 +29,16 @@ jobs:
       github.event.repository.owner.id == 174900658 &&
       github.event.repository.private == false &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/189-generator-late-cluster-diagnostic-v1' &&
+      github.ref == 'refs/heads/bench/189-generator-trace-decoder-preflight-v2' &&
       github.event.ref == github.ref &&
-      github.event.before == '2686f00d45d976c6af1837465bb5f6d710bf8910' &&
+      github.event.before == '479c407be10ac3d9c33e7a9b50d31e5155e3f49a' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
       github.event.forced == false &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - name: Require exact trusted owner event before checkout
         run: |
@@ -56,36 +48,37 @@ jobs:
           test "$GITHUB_ACTOR" = hvckfy
           test "$GITHUB_ACTOR_ID" = 174900658
           test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/189-generator-late-cluster-diagnostic-v1
+          test "$GITHUB_REF" = refs/heads/bench/189-generator-trace-decoder-preflight-v2
           test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$RUNNER_OS" = Linux
           test "$RUNNER_ARCH" = X64
-          # Actual early same-host monotonic start for the full-job budget.
-          printf 'FANG_RESEARCH_JOB_START_NS=%s\n' "$(python3 -I -B -c 'import time; print(time.monotonic_ns())')" >> "$GITHUB_ENV"
           python3 -I -B - <<'PY'
-          import json, os, re
+          import json,os,re
           def require(ok):
               if not ok:
-                  raise SystemExit("research owner/event provenance refused")
-          def unique_object(pairs):
+                  raise SystemExit("fixed preflight owner provenance refused")
+          def unique(pairs):
               result={}
               for key,value in pairs:
                   require(key not in result)
                   result[key]=value
               return result
-          with open(os.environ["GITHUB_EVENT_PATH"],encoding="utf-8") as file:
-              event=json.load(file,object_pairs_hook=unique_object)
+          with open(os.environ["GITHUB_EVENT_PATH"],"rb") as file:
+              raw=file.read(1000001)
+          require(0<len(raw)<=1000000)
+          event=json.loads(raw,object_pairs_hook=unique)
           repo=event["repository"]
           require(type(repo["id"]) is int and repo["id"]==1503609059
                   and repo["full_name"]=="hvckfy/Rattle-Fang"
                   and type(repo["owner"]["id"]) is int and repo["owner"]["id"]==174900658
                   and repo["private"] is False
                   and type(event["sender"]["id"]) is int and event["sender"]["id"]==174900658
-                  and event["sender"]["login"]=="hvckfy")
-          require(re.fullmatch(r"[a-f0-9]{40}",os.environ["GITHUB_SHA"]) is not None
-                  and event["ref"]==os.environ["GITHUB_REF"] and event["before"]==os.environ["PRIOR_RESEARCH"]
+                  and event["sender"]["login"]=="hvckfy"
+                  and re.fullmatch(r"[a-f0-9]{40}",os.environ["GITHUB_SHA"]) is not None
+                  and event["ref"]==os.environ["GITHUB_REF"]
+                  and event["before"]=="479c407be10ac3d9c33e7a9b50d31e5155e3f49a"
                   and event["after"]==os.environ["GITHUB_SHA"]
                   and event["created"] is False and event["deleted"] is False and event["forced"] is False)
           PY
@@ -94,119 +87,74 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify exact historical parent and diagnostic source seals
+      - name: Verify the exact owner source roster and finite refusal controls
         run: |
           set -euo pipefail
           sha256sum --strict -c <<'HASH'
-          dc715db2b2ff1ea15de3b6fcaf52d2deedc559ebe31a1a3bfd4b510514e5267b  benchmarks/radix-http-research/verify_diagnostic_owner.py
+          faf8c7cc9dbdd97e0338f1856020515b4e5916058f70262f4bc1a0f5fcacefa8  benchmarks/radix-http-research/verify_decoder_preflight_owner.py
           HASH
-          python3 -I -B benchmarks/radix-http-research/verify_diagnostic_owner.py
-      - name: Create isolated evidence roots and finite source/design controls
-        run: |
-          set -euo pipefail
-          mkdir "$RUNNER_TEMP/comparison-output" "$RUNNER_TEMP/comparison-bin" "$RUNNER_TEMP/comparison-raw"
-          python3 -I -B -m unittest discover -s benchmarks/radix-http-research -p 'test_*.py'
-          python3 -I -B -m unittest discover -s benchmarks -p 'test_run.py'
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      - name: Restore exact trusted standard library proofs (never save from research)
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/rattle-proofs
-          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+          python3 -I -B benchmarks/radix-http-research/verify_decoder_preflight_owner.py
+          python3 -I -B benchmarks/radix-http-research/test_decoder_preflight.py
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
         with:
-          go-version-file: benchmarks/gin/go.mod
+          go-version: '1.26.12'
+          check-latest: false
           cache: false
-      - name: Build/test unchanged U and separate reversible I client (no generator substitution)
+      - name: Prepare isolated exact standard-library decoder smoke
         run: |
           set -euo pipefail
-          test "$(go env GOVERSION)" = go1.26.12
-          unset GOFLAGS
-          output="$RUNNER_TEMP/comparison-output"
-          binaries="$RUNNER_TEMP/comparison-bin"
-          private="$RUNNER_TEMP/radix-diagnostic-build-logs"
-          mkdir -m 700 "$private"
-          for role in U I; do
-            log="$private/$role.log"
-            set +e
-            (
-              cd benchmarks/radix-http-research
-              if [[ "$role" == U ]]; then
-                go test -count=1 client.go client_test.go
-              else
-                go test -count=1 diagnostic_client.go diagnostic_support.go client_test.go
-              fi
-            ) > "$log" 2>&1
-            status=$?
-            set -e
-            python3 -I -B - "$log" "$status" "$output" "$role" <<'PY'
-          import hashlib,json,re,sys
-          from pathlib import Path
-          log,status,output,role=sys.argv[1:]; p=Path(log); out=Path(output)
-          if p.is_symlink() or not p.is_file() or p.stat().st_size>1024*1024: raise SystemExit("bounded Go test evidence refused")
-          raw=p.read_bytes()
-          value={"role":role,"exit":int(status),"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),
-                 "exact_success":int(status)==0 and re.fullmatch(rb"ok[ \t]+command-line-arguments[ \t]+[0-9]+(?:\.[0-9]+)?s\n",raw) is not None}
-          with (out/("diagnostic-build-test-"+role+".json")).open("x",encoding="utf-8") as f:
-              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
-          if not value["exact_success"]: raise SystemExit("exact Go test output refused")
-          (out/("client-tests.log" if role=="U" else "diagnostic-I-tests.log")).write_bytes(raw)
-          PY
-            (
-              cd benchmarks/radix-http-research
-              if [[ "$role" == U ]]; then
-                go build -trimpath -o "$binaries/client" client.go
-              else
-                go build -trimpath -o "$binaries/client-i" diagnostic_client.go diagnostic_support.go
-              fi
-            ) > "$private/$role.build" 2>&1
-            test ! -s "$private/$role.build"
-          done
-          python3 -I -B benchmarks/radix-http-research/client_receipt.py --binary "$binaries/client" \
-            --test-log "$output/client-tests.log" --output "$output/precision-client.json"
-          python3 -I -B benchmarks/radix-http-research/diagnostic_study.py --bind-I --bin-dir "$binaries" \
-            --output "$output" --private-root "$RUNNER_TEMP/radix-diag-private"
-          rm -- "$private/U.log" "$private/I.log" "$private/U.build" "$private/I.build"
-          rmdir -- "$private"
-      - name: Fresh exact baseline O3 no-fallback Fang source/graph/verdict/publication
-        run: bash benchmarks/radix-http-research/build-diagnostic-base.sh
-      - name: Isolated fixed eight-row baseline-only U/I scheduler diagnostic
+          umask 077
+          mkdir "$RUNNER_TEMP/trace-preflight-out" "$RUNNER_TEMP/trace-preflight-bin"
+          python3 -I -B benchmarks/radix-http-research/decoder_preflight.py prepare \
+            --output "$RUNNER_TEMP/trace-preflight-out" --bins "$RUNNER_TEMP/trace-preflight-bin" \
+            --private "$RUNNER_TEMP/build-private"
+      - name: Execute only the tiny decoder smoke in the original network fence
         run: |
           set -euo pipefail
-          test -n "${ImageVersion:-}"
-          output="$RUNNER_TEMP/comparison-output"
-          init_ns="$(sudo -n readlink /proc/1/ns/cgroup)"
+          umask 077
+          output="$RUNNER_TEMP/trace-preflight-out"
+          init_cgroup="$(sudo -n readlink /proc/1/ns/cgroup)"
           init_net="$(sudo -n readlink /proc/1/ns/net)"
-          [[ "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]
+          [[ "$init_cgroup" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]
           [[ "$init_net" =~ ^net:\[[1-9][0-9]*\]$ ]]
           uid="$(id -u)"; gid="$(id -g)"
           [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ ]]
           ns=fang-radix-http-v1
           nsfile="/run/netns/$ns"
-          expected_net=""
-          # Add must succeed: never enter or remove a pre-existing namespace.
+          expected=""
+          supervisor=""
           sudo -n ip netns add "$ns"
           cleanup() {
-            local status=$? removed=false
+            local status=$? identity=false empty=false removed=false first="" roster="" second=""
             trap - EXIT
-            if sudo -n ip netns del "$ns" && [[ ! -e "$nsfile" && ! -L "$nsfile" ]]; then
-              removed=true
+            if [[ -n "$expected" ]] &&
+               first="$(sudo -n /usr/bin/nsenter --net="$nsfile" /usr/bin/readlink /proc/self/ns/net 2>/dev/null)" &&
+               [[ "$first" == "$expected" ]] &&
+               roster="$(sudo -n ip netns pids "$ns" 2>/dev/null)" &&
+               second="$(sudo -n /usr/bin/nsenter --net="$nsfile" /usr/bin/readlink /proc/self/ns/net 2>/dev/null)" &&
+               [[ "$second" == "$expected" ]]; then
+              identity=true
+              if [[ -z "$roster" ]]; then
+                empty=true
+                if sudo -n ip netns del "$ns" >/dev/null 2>&1 && [[ ! -e "$nsfile" && ! -L "$nsfile" ]]; then
+                  removed=true
+                fi
+              fi
             fi
-            if ! python3 -I -B - "$output" "$status" "$removed" "$expected_net" <<'PY'
+            # A nonempty or unknown roster is never killed or removed.
+            if [[ -n "$supervisor" && -f "$supervisor" && ! -L "$supervisor" ]]; then
+              rm -- "$supervisor"
+            fi
+            if ! python3 -I -B - "$output" "$status" "$expected" "$identity" "$empty" "$removed" <<'PY'
           import json,os,sys
           from pathlib import Path
-          output,status,removed,expected=sys.argv[1:]
-          value={"schema":"fang-radix-http-network-cleanup-v1","research_commit":os.environ["GITHUB_SHA"],
+          output,status,expected,identity,empty,removed=sys.argv[1:]
+          value={"schema":"fang-189-decoder-preflight-v2","head":os.environ["GITHUB_SHA"],
                  "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
-                 "namespace_name":"fang-radix-http-v1","network_namespace":expected or None,
-                 "removed":removed=="true","measurement_step_exit":int(status)}
-          with (Path(output)/"network-cleanup.json").open("x",encoding="utf-8") as f:
-              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+                 "namespace":expected or None,"identity_checked":identity=="true","pids_empty":empty=="true",
+                 "removed":removed=="true","run_exit":int(status)}
+          with (Path(output)/"network-cleanup.json").open("x",encoding="utf-8") as file:
+              file.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
           PY
             then
               exit 1
@@ -216,71 +164,82 @@ jobs:
           }
           trap cleanup EXIT
           sudo -n ip -n "$ns" link set lo up
-          expected_net="$(sudo -n /usr/bin/nsenter --net="$nsfile" /usr/bin/readlink /proc/self/ns/net)"
-          [[ "$expected_net" =~ ^net:\[[1-9][0-9]*\]$ && "$expected_net" != "$init_net" ]]
-          python3 -I -B - "$output" "$init_ns" "$init_net" "$expected_net" "$uid" "$gid" <<'PY'
+          expected="$(sudo -n /usr/bin/nsenter --net="$nsfile" /usr/bin/readlink /proc/self/ns/net)"
+          [[ "$expected" =~ ^net:\[[1-9][0-9]*\]$ && "$expected" != "$init_net" ]]
+          python3 -I -B - "$output" "$init_cgroup" "$init_net" "$expected" "$uid" "$gid" <<'PY'
           import json,os,sys
           from pathlib import Path
           output,cgroup,initial,expected,uid,gid=sys.argv[1:]
-          value={"schema":"fang-radix-http-network-preparation-v1","research_commit":os.environ["GITHUB_SHA"],
-                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
-                 "namespace_name":"fang-radix-http-v1","init_cgroup_ns":cgroup,
-                 "init_network_namespace":initial,"network_namespace":expected,
+          value={"schema":"fang-radix-http-network-preparation-v1",
+                 "research_commit":os.environ["GITHUB_SHA"],"run_id":os.environ["GITHUB_RUN_ID"],
+                 "attempt":os.environ["GITHUB_RUN_ATTEMPT"],"namespace_name":"fang-radix-http-v1",
+                 "init_cgroup_ns":cgroup,"init_network_namespace":initial,"network_namespace":expected,
                  "uid":int(uid),"gid":int(gid),"prepared":True}
-          with (Path(output)/"network-preparation.json").open("x",encoding="utf-8") as f:
-              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          with (Path(output)/"network-preparation.json").open("x",encoding="utf-8") as file:
+              file.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
           PY
-          # Exact metadata only; supervisor and decoder raw output stays private.
-          supervisor="$RUNNER_TEMP/radix-diagnostic-supervisor.log"
+          supervisor="$(mktemp "$RUNNER_TEMP/trace-preflight-supervisor.XXXXXXXX")"
           set +e
           sudo -n bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             /usr/bin/nsenter --net="$nsfile" --setuid "$uid" --setgid "$gid" \
-            /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "RATTLE_COMMIT=$RATTLE_COMMIT" "GOTOOLCHAIN=local" \
+            /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "GOTOOLCHAIN=local" \
               "GITHUB_SHA=$GITHUB_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
               "GITHUB_REF=$GITHUB_REF" "GITHUB_ACTOR=$GITHUB_ACTOR" "GITHUB_ACTOR_ID=$GITHUB_ACTOR_ID" \
               "GITHUB_REPOSITORY=$GITHUB_REPOSITORY" "GITHUB_REPOSITORY_ID=$GITHUB_REPOSITORY_ID" \
-              "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" "ImageVersion=$ImageVersion" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" \
-              "FANG_RESEARCH_JOB_START_NS=$FANG_RESEARCH_JOB_START_NS" \
-              "FANG_RESEARCH_INIT_NET_NS=$init_net" "FANG_RESEARCH_EXPECT_NET_NS=$expected_net" \
+              "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" "FANG_RESEARCH_INIT_CGROUP_NS=$init_cgroup" \
+              "FANG_RESEARCH_INIT_NET_NS=$init_net" "FANG_RESEARCH_EXPECT_NET_NS=$expected" \
               "FANG_RESEARCH_UID=$uid" "FANG_RESEARCH_GID=$gid" \
-              python3 -I -B benchmarks/radix-http-research/diagnostic_study.py \
-              --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output" \
-              --private-root "$RUNNER_TEMP/radix-diag-private" \
-            > "$supervisor" 2>&1
+              python3 -I -B benchmarks/radix-http-research/decoder_preflight.py run \
+                --output "$output" --bins "$RUNNER_TEMP/trace-preflight-bin" \
+                --private "$RUNNER_TEMP/smoke-private" > "$supervisor" 2>&1
           status=$?
           set -e
-          python3 -I -B - "$supervisor" "$status" "$output" <<'PY'
-          import hashlib,json,sys
+          python3 -I -B - "$supervisor" "$output" "$status" <<'PY'
+          import hashlib,json,os,stat,sys
           from pathlib import Path
-          raw,status,output=sys.argv[1:]; p=Path(raw)
-          if not p.is_file() or p.is_symlink() or p.stat().st_size>1024*1024: raise SystemExit("bounded supervisor output refused")
-          with p.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
-          value={"exit":int(status),"stdout_stderr_bytes":p.stat().st_size,"sha256":digest,"raw_not_uploaded":True}
-          with (Path(output)/"supervisor-status.json").open("x",encoding="utf-8") as f:
-              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          file,out,status=sys.argv[1:]
+          p=Path(file);before=p.lstat()
+          if not stat.S_ISREG(before.st_mode) or p.is_symlink() or not 0<=before.st_size<=1048576:
+              raise SystemExit("fixed supervisor extent refused")
+          fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC)
+          with os.fdopen(fd,"rb") as stream:
+              st=os.fstat(stream.fileno())
+              if (st.st_dev,st.st_ino,st.st_size)!=(before.st_dev,before.st_ino,before.st_size):
+                  raise SystemExit("fixed supervisor identity refused")
+              raw=stream.read(1048577)
+          if len(raw)!=before.st_size:
+              raise SystemExit("fixed supervisor read refused")
+          value={"exit":int(status),"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),
+                 "raw_not_uploaded":True}
           p.unlink()
+          with (Path(out)/"supervisor-status.json").open("x",encoding="utf-8") as target:
+              target.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
           PY
-          test "$status" = 0
-      - name: Verify actual isolated namespace removal against retained owner receipt
+          supervisor=""
+          exit "$status"
+      - name: Reverify exact source and actual owned network cleanup
         run: |
           set -euo pipefail
-          test ! -e "$RUNNER_TEMP/radix-diag-private" && test ! -L "$RUNNER_TEMP/radix-diag-private"
-          python3 -I -B benchmarks/radix-http-research/diagnostic_study.py --verify-cleanup \
-            --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output" \
-            --private-root "$RUNNER_TEMP/radix-diag-private"
-      - name: Publish scoped summary (no automatic clearance)
-        if: ${{ always() }}
-        run: |
-          if [[ -f "$RUNNER_TEMP/comparison-output/summary.md" && -f "$RUNNER_TEMP/comparison-output/generator-cleanup-verified.json" ]]; then
-            cat "$RUNNER_TEMP/comparison-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "No complete baseline-only generator diagnostic; see bounded gate receipts. No rate or merge clearance." >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: Retain baseline strict proof, fixed wire/raw arrays, sanitized selected parsed-model receipts only
-        if: ${{ always() }}
+          sha256sum --strict -c <<'HASH'
+          faf8c7cc9dbdd97e0338f1856020515b4e5916058f70262f4bc1a0f5fcacefa8  benchmarks/radix-http-research/verify_decoder_preflight_owner.py
+          HASH
+          python3 -I -B benchmarks/radix-http-research/verify_decoder_preflight_owner.py
+          python3 -I -B benchmarks/radix-http-research/decoder_preflight.py verify \
+            --output "$RUNNER_TEMP/trace-preflight-out" --bins "$RUNNER_TEMP/trace-preflight-bin" \
+            --private "$RUNNER_TEMP/smoke-private"
+          echo "Decoder-only preflight: inspect the verified fixed outcome. No workload, rate or merge clearance." >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain only fixed sanitized decoder evidence
+        if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-radix-generator-diagnostic-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/comparison-output/
-          retention-days: 30
+          name: fang-189-decoder-preflight-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/trace-preflight-out/standard-graph.json
+            ${{ runner.temp }}/trace-preflight-out/build.json
+            ${{ runner.temp }}/trace-preflight-out/network-preparation.json
+            ${{ runner.temp }}/trace-preflight-out/preflight.json
+            ${{ runner.temp }}/trace-preflight-out/network-cleanup.json
+            ${{ runner.temp }}/trace-preflight-out/supervisor-status.json
+            ${{ runner.temp }}/trace-preflight-out/verified.json
           if-no-files-found: warn
+          retention-days: 30
