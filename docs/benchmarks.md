@@ -60,10 +60,10 @@ Benchmark a change that can affect work done on every request or connection.
 
 | Trigger | Applies to |
 | --- | --- |
-| Automatic on pull requests | Changes to `benchmarks/**`, `.github/workflows/benchmarks.yml`, `src/server.rt`, `src/pool.rt`, `src/readiness.rt`, `src/stream.rt`, `src/buffered_body.rt`, `MODULE.bazel*` or `.bazel*`. |
+| Automatic on pull requests | Any change under `src/`, `proofs/` or `benchmarks/`, to build files, toolchain pins, `.github/` or `scripts/`, and any path that the [classifier](../scripts/classify-ci-changes.py) does not recognize. A later push can reuse a successful run of an earlier head of the same pull request when it changes none of these. |
 | Automatic on `master` | Pushes that match the path filter in the [workflow](../.github/workflows/benchmarks.yml). |
-| `benchmark` label required | Changes to request parsing, route dispatch, middleware execution, response serialization, buffering, workers, queueing, admission or timeouts outside the automatic paths; opt-in features that run on each request, to check that the disabled path adds no noticeable cost; proof work that changes production code on these paths; any pull request that claims a performance effect. |
-| Not needed | Documentation, tests, proofs that leave production code unchanged, and helpers that run only when a handler calls them. |
+| `benchmark` label required | Changes outside the automatic paths, such as an optional package or a tool, when the pull request claims a performance effect or affects work done on each request. |
+| Not needed | Documentation, tests, proofs that leave production code unchanged, and helpers that run only when a handler calls them. CI may still run the workload if the change is in an automatic path. |
 
 The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect on this workload; `benchmark-controlled` starts the separate [controlled comparison](#controlled-comparison) and `benchmark-http2` the [HTTP/2 comparison](#http2-comparison). On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
 
@@ -74,6 +74,8 @@ On an issue, the label means that the work is expected to provide benchmark evid
 - **FANG-035:** only when production code changes.
 - **FANG-024, FANG-025, FANG-034:** normally not needed.
 - **FANG-010:** one manual `extended` run before a release, for information and not as a release gate.
+
+The automatic workload compares frameworks and cannot resolve a change of about 1%. For a change to request reading, dispatch, serialization, workers or connection handling, add `benchmark-controlled` as well. An opt-in feature that touches this path needs it too, to check the cost while the feature is off.
 
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
 
