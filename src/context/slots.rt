@@ -5,8 +5,7 @@
 use core::marker::Unconditional;
 use std::vec::Vec;
 
-ghost { from Rattle.core.specs.Sequences.Slice use HasAt };
-ghost { from native.List use set };
+ghost { from Rattle.core.specs.Sequences.Slice use LendsAt };
 
 const SLOT_LIMIT: usize = 32;
 
@@ -28,8 +27,7 @@ where
     F: Fn(&V) -> bool + Unconditional + Drop,
     ensures lends {
         elim result [
-            types.context-slots-Place.Held slot ↦
-                (index : ℕ) × HasAt slots.old index slot.old × (slots.new ≡ set slots.old index slot.new)
+            types.context-slots-Place.Held slot ↦ (index : ℕ) × LendsAt slots index slot
           | types.context-slots-Place.Free room ↦
                 (length slots.old < 32) × (room.old ≡ slots.old) × (slots.new ≡ room.new)
           | types.context-slots-Place.Full ↦ (32 ≤ length slots.old) × (slots.new ≡ slots.old)

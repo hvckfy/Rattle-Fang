@@ -23,17 +23,18 @@ pub same_answer {ℓ} : {V : Type 0} (answers : RefValue V → Bool → Type ℓ
 same_answer {V = V} answers slot other answer expected is_other is_expected =
     subst (λ (it : V × Bool). answers (record { now = it.0 }) it.1) (λ j. (is_other j, is_expected j))
 
-pub refuses_one_more {ℓ} : {V : Type 0} (answers : RefValue V → Bool → Type ℓ) (slots : List V) (index : ℕ)
-    (slot : V) (answer : Bool)
+pub refuses_one_more {ℓ} : {V : Type 0} (answers : RefValue V → Bool → Type ℓ) (slots : List V)
+    (index next : ℕ) (slot : V) (answer : Bool)
+    → next ≡ index + 1
     → HasAt slots index slot
     → answer ≡ false
     → answers (record { now = slot }) answer
     → Refuses answers slots index
-    → Refuses answers slots (index + 1)
-refuses_one_more answers slots index slot answer found is_false given before i other below there =
+    → Refuses answers slots next
+refuses_one_more answers slots index next slot answer is_next found is_false given before i other below there =
     elim (same_or_not i index) [
       | inl here ↦ same_answer answers slot other answer false (grind only (here, found, there)) is_false given
-      | inr earlier ↦ before i other (omega only (below, earlier)) there
+      | inr earlier ↦ before i other (omega only (is_next, below, earlier)) there
     ]
 
 -- ---- One insertion, as identities

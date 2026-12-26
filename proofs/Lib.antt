@@ -133,8 +133,8 @@ context-slots-place-loop-index-preserved g known =
     let index = known.loop-index.index in
     let slot = known.element-value.value in
     let found : HasAt known.args.slots.old index slot = grind known.element-value.is in
-    (grind, refuses_one_more (g.F-Fn.post known.args.accepts) known.args.slots.old index slot known.accepts.result
-      found known.if-accepts.is known.accepts.ensures.value known.loop-index.invariant.1)
+    (grind, refuses_one_more (g.F-Fn.post known.args.accepts) known.args.slots.old index known.index.result
+      slot known.accepts.result grind found known.if-accepts.is known.accepts.ensures.value known.loop-index.invariant.1)
 
 pub context-slots-place-returns-then-accepts-clause-lends {𝓁} :
     needs.context-slots-place-returns-then-accepts-clause-lends-goal {𝓁}
