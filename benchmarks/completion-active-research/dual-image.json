@@ -1,0 +1,900 @@
+{
+  "schema": 1,
+  "canonical": "472d2bb4530aa234f3e7b4ebf29c7fdeee27f9a6",
+  "canonical_tree": "090dd70fea3a3f2be55a3eb7b294ab48029421f0",
+  "witness": "2d7bc3de7eb81e03fade3a7998afd13b43477248",
+  "witness_tree": "d83bc1f5531a5e7d379547b4949e7da602297a41",
+  "canonical_parent": "d5c1ddb13abfe82544e6cc8a8f81ae0ee14e57c3",
+  "canonical_parent_tree": "beb8e6c689dc6b6952364c984cabf88bfd717794",
+  "leaf_count": 967,
+  "changed_file_roster": [
+    {
+      "path": "src/readiness.rt",
+      "mode": "100644",
+      "parent_blob": "d656e88b5fa59344c95c0e1c27f426352b10d0a4",
+      "parent_sha256": "88311b91704f31aa1096aced8ae88a3985e5ba3928f54b931eb326cf8d60eedf",
+      "parent_bytes": 22494,
+      "canonical_blob": "aa70af1aed435709f4432261c3c30105446f4f37",
+      "canonical_sha256": "4d78363e527eb635e50e49fd10800f3ba55503e796dfee1a744ec8237c9adac0",
+      "canonical_bytes": 20643,
+      "witness_blob": "b412eb0cb689c923a86c4f738d67da0aaa48a5f4",
+      "witness_sha256": "761c9d6893032f5ccdbfbfaa325bcdff942b74d3ba9c10bd675402432235a043",
+      "witness_bytes": 21495
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "mode": "100644",
+      "parent_blob": "040403a8254b9bd71c01dbd5eef8a574d668e426",
+      "parent_sha256": "b19666a722c455c3680d1430fd87687c1a45757d7579d79ad9f3799807a3fe75",
+      "parent_bytes": 91651,
+      "canonical_blob": "e39cc8e70f65026fc97b181d027fd7d53d4ad751",
+      "canonical_sha256": "477c6bfcc9fde317c95dad0b4cedcb323271b8076c562bedc7f9d2f85390c631",
+      "canonical_bytes": 70080,
+      "witness_blob": "c73f08c124eb679a7eecea7ad30e501823575ce7",
+      "witness_sha256": "f58c166f8bbafa634276746051ee95aacda65d7be1295a229515d0ea71f49e52",
+      "witness_bytes": 91056
+    },
+    {
+      "path": "src/pool.rt",
+      "mode": "100644",
+      "parent_blob": "29ec6b2bdd03048c2647e3898e4fc43262247ecd",
+      "parent_sha256": "ab2d5f4a09dd228aeff73cc0f78e5edf8e30eabbb6e60e1a2dba1c6f30ec9ab7",
+      "parent_bytes": 95806,
+      "canonical_blob": "97360b46c3a40490db2e5ea8232851f135d608a7",
+      "canonical_sha256": "a73ab7a47cf0a3781717605c3bc5a21b9ab79ad6fa143b55209bf4a811948296",
+      "canonical_bytes": 94212,
+      "witness_blob": "5212919a5d78bd929c4da4f3b9278f55ee1dc44d",
+      "witness_sha256": "a839157865c32ec1b482d152a38f220a879633c3c20cedbfe1a7856af6baac64",
+      "witness_bytes": 94814
+    },
+    {
+      "path": "tests/readiness_identity/check_proofs.py",
+      "mode": "100644",
+      "parent_blob": "8101dd2f512baad06b625c53a2b8a8f68b5d8dfa",
+      "parent_sha256": "de877896a28b449118f5f522d41a15f6937d535ce1c5e360dca96080c77c7a68",
+      "parent_bytes": 206427,
+      "canonical_blob": "51af01e53f97f023f8339445ba533bdb6d7b814a",
+      "canonical_sha256": "a50b1b336e0a2eec264cb6aea5be01d42d92845f996c06562096c4d2380cf842",
+      "canonical_bytes": 206027,
+      "witness_blob": "8101dd2f512baad06b625c53a2b8a8f68b5d8dfa",
+      "witness_sha256": "de877896a28b449118f5f522d41a15f6937d535ce1c5e360dca96080c77c7a68",
+      "witness_bytes": 206427
+    },
+    {
+      "path": "tests/readiness_identity/shard_gate.py",
+      "mode": "100644",
+      "parent_blob": "5e2d70bdd694ec44bfc9eddad788e92d61680319",
+      "parent_sha256": "471ae4da8e90e9c362b4f56c8983b60fe936de3632e9763cf146d535bf1b60bf",
+      "parent_bytes": 43389,
+      "canonical_blob": "c05b710558b398b490272b0903ff81e28331f108",
+      "canonical_sha256": "63d2fc35cae777beaf55a1e0c633591df87093563720e8a3edfc46a347afdac5",
+      "canonical_bytes": 43389,
+      "witness_blob": "5e2d70bdd694ec44bfc9eddad788e92d61680319",
+      "witness_sha256": "471ae4da8e90e9c362b4f56c8983b60fe936de3632e9763cf146d535bf1b60bf",
+      "witness_bytes": 43389
+    }
+  ],
+  "projection_groups": [
+    {
+      "path": "src/readiness.rt",
+      "old": "use std::sync::atomic::{AtomicUsize, Ordering};\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        199
+      ]
+    },
+    {
+      "path": "src/readiness.rt",
+      "old": "    test_ops: (AtomicUsize, AtomicUsize, AtomicUsize),\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        1688
+      ]
+    },
+    {
+      "path": "src/readiness.rt",
+      "old": "        let readiness = Self { events, bell,\n            test_ops: (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)),\n        };",
+      "new": "        let readiness = Self { events, bell };",
+      "count": 1,
+      "offsets_bytes": [
+        1896
+      ]
+    },
+    {
+      "path": "src/readiness.rt",
+      "old": "        { self.test_ops.0.fetch_add(1, Ordering::Relaxed); }\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        2931
+      ]
+    },
+    {
+      "path": "src/readiness.rt",
+      "old": "        { self.test_ops.2.fetch_add(1, Ordering::Relaxed); }\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        4549
+      ]
+    },
+    {
+      "path": "src/readiness.rt",
+      "old": "        { self.test_ops.1.fetch_add(1, Ordering::Relaxed); }\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        4836
+      ]
+    },
+    {
+      "path": "src/readiness.rt",
+      "old": "    // Counts actual syscall attempts, including failed ones. This witness\n    // exists only in the separately constructed, nondeployable research image.\n    #[cfg(test)]\n    pub(super) fn completion_test_ops(&self) -> (usize, usize, usize) {\n        (self.test_ops.0.load(Ordering::Relaxed), self.test_ops.1.load(Ordering::Relaxed),\n            self.test_ops.2.load(Ordering::Relaxed))\n    }\n\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        4879
+      ]
+    },
+    {
+      "path": "src/readiness.rt",
+      "old": "    Readiness { events, bell, test_ops: (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)) }",
+      "new": "    Readiness { events, bell }",
+      "count": 1,
+      "offsets_bytes": [
+        13074
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    test_pause: Mutex<Option<Arc<TestPause>>>,\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        744
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "#[derive(Clone, Copy, PartialEq, Eq)]\npub(super) enum TestPhase { BeforeRing, BeforeAck, AfterDrainBeforePeerArm, PeerArmed, BeforeWrite, Released }\n\npub(super) struct TestPause {\n    phase: TestPhase,\n    reached: AtomicBool,\n    proceed: AtomicBool,\n}\n\nimpl TestPause {\n    fn new(phase: TestPhase) -> Arc<Self> {\n        Arc::new(Self { phase, reached: AtomicBool::new(false), proceed: AtomicBool::new(false) })\n    }\n\n    pub(super) fn reach(pause: Option<Arc<Self>>, phase: TestPhase) {\n        if let Some(pause) = pause {\n            if pause.phase == phase {\n                pause.reached.store(true, Ordering::Release);\n                // The exact bounded rendezvous from server's test helper,\n                // in this image only; ordinary source cannot refer to a\n                // cfg(test) item without changing tested MIR.\n                let start = Instant::now();\n                while !pause.proceed.load(Ordering::Acquire) {\n                    assert!(start.elapsed() < std::time::Duration::from_secs(10), \"test rendezvous timed out\");\n                    std::thread::sleep(std::time::Duration::from_millis(1));\n                }\n            }\n        }\n    }\n}\n\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        747
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    // Per-cell, finite ordering for this separate witness image only.\n    // Compiled as ordinary code here so native tests keep identical MIR.\n    // Never hold a slot/state lock.\n    fn pause(&self, phase: TestPhase) {\n        TestPause::reach(self.pause_handle(), phase);\n    }\n\n    fn pause_handle(&self) -> Option<Arc<TestPause>> {\n        self.test_pause.lock().unwrap().as_ref().map(|pause| pause.clone())\n    }\n\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        933
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "        notification_ack: AtomicBool::new(false), wake: Some(wake), charge: Some(charge),\n        test_pause: Mutex::new(None),\n",
+      "new": "        notification_ack: AtomicBool::new(false), wake: Some(wake), charge: Some(charge),\n",
+      "count": 1,
+      "offsets_bytes": [
+        5261
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "        { cell.pause(TestPhase::BeforeRing); }\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        9646
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "                { cell.pause(TestPhase::BeforeAck); }\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        9718
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    pub(super) fn pause_handle(&self) -> Option<Arc<TestPause>> {\n        match &self.cell { Some(cell) => cell.pause_handle(), None => None }\n    }\n\n",
+      "new": "",
+      "count": 2,
+      "offsets_bytes": [
+        10923,
+        15797
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    pub(super) fn pause(&self, phase: TestPhase) {\n        if let Some(cell) = &self.cell { cell.pause(phase); }\n    }\n\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        15527
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    pub(super) fn pause(&self, phase: TestPhase) {\n        if let Some(owner) = &self.owner { owner.pause(phase); }\n    }\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        17207
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    #[test]\n    fn actual_pool_completion_ready_busy_delete_failure_and_terminal_turn() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, RouterBuilder, ServerConfig, Service};\n        use crate::server::{assert_unanswered, requested};\n        use std::io::Read;\n        use std::net::TcpListener;\n\n        for case in 0..3 {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let held: Arc<Mutex<Option<Arc<Cell>>>> = Arc::new(Mutex::new(None));\n            let capture = held.clone();\n            let handoff: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));\n            let out = handoff.clone();\n            let pause = TestPause::new(TestPhase::BeforeAck);\n            let ordering = pause.clone();\n            let mut router = RouterBuilder::new(&[]);\n            router.add_pattern_with_completion(b\"GET\", b\"/\", 0, move |_, _, mut sender| {\n                let cell = sender.cell.as_ref().unwrap();\n                *cell.test_pause.lock().unwrap() = Some(ordering.clone());\n                *capture.lock().unwrap() = Some(cell.clone());\n                assert!(sender.set_status(Status::NoContent));\n                *out.lock().unwrap() = Some(sender);\n                // The independent producer really rang before ADD but has\n                // not acknowledged it. The callback then returns normally.\n                crate::server::wait_for_test_flag(&ordering.reached);\n                Ok(())\n            }, &[]).unwrap();\n            let router = router.build().unwrap();\n            let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16512 }).unwrap();\n            if case == 2 { pool.slots[0].lock().unwrap().turn = identity::EXHAUSTED - 2; }\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, stream) = requested(&listener);\n            pool.admit(stream, None, Instant::now());\n            let first = pool.readiness.wait().unwrap().unwrap();\n            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n            let token = thread::scope(|scope| {\n                let publisher = scope.spawn(|| {\n                    let start = Instant::now();\n                    let sender = loop {\n                        if let Some(sender) = handoff.lock().unwrap().take() { break sender; }\n                        assert!(start.elapsed() < std::time::Duration::from_secs(5));\n                        thread::sleep(std::time::Duration::from_millis(1));\n                    };\n                    sender.publish().unwrap()\n                });\n                pool.serve(pool.claim(first).unwrap(), &mut input);\n                assert!(!held.lock().unwrap().as_ref().unwrap().notification_ack.load(Ordering::Acquire));\n                let token = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();\n                pause.proceed.store(true, Ordering::Release);\n                assert!(publisher.join().unwrap());\n                token\n            });\n            let cell = held.lock().unwrap().take().unwrap();\n            let source = cell.wake().fd();\n            let turn = pool.slots[0].lock().unwrap().turn;\n            assert_eq!(token, identity::pack(0, turn, true).unwrap());\n            assert!(pool.claim(first).is_none());\n            let lease = pool.claim(token).unwrap();\n            if case == 0 {\n                {\n                    let _held = cell.state.lock().unwrap();\n                    // The real pool must not wait or drain a busy receiver.\n                    pool.resume_completion(lease, &mut input);\n                }\n                assert_eq!(pool.slots[0].lock().unwrap().turn, turn);\n                assert!(pool.slots[0].lock().unwrap().parked.is_some());\n                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));\n                pool.resume_completion(pool.claim(token).unwrap(), &mut input);\n                let mut wire = Vec::new();\n                client.read_to_end(&mut wire).unwrap();\n                assert_eq!(wire.as_slice(), b\"HTTP/1.0 204 No Content\\r\\nConnection: close\\r\\n\\r\\n\");\n                assert_eq!(pool.room.lock().unwrap().exhausted, 0);\n            } else {\n                if case == 1 {\n                    // Remove the real descriptor behind the still-owned\n                    // registration, forcing the actual DEL to fail.\n                    pool.readiness.remove(source).unwrap();\n                }\n                pool.resume_completion(lease, &mut input);\n                assert_unanswered(&mut client);\n                assert_eq!(pool.room.lock().unwrap().exhausted, 1);\n                assert_eq!(pool.failure.lock().unwrap().is_some(), case == 1);\n            }\n            assert!(pool.claim(token).is_none());\n            assert!(pool.is_empty());\n            // The test-only retained Arc is a true last owner, not a second\n            // receiver. Even a retired HTTP slot does not refund it early.\n            let issuer = pool.extra.as_ref().unwrap();\n            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16512, 1, false));\n            drop(cell);\n            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "new": "    #[test]\n    fn actual_pool_completion_ready_busy_delete_failure_and_terminal_turn() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, RouterBuilder, ServerConfig, Service};\n        use crate::server::{assert_unanswered, requested};\n        use std::io::Read;\n        use std::net::TcpListener;\n\n        for case in 0..3 {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let held: Arc<Mutex<Option<Arc<Cell>>>> = Arc::new(Mutex::new(None));\n            let capture = held.clone();\n            let mut router = RouterBuilder::new(&[]);\n            router.add_pattern_with_completion(b\"GET\", b\"/\", 0, move |_, _, mut sender| {\n                let cell = sender.cell.as_ref().unwrap();\n                // A genuinely full nonblocking eventfd refuses a new ring\n                // with EAGAIN. Ready still precedes ADD and the source is\n                // actually readable, without manufacturing an ack flag.\n                assert_eq!(std::os::linux::write(cell.wake().fd() as u32, &(u64::MAX - 1).to_le_bytes()), 8);\n                *capture.lock().unwrap() = Some(cell.clone());\n                assert!(sender.set_status(Status::NoContent));\n                assert!(sender.publish().unwrap());\n                Ok(())\n            }, &[]).unwrap();\n            let router = router.build().unwrap();\n            let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16512 }).unwrap();\n            if case == 2 { pool.slots[0].lock().unwrap().turn = identity::EXHAUSTED - 2; }\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, stream) = requested(&listener);\n            pool.admit(stream, None, Instant::now());\n            let first = pool.readiness.wait().unwrap().unwrap();\n            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n            pool.serve(pool.claim(first).unwrap(), &mut input);\n            let cell = held.lock().unwrap().take().unwrap();\n            assert!(!cell.notification_ack.load(Ordering::Acquire));\n            let source = cell.wake().fd();\n            let token = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();\n            let turn = pool.slots[0].lock().unwrap().turn;\n            assert_eq!(token, identity::pack(0, turn, true).unwrap());\n            assert!(pool.claim(first).is_none());\n            let lease = pool.claim(token).unwrap();\n            if case == 0 {\n                {\n                    let _held = cell.state.lock().unwrap();\n                    // The real pool must not wait or drain a busy receiver.\n                    pool.resume_completion(lease, &mut input);\n                }\n                assert_eq!(pool.slots[0].lock().unwrap().turn, turn);\n                assert!(pool.slots[0].lock().unwrap().parked.is_some());\n                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));\n                pool.resume_completion(pool.claim(token).unwrap(), &mut input);\n                let mut wire = Vec::new();\n                client.read_to_end(&mut wire).unwrap();\n                assert_eq!(wire.as_slice(), b\"HTTP/1.0 204 No Content\\r\\nConnection: close\\r\\n\\r\\n\");\n                assert_eq!(pool.room.lock().unwrap().exhausted, 0);\n            } else {\n                if case == 1 {\n                    // Remove the real descriptor behind the still-owned\n                    // registration, forcing the actual DEL to fail.\n                    pool.readiness.remove(source).unwrap();\n                }\n                pool.resume_completion(lease, &mut input);\n                assert_unanswered(&mut client);\n                assert_eq!(pool.room.lock().unwrap().exhausted, 1);\n                assert_eq!(pool.failure.lock().unwrap().is_some(), case == 1);\n            }\n            assert!(pool.claim(token).is_none());\n            assert!(pool.is_empty());\n            // The test-only retained Arc is a true last owner, not a second\n            // receiver. Even a retired HTTP slot does not refund it early.\n            let issuer = pool.extra.as_ref().unwrap();\n            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16512, 1, false));\n            drop(cell);\n            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "count": 1,
+      "offsets_bytes": [
+        17499
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    #[test]\n    fn actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer() {\n        use super::super::{identity, Pool};\n        use crate::{ApplicationError, CompletionConfig, Input, Request, RequestValues, RouterBuilder, ServerConfig, Service};\n        use std::io::{Read, Write};\n        use std::net::{TcpListener, TcpStream};\n        use std::time::Duration;\n\n        fn respond(_: &Request, _: &mut RequestValues, mut sender: CompletionSender) -> Result<(), ApplicationError> {\n            assert!(sender.set_status(Status::Created));\n            assert!(sender.append(b\"x\"));\n            assert!(sender.publish().unwrap());\n            Ok(())\n        }\n        let config = ServerConfig::default();\n        let stop = AtomicBool::new(false);\n        let mut router = RouterBuilder::new(&[]);\n        router.add_pattern_with_completion(b\"GET\", b\"/\", 1, respond, &[]).unwrap();\n        router.add_pattern_with_completion(b\"HEAD\", b\"/\", 1, respond, &[]).unwrap();\n        let router = router.build().unwrap();\n        let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 3).unwrap();\n        pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n        let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();\n        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();\n        client.write_all(b\"GET / HTTP/1.1\\r\\nHost:x\\r\\n\\r\\n\").unwrap();\n        let (stream, _) = listener.accept().unwrap();\n        pool.admit(stream, None, Instant::now());\n        let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();\n        let lease = pool.claim(first).unwrap();\n        let initial = lease.turn;\n        let ops = pool.readiness.completion_test_ops();\n        let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n        pool.serve(lease, &mut input);\n        let expected = b\"HTTP/1.1 201 Created\\r\\nContent-Length: 1\\r\\n\\r\\nx\";\n        let mut wire = vec![0; expected.len()];\n        client.read_exact(&mut wire).unwrap();\n        assert_eq!(wire.as_slice(), expected);\n        let resumed = identity::advance(identity::advance(initial));\n        {\n            let slot = pool.slots[0].lock().unwrap();\n            assert_eq!(slot.turn, resumed);\n            assert!(slot.parked.as_ref().unwrap().deferred.is_none());\n        }\n        // Actual syscall witness, not merely a registration absent at end.\n        assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + 1));\n        assert!(pool.claim(first).is_none());\n        assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 1, false));\n\n        const PIPE: &[u8] = b\"HEAD / HTTP/1.1\\r\\nHost:x\\r\\n\\r\\nGET / HTTP/1.1\\r\\nHost:x\\r\\nConnection: close\\r\\n\\r\\n\";\n        client.write_all(PIPE).unwrap();\n        // This is the actual newly rearmed lasting peer registration.\n        assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), identity::pack(0, resumed, false));\n        let mut lease = pool.claim(identity::pack(0, resumed, false).unwrap()).unwrap();\n        // Assemble this fixed pipeline from the real socket before calling\n        // the actual exchange loop; TCP segmentation cannot fake a suffix.\n        input.next = 0;\n        input.end = 0;\n        let start = Instant::now();\n        while input.end < PIPE.len() {\n            assert!(start.elapsed() < Duration::from_secs(5));\n            match crate::readiness::receive(&lease.connection.stream, &mut input.bytes[input.end..]) {\n                Ok(count) => { assert!(count != 0); input.end += count; }\n                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),\n                Err(_) => panic!(\"pipeline receive\"),\n            }\n        }\n        assert_eq!(&input.bytes[..input.end], PIPE);\n        lease.connection.drained = true;\n        pool.exchange_from(lease, &mut input, false);\n        let mut wire = Vec::new();\n        client.read_to_end(&mut wire).unwrap();\n        assert_eq!(wire.as_slice(), b\"HTTP/1.1 201 Created\\r\\nContent-Length: 1\\r\\n\\r\\nHTTP/1.1 201 Created\\r\\nConnection: close\\r\\nContent-Length: 1\\r\\n\\r\\nx\");\n        assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + 3));\n        assert!(pool.is_empty());\n        assert_eq!(pool.slots[0].lock().unwrap().turn, resumed + 5);\n        assert!(pool.claim(identity::pack(0, resumed, false).unwrap()).is_none());\n        assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 3, false));\n    }\n\n",
+      "new": "    #[test]\n    fn actual_pool_one_count_ready_before_add_legacy_path() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use crate::server::assert_unanswered;\n        use std::io::Read;\n        use std::net::TcpListener;\n\n        for case in 0..3 {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n            if case == 2 { pool.slots[0].lock().unwrap().turn = identity::EXHAUSTED - 2; }\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, lease, sender, owner, first) = active_fixture(&pool, &listener);\n            let cell = sender.cell.as_ref().unwrap().clone();\n            let source = cell.wake().fd();\n            let turn = identity::advance(lease.turn);\n            let token = identity::pack(0, turn, true).unwrap();\n            // The producer really completes its one-count ring before ADD.\n            // Call the shipped legacy park on the actual admitted receiver\n            // independently of the active path's new eligibility decision.\n            assert!(sender.publish().unwrap());\n            assert!(cell.notification_ack.load(Ordering::Acquire));\n            assert!(matches!(&*cell.state.lock().unwrap(), State::Ready(_)));\n            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n            pool.park_completion(lease, &mut input, active_reply(owner));\n            assert!(pool.claim(first).is_none());\n            assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));\n            let lease = pool.claim(token).unwrap();\n            if case == 0 {\n                {\n                    let _held = cell.state.lock().unwrap();\n                    pool.resume_completion(lease, &mut input);\n                }\n                assert_eq!(pool.slots[0].lock().unwrap().turn, turn);\n                assert!(pool.slots[0].lock().unwrap().parked.is_some());\n                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));\n                pool.resume_completion(pool.claim(token).unwrap(), &mut input);\n                let mut wire = Vec::new();\n                client.read_to_end(&mut wire).unwrap();\n                assert_eq!(wire.as_slice(), b\"HTTP/1.0 201 Created\\r\\nConnection: close\\r\\nContent-Length: 1\\r\\n\\r\\nx\");\n                assert_eq!(pool.room.lock().unwrap().exhausted, 0);\n            } else {\n                if case == 1 { pool.readiness.remove(source).unwrap(); }\n                pool.resume_completion(lease, &mut input);\n                assert_unanswered(&mut client);\n                assert_eq!(pool.room.lock().unwrap().exhausted, 1);\n                assert_eq!(pool.failure.lock().unwrap().is_some(), case == 1);\n            }\n            assert!(pool.claim(token).is_none() && pool.is_empty());\n            let issuer = pool.extra.as_ref().unwrap();\n            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n            drop(cell);\n            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n    #[test]\n    fn actual_active_completion_reuses_turns_and_rearms_peer() {\n        use super::super::{identity, Pool};\n        use crate::{ApplicationError, CompletionConfig, Input, Request, RequestValues, RouterBuilder, ServerConfig, Service};\n        use std::io::{Read, Write};\n        use std::net::{TcpListener, TcpStream};\n        use std::time::Duration;\n\n        fn respond(_: &Request, _: &mut RequestValues, mut sender: CompletionSender) -> Result<(), ApplicationError> {\n            assert!(sender.set_status(Status::Created));\n            assert!(sender.append(b\"x\"));\n            assert!(sender.publish().unwrap());\n            Ok(())\n        }\n        let config = ServerConfig::default();\n        let stop = AtomicBool::new(false);\n        let mut router = RouterBuilder::new(&[]);\n        router.add_pattern_with_completion(b\"GET\", b\"/\", 1, respond, &[]).unwrap();\n        router.add_pattern_with_completion(b\"HEAD\", b\"/\", 1, respond, &[]).unwrap();\n        let router = router.build().unwrap();\n        let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 3).unwrap();\n        pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n        let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();\n        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();\n        client.write_all(b\"GET / HTTP/1.1\\r\\nHost:x\\r\\n\\r\\n\").unwrap();\n        let (stream, _) = listener.accept().unwrap();\n        pool.admit(stream, None, Instant::now());\n        let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();\n        let lease = pool.claim(first).unwrap();\n        let initial = lease.turn;\n        let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n        pool.serve(lease, &mut input);\n        let expected = b\"HTTP/1.1 201 Created\\r\\nContent-Length: 1\\r\\n\\r\\nx\";\n        let mut wire = vec![0; expected.len()];\n        client.read_exact(&mut wire).unwrap();\n        assert_eq!(wire.as_slice(), expected);\n        let resumed = identity::advance(identity::advance(initial));\n        {\n            let slot = pool.slots[0].lock().unwrap();\n            assert_eq!(slot.turn, resumed);\n            assert!(slot.parked.as_ref().unwrap().deferred.is_none());\n        }\n        assert!(pool.claim(first).is_none());\n        assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 1, false));\n\n        const PIPE: &[u8] = b\"HEAD / HTTP/1.1\\r\\nHost:x\\r\\n\\r\\nGET / HTTP/1.1\\r\\nHost:x\\r\\nConnection: close\\r\\n\\r\\n\";\n        client.write_all(PIPE).unwrap();\n        // This is the actual newly rearmed lasting peer registration.\n        assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), identity::pack(0, resumed, false));\n        let mut lease = pool.claim(identity::pack(0, resumed, false).unwrap()).unwrap();\n        // Assemble this fixed pipeline from the real socket before calling\n        // the actual exchange loop; TCP segmentation cannot fake a suffix.\n        input.next = 0;\n        input.end = 0;\n        let start = Instant::now();\n        while input.end < PIPE.len() {\n            assert!(start.elapsed() < Duration::from_secs(5));\n            match crate::readiness::receive(&lease.connection.stream, &mut input.bytes[input.end..]) {\n                Ok(count) => { assert!(count != 0); input.end += count; }\n                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),\n                Err(_) => panic!(\"pipeline receive\"),\n            }\n        }\n        assert_eq!(&input.bytes[..input.end], PIPE);\n        lease.connection.drained = true;\n        pool.exchange_from(lease, &mut input, false);\n        let mut wire = Vec::new();\n        client.read_to_end(&mut wire).unwrap();\n        assert_eq!(wire.as_slice(), b\"HTTP/1.1 201 Created\\r\\nContent-Length: 1\\r\\n\\r\\nHTTP/1.1 201 Created\\r\\nConnection: close\\r\\nContent-Length: 1\\r\\n\\r\\nx\");\n        assert!(pool.is_empty());\n        assert_eq!(pool.slots[0].lock().unwrap().turn, resumed + 5);\n        assert!(pool.claim(identity::pack(0, resumed, false).unwrap()).is_none());\n        assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 3, false));\n    }\n\n",
+      "count": 1,
+      "offsets_bytes": [
+        24709
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    #[test]\n    fn actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use std::io::Read;\n        use std::net::TcpListener;\n\n        for case in 0..4 {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, lease, sender, owner, first) = active_fixture(&pool, &listener);\n            let cell = sender.cell.as_ref().unwrap().clone();\n            let token = identity::pack(0, identity::advance(lease.turn), true).unwrap();\n            let ops = pool.readiness.completion_test_ops();\n            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n            if case == 0 {\n                let pause = TestPause::new(TestPhase::BeforeRing);\n                *cell.test_pause.lock().unwrap() = Some(pause.clone());\n                thread::scope(|scope| {\n                    let producer = scope.spawn(move || sender.publish().unwrap());\n                    crate::server::wait_for_test_flag(&pause.reached);\n                    assert!(matches!(&*cell.state.lock().unwrap(), State::Ready(_)));\n                    assert!(!cell.notification_ack.load(Ordering::Acquire));\n                    assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());\n                    assert!(pool.slots[0].lock().unwrap().parked.is_some());\n                    assert_eq!(pool.readiness.wait_for_http1_test(20).unwrap(), None);\n                    pause.proceed.store(true, Ordering::Release);\n                    assert!(producer.join().unwrap());\n                });\n            } else {\n                if case == 3 {\n                    // With a real full counter the write is EAGAIN. It\n                    // leaves the legacy notification but cannot set ack.\n                    let answer = std::os::linux::write(cell.wake().fd() as u32, &(u64::MAX - 1).to_le_bytes());\n                    assert_eq!(answer, 8);\n                }\n                assert!(sender.publish().unwrap());\n                assert_eq!(cell.notification_ack.load(Ordering::Acquire), case != 3);\n                if case == 1 {\n                    let state = cell.state.lock().unwrap();\n                    assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());\n                    assert!(matches!(&*state, State::Ready(_)));\n                    drop(state);\n                } else {\n                    if case == 2 {\n                        // Deliberately empty the real counter, without\n                        // consuming the result. Active EAGAIN must be\n                        // untouched; only an actual later test ring makes\n                        // this artificially altered source progress.\n                        assert!(cell.wake().drain_completion().unwrap());\n                    }\n                    assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());\n                    assert!(matches!(&*cell.state.lock().unwrap(), State::Ready(_)));\n                    if case == 2 {\n                        assert_eq!(pool.readiness.wait_for_http1_test(20).unwrap(), None);\n                        assert!(cell.wake().ring_completion().unwrap());\n                    }\n                }\n            }\n            assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1, ops.2 + 1));\n            assert!(pool.slots[0].lock().unwrap().parked.is_some());\n            assert!(pool.claim(first).is_none());\n            assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));\n            pool.resume_completion(pool.claim(token).unwrap(), &mut input);\n            let mut wire = Vec::new();\n            client.read_to_end(&mut wire).unwrap();\n            assert_eq!(wire.as_slice(), b\"HTTP/1.0 201 Created\\r\\nConnection: close\\r\\nContent-Length: 1\\r\\n\\r\\nx\");\n            assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1 + 1, ops.2 + 1));\n            assert!(pool.is_empty());\n            let issuer = pool.extra.as_ref().unwrap();\n            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n            drop(cell);\n            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "new": "    #[test]\n    fn actual_active_completion_busy_empty_and_full_wakes_park() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use std::io::Read;\n        use std::net::TcpListener;\n\n        for case in 1..4 {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, lease, sender, owner, first) = active_fixture(&pool, &listener);\n            let cell = sender.cell.as_ref().unwrap().clone();\n            let token = identity::pack(0, identity::advance(lease.turn), true).unwrap();\n            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n            if case == 3 {\n                // With a real full counter the write is EAGAIN. It\n                // leaves the legacy notification but cannot set ack.\n                let answer = std::os::linux::write(cell.wake().fd() as u32, &(u64::MAX - 1).to_le_bytes());\n                assert_eq!(answer, 8);\n            }\n            assert!(sender.publish().unwrap());\n            assert_eq!(cell.notification_ack.load(Ordering::Acquire), case != 3);\n            if case == 1 {\n                let state = cell.state.lock().unwrap();\n                assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());\n                assert!(matches!(&*state, State::Ready(_)));\n                drop(state);\n            } else {\n                if case == 2 {\n                    // Deliberately empty the real counter, without\n                    // consuming the result. Active EAGAIN must be\n                    // untouched; only an actual later test ring makes\n                    // this artificially altered source progress.\n                    assert!(cell.wake().drain_completion().unwrap());\n                }\n                assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());\n                assert!(matches!(&*cell.state.lock().unwrap(), State::Ready(_)));\n                if case == 2 {\n                    assert_eq!(pool.readiness.wait_for_http1_test(20).unwrap(), None);\n                    assert!(cell.wake().ring_completion().unwrap());\n                }\n            }\n            assert!(pool.slots[0].lock().unwrap().parked.is_some());\n            assert!(pool.claim(first).is_none());\n            assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));\n            pool.resume_completion(pool.claim(token).unwrap(), &mut input);\n            let mut wire = Vec::new();\n            client.read_to_end(&mut wire).unwrap();\n            assert_eq!(wire.as_slice(), b\"HTTP/1.0 201 Created\\r\\nConnection: close\\r\\nContent-Length: 1\\r\\n\\r\\nx\");\n            assert!(pool.is_empty());\n            let issuer = pool.extra.as_ref().unwrap();\n            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n            drop(cell);\n            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "count": 1,
+      "offsets_bytes": [
+        32345
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    #[test]\n    fn actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use crate::server::assert_unanswered;\n        use std::net::TcpListener;\n        use std::os::fd::AsRawFd;\n\n        for fail_mod in [false, true] {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, lease, sender, owner, first) = active_fixture(&pool, &listener);\n            let cell = sender.cell.as_ref().unwrap().clone();\n            assert!(sender.publish().unwrap());\n            if fail_mod {\n                // Real missing peer registration: actual MOD fails.\n                pool.readiness.remove(lease.connection.stream.as_raw_fd()).unwrap();\n            } else {\n                // Actual read consumes two notifications. Terminal, never\n                // reinterpret it as a valid acknowledged delivery or park.\n                assert!(cell.wake().ring_completion().unwrap());\n            }\n            let turn = identity::advance(lease.turn);\n            let ops = pool.readiness.completion_test_ops();\n            assert!(pool.complete_active_or_park(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },\n                active_reply(owner)).is_none());\n            assert_unanswered(&mut client);\n            assert!(cell.cancelled.load(Ordering::Acquire));\n            assert!(pool.is_empty());\n            assert_eq!(pool.slots[0].lock().unwrap().turn, if fail_mod { identity::advance(turn) } else { turn });\n            assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + if fail_mod { 1 } else { 0 }));\n            assert!(pool.claim(first).is_none());\n            assert!(pool.claim(identity::pack(0, turn, true).unwrap()).is_none());\n            let issuer = pool.extra.as_ref().unwrap();\n            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n            drop(cell);\n            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "new": "    #[test]\n    fn actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use crate::server::assert_unanswered;\n        use std::net::TcpListener;\n        use std::os::fd::AsRawFd;\n\n        for fail_mod in [false, true] {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, lease, sender, owner, first) = active_fixture(&pool, &listener);\n            let cell = sender.cell.as_ref().unwrap().clone();\n            assert!(sender.publish().unwrap());\n            if fail_mod {\n                // Real missing peer registration: actual MOD fails.\n                pool.readiness.remove(lease.connection.stream.as_raw_fd()).unwrap();\n            } else {\n                // Actual read consumes two notifications. Terminal, never\n                // reinterpret it as a valid acknowledged delivery or park.\n                assert!(cell.wake().ring_completion().unwrap());\n            }\n            let turn = identity::advance(lease.turn);\n            assert!(pool.complete_active_or_park(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },\n                active_reply(owner)).is_none());\n            assert_unanswered(&mut client);\n            assert!(cell.cancelled.load(Ordering::Acquire));\n            assert!(pool.is_empty());\n            assert_eq!(pool.slots[0].lock().unwrap().turn, if fail_mod { identity::advance(turn) } else { turn });\n            assert!(pool.claim(first).is_none());\n            assert!(pool.claim(identity::pack(0, turn, true).unwrap()).is_none());\n            let issuer = pool.extra.as_ref().unwrap();\n            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n            drop(cell);\n            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "count": 1,
+      "offsets_bytes": [
+        35638
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    #[test]\n    fn actual_active_completion_declines_old_peer_reports_nonce_and_terminal_turn() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use crate::server::assert_unanswered;\n        use std::io::{Read, Write};\n        use std::net::TcpListener;\n        use std::time::Duration;\n\n        for case in 0..4 {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n            if case == 0 { pool.slots[0].lock().unwrap().turn = identity::EXHAUSTED - 2; }\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, lease, sender, mut owner, first) = active_fixture_with_half_close(&pool, &listener, case == 3);\n            let cell = sender.cell.as_ref().unwrap().clone();\n            let turn = identity::advance(lease.turn);\n            if case == 1 { owner.nonce += 1; }\n            if case == 2 {\n                // A real later data report reaches the currently owned\n                // t0 slot. Drain its test byte but keep the missed witness.\n                client.write_all(b\"a\").unwrap();\n                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(first));\n                assert!(pool.claim(first).is_none());\n                assert!(pool.slots[0].lock().unwrap().missed);\n                let mut byte = [0; 1];\n                let start = Instant::now();\n                loop {\n                    assert!(start.elapsed() < Duration::from_secs(5));\n                    match crate::readiness::receive(&lease.connection.stream, &mut byte) {\n                        Ok(1) => break,\n                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),\n                        _ => panic!(\"missing late byte\"),\n                    }\n                }\n                assert_eq!(&byte, b\"a\");\n            }\n            assert!(sender.publish().unwrap());\n            assert!(cell.notification_ack.load(Ordering::Acquire));\n            let ops = pool.readiness.completion_test_ops();\n            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n            assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());\n            if case == 1 {\n                // The old nonce validation closes without adding, and the\n                // notification is still present: no committed active read.\n                assert_eq!(pool.readiness.completion_test_ops(), ops);\n                assert!(cell.wake().drain_completion().unwrap());\n                assert_unanswered(&mut client);\n            } else {\n                let token = identity::pack(0, turn, true).unwrap();\n                assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1, ops.2 + 1));\n                assert!(pool.slots[0].lock().unwrap().parked.is_some());\n                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));\n                pool.resume_completion(pool.claim(token).unwrap(), &mut input);\n                assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1 + 1, ops.2 + 1));\n                if case == 0 {\n                    assert_unanswered(&mut client);\n                    assert_eq!(pool.room.lock().unwrap().exhausted, 1);\n                    assert!(cell.cancelled.load(Ordering::Acquire));\n                } else {\n                    // Neither old data readiness nor a read-half-close\n                    // is itself cancellation of this actual later turn.\n                    let mut wire = Vec::new();\n                    client.read_to_end(&mut wire).unwrap();\n                    assert_eq!(wire.as_slice(), b\"HTTP/1.0 201 Created\\r\\nConnection: close\\r\\nContent-Length: 1\\r\\n\\r\\nx\");\n                }\n            }\n            assert!(pool.is_empty());\n            let issuer = pool.extra.as_ref().unwrap();\n            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n            drop(cell);\n            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "new": "    #[test]\n    fn actual_active_completion_declines_old_peer_reports_nonce_and_terminal_turn() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use crate::server::assert_unanswered;\n        use std::io::{Read, Write};\n        use std::net::TcpListener;\n        use std::time::Duration;\n\n        for case in 0..4 {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n            if case == 0 { pool.slots[0].lock().unwrap().turn = identity::EXHAUSTED - 2; }\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, lease, sender, mut owner, first) = active_fixture_with_half_close(&pool, &listener, case == 3);\n            let cell = sender.cell.as_ref().unwrap().clone();\n            let turn = identity::advance(lease.turn);\n            if case == 1 { owner.nonce += 1; }\n            if case == 2 {\n                // A real later data report reaches the currently owned\n                // t0 slot. Drain its test byte but keep the missed witness.\n                client.write_all(b\"a\").unwrap();\n                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(first));\n                assert!(pool.claim(first).is_none());\n                assert!(pool.slots[0].lock().unwrap().missed);\n                let mut byte = [0; 1];\n                let start = Instant::now();\n                loop {\n                    assert!(start.elapsed() < Duration::from_secs(5));\n                    match crate::readiness::receive(&lease.connection.stream, &mut byte) {\n                        Ok(1) => break,\n                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),\n                        _ => panic!(\"missing late byte\"),\n                    }\n                }\n                assert_eq!(&byte, b\"a\");\n            }\n            assert!(sender.publish().unwrap());\n            assert!(cell.notification_ack.load(Ordering::Acquire));\n            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n            assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());\n            if case == 1 {\n                // The old nonce validation closes without adding, and the\n                // notification is still present: no committed active read.\n                assert!(cell.wake().drain_completion().unwrap());\n                assert_unanswered(&mut client);\n            } else {\n                let token = identity::pack(0, turn, true).unwrap();\n                assert!(pool.slots[0].lock().unwrap().parked.is_some());\n                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));\n                pool.resume_completion(pool.claim(token).unwrap(), &mut input);\n                if case == 0 {\n                    assert_unanswered(&mut client);\n                    assert_eq!(pool.room.lock().unwrap().exhausted, 1);\n                    assert!(cell.cancelled.load(Ordering::Acquire));\n                } else {\n                    // Neither old data readiness nor a read-half-close\n                    // is itself cancellation of this actual later turn.\n                    let mut wire = Vec::new();\n                    client.read_to_end(&mut wire).unwrap();\n                    assert_eq!(wire.as_slice(), b\"HTTP/1.0 201 Created\\r\\nConnection: close\\r\\nContent-Length: 1\\r\\n\\r\\nx\");\n                }\n            }\n            assert!(pool.is_empty());\n            let issuer = pool.extra.as_ref().unwrap();\n            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n            drop(cell);\n            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "count": 1,
+      "offsets_bytes": [
+        37851
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    #[test]\n    fn actual_active_completion_cancelled_before_read_parks_and_keeps_real_notification() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use crate::server::assert_unanswered;\n        use std::net::TcpListener;\n\n        let config = ServerConfig::default();\n        let stop = AtomicBool::new(false);\n        let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n        pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n        let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n        let (mut client, lease, sender, owner, first) = active_fixture(&pool, &listener);\n        let cell = sender.cell.as_ref().unwrap().clone();\n        let turn = identity::advance(lease.turn);\n        let source_token = identity::pack(0, turn, true).unwrap();\n        assert!(sender.publish().unwrap());\n        assert!(cell.notification_ack.load(Ordering::Acquire));\n        assert!(cell.invalidate());\n        assert!(matches!(&*cell.state.lock().unwrap(), State::Cancelled));\n        let ops = pool.readiness.completion_test_ops();\n        let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n        // The actual cancellation is an untouched pre-read refusal;\n        // the one old park still adds the real already-readable source.\n        assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());\n        assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1, ops.2 + 1));\n        {\n            let slot = pool.slots[0].lock().unwrap();\n            assert_eq!(slot.turn, turn);\n            assert!(slot.parked.is_some());\n        }\n        assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(source_token));\n        pool.resume_completion(pool.claim(source_token).unwrap(), &mut input);\n        assert_unanswered(&mut client);\n        assert!(pool.is_empty());\n        assert_eq!(pool.slots[0].lock().unwrap().turn, identity::advance(turn));\n        assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1 + 1, ops.2 + 1));\n        assert!(matches!(&*cell.state.lock().unwrap(), State::Cancelled));\n        // Gone never consumed the source. Its actual one count is still\n        // here after DEL, while this final test producer owner holds it.\n        assert!(cell.wake().drain_completion().unwrap());\n        assert!(!cell.wake().drain_completion().unwrap());\n        assert!(pool.claim(first).is_none() && pool.claim(source_token).is_none());\n        let issuer = pool.extra.as_ref().unwrap();\n        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n        drop(cell);\n        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n    }\n\n",
+      "new": "    #[test]\n    fn actual_active_completion_cancelled_before_read_parks_and_keeps_real_notification() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use crate::server::assert_unanswered;\n        use std::net::TcpListener;\n\n        let config = ServerConfig::default();\n        let stop = AtomicBool::new(false);\n        let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n        pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n        let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n        let (mut client, lease, sender, owner, first) = active_fixture(&pool, &listener);\n        let cell = sender.cell.as_ref().unwrap().clone();\n        let turn = identity::advance(lease.turn);\n        let source_token = identity::pack(0, turn, true).unwrap();\n        assert!(sender.publish().unwrap());\n        assert!(cell.notification_ack.load(Ordering::Acquire));\n        assert!(cell.invalidate());\n        assert!(matches!(&*cell.state.lock().unwrap(), State::Cancelled));\n        let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };\n        // The actual cancellation is an untouched pre-read refusal;\n        // the one old park still adds the real already-readable source.\n        assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());\n        {\n            let slot = pool.slots[0].lock().unwrap();\n            assert_eq!(slot.turn, turn);\n            assert!(slot.parked.is_some());\n        }\n        assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(source_token));\n        pool.resume_completion(pool.claim(source_token).unwrap(), &mut input);\n        assert_unanswered(&mut client);\n        assert!(pool.is_empty());\n        assert_eq!(pool.slots[0].lock().unwrap().turn, identity::advance(turn));\n        assert!(matches!(&*cell.state.lock().unwrap(), State::Cancelled));\n        // Gone never consumed the source. Its actual one count is still\n        // here after DEL, while this final test producer owner holds it.\n        assert!(cell.wake().drain_completion().unwrap());\n        assert!(!cell.wake().drain_completion().unwrap());\n        assert!(pool.claim(first).is_none() && pool.claim(source_token).is_none());\n        let issuer = pool.extra.as_ref().unwrap();\n        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n        drop(cell);\n        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n    }\n\n",
+      "count": 1,
+      "offsets_bytes": [
+        58110
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    #[test]\n    fn actual_active_completion_peer_report_stop_cancel_deadline_and_half_close() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use crate::server::{assert_unanswered, wait_for_test_flag};\n        use std::io::Read;\n        use std::net::{Shutdown, TcpListener};\n        use std::os::fd::AsRawFd;\n        use std::time::Duration;\n\n        for case in 0..9 {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (client, lease, sender, mut owner, first) = active_fixture(&pool, &listener);\n            let mut client = Some(client);\n            let cell = sender.cell.as_ref().unwrap().clone();\n            let turn = identity::advance(lease.turn);\n            let peer_token = identity::pack(0, turn, false).unwrap();\n            if case == 0 {\n                // Unread data at this real peer makes its close a reset,\n                // not an assumed HUP from a plain FIN.\n                assert_eq!(crate::readiness::send(&lease.connection.stream, b\"prior\").unwrap(), 5);\n                let start = Instant::now();\n                while !crate::readiness::has_bytes(client.as_ref().unwrap()) {\n                    assert!(start.elapsed() < Duration::from_secs(5));\n                    thread::sleep(Duration::from_millis(1));\n                }\n            }\n            if case == 3 || case == 7 {\n                owner.deadline = Instant::now().checked_add(Duration::from_secs(4)).unwrap();\n            }\n            let deadline = owner.deadline;\n            // A separate real observer proves RDHUP occurred, while the\n            // pool's exact t1 HUP/ERR-only registration remains silent.\n            let observer = if case == 4 {\n                let observer = Readiness::new().unwrap();\n                observer.add_lasting(lease.connection.stream.as_raw_fd(), 1).unwrap();\n                Some(observer)\n            } else { None };\n            let pause = TestPause::new(if case >= 5 { TestPhase::BeforeWrite } else { TestPhase::PeerArmed });\n            *cell.test_pause.lock().unwrap() = Some(pause.clone());\n            assert!(sender.publish().unwrap());\n            let ops = pool.readiness.completion_test_ops();\n            let shared = &pool;\n            thread::scope(|scope| {\n                let worker = scope.spawn(move || {\n                    assert!(shared.complete_active_or_park(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },\n                        active_reply(owner)).is_none());\n                });\n                wait_for_test_flag(&pause.reached);\n                if case == 0 {\n                    drop(client.take());\n                    let start = Instant::now();\n                    loop {\n                        assert!(start.elapsed() < Duration::from_secs(5));\n                        if let Some(token) = pool.readiness.wait_for_http1_test(1000).unwrap() {\n                            if token == peer_token {\n                                assert!(pool.claim(token).is_none());\n                                assert!(pool.slots[0].lock().unwrap().missed);\n                                break;\n                            }\n                            assert!(pool.claim(token).is_none());\n                        }\n                    }\n                } else if case == 1 {\n                    stop.store(true, Ordering::Release);\n                } else if case == 2 {\n                    assert!(cell.invalidate());\n                } else if case == 3 || case == 7 {\n                    assert!(Instant::now() < deadline);\n                    while Instant::now() < deadline { thread::sleep(Duration::from_millis(1)); }\n                } else if case == 4 {\n                    client.as_ref().unwrap().shutdown(Shutdown::Write).unwrap();\n                    let observer = observer.as_ref().unwrap();\n                    let start = Instant::now();\n                    loop {\n                        assert!(start.elapsed() < Duration::from_secs(5));\n                        if observer.wait_for_http1_test(1000).unwrap() == Some(1 | crate::readiness::ENDED_TOKEN) { break; }\n                    }\n                    assert_eq!(pool.readiness.wait_for_http1_test(20).unwrap(), None);\n                } else if case == 5 {\n                    // Final owner already committed t2 and serialized,\n                    // but the separate pre-write stop/closed gate remains.\n                    pool.close();\n                } else if case == 6 {\n                    assert!(cell.invalidate());\n                } else {\n                    stop.store(true, Ordering::Release);\n                }\n                assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 1, 16514, 1, false));\n                pause.proceed.store(true, Ordering::Release);\n                worker.join().unwrap();\n            });\n            assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + 1));\n            if let Some(mut client) = client {\n                if case == 4 {\n                    let mut wire = Vec::new();\n                    client.read_to_end(&mut wire).unwrap();\n                    assert_eq!(wire.as_slice(), b\"HTTP/1.0 201 Created\\r\\nConnection: close\\r\\nContent-Length: 1\\r\\n\\r\\nx\");\n                    assert!(!cell.cancelled.load(Ordering::Acquire));\n                } else {\n                    assert_unanswered(&mut client);\n                }\n            }\n            if case != 4 { assert!(cell.cancelled.load(Ordering::Acquire)); }\n            let retired = if case < 4 { identity::advance(turn) } else { identity::advance(identity::advance(turn)) };\n            assert_eq!(pool.slots[0].lock().unwrap().turn, retired);\n            assert!(pool.claim(first).is_none());\n            assert!(pool.claim(peer_token).is_none());\n            assert!(pool.is_empty());\n            let issuer = pool.extra.as_ref().unwrap();\n            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n            drop(cell);\n            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        41862
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    #[test]\n    fn actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use crate::server::{assert_unanswered, wait_for_test_flag};\n        use std::net::TcpListener;\n        use std::time::Duration;\n\n        // The notification has really been consumed. Cancellation, stop,\n        // close and expiration now terminate; none may register or MOD.\n        for case in 0..4 {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, lease, sender, mut owner, first) = active_fixture(&pool, &listener);\n            let initial = lease.turn;\n            if case == 3 { owner.deadline = Instant::now().checked_add(Duration::from_secs(4)).unwrap(); }\n            let deadline = owner.deadline;\n            let cell = sender.cell.as_ref().unwrap().clone();\n            let pause = TestPause::new(TestPhase::AfterDrainBeforePeerArm);\n            let released = TestPause::new(TestPhase::Released);\n            *cell.test_pause.lock().unwrap() = Some(pause.clone());\n            assert!(sender.publish().unwrap());\n            let ops = pool.readiness.completion_test_ops();\n            let shared = &pool;\n            thread::scope(|scope| {\n                let worker = scope.spawn(move || {\n                    assert!(shared.complete_active_or_park(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },\n                        active_reply(owner)).is_none());\n                });\n                wait_for_test_flag(&pause.reached);\n                assert!(cell.notification_ack.load(Ordering::Acquire));\n                assert!(matches!(&*cell.state.lock().unwrap(), State::Taken));\n                // The actual counter is empty, with no transfer in this\n                // extra test read; the result has left the mailbox.\n                assert!(!cell.wake().drain_completion().unwrap());\n                {\n                    let slot = pool.slots[0].lock().unwrap();\n                    assert_eq!(slot.turn, initial);\n                    assert!(!slot.missed && slot.parked.is_none());\n                }\n                assert_eq!(pool.readiness.completion_test_ops(), ops);\n                assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 1, 16514, 1, false));\n                if case == 0 { assert!(cell.invalidate()); }\n                else if case == 1 { stop.store(true, Ordering::Release); }\n                else if case == 2 { pool.close(); }\n                else {\n                    assert!(Instant::now() < deadline);\n                    while Instant::now() < deadline { thread::sleep(Duration::from_millis(1)); }\n                }\n                // Independent rendezvous, not another Cell owner. From\n                // here the committed result alone holds the real charge.\n                *cell.test_pause.lock().unwrap() = Some(released.clone());\n                drop(cell);\n                pause.proceed.store(true, Ordering::Release);\n                wait_for_test_flag(&released.reached);\n                assert_unanswered(&mut client);\n                assert!(pool.is_empty());\n                assert_eq!(pool.slots[0].lock().unwrap().turn, identity::advance(initial));\n                assert_eq!(pool.readiness.completion_test_ops(), ops);\n                let issuer = pool.extra.as_ref().unwrap();\n                assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n                released.proceed.store(true, Ordering::Release);\n                worker.join().unwrap();\n            });\n            assert!(pool.claim(first).is_none());\n            assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        41862
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    #[test]\n    fn actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge() {\n        use super::super::{identity, Pool};\n        use crate::{CompletionConfig, Input, RouterBuilder, ServerConfig, Service};\n        use crate::server::wait_for_test_flag;\n        use std::io::{Read, Write};\n        use std::net::{TcpListener, TcpStream};\n        use std::time::Duration;\n\n        let config = ServerConfig::default();\n        let stop = AtomicBool::new(false);\n        let pause = TestPause::new(TestPhase::AfterDrainBeforePeerArm);\n        let phase = pause.clone();\n        let held: Arc<Mutex<Option<Arc<Cell>>>> = Arc::new(Mutex::new(None));\n        let capture = held.clone();\n        let mut router = RouterBuilder::new(&[]);\n        router.add_pattern_with_completion(b\"GET\", b\"/held\", 1, move |_, _, mut sender| {\n            let cell = sender.cell.as_ref().unwrap();\n            *cell.test_pause.lock().unwrap() = Some(phase.clone());\n            // A real extra producer-side Arc, never a second receiver.\n            *capture.lock().unwrap() = Some(cell.clone());\n            assert!(sender.set_status(Status::Created));\n            assert!(sender.append(b\"x\"));\n            assert!(sender.publish().unwrap());\n            Ok(())\n        }, &[]).unwrap();\n        router.add_pattern_with_completion(b\"GET\", b\"/next\", 0, |_, _, mut sender| {\n            assert!(sender.set_status(Status::NoContent));\n            assert!(sender.publish().unwrap());\n            Ok(())\n        }, &[]).unwrap();\n        let router = router.build().unwrap();\n        let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 2).unwrap();\n        pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n        let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();\n        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();\n        client.write_all(b\"GET /held HTTP/1.1\\r\\nHost:x\\r\\n\\r\\n\").unwrap();\n        let (stream, _) = listener.accept().unwrap();\n        pool.admit(stream, None, Instant::now());\n        let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();\n        let lease = pool.claim(first).unwrap();\n        let initial = lease.turn;\n        let resumed = identity::advance(identity::advance(initial));\n        let ops = pool.readiness.completion_test_ops();\n        let shared = &pool;\n        let cell = thread::scope(|scope| {\n            let worker = scope.spawn(move || {\n                shared.serve(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 });\n            });\n            wait_for_test_flag(&pause.reached);\n            let cell = held.lock().unwrap().take().unwrap();\n            assert!(cell.notification_ack.load(Ordering::Acquire));\n            assert!(matches!(&*cell.state.lock().unwrap(), State::Taken));\n            assert!(!cell.wake().drain_completion().unwrap());\n            assert_eq!(pool.readiness.completion_test_ops(), ops);\n            // This later request arrives only after the drain, while the\n            // socket still has its original lasting t0 registration.\n            client.write_all(b\"GET /next HTTP/1.1\\r\\nHost:x\\r\\nConnection: close\\r\\n\\r\\n\").unwrap();\n            assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(first));\n            assert!(pool.claim(first).is_none());\n            {\n                let slot = pool.slots[0].lock().unwrap();\n                assert_eq!(slot.turn, initial);\n                assert!(slot.missed && slot.parked.is_none());\n            }\n            pause.proceed.store(true, Ordering::Release);\n            worker.join().unwrap();\n            cell\n        });\n        // The old t0 data report is not t1 terminal readiness. The first\n        // real response succeeds and the peer returns to lasting t2.\n        let expected = b\"HTTP/1.1 201 Created\\r\\nContent-Length: 1\\r\\n\\r\\nx\";\n        let mut wire = vec![0; expected.len()];\n        client.read_exact(&mut wire).unwrap();\n        assert_eq!(wire.as_slice(), expected);\n        {\n            let slot = pool.slots[0].lock().unwrap();\n            assert_eq!(slot.turn, resumed);\n            assert!(slot.parked.as_ref().unwrap().deferred.is_none() && !slot.missed);\n        }\n        assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + 1));\n        assert!(!cell.cancelled.load(Ordering::Acquire));\n        let issuer = pool.extra.as_ref().unwrap();\n        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n        assert!(issuer.reserve_completion(0, &*pool.open, &stop).is_none());\n        // The wire and active result are gone, but the original producer\n        // owner was retained across the actual write. Only its final drop\n        // returns the same count/byte charge.\n        drop(cell);\n        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));\n\n        assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), identity::pack(0, resumed, false));\n        pool.serve(pool.claim(identity::pack(0, resumed, false).unwrap()).unwrap(),\n            &mut Input { bytes: [0; 1024], next: 0, end: 0 });\n        let mut wire = Vec::new();\n        client.read_to_end(&mut wire).unwrap();\n        assert_eq!(wire.as_slice(), b\"HTTP/1.1 204 No Content\\r\\nConnection: close\\r\\n\\r\\n\");\n        assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + 2));\n        assert!(pool.is_empty());\n        assert_eq!(pool.slots[0].lock().unwrap().turn, resumed + 3);\n        assert!(pool.claim(first).is_none());\n        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 2, false));\n    }\n\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        41862
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "    #[test]\n    fn actual_active_completion_failure_retires_before_last_charge_disposal() {\n        use super::super::Pool;\n        use crate::{CompletionConfig, Input, ServerConfig, Service};\n        use crate::server::{assert_unanswered, wait_for_test_flag};\n        use std::net::TcpListener;\n        use std::os::fd::AsRawFd;\n\n        for fail_mod in [false, true] {\n            let config = ServerConfig::default();\n            let stop = AtomicBool::new(false);\n            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();\n            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();\n            let listener = TcpListener::bind(\"127.0.0.1:0\").unwrap();\n            let (mut client, lease, sender, owner, _) = active_fixture(&pool, &listener);\n            let pause = TestPause::new(TestPhase::Released);\n            *sender.cell.as_ref().unwrap().test_pause.lock().unwrap() = Some(pause.clone());\n            assert!(sender.publish().unwrap());\n            // No retained test Cell Arc: only the receiver or transferred\n            // result can keep this charge after actual slot retirement.\n            if fail_mod {\n                pool.readiness.remove(lease.connection.stream.as_raw_fd()).unwrap();\n            } else {\n                assert!(owner.receiver.cell.as_ref().unwrap().wake().ring_completion().unwrap());\n            }\n            let shared = &pool;\n            thread::scope(|scope| {\n                let worker = scope.spawn(move || {\n                    assert!(shared.complete_active_or_park(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },\n                        active_reply(owner)).is_none());\n                });\n                wait_for_test_flag(&pause.reached);\n                assert_unanswered(&mut client);\n                assert!(pool.is_empty());\n                let issuer = pool.extra.as_ref().unwrap();\n                assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n                assert!(issuer.reserve_completion(0, &*pool.open, &stop).is_none());\n                pause.proceed.store(true, Ordering::Release);\n                worker.join().unwrap();\n            });\n            assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 1, false));\n        }\n    }\n\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        44426
+      ]
+    },
+    {
+      "path": "src/pool/completion.rt",
+      "old": "            test_pause: Mutex::new(None),\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        46275
+      ]
+    },
+    {
+      "path": "src/pool.rt",
+      "old": "\n                let pause = reply.owner.receiver.pause_handle();\n",
+      "new": "\n",
+      "count": 1,
+      "offsets_bytes": [
+        33531
+      ]
+    },
+    {
+      "path": "src/pool.rt",
+      "old": "\n                { completion::TestPause::reach(pause, completion::TestPhase::Released); }\n",
+      "new": "\n",
+      "count": 1,
+      "offsets_bytes": [
+        33619
+      ]
+    },
+    {
+      "path": "src/pool.rt",
+      "old": "\n        { result.pause(completion::TestPhase::AfterDrainBeforePeerArm); }\n",
+      "new": "\n",
+      "count": 1,
+      "offsets_bytes": [
+        33770
+      ]
+    },
+    {
+      "path": "src/pool.rt",
+      "old": "\n        { result.pause(completion::TestPhase::PeerArmed); }\n",
+      "new": "\n",
+      "count": 1,
+      "offsets_bytes": [
+        34909
+      ]
+    },
+    {
+      "path": "src/pool.rt",
+      "old": "\n                { result.pause(completion::TestPhase::Released); }\n",
+      "new": "\n",
+      "count": 1,
+      "offsets_bytes": [
+        36266
+      ]
+    },
+    {
+      "path": "src/pool.rt",
+      "old": "\n        { wire.pause(completion::TestPhase::BeforeWrite); }\n",
+      "new": "\n",
+      "count": 1,
+      "offsets_bytes": [
+        36350
+      ]
+    },
+    {
+      "path": "src/pool.rt",
+      "old": "\n            { wire.pause(completion::TestPhase::Released); }\n",
+      "new": "\n",
+      "count": 1,
+      "offsets_bytes": [
+        37012
+      ]
+    },
+    {
+      "path": "src/pool.rt",
+      "old": "\n        let pause = result.pause_handle();\n",
+      "new": "\n",
+      "count": 1,
+      "offsets_bytes": [
+        37688
+      ]
+    },
+    {
+      "path": "src/pool.rt",
+      "old": "\n        { completion::TestPause::reach(pause, completion::TestPhase::Released); }\n",
+      "new": "\n",
+      "count": 1,
+      "offsets_bytes": [
+        37746
+      ]
+    },
+    {
+      "path": "tests/readiness_identity/check_proofs.py",
+      "old": "    \"fang::pool::completion::tests::actual_active_completion_failure_retires_before_last_charge_disposal\",\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        15134
+      ]
+    },
+    {
+      "path": "tests/readiness_identity/check_proofs.py",
+      "old": "    \"fang::pool::completion::tests::actual_active_completion_peer_report_stop_cancel_deadline_and_half_close\",\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        15134
+      ]
+    },
+    {
+      "path": "tests/readiness_identity/check_proofs.py",
+      "old": "    \"fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge\",\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        15134
+      ]
+    },
+    {
+      "path": "tests/readiness_identity/check_proofs.py",
+      "old": "    \"fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge\",\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        15134
+      ]
+    },
+    {
+      "path": "tests/readiness_identity/check_proofs.py",
+      "old": "    \"fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer\",\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        15134
+      ]
+    },
+    {
+      "path": "tests/readiness_identity/check_proofs.py",
+      "old": "    \"fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park\",\n",
+      "new": "",
+      "count": 1,
+      "offsets_bytes": [
+        15359
+      ]
+    },
+    {
+      "path": "tests/readiness_identity/check_proofs.py",
+      "old": "    \"fang::pool::completion::tests::actual_active_completion_cancelled_before_read_parks_and_keeps_real_notification\",\n",
+      "new": "    \"fang::pool::completion::tests::actual_active_completion_busy_empty_and_full_wakes_park\",\n    \"fang::pool::completion::tests::actual_active_completion_cancelled_before_read_parks_and_keeps_real_notification\",\n",
+      "count": 1,
+      "offsets_bytes": [
+        14902
+      ]
+    },
+    {
+      "path": "tests/readiness_identity/check_proofs.py",
+      "old": "    \"fang::pool::completion::tests::actual_active_completion_transfers_exact_nonce_and_retains_cancelled_owner\",\n",
+      "new": "    \"fang::pool::completion::tests::actual_active_completion_reuses_turns_and_rearms_peer\",\n    \"fang::pool::completion::tests::actual_active_completion_transfers_exact_nonce_and_retains_cancelled_owner\",\n",
+      "count": 1,
+      "offsets_bytes": [
+        15228
+      ]
+    },
+    {
+      "path": "tests/readiness_identity/check_proofs.py",
+      "old": "    \"fang::pool::completion::tests::busy_receiver_preserves_real_oneshot_wake_until_rearm\",\n",
+      "new": "    \"fang::pool::completion::tests::actual_pool_one_count_ready_before_add_legacy_path\",\n    \"fang::pool::completion::tests::busy_receiver_preserves_real_oneshot_wake_until_rearm\",\n",
+      "count": 1,
+      "offsets_bytes": [
+        16383
+      ]
+    },
+    {
+      "path": "tests/readiness_identity/shard_gate.py",
+      "old": "len(native_names)==len(set(native_names))==320",
+      "new": "len(native_names)==len(set(native_names))==317",
+      "count": 1,
+      "offsets_bytes": [
+        6623
+      ]
+    }
+  ],
+  "native_rosters": {
+    "canonical_count": 317,
+    "witness_count": 320,
+    "prior_count": 308,
+    "canonical_contains_all_prior": true,
+    "witness_contains_all_prior": true,
+    "canonical_names_sha256": "fd4ff51d8637e65c5f294893a0a480015e9bdc1786d7a9e3034028df54a0b0a9",
+    "witness_names_sha256": "b4368ea8d91a1e7372d1e4f3eaf97808ac9f1b02e1548814e3090031c4d202ec",
+    "canonical_new_names": [
+      "fang::pool::completion::tests::actual_active_completion_busy_empty_and_full_wakes_park",
+      "fang::pool::completion::tests::actual_active_completion_cancelled_before_read_parks_and_keeps_real_notification",
+      "fang::pool::completion::tests::actual_active_completion_declines_old_peer_reports_nonce_and_terminal_turn",
+      "fang::pool::completion::tests::actual_active_completion_reuses_turns_and_rearms_peer",
+      "fang::pool::completion::tests::actual_active_completion_transfers_exact_nonce_and_retains_cancelled_owner",
+      "fang::pool::completion::tests::actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal",
+      "fang::pool::completion::tests::actual_completion_ring_error_never_acknowledges_publication",
+      "fang::pool::completion::tests::actual_pool_one_count_ready_before_add_legacy_path",
+      "fang::readiness::completion_wake_requires_real_ack_and_single_counter"
+    ],
+    "witness_new_names": [
+      "fang::pool::completion::tests::actual_active_completion_cancelled_before_read_parks_and_keeps_real_notification",
+      "fang::pool::completion::tests::actual_active_completion_declines_old_peer_reports_nonce_and_terminal_turn",
+      "fang::pool::completion::tests::actual_active_completion_failure_retires_before_last_charge_disposal",
+      "fang::pool::completion::tests::actual_active_completion_peer_report_stop_cancel_deadline_and_half_close",
+      "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge",
+      "fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge",
+      "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
+      "fang::pool::completion::tests::actual_active_completion_transfers_exact_nonce_and_retains_cancelled_owner",
+      "fang::pool::completion::tests::actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal",
+      "fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park",
+      "fang::pool::completion::tests::actual_completion_ring_error_never_acknowledges_publication",
+      "fang::readiness::completion_wake_requires_real_ack_and_single_counter"
+    ]
+  },
+  "canonical_mutants": [
+    {
+      "id": "ack-before-actual-ring",
+      "path": "src/pool/completion.rt",
+      "shard": 0,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park",
+        "fang::pool::completion::tests::actual_completion_ring_error_never_acknowledges_publication"
+      ],
+      "old": "        match cell.wake().ring_completion() {",
+      "new": "        cell.notification_ack.store(true, Ordering::Release);\n        match cell.wake().ring_completion() {",
+      "mutant_blob": "ea96ba4ab13dff19baa897417df2e7b53e9372ca",
+      "mutant_sha256": "39512fe6076c2a61c2d2d4c3ce928abcde6b720b2018687843453990e1dac7a1",
+      "tree": "3f8557a0b77dca1a7b9f17eca9409aead7d79b0a",
+      "witness_tree": "25dad060274002fc094596cc3bba610466228cdb",
+      "witness_mutant_blob": "8502a9e7bae60d058de8dc4ff13a3471cefdae56",
+      "witness_mutant_sha256": "09f569711ff61df6445727e62fca7bbd3911f5e694e97d9e6d54cc029f8af91a"
+    },
+    {
+      "id": "full-ring-is-not-ack",
+      "path": "src/pool/completion.rt",
+      "shard": 0,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park"
+      ],
+      "old": "            Ok(false) => (),\n            Err(error) => {\n                // No fake notification success.",
+      "new": "            Ok(false) => cell.notification_ack.store(true, Ordering::Release),\n            Err(error) => {\n                // No fake notification success.",
+      "mutant_blob": "cd816dfa7bc5c38b1270888e834eec5d0b6c2037",
+      "mutant_sha256": "d8b35e67f2a86c3c71f1613095b65cdf0f8a0602ec41b1fcf0c0d96f3faad7db",
+      "tree": "6c9c89547dd51a0159016ea579987c88c9741f7d",
+      "witness_tree": "f6f13f7337c5692cf2b60563b0b7702a29ac201c",
+      "witness_mutant_blob": "0da05b6202933fac357e9d0507c1d176a2915d04",
+      "witness_mutant_sha256": "bb5b264eaef61584655ce204d5b7ee0cfb139fb813c374329fd7e98f1b8c6fe6"
+    },
+    {
+      "id": "strict-read-count",
+      "path": "src/readiness.rt",
+      "shard": 0,
+      "required_native_failures": [
+        "fang::readiness::completion_wake_requires_real_ack_and_single_counter",
+        "fang::pool::completion::tests::actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal"
+      ],
+      "old": "        Ok(8) if u64::from_le_bytes(count) == 1 => Ok(true),",
+      "new": "        Ok(8) => Ok(true),",
+      "mutant_blob": "b8f19b73f7b960698490139176a4ee01c4df6382",
+      "mutant_sha256": "94096bf035d9bf50e1440cc88536195b9a42c4786dc0d0ba90a1cb2fd3b576eb",
+      "tree": "c03ab48abdb2198f077d249923059cd362396704",
+      "witness_tree": "853eda2345db5be49fb90b1a89771176514b3fcd",
+      "witness_mutant_blob": "5be528da5b09838cc75a392692340eccf15d5d1e",
+      "witness_mutant_sha256": "8b726a4975ff04d72a578a65692ec36ad0dd9c766e919fdca8f5934591b1f843"
+    },
+    {
+      "id": "busy-must-not-consume",
+      "path": "src/pool/completion.rt",
+      "shard": 0,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park"
+      ],
+      "old": "            let mut state = match cell.state.try_lock() {\n                Ok(state) => state,\n                Err(_) => return ActiveReceive::Untouched,\n            };",
+      "new": "            let mut state = match cell.state.try_lock() {\n                Ok(state) => state,\n                Err(_) => return ActiveReceive::Terminal,\n            };",
+      "mutant_blob": "4724153f0103194d7544abdf833feb6f3b70dacf",
+      "mutant_sha256": "671664471818a8ecc1a628d4cf5cf32459ad81b15be28d687b48a84acac4fdcb",
+      "tree": "9541163edf2a55c5c70a3df6c9f11361a26eaa9b",
+      "witness_tree": "731c95e1a6bc636faa960b053dad7b0eb899b5b5",
+      "witness_mutant_blob": "367a47befa0ec0dd879ff3ff81c1fa752424f726",
+      "witness_mutant_sha256": "89bddc2060853d7da8ebd278498ca6ebca6486780a91a7e70cb8c9d9a57d3163"
+    },
+    {
+      "id": "read-no-transfer-untouched",
+      "path": "src/pool/completion.rt",
+      "shard": 0,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park"
+      ],
+      "old": "                Ok(false) => return ActiveReceive::Untouched,",
+      "new": "                Ok(false) => return ActiveReceive::Terminal,",
+      "mutant_blob": "cd83ff8fbd0e286aeb14867147d1656916e73724",
+      "mutant_sha256": "b21e6873013379769fa967688dc261c5f3f21db0bda09adf548ba361a222076d",
+      "tree": "6479cac9244e7c66536d798fb7bb3ca5fa134185",
+      "witness_tree": "1a93c051ef666e2e0147c5e207b93cd960e5633a",
+      "witness_mutant_blob": "e725508747c5a4506bfbb710601083be656479bb",
+      "witness_mutant_sha256": "8a575ee5b2c6641eb1c16220232009b6ccd31feca55bc93e441421823021f37d"
+    },
+    {
+      "id": "source-registration-witness",
+      "path": "src/pool.rt",
+      "shard": 0,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
+        "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge"
+      ],
+      "old": "        let result = match reply.owner.receiver.take_notified(nonce) {",
+      "new": "        let source = reply.owner.receiver.fd();\n        let source_token = identity::pack(lease.index, turn, true).unwrap();\n        self.readiness.add(source, source_token).unwrap();\n        self.readiness.remove(source).unwrap();\n        let result = match reply.owner.receiver.take_notified(nonce) {",
+      "mutant_blob": "49a9727323aab97ab54a39700f9a61eea84af36e",
+      "mutant_sha256": "26075c8d20d6494cc659894d43fbc8d480e132a6aa955dbfca931d53daf0860f",
+      "tree": "33575d28caf7fbf249f5caeccbb899fe703e616e",
+      "witness_tree": "6acc982aaea9908c2cac6ef8dff09ba2a8af4cf2",
+      "witness_mutant_blob": "71358a1810779f712ee1d81d65557deec5a8158d",
+      "witness_mutant_sha256": "19828fa0539ab46245a8b64c779cbb3ee5c02019dbea4e68c1f40595374c9039"
+    },
+    {
+      "id": "active-owner-nonce",
+      "path": "src/pool/completion.rt",
+      "shard": 1,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_transfers_exact_nonce_and_retains_cancelled_owner"
+      ],
+      "old": "        self.cell.as_ref().map_or(false, |cell| cell.charge().nonce() == nonce\n            && !cell.cancelled.load(Ordering::Acquire))",
+      "new": "        self.cell.as_ref().map_or(false, |cell| !cell.cancelled.load(Ordering::Acquire))",
+      "mutant_blob": "e7d323244e1fda9def65f391f5d24b6bb641488d",
+      "mutant_sha256": "61566c942eb7a004923e826cebe9649244ed3a6e5d611e6cc504ddd59163d0fa",
+      "tree": "3bbc90dec6e29ae61267c095dd9e1aff3592f75a",
+      "witness_tree": "22b97a7f6cf1eabc12a8a8baa17fc064c7dc8c98",
+      "witness_mutant_blob": "55c1398b69b0d1842225fccaabe8aae3b08bfe12",
+      "witness_mutant_sha256": "6714ddf18602a676fd639f680a2b23614117816418c44737693193cd03351924"
+    },
+    {
+      "id": "decline-old-peer-markers",
+      "path": "src/pool.rt",
+      "shard": 1,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_declines_old_peer_reports_nonce_and_terminal_turn"
+      ],
+      "old": "            && !lease.connection.ended && lease.connection.deferred.is_none()\n            && lease.connection.session.is_none() && self.may_continue()",
+      "new": "            && lease.connection.deferred.is_none()\n            && lease.connection.session.is_none() && self.may_continue()",
+      "mutant_blob": "8b2a31bc7b26e97ab387c4f608c8912230835cf5",
+      "mutant_sha256": "e5d4aa645330e98e37c36354996df0f2b73c4c015383673ebb93ceb591308579",
+      "tree": "8f7dc109605907098f44660df9747297ee2475f9",
+      "witness_tree": "aff504ab8600cf4beb549d40c30588bedb7dff81",
+      "witness_mutant_blob": "e231350d8fe0c97102e5b0f47540827e47366353",
+      "witness_mutant_sha256": "107c70dc35d9b3b3eb5175e170459018919fc52a6411a8f0a2e9780b6bfa0153"
+    },
+    {
+      "id": "decline-old-missed",
+      "path": "src/pool.rt",
+      "shard": 1,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_declines_old_peer_reports_nonce_and_terminal_turn"
+      ],
+      "old": "                identity::same_turn(slot.turn, lease.turn) && !slot.missed && slot.parked.is_none()\n            };",
+      "new": "                identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n            };",
+      "mutant_blob": "d21a4f3411b9cac33f6ae7ef65e64896f2939976",
+      "mutant_sha256": "3d1b643bd363e819ca818c96987fc39b88857dc9c85439cc088a53db95912539",
+      "tree": "120b8b3fdfb2d8747da4d5c6136890b0bd67554a",
+      "witness_tree": "85c589c0ef3d50224beffd87b0487758acd38146",
+      "witness_mutant_blob": "442b78352c9c708c3b49ebaca857ba492a3c1bbb",
+      "witness_mutant_sha256": "7c5ebc7180472a13932f62bd74f0734bba1fe14abdd70dce5f527b2e79e2b3fb"
+    },
+    {
+      "id": "second-turn",
+      "path": "src/pool.rt",
+      "shard": 1,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
+        "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge"
+      ],
+      "old": "        let resumed = identity::advance(turn);",
+      "new": "        let resumed = turn;",
+      "mutant_blob": "6d42ebf2b521ce8ab3242c88e8ce5beda9e86958",
+      "mutant_sha256": "35976e3fd9834dd7443d6d2652733980c02c317b8cc4683fe8e19aff34d8872f",
+      "tree": "bb5c9a82b526c88f795a73dad0df99ecd75d191c",
+      "witness_tree": "7ae9c96d80098571437b084e60eb8ff5eb9ef7d6",
+      "witness_mutant_blob": "d990ee76eeab31c0c08074c1e5f29c9e1172ec44",
+      "witness_mutant_sha256": "56fcd7c59d41616375b9f7270210171e94129fffd1493f26ac40c1a4098926f4"
+    },
+    {
+      "id": "real-peer-mod",
+      "path": "src/pool.rt",
+      "shard": 1,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
+        "fang::pool::completion::tests::actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal",
+        "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge"
+      ],
+      "old": "                self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), peer_token).is_ok()\n            } else { false }",
+      "new": "                true\n            } else { false }",
+      "mutant_blob": "a260b0ef6cd65e218a1d575ae1f95acf933c21b5",
+      "mutant_sha256": "a9e0992977ce3f9ab47b35a0a582eb245d72846b8ac606ce6c458429910aeb8b",
+      "tree": "69b1cb7303902d19551c5b851a9f10b85f018395",
+      "witness_tree": "57a7cb3a85e39c62716834cec58ce4848543584a",
+      "witness_mutant_blob": "1b43ca02fe72bee26f83ac5c64ac6f49a6f32e51",
+      "witness_mutant_sha256": "61178e9d4b7a7035324cd09a54837cdeae3f1596ba1c8badf44ade29a60f81ae"
+    },
+    {
+      "id": "actual-new-peer-cancellation",
+      "path": "src/pool.rt",
+      "shard": 1,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_peer_report_stop_cancel_deadline_and_half_close"
+      ],
+      "old": "            let valid = identity::same_turn(slot.turn, lease.turn) && !slot.missed && slot.parked.is_none()\n                && self.may_continue()",
+      "new": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue()",
+      "mutant_blob": "2c3834aef92fb2014c74974aee8c833f114ce49d",
+      "mutant_sha256": "7180e8c87e32b659b31c29fb594bbe683c2af8a3346a7ebdfd2b8c92f9a26b36",
+      "tree": "0840ae358a954b282eec1319b278e18ab1820e33",
+      "witness_tree": "c17a005cde076c58c4eef919ebe20c0edb6402b2",
+      "witness_mutant_blob": "59df70df0f9b9146e3899dafb2ed7f5c526a3d7e",
+      "witness_mutant_sha256": "6c6c25f7080f174e0134ceec5ed8fcb48e7ea93c0d3299361b0f26b927df5e95"
+    },
+    {
+      "id": "force-lasting-rearm",
+      "path": "src/pool.rt",
+      "shard": 2,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
+        "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge"
+      ],
+      "old": "        lease.connection.ended = false;\n        lease.connection.drained = false;\n        let reuse = reply.reuse && self.may_continue();",
+      "new": "        lease.connection.ended = false;\n        let reuse = reply.reuse && self.may_continue();",
+      "mutant_blob": "e4b56f3223ec430ba4983bff9522a612f7d516b2",
+      "mutant_sha256": "d79d1fdf71dca73eb4de32a0ef78b4b67c525ca8cd94af5d501b78dbfd5eb363",
+      "tree": "6914d90da2a3b15febbf97e98412913a1c4b8339",
+      "witness_tree": "41e4713ad46ce01a89ff3b77c73ec99c24ccaabf",
+      "witness_mutant_blob": "b2416866a33325fa498eb12dd3c9f466400f3aa7",
+      "witness_mutant_sha256": "9a4a850b0d921dbe5d5b81ec07369caf4caf09f42ce7344dbb5149900703deb9"
+    },
+    {
+      "id": "last-prewrite-cancel",
+      "path": "src/pool.rt",
+      "shard": 2,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_peer_report_stop_cancel_deadline_and_half_close"
+      ],
+      "old": "                && !self.closed.load(Ordering::Acquire) && wire.active_live(nonce) =>\n                write_response",
+      "new": "                && !self.closed.load(Ordering::Acquire) =>\n                write_response",
+      "mutant_blob": "ef4239dcb335e61b99a4e28fdca9a4849013b070",
+      "mutant_sha256": "2f7ab9b7def4e15dc3def64a4327f9baec5707a2e04da7facfd29e6924b27ba4",
+      "tree": "4bdd75ac6b5ffd397bd4c7cf45011fe548a02607",
+      "witness_tree": "c55747a0e1d90d47f8a7595a84cd782e770b450d",
+      "witness_mutant_blob": "54ec622134bef8f89734bf02facb5f1f18455ba3",
+      "witness_mutant_sha256": "1acc84606ff05104688fd4ceed1457f791c737950d14919d550300b6cc2c5124"
+    },
+    {
+      "id": "result-cancel-latch",
+      "path": "src/pool.rt",
+      "shard": 2,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal"
+      ],
+      "old": "        result.invalidate();\n        self.release(lease);\n        drop(result);",
+      "new": "        self.release(lease);\n        drop(result);",
+      "mutant_blob": "f9794805802b6d3a738d8b6afd0a9084215a84ca",
+      "mutant_sha256": "039431a93d8b0abd60e4feab0365a73ece8c140b6209332e7174c01c64628549",
+      "tree": "15e1de906d54059ebacea1ad31fcd51940607d0d",
+      "witness_tree": "0ae4e38783fdae0e195708d4ea59874d51a3efb7",
+      "witness_mutant_blob": "259aacd3ad2ed8501c001df04b60cd655e4c3f31",
+      "witness_mutant_sha256": "ab3ce0071aad48771ef0e070525e7398668c2a5dd86a8be8821ad200e5189e5f"
+    },
+    {
+      "id": "terminal-receiver-early-charge",
+      "path": "src/pool.rt",
+      "shard": 2,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_failure_retires_before_last_charge_disposal"
+      ],
+      "old": "                reply.owner.receiver.invalidate();\n                self.release(lease);\n                drop(reply);",
+      "new": "                reply.owner.receiver.invalidate();\n                drop(reply);\n                self.release(lease);",
+      "mutant_blob": "a199667fd843ed58c1dd4a614d97e4c7caa7882c",
+      "mutant_sha256": "70afc27e4b0a59db217fdce1b21a33eebdd4f525dc2f9ad06c545f01b4acb114",
+      "tree": "f1c63d9458ccade52dc7996c61bf32847e712c62",
+      "witness_tree": "0e2c180189fded630a4cd060f39f70178de9973a",
+      "witness_mutant_blob": "a5aede4fb2fea158fb6b74306b252956bf9dd43e",
+      "witness_mutant_sha256": "9f24e3ba16da841007c6ab48d614326294187fae865fe912d82c5300fbe1eaa5"
+    },
+    {
+      "id": "committed-result-early-charge",
+      "path": "src/pool.rt",
+      "shard": 2,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_failure_retires_before_last_charge_disposal",
+        "fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge"
+      ],
+      "old": "        result.invalidate();\n        self.release(lease);\n        drop(result);",
+      "new": "        result.invalidate();\n        drop(result);\n        self.release(lease);",
+      "mutant_blob": "dd576bb085893508908f504a488c5fecc42f69fe",
+      "mutant_sha256": "77922908bf4f611da7411a7d66cabd9a4a475d9e0bb4aaf2155d4bdcf37f0e6a",
+      "tree": "03be0218f6353cbda5825c4f1237f6ed79e79a70",
+      "witness_tree": "478bedb3f313f57f20052c103f59573834c73d71",
+      "witness_mutant_blob": "9258a7ca8e1ad245d6f0a4500f135e29a87010a7",
+      "witness_mutant_sha256": "1c2cdc46a65496cabddd4c20382aab94c002d842bc07bf20e89adae266e460a5"
+    },
+    {
+      "id": "postdrain-cancelled-owner-before-peer-arm",
+      "path": "src/pool.rt",
+      "shard": 3,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge"
+      ],
+      "old": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "new": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "mutant_blob": "a643b2cd71b26dc6ef378000361d241017ab06a7",
+      "mutant_sha256": "acce76748db20a63838cba0db5e8f303a07cce311fb451b94e129ea8e360ba0c",
+      "tree": "0ed02461caa7bde31746fc4e6cc803a6992d6332",
+      "witness_tree": "7e0c617f85e4dedb2fc460c2299792aea71140ed",
+      "witness_mutant_blob": "76a6407997c03a1c477f3138d6ddc743e472faa0",
+      "witness_mutant_sha256": "084ef2c1e6f1318725209e6bfbcd40d63c7d3a65df58ab384bacd2fb19583952"
+    },
+    {
+      "id": "postdrain-stop-close-before-peer-arm",
+      "path": "src/pool.rt",
+      "shard": 3,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge"
+      ],
+      "old": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "new": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "mutant_blob": "3e899cf401a18666264da6a5797a18b0c22f3f98",
+      "mutant_sha256": "e0d6ca15d22b6bebec6d4f93995afd26f36573d834698be33532edf7cc7aa970",
+      "tree": "6fa5ff2bb2aba6d758a3ff33b7335d9905016269",
+      "witness_tree": "563181eeb23ea5d9404d231a26936287d1979406",
+      "witness_mutant_blob": "5953db6c5ef185c1c2b901f9005d5187d35e3782",
+      "witness_mutant_sha256": "6278708ee30242a127e5e6337369ebeb3198ab33151ef843bc82ef10feec48cb"
+    },
+    {
+      "id": "postdrain-expired-before-peer-arm",
+      "path": "src/pool.rt",
+      "shard": 3,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge"
+      ],
+      "old": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "new": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce);",
+      "mutant_blob": "9550e864d37dda89daa5b764b3b9c9f9036d703e",
+      "mutant_sha256": "1bbf8ce6b2aa3b58aef166f2e492e280e954666cd41b4494419968117370217e",
+      "tree": "711f5d1f9f31daaddfa4f26a04520b0c9bada02c",
+      "witness_tree": "0de95ad311cced8f08663d39f0648bb865e6dabe",
+      "witness_mutant_blob": "b29adb1719bb3d59348320205392b5199220e7ad",
+      "witness_mutant_sha256": "00cfae4d473014f745256629867193399533def1fc47475dc7319a67a27aecc9"
+    },
+    {
+      "id": "postdrain-old-data-is-not-new-peer-cancellation",
+      "path": "src/pool.rt",
+      "shard": 3,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge"
+      ],
+      "old": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "new": "            let valid = identity::same_turn(slot.turn, lease.turn) && !slot.missed && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "mutant_blob": "41bf47079e7f53808f4bde86e51527e2223962f2",
+      "mutant_sha256": "b011d9883795fe4bd86d95d9199550931b8829164af99a8f22f763c194409849",
+      "tree": "600299cbb0ef9c05a7685dbea7afa995a75bdec9",
+      "witness_tree": "c19caa3c074b6a41cbd8d167bf988d01306a390e",
+      "witness_mutant_blob": "90ba860752adad9cf004230f1f7f232a71af9414",
+      "witness_mutant_sha256": "8f47e0e8991cf94dd0a45b0f378b03356dc37dc1ddc58f15cc5c647517d37bef"
+    },
+    {
+      "id": "pre-read-refusal-must-not-drain",
+      "path": "src/pool/completion.rt",
+      "shard": 3,
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_cancelled_before_read_parks_and_keeps_real_notification",
+        "fang::pool::completion::tests::actual_active_completion_transfers_exact_nonce_and_retains_cancelled_owner"
+      ],
+      "old": "            if !cell.notification_ack.load(Ordering::Acquire) ||\n                cell.cancelled.load(Ordering::Acquire) || cell.charge().nonce() != nonce {\n                return ActiveReceive::Untouched;\n            }",
+      "new": "            if !cell.notification_ack.load(Ordering::Acquire) ||\n                cell.cancelled.load(Ordering::Acquire) || cell.charge().nonce() != nonce {\n                let _ = cell.wake().drain_completion();\n                return ActiveReceive::Untouched;\n            }",
+      "mutant_blob": "d240bed3590d79323613317d5d90a13c92b82d9d",
+      "mutant_sha256": "dc7e29e65e40245a0fc6bb51268033de7dae1930d50f1b704b59a41024a2a311",
+      "tree": "678e0673d794813a369bb4b0bf671202c1c949ce",
+      "witness_tree": "3b692693ce1e5ba55e141028ae79d6dd32fca11a",
+      "witness_mutant_blob": "d5c56cb535a89274615964c38d6e1be124312eb9",
+      "witness_mutant_sha256": "2b52d83f7677ea8b87231687938dbd661768304401372eafe38d4c3fae442b49"
+    }
+  ]
+}
