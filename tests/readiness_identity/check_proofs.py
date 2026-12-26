@@ -76,7 +76,7 @@ CRASH_LINE = LINE_PREFIX + (
 )
 # Exact native inventory of this root revision: the independently observed
 # 293 existing root cases plus the 15 completion/route/ownership cases
-# and nine actual active-notification/owner cases.
+# and twelve actual active-notification/owner cases.
 # Adding or removing a root native test requires an intentional update.
 NATIVE_NAMES = (
     "fang::a_full_send_buffer_does_not_change_the_response",
@@ -231,9 +231,12 @@ NATIVE_NAMES = (
     "fang::pool::adaptive_retires_only_uncalled_resting_workers",
     "fang::pool::an_incomplete_followup_ends_with_the_drain",
     "fang::pool::close_reaches_a_resting_worker",
+    "fang::pool::completion::tests::actual_active_completion_cancelled_before_read_parks_and_keeps_real_notification",
     "fang::pool::completion::tests::actual_active_completion_declines_old_peer_reports_nonce_and_terminal_turn",
     "fang::pool::completion::tests::actual_active_completion_failure_retires_before_last_charge_disposal",
     "fang::pool::completion::tests::actual_active_completion_peer_report_stop_cancel_deadline_and_half_close",
+    "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge",
+    "fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge",
     "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
     "fang::pool::completion::tests::actual_active_completion_transfers_exact_nonce_and_retains_cancelled_owner",
     "fang::pool::completion::tests::actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal",

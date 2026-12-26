@@ -772,6 +772,8 @@ impl<'a> Pool<'a> {
             }
             completion::ActiveReceive::Committed(result) => result,
         };
+        #[cfg(test)]
+        { result.pause(completion::TestPhase::AfterDrainBeforePeerArm); }
         // The transferred cell, not a producer-supplied token, supplies
         // the actual nonce. Revalidate the unique active owner after read.
         let armed = {
