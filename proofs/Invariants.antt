@@ -2,9 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
-from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given,
+from Rattle.fang.crate.given use content_length-decode-given, context-slots-place-given, hpack_context-impl-Table-evict_to-given,
     protocol-head_lines-impl-Lines-run-given
 from Rattle.fang.specs use capped_decimal, hpack_trim
+from Rattle.fang.specs.ContextSlots use Refuses
 from Rattle.fang.specs.HeadLines use plain
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from native.List use length, take
@@ -36,4 +37,12 @@ hpack_context-impl-Table-evict_to = record {
       × (now.self.old.max ≡ now.args.self.old.max)
       × (now.self.old.allowed ≡ now.args.self.old.allowed);
   evict-measure = λ now. now.self.bytes;
+}
+
+-- The predicate has refused every slot before the current one.
+abbrev pub context-slots-place {𝓁} : (g : _) → context-slots-place-given {𝓁, _} g
+context-slots-place g = record {
+  loop-index = λ now.
+      now.index ≤ now.len × Refuses (g.F-Fn.post now.args.accepts) now.args.slots.old now.index;
+  loop-index-measure = λ now. now.len - now.index;
 }

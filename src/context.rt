@@ -1,6 +1,9 @@
-use std::any::Any;
+mod slots;
+#[cfg(test)]
+mod tests;
 
-const SLOT_LIMIT: usize = 32;
+use slots::Place;
+use std::any::Any;
 
 /// Recoverable application failures with fixed, payload-free wire representations.
 ///
@@ -40,13 +43,14 @@ impl RequestValues {
 
     /// Replace the value of the same type, even if all 32 distinct slots are occupied.
     pub fn insert<T: Any + Drop + 'static>(&mut self, value: T) -> Result<(), RequestValuesError> {
-        if let Some(old) = self.get_mut::<T>() {
-            *old = value;
-            return Ok(());
+        match slots::place(&mut self.slots, |slot: &Box<dyn Any>| slot.downcast_ref::<T>().is_some()) {
+            Place::Held(slot) => *slot.downcast_mut::<T>().unwrap() = value,
+            Place::Free(slots) => {
+                let slot: Box<dyn Any> = Box::new(value);
+                slots.push(slot);
+            }
+            Place::Full => return Err(RequestValuesError::Full),
         }
-        if self.slots.len() >= SLOT_LIMIT { return Err(RequestValuesError::Full); }
-        let slot: Box<dyn Any> = Box::new(value);
-        self.slots.push(slot);
         Ok(())
     }
 

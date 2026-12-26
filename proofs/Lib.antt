@@ -1,17 +1,20 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod ContextSlots
 pub mod Framing
 pub mod HeadLines
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Bool use true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
+from Rattle.fang.crate.proofs.ContextSlots use refuses_one_more, same_answer
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
@@ -21,6 +24,7 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-d
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as context-slots-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-default_tactic
@@ -123,3 +127,23 @@ suspend-timer-timerfd_settime-requires-clause-bytes_3 _ = refl
 pub suspend-timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
     needs.suspend-timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
 suspend-timer-timerfd_settime-requires-clause-buffer_4 _ = refl
+
+pub context-slots-place-loop-index-preserved {𝓁} : needs.context-slots-place-loop-index-preserved-goal {𝓁}
+context-slots-place-loop-index-preserved g known =
+    let index = known.loop-index.index in
+    let slot = known.element-value.value in
+    let found : HasAt known.args.slots.old index slot = grind known.element-value.is in
+    (grind, refuses_one_more (g.F-Fn.post known.args.accepts) known.args.slots.old index known.index.result
+      slot known.accepts.result grind found known.if-accepts.is known.accepts.ensures.value known.loop-index.invariant.1)
+
+pub context-slots-place-returns-then-accepts-clause-lends {𝓁} :
+    needs.context-slots-place-returns-then-accepts-clause-lends-goal {𝓁}
+context-slots-place-returns-then-accepts-clause-lends _ known =
+    (known.loop-index.index, (grind known.element-value-2.is, grind known.end-value))
+
+pub context-slots-place-returns-then-accepts-clause-answers {𝓁} :
+    needs.context-slots-place-returns-then-accepts-clause-answers-goal {𝓁}
+context-slots-place-returns-then-accepts-clause-answers g known =
+    same_answer (g.F-Fn.post known.args.accepts) known.element-value.value known.element-value-2.value
+      known.accepts.result true (grind (known.element-value.is, known.element-value-2.is)) known.if-accepts.is
+      known.accepts.ensures.value
