@@ -2102,6 +2102,7 @@ FANG_SOURCE_PATHS = [
     "src/hpack_integer.rt",
     "src/hpack_table.rt",
     "src/html.rt",
+    "src/html/escaping.rt",
     "src/http2_fields.rt",
     "src/http2_frame.rt",
     "src/http2_server.rt",
@@ -2115,6 +2116,7 @@ FANG_SOURCE_PATHS = [
     "src/json_tree.rt",
     "src/lib.rt",
     "src/mime.rt",
+    "src/mime/lookup.rt",
     "src/pool.rt",
     "src/pool/extra_budget.rt",
     "src/pool/extra_budget/extra_policy.rt",
@@ -3027,9 +3029,10 @@ def verify(value, provider, target, ledger, head):
         # proof/spec inventory, without claiming its whole runtime proved.
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
-                           ("Framing.antt", "HeadLines.antt", "Lib.antt"))
+                           ("Framing.antt", "HeadLines.antt", "Html.antt", "Lib.antt", "Mime.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("Framing.antt", "HeadLines.antt", "Invariants.antt", "Lib.antt"))
+                            ("Framing.antt", "HeadLines.antt", "Html.antt", "Invariants.antt", "Lib.antt",
+                             "Mime.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",

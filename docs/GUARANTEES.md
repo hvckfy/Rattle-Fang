@@ -100,7 +100,7 @@ Verification requires the proof-enabled Fang build and protocol tests on the exa
 
 ### HTML text escaping and MIME lookup
 
-[`escape_html_text`](../src/html.rt) returns what [`escaping::escape`](../src/html/escaping.rt) returns for a cap of 65,536 bytes and maps `None` to `BadRequest`. [`mime_type_for_name`](../src/mime.rt) returns what [`lookup::media_type`](../src/mime/lookup.rt) returns. The contracts of these helpers apply to every input without a precondition. They need the proof-enabled build at the exact head; the historical jobs above predate them.
+[`escape_html_text`](../src/html.rt) returns what [`escaping::escape`](../src/html/escaping.rt) returns for a cap of 65,536 bytes and maps `None` to `BadRequest`. [`mime_type_for_name`](../src/mime.rt) returns what [`lookup::media_type`](../src/mime/lookup.rt) returns. The contracts of these helpers apply to every input without a precondition. The historical jobs above predate them; the hosted evidence is at the end of this section.
 
 | Helper | Contract |
 | --- | --- |
@@ -118,7 +118,7 @@ Verification requires the proof-enabled Fang build and protocol tests on the exa
 
 The two public functions are in the Rust dialect: that they pass on the arguments and results is tested, not proved. The proofs don't cover allocation failure, attributes, URLs, scripts, styles or other HTML contexts, browser behavior, or whether a media type describes the content. The unit tests cover each ASCII byte, invalid UTF-8, the cap for each entity width and for a multibyte character, every documented extension in both letter cases, control bytes and lookalike names.
 
-[check_html_mime_proofs.py](../tests/check_html_mime_proofs.py) plants eight mistakes in a copy of the committed helpers and one mistake in the code and the specification alike. The theorem of the library and the theorem of the library with its tests must both refuse each of them, at the contract of the changed helper or at `escaped_is_inert`. The [workflow](../.github/workflows/html-mime.yml) first binds the sources of these proofs to both verdicts in Bazel's action graph.
+[check_html_mime_proofs.py](../tests/check_html_mime_proofs.py) plants eight mistakes in a copy of the committed helpers and one mistake in the code and the specification alike. The theorem of the library and the theorem of the library with its tests must both refuse each of them, at the contract of the changed helper or at `escaped_is_inert`. The [workflow](../.github/workflows/html-mime.yml) first binds the sources of these proofs to both verdicts in Bazel's action graph. [Job 160343212125](https://github.com/hvckfy/Rattle-Fang/actions/runs/51863342138/job/160343212125), attempt 1, at `bee4c23bd7c9c17df80a507363b8f9ec2fe4b824` checked `//:fang`, passed `//:protocol_test` and `//tests:exchange_loopback_test`, and refused all nine mistakes. A later head needs its own run.
 
 ### HPACK compression context: candidate contracts
 
