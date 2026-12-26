@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Budget
 pub mod Framing
 pub mod HeadLines
 
@@ -17,6 +18,7 @@ from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
 from Rattle.core.specs.Lemmas.Auto use with_lists
+pub from Rattle.core.specs.Lemmas.Auto use auto as body_budget-ledger-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
