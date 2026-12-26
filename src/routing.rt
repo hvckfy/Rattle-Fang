@@ -782,12 +782,15 @@ impl Router {
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
             let draft = match &entry.handler {
-                Handler::Completion(handler, cap) => entry.run_completion(self, request, body, admission, handler, *cap),
-                _ => entry.run(&self.global, request, body).map(CompletionRun::Response),
+                Handler::Completion(handler, cap) => match entry.run_completion(self, request, body, admission, handler, *cap) {
+                    Ok(CompletionRun::Admitted(owner)) => return Ok(DispatchOutcome::Completion(owner)),
+                    Ok(CompletionRun::Response(draft)) => Ok(draft),
+                    Err(class) => Err(class),
+                },
+                _ => entry.run(&self.global, request, body),
             };
             return match draft {
-                Ok(CompletionRun::Admitted(owner)) => Ok(DispatchOutcome::Completion(owner)),
-                Ok(CompletionRun::Response(draft)) => {
+                Ok(draft) => {
                     let mut response = draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal)?;
                     self.add_cors(request, &mut response)?;
                     self.add_security_fields(&mut protocol::ResponsePolicy::new(&mut response))?;
