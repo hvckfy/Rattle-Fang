@@ -215,24 +215,6 @@ pub(super) struct Pool<'a> {
     extra: Option<ExtraBudget>,
 }
 
-// Test-only phase probes use an entire cfg(test) macro item. In the
-// ordinary build the surrounding operation is the same single shared
-// source and has no witness/extra owners or calls.
-macro_rules! active_completion_fixture {
-    (probe $($test:tt)*) => {{}};
-    (around {$($before:tt)*}, {$($regular:tt)*}, {$($after:tt)*}) => {{
-        $($regular)*
-    }};
-}
-
-#[cfg(test)]
-macro_rules! active_completion_fixture {
-    (probe $($test:tt)*) => {{ $($test)* }};
-    (around {$($before:tt)*}, {$($regular:tt)*}, {$($after:tt)*}) => {{
-        $($before)* $($regular)* $($after)*
-    }};
-}
-
 impl<'a> Pool<'a> {
     pub(super) fn new(capacity: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool,
         max_requests: usize) -> io::Result<Self> {
@@ -779,20 +761,13 @@ impl<'a> Pool<'a> {
             completion::ActiveReceive::Terminal => {
                 // Even an uncertain read may have consumed the wake.
                 // Keep the receiver charge until the actual slot retires.
-                active_completion_fixture! { around {
-                    let pause = reply.owner.receiver.pause_handle();
-                }, {
-                    reply.owner.receiver.invalidate();
-                    self.release(lease);
-                }, {
-                    completion::TestPause::reach(pause, completion::TestPhase::Released);
-                } };
+                reply.owner.receiver.invalidate();
+                self.release(lease);
                 drop(reply);
                 return None;
             }
             completion::ActiveReceive::Committed(result) => result,
         };
-        active_completion_fixture! { probe result.pause(completion::TestPhase::AfterDrainBeforePeerArm); };
         // The transferred cell, not a producer-supplied token, supplies
         // the actual nonce. Revalidate the unique active owner after read.
         let armed = {
@@ -815,7 +790,6 @@ impl<'a> Pool<'a> {
             self.abandon_active_completion(lease, result);
             return None;
         }
-        active_completion_fixture! { probe result.pause(completion::TestPhase::PeerArmed); };
 
         // The real t1 peer report may have found this still-active slot.
         // Such a report is cancellation, never another lease or a result.
@@ -846,12 +820,10 @@ impl<'a> Pool<'a> {
             Err(result) => {
                 result.invalidate();
                 self.finish(lease);
-                active_completion_fixture! { probe result.pause(completion::TestPhase::Released); };
                 drop(result);
                 return None;
             }
         };
-        active_completion_fixture! { probe wire.pause(completion::TestPhase::BeforeWrite); };
         let written = match Instant::try_now() {
             Ok(start) if start < deadline && self.may_continue()
                 && !self.closed.load(Ordering::Acquire) && wire.active_live(nonce) =>
@@ -864,7 +836,6 @@ impl<'a> Pool<'a> {
             // handoff and slot retirement. Latch cancellation first.
             wire.invalidate();
             self.finish(lease);
-            active_completion_fixture! { probe wire.pause(completion::TestPhase::Released); };
             drop(wire);
             return None;
         };
@@ -882,14 +853,8 @@ impl<'a> Pool<'a> {
     }
 
     fn abandon_active_completion(&self, lease: Lease, result: completion::ReceivedBody) {
-        active_completion_fixture! { around {
-            let pause = result.pause_handle();
-        }, {
-            result.invalidate();
-            self.release(lease);
-        }, {
-            completion::TestPause::reach(pause, completion::TestPhase::Released);
-        } };
+        result.invalidate();
+        self.release(lease);
         drop(result);
     }
 

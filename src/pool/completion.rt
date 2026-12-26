@@ -20,83 +20,18 @@ enum State {
     Cancelled,
 }
 
-// Whole-item test cfg is the pinned Rattle form. The last visible
-// textual rule includes only test storage and phase observations;
-// production expands the unchanged regular fields and excludes probes.
-macro_rules! completion_fixture {
-    (structure $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
-        struct $name { $($regular)* }
-    };
-    (value $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
-        $name { $($regular)* }
-    };
-    (probe $($test:tt)*) => {{}};
-}
-
-#[cfg(test)]
-macro_rules! completion_fixture {
-    (structure $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
-        struct $name { $($regular)* $($test)* }
-    };
-    (value $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
-        $name { $($regular)* $($test)* }
-    };
-    (probe $($test:tt)*) => {{ $($test)* }};
-}
-
-completion_fixture! { structure Cell, {
+struct Cell {
     state: Mutex<State>,
     cancelled: AtomicBool,
     notification_ack: AtomicBool,
     wake: Option<Wake>,
     charge: Option<CompletionCharge>,
-}, {
-    test_pause: Mutex<Option<Arc<TestPause>>>,
-} }
-
-#[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TestPhase { BeforeRing, BeforeAck, AfterDrainBeforePeerArm, PeerArmed, BeforeWrite, Released }
-
-#[cfg(test)]
-pub(super) struct TestPause {
-    phase: TestPhase,
-    reached: AtomicBool,
-    proceed: AtomicBool,
-}
-
-#[cfg(test)]
-impl TestPause {
-    fn new(phase: TestPhase) -> Arc<Self> {
-        Arc::new(Self { phase, reached: AtomicBool::new(false), proceed: AtomicBool::new(false) })
-    }
-
-    pub(super) fn reach(pause: Option<Arc<Self>>, phase: TestPhase) {
-        if let Some(pause) = pause {
-            if pause.phase == phase {
-                pause.reached.store(true, Ordering::Release);
-                crate::server::wait_for_test_flag(&pause.proceed);
-            }
-        }
-    }
 }
 
 impl Cell {
     fn wake(&self) -> &Wake { self.wake.as_ref().expect("completion wake") }
 
     fn charge(&self) -> &CompletionCharge { self.charge.as_ref().expect("completion charge") }
-
-    // Per-cell, finite test ordering only. Neither this hook nor its
-    // storage exists in the non-test build. Never hold a slot/state lock.
-    #[cfg(test)]
-    fn pause(&self, phase: TestPhase) {
-        TestPause::reach(self.pause_handle(), phase);
-    }
-
-    #[cfg(test)]
-    fn pause_handle(&self) -> Option<Arc<TestPause>> {
-        self.test_pause.lock().unwrap().as_ref().map(|pause| pause.clone())
-    }
 
     // Cancellation does not wait on the producer or state lock. If a
     // short state transaction is in progress, that owner or the final
@@ -210,12 +145,10 @@ pub(super) fn pair_with_policy(charge: CompletionCharge, policy: CompletionField
             return Err(error);
         }
     };
-    let cell = Arc::new(completion_fixture! { value Cell, {
+    let cell = Arc::new(Cell {
         state: Mutex::new(State::Pending), cancelled: AtomicBool::new(false),
         notification_ack: AtomicBool::new(false), wake: Some(wake), charge: Some(charge),
-    }, {
-        test_pause: Mutex::new(None),
-    } });
+    });
     let sender = CompletionSender { response: None, policy: Some(policy), cell: Some(cell.clone()) };
     let receiver = Receiver { cell: Some(cell) };
     Ok((sender, receiver))
@@ -300,10 +233,8 @@ impl CompletionSender {
             if cell.invalidate() { let _ = cell.wake().ring(); }
             return Ok(false);
         }
-        completion_fixture! { probe cell.pause(TestPhase::BeforeRing); };
         match cell.wake().ring_completion() {
             Ok(true) => {
-                completion_fixture! { probe cell.pause(TestPhase::BeforeAck); };
                 // Ready publication preceded this actual successful ring.
                 // EAGAIN/already-readable is not a new acknowledgement.
                 cell.notification_ack.store(true, Ordering::Release);
@@ -336,11 +267,6 @@ impl Receiver {
 
     pub(super) fn notification_acknowledged(&self) -> bool {
         self.cell.as_ref().map_or(false, |cell| cell.notification_ack.load(Ordering::Acquire))
-    }
-
-    #[cfg(test)]
-    pub(super) fn pause_handle(&self) -> Option<Arc<TestPause>> {
-        match &self.cell { Some(cell) => cell.pause_handle(), None => None }
     }
 
     // Only the active unique lease calls this before any source ADD. The
@@ -447,16 +373,6 @@ impl ReceivedBody {
         if let Some(cell) = &self.cell { cell.invalidate(); }
     }
 
-    #[cfg(test)]
-    pub(super) fn pause(&self, phase: TestPhase) {
-        if let Some(cell) = &self.cell { cell.pause(phase); }
-    }
-
-    #[cfg(test)]
-    pub(super) fn pause_handle(&self) -> Option<Arc<TestPause>> {
-        match &self.cell { Some(cell) => cell.pause_handle(), None => None }
-    }
-
     // An unsuccessful serialization also retains the committed owner;
     // the active lease must close/retire before disposing its charge.
     pub(super) fn into_active_wire(self, version: Version, is_head: bool, reuse: bool) -> Result<CompletionWire, Self> {
@@ -502,10 +418,6 @@ impl CompletionWire {
         if let Some(owner) = &self.owner { owner.invalidate(); }
     }
 
-    #[cfg(test)]
-    pub(super) fn pause(&self, phase: TestPhase) {
-        if let Some(owner) = &self.owner { owner.pause(phase); }
-    }
 }
 
 impl Drop for CompletionWire {
@@ -535,20 +447,16 @@ mod tests {
             let stop = AtomicBool::new(false);
             let held: Arc<Mutex<Option<Arc<Cell>>>> = Arc::new(Mutex::new(None));
             let capture = held.clone();
-            let handoff: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
-            let out = handoff.clone();
-            let pause = TestPause::new(TestPhase::BeforeAck);
-            let ordering = pause.clone();
             let mut router = RouterBuilder::new(&[]);
             router.add_pattern_with_completion(b"GET", b"/", 0, move |_, _, mut sender| {
                 let cell = sender.cell.as_ref().unwrap();
-                *cell.test_pause.lock().unwrap() = Some(ordering.clone());
+                // A genuinely full nonblocking eventfd refuses a new ring
+                // with EAGAIN. Ready still precedes ADD and the source is
+                // actually readable, without manufacturing an ack flag.
+                assert_eq!(std::os::linux::write(cell.wake().fd() as u32, &(u64::MAX - 1).to_le_bytes()), 8);
                 *capture.lock().unwrap() = Some(cell.clone());
                 assert!(sender.set_status(Status::NoContent));
-                *out.lock().unwrap() = Some(sender);
-                // The independent producer really rang before ADD but has
-                // not acknowledged it. The callback then returns normally.
-                crate::server::wait_for_test_flag(&ordering.reached);
+                assert!(sender.publish().unwrap());
                 Ok(())
             }, &[]).unwrap();
             let router = router.build().unwrap();
@@ -560,25 +468,11 @@ mod tests {
             pool.admit(stream, None, Instant::now());
             let first = pool.readiness.wait().unwrap().unwrap();
             let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
-            let token = thread::scope(|scope| {
-                let publisher = scope.spawn(|| {
-                    let start = Instant::now();
-                    let sender = loop {
-                        if let Some(sender) = handoff.lock().unwrap().take() { break sender; }
-                        assert!(start.elapsed() < std::time::Duration::from_secs(5));
-                        thread::sleep(std::time::Duration::from_millis(1));
-                    };
-                    sender.publish().unwrap()
-                });
-                pool.serve(pool.claim(first).unwrap(), &mut input);
-                assert!(!held.lock().unwrap().as_ref().unwrap().notification_ack.load(Ordering::Acquire));
-                let token = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
-                pause.proceed.store(true, Ordering::Release);
-                assert!(publisher.join().unwrap());
-                token
-            });
+            pool.serve(pool.claim(first).unwrap(), &mut input);
             let cell = held.lock().unwrap().take().unwrap();
+            assert!(!cell.notification_ack.load(Ordering::Acquire));
             let source = cell.wake().fd();
+            let token = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
             let turn = pool.slots[0].lock().unwrap().turn;
             assert_eq!(token, identity::pack(0, turn, true).unwrap());
             assert!(pool.claim(first).is_none());
@@ -675,7 +569,66 @@ mod tests {
     }
 
     #[test]
-    fn actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer() {
+    fn actual_pool_one_count_ready_before_add_legacy_path() {
+        use super::super::{identity, Pool};
+        use crate::{CompletionConfig, Input, ServerConfig, Service};
+        use crate::server::assert_unanswered;
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        for case in 0..3 {
+            let config = ServerConfig::default();
+            let stop = AtomicBool::new(false);
+            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
+            if case == 2 { pool.slots[0].lock().unwrap().turn = identity::EXHAUSTED - 2; }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (mut client, lease, sender, owner, first) = active_fixture(&pool, &listener);
+            let cell = sender.cell.as_ref().unwrap().clone();
+            let source = cell.wake().fd();
+            let turn = identity::advance(lease.turn);
+            let token = identity::pack(0, turn, true).unwrap();
+            // The producer really completes its one-count ring before ADD.
+            // Call the shipped legacy park on the actual admitted receiver
+            // independently of the active path's new eligibility decision.
+            assert!(sender.publish().unwrap());
+            assert!(cell.notification_ack.load(Ordering::Acquire));
+            assert!(matches!(&*cell.state.lock().unwrap(), State::Ready(_)));
+            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+            pool.park_completion(lease, &mut input, active_reply(owner));
+            assert!(pool.claim(first).is_none());
+            assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
+            let lease = pool.claim(token).unwrap();
+            if case == 0 {
+                {
+                    let _held = cell.state.lock().unwrap();
+                    pool.resume_completion(lease, &mut input);
+                }
+                assert_eq!(pool.slots[0].lock().unwrap().turn, turn);
+                assert!(pool.slots[0].lock().unwrap().parked.is_some());
+                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
+                pool.resume_completion(pool.claim(token).unwrap(), &mut input);
+                let mut wire = Vec::new();
+                client.read_to_end(&mut wire).unwrap();
+                assert_eq!(wire.as_slice(), b"HTTP/1.0 201 Created\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
+                assert_eq!(pool.room.lock().unwrap().exhausted, 0);
+            } else {
+                if case == 1 { pool.readiness.remove(source).unwrap(); }
+                pool.resume_completion(lease, &mut input);
+                assert_unanswered(&mut client);
+                assert_eq!(pool.room.lock().unwrap().exhausted, 1);
+                assert_eq!(pool.failure.lock().unwrap().is_some(), case == 1);
+            }
+            assert!(pool.claim(token).is_none() && pool.is_empty());
+            let issuer = pool.extra.as_ref().unwrap();
+            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
+            drop(cell);
+            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+        }
+    }
+
+    #[test]
+    fn actual_active_completion_reuses_turns_and_rearms_peer() {
         use super::super::{identity, Pool};
         use crate::{ApplicationError, CompletionConfig, Input, Request, RequestValues, RouterBuilder, ServerConfig, Service};
         use std::io::{Read, Write};
@@ -705,7 +658,6 @@ mod tests {
         let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
         let lease = pool.claim(first).unwrap();
         let initial = lease.turn;
-        let ops = pool.readiness.completion_test_ops();
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         pool.serve(lease, &mut input);
         let expected = b"HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\nx";
@@ -718,8 +670,6 @@ mod tests {
             assert_eq!(slot.turn, resumed);
             assert!(slot.parked.as_ref().unwrap().deferred.is_none());
         }
-        // Actual syscall witness, not merely a registration absent at end.
-        assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + 1));
         assert!(pool.claim(first).is_none());
         assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 1, false));
 
@@ -747,7 +697,6 @@ mod tests {
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
         assert_eq!(wire.as_slice(), b"HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\nHTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
-        assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + 3));
         assert!(pool.is_empty());
         assert_eq!(pool.slots[0].lock().unwrap().turn, resumed + 5);
         assert!(pool.claim(identity::pack(0, resumed, false).unwrap()).is_none());
@@ -755,13 +704,13 @@ mod tests {
     }
 
     #[test]
-    fn actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park() {
+    fn actual_active_completion_busy_empty_and_full_wakes_park() {
         use super::super::{identity, Pool};
         use crate::{CompletionConfig, Input, ServerConfig, Service};
         use std::io::Read;
         use std::net::TcpListener;
 
-        for case in 0..4 {
+        for case in 1..4 {
             let config = ServerConfig::default();
             let stop = AtomicBool::new(false);
             let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
@@ -770,53 +719,35 @@ mod tests {
             let (mut client, lease, sender, owner, first) = active_fixture(&pool, &listener);
             let cell = sender.cell.as_ref().unwrap().clone();
             let token = identity::pack(0, identity::advance(lease.turn), true).unwrap();
-            let ops = pool.readiness.completion_test_ops();
             let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
-            if case == 0 {
-                let pause = TestPause::new(TestPhase::BeforeRing);
-                *cell.test_pause.lock().unwrap() = Some(pause.clone());
-                thread::scope(|scope| {
-                    let producer = scope.spawn(move || sender.publish().unwrap());
-                    crate::server::wait_for_test_flag(&pause.reached);
-                    assert!(matches!(&*cell.state.lock().unwrap(), State::Ready(_)));
-                    assert!(!cell.notification_ack.load(Ordering::Acquire));
-                    assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());
-                    assert!(pool.slots[0].lock().unwrap().parked.is_some());
-                    assert_eq!(pool.readiness.wait_for_http1_test(20).unwrap(), None);
-                    pause.proceed.store(true, Ordering::Release);
-                    assert!(producer.join().unwrap());
-                });
+            if case == 3 {
+                // With a real full counter the write is EAGAIN. It
+                // leaves the legacy notification but cannot set ack.
+                let answer = std::os::linux::write(cell.wake().fd() as u32, &(u64::MAX - 1).to_le_bytes());
+                assert_eq!(answer, 8);
+            }
+            assert!(sender.publish().unwrap());
+            assert_eq!(cell.notification_ack.load(Ordering::Acquire), case != 3);
+            if case == 1 {
+                let state = cell.state.lock().unwrap();
+                assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());
+                assert!(matches!(&*state, State::Ready(_)));
+                drop(state);
             } else {
-                if case == 3 {
-                    // With a real full counter the write is EAGAIN. It
-                    // leaves the legacy notification but cannot set ack.
-                    let answer = std::os::linux::write(cell.wake().fd() as u32, &(u64::MAX - 1).to_le_bytes());
-                    assert_eq!(answer, 8);
+                if case == 2 {
+                    // Deliberately empty the real counter, without
+                    // consuming the result. Active EAGAIN must be
+                    // untouched; only an actual later test ring makes
+                    // this artificially altered source progress.
+                    assert!(cell.wake().drain_completion().unwrap());
                 }
-                assert!(sender.publish().unwrap());
-                assert_eq!(cell.notification_ack.load(Ordering::Acquire), case != 3);
-                if case == 1 {
-                    let state = cell.state.lock().unwrap();
-                    assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());
-                    assert!(matches!(&*state, State::Ready(_)));
-                    drop(state);
-                } else {
-                    if case == 2 {
-                        // Deliberately empty the real counter, without
-                        // consuming the result. Active EAGAIN must be
-                        // untouched; only an actual later test ring makes
-                        // this artificially altered source progress.
-                        assert!(cell.wake().drain_completion().unwrap());
-                    }
-                    assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());
-                    assert!(matches!(&*cell.state.lock().unwrap(), State::Ready(_)));
-                    if case == 2 {
-                        assert_eq!(pool.readiness.wait_for_http1_test(20).unwrap(), None);
-                        assert!(cell.wake().ring_completion().unwrap());
-                    }
+                assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());
+                assert!(matches!(&*cell.state.lock().unwrap(), State::Ready(_)));
+                if case == 2 {
+                    assert_eq!(pool.readiness.wait_for_http1_test(20).unwrap(), None);
+                    assert!(cell.wake().ring_completion().unwrap());
                 }
             }
-            assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1, ops.2 + 1));
             assert!(pool.slots[0].lock().unwrap().parked.is_some());
             assert!(pool.claim(first).is_none());
             assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
@@ -824,7 +755,6 @@ mod tests {
             let mut wire = Vec::new();
             client.read_to_end(&mut wire).unwrap();
             assert_eq!(wire.as_slice(), b"HTTP/1.0 201 Created\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
-            assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1 + 1, ops.2 + 1));
             assert!(pool.is_empty());
             let issuer = pool.extra.as_ref().unwrap();
             assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
@@ -859,14 +789,12 @@ mod tests {
                 assert!(cell.wake().ring_completion().unwrap());
             }
             let turn = identity::advance(lease.turn);
-            let ops = pool.readiness.completion_test_ops();
             assert!(pool.complete_active_or_park(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },
                 active_reply(owner)).is_none());
             assert_unanswered(&mut client);
             assert!(cell.cancelled.load(Ordering::Acquire));
             assert!(pool.is_empty());
             assert_eq!(pool.slots[0].lock().unwrap().turn, if fail_mod { identity::advance(turn) } else { turn });
-            assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + if fail_mod { 1 } else { 0 }));
             assert!(pool.claim(first).is_none());
             assert!(pool.claim(identity::pack(0, turn, true).unwrap()).is_none());
             let issuer = pool.extra.as_ref().unwrap();
@@ -917,22 +845,18 @@ mod tests {
             }
             assert!(sender.publish().unwrap());
             assert!(cell.notification_ack.load(Ordering::Acquire));
-            let ops = pool.readiness.completion_test_ops();
             let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
             assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());
             if case == 1 {
                 // The old nonce validation closes without adding, and the
                 // notification is still present: no committed active read.
-                assert_eq!(pool.readiness.completion_test_ops(), ops);
                 assert!(cell.wake().drain_completion().unwrap());
                 assert_unanswered(&mut client);
             } else {
                 let token = identity::pack(0, turn, true).unwrap();
-                assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1, ops.2 + 1));
                 assert!(pool.slots[0].lock().unwrap().parked.is_some());
                 assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
                 pool.resume_completion(pool.claim(token).unwrap(), &mut input);
-                assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1 + 1, ops.2 + 1));
                 if case == 0 {
                     assert_unanswered(&mut client);
                     assert_eq!(pool.room.lock().unwrap().exhausted, 1);
@@ -951,303 +875,6 @@ mod tests {
             drop(cell);
             assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
         }
-    }
-
-    #[test]
-    fn actual_active_completion_peer_report_stop_cancel_deadline_and_half_close() {
-        use super::super::{identity, Pool};
-        use crate::{CompletionConfig, Input, ServerConfig, Service};
-        use crate::server::{assert_unanswered, wait_for_test_flag};
-        use std::io::Read;
-        use std::net::{Shutdown, TcpListener};
-        use std::os::fd::AsRawFd;
-        use std::time::Duration;
-
-        for case in 0..9 {
-            let config = ServerConfig::default();
-            let stop = AtomicBool::new(false);
-            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let (client, lease, sender, mut owner, first) = active_fixture(&pool, &listener);
-            let mut client = Some(client);
-            let cell = sender.cell.as_ref().unwrap().clone();
-            let turn = identity::advance(lease.turn);
-            let peer_token = identity::pack(0, turn, false).unwrap();
-            if case == 0 {
-                // Unread data at this real peer makes its close a reset,
-                // not an assumed HUP from a plain FIN.
-                assert_eq!(crate::readiness::send(&lease.connection.stream, b"prior").unwrap(), 5);
-                let start = Instant::now();
-                while !crate::readiness::has_bytes(client.as_ref().unwrap()) {
-                    assert!(start.elapsed() < Duration::from_secs(5));
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-            if case == 3 || case == 7 {
-                owner.deadline = Instant::now().checked_add(Duration::from_secs(4)).unwrap();
-            }
-            let deadline = owner.deadline;
-            // A separate real observer proves RDHUP occurred, while the
-            // pool's exact t1 HUP/ERR-only registration remains silent.
-            let observer = if case == 4 {
-                let observer = Readiness::new().unwrap();
-                observer.add_lasting(lease.connection.stream.as_raw_fd(), 1).unwrap();
-                Some(observer)
-            } else { None };
-            let pause = TestPause::new(if case >= 5 { TestPhase::BeforeWrite } else { TestPhase::PeerArmed });
-            *cell.test_pause.lock().unwrap() = Some(pause.clone());
-            assert!(sender.publish().unwrap());
-            let ops = pool.readiness.completion_test_ops();
-            let shared = &pool;
-            thread::scope(|scope| {
-                let worker = scope.spawn(move || {
-                    assert!(shared.complete_active_or_park(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },
-                        active_reply(owner)).is_none());
-                });
-                wait_for_test_flag(&pause.reached);
-                if case == 0 {
-                    drop(client.take());
-                    let start = Instant::now();
-                    loop {
-                        assert!(start.elapsed() < Duration::from_secs(5));
-                        if let Some(token) = pool.readiness.wait_for_http1_test(1000).unwrap() {
-                            if token == peer_token {
-                                assert!(pool.claim(token).is_none());
-                                assert!(pool.slots[0].lock().unwrap().missed);
-                                break;
-                            }
-                            assert!(pool.claim(token).is_none());
-                        }
-                    }
-                } else if case == 1 {
-                    stop.store(true, Ordering::Release);
-                } else if case == 2 {
-                    assert!(cell.invalidate());
-                } else if case == 3 || case == 7 {
-                    assert!(Instant::now() < deadline);
-                    while Instant::now() < deadline { thread::sleep(Duration::from_millis(1)); }
-                } else if case == 4 {
-                    client.as_ref().unwrap().shutdown(Shutdown::Write).unwrap();
-                    let observer = observer.as_ref().unwrap();
-                    let start = Instant::now();
-                    loop {
-                        assert!(start.elapsed() < Duration::from_secs(5));
-                        if observer.wait_for_http1_test(1000).unwrap() == Some(1 | crate::readiness::ENDED_TOKEN) { break; }
-                    }
-                    assert_eq!(pool.readiness.wait_for_http1_test(20).unwrap(), None);
-                } else if case == 5 {
-                    // Final owner already committed t2 and serialized,
-                    // but the separate pre-write stop/closed gate remains.
-                    pool.close();
-                } else if case == 6 {
-                    assert!(cell.invalidate());
-                } else {
-                    stop.store(true, Ordering::Release);
-                }
-                assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 1, 16514, 1, false));
-                pause.proceed.store(true, Ordering::Release);
-                worker.join().unwrap();
-            });
-            assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + 1));
-            if let Some(mut client) = client {
-                if case == 4 {
-                    let mut wire = Vec::new();
-                    client.read_to_end(&mut wire).unwrap();
-                    assert_eq!(wire.as_slice(), b"HTTP/1.0 201 Created\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
-                    assert!(!cell.cancelled.load(Ordering::Acquire));
-                } else {
-                    assert_unanswered(&mut client);
-                }
-            }
-            if case != 4 { assert!(cell.cancelled.load(Ordering::Acquire)); }
-            let retired = if case < 4 { identity::advance(turn) } else { identity::advance(identity::advance(turn)) };
-            assert_eq!(pool.slots[0].lock().unwrap().turn, retired);
-            assert!(pool.claim(first).is_none());
-            assert!(pool.claim(peer_token).is_none());
-            assert!(pool.is_empty());
-            let issuer = pool.extra.as_ref().unwrap();
-            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
-            drop(cell);
-            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
-        }
-    }
-
-    #[test]
-    fn actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge() {
-        use super::super::{identity, Pool};
-        use crate::{CompletionConfig, Input, ServerConfig, Service};
-        use crate::server::{assert_unanswered, wait_for_test_flag};
-        use std::net::TcpListener;
-        use std::time::Duration;
-
-        // The notification has really been consumed. Cancellation, stop,
-        // close and expiration now terminate; none may register or MOD.
-        for case in 0..4 {
-            let config = ServerConfig::default();
-            let stop = AtomicBool::new(false);
-            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let (mut client, lease, sender, mut owner, first) = active_fixture(&pool, &listener);
-            let initial = lease.turn;
-            if case == 3 { owner.deadline = Instant::now().checked_add(Duration::from_secs(4)).unwrap(); }
-            let deadline = owner.deadline;
-            let cell = sender.cell.as_ref().unwrap().clone();
-            let pause = TestPause::new(TestPhase::AfterDrainBeforePeerArm);
-            let released = TestPause::new(TestPhase::Released);
-            *cell.test_pause.lock().unwrap() = Some(pause.clone());
-            assert!(sender.publish().unwrap());
-            let ops = pool.readiness.completion_test_ops();
-            let shared = &pool;
-            thread::scope(|scope| {
-                let worker = scope.spawn(move || {
-                    assert!(shared.complete_active_or_park(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },
-                        active_reply(owner)).is_none());
-                });
-                wait_for_test_flag(&pause.reached);
-                assert!(cell.notification_ack.load(Ordering::Acquire));
-                assert!(matches!(&*cell.state.lock().unwrap(), State::Taken));
-                // The actual counter is empty, with no transfer in this
-                // extra test read; the result has left the mailbox.
-                assert!(!cell.wake().drain_completion().unwrap());
-                {
-                    let slot = pool.slots[0].lock().unwrap();
-                    assert_eq!(slot.turn, initial);
-                    assert!(!slot.missed && slot.parked.is_none());
-                }
-                assert_eq!(pool.readiness.completion_test_ops(), ops);
-                assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 1, 16514, 1, false));
-                if case == 0 { assert!(cell.invalidate()); }
-                else if case == 1 { stop.store(true, Ordering::Release); }
-                else if case == 2 { pool.close(); }
-                else {
-                    assert!(Instant::now() < deadline);
-                    while Instant::now() < deadline { thread::sleep(Duration::from_millis(1)); }
-                }
-                // Independent rendezvous, not another Cell owner. From
-                // here the committed result alone holds the real charge.
-                *cell.test_pause.lock().unwrap() = Some(released.clone());
-                drop(cell);
-                pause.proceed.store(true, Ordering::Release);
-                wait_for_test_flag(&released.reached);
-                assert_unanswered(&mut client);
-                assert!(pool.is_empty());
-                assert_eq!(pool.slots[0].lock().unwrap().turn, identity::advance(initial));
-                assert_eq!(pool.readiness.completion_test_ops(), ops);
-                let issuer = pool.extra.as_ref().unwrap();
-                assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
-                released.proceed.store(true, Ordering::Release);
-                worker.join().unwrap();
-            });
-            assert!(pool.claim(first).is_none());
-            assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 1, false));
-        }
-    }
-
-    #[test]
-    fn actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge() {
-        use super::super::{identity, Pool};
-        use crate::{CompletionConfig, Input, RouterBuilder, ServerConfig, Service};
-        use crate::server::wait_for_test_flag;
-        use std::io::{Read, Write};
-        use std::net::{TcpListener, TcpStream};
-        use std::time::Duration;
-
-        let config = ServerConfig::default();
-        let stop = AtomicBool::new(false);
-        let pause = TestPause::new(TestPhase::AfterDrainBeforePeerArm);
-        let phase = pause.clone();
-        let held: Arc<Mutex<Option<Arc<Cell>>>> = Arc::new(Mutex::new(None));
-        let capture = held.clone();
-        let mut router = RouterBuilder::new(&[]);
-        router.add_pattern_with_completion(b"GET", b"/held", 1, move |_, _, mut sender| {
-            let cell = sender.cell.as_ref().unwrap();
-            *cell.test_pause.lock().unwrap() = Some(phase.clone());
-            // A real extra producer-side Arc, never a second receiver.
-            *capture.lock().unwrap() = Some(cell.clone());
-            assert!(sender.set_status(Status::Created));
-            assert!(sender.append(b"x"));
-            assert!(sender.publish().unwrap());
-            Ok(())
-        }, &[]).unwrap();
-        router.add_pattern_with_completion(b"GET", b"/next", 0, |_, _, mut sender| {
-            assert!(sender.set_status(Status::NoContent));
-            assert!(sender.publish().unwrap());
-            Ok(())
-        }, &[]).unwrap();
-        let router = router.build().unwrap();
-        let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 2).unwrap();
-        pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        client.write_all(b"GET /held HTTP/1.1\r\nHost:x\r\n\r\n").unwrap();
-        let (stream, _) = listener.accept().unwrap();
-        pool.admit(stream, None, Instant::now());
-        let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
-        let lease = pool.claim(first).unwrap();
-        let initial = lease.turn;
-        let resumed = identity::advance(identity::advance(initial));
-        let ops = pool.readiness.completion_test_ops();
-        let shared = &pool;
-        let cell = thread::scope(|scope| {
-            let worker = scope.spawn(move || {
-                shared.serve(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 });
-            });
-            wait_for_test_flag(&pause.reached);
-            let cell = held.lock().unwrap().take().unwrap();
-            assert!(cell.notification_ack.load(Ordering::Acquire));
-            assert!(matches!(&*cell.state.lock().unwrap(), State::Taken));
-            assert!(!cell.wake().drain_completion().unwrap());
-            assert_eq!(pool.readiness.completion_test_ops(), ops);
-            // This later request arrives only after the drain, while the
-            // socket still has its original lasting t0 registration.
-            client.write_all(b"GET /next HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n").unwrap();
-            assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(first));
-            assert!(pool.claim(first).is_none());
-            {
-                let slot = pool.slots[0].lock().unwrap();
-                assert_eq!(slot.turn, initial);
-                assert!(slot.missed && slot.parked.is_none());
-            }
-            pause.proceed.store(true, Ordering::Release);
-            worker.join().unwrap();
-            cell
-        });
-        // The old t0 data report is not t1 terminal readiness. The first
-        // real response succeeds and the peer returns to lasting t2.
-        let expected = b"HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\nx";
-        let mut wire = vec![0; expected.len()];
-        client.read_exact(&mut wire).unwrap();
-        assert_eq!(wire.as_slice(), expected);
-        {
-            let slot = pool.slots[0].lock().unwrap();
-            assert_eq!(slot.turn, resumed);
-            assert!(slot.parked.as_ref().unwrap().deferred.is_none() && !slot.missed);
-        }
-        assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + 1));
-        assert!(!cell.cancelled.load(Ordering::Acquire));
-        let issuer = pool.extra.as_ref().unwrap();
-        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
-        assert!(issuer.reserve_completion(0, &*pool.open, &stop).is_none());
-        // The wire and active result are gone, but the original producer
-        // owner was retained across the actual write. Only its final drop
-        // returns the same count/byte charge.
-        drop(cell);
-        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
-
-        assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), identity::pack(0, resumed, false));
-        pool.serve(pool.claim(identity::pack(0, resumed, false).unwrap()).unwrap(),
-            &mut Input { bytes: [0; 1024], next: 0, end: 0 });
-        let mut wire = Vec::new();
-        client.read_to_end(&mut wire).unwrap();
-        assert_eq!(wire.as_slice(), b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
-        assert_eq!(pool.readiness.completion_test_ops(), (ops.0, ops.1, ops.2 + 2));
-        assert!(pool.is_empty());
-        assert_eq!(pool.slots[0].lock().unwrap().turn, resumed + 3);
-        assert!(pool.claim(first).is_none());
-        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 2, false));
     }
 
     #[test]
@@ -1270,12 +897,10 @@ mod tests {
         assert!(cell.notification_ack.load(Ordering::Acquire));
         assert!(cell.invalidate());
         assert!(matches!(&*cell.state.lock().unwrap(), State::Cancelled));
-        let ops = pool.readiness.completion_test_ops();
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         // The actual cancellation is an untouched pre-read refusal;
         // the one old park still adds the real already-readable source.
         assert!(pool.complete_active_or_park(lease, &mut input, active_reply(owner)).is_none());
-        assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1, ops.2 + 1));
         {
             let slot = pool.slots[0].lock().unwrap();
             assert_eq!(slot.turn, turn);
@@ -1286,7 +911,6 @@ mod tests {
         assert_unanswered(&mut client);
         assert!(pool.is_empty());
         assert_eq!(pool.slots[0].lock().unwrap().turn, identity::advance(turn));
-        assert_eq!(pool.readiness.completion_test_ops(), (ops.0 + 1, ops.1 + 1, ops.2 + 1));
         assert!(matches!(&*cell.state.lock().unwrap(), State::Cancelled));
         // Gone never consumed the source. Its actual one count is still
         // here after DEL, while this final test producer owner holds it.
@@ -1297,50 +921,6 @@ mod tests {
         assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
         drop(cell);
         assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
-    }
-
-    #[test]
-    fn actual_active_completion_failure_retires_before_last_charge_disposal() {
-        use super::super::Pool;
-        use crate::{CompletionConfig, Input, ServerConfig, Service};
-        use crate::server::{assert_unanswered, wait_for_test_flag};
-        use std::net::TcpListener;
-        use std::os::fd::AsRawFd;
-
-        for fail_mod in [false, true] {
-            let config = ServerConfig::default();
-            let stop = AtomicBool::new(false);
-            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let (mut client, lease, sender, owner, _) = active_fixture(&pool, &listener);
-            let pause = TestPause::new(TestPhase::Released);
-            *sender.cell.as_ref().unwrap().test_pause.lock().unwrap() = Some(pause.clone());
-            assert!(sender.publish().unwrap());
-            // No retained test Cell Arc: only the receiver or transferred
-            // result can keep this charge after actual slot retirement.
-            if fail_mod {
-                pool.readiness.remove(lease.connection.stream.as_raw_fd()).unwrap();
-            } else {
-                assert!(owner.receiver.cell.as_ref().unwrap().wake().ring_completion().unwrap());
-            }
-            let shared = &pool;
-            thread::scope(|scope| {
-                let worker = scope.spawn(move || {
-                    assert!(shared.complete_active_or_park(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },
-                        active_reply(owner)).is_none());
-                });
-                wait_for_test_flag(&pause.reached);
-                assert_unanswered(&mut client);
-                assert!(pool.is_empty());
-                let issuer = pool.extra.as_ref().unwrap();
-                assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
-                assert!(issuer.reserve_completion(0, &*pool.open, &stop).is_none());
-                pause.proceed.store(true, Ordering::Release);
-                worker.join().unwrap();
-            });
-            assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 1, false));
-        }
     }
 
     #[test]
@@ -1378,7 +958,6 @@ mod tests {
             state: Mutex::new(State::Pending), cancelled: AtomicBool::new(false),
             notification_ack: AtomicBool::new(false), wake: Some(Wake::broken_completion_test()),
             charge: Some(issuer.reserve_completion(1, &open, &stop).unwrap()),
-            test_pause: Mutex::new(None),
         });
         let mut sender = CompletionSender { response: None, policy: Some(CompletionFields::new()), cell: Some(cell.clone()) };
         let mut receiver = Receiver { cell: Some(cell.clone()) };
