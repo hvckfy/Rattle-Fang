@@ -1,0 +1,158 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_library")
+
+rattle_binary(
+    name = "session_store_fixture",
+    root = "src/main.rt",
+    srcs = ["src/main.rt"],
+    proofs = [],
+    deps = [
+        "@fang_session_store//:fang_session_store",
+        "@fang_session//:fang_session",
+        "@fang_api_auth//:fang_api_auth",
+        "@fang_postgres//:fang_postgres",
+        "@rattle//library/std",
+    ],
+    cc_deps = [],
+    axioms = [
+        "fang_tls_openssl::ffi::fang_crypto_hmac_sha256",
+        "fang_tls_openssl::ffi::fang_crypto_random_fill",
+        "fang_tls_openssl::ffi::fang_crypto_constant_time_eq",
+        "fang_tls_openssl::ffi::fang_crypto_cleanse",
+        "fang_tls_openssl::ffi::fang_tls_open",
+        "fang_tls_openssl::ffi::fang_tls_read",
+        "fang_tls_openssl::ffi::fang_tls_write",
+        "fang_tls_openssl::ffi::fang_tls_close",
+        "fang_tls_openssl::ffi::fang_crypto_sha256",
+        "fang_tls_openssl::ffi::fang_crypto_pbkdf2_sha256",
+    ],
+    foreign_stack = 524288,
+    fallback = False,
+)
+
+# Negative compile-only source. Never part of the positive native target.
+rattle_library(
+    name = "negative_raw_cli",
+    root = "negative/raw_cli.rt",
+    srcs = ["negative/raw_cli.rt"],
+    deps = [
+        "@fang_session_store//:fang_session_store",
+        "@fang_session//:fang_session",
+        "@fang_api_auth//:fang_api_auth",
+        "@fang_postgres//:fang_postgres",
+        "@rattle//library/std",
+    ],
+    proofs = [],
+    tags = ["manual"],
+)
+
+# Negative compile-only source. Never part of the positive native target.
+rattle_library(
+    name = "negative_raw_api",
+    root = "negative/raw_api.rt",
+    srcs = ["negative/raw_api.rt"],
+    deps = [
+        "@fang_session_store//:fang_session_store",
+        "@fang_session//:fang_session",
+        "@fang_api_auth//:fang_api_auth",
+        "@fang_postgres//:fang_postgres",
+        "@rattle//library/std",
+    ],
+    proofs = [],
+    tags = ["manual"],
+)
+
+# Negative compile-only source. Never part of the positive native target.
+rattle_library(
+    name = "negative_cross_api",
+    root = "negative/cross_api.rt",
+    srcs = ["negative/cross_api.rt"],
+    deps = [
+        "@fang_session_store//:fang_session_store",
+        "@fang_session//:fang_session",
+        "@fang_api_auth//:fang_api_auth",
+        "@fang_postgres//:fang_postgres",
+        "@rattle//library/std",
+    ],
+    proofs = [],
+    tags = ["manual"],
+)
+
+# Negative compile-only source. Never part of the positive native target.
+rattle_library(
+    name = "negative_cross_cli",
+    root = "negative/cross_cli.rt",
+    srcs = ["negative/cross_cli.rt"],
+    deps = [
+        "@fang_session_store//:fang_session_store",
+        "@fang_session//:fang_session",
+        "@fang_api_auth//:fang_api_auth",
+        "@fang_postgres//:fang_postgres",
+        "@rattle//library/std",
+    ],
+    proofs = [],
+    tags = ["manual"],
+)
+
+# Negative compile-only source. Never part of the positive native target.
+rattle_library(
+    name = "negative_raw_bytes",
+    root = "negative/raw_bytes.rt",
+    srcs = ["negative/raw_bytes.rt"],
+    deps = [
+        "@fang_session_store//:fang_session_store",
+        "@fang_session//:fang_session",
+        "@fang_api_auth//:fang_api_auth",
+        "@fang_postgres//:fang_postgres",
+        "@rattle//library/std",
+    ],
+    proofs = [],
+    tags = ["manual"],
+)
+
+# Negative compile-only source. Never part of the positive native target.
+rattle_library(
+    name = "negative_forge_issue",
+    root = "negative/forge_issue.rt",
+    srcs = ["negative/forge_issue.rt"],
+    deps = [
+        "@fang_session_store//:fang_session_store",
+        "@fang_session//:fang_session",
+        "@fang_api_auth//:fang_api_auth",
+        "@fang_postgres//:fang_postgres",
+        "@rattle//library/std",
+    ],
+    proofs = [],
+    tags = ["manual"],
+)
+
+# Negative compile-only source. Never part of the positive native target.
+rattle_library(
+    name = "negative_borrow_escape",
+    root = "negative/borrow_escape.rt",
+    srcs = ["negative/borrow_escape.rt"],
+    deps = [
+        "@fang_session_store//:fang_session_store",
+        "@fang_session//:fang_session",
+        "@fang_api_auth//:fang_api_auth",
+        "@fang_postgres//:fang_postgres",
+        "@rattle//library/std",
+    ],
+    proofs = [],
+    tags = ["manual"],
+)
+
+# Negative compile-only source. Never part of the positive native target.
+rattle_library(
+    name = "negative_forge_observation",
+    root = "negative/forge_observation.rt",
+    srcs = ["negative/forge_observation.rt"],
+    deps = [
+        "@fang_session_store//:fang_session_store",
+        "@fang_session//:fang_session",
+        "@fang_api_auth//:fang_api_auth",
+        "@fang_postgres//:fang_postgres",
+        "@rattle//library/std",
+    ],
+    proofs = [],
+    tags = ["manual"],
+)
