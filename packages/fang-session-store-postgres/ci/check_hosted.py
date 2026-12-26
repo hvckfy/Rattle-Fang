@@ -225,13 +225,170 @@ def bazel(work,provider,action,*args):
     run=capture([*bazel_args(provider,action),*args],work)
     return SimpleNamespace(returncode=run.returncode,stdout=run.stdout.decode("utf-8",errors="strict"))
 
-def graph_capture(work,provider,query,helper,logs):
+# Fixed source/toolchain diagnostic vocabularies. No raw command values,
+# paths, stderr lines/words, action argv, target names outside this exact
+# roster, environment or exception text may leave the private process.
+GRAPH_DIAG_FLAGS={
+    "trim-test-configuration":"--trim_test_configuration",
+    "cache-test-results":"--nocache_test_results",
+    "test-output":"--test_output",
+    "flaky-test-attempts":"--flaky_test_attempts",
+    "runs-per-test":"--runs_per_test",
+    "test-sharding-strategy":"--test_sharding_strategy",
+    "override-module":"--override_module",
+    "provider-mode":"--@fang_openssl_backend//:mode",
+    "sandbox-network":"--sandbox_default_allow_network",
+    "strip":"--strip","color":"--color","curses":"--curses",
+    "include-artifacts":"--include_artifacts","include-commandline":"--include_commandline",
+    "include-param-files":"--include_param_files","include-file-write":"--include_file_write_contents",
+    "output":"--output",
+}
+GRAPH_DIAG_TARGETS={
+    "root":"//:fang_session_store_postgres",
+    "native":"//:session_authority_test",
+    "consumer":"//:session_authority_fixture",
+    "negative":"//:negative_forge_observation",
+}
+GRAPH_DIAG_PHRASES={
+    "unrecognized-option":("unrecognized option","unknown option","unrecognised option"),
+    "invalid-option":("invalid option","error parsing option","invalid value","not a valid option"),
+    "no-such-package":("no such package","error loading package"),
+    "no-such-target":("no such target","target not declared in package"),
+    "analysis-failure":("analysis of target","analysis failed","analysis of targets"),
+    "load-failure":("failed to load","error loading","build file not found","cannot load"),
+    "missing-file":("no such file or directory","does not exist","not found"),
+    "visibility":("not visible from","not a visible dependency","visibility error"),
+    "module-resolution":("error computing the main repository mapping","error computing single extension","module resolution"),
+    "external-repository":("error fetching repository","repository rule","repository could not be resolved"),
+    "query-syntax":("error evaluating query","syntax error","error parsing query"),
+    "serialization":("failed to serialize","error serializing","could not serialize"),
+    "configuration":("configuration error","incompatible target","toolchain resolution","could not resolve toolchain"),
+    "interrupted":("interrupted","terminated","timed out","timeout"),
+}
+GRAPH_GATE_REASONS={
+    "configured conditional aquery failed":"exit-status",
+    "bounded aquery output exceeded":"stream-size",
+    "unexpected aquery diagnostic control bytes":"stderr-control-bytes",
+    "aquery diagnostic failure marker":"stderr-failure-marker",
+    "wrong aquery JSON graph envelope":"json-envelope",
+    "duplicate aquery JSON key":"duplicate-json-key",
+    "nonfinite aquery JSON number":"nonfinite-json",
+    "oversized private graph diagnostics":"stderr-size",
+    "missing actual configured native graph":"configuration-envelope",
+}
+
+def graph_stdio_shape(run,logs):
+    # This record is computed from the actual original bytes before any
+    # status/diagnostic/JSON admission. It is not a success or a graph.
+    require(type(run.returncode) is int and -255<=run.returncode<=255 and
+            isinstance(run.stdout,bytes) and isinstance(run.stderr,bytes) and
+            len(run.stdout)<=256*1024*1024 and len(run.stderr)<=256*1024*1024,
+            "wrong bounded graph stream identity")
+    first=run.stdout.lstrip(b" \t\r\n")[:1]
+    result={"returncode":run.returncode,"stdout_bytes":len(run.stdout),"stdout_sha256":sha(run.stdout),
+        "stdout_prefix_shape":"object" if first==b"{" else "array" if first==b"[" else "empty" if not first else "other",
+        "stderr_bytes":len(run.stderr),"stderr_sha256":sha(run.stderr),"stderr_lf_count":run.stderr.count(b"\n"),
+        "stderr_profile_bounded":len(run.stderr)<=8*1024*1024,"stderr_utf8":None,
+        "stderr_has_control_bytes":None,"stderr_failure_markers":None,"severity_counts":{},
+        "known_error_categories":[],"known_option_roles":[],"known_target_roles":[]}
+    if not result["stderr_profile_bounded"]:
+        return result
+    try:
+        diagnostic=run.stderr.decode("utf-8",errors="strict")
+    except UnicodeError:
+        result["stderr_utf8"]=False
+        return result
+    result["stderr_utf8"]=True
+    result["stderr_has_control_bytes"]=bool(logs.NATIVE_BAD_BYTES.search(diagnostic))
+    lines=diagnostic.split("\n")
+    severity={name:0 for name in ("error","fatal","warning","info")}
+    concerns=[]
+    for line in lines:
+        for name in severity:
+            if line.startswith(name.upper()+":"):
+                severity[name]+=1
+        if logs.BROKEN.search(line) or line.startswith(("ERROR:","FATAL:","WARNING:")):
+            concerns.append(line.lower())
+    result["severity_counts"]=severity
+    result["stderr_failure_markers"]=sum(bool(logs.BROKEN.search(line)) for line in lines)
+    # Only finite membership decisions over fixed names/phrases, never
+    # copying matched substrings or arbitrary stderr/path content.
+    result["known_error_categories"]=sorted(name for name,phrases in GRAPH_DIAG_PHRASES.items()
+        if any(phrase in line for phrase in phrases for line in concerns))
+    result["known_option_roles"]=sorted(name for name,flag in GRAPH_DIAG_FLAGS.items()
+        if any(flag in line for line in concerns))
+    result["known_target_roles"]=sorted(name for name,label in GRAPH_DIAG_TARGETS.items()
+        if any(label in line for line in concerns))
+    return result
+
+def graph_gate_reason(error):
+    # A generic unrelated assertion can contain private text and is never
+    # emitted. Only a source-reviewed exact exception string maps to one
+    # predetermined field. JSON/encoding errors carry raw text internally.
+    if isinstance(error,AssertionError):
+        return GRAPH_GATE_REASONS.get(str(error),"other-assertion")
+    if isinstance(error,json.JSONDecodeError):
+        return "json-decoding"
+    if isinstance(error,UnicodeError):
+        return "encoding"
+    if isinstance(error,(ValueError,TypeError,KeyError,IndexError)):
+        return "value-shape"
+    return "other"
+
+def graph_reporter_controls(logs):
+    # Hosted finite reporter checks ONLY. Existing actual graph admission,
+    # 22 aquery framing controls and actual graph corruption controls
+    # remain unchanged; these do not establish a successful aquery.
+    from types import SimpleNamespace
+    token=b"SYNTHETIC_PRIVATE_AQUERY_ERROR_PATH_CANARY"
+    examples=(
+        (0,b"{}",b"",True,"object",[],[],[],0,False),
+        (2,b"",b"ERROR: unrecognized option: --test_output=all "+token+b"\n",True,"empty",
+         ["unrecognized-option"],["test-output"],[],1,False),
+        (1,b"[\n",b"ERROR: no such target //:fang_session_store_postgres "+token+b"\n",True,"array",
+         ["no-such-target"],[],["root"],1,False),
+        (1,b"private"+token,b"FATAL: "+token+b"\n",True,"other",[],[],[],1,False),
+        (1,b"",b"\xff"+token,False,"empty",[],[],[],None,None),
+        (0,b"{}\n",b"INFO: \x1b"+token+b"\n",True,"object",[],[],[],0,True),
+        (1,b"",b"ERROR: unknown option --secret-"+token+b"\n",True,"empty",
+         ["unrecognized-option"],[],[],1,False),
+        (0,b"{}",b"INFO: Loaded //:session_authority_fixture\n",True,"object",[],[],[],0,False))
+    for code,out,err,utf,prefix,categories,options,targets,markers,bad in examples:
+        actual=graph_stdio_shape(SimpleNamespace(returncode=code,stdout=out,stderr=err),logs)
+        require(actual["returncode"]==code and actual["stdout_sha256"]==sha(out) and actual["stderr_sha256"]==sha(err)
+                and actual["stderr_utf8"]==utf and actual["stdout_prefix_shape"]==prefix
+                and actual["known_error_categories"]==categories and actual["known_option_roles"]==options
+                and actual["known_target_roles"]==targets and actual["stderr_failure_markers"]==markers
+                and actual["stderr_has_control_bytes"]==bad and token.decode() not in json.dumps(actual),
+                "unsafe or incorrect graph diagnostic reporter")
+    for failure,category in GRAPH_GATE_REASONS.items():
+        require(graph_gate_reason(AssertionError(failure))==category,"wrong exact fixed graph gate category")
+    require(graph_gate_reason(AssertionError(token.decode()))=="other-assertion"
+        and graph_gate_reason(json.JSONDecodeError(token.decode(),token.decode(),0))=="json-decoding"
+        and graph_gate_reason(UnicodeError(token.decode()))=="encoding"
+        and graph_gate_reason(ValueError(token.decode()))=="value-shape"
+        and graph_gate_reason(RuntimeError(token.decode()))=="other","unsafe graph exception reporter")
+    return len(examples)+len(GRAPH_GATE_REASONS)+5
+
+def graph_capture(work,provider,query,helper,logs,label,labels):
+    require(query in (POSITIVE_QUERY,NEGATIVE_QUERY) and label in ("baseline","equivalent-0","equivalent-1","restored","forge"),
+            "wrong fixed graph capture scope")
     run=capture([*bazel_args(provider,"aquery"),"--include_artifacts","--include_commandline",
                 "--include_param_files","--include_file_write_contents","--output=jsonproto",query],
                work,limit=256*1024*1024,separate=True)
-    require(len(run.stderr)<=8*1024*1024,"oversized private graph diagnostics")
-    value=helper.aquery_payload(run.returncode,run.stdout,run.stderr,logs)
-    require(type(value.get("configuration")) is list and value["configuration"],"missing actual configured native graph")
+    shape=graph_stdio_shape(run,logs)
+    role="positive" if query==POSITIVE_QUERY else "negative"
+    receipt(label+"-aquery-stdio.json",dict(labels,provider=provider,query_role=role,**shape))
+    try:
+        # Keep the original exact acceptance predicates and known helper
+        # invocation byte-for-byte; the new record is diagnostic only.
+        require(len(run.stderr)<=8*1024*1024,"oversized private graph diagnostics")
+        value=helper.aquery_payload(run.returncode,run.stdout,run.stderr,logs)
+        require(type(value.get("configuration")) is list and value["configuration"],"missing actual configured native graph")
+    except Exception as error:
+        receipt(label+"-aquery-rejected.json",dict(labels,provider=provider,query_role=role,
+                gate=graph_gate_reason(error),stdout_sha256=shape["stdout_sha256"],stderr_sha256=shape["stderr_sha256"]))
+        raise
     return value,{"sha256":sha(run.stdout),"bytes":len(run.stdout),"stderr_sha256":sha(run.stderr),"stderr_bytes":len(run.stderr)}
 
 def selected_download(report,graph):
@@ -291,7 +448,7 @@ def native_material(work,report,run,graph,logs,shared,controls):
 
 def positive(work,provider,label,graph,logs,material,shared,helper,labels,source,controls):
     mark("graph")
-    value,streams=graph_capture(work,provider,POSITIVE_QUERY,helper,logs)
+    value,streams=graph_capture(work,provider,POSITIVE_QUERY,helper,logs,label,labels)
     report=graph.checked(value)
     results=graph.controls(value,report) if controls else []
     del value
@@ -396,7 +553,7 @@ def forge_controls(run,expected):
 
 def forge(work,provider,graph,logs,helper,labels):
     mark("forge")
-    value,stdio=graph_capture(work,provider,NEGATIVE_QUERY,helper,logs)
+    value,stdio=graph_capture(work,provider,NEGATIVE_QUERY,helper,logs,"forge",labels)
     selected=graph.negative_body(value)
     controls=negative_graph_controls(graph,value,selected)
     del value
@@ -540,7 +697,7 @@ def main():
         require(sha(read(compiler.resolve(strict=True),256*1024*1024))==COMPILER,"wrong actual pinned compiler")
         receipt("toolchain.json",dict(labels,provider=args.provider,compiler_sha256=COMPILER,
               bazel_release="9.3.1",version_shape=version,version_controls=helper.version_controls(),
-              aquery_framing_controls=helper.aquery_controls(logs),rattle=RATTLE))
+              aquery_framing_controls=helper.aquery_controls(logs),graph_reporter_controls=graph_reporter_controls(logs),rattle=RATTLE))
         baseline=positive(work,args.provider,"baseline",graph,logs,material,shared,helper,labels,clean,True)
         forge(work,args.provider,graph,logs,helper,labels)
         require(snapshot_digest(location,rows)==clean,"actual forge changed committed source")
@@ -567,7 +724,7 @@ if __name__=="__main__":
         frame=error.__traceback__
         while frame:
             filename=frame.tb_frame.f_code.co_filename
-            if filename in SOURCE_ROLES:
+            if filename in SOURCE_ROLES and frame.tb_frame.f_code.co_name!="require" and 1<=frame.tb_lineno<=10000:
                 role,line=SOURCE_ROLES[filename],frame.tb_lineno
             frame=frame.tb_next
         kind=("assertion" if isinstance(error,AssertionError) else "timeout" if isinstance(error,subprocess.TimeoutExpired)
