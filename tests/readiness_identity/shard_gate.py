@@ -31,7 +31,9 @@ ROLES = {
     "readiness-identity": ("tests/readiness_identity/check_proofs.py", "src/pool/identity.rt",
                           ("advance","advance","pack","pack","pack","pack","same_turn","same_turn")),
     "extra-budget": ("tests/extra_budget/check_proofs.py", "src/pool/extra_budget/extra_policy.rt",
-                     ("reserve","reserve","reserve","reserve","reserve","refund","refund","refund","refund")),
+                     ("reserve","reserve","reserve","reserve","reserve","refund","refund","refund","refund",
+                      "combine","completion_charge","completion_charge","completion_charge","completion_charge",
+                      "reserve_bytes","reserve_bytes","refund_bytes","refund_bytes","next_nonce","next_nonce","append_within","append_within")),
 }
 WORKFLOW = ".github/workflows/readiness-identity-proofs.yml"
 SELF = "tests/readiness_identity/shard_gate.py"
@@ -100,12 +102,14 @@ def pinned_regular(path):
     return raw
 
 
-def exact_constants(raw):
+def exact_constants(raw, role):
     # Derive the precise mutation anchors from the actual committed
     # script, without importing/executing a downloaded artifact or
     # trusting its self-declared roster. The current reviewed names and
     # counts are fixed by ROLES; future change must update this gate.
+    require(role in ROLES, "wrong exact proof-suite role")
     wanted={"INPUTS","CASES","EQUIVALENT"}
+    wanted.add("NATIVE_NAMES" if role=="readiness-identity" else "COMPLETION_EQUIVALENT")
     result={}
     for node in ast.parse(raw.decode("utf-8",errors="strict")).body:
         if isinstance(node,ast.Assign) and len(node.targets)==1 and isinstance(node.targets[0],ast.Name):
@@ -144,9 +148,16 @@ def expected_source():
         source_paths.update((script,policy))
     source_files={path:sha(pinned_regular(path)) for path in sorted(source_paths)}
     snapshot=sha(git("archive","HEAD","--",*INPUTS))
+    native_names=exact_constants(pinned_regular(ROLES["readiness-identity"][0]),
+                                 "readiness-identity")["NATIVE_NAMES"]
+    require(type(native_names) is tuple and len(native_names)==len(set(native_names))==308
+            and native_names==tuple(sorted(native_names))
+            and all(isinstance(name,str) and re.fullmatch(r"fang::(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*",name)
+                    for name in native_names),"wrong reviewed complete serving native roster")
+    native_inventory_sha256=sha(encoded(list(native_names)))
     expected={}
     for role,(script,policy,names) in ROLES.items():
-        constants=exact_constants(pinned_regular(script))
+        constants=exact_constants(pinned_regular(script),role)
         cases=constants["CASES"]
         require(type(cases) is tuple and tuple(row[0] for row in cases)==names
                 and all(type(row) is tuple and len(row)==3 for row in cases)
@@ -156,13 +167,18 @@ def expected_source():
         equivalent=constants["EQUIVALENT"]
         require(type(equivalent) is tuple and len(equivalent)==2)
         equivalent_sha=variant(original,*equivalent)
+        positives={"equivalent_policy_sha256":equivalent_sha}
+        if role=="extra-budget":
+            completion=constants["COMPLETION_EQUIVALENT"]
+            require(type(completion) is tuple and len(completion)==2)
+            positives["completion_equivalent_policy_sha256"]=variant(original,*completion)
         mutations=[{"index":index,"name":name,"policy_sha256":variant(original,old,new)}
                    for index,(name,old,new) in enumerate(cases)]
-        require(len({case["policy_sha256"] for case in mutations})==len(mutations)
-                and all(case["policy_sha256"] not in (original_sha,equivalent_sha) for case in mutations)
-                and original_sha!=equivalent_sha,"non-distinct exact proof mutations")
-        expected[role]={"policy":policy,"original_policy_sha256":original_sha,
-                        "equivalent_policy_sha256":equivalent_sha,"mutations":mutations}
+        all_policies=[original_sha,*positives.values(),*(case["policy_sha256"] for case in mutations)]
+        require(len(set(all_policies))==len(all_policies),"non-distinct exact proof mutations")
+        expected[role]={"policy":policy,"original_policy_sha256":original_sha,**positives,
+                        "mutations":mutations,"native_test_count":len(native_names),
+                        "native_inventory_sha256":native_inventory_sha256}
     return {"schema":1,"head_sha":head,"base_sha":base or None,"tree":tree,"run_id":run,
             "run_attempt":attempt,"event":event,"rattle_commit":PIN,"bazel_version":"9.3.1",
             "source_manifest_sha256":sha(encoded(source_files)),"snapshot_sha256":snapshot,"roles":expected}
@@ -253,7 +269,7 @@ def verify_mutation(report, role, expected):
     suite=expected["roles"][role]
     keys={"schema","role","policy","snapshot_sha256","original_policy_sha256","mutations","equivalent","restored"}
     if role=="extra-budget":
-        keys.add("diagnostic_controls")
+        keys.update(("diagnostic_controls","completion_equivalent"))
     require(type(report) is dict and set(report)==keys
             and type(report["schema"]) is int and report["schema"]==1 and report["role"]==role
             and report["policy"]==suite["policy"]
@@ -264,7 +280,14 @@ def verify_mutation(report, role, expected):
         require(report["diagnostic_controls"] is True,"missing actual bounded diagnostic controls")
     equivalent_roster=verify_positive(report["equivalent"],suite["equivalent_policy_sha256"])
     restored_roster=verify_positive(report["restored"],suite["original_policy_sha256"])
-    require(equivalent_roster==restored_roster,"equivalent/restored actual native inventories differ")
+    expected_roster=(suite["native_test_count"],suite["native_inventory_sha256"])
+    require(equivalent_roster==restored_roster==expected_roster,
+            "equivalent/restored actual native inventories differ from the exact serving roster")
+    if role=="extra-budget":
+        completion_roster=verify_positive(report["completion_equivalent"],
+                                          suite["completion_equivalent_policy_sha256"])
+        require(completion_roster==expected_roster,
+                "completion equivalent actual native inventory differs from the exact serving roster")
     rows=report["mutations"]
     require(type(rows) is list and len(rows)==len(suite["mutations"]),"missing or duplicate proof mutant")
     for row,reference in zip(rows,suite["mutations"]):
@@ -384,11 +407,14 @@ def receipt_for(role, expected, raw):
     cases,diagnostics,positive_roster=verify_mutation(mutation,role,expected)
     require(positive_roster==verify_roster(baseline["native_roster"]),
             "equivalent/restored actual native inventories differ from clean baseline")
-    return {"schema":1,"role":role,"identity":expected_identity(expected),
+    result={"schema":1,"role":role,"identity":expected_identity(expected),
             "baseline_native_publication":proved,"baseline_native":baseline,"mutation_count":cases,
             "dual_owner_diagnostics":diagnostics,"equivalent_and_restored":True,
             "files":{name:{"bytes":len(content),"sha256":sha(content)}
                      for name,content in sorted(raw.items())}}
+    if role=="extra-budget":
+        result["completion_equivalent"]=True
+    return result
 
 
 def read_regular(path):
@@ -579,6 +605,33 @@ def rejection_controls(needs,accepted,expected):
         wrong=copy.deepcopy(mutation)
         wrong["equivalent"]["native_roster"]["inventory_sha256"]="6"*64
         correlated(dict(files,**{"mutation.json":encoded(wrong)}))
+        # Correlate an alternate roster across every positive and baseline.
+        # Matching counts/digests cannot replace the exact serving roster.
+        common_wrong=copy.deepcopy(mutation)
+        common_baseline=copy.deepcopy(baseline)
+        altered_digest="7"*64
+        require(altered_digest!=expected["roles"][item["role"]]["native_inventory_sha256"])
+        slots=["equivalent","restored"]+(["completion_equivalent"] if item["role"]=="extra-budget" else [])
+        for slot in slots:
+            common_wrong[slot]["native_roster"]["inventory_sha256"]=altered_digest
+        common_baseline["native_inventory_sha256"]=altered_digest
+        common_baseline["native_roster"]["inventory_sha256"]=altered_digest
+        correlated(dict(files,**{"mutation.json":encoded(common_wrong),
+                                 "baseline.json":encoded(common_baseline)}))
+        if item["role"]=="extra-budget":
+            wrong=copy.deepcopy(mutation)
+            wrong.pop("completion_equivalent")
+            correlated(dict(files,**{"mutation.json":encoded(wrong)}))
+            for key,value in (("policy_sha256","8"*64),("native_exit",1)):
+                wrong=copy.deepcopy(mutation)
+                wrong["completion_equivalent"][key]=value
+                correlated(dict(files,**{"mutation.json":encoded(wrong)}))
+            wrong=copy.deepcopy(mutation)
+            wrong["completion_equivalent"]["publication"]["byte_equal"]=False
+            correlated(dict(files,**{"mutation.json":encoded(wrong)}))
+            wrong=copy.deepcopy(mutation)
+            wrong["completion_equivalent"]["native_roster"]["inventory_sha256"]="9"*64
+            correlated(dict(files,**{"mutation.json":encoded(wrong)}))
         wrong=copy.deepcopy(mutation)
         wrong["mutations"].pop()
         correlated(dict(files,**{"mutation.json":encoded(wrong)}))
@@ -596,6 +649,7 @@ def rejection_controls(needs,accepted,expected):
         verdict=next(row for row in wrong["checked_actions"] if row["step"]=="verdict")
         verdict["explicit_no_fallback"]=False
         correlated(dict(files,**{"graph.json":encoded(wrong)}))
+    require(count==67,"wrong exact aggregate corruption control inventory")
     return count
 
 
@@ -648,7 +702,8 @@ def fixture_signal(expected):
         spec=expected["roles"][role]
         roster={"output":"bazel-out/k8-fastbuild/bin/fang.tests.test-list","output_id":100,
                 "owner":"//:fang.tests","mnemonic":"RattleTestList","raw_graph_sha256":digest,
-                "list_sha256":digest,"test_count":1,"inventory_sha256":digest}
+                "list_sha256":digest,"test_count":spec["native_test_count"],
+                "inventory_sha256":spec["native_inventory_sha256"]}
         def positive(policy):
             return {"policy_sha256":policy,"build_exit":0,"native_exit":0,
                     "build_decoded_log_sha256":digest,"native_decoded_log_sha256":digest,
@@ -661,6 +716,7 @@ def fixture_signal(expected):
                   "restored":positive(spec["original_policy_sha256"]),"mutations":[]}
         if role=="extra-budget":
             mutation["diagnostic_controls"]=True
+            mutation["completion_equivalent"]=positive(spec["completion_equivalent_policy_sha256"])
         for expected_row in spec["mutations"]:
             # Genuine counted readiness fixture: one owner has two
             # different diagnostics, the other has one. The historical
@@ -672,7 +728,9 @@ def fixture_signal(expected):
                 "diagnostic_count":owner_count+1,"decoded_log_sha256":digest})
         baseline={"schema":1,"role":role,"build_exit":0,"native_exit":0,
                   "build_log_sha256":digest,"native_log_sha256":digest,
-                  "native_test_count":1,"native_inventory_sha256":digest,"finite_log_rejections":8,"native_roster":roster}
+                  "native_test_count":spec["native_test_count"],
+                  "native_inventory_sha256":spec["native_inventory_sha256"],
+                  "finite_log_rejections":8,"native_roster":roster}
         files={"graph.json":encoded(graph),"mutation.json":encoded(mutation),"baseline.json":encoded(baseline)}
         receipt=receipt_for(role,expected,files)
         require(receipt["dual_owner_diagnostics"]==2*len(spec["mutations"])+(1 if role=="readiness-identity" else 0))

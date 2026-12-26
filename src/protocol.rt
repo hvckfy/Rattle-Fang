@@ -540,6 +540,76 @@ pub struct Response {
     http2_trailers: Option<Box<Http2Trailers>>,
 }
 
+// The same CORS emission path targets either a synchronous response or
+// the status-free protected metadata captured by a real completion grant.
+pub(super) trait PolicyFieldSink {
+    fn policy_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), RequestError>;
+    fn policy_vary(&mut self, name: &[u8]) -> Result<(), RequestError>;
+}
+
+// Keep the internal trait implementation off the public Response type.
+// The adapter is only a borrow of the actual ordinary response.
+pub(super) struct ResponsePolicy<'a> { response: &'a mut Response }
+
+impl<'a> ResponsePolicy<'a> {
+    pub(super) fn new(response: &'a mut Response) -> Self { Self { response } }
+}
+
+impl PolicyFieldSink for ResponsePolicy<'_> {
+    fn policy_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), RequestError> { self.response.add_header(name, value) }
+    fn policy_vary(&mut self, name: &[u8]) -> Result<(), RequestError> { self.response.vary(name) }
+}
+
+// No status, body, request, callbacks or destination. Captured only after
+// the issuer has reserved the logical initialized metadata/wire allowance.
+pub(super) struct CompletionFields {
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl CompletionFields {
+    pub(super) fn new() -> Self { Self { headers: Vec::new(), bytes: 0 } }
+
+    fn fits(&self, fields: usize, bytes: usize, name: &[u8], value: &[u8]) -> bool {
+        let Some(cost) = name.len().checked_add(value.len()).and_then(|n| n.checked_add(4)) else { return false; };
+        crate::pool::completion_metadata_fits(fields, bytes, self.headers.len(), self.bytes, cost)
+    }
+}
+
+impl PolicyFieldSink for CompletionFields {
+    fn policy_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
+        if !self.fits(0, 0, name, value) || !method_token(name)
+            || self.headers.iter().any(|(field, _)| field.eq_ignore_ascii_case(name))
+            || value.starts_with(b" ") || value.ends_with(b" ")
+            || !value.iter().all(|b| *b >= 32 && *b <= 126) { return Err(INVALID_METADATA); }
+        self.bytes += 4 + name.len() + value.len();
+        self.headers.push((name.to_vec(), value.to_vec()));
+        Ok(())
+    }
+
+    fn policy_vary(&mut self, name: &[u8]) -> Result<(), RequestError> {
+        // The shared matched CORS emitter has one Vary operation (Origin).
+        // Arbitrary Vary cannot be supplied by the completion producer.
+        if name != b"Origin" { return Err(INVALID_METADATA); }
+        self.policy_field(b"Vary", name)
+    }
+}
+
+// Completion producers can neither forge protected fields nor attach
+// the standardized authentication/cookie/framing/helper fields. This is
+// not an application-body or arbitrary custom-field confidentiality rule.
+fn completion_reserved(name: &[u8]) -> bool {
+    let reserved: &[&[u8]] = &[b"Vary", b"X-Content-Type-Options", b"Referrer-Policy",
+        b"X-Request-ID", b"WWW-Authenticate", b"Retry-After", b"Proxy-Authenticate",
+        b"Authorization", b"Authentication-Info", b"Proxy-Authorization", b"Proxy-Authentication-Info",
+        b"Allow", b"Content-Type", b"Location", b"Set-Cookie", b"Set-Cookie2", b"Cookie", b"Cookie2",
+        b"Connection", b"Content-Length", b"Transfer-Encoding", b"Trailer", b"Upgrade",
+        b"TE", b"Keep-Alive", b"Proxy-Connection"];
+    reserved.iter().any(|field| name.eq_ignore_ascii_case(*field))
+        || (name.len() >= 15 && name[..15].eq_ignore_ascii_case(b"Access-Control-"))
+        || (name.len() >= 14 && name[..14].eq_ignore_ascii_case(b"Sec-WebSocket-"))
+}
+
 #[derive(Clone)]
 struct Http2Trailers {
     fields: Vec<crate::hpack::Header>,
@@ -548,6 +618,71 @@ struct Http2Trailers {
 
 impl Response {
     pub(super) fn request_log_status(&self) -> Option<u16> { crate::request_log::status_number(self.reason) }
+
+    // Only the producer's actual final typed status creates a response.
+    // Other can alias named statuses, so this first profile accepts named
+    // statuses only. 401 always gets the one fixed Bearer challenge.
+    pub(super) fn completion_start(status: Status, policy: &CompletionFields) -> Option<Self> {
+        if matches!(&status, Status::Other(_)) { return None; }
+        let challenge = matches!(&status, Status::Unauthorized);
+        let mut response = Self::new(status, Vec::new())?;
+        if challenge {
+            let name = b"WWW-Authenticate";
+            let value = b"Bearer";
+            if !policy.fits(0, 0, name, value) { return None; }
+            response.add_header(name, value).ok()?;
+        }
+        Some(response)
+    }
+
+    pub(super) fn completion_body_len(&self) -> usize { self.body.len() }
+
+    #[cfg(test)]
+    pub(super) fn completion_body(&self) -> &[u8] { self.body.as_slice() }
+
+    // The issuer's production-linked body cap has already been checked
+    // before this copying operation, even when the request was HEAD.
+    pub(super) fn completion_append(&mut self, bytes: &[u8]) -> bool {
+        if forbids_content(self.reason) && !bytes.is_empty() { return false; }
+        self.body.extend_from_slice(bytes);
+        true
+    }
+
+    pub(super) fn completion_header(&mut self, policy: &CompletionFields, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
+        if completion_reserved(name) || !policy.fits(self.headers.len(), self.header_bytes, name, value) {
+            return Err(INVALID_METADATA);
+        }
+        self.add_header(name, value)
+    }
+
+    pub(super) fn completion_content_type(&mut self, policy: &CompletionFields, value: &[u8]) -> Result<(), RequestError> {
+        if forbids_content(self.reason) || !policy.fits(self.headers.len(), self.header_bytes, b"Content-Type", value) {
+            return Err(INVALID_METADATA);
+        }
+        self.content_type(value)
+    }
+
+    pub(super) fn completion_retry_after(&mut self, policy: &CompletionFields, seconds: u32) -> Result<(), RequestError> {
+        if !matches!(&self.reason[..3], b"429" | b"503") || seconds > 86400 { return Err(INVALID_METADATA); }
+        let value = seconds.to_string();
+        if !policy.fits(self.headers.len(), self.header_bytes, b"Retry-After", value.as_bytes()) {
+            return Err(INVALID_METADATA);
+        }
+        self.add_header(b"Retry-After", value.as_bytes())
+    }
+
+    // The checked producer fields precede immutable router fields, exactly
+    // as on the ordinary matched response. Move, do not recopy their bytes.
+    pub(super) fn completion_finish(mut self, policy: CompletionFields) -> Option<Self> {
+        if self.headers.len().checked_add(policy.headers.len())? > METADATA_LINES
+            || self.header_bytes.checked_add(policy.bytes)? > METADATA_BYTES { return None; }
+        for (name, value) in policy.headers {
+            if self.contains(&name) { return None; }
+            self.header_bytes += 4 + name.len() + value.len();
+            self.headers.push((name, value));
+        }
+        Some(self)
+    }
 
     /// Accept an opted-in WebSocket route with an exact expected Origin. None
     /// is for non-browser clients that send no Origin. The callback runs on
@@ -2937,4 +3072,51 @@ fn http1_request_cannot_attach_http2_trailers() {
     assert!(!response.has_http2_trailers());
     assert_eq!(handler_response(Version::V11, &response, b"GET", false).unwrap(),
         b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nold");
+}
+
+#[test]
+fn completion_metadata_combined_bounds_and_final_status_wire() {
+    fn policy() -> CompletionFields {
+        let mut fields = CompletionFields::new();
+        fields.policy_field(b"X-Request-ID", b"1").unwrap();
+        fields
+    }
+
+    let fields = policy();
+    let mut response = Response::completion_start(Status::Ok, &fields).unwrap();
+    let room = 8192 - (b"X-Request-ID".len() + 1 + 4) - (b"X".len() + 4);
+    assert!(response.completion_header(&fields, b"X", &vec![b'a'; room + 1]).is_err());
+    response.completion_header(&fields, b"X", &vec![b'a'; room]).unwrap();
+    assert!(response.completion_header(&fields, b"Y", b"").is_err());
+    let response = response.completion_finish(fields).unwrap();
+    assert_eq!(response.header_bytes, 8192);
+    assert_eq!(response.headers.len(), 2);
+
+    let fields = policy();
+    let mut response = Response::completion_start(Status::Ok, &fields).unwrap();
+    for index in 0..31 {
+        let mut name = b"X-".to_vec();
+        name.extend_from_slice(index.to_string().as_bytes());
+        response.completion_header(&fields, &name, b"").unwrap();
+    }
+    assert!(response.completion_header(&fields, b"Y", b"").is_err());
+    let response = response.completion_finish(fields).unwrap();
+    assert_eq!(response.headers.len(), 32);
+
+    let fields = CompletionFields::new();
+    assert!(Response::completion_start(Status::from_code(401).unwrap(), &fields).is_none());
+    let mut response = Response::completion_start(Status::TooManyRequests, &fields).unwrap();
+    assert!(response.completion_retry_after(&fields, 86401).is_err());
+    response.completion_retry_after(&fields, 5).unwrap();
+    assert!(response.completion_retry_after(&fields, 6).is_err());
+    assert!(response.completion_append(b"x"));
+    let response = response.completion_finish(fields).unwrap();
+    assert_eq!(handler_response(Version::V11, &response, b"HEAD", false).unwrap().as_slice(),
+        b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nRetry-After: 5\r\n\r\n");
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        let fields = CompletionFields::new();
+        let mut response = Response::completion_start(status, &fields).unwrap();
+        assert!(!response.completion_append(b"x"));
+        assert!(response.completion_content_type(&fields, b"text/plain").is_err());
+    }
 }

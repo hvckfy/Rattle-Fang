@@ -137,9 +137,9 @@ impl Cors {
         }
     }
 
-    fn add_origin_fields(&self, response: &mut Response, origin: &[u8]) -> Result<(), RequestError> {
-        response.add_header(b"Access-Control-Allow-Origin", origin)?;
-        if self.credentials { response.add_header(b"Access-Control-Allow-Credentials", b"true")?; }
+    fn add_origin_fields<S: protocol::PolicyFieldSink>(&self, response: &mut S, origin: &[u8]) -> Result<(), RequestError> {
+        response.policy_field(b"Access-Control-Allow-Origin", origin)?;
+        if self.credentials { response.policy_field(b"Access-Control-Allow-Credentials", b"true")?; }
         Ok(())
     }
 
@@ -164,7 +164,7 @@ impl Cors {
         response.add_header(b"Vary", PREFLIGHT_VARY)?;
         let Some(origin) = self.allowed_origin(request) else { return Ok(response); };
         if !self.permits_method(request) || !self.permits_headers(request) { return Ok(response); }
-        self.add_origin_fields(&mut response, origin)?;
+        self.add_origin_fields(&mut protocol::ResponsePolicy::new(&mut response), origin)?;
         response.add_header(b"Access-Control-Allow-Methods", &self.methods.line)?;
         if !self.headers.line.is_empty() { response.add_header(b"Access-Control-Allow-Headers", &self.headers.line)?; }
         if let Some(seconds) = &self.max_age { response.add_header(b"Access-Control-Max-Age", seconds)?; }
@@ -173,11 +173,15 @@ impl Cors {
 
     /// Add response fields to a matched or callback-error response.
     pub(crate) fn decorate(&self, request: &Request, response: &mut Response) -> Result<(), RequestError> {
+        self.decorate_fields(request, &mut protocol::ResponsePolicy::new(response))
+    }
+
+    pub(super) fn decorate_fields<S: protocol::PolicyFieldSink>(&self, request: &Request, response: &mut S) -> Result<(), RequestError> {
         if let Some(origin) = self.allowed_origin(request) {
             self.add_origin_fields(response, origin)?;
-            if !self.exposed.line.is_empty() { response.add_header(b"Access-Control-Expose-Headers", &self.exposed.line)?; }
+            if !self.exposed.line.is_empty() { response.policy_field(b"Access-Control-Expose-Headers", &self.exposed.line)?; }
         }
-        if !self.any_origin { response.vary(b"Origin")?; }
+        if !self.any_origin { response.policy_vary(b"Origin")?; }
         Ok(())
     }
 }
