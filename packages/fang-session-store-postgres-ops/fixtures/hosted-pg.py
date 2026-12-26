@@ -21,7 +21,7 @@ import tempfile
 import time
 
 PACKAGE=Path(__file__).resolve().parents[1]
-IMAGE="postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a2023351e0ea4598032022b68dd6e3"
+IMAGE="postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3"
 DIGEST=IMAGE.split("@")[1]
 NAME="fang-session-store-a2-pg"
 ADMIN="fang_store_a2_admin"
