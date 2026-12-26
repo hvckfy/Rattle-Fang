@@ -38,6 +38,11 @@ abbrev pub declared_length : List ℕ → Option ℕ
 declared_length [] = None
 declared_length (byte ∷ rest) = capped_decimal (MAX_STREAM_LIMIT + 1) 0 (byte ∷ rest)
 
+-- What the digits read so far count as when `None` stands for every number from 2 ^ 64 up.
+abbrev pub capped_number : Option ℕ → ℕ
+capped_number None = 2 ^ 64
+capped_number (Some n) = n
+
 -- The number below 2 ^ 64 that decimal text spells. A byte that is not a digit is reported before the range.
 abbrev pub unsigned : List ℕ → Result ℕ QueryIntegerError
 unsigned text =

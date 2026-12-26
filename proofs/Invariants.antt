@@ -5,7 +5,7 @@ from Prim.Native.Nat use ◌+◌, ◌-◌, ◌^◌, ◌≤◌
 from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given,
     input_error-report-several-given, protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given,
     text_input-values-all-given, text_input-values-optional-given
-from Rattle.fang.specs use capped_decimal, hpack_trim
+from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim
 from Rattle.fang.specs.HeadLines use plain
 from Rattle.fang.specs.InputErrors use only_rules
 from Rattle.fang.specs.TextInput use all, found_first, values
@@ -33,7 +33,9 @@ protocol-head_lines-impl-Lines-run = record {
 -- Reading the rest from the current number gives what reading all the digits from zero does.
 abbrev pub protocol-unsigned-parse_u64 {𝓁} : protocol-unsigned-parse_u64-given {𝓁, _}
 protocol-unsigned-parse_u64 = record {
-  loop-byte = λ now. capped_decimal (2 ^ 64) now.n now.byte-iterator ≡ capped_decimal (2 ^ 64) 0 now.digits.now;
+  loop-byte = λ now.
+      capped_decimal (2 ^ 64) (capped_number now.number) now.byte-iterator
+      ≡ capped_decimal (2 ^ 64) 0 now.digits.now;
 }
 
 abbrev pub text_input-values-all {𝓁} : text_input-values-all-given {𝓁, _}

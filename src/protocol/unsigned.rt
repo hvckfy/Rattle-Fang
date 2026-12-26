@@ -8,12 +8,19 @@ pub(crate) fn parse_u64(digits: &[u8]) -> Result<u64, QueryIntegerError>
     ensures { result ≡ specs.unsigned digits.now }
 {
     if digits.is_empty() { return Err(QueryIntegerError::Empty); }
-    // A value above the range stays as it is while the rest is checked for other bytes.
-    let mut n: u128 = 0;
+    // `None` once the number is above the range, while the rest is still checked for other bytes.
+    let mut number: Option<u64> = Some(0);
     for &byte in digits {
         if byte < b'0' || byte > b'9' { return Err(QueryIntegerError::NotInteger); }
-        if n <= u64::MAX as u128 { n = 10 * n + (byte - b'0') as u128; }
+        if let Some(n) = number {
+            number = match 10u64.checked_mul(n) {
+                Some(tens) => tens.checked_add((byte - b'0') as u64),
+                None => None,
+            };
+        }
     }
-    if n > u64::MAX as u128 { return Err(QueryIntegerError::OutOfRange); }
-    Ok(n as u64)
+    match number {
+        Some(n) => Ok(n),
+        None => Err(QueryIntegerError::OutOfRange),
+    }
 }
