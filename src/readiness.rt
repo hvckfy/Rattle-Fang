@@ -151,6 +151,17 @@ impl Wake {
         Ok(Self { fd: owned(linux::eventfd2(0, CLOSE_ON_EXEC | NONBLOCKING))? })
     }
 
+    // Fault fixture only: the inner epoll is readable because its bell is
+    // rung; an outer epoll can report it, but Linux read on an epoll fd fails.
+    // Keep both actual descriptors owned until the test disposes them.
+    #[cfg(test)]
+    pub(super) fn broken_read_for_test() -> io::Result<(Self, OwnedFd)> {
+        let readiness = Readiness::new()?;
+        readiness.ring()?;
+        let Readiness { events, bell } = readiness;
+        Ok((Self { fd: events }, bell))
+    }
+
     pub(super) fn fd(&self) -> RawFd { self.fd.as_raw_fd() }
 
     pub(super) fn ring(&self) -> io::Result<()> {

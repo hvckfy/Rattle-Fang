@@ -237,6 +237,8 @@ NATIVE_NAMES = (
     "fang::pool::completion::tests::actual_pool_completion_peer_reset_cancels_but_read_half_close_does_not",
     "fang::pool::completion::tests::actual_pool_completion_ready_busy_delete_failure_and_terminal_turn",
     "fang::pool::completion::tests::actual_pool_completion_stop_serializes_blocked_ready_and_claimed_publications",
+    "fang::pool::completion::tests::borrowed_receiver_pending_report_preserves_last_producer_charge",
+    "fang::pool::completion::tests::borrowed_receiver_real_drain_failure_discards_ready_body_keeps_charge",
     "fang::pool::completion::tests::busy_receiver_preserves_real_oneshot_wake_until_rearm",
     "fang::pool::completion::tests::producer_abandonment_rings_without_fake_ready_body",
     "fang::pool::deferred_source_at_last_live_turn_retires_without_invoking_callback",

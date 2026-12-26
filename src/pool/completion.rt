@@ -252,36 +252,42 @@ impl Receiver {
     /// readiness generation. This does not grant authority from a raw
     /// descriptor or a producer-supplied token. Never waits for a producer.
     pub(super) fn take_after_event(&mut self) -> io::Result<Receive> {
-        let Some(cell) = self.cell.as_ref().map(|cell| cell.clone()) else { return Ok(Receive::Gone); };
-        if cell.cancelled.load(Ordering::Acquire) {
-            return Ok(Receive::Gone);
-        }
         let body = {
-            let mut state = match cell.state.try_lock() {
-                Ok(state) => state,
-                Err(TryLockError::WouldBlock) => return Ok(Receive::Busy),
-                Err(_) => { cell.invalidate(); return Ok(Receive::Gone); }
-            };
-            // Only a matching source event can call this method. A
-            // Pending/Cancelled/Taken report cannot create a response.
-            if cell.cancelled.load(Ordering::Acquire) || !matches!(&*state, State::Ready(_)) {
-                None
-            } else {
-                let State::Ready(body) = mem::replace(&mut *state, State::Taken) else {
-                    panic!("completion state invariant");
-                };
-                Some(body)
+            // The receiver's own Arc remains live under this exclusive
+            // borrow. Only the body leaves this scope, so a transient
+            // reference-count increment/decrement is unnecessary.
+            let Some(cell) = self.cell.as_ref() else { return Ok(Receive::Gone); };
+            if cell.cancelled.load(Ordering::Acquire) {
+                return Ok(Receive::Gone);
             }
+            let body = {
+                let mut state = match cell.state.try_lock() {
+                    Ok(state) => state,
+                    Err(TryLockError::WouldBlock) => return Ok(Receive::Busy),
+                    Err(_) => { cell.invalidate(); return Ok(Receive::Gone); }
+                };
+                // Only a matching source event can call this method. A
+                // Pending/Cancelled/Taken report cannot create a response.
+                if cell.cancelled.load(Ordering::Acquire) || !matches!(&*state, State::Ready(_)) {
+                    None
+                } else {
+                    let State::Ready(body) = mem::replace(&mut *state, State::Taken) else {
+                        panic!("completion state invariant");
+                    };
+                    Some(body)
+                }
+            };
+            let Some(body) = body else {
+                cell.invalidate();
+                return Ok(Receive::Gone);
+            };
+            if let Err(error) = cell.wake().drain() {
+                drop(body);
+                cell.invalidate();
+                return Err(error);
+            }
+            body
         };
-        let Some(body) = body else {
-            cell.invalidate();
-            return Ok(Receive::Gone);
-        };
-        if let Err(error) = cell.wake().drain() {
-            drop(body);
-            cell.invalidate();
-            return Err(error);
-        }
         // Transfer receiver ownership into the result; Drop of the
         // now-inert receiver cannot cancel an already consumed result.
         Ok(Receive::Ready(ReceivedBody { response: Some(body), cell: self.cell.take() }))
@@ -797,6 +803,71 @@ mod tests {
         assert!(matches!(receiver.take_after_event().unwrap(), Receive::Gone));
         readiness.remove(fd).unwrap();
         drop(receiver);
+        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+    }
+
+    #[test]
+    fn borrowed_receiver_pending_report_preserves_last_producer_charge() {
+        let issuer = ExtraBudget::with_completion_limits(1, 16514, 1).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let (mut sender, mut receiver) = pair(
+            issuer.reserve_completion(1, &open, &stop).unwrap()).unwrap();
+        assert!(sender.append(b"x"));
+        let readiness = Readiness::new().unwrap();
+        let fd = receiver.fd();
+        readiness.add(fd, 29).unwrap();
+        // An actual source report without a published body is not authority
+        // to consume a result. The test rings the real Pending descriptor.
+        receiver.cell.as_ref().unwrap().wake().ring().unwrap();
+        assert_eq!(readiness.wait_for(1000).unwrap(), Some(29));
+        assert!(matches!(receiver.take_after_event().unwrap(), Receive::Gone));
+        assert!(sender.is_cancelled());
+        assert_eq!(receiver.fd(), fd);
+        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
+        // DEL first; the receiver is still the actual descriptor owner.
+        readiness.remove(fd).unwrap();
+        drop(receiver);
+        assert!(issuer.reserve_completion(0, &open, &stop).is_none());
+        assert!(!sender.publish().unwrap());
+        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+    }
+
+    #[test]
+    fn borrowed_receiver_real_drain_failure_discards_ready_body_keeps_charge() {
+        let issuer = ExtraBudget::with_completion_limits(1, 16514, 1).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let charge = issuer.reserve_completion(1, &open, &stop).unwrap();
+        let fields = CompletionFields::new();
+        let mut response = Response::completion_start(Status::Ok, &fields).unwrap();
+        assert!(charge.permits_append(0, 1));
+        assert!(response.completion_append(b"x"));
+        let response = response.completion_finish(fields).unwrap();
+        // Fault fixture only: a private Ready cell with an actual readable
+        // epoll descriptor, not a production sender or a fabricated syscall
+        // result. Linux read on an epoll descriptor fails.
+        let (wake, trigger) = Wake::broken_read_for_test().unwrap();
+        let cell = Arc::new(Cell {
+            state: Mutex::new(State::Ready(response)), cancelled: AtomicBool::new(false),
+            wake: Some(wake), charge: Some(charge),
+        });
+        let mut receiver = Receiver { cell: Some(cell.clone()) };
+        let readiness = Readiness::new().unwrap();
+        let fd = receiver.fd();
+        readiness.add(fd, 31).unwrap();
+        assert_eq!(readiness.wait_for(1000).unwrap(), Some(31));
+        assert!(receiver.take_after_event().is_err());
+        assert!(cell.cancelled.load(Ordering::Acquire));
+        assert!(matches!(&*cell.state.lock().unwrap(), State::Cancelled));
+        assert_eq!(receiver.fd(), fd);
+        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
+        assert!(matches!(receiver.take_after_event().unwrap(), Receive::Gone));
+        readiness.remove(fd).unwrap();
+        drop(receiver);
+        assert!(issuer.reserve_completion(0, &open, &stop).is_none());
+        drop(cell);
+        drop(trigger);
         assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
     }
 
