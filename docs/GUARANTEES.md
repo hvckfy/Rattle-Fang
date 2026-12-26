@@ -119,7 +119,9 @@ These steps are **assumptions**, not theorems. The pinned standard library gives
 
 A dispatch starts with `RequestValues::new()` in [routing.rt](../src/routing.rt). That no value outlives its request is **tested**, not proved, and concerns request values only: a handler may share its own captures on purpose. The [context tests](../src/context/tests.rt) check 32 and 33 types, replacement of the first, a middle and the last slot at the limit, and missing types. `repeated_transport_gives_each_exchange_empty_request_values` in the [transport tests](../src/buffered_transport_tests.rt) sends three requests on one connection, and the [context consumer](../tests/consumer/context_loopback.rt) uses separate connections.
 
-[check_context_slots_proofs.py](../tests/check_context_slots_proofs.py) plants six mistakes in `place`, each of which the theorem of the library and the theorem of the library with its tests must both refuse, and requires an equivalent helper to pass. The [context slots workflow](../.github/workflows/context-slots.yml) runs it. Verification requires the proof-enabled build at the exact head.
+[check_context_slots_proofs.py](../tests/check_context_slots_proofs.py) plants six mistakes in `place`, each of which the theorem of the library and the theorem of the library with its tests must both refuse, and requires an equivalent helper to pass. The [context slots workflow](../.github/workflows/context-slots.yml) runs it.
+
+**CI-verified partial slice:** head `70203e2f80d5ff9290abe4a5cb179def6a5415cb` against base `fc496a7f169ca639ddc6504baed5336853015b64`, Rattle pin `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The [context slots job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51870486918/job/160366259487), attempt 1, built `//:fang` with proofs, passed `//:protocol_test`, and saw all six mistakes refused. The [exchange job](https://github.com/hvckfy/Rattle-Fang/actions/runs/51870487116/job/160379140585), attempt 1, passed the exchange tests. A later head needs its own checks.
 
 ### HPACK compression context: candidate contracts
 
