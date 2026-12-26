@@ -34,6 +34,9 @@ rattle_binary(
     name = "session_authority_fixture",
     root = "tests/backend.rt",
     srcs = ["tests/backend.rt"],
+    # The library's Lib.antt belongs to its own crate, not this consumer.
+    # Its exact dependency proof still participates in this binary verdict.
+    proofs = [],
     deps = [":fang_session_store_postgres", "@fang_tls_openssl//:fang_tls_openssl", "@rattle//library/std"],
     cc_deps = [],
     axioms = [
@@ -57,6 +60,9 @@ rattle_binary(
     name = "negative_forge_observation",
     root = "consumer/negative/forge_observation.rt",
     srcs = ["consumer/negative/forge_observation.rt"],
+    # Compile-only external construction refusal; do not attach the
+    # dependency library's authored proof to the separate fixture crate.
+    proofs = [],
     deps = [":fang_session_store_postgres", "@rattle//library/std"],
     cc_deps = [],
     axioms = [
