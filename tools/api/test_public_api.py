@@ -51,6 +51,237 @@ class PublicApiTests(unittest.TestCase):
         self.assertEqual(api.lex('b"/* not a comment */" // gone\nr#"// not a comment"#'),
                          ['b"/* not a comment */"', 'r#"// not a comment"#'])
 
+    def codegen_manifest(self, source, extras=None, rattle=None):
+        reader = MemoryReader(source, extras)
+        reviewed = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+        for path in api.PIN_CHECKS:
+            reader.data[path] = reader.data[path].replace("b" * 40, rattle or reviewed)
+        return api.generate(reader)
+
+    def test_private_noinline_is_exact_and_inert_to_public_inventory(self):
+        plain = """#![dialect(Rust)]
+        pub struct Owner;
+        pub fn ordinary() -> u8 { 1 }
+        fn hidden() {}
+        impl Owner {
+            fn cold(&self) {}
+            pub fn get(&self) -> u8 { 1 }
+        }
+        mod child;
+        """
+        child = "fn nested() {} pub fn unrelated() {}"
+        annotated = plain.replace("fn hidden()", "#[inline(never)] fn hidden()").replace(
+            "fn cold(", "#[inline(never)] fn cold(")
+        annotated_child = "# [ inline ( never ) ] " + child
+        baseline = self.codegen_manifest(plain, {"src/child.rt": child})
+        changed = self.codegen_manifest(annotated, {"src/child.rt": annotated_child})
+        self.assertEqual(changed, baseline)
+        self.assertEqual(api.encoded(changed), api.encoded(baseline))
+        self.assertEqual(api.difference(baseline, changed), [])
+        changed_api = self.codegen_manifest(annotated.replace("ordinary() -> u8", "ordinary() -> u16"),
+                                            {"src/child.rt": annotated_child})
+        self.assertEqual([row["key"] for row in api.difference(changed, changed_api)],
+                         ["fang::ordinary|fn"])
+        with self.assertRaisesRegex(api.InventoryError, "independently reviewed compiler pin"):
+            self.codegen_manifest(annotated, {"src/child.rt": annotated_child}, rattle="a" * 40)
+        # Existing sources without an explicit codegen hint keep the old
+        # compiler-pin behavior rather than requiring this special pin.
+        self.codegen_manifest(plain, {"src/child.rt": child}, rattle="a" * 40)
+
+    def test_private_noinline_rejects_all_unreviewed_declaration_shapes(self):
+        prefix = "#![dialect(Rust)] pub fn ordinary() {} "
+        for suffix in (
+                "#[inline] fn f() {}",
+                "#[inline(always)] fn f() {}",
+                "#[inline(never,)] fn f() {}",
+                "#[inline(never, always)] fn f() {}",
+                "#[inline(never)] #[inline(never)] fn f() {}",
+                "#[inline(never)] #[total] fn f() {}",
+                "#[never_panics] #[inline(never)] fn f() {}",
+                "#[inline(never)] #[cfg(test)] fn f() {}",
+                "#[inline(never)] #[test] fn f() {}",
+                "#![inline(never)] fn f() {}",
+                "#[cold] fn f() {}",
+                "#[inline(never)] pub fn f() {}",
+                "#[inline(never)] pub(crate) fn f() {}",
+                "#[inline(never)] pub(super) fn f() {}",
+                "#[inline(never)] pub(self) fn f() {}",
+                "#[inline(never)] const fn f() {}",
+                "#[inline(never)] unsafe fn f() {}",
+                "#[inline(never)] async fn f() {}",
+                "#[inline(never)] fn f();",
+                "#[inline(never)] fn f() ensures { true } {}",
+                "#[inline(never)] struct S;",
+                "struct S { #[inline(never)] value: u8 }",
+                "enum E { #[inline(never)] V }",
+                "#[inline(never)] enum E { V }",
+                "#[inline(never)] const X: usize = 0;",
+                "#[inline(never)] static X: usize = 0;",
+                "#[inline(never)] type X = u8;",
+                "#[inline(never)] mod nested { fn f() {} }",
+                "#[inline(never)] use std::vec::Vec;",
+                "struct S; #[inline(never)] impl S { fn f() {} }",
+                "struct S; impl S { #[inline(never)] pub fn f() {} }",
+                "struct S; impl S { #[inline(never)] pub(crate) fn f() {} }",
+                "struct S; impl S { #[inline(never)] const X: usize = 0; }",
+                "struct S; impl S { #[inline(never)] fn f() ensures { true } {} }",
+                "trait T { #[inline(never)] fn f(); }",
+                "pub trait T { #[inline(never)] fn f() {} }",
+                "struct S; trait T { fn f(); } impl T for S { #[inline(never)] fn f() {} }",
+                "mod nested { #![dialect(Rattle)] #[inline(never)] fn f() {} }",
+                "mod nested { #![dialect(Rust)] #![dialect(Rust)] #[inline(never)] fn f() {} }",
+        ):
+            with self.subTest(source=suffix), self.assertRaises(api.InventoryError):
+                self.codegen_manifest(prefix + suffix)
+        with self.assertRaisesRegex(api.InventoryError, "unambiguous Rust dialect ancestry"):
+            self.codegen_manifest("pub fn ordinary() {} #[inline(never)] fn f() {}")
+        with self.assertRaisesRegex(api.InventoryError, "unambiguous Rust dialect ancestry"):
+            self.codegen_manifest("#![dialect(Rattle)] pub fn ordinary() {} #[inline(never)] fn f() {}")
+
+    def test_private_noinline_rejects_proof_helpers_even_before_ghost_and_in_descendants(self):
+        root = "#![dialect(Rust)] mod helper; pub fn ordinary() {}"
+        ghost = "ghost { from Prim.Native.Nat use min };"
+        normal = "#![dialect(Rattle)] " + ghost + " fn hidden() {}"
+        self.codegen_manifest(root, {"src/helper.rt": normal})
+        for helper in (
+                "#![dialect(Rattle)] " + ghost + " #[inline(never)] fn f() {}",
+                "#![dialect(Rattle)] #[inline(never)] fn f() {} " + ghost,
+                "#![dialect(Rattle)] struct S; impl S { #[inline(never)] fn f() {} } " + ghost,
+                "#![dialect(Rattle)] " + ghost + " struct S; impl S { #[inline(never)] fn f() {} }",
+        ):
+            with self.subTest(helper=helper), self.assertRaises(api.InventoryError):
+                self.codegen_manifest(root, {"src/helper.rt": helper})
+        child = "#![dialect(Rust)] #[inline(never)] fn f() {}"
+        for helper in (
+                "#![dialect(Rattle)] " + ghost + " mod nested;",
+                "#![dialect(Rattle)] mod nested; " + ghost,
+        ):
+            with self.subTest(helper=helper), self.assertRaisesRegex(api.InventoryError, "proof-only helper or its descendants"):
+                self.codegen_manifest(root, {"src/helper.rt": helper, "src/helper/nested.rt": child})
+
+    def test_private_noinline_also_checks_resolved_inherent_owner_scope(self):
+        root = ("#![dialect(Rust)] mod helper; pub fn ordinary() {} "
+                "impl helper::GhostOwner { fn internal(&self) {} }")
+        ordinary_helper = "#![dialect(Rust)] pub(super) struct GhostOwner;"
+        self.assertEqual(self.codegen_manifest(root, {"src/helper.rt": ordinary_helper}),
+                         self.codegen_manifest(root.replace("fn internal(", "#[inline(never)] fn internal("),
+                                               {"src/helper.rt": ordinary_helper}))
+        for helper, reason in (
+                ("#![dialect(Rattle)] ghost { from Prim.Native.Nat use min }; pub(super) struct GhostOwner;",
+                 "proof-only helper or its descendants"),
+                ("#![dialect(Rattle)] pub(super) struct GhostOwner;",
+                 "unambiguous Rust dialect ancestry"),
+        ):
+            with self.subTest(helper=helper):
+                self.codegen_manifest(root, {"src/helper.rt": helper})
+                with self.assertRaisesRegex(api.InventoryError, reason):
+                    self.codegen_manifest(root.replace("fn internal(", "#[inline(never)] fn internal("),
+                                          {"src/helper.rt": helper})
+
+    def test_private_noinline_cannot_enter_api_bindings_or_reexports(self):
+        root = "#![dialect(Rust)] pub fn ordinary() {} "
+        binding = "fn hidden() {} pub const EXPOSED: fn() = crate::hidden;"
+        plain = self.codegen_manifest(root + binding)
+        self.assertEqual(plain["entries"]["fang::EXPOSED|const"]["bindings"]["crate::hidden"],
+                         "crate::hidden")
+        with self.assertRaisesRegex(api.InventoryError, "private inline\\(never\\) became API-reachable"):
+            self.codegen_manifest(root + "#[inline(never)] " + binding)
+        with self.assertRaisesRegex(api.InventoryError, "public reexport of nonpublic declaration"):
+            self.codegen_manifest(root + "fn hidden() {} pub use crate::hidden as exposed;")
+        with self.assertRaisesRegex(api.InventoryError, "private inline\\(never\\) became API-reachable or ambiguous"):
+            self.codegen_manifest(root + "#[inline(never)] fn hidden() {} pub use crate::hidden as exposed;")
+        direct = ("pub struct Owner; impl Owner { fn hidden(&self) {} } "
+                 "pub const EXPOSED: fn(&Owner) = Owner::hidden;")
+        plain_method = self.codegen_manifest(root + direct)
+        self.assertEqual(plain_method["entries"]["fang::EXPOSED|const"]["bindings"]["Owner::hidden"],
+                         "crate::Owner::hidden")
+        with self.assertRaisesRegex(api.InventoryError, "private inline\\(never\\) became API-reachable"):
+            self.codegen_manifest(root + direct.replace("fn hidden(", "#[inline(never)] fn hidden("))
+        via_self = ("pub struct Owner; impl Owner { fn hidden(&self) {} "
+                   "pub const EXPOSED: fn(&Owner) = Self::hidden; }")
+        self.codegen_manifest(root + via_self)
+        with self.assertRaisesRegex(api.InventoryError, "private inline\\(never\\) became API-reachable"):
+            self.codegen_manifest(root + via_self.replace("fn hidden(", "#[inline(never)] fn hidden("))
+
+    def test_private_noinline_refuses_ambiguous_names_in_all_nonbody_declarations(self):
+        root = "#![dialect(Rust)] pub fn ordinary() {} "
+        cases = (
+            ("pub struct Owner<T> { value: T } impl<T> Owner<T> { fn hidden(&self) {} } "
+             "pub const EXPOSED: fn(&Owner<u8>) = Owner::<u8>::hidden;", "fn hidden("),
+            ("pub struct Owner; impl Owner { fn hidden(&self) {} } "
+             "type Alias = Owner; pub const EXPOSED: fn(&Owner) = Alias::hidden;", "fn hidden("),
+            ("pub struct Owner; impl Owner { fn hidden(&self) {} "
+             "const PRIVATE: fn(&Owner) = Owner::hidden; pub const EXPOSED: fn(&Owner) = Owner::PRIVATE; }",
+             "fn hidden("),
+            ("pub struct Owner; impl Owner { fn hidden(&self) {} "
+             "const PRIVATE: fn(&Owner) = Self::hidden; } "
+             "pub const EXPOSED: fn(&Owner) = Owner::PRIVATE;", "fn hidden("),
+            ("fn hidden() {} use crate::hidden as renamed; pub const EXPOSED: fn() = renamed;",
+             "fn hidden("),
+            ("fn hidden() {} const PRIVATE: fn() = crate::hidden; pub const EXPOSED: fn() = PRIVATE;",
+             "fn hidden("),
+            ("fn hidden() {} pub fn parameter<hidden: Copy>(value: hidden) {}", "fn hidden("),
+            ("fn hidden() {} pub trait T { fn hidden(&self); }", "fn hidden()"),
+            ("fn hidden() {} struct S { hidden: u8 } pub fn visible() {}", "fn hidden("),
+            ("fn hidden() {} enum E { hidden } pub fn visible() {}", "fn hidden("),
+        )
+        for declaration, marker in cases:
+            with self.subTest(declaration=declaration):
+                # The old scanner grammar genuinely accepts the unmarked
+                # fixture. Ambiguity is refused only with this new hint.
+                self.codegen_manifest(root + declaration)
+                self.assertEqual(declaration.count(marker), 1)
+                annotated = declaration.replace(marker, "#[inline(never)] " + marker, 1)
+                with self.assertRaisesRegex(api.InventoryError, "private inline\\(never\\) became API-reachable or ambiguous"):
+                    self.codegen_manifest(root + annotated)
+        # A marked name in an ordinary private function BODY is not an API
+        # declaration. The scanner neither interprets the body nor proves it.
+        plain = root + "fn hidden() {} fn caller() { hidden(); }"
+        self.assertEqual(self.codegen_manifest(plain),
+                         self.codegen_manifest(plain.replace("fn hidden()", "#[inline(never)] fn hidden()")))
+
+    def test_private_noinline_requires_inner_attributes_to_precede_module_items_only(self):
+        root = "#![dialect(Rust)] pub fn ordinary() {} pub struct Owner; "
+        ordinary_first = "#![dialect(Rust)] fn first() {} pub fn ordinary() {}"
+        self.assertEqual(self.codegen_manifest(ordinary_first),
+                         self.codegen_manifest(ordinary_first.replace("fn first()", "#[inline(never)] fn first()")))
+        inner_shapes = (
+            "#![dialect(Rattle)] fn hidden(&self) {}",
+            "#![dialect(Rust)] fn separate(&self) {} fn hidden(&self) {}",
+            "fn hidden(&self) {} #![dialect(Rattle)] fn separate(&self) {}",
+            "fn hidden(&self) {} #![dialect(Rust)] const EXTRA: usize = 0;",
+        )
+        for members in inner_shapes:
+            with self.subTest(members=members):
+                plain = root + "impl Owner { " + members + " }"
+                # Preserve the old scanner behavior on a no-hint envelope;
+                # this is a source-grammar check, not a compiler acceptance claim.
+                self.codegen_manifest(plain)
+                annotated = plain.replace("fn hidden(", "#[inline(never)] fn hidden(")
+                with self.assertRaisesRegex(api.InventoryError, "associated envelope with an inner attribute"):
+                    self.codegen_manifest(annotated)
+        associated = root + "impl Owner { #![dialect(Rust)] fn hidden(&self) {} }"
+        self.codegen_manifest(associated)
+        with self.assertRaisesRegex(api.InventoryError, "inner attribute after private inline"):
+            self.codegen_manifest(associated.replace("#![dialect(Rust)] fn hidden(",
+                                                      "#[inline(never)] #![dialect(Rust)] fn hidden("))
+        trailing_inner = "#![dialect(Rust)] pub fn ordinary() {} #![dialect(Rust)] fn hidden() {}"
+        self.codegen_manifest(trailing_inner)
+        with self.assertRaisesRegex(api.InventoryError, "inner attribute after private inline"):
+            self.codegen_manifest(trailing_inner.replace("#![dialect(Rust)] fn hidden()",
+                                                          "#[inline(never)] #![dialect(Rust)] fn hidden()"))
+        nonleading = "pub fn ordinary() {} #![dialect(Rust)] fn hidden() {}"
+        self.codegen_manifest(nonleading)
+        with self.assertRaisesRegex(api.InventoryError, "leading module dialect attributes only"):
+            self.codegen_manifest(nonleading.replace("fn hidden()", "#[inline(never)] fn hidden()"))
+        # A first attribute batch can still have a misplaced dialect after
+        # an outer declaration attribute. Keep the old no-hint grammar
+        # unchanged, but never treat that ancestry as reviewed and leading.
+        first_outer = "#[total] #![dialect(Rust)] fn first() {} fn hidden() {} pub fn ordinary() {}"
+        self.codegen_manifest(first_outer)
+        with self.assertRaisesRegex(api.InventoryError, "leading module dialect attributes only"):
+            self.codegen_manifest(first_outer.replace("fn hidden()", "#[inline(never)] fn hidden()"))
+
     def test_add_remove_change_fields_variants_methods_and_generic_bounds(self):
         old = self.manifest("pub struct A { pub field: u8 }\npub enum E { One }\n"
                             "impl A { pub fn get<F: Clone>(&self, f: F) -> u8 { 1 } }\n"
