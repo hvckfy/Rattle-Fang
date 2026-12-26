@@ -21,7 +21,7 @@ import tempfile
 
 
 def sibling(name, path):
-    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(path))
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
