@@ -232,6 +232,8 @@ jobs:
         # One pattern for both files. A pull request branch that is older than one of them still passes.
         # The RSS diagnostic accepts only the helpers of its pinned commit, so it has its own step.
         run: python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
+      - name: Test the connection phase diagnostic
+        run: python3 -I benchmarks/open_phase/test_compare.py
       - name: Test the RSS diagnostic with its pinned helpers
         run: bash scripts/test-rss-diagnostic.sh
       - name: Test and build the Go request generator

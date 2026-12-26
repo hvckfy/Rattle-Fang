@@ -511,8 +511,28 @@ def rate_metrics(raw, offered, client_cpus):
                 **beat)
 
 
+def check_open_phase_result(raw, mode):
+    """Reject malformed output before sorting so the sample retains its logs and shutdown."""
+    if not isinstance(raw, dict):
+        raise ValueError("invalid connection phase output")
+    counts = ("connections", "elapsed_ns")
+    if mode:
+        counts += ("preopen_errors", "dial_attempts")
+    for field in counts:
+        if type(raw.get(field)) is not int or not 0 <= raw[field] < 2**63:
+            raise ValueError(f"missing or invalid {field} from the connection phase client")
+    if not isinstance(raw.get("errors"), list) or not isinstance(raw.get("latency_ns"), list):
+        raise ValueError("missing connection phase results")
+    if any(type(t) is not int or not 0 < t <= raw["elapsed_ns"] for t in raw["latency_ns"]):
+        raise ValueError("invalid connection phase latency")
+    if mode:
+        closes = raw.get("close_errors", 0)
+        if type(closes) is not int or closes < 0 or raw["preopen_errors"] + closes > len(raw["errors"]):
+            raise ValueError("invalid connection phase errors")
+
+
 def request_phase(client, port, workload, clients, per_client, batch, logs, phase, env, pid=None, diagnostic=None,
-                  listener=None, cpus=None):
+                  listener=None, cpus=None, *, validate_control=False):
     stdout = logs / f"{phase}.json"
     command = [client, "-port", str(port), "-workload", workload, "-clients", str(clients),
                "-requests", str(per_client), "-batch", str(batch)]
@@ -522,6 +542,9 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         command.extend(["-stagger", f"{diagnostic['stagger_ms']}ms"])
         if "rate" in diagnostic:
             command.extend(["-rate", str(diagnostic["rate"])])
+        if diagnostic.get("open_phase"):
+            options = diagnostic["open_phase"]
+            command.extend(["-open", options["open"], "-reconnect", options["reconnect"]])
         tcp_before = tcp_snapshot()
         switches_before, client_cpu_before = context_switches(pid), children_cpu_seconds()
     command, env = pinned(command, env, cpus)
@@ -543,6 +566,10 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         switches_after, client_cpu_after = context_switches(pid), children_cpu_seconds()
         tcp_after = listener["tcp_after"] if listener is not None else tcp_snapshot()
     raw = json.loads(stdout.read_text())
+    if validate_control:
+        check_open_phase_result(raw, None)
+    elif diagnostic and "open_phase" in diagnostic:
+        check_open_phase_result(raw, diagnostic["open_phase"])
     times = sorted(raw["latency_ns"])
     expected = clients * per_client
     rated = bool(diagnostic and "rate" in diagnostic)
@@ -581,6 +608,10 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
                if diagnostic and diagnostic.get("extended_tail") else {}),
         } if correct else None,
     }
+    if diagnostic and diagnostic.get("open_phase"):
+        # Failed preopens and closes are errors outside request attempts.
+        result["unattempted"] += raw["preopen_errors"] + raw.get("close_errors", 0)
+        result["dial_attempts"] = raw["dial_attempts"]
     if "heartbeat_error" in raw:
         result["heartbeat_error"] = raw["heartbeat_error"]  # Not a request, so not part of the counts above.
     if mixed_times is not None:
@@ -666,6 +697,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     report[phase], _ = request_phase(
                         binaries["client"], port, workload, 1 if phase == "readiness" else clients,
                         count, 1 if phase == "readiness" else batch, logs, phase, env, cpus=client_cpus,
+                        validate_control=diagnostic is not None and "open_phase" in diagnostic,
                     )
                     if report[phase]["status"] != "passed":
                         raise RuntimeError(f"{phase} workload failed")
@@ -683,8 +715,13 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     # Observe the actual listener before measurement; do not sample it in the timed window.
                     report["fang_only_listener"] = listener_context(server.pid, port, calibration)
                     verify_backlog(report["fang_only_listener"], diagnostic["requested_backlog"])
+                client = binaries["client"]
+                if diagnostic and diagnostic.get("open_phase"):
+                    client = binaries["phase_client"]
+                    if diagnostic["open_phase"]["reconnect"] == "shifted":
+                        report["max_requests_per_connection"] = 24
                 report["measurement"], report["server_cpu_percent"] = request_phase(
-                    binaries["client"], port, workload, clients,
+                    client, port, workload, clients,
                     (diagnostic["requests"] if diagnostic else REQUESTS) // clients, batch, logs, "measurement", env,
                     server.pid, diagnostic, report.get("listener"), client_cpus,
                 )

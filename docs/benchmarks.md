@@ -712,6 +712,10 @@ Gin and Axum are comparison targets and add no dependency to Fang itself. The lo
 - **Executable size:** file size in bytes as built, without extra stripping; it reflects compiler, runtime, dependencies, and file-format differences.
 - **Missing metrics:** JSON `null` with a status or reason, not a measured zero. Short samples are particularly sensitive to scheduler timing and CPU tick resolution.
 
+## Isolating connection timing
+
+The [JSON connection phase diagnostic](../benchmarks/diagnostics.md#json-connection-phases) separates initial socket opening from reconnect timing for the two original #462 images. Its raw pairs include same-image controls and counts above a common threshold. Read these alongside the original full latency matrix. The diagnostic leaves the default client and workload intact.
+
 ## Structured dispatch log overhead
 
 The [dedicated request-log diagnostic](../.github/workflows/request-log-diagnostic.yml) uses one proof-enabled O3 native server executable, the canonical Go request generator and the existing [measurement helpers](../benchmarks/run.py). It alternates disabled and enabled arms for each plaintext/JSON, keep-alive/new-TCP and 16/64/256-client cell, with four repetitions and 16,384 successful measured requests per sample. Both arms share the same runner, limits, route definitions, backlog calibration and build. The enabled arm invokes a minimal inline counting sink (one relaxed counter increment per event, plus missing-clock accounting when necessary); it performs no formatting or storage I/O. Both arms allocate its counter handles at setup to keep setup comparable. A final fixture witness checks the exact number of events including readiness and warmup and requires no missing-clock observations. This measures the cost of the selected counting sink plus observation, not an arbitrary production logger.

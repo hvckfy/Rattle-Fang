@@ -1,0 +1,120 @@
+name: Fang JSON connection phase diagnostic
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  open-phase:
+    # The label is an explicit request for this long run, and another label does not start it. The concurrency
+    # group belongs to the job, so that a run that skips it leaves a running diagnostic alone.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'benchmark-json-phase') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'benchmark-json-phase'))
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GOOS: linux
+      GOARCH: amd64
+      GOAMD64: v1
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      BASE: fb2b9522b1e9998791c0e63225a5e4ee67cbf03e
+      CANDIDATE: 6b3578d4c1df5a8e7ebf19362d2cec868307b78f
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify diagnostic head and check the harness
+        env:
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          mkdir "$RUNNER_TEMP/phase" "$RUNNER_TEMP/bin-phase"
+          python3 -I benchmarks/open_phase/test_compare.py
+          python3 -I -m unittest discover -s benchmarks -p 'test_run.py'
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: github.event_name == 'pull_request'
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Build original proof-enabled O3 images and capture layout
+        run: |
+          tree="$RUNNER_TEMP/revision"
+          out="$RUNNER_TEMP/phase"
+          bin="$RUNNER_TEMP/bin-phase"
+          git worktree add --detach "$tree" HEAD
+          for revision in "$CANDIDATE" "$BASE"; do
+            git fetch --no-tags --depth=1 origin "$revision"
+            git -C "$tree" checkout --detach "$revision"
+            test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
+            (
+              cd "$tree/benchmarks"
+              test "$(cat .bazelversion)" = 9.3.1
+              test "$(cat ../.bazelversion)" = 9.3.1
+              test "$(bazel --version)" = "bazel 9.3.1"
+              bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+                --sandbox_default_allow_network=false //:fang_server
+              install -m 755 bazel-bin/fang_server "$bin/$revision"
+            ) 2>&1 | tee "$out/$revision-build.log"
+            readelf -W -h -l -S -s "$bin/$revision" > "$out/$revision-layout.txt"
+            objdump -d "$bin/$revision" > "$out/$revision-disassembly.txt"
+          done
+          diff -u "$out/$BASE-layout.txt" "$out/$CANDIDATE-layout.txt" > "$out/layout.diff" || test "$?" = 1
+          git diff --exit-code "$BASE" "$CANDIDATE" -- benchmarks/client benchmarks/gin/go.mod
+          test "$(go env GOVERSION)" = go1.26.12
+          go test benchmarks/open_phase/main.go benchmarks/open_phase/main_test.go
+          go build -trimpath -o "$bin/phase_client" benchmarks/open_phase/main.go
+          go version -m "$bin/phase_client" > "$out/phase-client-build-info.log"
+          cd "$tree"
+          go test benchmarks/client/main.go benchmarks/client/main_test.go
+          go build -trimpath -o "$bin/client" benchmarks/client/main.go
+          sha256sum "$bin/"* | tee "$out/images.sha256"
+      - name: Measure JSON keep-alive in an isolated loopback namespace
+        run: |
+          sudo ip netns add phase
+          sudo ip -n phase link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/phase --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/open_phase/compare.py \
+              --bin-dir "$RUNNER_TEMP/bin-phase" --output "$RUNNER_TEMP/phase" \
+              2>&1 | tee "$RUNNER_TEMP/phase/harness.log"
+      - name: Publish diagnostic comparisons
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/phase/summary.md" ]]; then
+            cat "$RUNNER_TEMP/phase/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain raw samples, execution logs and layout
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-json-open-phase-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/phase/
+          retention-days: 30
+          if-no-files-found: error

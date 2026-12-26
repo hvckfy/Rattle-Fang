@@ -266,3 +266,109 @@ Across all conditions the [Intel recount](https://github.com/hvckfy/Rattle-Fang/
 At 16 and 64 clients, shared synchronized P99 changed −3.18% and −3.73%, split +1.34% and +3.57%. The shared fixed-rate changes were +48.56% and +5.25%, split +8.42% and +0.47%. At 16 clients and 124,012 requests/s shared, P99 rose in five of six pairs. The base P99 itself climbed from 0.304 to 0.842 ms over those six runs. Interior reuse accounted for 561–576 of each slowest 656. In pair 2 overall P99 moved from 0.442 to 1.015 ms and interior dispatch delay P99 from 0.353 to 0.934 ms. Client CPU share of 49–50% and no saturation flags do not exclude scheduling delay.
 
 The repeat narrows the question to a reproducible split synchronized observation, alongside the earlier shared increases and lower-load variability. It does not establish whether scheduling, admission, binary layout or another mechanism explains the difference.
+
+## JSON connection phases
+
+The [connection phase diagnostic](../.github/workflows/json-open-phase.yml)
+checks whether changing **when sockets open** changes the JSON keep-alive
+latency comparison in [#462](https://github.com/hvckfy/Rattle-Fang/pull/462).
+It builds the original proof-enabled servers and Go client, checks all three
+[executable digests](open_phase/compare.py) and records the digest and build
+information of the separate [diagnostic client](open_phase/main.go).
+The listener, response checks, 64 server workers and effective backlog check
+are the same in every cell. The original client runs readiness and warm-up
+in every process and has its own measurement cells. No switch on the default
+client or change to the ordinary matrix is required.
+
+### Schedule
+
+Each measured process has 1,024 sequential workers, 64 HTTP requests per
+worker, four successful TCP opens per worker on a complete run and one
+outstanding exchange per worker. This closed loop has no target rate, pacing,
+retry or deliberate delay. The new client varies two factors independently.
+
+| Factor | Control | Variant |
+| --- | --- | --- |
+| First connection | Dial inside the first timed request after common release | Release the dials first. Wait for all to return, including errors, then release HTTP work together. |
+| Reconnects | Four batches of 16 | Send 16 + d, 16, 16 and 16 − d requests on the four sockets. |
+
+The shifted schedule applies the same offset to a worker’s three reconnect
+boundaries. For 64 of the 1,024 workers, the offset is zero.
+For worker index `w` starting at zero, `d = (w % 16) - 8`, except when
+`w % 32 == 16`, which gives +8. Each residue modulo 16 has 64 workers.
+Each extreme shift has 32 workers and the mean shift is zero. The first
+and last socket serve 8–24 requests. The aligned control retains the cap
+of 16. Changing a boundary while keeping 64 requests and four sockets
+requires at least one longer batch. The ordinal shifts do not guarantee
+a particular wall-clock spacing.
+
+The [harness](open_phase/compare.py) uses shared four-vCPU placement and
+a split of 2+2 logical vCPUs. The metadata records affinity and guest-visible
+sibling sets. Neither placement establishes physical host isolation.
+For each placement the original client and four new settings each run
+six A/B pairs and six A/A pairs on the base image. The four new settings
+also run six traced A/B pairs each. Each pair uses adjacent fresh processes.
+The first arm alternates. Each of three rotations of the settings also
+runs in reverse. Any two settings appear in each relative order on three
+passes, including at least one pass with each arm first. This balances
+position within a pass. A host can still change speed during a run.
+Together the 28 cells comprise 168 pairs and 336 processes. The run is
+opt-in: the label `benchmark-json-phase` on a pull request or a manual
+dispatch of the [workflow](../.github/workflows/json-open-phase.yml)
+starts it. Compare the
+new inline, aligned control with the original before interpreting either
+factor. A/A variation and the effect of tracing remain visible separately.
+
+### Reading the results
+
+`pairs.json` records every sample and paired percentage change. Each
+process retains its raw latencies in worker order, error log, server
+observations and shutdown result. Elapsed time starts at HTTP release.
+An inline request includes a new dial when needed and ends after response
+validation, before explicit client close. Preopening moves 1,024 dials
+outside that window. Report setup time and throughput including setup
+beside release-to-completion throughput. A successful TCP dial does not
+establish application admission. Server timeouts can run during setup.
+Server CPU covers the full client subprocess including setup and output.
+TCP counters cover the network namespace. Scheduling gaps include client
+work and descheduling. Traces use a common monotonic origin at HTTP
+release, with negative offsets for preopened sockets. For a complete
+ordinary sample, the counts on each side of release follow from the
+schedule and total connection count. The new client also counts dial
+attempts. Check the separate traces for actual dial times before drawing
+conclusions about reconnect spacing.
+
+The [phase analysis](open_phase/observations.py) keeps all 65,536 requests
+in the overall nearest-rank P99. Each complete sample has 1,024 first
+exchanges, 3,072 reconnects, 57,344 interior reuses and 4,096 last requests
+before close. The first exchange remains in the first group after preopening.
+Each pair uses the base process’s overall P99 as a common threshold. Counts
+strictly above it, ties and phase denominators appear for both arms.
+Separately, the 656 slowest observations per process include its own P99.
+Ties there use the lower flat index first. An error, omission, wrong socket
+schedule or invalid trace fails that sample and the run. The harness keeps
+the failure and omits that pair’s comparison. A partial cell gets no
+six-pair summary.
+
+### Historical controls
+
+The [full AMD comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/51482148132/artifacts/17727765088)
+and [Intel repeat](https://github.com/hvckfy/Rattle-Fang/actions/runs/51491939632/artifacts/17731026033)
+reported +17.72% and +22.94% paired median P99 on the
+shared JSON keep-alive workload at 1,024 clients. Separate startup runs
+on [EPYC 7763](https://github.com/hvckfy/Rattle-Fang/actions/runs/51500675559/artifacts/17733517944)
+and [Xeon 6975P-C](https://github.com/hvckfy/Rattle-Fang/actions/runs/51504891405/artifacts/17736340710)
+reported −8.10% and −18.30% shared, and +9.78% and +10.00% split.
+The [common-threshold recount](https://github.com/hvckfy/Rattle-Fang/issues/478#issuecomment-8023005568)
+found the extra split exceedances concentrated in reconnects on AMD
+and first opens on Intel. Each side of the split used two sibling
+threads of one guest-visible core.
+
+The [third startup run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51539261702/artifacts/17749067729)
+on EPYC 9V74 reported −11.55% shared and +2.32% split. The
+[corresponding recount](https://github.com/hvckfy/Rattle-Fang/issues/478#issuecomment-8026097815)
+found 413 more initial requests and 1,005 more reconnects above the six
+split baseline thresholds. Two pairs accounted for 907 of those extra
+reconnects. The separate shared fixed-rate P99 rose 19.13% with increases
+on reused connections. These comparisons leave the mechanism open.
+Verification of the new schedule requires a separate hosted run.
