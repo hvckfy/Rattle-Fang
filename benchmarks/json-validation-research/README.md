@@ -1,11 +1,11 @@
-# #564 first-slice matched JSON validation research (never merge)
+# #564 lower-rate short and ordinary JSON validation controls (never merge)
 
 Exact same-host comparison of master 44a05d44f40c29222fc4e12f43330af151babfae
 and one-factor direct child 05a936a025e77bb14fdfe39027c7aa78663a1d33.
 Only src/json.rt differs: validation-only ordinary byte runs skip unused
 scalar decoding while escape validation, key matching, decoded output,
 public UTF-8/size/index limits remain unchanged. No asymptotic or whole
-JSON theorem claim. This first experiment is not production acceptance.
+JSON theorem claim. This separate experiment is not production acceptance.
 
 Both exact native root proofs and complete fresh native lists must pass;
 the candidate must add exactly its two named validation tests to the
@@ -20,14 +20,57 @@ checkouts are clean before Bazel, and afterward only the four exact
 Bazel convenience aliases and optional regular generated v28 lockfile
 are admitted after actual Bazel info, path and Git status verification.
 
-The initial ten independent cells use default 64 KiB caps, 64 server
-workers, 16 sequential clients, 64 max requests per connection:
-parse-only root string at encoded 2/3/4 B; 8 KiB ASCII, raw UTF-8 and
-canonical escapes; 64 KiB ASCII; no-parse buffered 64 KiB control; actual
-GET JSON response validation and plaintext control. No indexed roundtrip,
-field lookup, 1 MiB or 64 MiB performance claim; those are separate next
-experiments if this question is resolved, and roundtrip/escape/short
-regressions must be excluded before a production proposal.
+This is a **separate targeted confirmation**, not a retry of the original
+ten-cell research branch. The prior run
+[51962474223](https://github.com/hvckfy/Rattle-Fang/actions/runs/51962474223)
+commit `9c2cb0a56c208e0b2d50f82cc09a175bcde9890d`, artifact
+`17919810701`, archive SHA-256
+`0685b47179acf7710f320392bbaac8420fdce92f7209f92277f9c454f2acc63e`
+remains a failed measurement gate. Its complete 32-row ASCII 64 KiB
+diagnostic delivered 2048 RPS with zero request/TCP errors but fifteen
+candidate rows had fewer than 200 server CPU ticks (173–227, baseline
+336–339). No previous row is selected, pooled, or promoted. The
+directional signal motivates a longer fixed experiment.
+
+This companion lower-rate control study is separated from the targeted
+64 KiB validation/no-parse confirmation. Its two deterministic hosted
+groups are independently paired on their own exact host, with no
+cross-group pooling or ranking across processors. Both groups must be
+considered separately; this cannot establish the ordinary production
+1% gate or clear untested JSON patterns. The original 12k qualifications
+refused all 28 qualification rows across seven cells on generator CPU headroom;
+the short and ordinary rates here are fixed **4096**, not adaptively
+chosen by the candidate.
+
+| Group | Cell | Offered RPS | Requests per timed sample |
+| --- | --- | ---: | ---: |
+| short | encoded empty (2 B) | 4096 | 196608 |
+| short | encoded one-character (3 B) | 4096 | 196608 |
+| short | encoded two-character (4 B) | 4096 | 196608 |
+| ordinary | GET JSON | 4096 | 262144 |
+| ordinary | GET plaintext | 4096 | 262144 |
+
+Both arms use default 64 KiB caps, 64 server workers, 16 sequential
+clients and 64 max requests per connection. Short payloads must be
+exactly `""`, `"x"` and `"xx"` with the exact `ok` response;
+ordinary controls use stock GET response bytes. No other workload is
+substituted. These immutable conservative counts accommodate the 200
+tick observation floor; they can still be refused. The two ordinary
+counts equal the original client cap of 16,384 requests per worker.
+Four exact physical copies of the original strict proof-bound server
+images are used per qualification and comparison block. Fresh native proof/receipt and O3 builds are required,
+then all original binary bytes must reproduce the prior receipts:
+
+| Image | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Base fixture | 553560 | `65ea06e5f49691491fa3be9940561251e66bee05572f87c344bcb5a4fa1a981e` |
+| Head fixture | 557712 | `ccc6d91abe4ca1a559e6c74212f51e284b4685a25b09b945e80ebce189166b2f` |
+| Exact shared client | 5970715 | `ce5b63a10390efd554b169ef09afc1430472adfb6fd7d585adc60058e1f97c7a` |
+
+There is no capacity, large-input, 8 KiB ASCII/UTF-8/escape/roundtrip,
+64 KiB or whole merge claim from these controls. The 64 KiB study
+remains independent, and all untested patterns and production gates
+remain mandatory before any merge proposal.
 
 Original Go generator is copied only into this research branch, with
 exact pinned precision wait (sleep to due minus 200 us, spin final
@@ -36,16 +79,33 @@ status/media/length/bytes/close checks and all-phase CPU. Pinned old unit
 tests and new fixed/unpaced exact and malformed POST tests run hosted.
 Both arms use this exact same derived binary, not a change to shared CI.
 Physical disjoint 2+2 placement and actual host cgroup capacity are
-checked independently. Three alternating unpaced calibration samples
-per arm determine a fixed half-minimum offered rate (cap 12k RPS and
-128 MiB/s request-body bandwidth) and deterministic CPU budget count
-(target 220 ticks, min actual 200, at least four seconds, max 45 seconds
-and 16,384 requests per client). No retuning or retry if this cannot
-qualify. Two paired baseline A/A qualification blocks must be clean,
-then 8 complete four-arm balanced Williams blocks (base1/head1/base2/
-head2). Every adverse raw sample is retained; within-cell comparison
-requires all 32 complete clean samples, actual delivered load and
-original 90%/50%/99% generator thresholds, zero TCP deltas/zero errors.
+checked independently before and after the entire run. Measured children
+receive only the fixed PATH/locale/timezone/Go scheduler environment.
+The same previously reviewed 200 us pacing, request/status/body
+validation, generator headroom, offered-rate and exact TCP flags remain.
+The earlier unpaced warmup could generate retransmissions; this new
+cohort has one second of paced warmup at the exact same rate (4,096
+requests), with wire, rate, client headroom, TCP and CPU observations
+required. Only that untimed warmup is exempt from the 200 tick floor.
+Every qualification and timed comparison row still requires at least
+200 actual process CPU ticks; no extrapolation, no relaxed threshold.
+
+Two mirrored qualification blocks with all four distinct byte-identical
+per-system physical copies per cell must be clean across the entire
+selected group before any matched comparison. Short group: 24 fixed
+qualification rows, 96 maximum matched; ordinary group: 16 qualification,
+64 maximum matched. Every admitted cell follows eight balanced four-arm
+Williams blocks; all 32 rows must remain clean, ≥200 actual measured
+server CPU ticks, no missing/flagged arm inference. No retry, adaptive
+rate/count, selection, post hoc filtering or old-row pooling.
+
+Short planned timed work: 23,592,960 requests, 5,760 offered seconds;
+ordinary: 20,971,520 requests, 5,120 offered seconds. The groups run as
+two independent exact proof/benchmark jobs; each has the same source
+and prior-image pins, its own hardware receipt and 180-minute bound.
+The group totals exclude warmup, proof/build and observer overhead.
+No guarantee either qualifies, and only same-host within-cell pairs
+are comparable.
 P99/P99.9 absolute milliseconds, per-op process CPU, client CPU and
 process VmHWM are recorded; paired intervals and A/A copies are separate.
 Fixed offered rate RPS is load delivery, not maximum capacity.

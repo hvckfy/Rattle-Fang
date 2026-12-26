@@ -1,4 +1,4 @@
-"""Hosted exact paired first-slice JSON validation experiment (not a merge gate)."""
+"""Hosted exact lower-rate short and ordinary JSON validation controls (not a merge gate)."""
 import hashlib
 import json
 import math
@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import re
 import resource
+import shutil
 import statistics
 import subprocess
 import sys
@@ -16,13 +17,31 @@ sys.path.insert(0,str(HERE.parent))
 sys.path.insert(0,str(HERE))
 import run
 import native_gate as ng
+import verify_owner as vo
 from strict_build_inputs import canonical_json,exact_json,digest,require,write_new
 
-CELLS=(
- ("empty","validate-text",2,"ascii"),("one","validate-text",3,"ascii"),("two","validate-text",4,"ascii"),
- ("ascii-8k","validate-text",8192,"ascii"),("utf8-8k","validate-text",8192,"utf8"),
- ("escaped-8k","validate-text",8192,"escaped"),("ascii-64k","validate-text",65536,"ascii"),
- ("noop-64k","noop-body",65536,"ascii"),("ordinary-json","json",0,"get"),("ordinary-plaintext","plaintext",0,"get"))
+# Separate lower-rate controls after the refused 2026-12-26 study.
+# Each fixed group is an independent hosted matched experiment.
+GROUPS={
+ "short":(
+     (("empty","validate-text",2,"ascii"),("one","validate-text",3,"ascii"),("two","validate-text",4,"ascii")),
+     {"empty":(4096,196608),"one":(4096,196608),"two":(4096,196608)},
+     5760,23592960),
+ "ordinary":(
+     (("ordinary-json","json",0,"get"),("ordinary-plaintext","plaintext",0,"get")),
+     {"ordinary-json":(4096,262144),"ordinary-plaintext":(4096,262144)},
+     5120,20971520)}
+GROUP=os.environ.get("FANG_CONTROL_GROUP")
+require(GROUP in GROUPS,"unapproved exact control group")
+CELLS,PLAN,TOTAL_OFFERED_SECONDS,TOTAL_TIMED_REQUESTS=GROUPS[GROUP]
+PRIOR_RUN="51962474223"
+PRIOR_ARTIFACT="17919810701"
+PRIOR_ARTIFACT_SHA256="0685b47179acf7710f320392bbaac8420fdce92f7209f92277f9c454f2acc63e"
+PRIOR_IMAGES={
+ "base":{"bytes":553560,"sha256":"65ea06e5f49691491fa3be9940561251e66bee05572f87c344bcb5a4fa1a981e"},
+ "head":{"bytes":557712,"sha256":"ccc6d91abe4ca1a559e6c74212f51e284b4685a25b09b945e80ebce189166b2f"},
+ "client":{"bytes":5970715,"sha256":"ce5b63a10390efd554b169ef09afc1430472adfb6fd7d585adc60058e1f97c7a"}}
+
 ARMS=("base-1","head-1","base-2","head-2")
 SQUARE=((0,1,3,2),(1,2,0,3),(2,3,1,0),(3,0,2,1))
 CLIENTS=16
@@ -30,9 +49,11 @@ BATCH=64
 REPS=8
 MIN_TICKS=200
 MAX_COUNT=CLIENTS*16384
-MAX_SECONDS=45
-MAX_RATE=12000
+MAX_SECONDS=90
+MAX_RATE=4096
 MAX_BODY_RATE=128*1024*1024
+QUAL_REPS=2
+WARM_SECONDS=1
 HZ=os.sysconf("SC_CLK_TCK")
 def effective_quota(root, group, logical_cpus):
     require(type(logical_cpus) is int and logical_cpus > 0
@@ -116,8 +137,30 @@ def payload(cell):
             and len(raw)==size,"wrong exact independent JSON payload")
     return raw,b"ok"
 
-def calibrate_count(cell):
-    return 32768 if cell[2]<512 else 8192 if cell[2]<65536 else 4096
+def exact_plan(group):
+    require(group in GROUPS,"unapproved exact control group")
+    cells,plan,total_seconds,total_requests=GROUPS[group]
+    require(set(plan)=={cell[0] for cell in cells},"wrong fixed cell roster")
+    for cell in cells:
+        rate,count=plan[cell[0]]
+        require(type(rate) is int and type(count) is int and rate==MAX_RATE
+                and 0<count<=MAX_COUNT and count%CLIENTS==0
+                and 4<=count/rate<=MAX_SECONDS and rate*cell[2]<=MAX_BODY_RATE
+                and rate*WARM_SECONDS%CLIENTS==0,"wrong fixed count/rate budget")
+    arms=(QUAL_REPS+REPS)*len(ARMS)
+    offered=sum(arms*count/rate for rate,count in plan.values())
+    requests=sum(arms*count for _,count in plan.values())
+    require(offered==total_seconds and requests==total_requests,
+            "wrong exact complete preregistered work budget")
+    return offered,requests
+
+def image_identity(path):
+    require(path.is_file() and not path.is_symlink(),"missing/aliased measured image")
+    return digest(path.read_bytes())
+
+def physical_identity(path):
+    stat=path.stat()
+    return [stat.st_dev,stat.st_ino]
 
 def read_raw(path):
     require(path.is_file() and not path.is_symlink() and 0<path.stat().st_size<=64*1024*1024,"unbounded client raw output")
@@ -149,7 +192,16 @@ def raw_metrics(raw,code,rate,count):
             "metrics_count":count,"connections":connections,"load":load,
             **{f"p{q}_ms":ordered[math.ceil(q*count/100)-1]/1e6 for q in (50,95,99,99.9)}}
 
+def phase_flags(load,ticks,delta,phase_name):
+    require(phase_name in ("warmup","measured") and type(ticks) is int and ticks>=0,
+            "wrong exact phase CPU role")
+    flags=list(load["client_limits"])+(["tcp-noise"] if any(delta.values()) else [])
+    if phase_name=="measured" and ticks<MIN_TICKS: flags.append("cpu-below-resolution")
+    return flags
+
 def phase(port,cell,request,response,count,rate,path,pid,client,placement,environment):
+    require(type(rate) is int and rate>0 and path.name in ("warmup","measured"),
+            "wrong exact paced phase")
     label,route,_,pattern=cell
     command=["taskset","-c",",".join(map(str,placement["client"])),str(client),
              "-port",str(port),"-clients",str(CLIENTS),"-requests",str(count//CLIENTS),"-batch",str(BATCH),"-rate",str(rate)]
@@ -160,7 +212,7 @@ def phase(port,cell,request,response,count,rate,path,pid,client,placement,enviro
                   "-profile-request",str(request),"-profile-response",str(response)]
     before=run.cpu_snapshot(pid);tcp_before=run.tcp_snapshot()
     with (path.with_suffix(".json")).open("xb") as out,(path.with_suffix(".stderr.log")).open("xb") as err:
-        proc=subprocess.run(command,stdout=out,stderr=err,env=environment,timeout=MAX_SECONDS+30)
+        proc=subprocess.run(command,stdout=out,stderr=err,env=environment,timeout=math.ceil(count/rate)+30)
     after=run.cpu_snapshot(pid);tcp_after=run.tcp_snapshot()
     raw=read_raw(path.with_suffix(".json"))
     result=raw_metrics(raw,proc.returncode,rate,count)
@@ -173,9 +225,9 @@ def phase(port,cell,request,response,count,rate,path,pid,client,placement,enviro
             "missing actual TCP diagnostics")
     delta={k:tcp_after[k]["value"]-tcp_before[k]["value"] for k in counters}
     require(all(v>=0 for v in delta.values()),"TCP counters reset")
-    flags=(list(result["load"]["client_limits"]) if rate else [])+(["tcp-noise"] if any(delta.values()) else [])
-    if rate and ticks<MIN_TICKS: flags.append("cpu-below-resolution")
+    flags=phase_flags(result["load"],ticks,delta,path.name)
     return {**result,"rate":rate,"flags":flags,"server_cpu_ticks":ticks,"tick_hz":HZ,
+             "cpu_resolution_required":path.name!="warmup",
             "cpu_before":before,"cpu_after":after,"tcp_before":tcp_before,"tcp_after":tcp_after,"tcp_delta":delta,
             "server_cpu_us_per_request":ticks/HZ*1e6/count,"raw_sha256":digest(path.with_suffix(".json").read_bytes())["sha256"],
             "eligible":not flags and (not rate or result["load"]["rate_met"] is True)}
@@ -187,20 +239,29 @@ def sample(cell,part,rep,arm,count,rate,root,placement,environment):
     data,response=payload(cell)
     request=logs/"request.bin";response_path=logs/"response.bin"
     write_new(request,data);write_new(response_path,response)
-    binary=root/"bin"/arm.split("-")[0]
+    require(arm in ARMS and part in ("qualification","matched") and PLAN[label]==(rate,count),
+            "unplanned sample arm/count/rate")
+    binary=root/"bin"/arm
     client=root/"bin"/"client"
+    identity={"server":image_identity(binary),"client":image_identity(client)}
+    physical={"server":physical_identity(binary),"client":physical_identity(client)}
+    require(identity=={"server":PRIOR_IMAGES[arm.split("-")[0]],"client":PRIOR_IMAGES["client"]},
+            "sample detached from original exact image")
     row={"cell":label,"part":part,"rep":rep,"arm":arm,"count":count,"offered_rate":rate,
-         "request":digest(data),"response":digest(response),"binary":digest(binary.read_bytes()),
-         "client":digest(client.read_bytes()),"logs":str(logs.relative_to(root/"output"))}
+         "request":digest(data),"response":digest(response),"binary":identity["server"],
+         "client":identity["client"],"physical_files":physical,"logs":str(logs.relative_to(root/"output"))}
     with (logs/"server.stdout.log").open("xb") as stdout,(logs/"server.stderr.log").open("xb") as stderr:
         server=subprocess.Popen(["taskset","-c",",".join(map(str,placement["server"])),str(binary)],
                                 stdin=subprocess.PIPE,stdout=stdout,stderr=stderr,env=environment)
         try:
             port=run.await_port(server,logs/"server.stdout.log")
-            require(sorted(os.sched_getaffinity(server.pid))==placement["server"],"server affinity detached")
-            # Warmup is an unpaced workload with exact response validation;
-            # CPU counters are retained, but do not enter measured deltas.
-            row["warmup"]=phase(port,cell,request,response_path,1024,0,logs/"warmup",server.pid,client,placement,environment)
+            require(sorted(os.sched_getaffinity(server.pid))==placement["server"]
+                    and physical_identity(Path(f"/proc/{server.pid}/exe"))==physical["server"],
+                    "server affinity or actual executable detached")
+            # Paced one-second warmup at the same fixed rate. Wire, rate,
+            # generator headroom, TCP and CPU observations still required.
+            # Only the untimed warmup is exempt from the 200 tick floor.
+            row["warmup"]=phase(port,cell,request,response_path,rate*WARM_SECONDS,rate,logs/"warmup",server.pid,client,placement,environment)
             require(row["warmup"]["eligible"],"warmup TCP or request validation failure")
             warmed=run.peak_rss(server.pid)
             row["measured"]=phase(port,cell,request,response_path,count,rate,logs/"measured",server.pid,client,placement,environment)
@@ -218,6 +279,9 @@ def sample(cell,part,rep,arm,count,rate,root,placement,environment):
                 server.kill();status=server.wait(timeout=10);row["refused"]="ShutdownTimeout"
             row["server_exit"]=status
     if status or (logs/"server.stderr.log").read_bytes(): row["refused"]="ServerExitOrStderr"
+    require(identity=={"server":image_identity(binary),"client":image_identity(client)}
+            and physical=={"server":physical_identity(binary),"client":physical_identity(client)},
+            "sample executable changed")
     write_new(logs/"row.json",canonical_json(row))
     print(label,part,rep,arm,"eligible" if eligible(row) else "not-eligible",flush=True)
     return row
@@ -225,16 +289,21 @@ def sample(cell,part,rep,arm,count,rate,root,placement,environment):
 def eligible(row):
     return "refused" not in row and row.get("server_exit")==0 and row.get("measured",{}).get("eligible") is True
 
-def choose(cell,rows):
-    require(len(rows)==6 and all(eligible(r) for r in rows),"calibration invalid")
-    body=cell[2]
-    rate=max(1,min(math.floor(.5*min(r["measured"]["rps"] for r in rows)),MAX_RATE,MAX_BODY_RATE//max(body,1)))
-    # Exact predeclared count from the most conservative measured CPU
-    # tick rate (subtract one tick for resolution), plus >=4 offered seconds.
-    lower=min(max(1,r["measured"]["server_cpu_ticks"]-1)/r["count"] for r in rows)
-    need_count=CLIENTS*math.ceil(max(4*rate,220/lower)/CLIENTS)
-    require(need_count<=MAX_COUNT and need_count/rate<=MAX_SECONDS,"CPU budget cannot qualify within fixed bound")
-    return rate,need_count
+def qualification_order():
+    return [(rep,arm) for rep in range(1,QUAL_REPS+1)
+            for arm in (("base-1","base-2","head-1","head-2") if rep%2
+                        else ("head-2","head-1","base-2","base-1"))]
+
+def matched_order():
+    return [(rep,ARMS[i]) for rep in range(1,REPS+1) for i in SQUARE[(rep-1)%4]]
+
+def qualification_pass(rows,cell):
+    rate,count=PLAN[cell[0]]
+    require([(r["rep"],r["arm"]) for r in rows]==qualification_order()
+            and all(r["part"]=="qualification" and r["cell"]==cell[0]
+                    and r["count"]==count and r["offered_rate"]==rate for r in rows),
+            "wrong complete qualification identity or order")
+    return all(eligible(r) for r in rows)
 
 def interval(values):
     require(len(values)==REPS and all(math.isfinite(v) for v in values),"incomplete paired repetitions")
@@ -244,7 +313,8 @@ def interval(values):
 
 def analyze(rows):
     by={(r["rep"],r["arm"]):r for r in rows}
-    if len(rows)!=REPS*4 or set(by)!={(rep,arm) for rep in range(1,REPS+1) for arm in ARMS}:
+    if (len(rows)!=REPS*4 or [(r["rep"],r["arm"]) for r in rows]!=matched_order()
+        or set(by)!={(rep,arm) for rep in range(1,REPS+1) for arm in ARMS}):
         return {"status":"incomplete","samples":len(rows)}
     keys=("rps","server_cpu_us_per_request","client_cpu_us_per_request","p99_ms","p99.9_ms","peak_rss_mib")
     if not all(eligible(r) for r in rows):
@@ -260,6 +330,8 @@ def analyze(rows):
     return result
 
 def main():
+    vo.main()
+    offered,requests=exact_plan(GROUP)
     root=Path(os.environ["RUNNER_TEMP"])/"564"
     output=root/"output"; host(output/"host.json")
     host_data=read_raw(output/"host.json")
@@ -283,7 +355,7 @@ def main():
     pair=read_raw(output/"native-pair.json")
     require(pair["research_commit"]==os.environ["GITHUB_SHA"] and pair["run_id"]==os.environ["GITHUB_RUN_ID"]
             and pair["attempt"]=="1" and pair["actual_proofs_no_fallback_zero_axioms"] is True
-            and pair["head_count"]==pair["base_count"]+2,"missing actual paired native gate")
+            and pair["base_count"]==293 and pair["head_count"]==295,"missing actual paired native gate")
     for arm in ("base","head"):
         raw=(output/("native-"+arm)/"receipt.json").read_bytes()
         require(pair[arm]==digest(raw),"detached actual native receipt")
@@ -293,33 +365,61 @@ def main():
                 and receipt["full_fang_source_proof_bound"] is True
                 and receipt["native_sha256"]==digest((root/"bin"/arm).read_bytes())["sha256"],
                 "detached strict proof-bound benchmark image")
+    original={name:image_identity(root/"bin"/name) for name in PRIOR_IMAGES}
+    require(original==PRIOR_IMAGES,"fresh strict/native generator differs from prior exact images")
+    for arm in ARMS:
+        source=root/"bin"/arm.split("-")[0]
+        dest=root/"bin"/arm
+        require(not dest.exists() and not dest.is_symlink(),"unexpected pre-existing image copy")
+        shutil.copy2(source,dest)
+        require(not dest.samefile(source) and image_identity(dest)==original[arm.split("-")[0]],
+                "physical image copy aliases or differs")
+    image_paths={name:root/"bin"/name for name in (*PRIOR_IMAGES,*ARMS)}
+    physical={name:physical_identity(path) for name,path in image_paths.items()}
+    require(len({tuple(value) for value in physical.values()})==len(physical),
+            "recognizable physical image copies alias")
     (output/"samples").mkdir()
-    environment=dict(os.environ,GOMAXPROCS="2")
+    environment={"PATH":"/usr/bin:/bin","GOMAXPROCS":"2","LANG":"C.UTF-8","LC_ALL":"C.UTF-8","TZ":"UTC"}
     results={}
+    # Predeclare both whole cells. Both images and both physical copies
+    # must qualify at the fixed rate before ANY matched samples.
     for cell in CELLS:
-        calibration=[]
-        for rep in range(1,4):
-            for arm in (("base-1","head-1") if rep%2 else ("head-1","base-1")):
-                calibration.append(sample(cell,"calibration",rep,arm,calibrate_count(cell),0,root,placement,environment))
-        try: rate,count=choose(cell,calibration)
-        except ValueError:
-            results[cell[0]]={"status":"calibration-or-cpu-budget-refused","calibration":calibration};continue
+        rate,count=PLAN[cell[0]]
         qualification=[sample(cell,"qualification",rep,arm,count,rate,root,placement,environment)
-                       for rep in range(1,3) for arm in (("base-1","base-2") if rep%2 else ("base-2","base-1"))]
-        if all(eligible(r) for r in qualification):
-            rows=[sample(cell,"matched",rep,ARMS[i],count,rate,root,placement,environment)
-                  for rep in range(1,REPS+1) for i in SQUARE[(rep-1)%4]]
-            contrast=analyze(rows)
-        else:
-            rows=[];contrast={"status":"qualification-refused","samples":0}
-        results[cell[0]]={"offered_rate":rate,"count":count,"calibration":calibration,
-                           "qualification":qualification,"matched":rows,**contrast}
-    report={"schema":"fang-564-first-slice-v1","run_id":os.environ["GITHUB_RUN_ID"],"research_commit":os.environ["GITHUB_SHA"],
-            "base":ng.BASE,"head":ng.HEAD,"placement":placement,"cells":results,
-            "scope":"first-slice fixed-rate validation, no capacity/large-input or full merge claim",
-            "expected_cells":len(CELLS),"all_cells_clean":len(results)==len(CELLS) and all(v["status"]=="measured-review-required" for v in results.values())}
+                       for rep,arm in qualification_order()]
+        ok=qualification_pass(qualification,cell)
+        results[cell[0]]={"offered_rate":rate,"count":count,
+                          "qualification":qualification,"matched":[],
+                          "status":"qualification-only" if ok else "qualification-refused"}
+    qualified=all(v["status"]=="qualification-only" for v in results.values())
+    if qualified:
+        for cell in CELLS:
+            rate,count=PLAN[cell[0]]
+            rows=[sample(cell,"matched",rep,arm,count,rate,root,placement,environment)
+                  for rep,arm in matched_order()]
+            require(all(r["cell"]==cell[0] and r["part"]=="matched"
+                        and r["count"]==count and r["offered_rate"]==rate for r in rows),
+                    "wrong exact matched cell roster")
+            results[cell[0]].update(analyze(rows))
+            results[cell[0]]["matched"]=rows
+    host(output/"host-after.json")
+    require(read_raw(output/"host-after.json")==host_data and
+            {name:physical_identity(path) for name,path in image_paths.items()}==physical
+            and all(image_identity(path)==original[name.split("-")[0]]
+                    for name,path in image_paths.items()),"host topology or exact images changed")
+    vo.main()
+    report={"schema":"fang-564-lower-rate-controls-v1","group":GROUP,"run_id":os.environ["GITHUB_RUN_ID"],
+            "research_commit":os.environ["GITHUB_SHA"],"base":ng.BASE,"head":ng.HEAD,
+            "placement":placement,"cells":results,"planned_offered_seconds":offered,
+            "planned_timed_requests":requests,"all_cells_qualification_pass":qualified,
+            "prior":{"run":PRIOR_RUN,"artifact":PRIOR_ARTIFACT,"sha256":PRIOR_ARTIFACT_SHA256,
+                     "scope":"original refused 10-cell experiment; not pooled or used as measured rows"},
+            "images":original,"physical_files":physical,
+            "scope":"exact lower-rate short or ordinary controls within this hosted group only; no cross-group pooling, capacity, 64 KiB, other patterns, ordinary 1% gate or merge claim",
+            "expected_cells":len(CELLS),"all_cells_clean":len(results)==len(CELLS)
+            and all(v["status"]=="measured-review-required" for v in results.values())}
     write_new(output/"report.json",canonical_json(report))
-    require(report["all_cells_clean"],"some cells not qualified or nonclean; all collected raw retained")
+    require(report["all_cells_clean"],"whole exact control group refused; all collected raw retained")
 
 if __name__=="__main__":
     main()
