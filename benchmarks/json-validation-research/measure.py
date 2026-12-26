@@ -27,6 +27,10 @@ PLAN={"ascii-64k":(2048,32768),"noop-64k":(2048,131072)}
 PRIOR_RUN="51962474223"
 PRIOR_ARTIFACT="17919810701"
 PRIOR_ARTIFACT_SHA256="0685b47179acf7710f320392bbaac8420fdce92f7209f92277f9c454f2acc63e"
+TARGETED_PRIOR_RUN="51968764106"
+TARGETED_PRIOR_ARTIFACT="17921627506"
+TARGETED_PRIOR_ARTIFACT_SHA256="fe2dc8ac9f7718268fcbe759d9c49248ed4926663272851d980bb683be5e6c25"
+NETNS_NAME="fang-564-64k-v11"
 PRIOR_IMAGES={
  "base":{"bytes":553560,"sha256":"65ea06e5f49691491fa3be9940561251e66bee05572f87c344bcb5a4fa1a981e"},
  "head":{"bytes":557712,"sha256":"ccc6d91abe4ca1a559e6c74212f51e284b4685a25b09b945e80ebce189166b2f"},
@@ -83,6 +87,67 @@ def effective_quota(root, group, logical_cpus):
     return capacity, chain
 
 
+def validate_network(initial, expected, current, links, routes4, routes6, uid, gid, credentials, capabilities):
+    # All observations are from the same inherited private loopback-only
+    # network namespace, not host-wide TCP accounting.
+    require(all(type(v) is str and re.fullmatch(r"net:\[[1-9][0-9]*\]",v) is not None
+                for v in (initial,expected,current))
+            and current==expected and current!=initial,
+            "wrong exact isolated network namespace identity")
+    require(type(links) is list and len(links)==1 and type(links[0]) is dict
+            and links[0].get("ifname")=="lo" and type(links[0].get("flags")) is list
+            and all(type(v) is str for v in links[0]["flags"])
+            and {"UP","LOOPBACK"}<=set(links[0]["flags"])
+            and routes4==[] and routes6==[],
+            "unexpected interface or nonlocal route in research network namespace")
+    require(type(uid) is int and uid>0 and type(gid) is int and gid>0
+            and type(credentials) is tuple and len(credentials)==4
+            and all(type(v) is int for v in credentials) and credentials==(uid,uid,gid,gid)
+            and type(capabilities) is dict and set(capabilities)=={"CapPrm","CapEff","CapAmb"}
+            and all(v=="0000000000000000" for v in capabilities.values()),
+            "research network process is not the expected unprivileged runner")
+    return {"network_namespace":current,"init_network_namespace":initial,
+            "loopback_only":True,"network_namespace_name":NETNS_NAME,
+            "runner_uid":uid,"runner_gid":gid,"no_permitted_effective_ambient_caps":True}
+
+
+def network_observation(output, init_cgroup_ns):
+    initial=os.environ["FANG_RESEARCH_INIT_NET_NS"]
+    expected=os.environ["FANG_RESEARCH_EXPECT_NET_NS"]
+    uid_text=os.environ["FANG_RESEARCH_UID"];gid_text=os.environ["FANG_RESEARCH_GID"]
+    require(all(re.fullmatch(r"[1-9][0-9]*",v) is not None for v in (uid_text,gid_text)),
+            "wrong exact runner identity")
+    uid,gid=int(uid_text),int(gid_text)
+    pairs=re.findall(r"(?m)^(CapPrm|CapEff|CapAmb):[ \t]+([0-9a-f]{16})$",Path("/proc/self/status").read_text())
+    require(len(pairs)==len({k for k,_ in pairs})==3,"missing exact process capability metadata")
+    current=os.readlink("/proc/self/ns/net")
+    links=exact_json(subprocess.check_output(["ip","-j","link","show"],timeout=10))
+    routes4=exact_json(subprocess.check_output(["ip","-4","-j","route","show"],timeout=10))
+    routes6=exact_json(subprocess.check_output(["ip","-6","-j","route","show"],timeout=10))
+    network=validate_network(initial,expected,current,links,routes4,routes6,uid,gid,
+                             (os.getuid(),os.geteuid(),os.getgid(),os.getegid()),dict(pairs))
+    prep_path=output.parent/"network-preparation.json"
+    preparation=read_raw(prep_path)
+    require(preparation=={"schema":"fang-564-network-preparation-v1.1",
+                  "research_commit":os.environ["GITHUB_SHA"],"run_id":os.environ["GITHUB_RUN_ID"],
+                  "attempt":os.environ["GITHUB_RUN_ATTEMPT"],"namespace_name":NETNS_NAME,
+                  "init_cgroup_ns":init_cgroup_ns,"init_network_namespace":initial,
+                  "network_namespace":expected,"uid":uid,"gid":gid,"prepared":True}
+            and type(preparation["uid"]) is int and type(preparation["gid"]) is int
+            and preparation["prepared"] is True,
+            "detached exact isolated network preparation receipt")
+    return {**network,"network_preparation_sha256":digest(prep_path.read_bytes())["sha256"]}
+
+
+def bound_network(pid):
+    current=os.readlink("/proc/self/ns/net")
+    require(current==os.environ["FANG_RESEARCH_EXPECT_NET_NS"]
+            and current!=os.environ["FANG_RESEARCH_INIT_NET_NS"]
+            and os.readlink(f"/proc/{pid}/ns/net")==current,
+            "actual server or measuring parent left the isolated network namespace")
+    return current
+
+
 def host(output):
     cpus = sorted(os.sched_getaffinity(0))
     require(len(cpus)==4, "invalid actual shared affinity")
@@ -106,8 +171,10 @@ def host(output):
     models = [line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
               if line.startswith("model name")]
     require(models and len(set(models)) == 1 and capacity > 0, "missing homogeneous processor/capacity identity")
+    network=network_observation(output,init)
     write_new(output, canonical_json({
-        "schema": "fang-564-host-v1", "cpu_model": models[0], "cpu_affinity": cpus,
+        **network,
+        "schema": "fang-564-host-v1.1", "cpu_model": models[0], "cpu_affinity": cpus,
         "topology": topology, "effective_cpu_capacity": capacity, "cgroup": group,
         "cgroup_mount": mount[0], "quota_chain": quota, "cgroup_ns": current, "init_cgroup_ns": init,
         "runner_image": os.environ.get("ImageVersion"), "uname": platform.uname()._asdict(),
@@ -200,10 +267,12 @@ def phase(port,cell,request,response,count,rate,path,pid,client,placement,enviro
     else:
         command+=["-workload","json-profile","-profile-path","/"+route,
                   "-profile-request",str(request),"-profile-response",str(response)]
+    tcp_scope=bound_network(pid)
     before=run.cpu_snapshot(pid);tcp_before=run.tcp_snapshot()
     with (path.with_suffix(".json")).open("xb") as out,(path.with_suffix(".stderr.log")).open("xb") as err:
         proc=subprocess.run(command,stdout=out,stderr=err,env=environment,timeout=math.ceil(count/rate)+30)
     after=run.cpu_snapshot(pid);tcp_after=run.tcp_snapshot()
+    require(bound_network(pid)==tcp_scope,"detached exact whole-phase TCP namespace")
     raw=read_raw(path.with_suffix(".json"))
     result=raw_metrics(raw,proc.returncode,rate,count)
     require(not path.with_suffix(".stderr.log").read_bytes() and before and after and (after[0]>=before[0] if path.name=="warmup" else after[0]>before[0])
@@ -219,6 +288,7 @@ def phase(port,cell,request,response,count,rate,path,pid,client,placement,enviro
     return {**result,"rate":rate,"flags":flags,"server_cpu_ticks":ticks,"tick_hz":HZ,
              "cpu_resolution_required":path.name!="warmup",
             "cpu_before":before,"cpu_after":after,"tcp_before":tcp_before,"tcp_after":tcp_after,"tcp_delta":delta,
+             "tcp_network_namespace":tcp_scope,
             "server_cpu_us_per_request":ticks/HZ*1e6/count,"raw_sha256":digest(path.with_suffix(".json").read_bytes())["sha256"],
             "eligible":not flags and (not rate or result["load"]["rate_met"] is True)}
 
@@ -248,6 +318,7 @@ def sample(cell,part,rep,arm,count,rate,root,placement,environment):
             require(sorted(os.sched_getaffinity(server.pid))==placement["server"]
                     and physical_identity(Path(f"/proc/{server.pid}/exe"))==physical["server"],
                     "server affinity or actual executable detached")
+            row["server_network_namespace"]=bound_network(server.pid)
             # Paced one-second warmup at the same fixed rate. Wire, rate,
             # generator headroom, TCP and CPU observations still required.
             # Only the untimed warmup is exempt from the 200 tick floor.
@@ -398,12 +469,18 @@ def main():
             and all(image_identity(path)==original[name.split("-")[0]]
                     for name,path in image_paths.items()),"host topology or exact images changed")
     vo.main()
-    report={"schema":"fang-564-64k-confirmation-v1","run_id":os.environ["GITHUB_RUN_ID"],
+    report={"schema":"fang-564-64k-confirmation-v1.1","run_id":os.environ["GITHUB_RUN_ID"],
             "research_commit":os.environ["GITHUB_SHA"],"base":ng.BASE,"head":ng.HEAD,
             "placement":placement,"cells":results,"planned_offered_seconds":offered,
             "planned_timed_requests":requests,"all_cells_qualification_pass":qualified,
             "prior":{"run":PRIOR_RUN,"artifact":PRIOR_ARTIFACT,"sha256":PRIOR_ARTIFACT_SHA256,
                      "scope":"original refused 10-cell experiment; not pooled or used as measured rows"},
+            "targeted_prior":{"run":TARGETED_PRIOR_RUN,"artifact":TARGETED_PRIOR_ARTIFACT,
+                              "sha256":TARGETED_PRIOR_ARTIFACT_SHA256,
+                              "scope":"original targeted refusal; no matched rows or TCP origin attribution; never pooled"},
+            "network_isolation":{k:host_data[k] for k in ("network_namespace","init_network_namespace",
+                    "network_namespace_name","loopback_only","runner_uid","runner_gid",
+                    "no_permitted_effective_ambient_caps","network_preparation_sha256")},
             "images":original,"physical_files":physical,
             "scope":"targeted exact 64 KiB ASCII validation and no-parse control only; no capacity, other patterns, ordinary 1% gate or merge claim",
             "expected_cells":len(CELLS),"all_cells_clean":len(results)==len(CELLS)

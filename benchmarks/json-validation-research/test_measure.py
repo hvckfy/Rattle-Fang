@@ -62,6 +62,33 @@ class Tests(unittest.TestCase):
                          ["client-cpu","tcp-noise"])
         with self.assertRaises(ValueError): measure.phase_flags(load,1,delta,"other")
 
+    def test_exact_isolated_network_shape(self):
+        initial,private="net:[12]","net:[34]"
+        links=[{"ifname":"lo","flags":["LOOPBACK","UP","LOWER_UP"]}]
+        creds=(1001,1001,1001,1001)
+        caps={k:"0000000000000000" for k in ("CapPrm","CapEff","CapAmb")}
+        args=(initial,private,private,links,[],[],1001,1001,creds,caps)
+        self.assertEqual(measure.validate_network(*args),
+                         {"network_namespace":private,"init_network_namespace":initial,
+                          "loopback_only":True,"network_namespace_name":"fang-564-64k-v11",
+                          "runner_uid":1001,"runner_gid":1001,"no_permitted_effective_ambient_caps":True})
+        # Same as init, detached from named netns, malformed namespace,
+        # missing/extra/nonloopback/down/malformed link, nonlocal routes,
+        # root/wrong process identity and any effective/permitted/ambient cap.
+        for index,value in (
+            (0,private),(1,"net:[56]"),(2,initial),(2,"net:[0]"),(2,"net:[34] extra"),
+            (3,[]),(3,[*links,{"ifname":"eth0","flags":["UP"]}]),
+            (3,[{"ifname":"eth0","flags":["UP","LOOPBACK"]}]),
+            (3,[{"ifname":"lo","flags":["LOOPBACK"]}]),(3,[{"ifname":"lo","flags":"UP"}]),
+            (4,[{"dst":"default"}]),(5,[{"dst":"2001:db8::/64"}]),
+            (6,0),(7,0),(8,(0,0,1001,1001)),(8,(1001,1002,1001,1001)),
+            (9,{k:v for k,v in caps.items() if k!="CapAmb"}),
+            (9,{**caps,"CapEff":"0000000000000001"}),
+            (9,{**caps,"CapPrm":"0000000000000001"}),
+            (9,{**caps,"CapAmb":"0000000000000001"})):
+            bad=list(args);bad[index]=value
+            with self.assertRaises(ValueError,msg=str(index)): measure.validate_network(*bad)
+
     def test_exact_native_generated_outputs(self):
         with tempfile.TemporaryDirectory() as temp:
             top = Path(temp)

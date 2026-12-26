@@ -1,4 +1,4 @@
-# #564 targeted ASCII 64 KiB validation confirmation (never merge)
+# #564 targeted ASCII 64 KiB isolated-loopback confirmation V1.1 (never merge)
 
 Exact same-host comparison of master 44a05d44f40c29222fc4e12f43330af151babfae
 and one-factor direct child 05a936a025e77bb14fdfe39027c7aa78663a1d33.
@@ -30,7 +30,29 @@ remains a failed measurement gate. Its complete 32-row ASCII 64 KiB
 diagnostic delivered 2048 RPS with zero request/TCP errors but fifteen
 candidate rows had fewer than 200 server CPU ticks (173–227, baseline
 336–339). No previous row is selected, pooled, or promoted. The
-directional signal motivates a longer fixed experiment.
+directional signal motivated the longer fixed experiment.
+
+That original targeted confirmation
+[51968764106](https://github.com/hvckfy/Rattle-Fang/actions/runs/51968764106)
+commit `dfde0807740e14131665321836e8987fc9ce2f9c`, artifact
+`17921627506`, archive SHA-256
+`fe2dc8ac9f7718268fcbe759d9c49248ed4926663272851d980bb683be5e6c25`
+passed fresh strict source/native/O3 gates but also refused qualification.
+All sixteen qualification rows were attempted, fifteen eligible. All
+sixteen warmups were clean; one measured baseline ASCII64k rep2 copy
+had a RetransSegs increment from six to seven, zero request errors and
+no other eligibility flag. No matched comparison ran. The former
+harness observed host network counters; the origin of that single
+increment is unknown. Do not attribute it to unrelated traffic.
+
+V1.1 is a **new prospective isolation control**, with the exact same
+two cells, 2048 RPS, fixed counts, CPU tick floor, physical arms,
+client binary, proof gates, warmup, sample schedule and zero TCP
+criterion. No prior row is pooled, selected, reused or reclassified.
+The only measurement-environment change is a fresh owner-created
+loopback-only network namespace, entered as the unprivileged runner.
+All actual counter samples are still required and any nonzero
+increment refuses. No retry-until-pass or changed acceptance threshold.
 
 The two exact cells are identical encoded 65,536-byte ASCII JSON
 root-string request bodies and identical `ok` response bytes, through
@@ -70,8 +92,20 @@ status/media/length/bytes/close checks and all-phase CPU. Pinned old unit
 tests and new fixed/unpaced exact and malformed POST tests run hosted.
 Both arms use this exact same derived binary, not a change to shared CI.
 Physical disjoint 2+2 placement and actual host cgroup capacity are
-checked independently before and after the entire run. Measured children
-receive only the fixed PATH/locale/timezone/Go scheduler environment.
+checked independently before and after the entire run. The same
+host init cgroup namespace and all ancestor quota checks remain in force.
+The measurement process additionally verifies the exact named network
+namespace differs from host init, only the up loopback interface exists
+and default IPv4/IPv6 route listings are empty, and real/effective UID/GID
+are the original unprivileged runner with zero permitted/effective/ambient
+capabilities. A fresh exact run/source-bound preparation receipt and
+namespace identity are checked before and after; each server and the
+measuring parent retain the same namespace throughout every whole
+client subprocess TCP snapshot interval. The fixed client inherits it;
+no privileged network operation is part of the measured source.
+Actual namespace cleanup is separately recorded even on ordinary
+qualification refusal, and cleanup failure refuses the hosted job.
+Measured children receive only the fixed PATH/locale/timezone/Go scheduler environment.
 The same previously reviewed 200 us pacing, request/status/body
 validation, generator headroom, offered-rate and exact TCP flags remain.
 The earlier unpaced warmup could generate retransmissions; this new

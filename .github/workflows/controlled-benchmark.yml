@@ -1,13 +1,13 @@
 # RESEARCH ONLY: exact owner push; never merge this workflow.
-name: Fang targeted 64 KiB JSON validation confirmation (do not merge)
+name: Fang targeted 64 KiB JSON isolated-loopback confirmation V1.1 (do not merge)
 on:
   push:
     branches:
-      - bench/564-json-validation-64k-confirmation-v1
+      - bench/564-json-validation-64k-confirmation-v1.1
 permissions:
   contents: read
 concurrency:
-  group: fang-564-json-validation-64k-confirmation-v1
+  group: fang-564-json-validation-64k-confirmation-v1.1
   cancel-in-progress: false
 env:
   GOTOOLCHAIN: local
@@ -36,9 +36,9 @@ jobs:
       github.event.repository.owner.id == 174900658 &&
       github.event.repository.private == false &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/564-json-validation-64k-confirmation-v1' &&
+      github.ref == 'refs/heads/bench/564-json-validation-64k-confirmation-v1.1' &&
       github.event.ref == github.ref &&
-      github.event.before == '9c2cb0a56c208e0b2d50f82cc09a175bcde9890d' &&
+      github.event.before == 'dfde0807740e14131665321836e8987fc9ce2f9c' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
@@ -55,7 +55,7 @@ jobs:
           test "$GITHUB_ACTOR" = hvckfy
           test "$GITHUB_ACTOR_ID" = 174900658
           test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/564-json-validation-64k-confirmation-v1
+          test "$GITHUB_REF" = refs/heads/bench/564-json-validation-64k-confirmation-v1.1
           test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -70,7 +70,7 @@ jobs:
       - name: Verify entire exact source before execution
         run: |
           set -euo pipefail
-          printf '%s  %s\n' '87d15c9020fa741e04c5367818160df43b1fd4a234ada28d84c7e3983c69e7a3' benchmarks/json-validation-research/verify_owner.py | sha256sum --strict -c
+          printf '%s  %s\n' 'a1d0396e2d1de7fa6a4f127c79c905ed1ca785d19fda8defe0f139909dad0509' benchmarks/json-validation-research/verify_owner.py | sha256sum --strict -c
           python3 -I -B benchmarks/json-validation-research/verify_owner.py
           mkdir "$RUNNER_TEMP/564" "$RUNNER_TEMP/564/output" "$RUNNER_TEMP/564/bin" "$RUNNER_TEMP/564/raw"
       - name: Finite hosted source and harness controls
@@ -108,16 +108,89 @@ jobs:
           sha256sum client.go client_test.go profile_test.go "$RUNNER_TEMP/564/bin/client" > "$RUNNER_TEMP/564/output/client.sha256"
       - name: Independently build both exact proof-bound O3 copies
         run: bash benchmarks/json-validation-research/build-strict.sh
-      - name: Exact fixed 2048 RPS, both-image A/A qualification and matched 64 KiB pairs
+      - name: Exact fixed 2048 RPS, isolated loopback both-image A/A qualification and matched 64 KiB pairs
         run: |
           set -euo pipefail
-          init_ns="$(sudo readlink /proc/1/ns/cgroup)"
-          env FANG_RESEARCH_INIT_CGROUP_NS="$init_ns" python3 -I -B benchmarks/json-validation-research/measure.py
+          output="$RUNNER_TEMP/564/output"
+          for receipt in native-pair.json native-base/receipt.json native-head/receipt.json strict-base-native.json strict-head-native.json client-tests.log client.sha256 native-binaries.sha256; do
+            test -s "$output/$receipt"
+          done
+          init_ns="$(sudo -n readlink /proc/1/ns/cgroup)"
+          init_net="$(sudo -n readlink /proc/1/ns/net)"
+          [[ "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]
+          [[ "$init_net" =~ ^net:\[[1-9][0-9]*\]$ ]]
+          uid="$(id -u)"; gid="$(id -g)"
+          [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ ]]
+          ns=fang-564-64k-v11
+          nsfile="/run/netns/$ns"
+          expected_net=""
+          # Add must succeed: never enter or remove a pre-existing namespace.
+          sudo -n ip netns add "$ns"
+          cleanup() {
+            local status=$? removed=false
+            trap - EXIT
+            if sudo -n ip netns del "$ns" && [[ ! -e "$nsfile" && ! -L "$nsfile" ]]; then
+              removed=true
+            fi
+            if ! python3 -I -B - "$output" "$status" "$removed" "$expected_net" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          output,status,removed,expected=sys.argv[1:]
+          value={"schema":"fang-564-network-cleanup-v1.1","research_commit":os.environ["GITHUB_SHA"],
+                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                 "namespace_name":"fang-564-64k-v11","network_namespace":expected or None,
+                 "removed":removed=="true","measurement_step_exit":int(status)}
+          with (Path(output)/"network-cleanup.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          PY
+            then
+              exit 1
+            fi
+            if [[ "$removed" != true ]]; then exit 1; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          sudo -n ip -n "$ns" link set lo up
+          expected_net="$(sudo -n /usr/bin/nsenter --net="$nsfile" /usr/bin/readlink /proc/self/ns/net)"
+          [[ "$expected_net" =~ ^net:\[[1-9][0-9]*\]$ && "$expected_net" != "$init_net" ]]
+          python3 -I -B - "$output" "$init_ns" "$init_net" "$expected_net" "$uid" "$gid" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          output,cgroup,initial,expected,uid,gid=sys.argv[1:]
+          value={"schema":"fang-564-network-preparation-v1.1","research_commit":os.environ["GITHUB_SHA"],
+                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                 "namespace_name":"fang-564-64k-v11","init_cgroup_ns":cgroup,
+                 "init_network_namespace":initial,"network_namespace":expected,
+                 "uid":int(uid),"gid":int(gid),"prepared":True}
+          with (Path(output)/"network-preparation.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          PY
+          # Identical hosted privilege-drop pattern to the verified Q0
+          # study. No workflow token or general environment is inherited.
+          # The exact read-only GitHub source/event labels are still needed
+          # by verify_owner.main inside the private measurement namespace.
+          run_ns() {
+            sudo -n bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+              /usr/bin/nsenter --net="$nsfile" --setuid "$uid" --setgid "$gid" \
+              /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "LANG=C.UTF-8" "LC_ALL=C.UTF-8" "TZ=UTC" \
+              "GITHUB_ACTIONS=$GITHUB_ACTIONS" "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" "RUNNER_TEMP=$RUNNER_TEMP" \
+              "GITHUB_REPOSITORY=$GITHUB_REPOSITORY" "GITHUB_REPOSITORY_ID=$GITHUB_REPOSITORY_ID" \
+              "GITHUB_ACTOR=$GITHUB_ACTOR" "GITHUB_TRIGGERING_ACTOR=$GITHUB_TRIGGERING_ACTOR" "GITHUB_ACTOR_ID=$GITHUB_ACTOR_ID" \
+              "GITHUB_EVENT_NAME=$GITHUB_EVENT_NAME" "GITHUB_REF=$GITHUB_REF" "GITHUB_EVENT_PATH=$GITHUB_EVENT_PATH" \
+              "GITHUB_SHA=$GITHUB_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+              "BASE=$BASE" "BASE_TREE=$BASE_TREE" "CANDIDATE=$CANDIDATE" "CANDIDATE_TREE=$CANDIDATE_TREE" \
+              "RATTLE_COMMIT=$RATTLE_COMMIT" "RATTLE_WORKSPACE=$RATTLE_WORKSPACE" \
+              "GOTOOLCHAIN=$GOTOOLCHAIN" "GOOS=$GOOS" "GOARCH=$GOARCH" "GOAMD64=$GOAMD64" "CGO_ENABLED=$CGO_ENABLED" \
+              "ImageVersion=${ImageVersion:-}" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" \
+              "FANG_RESEARCH_INIT_NET_NS=$init_net" "FANG_RESEARCH_EXPECT_NET_NS=$expected_net" \
+              "FANG_RESEARCH_UID=$uid" "FANG_RESEARCH_GID=$gid" "$@"
+          }
+          run_ns python3 -I -B benchmarks/json-validation-research/measure.py
       - name: Retain scoped proof receipts and all collected raw measurement arrays
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-564-64k-confirmation-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fang-564-64k-confirmation-v1.1-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/564/output/
           retention-days: 30
           if-no-files-found: warn
