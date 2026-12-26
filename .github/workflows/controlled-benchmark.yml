@@ -1,150 +1,256 @@
-name: Fang controlled comparison
-
+# RESEARCH BRANCH ONLY: one exact owner push, shared-corpus #189 actual HTTP route scaling.
+# Neither this workflow nor the research driver is a merge candidate.
+name: 'Fang #189 shared radix HTTP versus Axum (research only)'
 on:
-  pull_request:
-    types: [opened, reopened, synchronize, labeled]
-  workflow_dispatch:
-    inputs:
-      base:
-        description: Full commit hash of the base
-        type: string
-        required: true
-      head:
-        description: Full commit hash of the head
-        type: string
-        required: true
-
+  push:
+    branches:
+      - bench/189-radix-shared-http-v1.2
 permissions:
   contents: read
-
+concurrency:
+  group: fang-radix-http-v1
+  cancel-in-progress: false
+env:
+  GOTOOLCHAIN: local
+  GOOS: linux
+  GOARCH: amd64
+  GOAMD64: v1
+  CGO_ENABLED: '0'
+  BASE: 1d9f740dca1430ea5ce5086a0c7fe2598274ce6e
+  BASE_TREE: a5d1b89ca3440a4740a3581afc2e43d5f0dfd74d
+  CANDIDATE: 974daeb1ef7d3ab68ea3c85b6af1b844d3971cbe
+  CANDIDATE_TREE: d72dd47f7e6f7bf4cd2ccfb1d63e90fc1bc79121
+  PRIOR_RESEARCH: 974daeb1ef7d3ab68ea3c85b6af1b844d3971cbe
+defaults:
+  run:
+    shell: bash
 jobs:
-  controlled:
-    name: Controlled comparison
-    # The label is an explicit request, and another label does not start this job. The concurrency group
-    # belongs to the job, so that a run that skips it leaves a running comparison alone.
+  sample:
+    name: Strict Fang legacy/indexed and stock Axum shared HTTP corpus
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (contains(github.event.pull_request.labels.*.name, 'benchmark-controlled') &&
-       (github.event.action != 'labeled' || github.event.label.name == 'benchmark-controlled'))
-    concurrency:
-      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      github.repository == 'hvckfy/Rattle-Fang' &&
+      github.repository_id == '1503609059' &&
+      github.repository_owner_id == '174900658' &&
+      github.actor == 'hvckfy' &&
+      github.actor_id == '174900658' &&
+      github.triggering_actor == 'hvckfy' &&
+      github.event.sender.id == 174900658 &&
+      github.event.repository.id == 1503609059 &&
+      github.event.repository.owner.id == 174900658 &&
+      github.event.repository.private == false &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/bench/189-radix-shared-http-v1.2' &&
+      github.event.ref == github.ref &&
+      github.event.before == '974daeb1ef7d3ab68ea3c85b6af1b844d3971cbe' &&
+      github.event.after == github.sha &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    env:
-      GOTOOLCHAIN: local
-      GOOS: linux
-      GOARCH: amd64
-      GOAMD64: v1
-      CGO_ENABLED: '0'
-      BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
-      CANDIDATE: ${{ inputs.head || github.event.pull_request.head.sha }}
-    defaults:
-      run:
-        shell: bash
     steps:
-      - name: Require two different full commit hashes
+      - name: Require exact trusted owner event before checkout
         run: |
-          for revision in "$BASE" "$CANDIDATE"; do
-            if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::error::Use full lowercase commit hashes."
-              exit 1
-            fi
-          done
-          if [[ "$BASE" == "$CANDIDATE" ]]; then
-            echo "::error::Base and head must differ."
-            exit 1
-          fi
-      # Only the harness comes from here. On a pull request this is its merge with the base branch, like this
-      # workflow, so the harness is there even if the branch is older. Both servers are built from BASE and CANDIDATE.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hvckfy/Rattle-Fang
+          test "$GITHUB_REPOSITORY_ID" = 1503609059
+          test "$GITHUB_ACTOR" = hvckfy
+          test "$GITHUB_ACTOR_ID" = 174900658
+          test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
+          test "$GITHUB_REF" = refs/heads/bench/189-radix-shared-http-v1.2
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 -I -B - <<'PY'
+          import json, os, re
+          def require(ok):
+              if not ok:
+                  raise SystemExit("research owner/event provenance refused")
+          def unique_object(pairs):
+              result={}
+              for key,value in pairs:
+                  require(key not in result)
+                  result[key]=value
+              return result
+          with open(os.environ["GITHUB_EVENT_PATH"],encoding="utf-8") as file:
+              event=json.load(file,object_pairs_hook=unique_object)
+          repo=event["repository"]
+          require(type(repo["id"]) is int and repo["id"]==1503609059
+                  and repo["full_name"]=="hvckfy/Rattle-Fang"
+                  and type(repo["owner"]["id"]) is int and repo["owner"]["id"]==174900658
+                  and repo["private"] is False
+                  and type(event["sender"]["id"]) is int and event["sender"]["id"]==174900658
+                  and event["sender"]["login"]=="hvckfy")
+          require(re.fullmatch(r"[a-f0-9]{40}",os.environ["GITHUB_SHA"]) is not None
+                  and event["ref"]==os.environ["GITHUB_REF"] and event["before"]==os.environ["PRIOR_RESEARCH"]
+                  and event["after"]==os.environ["GITHUB_SHA"]
+                  and event["created"] is False and event["deleted"] is False and event["forced"] is False)
+          PY
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Verify the harness checkout and test it
+      - name: Verify the exact candidate and research source seals
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/controlled-output" "$RUNNER_TEMP/controlled-bin"
-          python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
-          bash scripts/test-rss-diagnostic.sh
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+          set -euo pipefail
+          sha256sum --strict -c <<'HASH'
+          78397ad44e9493cd91b3316975084798dcefb0029eaa56f4fa855d4c21d7fc10  benchmarks/radix-http-research/verify_owner.py
+          HASH
+          python3 -I -B benchmarks/radix-http-research/verify_owner.py
+      - name: Create isolated evidence roots and finite source/design controls
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/comparison-output" "$RUNNER_TEMP/comparison-bin" "$RUNNER_TEMP/comparison-raw"
+          python3 -I -B -m unittest discover -s benchmarks/radix-http-research -p 'test_*.py'
+          python3 -I -B -m unittest discover -s benchmarks -p 'test_run.py'
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
-      - name: Restore the standard library proofs checked on master
-        if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore exact trusted standard library proofs (never save from research)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Let Bazel reuse the restored proofs
-        if: github.event_name == 'pull_request'
-        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
         with:
           go-version-file: benchmarks/gin/go.mod
           cache: false
-      - name: Test and build the Go request generator
+      - name: Build and verify the exact shared radix HTTP precision client
         run: |
-          log="$RUNNER_TEMP/controlled-output/go-build.log"
-          # A failure exits inside the redirected block, so print the log to the step's own output.
-          exec 3>&1
-          trap 'cat "$log" >&3' EXIT
-          {
-            go version
-            test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
-            go test benchmarks/client/main.go benchmarks/client/main_test.go
-            go build -trimpath -o "$RUNNER_TEMP/controlled-bin/client" benchmarks/client/main.go
-          } > "$log" 2>&1
-      - name: Build the proof-enabled O3 server of both commits
+          set -euo pipefail
+          test "$(go env GOVERSION)" = go1.26.12
+          unset GOFLAGS
+          (
+            cd benchmarks/radix-http-research
+            go test -count=1 client.go client_test.go
+          ) 2>&1 | tee "$RUNNER_TEMP/comparison-output/client-tests.log"
+          (
+            cd benchmarks/radix-http-research
+            go build -trimpath -o "$RUNNER_TEMP/comparison-bin/client" client.go
+          )
+          python3 -I -B benchmarks/radix-http-research/client_receipt.py --binary "$RUNNER_TEMP/comparison-bin/client" \
+            --test-log "$RUNNER_TEMP/comparison-output/client-tests.log" \
+            --output "$RUNNER_TEMP/comparison-output/precision-client.json"
+      - name: Two exact O3 no-fallback Fang source/graph/verdict/publication images
+        run: bash benchmarks/radix-http-research/build-strict.sh
+      - name: Build/test the exact locked public Axum fixture in isolated scratch
         run: |
-          log="$RUNNER_TEMP/controlled-output/fang-build.log"
-          exec 3>&1
-          trap 'cat "$log" >&3' EXIT
-          {
-            tree="$RUNNER_TEMP/revision"
-            git worktree add --detach "$tree" HEAD
-            for revision in "$BASE" "$CANDIDATE"; do
-              git fetch --no-tags --depth=1 origin "$revision"
-              git -C "$tree" checkout --detach "$revision"
-              test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
-              (
-                cd "$tree/benchmarks"
-                test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
-                test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-                bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-                  --sandbox_default_allow_network=false //:fang_server
-                install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/controlled-bin/$revision"
-              )
-            done
-            sha256sum "$RUNNER_TEMP/controlled-bin/"*
-          } > "$log" 2>&1
-      - name: Run the balanced samples in an isolated loopback namespace
+          set -euo pipefail
+          output="$RUNNER_TEMP/comparison-output"
+          scratch="$RUNNER_TEMP/radix-axum"
+          target="$RUNNER_TEMP/radix-axum-target"
+          mkdir "$scratch" "$scratch/src" "$target"
+          cp benchmarks/axum/Cargo.lock benchmarks/axum/Cargo.toml benchmarks/axum/rust-toolchain.toml "$scratch/"
+          cp benchmarks/radix-http-research/axum_server.rs "$scratch/src/main.rs"
+          export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$target"
+          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
+          (
+            cd "$scratch"
+            rustup toolchain install 1.100.1 --profile minimal
+            rustc -Vv > "$output/rustc.log"
+            cargo --version > "$output/cargo-version.log"
+            cargo test --release --locked 2>&1 | tee "$output/cargo-test.log"
+            cargo build --release --locked 2>&1 | tee "$output/cargo-build.log"
+            cargo tree --locked > "$output/cargo-tree.log"
+          )
+          install -m 755 "$target/release/axum-server" "$RUNNER_TEMP/comparison-bin/axum"
+          python3 -I -B benchmarks/radix-http-research/axum_receipt.py --output "$output" \
+            --binary "$RUNNER_TEMP/comparison-bin/axum" --published "$target/release/axum-server" --scratch "$scratch"
+          git diff --exit-code -- benchmarks/axum
+      - name: Exact wire parity, baseline-only qualification and three matched descriptive HTTP rotations
         run: |
-          set -o pipefail
-          sudo ip netns add controlled
-          sudo ip -n controlled link set lo up
-          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
-            nsenter --net=/run/netns/controlled --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/controlled.py measure \
-              --base "$BASE" --head "$CANDIDATE" \
-              --bin-dir "$RUNNER_TEMP/controlled-bin" --output "$RUNNER_TEMP/controlled-output" \
-              2>&1 | tee "$RUNNER_TEMP/controlled-output/harness.log"
-      - name: Publish the step summary
+          set -euo pipefail
+          test -n "${ImageVersion:-}"
+          output="$RUNNER_TEMP/comparison-output"
+          init_ns="$(sudo -n readlink /proc/1/ns/cgroup)"
+          init_net="$(sudo -n readlink /proc/1/ns/net)"
+          [[ "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]
+          [[ "$init_net" =~ ^net:\[[1-9][0-9]*\]$ ]]
+          uid="$(id -u)"; gid="$(id -g)"
+          [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ ]]
+          ns=fang-radix-http-v1
+          nsfile="/run/netns/$ns"
+          expected_net=""
+          # Add must succeed: never enter or remove a pre-existing namespace.
+          sudo -n ip netns add "$ns"
+          cleanup() {
+            local status=$? removed=false
+            trap - EXIT
+            if sudo -n ip netns del "$ns" && [[ ! -e "$nsfile" && ! -L "$nsfile" ]]; then
+              removed=true
+            fi
+            if ! python3 -I -B - "$output" "$status" "$removed" "$expected_net" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          output,status,removed,expected=sys.argv[1:]
+          value={"schema":"fang-radix-http-network-cleanup-v1","research_commit":os.environ["GITHUB_SHA"],
+                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                 "namespace_name":"fang-radix-http-v1","network_namespace":expected or None,
+                 "removed":removed=="true","measurement_step_exit":int(status)}
+          with (Path(output)/"network-cleanup.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          PY
+            then
+              exit 1
+            fi
+            if [[ "$removed" != true ]]; then exit 1; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          sudo -n ip -n "$ns" link set lo up
+          expected_net="$(sudo -n /usr/bin/nsenter --net="$nsfile" /usr/bin/readlink /proc/self/ns/net)"
+          [[ "$expected_net" =~ ^net:\[[1-9][0-9]*\]$ && "$expected_net" != "$init_net" ]]
+          python3 -I -B - "$output" "$init_ns" "$init_net" "$expected_net" "$uid" "$gid" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          output,cgroup,initial,expected,uid,gid=sys.argv[1:]
+          value={"schema":"fang-radix-http-network-preparation-v1","research_commit":os.environ["GITHUB_SHA"],
+                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                 "namespace_name":"fang-radix-http-v1","init_cgroup_ns":cgroup,
+                 "init_network_namespace":initial,"network_namespace":expected,
+                 "uid":int(uid),"gid":int(gid),"prepared":True}
+          with (Path(output)/"network-preparation.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          PY
+          # Only fixed metadata and tool PATH/HOME for the supervisor.
+          # The comparison itself gives measured children an even smaller environment.
+          sudo -n bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            /usr/bin/nsenter --net="$nsfile" --setuid "$uid" --setgid "$gid" \
+            /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "RATTLE_COMMIT=$RATTLE_COMMIT" "GOTOOLCHAIN=local" \
+              "GITHUB_SHA=$GITHUB_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+              "GITHUB_REF=$GITHUB_REF" "GITHUB_ACTOR=$GITHUB_ACTOR" "GITHUB_ACTOR_ID=$GITHUB_ACTOR_ID" \
+              "GITHUB_REPOSITORY=$GITHUB_REPOSITORY" "GITHUB_REPOSITORY_ID=$GITHUB_REPOSITORY_ID" \
+              "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" "ImageVersion=$ImageVersion" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" \
+              "FANG_RESEARCH_INIT_NET_NS=$init_net" "FANG_RESEARCH_EXPECT_NET_NS=$expected_net" \
+              "FANG_RESEARCH_UID=$uid" "FANG_RESEARCH_GID=$gid" \
+              python3 -I -B benchmarks/radix-http-research/measure.py \
+              --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output" \
+              --axum-scratch "$RUNNER_TEMP/radix-axum" \
+            2>&1 | tee "$RUNNER_TEMP/comparison-output/harness.log"
+      - name: Verify actual isolated namespace removal against retained owner receipt
+        run: |
+          set -euo pipefail
+          python3 -I -B benchmarks/radix-http-research/measure.py --verify-cleanup \
+            --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output" \
+            --axum-scratch "$RUNNER_TEMP/radix-axum"
+      - name: Publish scoped summary (no automatic clearance)
         if: ${{ always() }}
         run: |
-          if [[ -f "$RUNNER_TEMP/controlled-output/summary.md" ]]; then
-            cat "$RUNNER_TEMP/controlled-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f "$RUNNER_TEMP/comparison-output/summary.md" && -f "$RUNNER_TEMP/comparison-output/radix-http-cleanup-verified.json" ]]; then
+            cat "$RUNNER_TEMP/comparison-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo 'No samples were collected. See the failed step and any build logs.' >> "$GITHUB_STEP_SUMMARY"
+            echo "No complete shared-corpus HTTP study; see exact earlier gate/receipt. No capacity or merge clearance." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Retain structured results and raw logs
+      - name: Retain strict Fang native proof, stock Axum lock/build, exact wire and all load/CPU/RSS receipts
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-controlled-comparison-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/controlled-output/
+          name: fang-radix-http-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/comparison-output/
           retention-days: 30
-          if-no-files-found: ignore
+          if-no-files-found: warn
