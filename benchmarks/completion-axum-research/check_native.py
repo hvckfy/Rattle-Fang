@@ -53,7 +53,7 @@ def artifact_identity(source, report, image, projection_raw, source_raw, actual)
 def exact_arm(revision, tree, role):
     return (re.fullmatch(r"[0-9a-f]{40}", revision) is not None
             and ((revision == BASE and tree == BASE_TREE and role == "ordinary")
-                 or (revision == HEAD and tree == HEAD_TREE and role == "owned")))
+                 or (revision == HEAD and tree == HEAD_TREE and role in ("owned", "owned-observed"))))
 
 
 def main():

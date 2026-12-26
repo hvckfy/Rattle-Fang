@@ -1,14 +1,14 @@
-# RESEARCH BRANCH ONLY: one exact owner push, #565 fixed-rate RSS ladder.
+# RESEARCH BRANCH ONLY: one exact owner push, #565 passive queue/residency diagnostic.
 # Neither this workflow nor the research driver is a merge candidate.
-name: 'Fang #565 stock Axum RSS load ladder (research only)'
+name: 'Fang #565 passive owner residency (research only)'
 on:
   push:
     branches:
-      - bench/565-rss-load-scaling-v1.1
+      - bench/565-passive-owner-residency-v1
 permissions:
   contents: read
 concurrency:
-  group: fang-565-rss-load-scaling
+  group: fang-565-passive-owner-residency
   cancel-in-progress: false
 env:
   GOTOOLCHAIN: local
@@ -20,13 +20,13 @@ env:
   BASE_TREE: 8d8cdfe761bae0f9c159d08914b3f3b0d824e72c
   CANDIDATE: a0f1d3e39a83a2166fac3fb3bda1da8a60331d96
   CANDIDATE_TREE: f816f5654525a1aa260813c51e697e481501ec19
-  PRIOR_RESEARCH: 83b280238c14337cd93eb4be74496e44f9e00865
+  PRIOR_RESEARCH: 0b7e15ad2c64351f994526e9a3051b9cf7bf9e91
 defaults:
   run:
     shell: bash
 jobs:
   sample:
-    name: Strict exact legacy, owned and stock Axum 512-client RSS ladder
+    name: Strict exact legacy, owned and separate observed fixture
     if: >-
       github.repository == 'hvckfy/Rattle-Fang' &&
       github.repository_id == '1503609059' &&
@@ -39,9 +39,9 @@ jobs:
       github.event.repository.owner.id == 174900658 &&
       github.event.repository.private == false &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/565-rss-load-scaling-v1.1' &&
+      github.ref == 'refs/heads/bench/565-passive-owner-residency-v1' &&
       github.event.ref == github.ref &&
-      github.event.before == '83b280238c14337cd93eb4be74496e44f9e00865' &&
+      github.event.before == '0b7e15ad2c64351f994526e9a3051b9cf7bf9e91' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
@@ -58,7 +58,7 @@ jobs:
           test "$GITHUB_ACTOR" = hvckfy
           test "$GITHUB_ACTOR_ID" = 174900658
           test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/565-rss-load-scaling-v1.1
+          test "$GITHUB_REF" = refs/heads/bench/565-passive-owner-residency-v1
           test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -96,9 +96,9 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --strict -c <<'HASH'
-          0363d9a3a987d456a6ad13460d22e1c4df508735a327c43a2c10b30e2da11a0d  benchmarks/completion-axum-research/verify_rss_owner.py
+          369c39369cb22875ce009ee89ecabf059dc074ec00a6e6d9e49ebc0389be5b44  benchmarks/completion-axum-research/verify_owner_residency.py
           HASH
-          python3 -I -B benchmarks/completion-axum-research/verify_rss_owner.py
+          python3 -I -B benchmarks/completion-axum-research/verify_owner_residency.py
       - name: Create isolated evidence roots and finite source/design controls
         run: |
           set -euo pipefail
@@ -137,67 +137,97 @@ jobs:
           python3 -I -B benchmarks/completion-axum-research/precision_client.py bind --directory "$RUNNER_TEMP/comparison-precision" \
             --binary "$RUNNER_TEMP/comparison-bin/client" --test-log "$RUNNER_TEMP/comparison-output/precision-client-tests.log" \
             --output "$RUNNER_TEMP/comparison-output/precision-client.json"
-      - name: Both exact O3 no-fallback Fang source/graph/verdict/publication images
-        run: bash benchmarks/completion-axum-research/rss-build-fang.sh
-      - name: Build original unmodified locked stock Axum fixture
-        working-directory: benchmarks/axum
-        run: |
-          set -euo pipefail
-          output="$RUNNER_TEMP/comparison-output"
-          toolchain=$(awk -F '"' '$1 == "channel = " {print $2}' rust-toolchain.toml)
-          test "$toolchain" = 1.100.1
-          rustup toolchain install "$toolchain" --profile minimal
-          [[ "$(rustc --version)" == "rustc $toolchain "* ]]
-          rustc -Vv > "$output/rustc.log"
-          cargo --version > "$output/cargo-version.log"
-          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
-          export CARGO_TERM_COLOR=never
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/comparison-cargo-target"
-          cargo build --release --locked 2>&1 | tee "$output/cargo-build.log"
-          cargo tree --locked > "$output/cargo-tree.log"
-          install -m 755 "$CARGO_TARGET_DIR/release/axum-server" "$RUNNER_TEMP/comparison-bin/axum"
-          python3 -I -B ../completion-axum-research/axum_receipt.py --output "$output" \
-            --binary "$RUNNER_TEMP/comparison-bin/axum" --published "$CARGO_TARGET_DIR/release/axum-server"
-          git diff --exit-code -- Cargo.lock Cargo.toml rust-toolchain.toml src/main.rs
-      - name: Fixed all-system qualification then admitted whole-rate arms and separate memory diagnostics
+      - name: Three exact O3 no-fallback Fang source/graph/verdict/publication images
+        run: bash benchmarks/completion-axum-research/rss-build-owned-observed.sh
+      - name: Fixed two mirrored six-arm diagnostic blocks (no production ranking)
         run: |
           set -euo pipefail
           test -n "${ImageVersion:-}"
-          init_ns="$(sudo readlink /proc/1/ns/cgroup)"
+          output="$RUNNER_TEMP/comparison-output"
+          init_ns="$(sudo -n readlink /proc/1/ns/cgroup)"
+          init_net="$(sudo -n readlink /proc/1/ns/net)"
           [[ "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]
-          sudo ip netns add fang-565-rss-scaling
+          [[ "$init_net" =~ ^net:\[[1-9][0-9]*\]$ ]]
+          uid="$(id -u)"; gid="$(id -g)"
+          [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ ]]
+          ns=fang-565-passive-owner-residency
+          nsfile="/run/netns/$ns"
+          expected_net=""
+          # Add must succeed: never enter or remove a pre-existing namespace.
+          sudo -n ip netns add "$ns"
           cleanup() {
-            status=$?
+            local status=$? removed=false
             trap - EXIT
-            if ! sudo ip netns del fang-565-rss-scaling; then exit 1; fi
+            if sudo -n ip netns del "$ns" && [[ ! -e "$nsfile" && ! -L "$nsfile" ]]; then
+              removed=true
+            fi
+            if ! python3 -I -B - "$output" "$status" "$removed" "$expected_net" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          output,status,removed,expected=sys.argv[1:]
+          value={"schema":"fang-565-passive-network-cleanup-v1.1","research_commit":os.environ["GITHUB_SHA"],
+                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                 "namespace_name":"fang-565-passive-owner-residency","network_namespace":expected or None,
+                 "removed":removed=="true","measurement_step_exit":int(status)}
+          with (Path(output)/"network-cleanup.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          PY
+            then
+              exit 1
+            fi
+            if [[ "$removed" != true ]]; then exit 1; fi
             exit "$status"
           }
           trap cleanup EXIT
-          sudo ip -n fang-565-rss-scaling link set lo up
+          sudo -n ip -n "$ns" link set lo up
+          expected_net="$(sudo -n /usr/bin/nsenter --net="$nsfile" /usr/bin/readlink /proc/self/ns/net)"
+          [[ "$expected_net" =~ ^net:\[[1-9][0-9]*\]$ && "$expected_net" != "$init_net" ]]
+          python3 -I -B - "$output" "$init_ns" "$init_net" "$expected_net" "$uid" "$gid" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          output,cgroup,initial,expected,uid,gid=sys.argv[1:]
+          value={"schema":"fang-565-passive-network-preparation-v1.1","research_commit":os.environ["GITHUB_SHA"],
+                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                 "namespace_name":"fang-565-passive-owner-residency","init_cgroup_ns":cgroup,
+                 "init_network_namespace":initial,"network_namespace":expected,
+                 "uid":int(uid),"gid":int(gid),"prepared":True}
+          with (Path(output)/"network-preparation.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          PY
           # Only fixed metadata and tool PATH/HOME for the supervisor.
           # The comparison itself gives measured children an even smaller environment.
-          sudo bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
-            nsenter --net=/run/netns/fang-565-rss-scaling --setuid "$(id -u)" --setgid "$(id -g)" \
-            env -i "PATH=$PATH" "HOME=$HOME" "RATTLE_COMMIT=$RATTLE_COMMIT" \
+          sudo -n bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            /usr/bin/nsenter --net="$nsfile" --setuid "$uid" --setgid "$gid" \
+            /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "RATTLE_COMMIT=$RATTLE_COMMIT" \
               "GITHUB_SHA=$GITHUB_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
-              "ImageVersion=$ImageVersion" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" \
-              python3 -I -B benchmarks/completion-axum-research/rss_measure.py \
-              --head "$CANDIDATE" --precision-receipt "$RUNNER_TEMP/comparison-output/precision-client.json" \
+              "GITHUB_REF=$GITHUB_REF" "GITHUB_ACTOR=$GITHUB_ACTOR" "GITHUB_ACTOR_ID=$GITHUB_ACTOR_ID" \
+              "GITHUB_REPOSITORY=$GITHUB_REPOSITORY" "GITHUB_REPOSITORY_ID=$GITHUB_REPOSITORY_ID" \
+              "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" "ImageVersion=$ImageVersion" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" \
+              "FANG_RESEARCH_INIT_NET_NS=$init_net" "FANG_RESEARCH_EXPECT_NET_NS=$expected_net" \
+              "FANG_RESEARCH_UID=$uid" "FANG_RESEARCH_GID=$gid" \
+              python3 -I -B benchmarks/completion-axum-research/owner_measure.py \
+              --precision-receipt "$RUNNER_TEMP/comparison-output/precision-client.json" \
               --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output" \
             2>&1 | tee "$RUNNER_TEMP/comparison-output/harness.log"
+      - name: Verify actual isolated namespace removal against retained owner receipt
+        run: |
+          set -euo pipefail
+          python3 -I -B benchmarks/completion-axum-research/owner_measure.py --verify-cleanup \
+            --precision-receipt "$RUNNER_TEMP/comparison-output/precision-client.json" \
+            --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output"
       - name: Publish scoped summary (no automatic clearance)
         if: ${{ always() }}
         run: |
-          if [[ -f "$RUNNER_TEMP/comparison-output/summary.md" ]]; then
+          if [[ -f "$RUNNER_TEMP/comparison-output/summary.md" && -f "$RUNNER_TEMP/comparison-output/owner-cleanup-verified.json" ]]; then
             cat "$RUNNER_TEMP/comparison-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No complete qualified comparison; see exact earlier gate/receipt. No merge clearance from this study." >> "$GITHUB_STEP_SUMMARY"
+            echo "No complete diagnostic; see exact earlier gate/receipt. No merge clearance from this study." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Retain strict native proof/stock build/precision/qualifications, raw arrays and separate memory receipts
+      - name: Retain strict U/I native proof/precision, all raw arrays and separate owner/memory receipts
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-565-rss-scaling-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fang-565-passive-owner-residency-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/comparison-output/
           retention-days: 30
           if-no-files-found: warn

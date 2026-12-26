@@ -375,6 +375,8 @@ FIXTURE_PINS = {
                  "sha256": "b3a96773dd0af065751a2273eab461f79e4142a00e54fef1b13c2da11fc12d57"},
     "owned": {"git_blob": "ca0d4b14ec7834d35ff5f8ab8e6f81de08bd36c7", "bytes": 6240,
               "sha256": "330dae71ba5dca38774320ace829f6e3dad45a0c7fa7de72bb4bec499e298568"},
+    "owned-observed": {"git_blob": "7ac8d7ea5636332fc2f8f2bba18e4af9fde78154", "bytes": 10267,
+                       "sha256": "fd378717d92d806c2db61eb72845b01549d1a61fec1d40221ac197fccb20ccf0"},
 }
 
 
@@ -384,8 +386,9 @@ def fixture_bytes(kind, repo, owned_fixture):
         require(owned_fixture is None, "ordinary arm must not take an owned source")
         origin = repo / "benchmarks" / "fang_server.rt"
     else:
+        expected_name = "owned_server.rt" if kind == "owned" else "owned_observed_server.rt"
         require(owned_fixture is not None and owned_fixture.is_absolute()
-                and owned_fixture.name == "owned_server.rt", "missing exact owned source")
+                and owned_fixture.name == expected_name, "missing exact owned source")
         origin = owned_fixture
     data = regular(origin)
     require({"git_blob": git_blob(data), **digest(data)} == FIXTURE_PINS[kind],
