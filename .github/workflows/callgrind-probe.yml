@@ -1,6 +1,6 @@
 name: Callgrind probe
 
-# Research only; do not merge. Runs servers that earlier layout runs compiled.
+# Research only: replay compiled servers through the budget check. Do not merge.
 on:
   push:
     branches: [bench/570-callgrind-probe]
@@ -17,41 +17,41 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arm: base, run: '52003171613' }
-          - { arm: read-noinline, run: '52011034381' }
-          - { arm: fix, run: '52021106397' }
-          - { arm: routing, run: '52021106397' }
-          - { arm: handshake, run: '52021106397' }
-          - { arm: parking, run: '52021106397' }
-          - { arm: completion-wrap, run: '52021467008' }
-          - { arm: special, run: '52021467008' }
+          - { arm: base, run: '52003171613', over: 'false' }
+          - { arm: completion, run: '52003171613', over: 'true' }
+          - { arm: fix, run: '52021106397', over: 'false' }
+          - { arm: special, run: '52021467008', over: 'false' }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - name: Test the measurement
+        run: python3 -I tools/hot-path/test_hot_path.py -v
       - name: Download the compiled server
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download '${{ matrix.run }}' --repo "$GITHUB_REPOSITORY" --name 'layout-${{ matrix.arm }}' --dir server
           chmod +x server/fang_server
-          sha256sum server/fang_server
       - name: Install Valgrind
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq valgrind
           valgrind --version
-          lscpu | grep 'Model name'
-      - name: Count instructions per request
+      - name: Measure and check
         run: |
-          gcc -O1 -Wall -Wextra -Werror -static -o loader benchmarks/callgrind-probe/loader.c
-          # The loader must start the server without Valgrind too.
-          test "$(./loader server/fang_server fang_server < /dev/null | cut -d' ' -f1)" = READY
-          timeout 1500 python3 -I benchmarks/callgrind-probe/probe.py server/fang_server out loader
+          gcc -O1 -Wall -Wextra -Werror -static -o loader tools/hot-path/loader.c
+          python3 -I tools/hot-path/hot_path.py measure server/fang_server loader out
+          status=0
+          python3 -I tools/hot-path/hot_path.py check out/result.json tools/hot-path/budget.json > summary.md || status=$?
+          cat summary.md | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ '${{ matrix.over }}' = true ]; then test "$status" -eq 1; else test "$status" -eq 0; fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: callgrind-${{ matrix.arm }}
-          path: out/
+          name: hot-path-${{ matrix.arm }}
+          path: |
+            out/result.json
+            summary.md
+          if-no-files-found: warn
           retention-days: 14
-          if-no-files-found: ignore
