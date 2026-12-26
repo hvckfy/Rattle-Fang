@@ -3792,6 +3792,12 @@ def controls(value, provider, target, ledger, head):
                             ("fang.theorem","proofs/Invariants.antt"),
                             ("fang.rti","src/protocol/head_lines.rt"),
                             ("fang.rti","src/pool/identity.rt"),
+                            ("fang.contracts","specs/TrustedProxies.antt"),
+                            ("fang.contracts","specs/Whitespace.antt"),
+                            ("fang.theorem","proofs/TrustedProxies.antt"),
+                            ("fang.theorem","proofs/Whitespace.antt"),
+                            ("fang.rti","src/trusted_proxies/policy.rt"),
+                            ("fang.rti","src/protocol/whitespace.rt"),
                             ("fang_jose.rti","src/policy.rt")):
             drop_source(name,suffix)
         # Bind every added extra-permit source to the same actual source

@@ -35,9 +35,9 @@ protocol-head_lines-impl-Lines-run = record {
 abbrev pub protocol-whitespace-trim_ows {𝓁} : protocol-whitespace-trim_ows-given {𝓁, _}
 protocol-whitespace-trim_ows = record {
   loop-value = λ now. trim_start now.value.now ≡ trim_start now.args.value.now;
-  loop-value-measure = λ now. length now.value;
+  loop-value-measure = λ now. length now.value.now;
   loop-value-2 = λ now. trim_end now.value.now ≡ trimmed now.args.value.now;
-  loop-value-2-measure = λ now. length now.value;
+  loop-value-2-measure = λ now. length now.value.now;
 }
 
 abbrev pub trusted_proxies-policy-last_entry {𝓁} : trusted_proxies-policy-last_entry-given {𝓁, _}

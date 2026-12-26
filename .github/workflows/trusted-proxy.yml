@@ -62,7 +62,7 @@ jobs:
             --include_commandline=true --include_artifacts=true --include_param_files=true \
             'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/proxy-graph.json"
           python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/proxy-graph.json" \
-            --code src/trusted_proxies/policy.rt --code src/protocol/whitespace.rt \
+            --code src/trusted_proxies.rt --code src/trusted_proxies/policy.rt --code src/protocol/whitespace.rt \
             --spec specs/TrustedProxies.antt --spec specs/Whitespace.antt --spec specs/Lib.antt \
             --proof proofs/TrustedProxies.antt --proof proofs/Whitespace.antt --proof proofs/Lib.antt \
             --proof proofs/Invariants.antt \

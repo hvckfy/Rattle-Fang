@@ -438,7 +438,8 @@ LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
-                     "src/pool/extra_tests.rt")
+                     "src/pool/extra_tests.rt", "src/protocol/whitespace.rt",
+                     "src/trusted_proxies.rt", "src/trusted_proxies/policy.rt")
 
 
 def local_antt_sources(name):
@@ -2602,9 +2603,9 @@ def check_graph_data(graph):
 
         # The pinned root globs all local specs and proofs. Bind exactly the
         # named files of the current root to source artifact IDs, not just
-        # Lib.antt. Contracts read all three specs; the three Fang theorem
-        # actions read all four proofs. Only the nonlinked test theorem
-        # additionally reads the three original specs, via --spec.
+        # Lib.antt. Contracts read all the specs; the three Fang theorem
+        # actions read all the proofs. Only the nonlinked test theorem
+        # additionally reads the original specs, via --spec.
         expected = local_antt_sources(name)
         named_by_flag = {}
         local_ids = set()
