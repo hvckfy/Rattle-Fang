@@ -1,150 +1,384 @@
-name: Fang controlled comparison
-
+# RESEARCH BRANCH ONLY. Reuse the registered controlled workflow on the
+# exact owner-push branch. Never merge this replacement into master or #531.
+name: Fang exact default H1 one-factor research wave 2 (do not merge)
 on:
-  pull_request:
-    types: [opened, reopened, synchronize, labeled]
-  workflow_dispatch:
-    inputs:
-      base:
-        description: Full commit hash of the base
-        type: string
-        required: true
-      head:
-        description: Full commit hash of the head
-        type: string
-        required: true
-
+  push:
+    branches:
+      - bench/562-default-h1-one-factor-wave2-v3
 permissions:
   contents: read
-
 jobs:
-  controlled:
-    name: Controlled comparison
-    # The label is an explicit request, and another label does not start this job. The concurrency group
-    # belongs to the job, so that a run that skips it leaves a running comparison alone.
+  compare:
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (contains(github.event.pull_request.labels.*.name, 'benchmark-controlled') &&
-       (github.event.action != 'labeled' || github.event.label.name == 'benchmark-controlled'))
-    concurrency:
-      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      github.repository == 'hvckfy/Rattle-Fang' &&
+      github.repository_id == '1503609059' &&
+      github.repository_owner_id == '174900658' &&
+      github.actor == 'hvckfy' &&
+      github.actor_id == '174900658' &&
+      github.triggering_actor == 'hvckfy' &&
+      github.event.sender.id == 174900658 &&
+      github.event.repository.id == 1503609059 &&
+      github.event.repository.owner.id == 174900658 &&
+      github.event.repository.private == false &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/bench/562-default-h1-one-factor-wave2-v3' &&
+      github.event.ref == github.ref &&
+      github.event.before == 'd901ca0b96abeb3f4109b8893a4eb038c2f49a85' &&
+      github.event.after == github.sha &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.run_attempt == 1
+    name: Exact one-factor / ${{ matrix.factor }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - factor: release-fast-path
+            candidate: a20b0337ac542f4c693eae11a0b0c28ac3dbd3ae
+            tree: 3f32c65678e7591ddda9fe824c2ecb185f13e7ae
+          - factor: park-noinline
+            candidate: 858b384d484a24499a7973108f7a9ebb1701fd84
+            tree: 35559f83805ca378b2fdf829c169e641fbc0c9f3
     env:
       GOTOOLCHAIN: local
       GOOS: linux
       GOARCH: amd64
       GOAMD64: v1
       CGO_ENABLED: '0'
-      BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
-      CANDIDATE: ${{ inputs.head || github.event.pull_request.head.sha }}
+      BASE: d901ca0b96abeb3f4109b8893a4eb038c2f49a85
+      BASE_TREE: f414b830d9c33596c5f2fc5984f596dac9f46b05
+      FACTOR: ${{ matrix.factor }}
+      CANDIDATE: ${{ matrix.candidate }}
+      CANDIDATE_TREE: ${{ matrix.tree }}
+    concurrency:
+      group: fang-562-default-h1-research-wave2-${{ matrix.factor }}
+      cancel-in-progress: false
     defaults:
       run:
         shell: bash
     steps:
-      - name: Require two different full commit hashes
+      - name: Require exact trusted owner event and GitHub hosted runner before checkout
         run: |
-          for revision in "$BASE" "$CANDIDATE"; do
-            if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::error::Use full lowercase commit hashes."
-              exit 1
-            fi
-          done
-          if [[ "$BASE" == "$CANDIDATE" ]]; then
-            echo "::error::Base and head must differ."
-            exit 1
-          fi
-      # Only the harness comes from here. On a pull request this is its merge with the base branch, like this
-      # workflow, so the harness is there even if the branch is older. Both servers are built from BASE and CANDIDATE.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hvckfy/Rattle-Fang
+          test "$GITHUB_REPOSITORY_ID" = 1503609059
+          test "$GITHUB_ACTOR" = hvckfy
+          test "$GITHUB_ACTOR_ID" = 174900658
+          test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
+          test "$GITHUB_REF" = refs/heads/bench/562-default-h1-one-factor-wave2-v3
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          grep -qx 'VERSION_ID="24.04"' /etc/os-release
+          python3 -I -B - <<'PY'
+          import json, os, re
+          def require(ok):
+              if not ok:
+                  raise SystemExit("exact #562 owner/event provenance refused")
+          def unique_object(pairs):
+              result = {}
+              for key, value in pairs:
+                  require(key not in result)
+                  result[key] = value
+              return result
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as stream:
+              event = json.load(stream, object_pairs_hook=unique_object)
+          repo = event["repository"]
+          require(type(repo["id"]) is int and repo["id"] == 1503609059
+                  and repo["full_name"] == "hvckfy/Rattle-Fang"
+                  and type(repo["owner"]["id"]) is int and repo["owner"]["id"] == 174900658
+                  and repo["private"] is False
+                  and type(event["sender"]["id"]) is int and event["sender"]["id"] == 174900658
+                  and event["sender"]["login"] == "hvckfy")
+          require(re.fullmatch(r"[0-9a-f]{40}", os.environ["GITHUB_SHA"]) is not None
+                  and event["ref"] == os.environ["GITHUB_REF"]
+                  and event["before"] == os.environ["BASE"]
+                  and event["after"] == os.environ["GITHUB_SHA"]
+                  and event["created"] is False
+                  and event["deleted"] is False
+                  and event["forced"] is False)
+          PY
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: Verify the harness checkout and test it
+      - name: Verify sealed research bytes, exact single parent and fixed variant ref
         run: |
+          set -euo pipefail
+          temp="$RUNNER_TEMP/562"
+          mkdir -m 700 "$temp" "$temp/output" "$temp/bin" "$temp/raw"
+          source_phase=preflight
+          source_finish() {
+            local status=$?
+            trap - EXIT
+            if ((status == 0)) && [[ "$source_phase" != source-admission-complete ]]; then status=1; fi
+            printf '{"schema":1,"factor":"%s","head":"%s","base":"%s","phase":"%s","exit_code":%d}\n' \
+              "$FACTOR" "$CANDIDATE" "$BASE" "$source_phase" "$status" > "$temp/output/source-admission-phase.json" || exit 1
+            exit "$status"
+          }
+          trap source_finish EXIT
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/controlled-output" "$RUNNER_TEMP/controlled-bin"
-          python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
+          test "$(git rev-list --parents -n1 HEAD)" = "$GITHUB_SHA $BASE"
+          test "$(git rev-parse "$BASE^{tree}")" = "$BASE_TREE"
+          case "$(git config --get remote.origin.url)" in
+            https://github.com/hvckfy/Rattle-Fang|https://github.com/hvckfy/Rattle-Fang.git) ;;
+            *) echo 'Wrong exact research origin' >&2; exit 1 ;;
+          esac
+          clean_status="$(git status --porcelain --untracked-files=all --ignored=matching)"
+          test -z "$clean_status"
+          source_phase=sealed-source-hashes
+          sha256sum --strict -c <<'HASHES'
+          40cd9ac7478b1028647c9ae2f1fc9eded9551a98debf7b28406bdcb1aea78380  benchmarks/default-h1-research/strict_build_inputs.py
+          e360dc34b1c7e6325d984ff74d6d525136718ee53accc8431d54d792c00d7576  benchmarks/default-h1-research/strict_graph.py
+          c4c52aacd7b5de15c43cd274b242c0c0173710f626fda92b96f7df5ed397e020  benchmarks/default-h1-research/strict_logic_inventory.json
+          c4632846c0e06f72d7d3c1ebc2ce1b6bd14860d79d64e663d9deeb9485e3e167  benchmarks/default-h1-research/test_strict_build_inputs.py
+          590caa43e8e76b049637c1b973f4a88adeeb9cfbebedd1392520ca55546fff77  benchmarks/default-h1-research/research.py
+          2f87d5c9db3813ff8783d55cae4ebaaf09e9d4527c55800fa686833e647e59ef  benchmarks/default-h1-research/observe.py
+          2869f59add7100913caa77909b8eae5d0e77b91c62260616b54fd13581e56242  benchmarks/default-h1-research/test_research.py
+          0ae5351acadf74f26cb815d7732c5ca3aa182f7ab8ba717202725bbe196171fa  benchmarks/default-h1-research/README.md
+          af44f09ffce49a7abf891fd73f2897261f23d238c4667e18ef617135be1567bb  benchmarks/controlled.py
+          ab8165835d0fb6728afcf841d7543f06950cfadf6416186467cfdf8ec6ee09a9  benchmarks/run.py
+          c9b34617feb8f416fbfed987595b88cfc85864250fb003a9602f8f80485236f9  benchmarks/client/main.go
+          8cc42e37dcaec8cf041d6feae6ee230d337e19adbda07ccc86942e84a7623f5d  benchmarks/client/main_test.go
+          3e873982d4e351bf164cd2fd8ddab4753b85dc47c0724921356e2a1fd3350c69  benchmarks/gin/go.mod
+          b3a96773dd0af065751a2273eab461f79e4142a00e54fef1b13c2da11fc12d57  benchmarks/fang_server.rt
+          c67559edb7d2032e842901574bec7a0df140e776003685865baa8b0562c640b6  benchmarks/BUILD.bazel
+          f6b2f2d50f3923a95adde32ac73b51c59d40c6bfaeedd44d07a5a3f5eef13f75  benchmarks/MODULE.bazel
+          ea5c03ac72d50565d704d4bb619237f8cdbd0f1f72f91c49762e66521e9a6126  benchmarks/.bazelversion
+          fa9f2aca2d6b6821479682d097143bcc50112123b43b13855649db3afd49dab3  benchmarks/test_controlled.py
+          d8730ec4700041f5b6f02db33bd5529b478e5ecde58903b553886498cb57214c  benchmarks/test_run.py
+          2cc7fd427e19d8d47947d3312bb85d6372522ab50ee88818026a006f63d1b554  scripts/test-rss-diagnostic.sh
+          ea5c03ac72d50565d704d4bb619237f8cdbd0f1f72f91c49762e66521e9a6126  .bazelversion
+          816c10431e184f826e9df4d922aa4a100eabf24a6228e6bb177869799989bdc3  BUILD.bazel
+          0ffdd46d59e0bfbeb82b38eb0b0ec1059897947fb73e4dfb86d3fca2e46b73c2  MODULE.bazel
+          0eaf624f1c938bf39fa77820c570a7d813234f7df83e1177c90bb75dfafd17a4  tests/BUILD.bazel
+          88dd00e0466af7c54b2b274b3edb3ecad1edbf916a31b5c0e30a3746f75f69e7  tests/readiness_identity/check_proofs.py
+          544ff9fc14688556e6a8294ccb196f1d5e5944bfae96199100d7da667c1a66a5  tests/readiness_identity/shard_gate.py
+          HASHES
+          source_phase=exact-research-prepare
+          python3 -I -B benchmarks/default-h1-research/research.py prepare \
+            --root "$GITHUB_WORKSPACE" --temp "$RUNNER_TEMP/562" --factor "$FACTOR"
+          source_phase=hosted-finite-source-controls
+          python3 -I -B -m unittest discover -s benchmarks/default-h1-research -p 'test_*.py'
+          python3 -I -B -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
           bash scripts/test-rss-diagnostic.sh
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+          clean_status="$(git status --porcelain --untracked-files=all --ignored=matching)"
+          test -z "$clean_status"
+          source_phase=source-admission-complete
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
-      - name: Restore the standard library proofs checked on master
-        if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore only the pinned trusted standard proof cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Let Bazel reuse the restored proofs
-        if: github.event_name == 'pull_request'
-        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - name: Strict candidate proof, fresh exact native roster and actual exchange gate
+        run: |
+          set -euo pipefail
+          temp="$RUNNER_TEMP/562"
+          output="$temp/output"
+          root="$temp/native"
+          verify="$GITHUB_WORKSPACE/benchmarks/default-h1-research/research.py"
+          phase=toolchain
+          finish() {
+            local status=$?
+            trap - EXIT
+            if ((status == 0)); then
+              [[ "$phase" == native-complete ]] || exit 1
+            fi
+            printf '{"schema":1,"factor":"%s","head":"%s","base":"%s","phase":"%s","exit_code":%d}\n' \
+              "$FACTOR" "$CANDIDATE" "$BASE" "$phase" "$status" > "$output/native-phase.json" || exit 1
+            exit "$status"
+          }
+          trap finish EXIT
+          clean_status="$(git -C "$GITHUB_WORKSPACE" status --porcelain --untracked-files=all --ignored=matching)"
+          test -z "$clean_status"
+          cd "$root"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          test "$(git -C "$RATTLE_WORKSPACE/.." rev-parse HEAD)" = "$RATTLE_COMMIT"
+          test "$(sha256sum "$RATTLE_WORKSPACE/build/rattle" | cut -d' ' -f1)" = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
+          export FANG_PROOF_HEAD="$CANDIDATE" FANG_PROOF_BASE="$BASE"
+          phase=finite-proof-graph
+          python3 -I -B tests/readiness_identity/check_proofs.py --graph-fixtures
+          options=(--override_module="rattle=$RATTLE_WORKSPACE"
+            --sandbox_default_allow_network=false --color=no --curses=no
+            --disk_cache="$HOME/.cache/rattle-proofs")
+          download='--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness([.]verdict)?|fang[.]tests[.]test-list|tests/exchange_loopback([.]verdict)?|external/rattle[^/]*/rattle)$'
+          phase=proof-build
+          bazel build "${options[@]}" "$download" //:fang //:protocol_test_harness \
+            2>&1 | tee "$output/candidate-build.log"
+          phase=native-test
+          bazel test "${options[@]}" "$download" --nocache_test_results --test_output=all //:protocol_test \
+            2>&1 | tee "$output/candidate-native.log"
+          python3 -I -B tests/readiness_identity/check_proofs.py --native-log "$output/candidate-native.log"
+          phase=native-proof-graph
+          bazel aquery "${options[@]}" --output=jsonproto --include_commandline=true \
+            --include_artifacts=true --include_param_files=true 'deps(//:fang + //:protocol_test_harness)' \
+            > "$temp/raw/candidate-graph.json"
+          python3 -I -B tests/readiness_identity/check_proofs.py --proof-graph "$temp/raw/candidate-graph.json" \
+            --proof-report "$output/candidate-graph.json"
+          rm -- "$temp/raw/candidate-graph.json"
+          phase=exchange-test
+          bazel test "${options[@]}" "$download" --nocache_test_results --test_output=all //tests:exchange_loopback_test \
+            2>&1 | tee "$output/candidate-exchange.log"
+          phase=exchange-proof-graph
+          bazel aquery "${options[@]}" --output=jsonproto --include_commandline=true \
+            --include_artifacts=true --include_param_files=true 'deps(//tests:exchange_loopback_test)' \
+            > "$temp/raw/exchange-graph.json"
+          exec_root="$(bazel info "${options[@]}" execution_root)"
+          python3 -I -B "$verify" exchange-graph --root "$root" --exec-root "$exec_root" \
+            --graph "$temp/raw/exchange-graph.json" --output "$output"
+          rm -- "$temp/raw/exchange-graph.json"
+          phase=focused-proof-receipt
+          python3 -I -B "$verify" native --root "$root" --output "$output" --factor "$FACTOR"
+          clean_status="$(git status --porcelain --untracked-files=all --ignored=matching)"
+          test -z "$clean_status"
+          phase=shutdown
+          bazel shutdown
+          clean_status="$(git status --porcelain --untracked-files=all --ignored=matching)"
+          test -z "$clean_status"
+          phase=native-complete
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
         with:
           go-version-file: benchmarks/gin/go.mod
           cache: false
-      - name: Test and build the Go request generator
+      - name: Test and build exact original Go generator
         run: |
-          log="$RUNNER_TEMP/controlled-output/go-build.log"
-          # A failure exits inside the redirected block, so print the log to the step's own output.
-          exec 3>&1
-          trap 'cat "$log" >&3' EXIT
+          set -euo pipefail
+          temp="$RUNNER_TEMP/562"
+          test -s "$temp/output/focused-proof-receipt.json"
           {
             go version
             test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
+            test "$(go env GOVERSION)" = go1.26.12
             go test benchmarks/client/main.go benchmarks/client/main_test.go
-            go build -trimpath -o "$RUNNER_TEMP/controlled-bin/client" benchmarks/client/main.go
-          } > "$log" 2>&1
-      - name: Build the proof-enabled O3 server of both commits
+            go build -trimpath -o "$temp/bin/client" benchmarks/client/main.go
+          } 2>&1 | tee "$temp/output/go-build.log"
+      - name: Build and verify both exact ordinary proof-strict O3 images and actual ELF layout
         run: |
-          log="$RUNNER_TEMP/controlled-output/fang-build.log"
-          exec 3>&1
-          trap 'cat "$log" >&3' EXIT
-          {
-            tree="$RUNNER_TEMP/revision"
-            git worktree add --detach "$tree" HEAD
-            for revision in "$BASE" "$CANDIDATE"; do
-              git fetch --no-tags --depth=1 origin "$revision"
-              git -C "$tree" checkout --detach "$revision"
-              test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
-              (
-                cd "$tree/benchmarks"
-                test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
-                test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-                bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-                  --sandbox_default_allow_network=false //:fang_server
-                install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/controlled-bin/$revision"
-              )
+          set -euo pipefail
+          temp="$RUNNER_TEMP/562"
+          harness="$GITHUB_WORKSPACE/benchmarks/default-h1-research"
+          output="$temp/output"
+          test -s "$output/focused-proof-receipt.json"
+          mkdir "$output/strict"
+          for label in base head; do
+            if [[ "$label" = base ]]; then revision="$BASE"; tree_hash="$BASE_TREE"
+            else revision="$CANDIDATE"; tree_hash="$CANDIDATE_TREE"; fi
+            arm="$temp/strict-$label"
+            tree="$arm/revision"
+            scratch="$arm/strict-benchmarks"
+            target="$output/strict/$label"
+            mkdir "$arm" "$target"
+            git worktree add --detach "$tree" "$revision"
+            test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
+            test "$(git -C "$tree" rev-parse HEAD^{tree})" = "$tree_hash"
+            python3 -I -B "$harness/strict_build_inputs.py" prepare --repo "$tree" --scratch "$scratch" \
+              --rattle "$RATTLE_WORKSPACE" --revision "$revision" --tree "$tree_hash" \
+              --evidence "$target/source.json"
+            for name in BUILD.bazel MODULE.bazel fang_server.rt .bazelversion; do
+              cp "$scratch/$name" "$target/overlay.$name"
             done
-            sha256sum "$RUNNER_TEMP/controlled-bin/"*
-          } > "$log" 2>&1
-      - name: Run the balanced samples in an isolated loopback namespace
+            (
+              cd "$scratch"
+              test "$(cat .bazelversion)" = 9.3.1
+              startup=(--batch "--output_base=$arm/bazel-output")
+              flags=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false
+                --color=no --curses=no)
+              download='--remote_download_regex=^bazel-out/[^/]+/bin/(fang_server([.]verdict)?|external/rattle[^/]*/rattle)$'
+              bazel "${startup[@]}" build "${flags[@]}" --disk_cache="$HOME/.cache/rattle-proofs" \
+                "$download" //:fang_server
+              bazel "${startup[@]}" cquery "${flags[@]}" --output=files //:fang_server > "$target/cquery.txt"
+              raw="$temp/raw/$label-graph.json"
+              bazel "${startup[@]}" aquery "${flags[@]}" --output=jsonproto --include_commandline=true \
+                --include_artifacts=true --include_param_files=true 'deps(//:fang_server)' > "$raw"
+              python3 -I -B "$harness/strict_graph.py" --graph "$raw" --source "$target/source.json" \
+                --report "$target/graph.json" --projection "$target/projection.json"
+              exec_root="$(bazel "${startup[@]}" info "${flags[@]}" execution_root)"
+              python3 -I -B "$harness/strict_build_inputs.py" bind-images --manifest "$target/source.json" \
+                --repo "$tree" --scratch "$scratch" --rattle "$RATTLE_WORKSPACE" --exec-root "$exec_root" \
+                --graph-report "$target/graph.json" --bin-dir "$temp/bin" --evidence "$target/image.json"
+              rm -- "$raw"
+            ) 2>&1 | tee "$target/build.log"
+            python3 -I -B "$harness/research.py" strict-arm --directory "$target" --binary "$temp/bin/$revision" \
+              --revision "$revision" --tree "$tree_hash" --output "$target/arm.json"
+            python3 -I -B "$harness/research.py" layout --output "$target" --binary "$temp/bin/$revision" \
+              --revision "$revision"
+            test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
+            test -z "$(git -C "$tree" status --porcelain --untracked-files=all)"
+          done
+          sha256sum "$temp/bin/$BASE" "$temp/bin/$CANDIDATE" "$temp/bin/client" | tee "$output/binaries.sha256"
+      - name: Run entire unchanged matched keep-alive A/A and A/B schedule on this runner
         run: |
-          set -o pipefail
-          sudo ip netns add controlled
-          sudo ip -n controlled link set lo up
-          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
-            nsenter --net=/run/netns/controlled --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/controlled.py measure \
-              --base "$BASE" --head "$CANDIDATE" \
-              --bin-dir "$RUNNER_TEMP/controlled-bin" --output "$RUNNER_TEMP/controlled-output" \
-              2>&1 | tee "$RUNNER_TEMP/controlled-output/harness.log"
-      - name: Publish the step summary
+          set -euo pipefail
+          temp="$RUNNER_TEMP/562"
+          output="$temp/output"
+          test -s "$output/focused-proof-receipt.json"
+          test -s "$output/strict/base/arm.json"
+          test -s "$output/strict/head/arm.json"
+          init_ns="$(sudo readlink /proc/1/ns/cgroup)"
+          [[ "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]
+          sudo ip netns add fang-562-controlled
+          cleanup() {
+            local status=$?
+            trap - EXIT
+            if ! sudo ip netns del fang-562-controlled; then exit 1; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          sudo ip -n fang-562-controlled link set lo up
+          run_ns() {
+            sudo -n bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+              /usr/bin/nsenter --net=/run/netns/fang-562-controlled --setuid "$(id -u)" --setgid "$(id -g)" \
+              /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "LANG=${LANG:-C.UTF-8}" \
+              "GOTOOLCHAIN=$GOTOOLCHAIN" "GOOS=$GOOS" "GOARCH=$GOARCH" "GOAMD64=$GOAMD64" "CGO_ENABLED=$CGO_ENABLED" \
+              "RATTLE_COMMIT=$RATTLE_COMMIT" "RATTLE_WORKSPACE=$RATTLE_WORKSPACE" \
+              "GITHUB_SHA=$GITHUB_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+              "ImageVersion=${ImageVersion:-}" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" "$@"
+          }
+          run_ns python3 -I -B benchmarks/default-h1-research/observe.py host --output "$output/host-before.json"
+          run_ns python3 -I -B benchmarks/controlled.py measure --base "$BASE" --head "$CANDIDATE" \
+            --bin-dir "$temp/bin" --output "$output" 2>&1 | tee "$output/harness.log"
+          run_ns python3 -I -B benchmarks/default-h1-research/observe.py host --output "$output/host-after.json"
+      - name: Replay all raw arrays, exact proof/image association and matched statistics
+        run: |
+          set -euo pipefail
+          temp="$RUNNER_TEMP/562"
+          python3 -I -B benchmarks/default-h1-research/observe.py replay --root "$GITHUB_WORKSPACE" \
+            --output "$temp/output" --bin-dir "$temp/bin" --factor "$FACTOR"
+          clean_status="$(git status --porcelain --untracked-files=all --ignored=matching)"
+          test -z "$clean_status"
+      - name: Report only scoped observations (no automatic acceptance)
         if: ${{ always() }}
         run: |
-          if [[ -f "$RUNNER_TEMP/controlled-output/summary.md" ]]; then
-            cat "$RUNNER_TEMP/controlled-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          output="$RUNNER_TEMP/562/output"
+          if [[ -f "$output/summary.md" ]]; then
+            cat "$output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            echo '' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Research only: independent raw/proof review and final current-master gate remain required.' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo 'No samples were collected. See the failed step and any build logs.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'No complete measured comparison. See exact failed gate and retained evidence.' >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Retain structured results and raw logs
+      - name: Retain strict proof images, layout and unfiltered raw measurements or failure evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-controlled-comparison-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/controlled-output/
+          name: fang-562-wave2-${{ matrix.factor }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/562/output/
           retention-days: 30
-          if-no-files-found: ignore
+          if-no-files-found: warn
