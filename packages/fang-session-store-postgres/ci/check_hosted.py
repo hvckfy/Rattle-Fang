@@ -323,7 +323,11 @@ ANALYSIS_ERROR_PHRASES={
     "package-boundary":("crosses boundary of subpackage","is a subpackage","not in the package"),
 }
 ANALYSIS_FRAME=re.compile(r'^\s*File "([^"\r\n]{1,2048})", line ([1-9][0-9]{0,5})(?:, column ([1-9][0-9]{0,5}))?(?:, in ([A-Za-z0-9_.<>]{1,100}))?\s*$')
-ANALYSIS_RULE=re.compile(r'^ERROR: ([^:\r\n]{1,2048}):([1-9][0-9]{0,5}):([1-9][0-9]{0,5}): in ([A-Za-z0-9_]{1,100}) rule ([^ :\r\n]{1,250}):')
+# A Bazel label has its OWN colon between package and target. The
+# rule diagnostic has a separate terminal colon. Require the complete
+# bounded label and delimiter, never accept a partial label such as "//:".
+ANALYSIS_RULE=re.compile(r'^ERROR: ([^:\r\n]{1,2048}):([1-9][0-9]{0,5}):([1-9][0-9]{0,5}): in ([A-Za-z0-9_]{1,100}) rule '
+    r'((?:@@?[A-Za-z0-9_.+~-]{1,200})?//[A-Za-z0-9_.+/~-]{0,200}:[A-Za-z0-9_.+~-]{1,150}):(?: |$)')
 
 def analysis_source(path):
     roles=[name for name,suffixes in ANALYSIS_FILES.items() if any(path.endswith(suffix) for suffix in suffixes)]
@@ -394,6 +398,15 @@ def analysis_reporter_controls():
         "rule_headers":[{"source":"a1-build","line":20,"column":14,"rule":"_conditional_binary","target_role":"consumer"}],
         "counts":{"traceback":1,"frames":2,"other_frames":0,"rule_headers":1,"error_in":1},"truncated":False}
     require(graph_analysis_details(example)==expected and token not in json.dumps(expected),"wrong actual source-frame diagnostic shape")
+    # Exact actual V6 failure anchor above: the root label's internal
+    # colon must not be interpreted as the message delimiter. Separately
+    # exercise a generated crate label and reject three incomplete forms.
+    crate=example.replace("//:session_authority_fixture:","//:session_authority_fixture.crate:",1)
+    require(graph_analysis_details(crate)==expected,"wrong complete generated crate label")
+    for fragment in ("//session_authority_fixture:","//:session_authority_fixture ","//:session_authority_fixture::"):
+        malformed_label=example.replace("//:session_authority_fixture:",fragment,1)
+        require(malformed_label!=example and graph_analysis_details(malformed_label)["rule_headers"]==[],
+                "partial or malformed Bazel rule label accepted")
     unknown=('\tFile "/tmp/'+token+'", line 99, column 1, in '+token+'\n'
         'ERROR: /tmp/'+token+':20:14: in '+token+' rule //:'+token+': '+token+'\n'
         '\tFile "/tmp/'+token+'/external/rattle+/bazel/proofs.bzl", line 230, in '+token+'\n')
@@ -416,7 +429,7 @@ def analysis_reporter_controls():
     benign='INFO: '+token+'\n'
     require(graph_analysis_details(benign)["frames"]==[] and graph_analysis_details(benign)["known_failure_families"]==[],
             "benign diagnostic classified as analysis failure")
-    return 6
+    return 10
 
 def graph_stdio_shape(run,logs):
     # This record is computed from the actual original bytes before any
