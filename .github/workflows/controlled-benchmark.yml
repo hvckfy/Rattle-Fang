@@ -1,26 +1,33 @@
-# RESEARCH BRANCH ONLY. Replaces one registered workflow on an exact owner push.
-# Not a merge candidate; no benchmark server execution.
-name: Fang exclusive last-owner strict native and static research
+# RESEARCH BRANCH ONLY: one exact owner push, #553 exclusive last-owner Phase A delayed4k.
+# Neither this workflow nor the research driver is a merge candidate.
+name: 'Fang #553 exclusive last-owner delayed4k Phase A (research only)'
 on:
   push:
     branches:
-      - bench/553-exclusive-last-owner-drop-v1.2
+      - bench/553-exclusive-last-owner-mixed-4k-v1
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: fang-553-exclusive-last-owner-drop-v1.2
+  group: fang-553-drop-mixed4k-v1
   cancel-in-progress: false
 env:
+  GOTOOLCHAIN: local
+  GOOS: linux
+  GOARCH: amd64
+  GOAMD64: v1
+  CGO_ENABLED: '0'
   BASE: a0f1d3e39a83a2166fac3fb3bda1da8a60331d96
   BASE_TREE: f816f5654525a1aa260813c51e697e481501ec19
   CANDIDATE: e35a74b0440085a6a91240d91de2cca16e7fef2e
   CANDIDATE_TREE: c619c000deb131456a6e876e5e34b7937667107e
+  PRIOR_RESEARCH: 9647c068c8e49f7dc4bca321b38e032cf7f0b1cc
 defaults:
   run:
     shell: bash
 jobs:
-  positive:
-    name: Strict initial ${{ matrix.image }} proof and actual native
+  sample:
+    name: Strict same-owned original/candidate delayed4k Phase A
     if: >-
       github.repository == 'hvckfy/Rattle-Fang' &&
       github.repository_id == '1503609059' &&
@@ -33,9 +40,9 @@ jobs:
       github.event.repository.owner.id == 174900658 &&
       github.event.repository.private == false &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/553-exclusive-last-owner-drop-v1.2' &&
+      github.ref == 'refs/heads/bench/553-exclusive-last-owner-mixed-4k-v1' &&
       github.event.ref == github.ref &&
-      github.event.before == 'e35a74b0440085a6a91240d91de2cca16e7fef2e' &&
+      github.event.before == '9647c068c8e49f7dc4bca321b38e032cf7f0b1cc' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
@@ -43,13 +50,6 @@ jobs:
       github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        image: [original, canonical]
-    env:
-      IMAGE_KIND: ${{ matrix.image }}
     steps:
       - name: Require exact trusted owner event before checkout
         run: |
@@ -59,13 +59,15 @@ jobs:
           test "$GITHUB_ACTOR" = hvckfy
           test "$GITHUB_ACTOR_ID" = 174900658
           test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/553-exclusive-last-owner-drop-v1.2
+          test "$GITHUB_REF" = refs/heads/bench/553-exclusive-last-owner-mixed-4k-v1
           test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$RUNNER_OS" = Linux
           test "$RUNNER_ARCH" = X64
           grep -qx 'VERSION_ID="24.04"' /etc/os-release
+          # Actual early same-host monotonic start for the full-job budget.
+          printf 'FANG_RESEARCH_JOB_START_NS=%s\n' "$(python3 -I -B -c 'import time; print(time.monotonic_ns())')" >> "$GITHUB_ENV"
           python3 -I -B - <<'PY'
           import json, os, re
           def require(ok):
@@ -87,7 +89,7 @@ jobs:
                   and type(event["sender"]["id"]) is int and event["sender"]["id"]==174900658
                   and event["sender"]["login"]=="hvckfy")
           require(re.fullmatch(r"[a-f0-9]{40}",os.environ["GITHUB_SHA"]) is not None
-                  and event["ref"]==os.environ["GITHUB_REF"] and event["before"]==os.environ["CANDIDATE"]
+                  and event["ref"]==os.environ["GITHUB_REF"] and event["before"]==os.environ["PRIOR_RESEARCH"]
                   and event["after"]==os.environ["GITHUB_SHA"]
                   and event["created"] is False and event["deleted"] is False and event["forced"] is False)
           PY
@@ -100,334 +102,28 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --strict -c <<'HASH'
-          558138b75a53ba6a97173110f2a38f62333d5df5c07efb3a3d468a20253c06c8  benchmarks/completion-active-research/verify_owner.py
+          77e83e40db0d646a5204359caffbfcfab2e1450ece763202b8f914bed4a3935b  benchmarks/completion-active-research/verify_phase_a.py
           HASH
-          python3 -I -B benchmarks/completion-active-research/verify_owner.py
-      - name: Finite source, causal receipt and graph controls (not actual proof)
-        run: python3 -I -B -m unittest discover -s benchmarks/completion-active-research -p 'test_*.py'
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      - name: Restore exact trusted standard library proofs (never save from research)
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/rattle-proofs
-          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Actual strict native proof and exact selected behavioral gate
-        run: python3 -I -B benchmarks/completion-active-research/gate.py gate --kind "$IMAGE_KIND"
-      - name: Retain original distinct actual native gate artifact
-        if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: fang-553-drop-gate-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.IMAGE_KIND }}
-          path: ${{ runner.temp }}/drop-gate-output/
-          retention-days: 30
-          if-no-files-found: warn
-  controls:
-    name: Strict independent ${{ matrix.image }} behavioral control
-    needs: [positive]
-    if: >-
-      github.repository == 'hvckfy/Rattle-Fang' &&
-      github.repository_id == '1503609059' &&
-      github.repository_owner_id == '174900658' &&
-      github.actor == 'hvckfy' &&
-      github.actor_id == '174900658' &&
-      github.triggering_actor == 'hvckfy' &&
-      github.event.sender.id == 174900658 &&
-      github.event.repository.id == 1503609059 &&
-      github.event.repository.owner.id == 174900658 &&
-      github.event.repository.private == false &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/553-exclusive-last-owner-drop-v1.2' &&
-      github.event.ref == github.ref &&
-      github.event.before == 'e35a74b0440085a6a91240d91de2cca16e7fef2e' &&
-      github.event.after == github.sha &&
-      github.event.created == false &&
-      github.event.deleted == false &&
-      github.event.forced == false &&
-      github.run_attempt == 1
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        image: [equivalent, order, refusal]
-    env:
-      IMAGE_KIND: ${{ matrix.image }}
-    steps:
-      - name: Require exact trusted owner event before checkout
+          python3 -I -B benchmarks/completion-active-research/verify_phase_a.py
+      - name: Create isolated evidence roots and finite source/design controls
         run: |
           set -euo pipefail
-          test "$GITHUB_REPOSITORY" = hvckfy/Rattle-Fang
-          test "$GITHUB_REPOSITORY_ID" = 1503609059
-          test "$GITHUB_ACTOR" = hvckfy
-          test "$GITHUB_ACTOR_ID" = 174900658
-          test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/553-exclusive-last-owner-drop-v1.2
-          test "$GITHUB_EVENT_NAME" = push
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$RUNNER_OS" = Linux
-          test "$RUNNER_ARCH" = X64
-          grep -qx 'VERSION_ID="24.04"' /etc/os-release
-          python3 -I -B - <<'PY'
-          import json, os, re
-          def require(ok):
-              if not ok:
-                  raise SystemExit("research owner/event provenance refused")
-          def unique_object(pairs):
-              result={}
-              for key,value in pairs:
-                  require(key not in result)
-                  result[key]=value
-              return result
-          with open(os.environ["GITHUB_EVENT_PATH"],encoding="utf-8") as file:
-              event=json.load(file,object_pairs_hook=unique_object)
-          repo=event["repository"]
-          require(type(repo["id"]) is int and repo["id"]==1503609059
-                  and repo["full_name"]=="hvckfy/Rattle-Fang"
-                  and type(repo["owner"]["id"]) is int and repo["owner"]["id"]==174900658
-                  and repo["private"] is False
-                  and type(event["sender"]["id"]) is int and event["sender"]["id"]==174900658
-                  and event["sender"]["login"]=="hvckfy")
-          require(re.fullmatch(r"[a-f0-9]{40}",os.environ["GITHUB_SHA"]) is not None
-                  and event["ref"]==os.environ["GITHUB_REF"] and event["before"]==os.environ["CANDIDATE"]
-                  and event["after"]==os.environ["GITHUB_SHA"]
-                  and event["created"] is False and event["deleted"] is False and event["forced"] is False)
-          PY
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Verify the exact candidate and research source seals
-        run: |
-          set -euo pipefail
-          sha256sum --strict -c <<'HASH'
-          558138b75a53ba6a97173110f2a38f62333d5df5c07efb3a3d468a20253c06c8  benchmarks/completion-active-research/verify_owner.py
-          HASH
-          python3 -I -B benchmarks/completion-active-research/verify_owner.py
-      - name: Finite source, causal receipt and graph controls (not actual proof)
-        run: python3 -I -B -m unittest discover -s benchmarks/completion-active-research -p 'test_*.py'
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      - name: Restore exact trusted standard library proofs (never save from research)
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/rattle-proofs
-          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Actual strict native proof and exact selected behavioral gate
-        run: python3 -I -B benchmarks/completion-active-research/gate.py gate --kind "$IMAGE_KIND"
-      - name: Retain original distinct actual native gate artifact
-        if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: fang-553-drop-gate-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.IMAGE_KIND }}
-          path: ${{ runner.temp }}/drop-gate-output/
-          retention-days: 30
-          if-no-files-found: warn
-  restored:
-    name: Fresh exact restored candidate after all controls
-    needs: [positive, controls]
-    if: >-
-      github.repository == 'hvckfy/Rattle-Fang' &&
-      github.repository_id == '1503609059' &&
-      github.repository_owner_id == '174900658' &&
-      github.actor == 'hvckfy' &&
-      github.actor_id == '174900658' &&
-      github.triggering_actor == 'hvckfy' &&
-      github.event.sender.id == 174900658 &&
-      github.event.repository.id == 1503609059 &&
-      github.event.repository.owner.id == 174900658 &&
-      github.event.repository.private == false &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/553-exclusive-last-owner-drop-v1.2' &&
-      github.event.ref == github.ref &&
-      github.event.before == 'e35a74b0440085a6a91240d91de2cca16e7fef2e' &&
-      github.event.after == github.sha &&
-      github.event.created == false &&
-      github.event.deleted == false &&
-      github.event.forced == false &&
-      github.run_attempt == 1
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      IMAGE_KIND: restored
-    steps:
-      - name: Require exact trusted owner event before checkout
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REPOSITORY" = hvckfy/Rattle-Fang
-          test "$GITHUB_REPOSITORY_ID" = 1503609059
-          test "$GITHUB_ACTOR" = hvckfy
-          test "$GITHUB_ACTOR_ID" = 174900658
-          test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/553-exclusive-last-owner-drop-v1.2
-          test "$GITHUB_EVENT_NAME" = push
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$RUNNER_OS" = Linux
-          test "$RUNNER_ARCH" = X64
-          grep -qx 'VERSION_ID="24.04"' /etc/os-release
-          python3 -I -B - <<'PY'
-          import json, os, re
-          def require(ok):
-              if not ok:
-                  raise SystemExit("research owner/event provenance refused")
-          def unique_object(pairs):
-              result={}
-              for key,value in pairs:
-                  require(key not in result)
-                  result[key]=value
-              return result
-          with open(os.environ["GITHUB_EVENT_PATH"],encoding="utf-8") as file:
-              event=json.load(file,object_pairs_hook=unique_object)
-          repo=event["repository"]
-          require(type(repo["id"]) is int and repo["id"]==1503609059
-                  and repo["full_name"]=="hvckfy/Rattle-Fang"
-                  and type(repo["owner"]["id"]) is int and repo["owner"]["id"]==174900658
-                  and repo["private"] is False
-                  and type(event["sender"]["id"]) is int and event["sender"]["id"]==174900658
-                  and event["sender"]["login"]=="hvckfy")
-          require(re.fullmatch(r"[a-f0-9]{40}",os.environ["GITHUB_SHA"]) is not None
-                  and event["ref"]==os.environ["GITHUB_REF"] and event["before"]==os.environ["CANDIDATE"]
-                  and event["after"]==os.environ["GITHUB_SHA"]
-                  and event["created"] is False and event["deleted"] is False and event["forced"] is False)
-          PY
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Verify the exact candidate and research source seals
-        run: |
-          set -euo pipefail
-          sha256sum --strict -c <<'HASH'
-          558138b75a53ba6a97173110f2a38f62333d5df5c07efb3a3d468a20253c06c8  benchmarks/completion-active-research/verify_owner.py
-          HASH
-          python3 -I -B benchmarks/completion-active-research/verify_owner.py
-      - name: Finite source, causal receipt and graph controls (not actual proof)
-        run: python3 -I -B -m unittest discover -s benchmarks/completion-active-research -p 'test_*.py'
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      - name: Restore exact trusted standard library proofs (never save from research)
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/rattle-proofs
-          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Actual strict native proof and exact selected behavioral gate
-        run: python3 -I -B benchmarks/completion-active-research/gate.py gate --kind "$IMAGE_KIND"
-      - name: Retain original distinct actual native gate artifact
-        if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: fang-553-drop-gate-${{ github.run_id }}-${{ github.run_attempt }}-${{ env.IMAGE_KIND }}
-          path: ${{ runner.temp }}/drop-gate-output/
-          retention-days: 30
-          if-no-files-found: warn
-  static:
-    name: Replay all six native artifacts and inspect strict same-owned O3 ELFs
-    needs: [positive, controls, restored]
-    if: >-
-      github.repository == 'hvckfy/Rattle-Fang' &&
-      github.repository_id == '1503609059' &&
-      github.repository_owner_id == '174900658' &&
-      github.actor == 'hvckfy' &&
-      github.actor_id == '174900658' &&
-      github.triggering_actor == 'hvckfy' &&
-      github.event.sender.id == 174900658 &&
-      github.event.repository.id == 1503609059 &&
-      github.event.repository.owner.id == 174900658 &&
-      github.event.repository.private == false &&
-      github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/553-exclusive-last-owner-drop-v1.2' &&
-      github.event.ref == github.ref &&
-      github.event.before == 'e35a74b0440085a6a91240d91de2cca16e7fef2e' &&
-      github.event.after == github.sha &&
-      github.event.created == false &&
-      github.event.deleted == false &&
-      github.event.forced == false &&
-      github.run_attempt == 1
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - name: Require exact trusted owner event before checkout
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REPOSITORY" = hvckfy/Rattle-Fang
-          test "$GITHUB_REPOSITORY_ID" = 1503609059
-          test "$GITHUB_ACTOR" = hvckfy
-          test "$GITHUB_ACTOR_ID" = 174900658
-          test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/553-exclusive-last-owner-drop-v1.2
-          test "$GITHUB_EVENT_NAME" = push
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$RUNNER_ENVIRONMENT" = github-hosted
-          test "$RUNNER_OS" = Linux
-          test "$RUNNER_ARCH" = X64
-          grep -qx 'VERSION_ID="24.04"' /etc/os-release
-          python3 -I -B - <<'PY'
-          import json, os, re
-          def require(ok):
-              if not ok:
-                  raise SystemExit("research owner/event provenance refused")
-          def unique_object(pairs):
-              result={}
-              for key,value in pairs:
-                  require(key not in result)
-                  result[key]=value
-              return result
-          with open(os.environ["GITHUB_EVENT_PATH"],encoding="utf-8") as file:
-              event=json.load(file,object_pairs_hook=unique_object)
-          repo=event["repository"]
-          require(type(repo["id"]) is int and repo["id"]==1503609059
-                  and repo["full_name"]=="hvckfy/Rattle-Fang"
-                  and type(repo["owner"]["id"]) is int and repo["owner"]["id"]==174900658
-                  and repo["private"] is False
-                  and type(event["sender"]["id"]) is int and event["sender"]["id"]==174900658
-                  and event["sender"]["login"]=="hvckfy")
-          require(re.fullmatch(r"[a-f0-9]{40}",os.environ["GITHUB_SHA"]) is not None
-                  and event["ref"]==os.environ["GITHUB_REF"] and event["before"]==os.environ["CANDIDATE"]
-                  and event["after"]==os.environ["GITHUB_SHA"]
-                  and event["created"] is False and event["deleted"] is False and event["forced"] is False)
-          PY
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Verify the exact candidate and research source seals
-        run: |
-          set -euo pipefail
-          sha256sum --strict -c <<'HASH'
-          558138b75a53ba6a97173110f2a38f62333d5df5c07efb3a3d468a20253c06c8  benchmarks/completion-active-research/verify_owner.py
-          HASH
-          python3 -I -B benchmarks/completion-active-research/verify_owner.py
-      - name: Finite source, causal receipt and graph controls (not actual proof)
-        run: python3 -I -B -m unittest discover -s benchmarks/completion-active-research -p 'test_*.py'
-      - name: Create isolated evidence roots
-        run: mkdir "$RUNNER_TEMP/active-output" "$RUNNER_TEMP/active-bin" "$RUNNER_TEMP/active-raw"
-      - name: Download original exact six same-run native artifacts
+          mkdir "$RUNNER_TEMP/active-output" "$RUNNER_TEMP/active-bin" "$RUNNER_TEMP/active-raw"
+          python3 -I -B -m unittest discover -s benchmarks/completion-active-research -p 'test_phase_a.py'
+          python3 -I -B -m unittest discover -s benchmarks/completion-active-research -p 'test_strict_build_inputs.py'
+          python3 -I -B -m unittest discover -s benchmarks/completion-active-research -p 'test_native.py'
+      - name: Fetch only the exact independently reviewed original static ZIP
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          pattern: fang-553-drop-gate-${{ github.run_id }}-${{ github.run_attempt }}-*
-          path: ${{ runner.temp }}/drop-gate-input
-          merge-multiple: false
+          artifact-ids: '17929401096'
+          path: ${{ runner.temp }}/phase-a-prior-zip
+          repository: hvckfy/Rattle-Fang
+          run-id: '51986648671'
+          github-token: ${{ github.token }}
+          skip-decompress: true
           digest-mismatch: error
-      - name: Independent full source, native, causal and exchange receipt replay
-        run: python3 -I -B benchmarks/completion-active-research/gate.py aggregate --input "$RUNNER_TEMP/drop-gate-input" --output "$RUNNER_TEMP/active-output/drop-aggregate.json"
+      - name: Reconfirm immutable original native/static ZIP bytes and selected prior receipts
+        run: python3 -I -B benchmarks/completion-active-research/phase_a_prior.py --prior-zip-dir "$RUNNER_TEMP/phase-a-prior-zip" --output "$RUNNER_TEMP/active-output"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -439,23 +135,117 @@ jobs:
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Strict original and candidate identical same-owned O3 fixture ELF construction
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: benchmarks/gin/go.mod
+          cache: false
+      - name: Build and verify the exact original shared precision mixed client
+        run: |
+          set -euo pipefail
+          test "$(go env GOVERSION)" = go1.26.12
+          unset GOFLAGS
+          python3 -I -B benchmarks/completion-active-research/precision_client.py prepare --directory "$RUNNER_TEMP/active-precision"
+          (
+            cd "$RUNNER_TEMP/active-precision"
+            go test -count=1 main.go main_test.go
+          ) 2>&1 | tee "$RUNNER_TEMP/active-output/precision-client-tests.log"
+          (
+            cd "$RUNNER_TEMP/active-precision"
+            go build -trimpath -o "$RUNNER_TEMP/active-bin/client" main.go
+          )
+          python3 -I -B benchmarks/completion-active-research/precision_client.py bind --directory "$RUNNER_TEMP/active-precision" \
+            --binary "$RUNNER_TEMP/active-bin/client" --test-log "$RUNNER_TEMP/active-output/precision-client-tests.log" \
+            --output "$RUNNER_TEMP/active-output/precision-client.json"
+      - name: Two freshly proved exact same-owned original/candidate O3 images
         run: bash benchmarks/completion-active-research/build-owned.sh
-      - name: Read-only actual static destructor comparison, no execution
-        run: python3 -I -B benchmarks/completion-active-research/layout.py --bin-dir "$RUNNER_TEMP/active-bin" --output "$RUNNER_TEMP/active-output"
-      - name: Publish scoped static summary
+      - name: One fixed delayed4k Phase A old qualification and eight matched rotations
+        run: |
+          set -euo pipefail
+          test -n "${ImageVersion:-}"
+          output="$RUNNER_TEMP/active-output"
+          init_ns="$(sudo -n readlink /proc/1/ns/cgroup)"
+          init_net="$(sudo -n readlink /proc/1/ns/net)"
+          [[ "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]
+          [[ "$init_net" =~ ^net:\[[1-9][0-9]*\]$ ]]
+          uid="$(id -u)"; gid="$(id -g)"
+          [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ ]]
+          ns=fang-553-drop-mixed4k-v1
+          nsfile="/run/netns/$ns"
+          expected_net=""
+          # Add must succeed: never enter or remove a pre-existing namespace.
+          sudo -n ip netns add "$ns"
+          cleanup() {
+            local status=$? removed=false
+            trap - EXIT
+            if sudo -n ip netns del "$ns" && [[ ! -e "$nsfile" && ! -L "$nsfile" ]]; then
+              removed=true
+            fi
+            if ! python3 -I -B - "$output" "$status" "$removed" "$expected_net" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          output,status,removed,expected=sys.argv[1:]
+          value={"schema":"fang-553-drop-phase-a-network-cleanup-v1","research_commit":os.environ["GITHUB_SHA"],
+                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                 "namespace_name":"fang-553-drop-mixed4k-v1","network_namespace":expected or None,
+                 "removed":removed=="true","measurement_step_exit":int(status)}
+          with (Path(output)/"network-cleanup.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          PY
+            then
+              exit 1
+            fi
+            if [[ "$removed" != true ]]; then exit 1; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          sudo -n ip -n "$ns" link set lo up
+          expected_net="$(sudo -n /usr/bin/nsenter --net="$nsfile" /usr/bin/readlink /proc/self/ns/net)"
+          [[ "$expected_net" =~ ^net:\[[1-9][0-9]*\]$ && "$expected_net" != "$init_net" ]]
+          python3 -I -B - "$output" "$init_ns" "$init_net" "$expected_net" "$uid" "$gid" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          output,cgroup,initial,expected,uid,gid=sys.argv[1:]
+          value={"schema":"fang-553-drop-phase-a-network-preparation-v1","research_commit":os.environ["GITHUB_SHA"],
+                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                 "namespace_name":"fang-553-drop-mixed4k-v1","init_cgroup_ns":cgroup,
+                 "init_network_namespace":initial,"network_namespace":expected,
+                 "uid":int(uid),"gid":int(gid),"prepared":True}
+          with (Path(output)/"network-preparation.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          PY
+          # Only fixed metadata and tool PATH/HOME for the supervisor.
+          # The comparison itself gives measured children an even smaller environment.
+          sudo -n bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            /usr/bin/nsenter --net="$nsfile" --setuid "$uid" --setgid "$gid" \
+            /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "RATTLE_COMMIT=$RATTLE_COMMIT" "GOTOOLCHAIN=local" \
+              "GITHUB_SHA=$GITHUB_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+              "GITHUB_REF=$GITHUB_REF" "GITHUB_ACTOR=$GITHUB_ACTOR" "GITHUB_ACTOR_ID=$GITHUB_ACTOR_ID" \
+              "GITHUB_REPOSITORY=$GITHUB_REPOSITORY" "GITHUB_REPOSITORY_ID=$GITHUB_REPOSITORY_ID" \
+              "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" "ImageVersion=$ImageVersion" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" \
+              "FANG_RESEARCH_JOB_START_NS=$FANG_RESEARCH_JOB_START_NS" \
+              "FANG_RESEARCH_INIT_NET_NS=$init_net" "FANG_RESEARCH_EXPECT_NET_NS=$expected_net" \
+              "FANG_RESEARCH_UID=$uid" "FANG_RESEARCH_GID=$gid" \
+              python3 -I -B benchmarks/completion-active-research/phase_a_measure.py \
+              --bin-dir "$RUNNER_TEMP/active-bin" --output "$RUNNER_TEMP/active-output" \
+            2>&1 | tee "$RUNNER_TEMP/active-output/harness.log"
+      - name: Verify actual isolated namespace removal against retained owner receipt
+        run: |
+          set -euo pipefail
+          python3 -I -B benchmarks/completion-active-research/phase_a_measure.py --verify-cleanup \
+            --bin-dir "$RUNNER_TEMP/active-bin" --output "$RUNNER_TEMP/active-output"
+      - name: Publish scoped summary (no automatic clearance)
         if: ${{ always() }}
         run: |
-          if [[ -f "$RUNNER_TEMP/active-output/summary.md" ]]; then
+          if [[ -f "$RUNNER_TEMP/active-output/summary.md" && -f "$RUNNER_TEMP/active-output/phase-a-cleanup-verified.json" ]]; then
             cat "$RUNNER_TEMP/active-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No complete strict native/static evidence; no benchmark server or timed sample executed." >> "$GITHUB_STEP_SUMMARY"
+            echo "No complete Phase A same-owned delayed4k study; see exact earlier gate/receipt. No capacity or merge clearance." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Retain exact static proof-bound evidence
+      - name: Retain strict same-owned proof, exact mixed raw arrays, dual CPU clocks and all Phase A receipts
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-553-drop-static-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fang-553-drop-mixed4k-v1-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/active-output/
           retention-days: 30
           if-no-files-found: warn
