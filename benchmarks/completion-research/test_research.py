@@ -84,10 +84,13 @@ class NativeControls(unittest.TestCase):
             for name in ("server.rt", "BUILD.bazel"):
                 (root / name).write_text("finite fixture")
             (root / "graph.json").write_text(json.dumps(graph))
-            return subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("check_native.py")),
-                                   "--graph", str(root / "graph.json"), "--workspace", str(root),
-                                   "--record", str(root / "receipt.json"), "--revision", measure.HEAD,
-                                   "--role", "owned"], capture_output=True, text=True, timeout=30)
+            result = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("check_native.py")),
+                                     "--graph", str(root / "graph.json"), "--workspace", str(root),
+                                     "--record", str(root / "receipt.json"), "--revision", measure.HEAD,
+                                     "--role", "owned"], capture_output=True, text=True, timeout=30)
+            flags = root / "receipt.flags.json"
+            result.flag_receipt = json.loads(flags.read_text()) if flags.exists() else None
+            return result
 
     def test_exact_native_and_refusals(self):
         good = self.graph()
@@ -147,6 +150,134 @@ class NativeControls(unittest.TestCase):
         self.assertNotEqual(changed.returncode, 0)
         self.assertIn("published executable differs from the verdict", changed.stderr)
 
+
+    def standard_graph(self):
+        graph = self.graph()
+        # Independent inventory: seven pinned production theorem/typing pairs
+        # and both unsliced test theorem roles for every standard crate.
+        modules = {
+            "core": ["any-outline-unproved", "mem-unproved", "object-unproved",
+                     "slice-disjoint-unproved"],
+            "alloc": ["alloc-unproved", "object-unproved", "vec-unproved"],
+            "std": ["error-unproved", "object-unproved", "rc-object-counts-unproved",
+                    "string-unproved", "sync-arc-object-counts-unproved"],
+            "access": [], "global": [], "heap": [], "os": [],
+        }
+        paths = {}
+        def artifact(name):
+            if name in paths:
+                return paths[name]
+            fragment = len(graph["pathFragments"]) + 20
+            graph["pathFragments"].append({"id": fragment, "label": name})
+            identifier = len(graph["artifacts"]) + 30
+            graph["artifacts"].append({"id": identifier, "pathFragmentId": fragment})
+            paths[name] = identifier
+            return identifier
+        for crate, omitted in modules.items():
+            output_prefix = f"bazel-out/k8-fastbuild/bin/external/rattle+/library/{crate}/{crate}"
+            root = f"external/rattle+/library/{crate}/src/lib.rt"
+            for tests in (False, True):
+                target = len(graph["targets"]) + 1
+                graph["targets"].append({"id": target, "label":
+                    f"@@rattle+//library/{crate}:{crate}" + (".tests" if tests else "")})
+                roles = ("tests.theorem", "tests.linked-theorem") if tests else ("theorem", "typing")
+                for role in roles:
+                    step = "typing" if role == "typing" else "theorem"
+                    output = output_prefix + "." + role
+                    words = ["bazel-out/k8-fastbuild/bin/external/rattle+/rattle", step,
+                             "--crate-name", crate, "--output", output]
+                    if tests:
+                        words.append("--tests")
+                    if step == "theorem":
+                        for name in omitted:
+                            words.extend(("--unproved-module", name))
+                        if not tests:
+                            words.append("--sliced")
+                        words.extend(("--untracked", root))
+                        source = root
+                    else:
+                        source = output_prefix + ".theorem"
+                        words.extend((source, "--sliced"))
+                    input_set = len(graph["depSetOfFiles"]) + 1
+                    graph["depSetOfFiles"].append({"id": input_set, "directArtifactIds": [artifact(source)]})
+                    graph["actions"].append({"targetId": target, "mnemonic":
+                         "RattleTheorem" if step == "theorem" else "RattleTyping",
+                         "outputIds": [artifact(output), artifact(output + ".cache")],
+                         "inputDepSetIds": [input_set], "arguments": words})
+        return graph
+
+    def test_pinned_standard_flags_are_not_application_waivers(self):
+        good = self.standard_graph()
+        accepted = self.invoke(good)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(len(accepted.flag_receipt["standard_proof_roles"]), 28)
+        self.assertEqual(accepted.flag_receipt["approved_upstream_slice_actions"], 14)
+        self.assertEqual(accepted.flag_receipt["approved_upstream_module_actions"], 9)
+        # Equivalent fully expanded versus parameter-file invocation.
+        variation = copy.deepcopy(good)
+        action = variation["actions"][4]
+        action["paramFiles"] = [{"execPath": "core.args", "arguments": action["arguments"][2:]}]
+        action["arguments"] = action["arguments"][:2] + ["@core.args"]
+        equivalent = self.invoke(variation)
+        self.assertEqual(equivalent.returncode, 0, equivalent.stderr)
+        self.assertEqual(equivalent.flag_receipt, accepted.flag_receipt)
+        def args(g, index=4):
+            return g["actions"][index]["arguments"]
+        def replace(g, old, new, index=4):
+            words = args(g, index)
+            words[words.index(old)] = new
+        def add_param(g, tokens):
+            action = g["actions"][0]
+            action["arguments"].insert(2, "@hidden.args")
+            action["paramFiles"] = [{"execPath": "hidden.args", "arguments": tokens}]
+        for label, change in (
+            ("root unproved", lambda g: args(g, 0).extend(("--unproved-module", "mem-unproved"))),
+            ("root sliced", lambda g: args(g, 0).append("--sliced")),
+            ("root fallback", lambda g: args(g, 0).append("--fallback")),
+            ("root hidden axiom", lambda g: add_param(g, ["--axiom=evil"])),
+            ("unreferenced param", lambda g: g["actions"][4].update(paramFiles=[
+                {"execPath": "unused.args", "arguments": ["--axiom=evil"]}])),
+            ("unresolved param", lambda g: args(g, 4).append("@missing")),
+            ("cyclic param", lambda g: add_param(g, ["@hidden.args"])),
+            ("wrong upstream repo", lambda g: g["targets"][2].update(
+                label="@@rattle+other//library/core:core")),
+            ("wrong upstream package", lambda g: g["targets"][2].update(
+                label="@@rattle+//other/core:core")),
+            ("Fang target", lambda g: g["targets"][2].update(label="@@fang+//:fang")),
+            ("wrong standard compiler", lambda g: args(g).__setitem__(0, "external/other/rattle")),
+            ("wrong crate", lambda g: replace(g, "core", "std")),
+            ("wrong module", lambda g: replace(g, "mem-unproved", "new-unproved")),
+            ("wrong flag shape", lambda g: replace(g, "--unproved-module", "--unproved-module=mem-unproved")),
+            ("missing module", lambda g: args(g).__delitem__(slice(6, 8))),
+            ("duplicate module", lambda g: args(g).__setitem__(9, "any-outline-unproved")),
+            ("missing slice", lambda g: args(g).remove("--sliced")),
+            ("duplicate slice", lambda g: args(g).insert(-2, "--sliced")),
+            ("slice with value", lambda g: args(g).insert(-2, "wrong")),
+            ("wrong slice form", lambda g: replace(g, "--sliced", "--sliced=true")),
+            ("wrong action mnemonic", lambda g: g["actions"][4].update(mnemonic="RattleBodies")),
+            ("wrong output", lambda g: args(g).__setitem__(5, self.verdict)),
+            ("wrong graph output", lambda g: g["actions"][4]["outputIds"].__setitem__(0, 10)),
+            ("duplicate graph output", lambda g: g["actions"][4]["outputIds"].append(
+                g["actions"][4]["outputIds"][0])),
+            ("wrong graph input", lambda g: g["depSetOfFiles"][4]["directArtifactIds"].__setitem__(0, 12)),
+            ("wrong source root", lambda g: args(g).__setitem__(-1, "other.rt")),
+            ("standard typing omission", lambda g: args(g, 5).extend(("--unproved-module", "mem-unproved"))),
+            ("sliced test theorem", lambda g: args(g, 6).insert(-2, "--sliced")),
+            ("untagged test theorem", lambda g: args(g, 6).remove("--tests")),
+            ("standard axiom", lambda g: args(g).extend(("--axiom", "evil"))),
+            ("unknown standard option", lambda g: args(g).append("--profile")),
+            ("duplicate proof action", lambda g: g["actions"].append(copy.deepcopy(g["actions"][4]))),
+        ):
+            with self.subTest(label=label):
+                graph = copy.deepcopy(good)
+                change(graph)
+                refused = self.invoke(graph)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("unapproved proof flag", refused.stderr)
+                self.assertNotIn("evil", refused.stderr)
+                self.assertIsNotNone(refused.flag_receipt)
+                self.assertIn("refusal", refused.flag_receipt)
+                self.assertNotIn("evil", json.dumps(refused.flag_receipt))
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ jobs:
       CANDIDATE: ${{ inputs.head }}
       EXPECTED_BASE: fc496a7f169ca639ddc6504baed5336853015b64
       EXPECTED_HEAD: a0f1d3e39a83a2166fac3fb3bda1da8a60331d96
+      EXPECTED_RESEARCH_PARENT: 6f7927bba06cc7ce6e905d1aecabc9faa12a00c0
     concurrency:
       group: fang-531-completion-research
       cancel-in-progress: false
@@ -47,12 +48,21 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify the one-commit research seal and finite harness controls
+      - name: Verify the exact two-commit research seal and finite harness controls
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-list --parents -n1 HEAD | wc -w)" -eq 2
-          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD^)" = "$EXPECTED_RESEARCH_PARENT"
+          test "$(git rev-list --parents -n1 HEAD^ | wc -w)" -eq 2
+          test "$(git rev-parse HEAD^^)" = "$CANDIDATE"
+          expected_delta="$(printf '%s\n' \
+            .github/workflows/controlled-benchmark.yml \
+            benchmarks/completion-research/README.md \
+            benchmarks/completion-research/check_native.py \
+            benchmarks/completion-research/test_research.py | LC_ALL=C sort)"
+          actual_delta="$(git diff --name-only "$EXPECTED_RESEARCH_PARENT" HEAD | LC_ALL=C sort)"
+          test "$expected_delta" = "$actual_delta"
           git merge-base --is-ancestor "$BASE" "$CANDIDATE"
           expected="$(printf '%s\n' \
             .github/workflows/controlled-benchmark.yml \
@@ -128,6 +138,7 @@ jobs:
                 '--remote_download_regex=^bazel-out/[^/]+/bin/server([.]verdict)?$')
               bazel --batch aquery "${options[@]}" --output=jsonproto --include_commandline=true \
                 --include_artifacts=true --include_param_files=true 'deps(//:server)' > "$graph"
+              sha256sum "$graph" | cut -d' ' -f1 > "$output/$label-graph.sha256"
               bazel --batch build "${options[@]}" //:server
             ) 2>&1 | tee "$output/$label-build.log"
             python3 -I benchmarks/completion-research/check_native.py --graph "$graph" \
