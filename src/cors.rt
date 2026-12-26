@@ -2,10 +2,17 @@ use crate::protocol::{self, Request, Response};
 use crate::RequestError;
 
 mod allow_origin;
+mod field_list;
+mod lists;
+mod origins;
 
-const ORIGIN_LIMIT: usize = 512;
-const ORIGIN_COUNT_LIMIT: usize = 64;
-const LIST_LIMIT: usize = 1024;
+use self::field_list::FieldList;
+use self::origins::{Origins, ORIGIN_LIMIT};
+#[cfg(test)]
+use self::field_list::LIST_LIMIT;
+#[cfg(test)]
+use self::origins::ORIGIN_COUNT_LIMIT;
+
 const MAX_AGE_LIMIT: u32 = 86400;
 const WILDCARD: &[u8] = b"*";
 const INVALID_ORIGIN: RequestError = "invalid CORS origin";
@@ -14,29 +21,8 @@ const INVALID_ITEM: RequestError = "invalid CORS list item";
 const INVALID_MAX_AGE: RequestError = "invalid CORS max age";
 const PREFLIGHT_VARY: &[u8] = b"Origin, Access-Control-Request-Method, Access-Control-Request-Headers";
 
-// A configured list and its precomputed `a, b` field value.
-#[derive(Default)]
-struct FieldList {
-    items: Vec<Vec<u8>>,
-    line: Vec<u8>,
-}
-
-impl FieldList {
-    fn contains(&self, item: &[u8], fold_case: bool) -> bool {
-        self.items.iter().any(|known| if fold_case { known.eq_ignore_ascii_case(item) } else { known.as_slice() == item })
-    }
-
-    fn push(&mut self, item: &[u8], fold_case: bool) -> Result<(), RequestError> {
-        let separator = if self.line.is_empty() { 0 } else { 2 };
-        if !protocol::method_token(item) || item == WILDCARD || self.contains(item, fold_case)
-            || item.len() + separator > LIST_LIMIT - self.line.len() {
-            return Err(INVALID_ITEM);
-        }
-        if separator != 0 { self.line.extend_from_slice(b", "); }
-        self.line.extend_from_slice(item);
-        self.items.push(item.to_vec());
-        Ok(())
-    }
+fn append(list: &mut FieldList, item: &[u8]) -> Result<(), RequestError> {
+    if protocol::method_token(item) && list.push(item) { Ok(()) } else { Err(INVALID_ITEM) }
 }
 
 /// An owned cross-origin resource sharing policy for a compiled router.
@@ -47,25 +33,22 @@ impl FieldList {
 /// step validates its input and returns an error instead of storing an invalid or conflicting
 /// policy. Lists keep insertion order; each list's comma-separated field value is at most 1,024 bytes.
 pub struct Cors {
-    origins: Vec<Vec<u8>>,
-    any_origin: bool,
+    origins: Origins,
     methods: FieldList,
     headers: FieldList,
     exposed: FieldList,
-    credentials: bool,
     max_age: Option<Vec<u8>>,
 }
 
 impl Cors {
     /// Start from the deny-all policy described on the type.
     pub fn new() -> Self {
-        let mut methods = FieldList::default();
-        methods.items.push(b"GET".to_vec());
-        methods.items.push(b"HEAD".to_vec());
-        methods.items.push(b"POST".to_vec());
-        methods.line = b"GET, HEAD, POST".to_vec();
-        Self { origins: Vec::new(), any_origin: false, methods, headers: FieldList::default(),
-            exposed: FieldList::default(), credentials: false, max_age: None }
+        let mut methods = FieldList::new(false);
+        methods.push(b"GET");
+        methods.push(b"HEAD");
+        methods.push(b"POST");
+        Self { origins: Origins::new(), methods, headers: FieldList::new(true), exposed: FieldList::new(true),
+            max_age: None }
     }
 
     /// Allow one serialized origin, compared byte for byte with the request's `Origin`.
@@ -75,47 +58,44 @@ impl Cors {
     /// IP literals in brackets, `null`, and `*` are rejected. At most 64 origins of 512 bytes each.
     /// Fails after `allow_any_origin` or for a duplicate.
     pub fn allow_origin(mut self, origin: &[u8]) -> Result<Self, RequestError> {
-        if self.any_origin { return Err(ORIGIN_CONFLICT); }
-        if !serialized_origin(origin) || self.origins.len() == ORIGIN_COUNT_LIMIT
-            || self.origins.iter().any(|known| known.as_slice() == origin) {
+        if self.origins.any_origin { return Err(ORIGIN_CONFLICT); }
+        // `allow` checks the length too, but a long input shouldn't be parsed first.
+        if origin.len() > ORIGIN_LIMIT || !serialized_origin(origin) || !self.origins.allow(origin) {
             return Err(INVALID_ORIGIN);
         }
-        self.origins.push(origin.to_vec());
         Ok(self)
     }
 
     /// Answer every origin with `Access-Control-Allow-Origin: *`.
     /// Fails after `allow_origin` or `allow_credentials`: a wildcard cannot carry credentials.
     pub fn allow_any_origin(mut self) -> Result<Self, RequestError> {
-        if self.credentials || !self.origins.is_empty() { return Err(ORIGIN_CONFLICT); }
-        self.any_origin = true;
+        if !self.origins.allow_any() { return Err(ORIGIN_CONFLICT); }
         Ok(self)
     }
 
     /// Permit one more case-sensitive method token in preflight checks. `CONNECT`, `*`, and duplicates fail.
     pub fn allow_method(mut self, method: &[u8]) -> Result<Self, RequestError> {
         if !protocol::routed_method(method) { return Err(INVALID_ITEM); }
-        self.methods.push(method, false)?;
+        append(&mut self.methods, method)?;
         Ok(self)
     }
 
     /// Permit one request field name in preflight checks, compared without case. `*` and duplicates fail.
     pub fn allow_header(mut self, name: &[u8]) -> Result<Self, RequestError> {
-        self.headers.push(name, true)?;
+        append(&mut self.headers, name)?;
         Ok(self)
     }
 
     /// List one response field name in `Access-Control-Expose-Headers`. `*` and duplicates fail.
     pub fn expose_header(mut self, name: &[u8]) -> Result<Self, RequestError> {
-        self.exposed.push(name, true)?;
+        append(&mut self.exposed, name)?;
         Ok(self)
     }
 
     /// Send `Access-Control-Allow-Credentials: true` with each echoed origin.
     /// Fails after `allow_any_origin`.
     pub fn allow_credentials(mut self) -> Result<Self, RequestError> {
-        if self.any_origin { return Err(ORIGIN_CONFLICT); }
-        self.credentials = true;
+        if !self.origins.allow_credentials() { return Err(ORIGIN_CONFLICT); }
         Ok(self)
     }
 
@@ -128,34 +108,21 @@ impl Cors {
 
     // The value for `Access-Control-Allow-Origin`, if this request may read the response.
     fn allowed_origin<'a>(&self, request: &'a Request) -> Option<&'a [u8]> {
-        let fields = request.header_values(b"Origin");
-        let listed = fields.len() == 1 && self.origins.iter().any(|known| known.as_slice() == fields[0]);
-        match allow_origin::select(listed, self.any_origin, self.credentials) {
-            Some(true) => Some(fields[0]),
-            Some(false) => Some(WILDCARD),
-            None => None,
-        }
+        self.origins.answer(&request.header_values(b"Origin"))
     }
 
     fn add_origin_fields(&self, response: &mut Response, origin: &[u8]) -> Result<(), RequestError> {
         response.add_header(b"Access-Control-Allow-Origin", origin)?;
-        if self.credentials { response.add_header(b"Access-Control-Allow-Credentials", b"true")?; }
+        if self.origins.credentials { response.add_header(b"Access-Control-Allow-Credentials", b"true")?; }
         Ok(())
     }
 
     fn permits_method(&self, request: &Request) -> bool {
-        let fields = request.header_values(b"Access-Control-Request-Method");
-        fields.len() == 1 && self.methods.contains(fields[0], false)
+        lists::has_sole(&self.methods.items, &request.header_values(b"Access-Control-Request-Method"))
     }
 
     fn permits_headers(&self, request: &Request) -> bool {
-        for field in request.header_values(b"Access-Control-Request-Headers") {
-            for name in field.split(|b| *b == b',') {
-                let name = protocol::trim_ows(name);
-                if !name.is_empty() && !self.headers.contains(name, true) { return false; }
-            }
-        }
-        true
+        self.headers.contains_all(&request.header_values(b"Access-Control-Request-Headers"))
     }
 
     /// Answer a preflight without entering middleware or the handler.
@@ -177,7 +144,7 @@ impl Cors {
             self.add_origin_fields(response, origin)?;
             if !self.exposed.line.is_empty() { response.add_header(b"Access-Control-Expose-Headers", &self.exposed.line)?; }
         }
-        if !self.any_origin { response.vary(b"Origin")?; }
+        if !self.origins.any_origin { response.vary(b"Origin")?; }
         Ok(())
     }
 }
@@ -193,7 +160,7 @@ fn lowercase(b: u8) -> bool { b >= b'a' && b <= b'z' }
 fn serialized_origin(raw: &[u8]) -> bool {
     let Some(colon) = raw.iter().position(|b| *b == b':') else { return false; };
     let scheme = &raw[..colon];
-    if raw.len() > ORIGIN_LIMIT || scheme.is_empty() || !lowercase(scheme[0])
+    if scheme.is_empty() || !lowercase(scheme[0])
         || !scheme.iter().all(|b| lowercase(*b) || b.is_ascii_digit() || b"+-.".contains(b))
         || !raw[colon..].starts_with(b"://") {
         return false;
@@ -214,7 +181,8 @@ fn origin_syntax_follows_browser_serialization() {
     assert!(serialized_origin(&long));
     let mut longer = vec![b's'; ORIGIN_LIMIT + 1 - b"://x".len()];
     longer.extend_from_slice(b"://x");
-    assert!(!serialized_origin(&longer));
+    assert!(Cors::new().allow_origin(&long).is_ok());
+    assert!(Cors::new().allow_origin(&longer).is_err());
     let invalid: &[&[u8]] = &[b"", b"null", b"*", b"app.example", b"https://", b"https://App.example",
         b"HTTPS://app.example", b"https://app.example/", b"https://app.example/path", b"https://app.example:",
         b"https://app.example:080", b"https://app.example:0", b"https://app.example:65536", b"https://a..b",
@@ -255,7 +223,48 @@ fn builder_rejects_invalid_and_conflicting_policies() {
 }
 
 #[test]
+fn origin_answer_needs_the_only_listed_origin() {
+    let app: &[u8] = b"https://app.example";
+    let mut listed = Origins::new();
+    assert!(listed.allow(app));
+    assert!(listed.allow_credentials());
+    assert!(!listed.allow_any());
+    assert!(listed.answer(&[app]) == Some(app));
+    let denied: &[&[&[u8]]] = &[&[], &[app, app], &[app, b"https://b.example"], &[b"https://b.example"], &[b""],
+        &[b"*"], &[b"null"], &[b"https://app.exampl"], &[b"https://app.example "], &[b"https://App.example"]];
+    for &fields in denied { assert!(listed.answer(fields).is_none()); }
+
+    let mut any = Origins::new();
+    assert!(any.allow_any());
+    assert!(any.allow_any());
+    assert!(!any.allow_credentials());
+    assert!(!any.allow(app));
+    let answered: &[&[&[u8]]] = &[&[], &[app], &[app, app], &[b"null"]];
+    for &fields in answered { assert!(any.answer(fields) == Some(WILDCARD)); }
+}
+
+#[test]
+fn requested_names_split_at_commas_and_skip_empty_members() {
+    let mut names = FieldList::new(true);
+    assert!(names.contains_all(&[]));
+    assert!(names.contains_all(&[b" ,\t, "]));
+    assert!(!names.contains_all(&[b"x-token"]));
+    assert!(names.push(b"X-Token"));
+    assert!(names.push(b"Content-Type"));
+    let permitted: &[&[u8]] = &[b"", b",", b"x-token", b"X-TOKEN,content-type", b",, x-token\t,\t", b"\tcontent-type ,"];
+    for &field in permitted { assert!(names.contains_all(&[field])); }
+    assert!(names.contains_all(permitted));
+    let refused: &[&[u8]] = &[b"x-toke", b"x-tokens", b"x token", b"x-token;content-type", b"x-token,*", b"x-token, x",
+        b"x-token content-type", b"x-token\r"];
+    for &field in refused {
+        assert!(!names.contains_all(&[field]));
+        assert!(!names.contains_all(&[b"x-token", field]));
+    }
+}
+
+#[test]
 fn list_values_are_bounded_including_separators() {
+    assert_eq!(Cors::new().methods.line, b"GET, HEAD, POST".to_vec());
     let item = vec![b'h'; 510];
     let full = Cors::new().allow_header(&item).unwrap().allow_header(&vec![b'i'; LIST_LIMIT - 512]).unwrap();
     assert_eq!(full.headers.line.len(), LIST_LIMIT);

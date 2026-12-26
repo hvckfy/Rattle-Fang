@@ -1,0 +1,24 @@
+#![dialect(Rattle)]
+
+//! Optional whitespace around field values and the members of comma-separated lists.
+
+#[total]
+pub(super) fn ows(byte: u8) -> bool
+    ensures { result ≡ specs.whitespace.is_ows byte }
+{
+    byte == b' ' || byte == b'\t'
+}
+
+/// Drop every leading and trailing space and tab.
+#[total]
+pub(crate) fn trim_ows(mut value: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.whitespace.trimmed value.now }
+{
+    'front: while !value.is_empty() && ows(value[0]) {
+        value = &value[1..];
+    }
+    'back: while !value.is_empty() && ows(value[value.len() - 1]) {
+        value = &value[..value.len() - 1];
+    }
+    value
+}

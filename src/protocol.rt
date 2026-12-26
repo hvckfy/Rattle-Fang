@@ -2,11 +2,14 @@ mod chunk_data;
 mod framing;
 mod head_lines;
 mod multipart;
+mod whitespace;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
 use self::framing::{Coding, Field, Fields, Name, Verdict};
 use self::head_lines::{Lines, Step};
+use self::whitespace::ows;
+pub(crate) use self::whitespace::trim_ows;
 use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonLimits, JsonObject, JsonRecordError,
     JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
@@ -1147,20 +1150,6 @@ impl Chunks {
         }
         Ok(false)
     }
-}
-
-fn ows(b: u8) -> bool {
-    b == b' ' || b == b'\t'
-}
-
-pub(super) fn trim_ows(mut value: &[u8]) -> &[u8] {
-    while !value.is_empty() && ows(value[0]) {
-        value = &value[1..];
-    }
-    while !value.is_empty() && ows(value[value.len() - 1]) {
-        value = &value[..value.len() - 1];
-    }
-    value
 }
 
 pub(super) fn valid_host(value: &[u8]) -> bool {

@@ -1,0 +1,24 @@
+-- Optional whitespace: a space or a horizontal tab.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, ◌||◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub is_ows : ℕ → Bool
+is_ows byte = eqb byte 32 || eqb byte 9
+
+abbrev pub trim_start : List ℕ → List ℕ
+trim_start [] = []
+trim_start (byte ∷ rest) = cond (is_ows byte) (trim_start rest) (byte ∷ rest)
+
+-- A byte before what is left of the bytes after it. Whitespace goes only if nothing is left after it.
+abbrev pub before_kept : ℕ → List ℕ → List ℕ
+before_kept byte [] = cond (is_ows byte) [] (byte ∷ [])
+before_kept byte (next ∷ rest) = byte ∷ next ∷ rest
+
+abbrev pub trim_end : List ℕ → List ℕ
+trim_end [] = []
+trim_end (byte ∷ rest) = before_kept byte (trim_end rest)
+
+abbrev pub trimmed : List ℕ → List ℕ
+trimmed value = trim_end (trim_start value)

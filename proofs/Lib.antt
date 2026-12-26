@@ -1,8 +1,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Cors
 pub mod Framing
 pub mod HeadLines
+pub mod Whitespace
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
@@ -12,11 +14,15 @@ from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
+from Rattle.fang.crate.proofs.Cors use any_appended, distinct_appended, first_field, first_member, joined_appended,
+    same_but_case, sole_field, sole_is_one
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
+from Rattle.fang.crate.proofs.Whitespace use first_goes, first_stays, last_goes, last_stays, nothing_to_trim
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
 from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.core.specs.Lemmas.Traits.Listing use any_passes, items
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-consume-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-chunk_data-delimiter-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as chunk_size-step-default_tactic
@@ -123,3 +129,20 @@ suspend-timer-timerfd_settime-requires-clause-bytes_3 _ = refl
 pub suspend-timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
     needs.suspend-timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
 suspend-timer-timerfd_settime-requires-clause-buffer_4 _ = refl
+
+pub ruleset protocol-whitespace-default_tactic = (auto, nothing_to_trim, first_goes, first_stays, last_goes, last_stays)
+
+pub ruleset cors-lists-default_tactic = (auto, first_member, sole_field, sole_is_one)
+
+pub ruleset cors-field_list-default_tactic =
+    (auto, append_assoc, append-nil, any_appended, byte_copy, distinct_appended, joined_appended)
+
+pub ruleset cors-origins-default_tactic =
+    (auto, any_appended, byte_copy, distinct_appended, first_field, sole_field, sole_is_one)
+
+pub cors-lists-has-returns {𝓁} : needs.cors-lists-has-returns-goal {𝓁}
+cors-lists-has-returns known = any_passes known.any.ensures.value (items known.iter.ensures.value) grind
+
+pub cors-lists-has_name-returns {𝓁} : needs.cors-lists-has_name-returns-goal {𝓁}
+cors-lists-has_name-returns known =
+    any_passes known.any.ensures.value (items known.iter.ensures.value) (grind same_but_case)

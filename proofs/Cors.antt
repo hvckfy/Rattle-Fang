@@ -1,0 +1,152 @@
+-- How a policy's lists grow, how a field value splits into members, and what the origin decision allows.
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.fang.specs.Cors use answer, contains, distinct, first_value, has, has_sole, joined,
+    member_length, members, members_after, same_bytes, same_name, separated, wildcard
+from RattleGenerated.Prelude use None, Some
+from RattleLanguage.Options use any
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌
+from std.Path use refl, ◌≡◌
+
+-- ---- Comparison
+
+pub same_bytes_are_equal : (one other : List ℕ) → (same_bytes one other ≡ true) ↔ (one ≡ other)
+same_bytes_are_equal [] [] = grind
+same_bytes_are_equal [] (_ ∷ _) = grind
+same_bytes_are_equal (_ ∷ _) [] = grind
+same_bytes_are_equal (x ∷ one) (y ∷ other) = grind (same_bytes_are_equal one other)
+
+same_at_each : (one other : List ℕ)
+    → same_name one other ≡ true
+    → (i x y : ℕ)
+    → HasAt one i x → HasAt other i y
+    → to_ascii_lowercase x ≡ to_ascii_lowercase y
+same_at_each [] _ same i x y here there = grind only here
+same_at_each (_ ∷ _) [] same i x y here there = grind only there
+same_at_each (_ ∷ _) (_ ∷ _) same zero x y here there = grind only (same, here, there)
+same_at_each (_ ∷ one) (_ ∷ other) same (suc i) x y here there =
+    same_at_each one other (grind only same) i x y here there
+
+same_name_is_as_long : (one other : List ℕ) → same_name one other ≡ true → length one ≡ length other
+same_name_is_as_long [] [] same = grind
+same_name_is_as_long [] (_ ∷ _) same = grind
+same_name_is_as_long (_ ∷ _) [] same = grind
+same_name_is_as_long (_ ∷ one) (_ ∷ other) same = grind (same_name_is_as_long one other)
+
+same_but_case_is_same_name : (one other : List ℕ) → SameButCase one other → same_name one other ≡ true
+same_but_case_is_same_name [] [] same = grind
+same_but_case_is_same_name [] (_ ∷ _) (as_long, _) = grind only as_long
+same_but_case_is_same_name (_ ∷ _) [] (as_long, _) = grind only as_long
+same_but_case_is_same_name (x ∷ one) (y ∷ other) (as_long, each) =
+    let later = same_but_case_is_same_name one other
+      (grind only as_long, λ i u v below here there. each (suc i) u v (omega only below) here there) in
+    grind (later, each zero x y)
+
+-- The library's comparison without case is the one that the specification names.
+pub same_but_case : (one other : List ℕ) → SameButCase one other ↔ (same_name one other ≡ true)
+same_but_case one other =
+    (same_but_case_is_same_name one other,
+      λ same. (same_name_is_as_long one other same, λ i x y _ here there. same_at_each one other same i x y here there))
+
+-- ---- Appending to a list
+
+pub any_appended : (test : List ℕ → Bool) (items : List (List ℕ)) (item : List ℕ)
+    → any test (items ++ (item ∷ [])) ≡ (any test items || test item)
+any_appended test [] item = grind
+any_appended test (first ∷ items) item = grind (any_appended test items item)
+
+pub distinct_appended : (fold_case : Bool) (items : List (List ℕ)) (item : List ℕ)
+    → distinct fold_case (items ++ (item ∷ [])) ≡ (distinct fold_case items && not (contains fold_case items item))
+distinct_appended true [] item = grind
+distinct_appended false [] item = grind
+distinct_appended true (first ∷ items) item =
+    grind (distinct_appended true items item, any_appended (same_name first) items item)
+distinct_appended false (first ∷ items) item =
+    grind (distinct_appended false items item, any_appended (same_bytes first) items item)
+
+separated_appended : (items : List (List ℕ)) (item : List ℕ)
+    → separated (items ++ (item ∷ [])) ≡ separated items ++ (44 ∷ 32 ∷ item)
+separated_appended [] item = grind (append-nil)
+separated_appended (first ∷ items) item = grind (separated_appended items item, append_assoc)
+
+pub joined_appended : (items : List (List ℕ)) (item : List ℕ)
+    → joined (items ++ (item ∷ []))
+      ≡ cond (eqb (length items) 0) item ((joined items ++ (44 ∷ 32 ∷ [])) ++ item)
+joined_appended [] item = grind (append-nil)
+joined_appended (first ∷ items) item = grind (separated_appended items item, append_assoc)
+
+-- ---- A request's fields
+
+pub sole_field : (items : List (List ℕ)) (fields : List (RefValue (List ℕ))) (field : RefValue (List ℕ))
+    → length fields ≡ 1 → HasAt fields 0 field
+    → has_sole items fields ≡ has items field.now
+sole_field items [] field one at = grind
+sole_field items (_ ∷ []) field one at = grind
+sole_field items (_ ∷ _ ∷ _) field one at = grind
+
+pub sole_is_one : (items : List (List ℕ)) (fields : List (RefValue (List ℕ)))
+    → has_sole items fields ≡ true
+    → length fields ≡ 1
+sole_is_one items [] sole = grind
+sole_is_one items (_ ∷ []) sole = grind
+sole_is_one items (_ ∷ _ ∷ _) sole = grind
+
+pub first_field : (fields : List (RefValue (List ℕ))) (field : RefValue (List ℕ))
+    → HasAt fields 0 field
+    → first_value fields ≡ Some field.now
+first_field [] field at = grind
+first_field (_ ∷ _) field at = grind
+
+pub first_member : (list : List ℕ)
+    → members list ≡ take (member_length list) list ∷ members_after (drop (member_length list) list)
+first_member [] = grind
+first_member (byte ∷ rest) = grind (first_member rest)
+
+-- ---- What the origin decision allows
+
+-- With credentials, the value is the request's only `Origin`, and exactly a listed one.
+pub credentials_need_a_listed_origin : (any_origin : Bool) (listed : List (List ℕ))
+    (fields : List (RefValue (List ℕ))) (value : List ℕ)
+    → answer any_origin true listed fields ≡ Some value
+    → (field : RefValue (List ℕ)) × (fields ≡ field ∷ []) × (value ≡ field.now) × (has listed value ≡ true)
+credentials_need_a_listed_origin true listed [] value given = absurd (grind only given)
+credentials_need_a_listed_origin false listed [] value given = absurd (grind only given)
+credentials_need_a_listed_origin true listed (field ∷ []) value given = (field, grind, grind, grind)
+credentials_need_a_listed_origin false listed (field ∷ []) value given = (field, grind, grind, grind)
+credentials_need_a_listed_origin true listed (_ ∷ _ ∷ _) value given = absurd (grind only given)
+credentials_need_a_listed_origin false listed (_ ∷ _ ∷ _) value given = absurd (grind only given)
+
+-- An origin that `has` finds is an element of the list, byte for byte.
+pub found_origins_are_listed : (listed : List (List ℕ)) (origin : List ℕ)
+    → has listed origin ≡ true
+    → (i : ℕ) × HasAt listed i origin
+found_origins_are_listed [] origin found = absurd (grind only found)
+found_origins_are_listed (first ∷ listed) origin found =
+    first_or_later (found_origins_are_listed listed origin) (same_bytes first origin) refl
+  where
+    first_or_later : (has listed origin ≡ true → (i : ℕ) × HasAt listed i origin)
+        → (same : Bool) → same_bytes first origin ≡ same
+        → (i : ℕ) × HasAt (first ∷ listed) i origin
+    first_or_later later true same = (zero, grind (same_bytes_are_equal first origin))
+    first_or_later later false differs = let (i, at) = later (grind only (found, differs)) in (suc i, at)
+
+-- A policy that allows any origin lists none, and answers `*` even without an `Origin` or with several.
+pub any_origin_gets_the_wildcard : (fields : List (RefValue (List ℕ)))
+    → answer true false [] fields ≡ Some wildcard
+any_origin_gets_the_wildcard [] = grind
+any_origin_gets_the_wildcard (_ ∷ []) = grind
+any_origin_gets_the_wildcard (_ ∷ _ ∷ _) = grind
+
+-- A policy that lists its origins answers nothing to a request without exactly one `Origin`.
+pub listed_origins_need_one_field : (credentials : Bool) (listed : List (List ℕ))
+    → (answer false credentials listed [] ≡ None)
+        × ((first second : RefValue (List ℕ)) (later : List (RefValue (List ℕ)))
+            → answer false credentials listed (first ∷ second ∷ later) ≡ None)
+listed_origins_need_one_field credentials listed = (grind, λ _ _ _. grind)

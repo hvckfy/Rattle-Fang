@@ -2,10 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
-from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given,
-    protocol-head_lines-impl-Lines-run-given
+from Rattle.fang.crate.given use content_length-decode-given, cors-field_list-impl-FieldList-contains_all-given,
+    cors-field_list-impl-FieldList-contains_members-given, cors-lists-member_length-given,
+    hpack_context-impl-Table-evict_to-given, protocol-head_lines-impl-Lines-run-given, protocol-whitespace-trim_ows-given
 from Rattle.fang.specs use capped_decimal, hpack_trim
+from Rattle.fang.specs.Cors use member_length, members, permits, permits_all
 from Rattle.fang.specs.HeadLines use plain
+from Rattle.fang.specs.Whitespace use trim_end, trim_start, trimmed
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from native.List use length, take
 from std.Bool use true
@@ -36,4 +39,39 @@ hpack_context-impl-Table-evict_to = record {
       × (now.self.old.max ≡ now.args.self.old.max)
       × (now.self.old.allowed ≡ now.args.self.old.allowed);
   evict-measure = λ now. now.self.bytes;
+}
+
+-- Whitespace that goes from an end is not part of the trimmed value.
+abbrev pub protocol-whitespace-trim_ows {𝓁} : protocol-whitespace-trim_ows-given {𝓁, _}
+protocol-whitespace-trim_ows = record {
+  front = λ now. trim_start now.value.now ≡ trim_start now.args.value.now;
+  front-measure = λ now. length now.value;
+  back = λ now. trim_end now.value.now ≡ trimmed now.args.value.now;
+  back-measure = λ now. length now.value;
+}
+
+-- The bytes before the comma are those that were counted and those that are left to count.
+abbrev pub cors-lists-member_length {𝓁} : cors-lists-member_length-given {𝓁, _}
+cors-lists-member_length = record {
+  loop-byte = λ now.
+      (now.count + member_length now.byte-iterator ≡ member_length now.list.now)
+      × (now.count + length now.byte-iterator ≡ length now.list.now);
+}
+
+-- The fields and the members that are left decide the answer once those before them are in the list.
+abbrev pub cors-field_list-impl-FieldList-contains_all {𝓁} :
+    cors-field_list-impl-FieldList-contains_all-given {𝓁, _}
+cors-field_list-impl-FieldList-contains_all = record {
+  loop-field = λ now.
+      permits_all now.self.now.fold_case now.self.now.items now.field-iterator
+      ≡ permits_all now.self.now.fold_case now.self.now.items now.fields.now;
+}
+
+abbrev pub cors-field_list-impl-FieldList-contains_members {𝓁} :
+    cors-field_list-impl-FieldList-contains_members-given {𝓁, _}
+cors-field_list-impl-FieldList-contains_members = record {
+  requested = λ now.
+      permits now.self.now.fold_case now.self.now.items (members now.field.now)
+      ≡ permits now.self.now.fold_case now.self.now.items (members now.args.field.now);
+  requested-measure = λ now. length now.field;
 }

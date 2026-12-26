@@ -1,0 +1,98 @@
+-- What a cross-origin policy stores, and what it decides about the values of a request's fields.
+from Prim.Native.Nat use suc, ℕ
+from Rattle.core.specs.Text.Char use eq_ignore_ascii_case
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.fang.specs.Whitespace use trimmed
+from RattleGenerated.Prelude use None, Option, Some
+from RattleLanguage.Options use any
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub wildcard : List ℕ
+wildcard = 42 ∷ []
+
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes = list_eq (λ x y. is_eq (nat_cmp x y))
+
+abbrev pub same_name : List ℕ → List ℕ → Bool
+same_name = list_eq eq_ignore_ascii_case
+
+-- ---- Configured lists
+
+abbrev pub has : List (List ℕ) → List ℕ → Bool
+has items item = any (λ known. same_bytes known item) items
+
+abbrev pub has_name : List (List ℕ) → List ℕ → Bool
+has_name items name = any (λ known. same_name known name) items
+
+abbrev pub contains : (fold_case : Bool) → List (List ℕ) → List ℕ → Bool
+contains fold_case items item = cond fold_case (has_name items item) (has items item)
+
+-- No item is the same as a later one.
+abbrev pub distinct : (fold_case : Bool) → List (List ℕ) → Bool
+distinct _ [] = true
+distinct fold_case (item ∷ later) =
+    not (cond fold_case (any (same_name item) later) (any (same_bytes item) later)) && distinct fold_case later
+
+abbrev pub separated : List (List ℕ) → List ℕ
+separated [] = []
+separated (item ∷ later) = 44 ∷ 32 ∷ (item ++ separated later)
+
+-- The items with a comma and a space between them.
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (item ∷ later) = item ++ separated later
+
+-- Whether one of the items is longer than an origin may be.
+abbrev pub any_oversized : List (List ℕ) → Bool
+any_oversized = any (λ item. ltb 512 (length item))
+
+-- ---- The request's `Origin`
+
+-- A field that is missing or repeated names no listed item.
+abbrev pub has_sole : List (List ℕ) → List (RefValue (List ℕ)) → Bool
+has_sole items [] = false
+has_sole items (field ∷ []) = has items field.now
+has_sole items (_ ∷ _ ∷ _) = false
+
+abbrev pub first_value : List (RefValue (List ℕ)) → Option (List ℕ)
+first_value [] = None
+first_value (field ∷ _) = Some field.now
+
+-- The `Access-Control-Allow-Origin` value, if there is one.
+abbrev pub answer : (any_origin credentials : Bool) → List (List ℕ) → List (RefValue (List ℕ)) → Option (List ℕ)
+answer any_origin credentials listed fields =
+    cond (has_sole listed fields) (first_value fields) (cond any_origin (cond credentials None (Some wildcard)) None)
+
+-- ---- The names that a preflight requests
+
+abbrev pub before_members : ℕ → List (List ℕ) → List (List ℕ)
+before_members byte [] = (byte ∷ []) ∷ []
+before_members byte (member ∷ later) = (byte ∷ member) ∷ later
+
+-- What the commas of a field value separate.
+abbrev pub members : List ℕ → List (List ℕ)
+members [] = [] ∷ []
+members (byte ∷ rest) = cond (eqb byte 44) ([] ∷ members rest) (before_members byte (members rest))
+
+abbrev pub member_length : List ℕ → ℕ
+member_length [] = 0
+member_length (byte ∷ rest) = cond (eqb byte 44) 0 (suc (member_length rest))
+
+-- The members after the first one, from the comma that ends it.
+abbrev pub members_after : List ℕ → List (List ℕ)
+members_after rest = cond (eqb (length rest) 0) [] (members (drop 1 rest))
+
+-- An empty member asks for nothing.
+abbrev pub permits : (fold_case : Bool) → List (List ℕ) → List (List ℕ) → Bool
+permits _ _ [] = true
+permits fold_case items (member ∷ later) =
+    (eqb (length (trimmed member)) 0 || contains fold_case items (trimmed member)) && permits fold_case items later
+
+abbrev pub permits_all : (fold_case : Bool) → List (List ℕ) → List (RefValue (List ℕ)) → Bool
+permits_all _ _ [] = true
+permits_all fold_case items (field ∷ later) =
+    permits fold_case items (members field.now) && permits_all fold_case items later
