@@ -14,7 +14,7 @@ use std::io;
 use std::mem;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ const WATCHERS: usize = 2;
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 
 mod identity;
+mod due_policy;
 mod extra_budget;
 #[cfg(test)]
 mod extra_tests;
@@ -127,6 +128,11 @@ pub(super) struct Pool<'a> {
     /// True once parked connections are closed for good.
     closed: AtomicBool,
     slots: Vec<Mutex<Slot>>,
+    /// The start of the time that `due` counts.
+    epoch: Instant,
+    /// Milliseconds from `epoch` until a parked connection can expire. It changes
+    /// under the lock of that connection's slot, so a sweep misses no connection.
+    due: AtomicU64,
     room: Mutex<Room>,
     /// A worker could not wait for readiness.
     failure: Mutex<Option<io::Error>>,
@@ -160,6 +166,8 @@ impl<'a> Pool<'a> {
             open: Arc::new(AtomicBool::new(true)),
             closed: AtomicBool::new(false),
             slots,
+            epoch: Instant::try_now()?,
+            due: AtomicU64::new(u64::MAX),
             room: Mutex::new(Room { free, exhausted: 0, lingering: VecDeque::new() }),
             failure: Mutex::new(None),
             service,
@@ -430,6 +438,7 @@ impl<'a> Pool<'a> {
             let is_http = connection.session.is_none();
             // The registration is still good, and nothing has come that nobody has seen.
             if is_http && connection.drained && !missed {
+                self.expect(&connection);
                 slot.parked = Some(connection);
                 return;
             }
@@ -441,6 +450,7 @@ impl<'a> Pool<'a> {
             } else { self.readiness.add_lasting(fd, token) };
             if armed.is_ok() {
                 connection.registered = true;
+                self.expect(&connection);
                 slot.parked = Some(connection);
                 return;
             }
@@ -552,6 +562,7 @@ impl<'a> Pool<'a> {
             if let Some(pending) = &mut lease.connection.deferred { pending.registered = true; }
         }
         if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {
+            self.expect(&lease.connection);
             slot.parked = Some(lease.connection);
             return;
         }
@@ -805,7 +816,10 @@ impl<'a> Pool<'a> {
     pub(super) fn sweep(&self, now: Instant) -> io::Result<()> {
         let failure = self.failure.lock().unwrap().take();
         if let Some(error) = failure { return Err(error); }
-        if !self.is_empty() {
+        // Before that time only a stop can end a connection here.
+        let is_due = due_policy::needs_visit(self.millis(now), self.due.load(Ordering::Acquire), self.may_continue());
+        if is_due && !self.is_empty() {
+            self.due.store(u64::MAX, Ordering::Release);
             for index in 0..self.slots.len() {
                 let expired = self.expire(index, now);
                 if let Some(lease) = expired { self.finish(lease); }
@@ -824,13 +838,31 @@ impl<'a> Pool<'a> {
         let mut slot = self.slots[index].lock().unwrap();
         let turn = slot.turn;
         let is_over = match &slot.parked {
-            Some(connection) => self.is_over(connection, now),
+            Some(connection) => {
+                let is_over = self.is_over(connection, now);
+                if !is_over { self.expect(connection); }
+                is_over
+            }
             None => false,
         };
         if !is_over { return None; }
         let connection = slot.parked.take()?;
         Some(Lease { index, turn, connection })
     }
+
+    /// Have the sweep look at a connection as soon as it can expire. The caller holds its slot.
+    fn expect(&self, connection: &Connection) {
+        let first = if connection.deferred.is_some() || connection.session.is_some() {
+            0 // These have deadlines of their own, so every sweep looks at them.
+        } else {
+            due_policy::first_visit(self.millis(connection.since), self.config.idle_timeout.as_millis() as u64,
+                self.config.read_timeout.as_millis() as u64, connection.served != 0)
+        };
+        // Most connections expire later than the oldest one, so this rarely writes.
+        if first < self.due.load(Ordering::Acquire) { self.due.fetch_min(first, Ordering::AcqRel); }
+    }
+
+    fn millis(&self, time: Instant) -> u64 { time.duration_since(self.epoch).as_millis() as u64 }
 
     fn is_over(&self, connection: &Connection, now: Instant) -> bool {
         if let Some(pending) = &connection.deferred { return !self.may_continue() || pending.active.expired(now); }
@@ -1172,7 +1204,7 @@ fn answered(pool: &Pool, listener: &std::net::TcpListener) -> (TcpStream, Instan
     let mut wire = vec![0; KEPT_RESPONSE.len()];
     client.read_exact(&mut wire).unwrap();
     assert_eq!(wire.as_slice(), KEPT_RESPONSE);
-    let since = pool.slots[0].lock().unwrap().parked.as_ref().unwrap().since;
+    let since = pool.slots.iter().find_map(|slot| slot.lock().unwrap().parked.as_ref().map(|waiting| waiting.since)).unwrap();
     (client, since)
 }
 
@@ -1206,6 +1238,58 @@ fn a_followup_that_arrives_in_time_waits_for_one_more_read_timeout() {
         assert!(pool.slots[0].lock().unwrap().parked.is_none());
         assert!(pool.is_empty());
     }
+}
+
+#[test]
+fn a_connection_that_a_worker_holds_during_a_sweep_still_expires() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let routes: [crate::Route; 0] = [];
+    let middleware: [crate::Middleware; 0] = [];
+    let pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &stop, 3).unwrap();
+    let (mut client, since) = answered(&pool, &listener);
+    client.write_all(KEPT_REQUEST).unwrap();
+    let token = pool.readiness.wait().unwrap().unwrap();
+    let lease = pool.claim(token).unwrap();
+    // This sweep looks at the slot, but finds no connection to remember.
+    pool.sweep(since.checked_add(config.idle_timeout).unwrap()).unwrap();
+    pool.park(lease);
+    let end = since.checked_add(config.idle_timeout + config.read_timeout).unwrap();
+    pool.sweep(end.checked_sub(Duration::from_nanos(1)).unwrap()).unwrap();
+    assert!(pool.slots[0].lock().unwrap().parked.is_some());
+    pool.sweep(end).unwrap();
+    assert!(pool.is_empty());
+}
+
+#[test]
+fn a_new_connection_can_expire_before_the_ones_that_already_wait() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = ServerConfig::default();
+    config.read_timeout = Duration::from_secs(5);
+    config.idle_timeout = Duration::from_secs(60);
+    let stop = AtomicBool::new(false);
+    let routes: [crate::Route; 0] = [];
+    let middleware: [crate::Middleware; 0] = [];
+    let pool = Pool::new(2, Service::Exact(&routes, &middleware), &config, &stop, 3).unwrap();
+    let waiting = |pool: &Pool| pool.slots.iter().filter(|slot| slot.lock().unwrap().parked.is_some()).count();
+    let (_answered, since) = answered(&pool, &listener);
+    // Now the pool expects nothing before the idle timeout.
+    pool.sweep(since).unwrap();
+    let _silent = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let start = Instant::now();
+    pool.admit(stream, None, start);
+    let end = start.checked_add(config.read_timeout).unwrap();
+    pool.sweep(end.checked_sub(Duration::from_nanos(1)).unwrap()).unwrap();
+    assert_eq!(waiting(&pool), 2);
+    pool.sweep(end).unwrap();
+    assert_eq!(waiting(&pool), 1);
+    pool.sweep(since.checked_add(config.idle_timeout).unwrap()).unwrap();
+    assert!(pool.is_empty());
 }
 
 #[test]

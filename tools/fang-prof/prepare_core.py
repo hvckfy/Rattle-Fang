@@ -208,6 +208,7 @@ DEFERRED_LIFECYCLE = {
     "Suspended { active, buffered, registered: false, permit }":
         "Suspended { active, buffered, registered: false, permit, profile_wait: None }",
     "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            self.expect(&lease.connection);\n"
     "            slot.parked = Some(lease.connection);":
         "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
         "            if let Some(pending) = &mut lease.connection.deferred {\n"
@@ -215,6 +216,7 @@ DEFERRED_LIFECYCLE = {
         "                wait.set_completion(crate::profile_meter::Completion::Terminal);\n"
         "                pending.profile_wait = Some(wait);\n"
         "            }\n"
+        "            self.expect(&lease.connection);\n"
         "            slot.parked = Some(lease.connection);\n"
         "            crate::profile_meter::note_deferred_publication();",
     "        if !refunded { drop(pending); return self.release(lease); }":
