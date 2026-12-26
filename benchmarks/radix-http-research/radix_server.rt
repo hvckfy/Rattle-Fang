@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+
+// Matched HTTP-only research fixture. No Fang production source changes.
+// Literal/wild/404 preserve the historical flat focus+filler table.
+// Param uses the shared fixed+param table: no overlapping param/catch-all.
+// 405 uses a separate POST-only common table; semantic differences are untimed.
+use fang::{ApplicationError, ConcurrentConfig, Response, RouterBuilder, Router, Server, ServerConfig, Status};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case { Literal, Param, Wild, PathMiss, MethodMiss, Semantics }
+
+fn args() -> io::Result<(Case, usize)> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let mut case = None;
+    let mut count = None;
+    while let Some(word) = args.next_bytes() {
+        if case.is_none() {
+            case = if word == b"--case=literal" { Some(Case::Literal) }
+                else if word == b"--case=param" { Some(Case::Param) }
+                else if word == b"--case=wild" { Some(Case::Wild) }
+                else if word == b"--case=404" { Some(Case::PathMiss) }
+                else if word == b"--case=405" { Some(Case::MethodMiss) }
+                else if word == b"--case=semantics" { Some(Case::Semantics) }
+                else { None };
+            if case.is_some() { continue; }
+        }
+        if count.is_none() {
+            count = if word == b"--count=2" { Some(2) }
+                else if word == b"--count=50" { Some(50) }
+                else if word == b"--count=200" { Some(200) }
+                else if word == b"--count=1000" { Some(1000) }
+                else { None };
+            if count.is_some() { continue; }
+        }
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let Some(case) = case else { return Err(io::ErrorKind::InvalidInput.into()); };
+    let Some(count) = count else { return Err(io::ErrorKind::InvalidInput.into()); };
+    if case == Case::Semantics && count != 2 { return Err(io::ErrorKind::InvalidInput.into()); }
+    Ok((case, count))
+}
+
+fn answer(id: usize) -> Result<Response, ApplicationError> {
+    Response::new(Status::Ok, vec![(id >> 8) as u8, id as u8]).ok_or(ApplicationError::Internal)
+}
+
+fn add(builder: &mut RouterBuilder, method: &[u8], path: &[u8], id: usize) {
+    builder.add_pattern_with_context(method, path, move |_, _| answer(id), &[]).unwrap();
+}
+
+fn build(case: Case, count: usize) -> Router {
+    let mut builder = RouterBuilder::new(&[]);
+    if case == Case::Semantics {
+        add(&mut builder, b"GET", b"/api/focus/:id", 1);
+        add(&mut builder, b"POST", b"/api/focus/fixed", 2);
+    } else {
+        let method: &[u8] = if case == Case::MethodMiss { b"POST" } else { b"GET" };
+        add(&mut builder, method, b"/api/focus/fixed", 1);
+        let second: &[u8] = if case == Case::Wild { b"/api/focus/*tail" } else { b"/api/focus/:id" };
+        add(&mut builder, method, second, 2);
+        for id in 3..=count {
+            let mut path = b"/api/item/".to_vec();
+            path.extend_from_slice(id.to_string().as_bytes());
+            add(&mut builder, method, &path, id);
+        }
+    }
+    builder.build().unwrap()
+}
+
+fn main() -> io::Result<()> {
+    let (case, count) = args()?;
+    let router = build(case, count);
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    let limits = ConcurrentConfig { workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO };
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let mut byte = [0u8; 1];
+            let result = io::stdin().read(&mut byte);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, limits);
+        control.join().unwrap()?;
+        served
+    })
+}
