@@ -1,13 +1,13 @@
 # RESEARCH ONLY: exact owner push; never merge this workflow.
-name: Fang matched JSON validation first slice (do not merge)
+name: Fang targeted 64 KiB JSON validation confirmation (do not merge)
 on:
   push:
     branches:
-      - bench/564-json-validation-first-slice-v1.1
+      - bench/564-json-validation-64k-confirmation-v1
 permissions:
   contents: read
 concurrency:
-  group: fang-564-json-validation-first-slice-v1.1
+  group: fang-564-json-validation-64k-confirmation-v1
   cancel-in-progress: false
 env:
   GOTOOLCHAIN: local
@@ -36,16 +36,16 @@ jobs:
       github.event.repository.owner.id == 174900658 &&
       github.event.repository.private == false &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/564-json-validation-first-slice-v1.1' &&
+      github.ref == 'refs/heads/bench/564-json-validation-64k-confirmation-v1' &&
       github.event.ref == github.ref &&
-      github.event.before == '05a936a025e77bb14fdfe39027c7aa78663a1d33' &&
+      github.event.before == '9c2cb0a56c208e0b2d50f82cc09a175bcde9890d' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
       github.event.forced == false &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 270
+    timeout-minutes: 180
     steps:
       - name: Confirm fixed hosted owner event
         run: |
@@ -55,7 +55,7 @@ jobs:
           test "$GITHUB_ACTOR" = hvckfy
           test "$GITHUB_ACTOR_ID" = 174900658
           test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/564-json-validation-first-slice-v1.1
+          test "$GITHUB_REF" = refs/heads/bench/564-json-validation-64k-confirmation-v1
           test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -70,7 +70,7 @@ jobs:
       - name: Verify entire exact source before execution
         run: |
           set -euo pipefail
-          printf '%s  %s\n' '9bcfdc873e54a080a2c374c13418541e49b3b883d2a4def7473aca6d730d9413' benchmarks/json-validation-research/verify_owner.py | sha256sum --strict -c
+          printf '%s  %s\n' '87d15c9020fa741e04c5367818160df43b1fd4a234ada28d84c7e3983c69e7a3' benchmarks/json-validation-research/verify_owner.py | sha256sum --strict -c
           python3 -I -B benchmarks/json-validation-research/verify_owner.py
           mkdir "$RUNNER_TEMP/564" "$RUNNER_TEMP/564/output" "$RUNNER_TEMP/564/bin" "$RUNNER_TEMP/564/raw"
       - name: Finite hosted source and harness controls
@@ -108,7 +108,7 @@ jobs:
           sha256sum client.go client_test.go profile_test.go "$RUNNER_TEMP/564/bin/client" > "$RUNNER_TEMP/564/output/client.sha256"
       - name: Independently build both exact proof-bound O3 copies
         run: bash benchmarks/json-validation-research/build-strict.sh
-      - name: Exact calibrated fixed offered rate, baseline A/A qualification and matched pairs
+      - name: Exact fixed 2048 RPS, both-image A/A qualification and matched 64 KiB pairs
         run: |
           set -euo pipefail
           init_ns="$(sudo readlink /proc/1/ns/cgroup)"
@@ -117,7 +117,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-564-json-first-slice-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fang-564-64k-confirmation-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/564/output/
           retention-days: 30
           if-no-files-found: warn

@@ -1,4 +1,4 @@
-"""Finite hosted-only controls for the exact initial research recipe."""
+"""Finite hosted-only controls for the exact targeted confirmation recipe."""
 import tempfile
 from pathlib import Path
 import subprocess
@@ -10,19 +10,57 @@ import native_gate as ng
 
 class Tests(unittest.TestCase):
     def test_payloads_and_budget(self):
+        self.assertEqual(measure.PLAN,{"ascii-64k":(2048,32768),"noop-64k":(2048,131072)})
+        self.assertEqual(measure.exact_plan(),(3200.0,6553600))
+        data=[]
         for cell in measure.CELLS:
             request,response=measure.payload(cell)
-            self.assertEqual(len(request),cell[2])
-            self.assertTrue(response)
+            self.assertEqual(len(request),65536)
+            self.assertEqual(response,b"ok")
+            data.append(request)
+        self.assertEqual(data[0],data[1])
+        self.assertEqual([x[1] for x in measure.CELLS],["validate-text","noop-body"])
+        self.assertEqual(measure.MIN_TICKS,200)
+        for label,bad in (("ascii-64k",(2048,49152)),("noop-64k",(2049,131072)),
+                          ("noop-64k",(2048,131073)),("noop-64k",(2048,262144))):
+            original=measure.PLAN[label]
+            try:
+                measure.PLAN[label]=bad
+                with self.assertRaises(ValueError): measure.exact_plan()
+            finally:
+                measure.PLAN[label]=original
+
+    def test_complete_both_image_qualification_and_no_posthoc_selection(self):
         cell=measure.CELLS[0]
-        rows=[{"server_exit":0,"count":32768,"measured":{"eligible":True,"rps":8000,
-              "server_cpu_ticks":500}} for _ in range(6)]
-        rate,count=measure.choose(cell,rows)
-        self.assertEqual(rate,4000)
-        self.assertGreaterEqual(count/rate,4)
-        self.assertEqual(count%16,0)
+        rate,count=measure.PLAN[cell[0]]
+        order=measure.qualification_order()
+        self.assertEqual(len(order),8)
+        self.assertEqual(set(order),{(rep,arm) for rep in (1,2) for arm in measure.ARMS})
+        rows=[{"rep":rep,"arm":arm,"part":"qualification","cell":cell[0],
+               "count":count,"offered_rate":rate,"server_exit":0,
+               "measured":{"eligible":True}} for rep,arm in order]
+        self.assertTrue(measure.qualification_pass(rows,cell))
+        for bad in (rows[:-1],rows+[rows[-1]],[rows[1],rows[0],*rows[2:]],
+                    [{**rows[0],"count":count+16},*rows[1:]],
+                    [{**rows[0],"offered_rate":rate+1},*rows[1:]]):
+            with self.assertRaises(ValueError): measure.qualification_pass(bad,cell)
         rows[0]["measured"]["eligible"]=False
-        with self.assertRaises(ValueError): measure.choose(cell,rows)
+        self.assertFalse(measure.qualification_pass(rows,cell))
+        match=[{"rep":rep,"arm":arm,"server_exit":0,"measured":{"eligible":False}}
+               for rep,arm in measure.matched_order()]
+        self.assertEqual(len(match),32)
+        self.assertEqual(measure.analyze(match),{"status":"nonclean-no-paired-inference","samples":32})
+        self.assertEqual(measure.analyze([match[1],match[0],*match[2:]])["status"],"incomplete")
+
+    def test_only_paced_warmup_exempt_from_cpu_tick_floor(self):
+        load={"client_limits":[]}
+        delta={"RetransSegs":0}
+        self.assertEqual(measure.phase_flags(load,199,delta,"measured"),["cpu-below-resolution"])
+        self.assertEqual(measure.phase_flags(load,200,delta,"measured"),[])
+        self.assertEqual(measure.phase_flags(load,1,delta,"warmup"),[])
+        self.assertEqual(measure.phase_flags({"client_limits":["client-cpu"]},1,{"RetransSegs":1},"warmup"),
+                         ["client-cpu","tcp-noise"])
+        with self.assertRaises(ValueError): measure.phase_flags(load,1,delta,"other")
 
     def test_exact_native_generated_outputs(self):
         with tempfile.TemporaryDirectory() as temp:

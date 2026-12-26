@@ -10,7 +10,14 @@ BASE="44a05d44f40c29222fc4e12f43330af151babfae"
 BASE_TREE="456f037e5a56e7f24012c2ed569e35e0861daadb"
 CANDIDATE="05a936a025e77bb14fdfe39027c7aa78663a1d33"
 CANDIDATE_TREE="4c7089be25e4a12170a040dd0decea7f20d8e365"
-REF="refs/heads/bench/564-json-validation-first-slice-v1.1"
+REF="refs/heads/bench/564-json-validation-64k-confirmation-v1"
+PRIOR="9c2cb0a56c208e0b2d50f82cc09a175bcde9890d"
+PRIOR_TREE="67cd8bb783a320941a59220cbb4d56399a59189b"
+CONFIRMATION_DELTA={"benchmarks/json-validation-research/README.md",
+                    "benchmarks/json-validation-research/measure.py",
+                    "benchmarks/json-validation-research/test_measure.py",
+                    "benchmarks/json-validation-research/verify_owner.py",
+                    ".github/workflows/controlled-benchmark.yml"}
 FIXED={
     "benchmarks/run.py": "ab8165835d0fb6728afcf841d7543f06950cfadf6416186467cfdf8ec6ee09a9",
     "benchmarks/client/main.go": "c9b34617feb8f416fbfed987595b88cfc85864250fb003a9602f8f80485236f9",
@@ -23,18 +30,18 @@ FIXED={
     "BUILD.bazel": "816c10431e184f826e9df4d922aa4a100eabf24a6228e6bb177869799989bdc3"
 }
 RESEARCH={
-    "benchmarks/json-validation-research/README.md": "2460dfc15437b13a1d462d7b695c954ac8dc7711b619e5cbf69179d2058e22bc",
+    "benchmarks/json-validation-research/README.md": "0529c8f29ab915b4ff7cd5de38bdaefb373a68fcffd8e349bf3905cb797b48b6",
     "benchmarks/json-validation-research/build-strict.sh": "7e74b6e7ef13f8ac38568821f5baf9c2a7634e52e0e0e5d590502f114e7e45df",
     "benchmarks/json-validation-research/check_native.py": "5e2edc2cce453d397637686137aca998a44f1c19922aae84d3ab006cf15a2dd8",
     "benchmarks/json-validation-research/client.go": "78e5a7e3e414dd04e59e490cc76ea3bde547fbc4f7bfe11f105d70c32e70d07c",
     "benchmarks/json-validation-research/client_test.go": "bc228773b045c0a9b45d3766e23fe2e4fa471fec177c6fa3e664b516e5a164be",
-    "benchmarks/json-validation-research/measure.py": "7b5c14438229463bc102b34d19d33c3f6b0565ed58a76545ee9e0d1e19d028d6",
+    "benchmarks/json-validation-research/measure.py": "f8f912e1a6cafc53179950e43b85f6fff6d13155bbc3385d4a028098b74beb8e",
     "benchmarks/json-validation-research/native_gate.py": "df1854ccf74e1e3b574b11b961c0ca2ab954dc624459ac0dde8eec884dc7edfc",
     "benchmarks/json-validation-research/profile_test.go": "c1434878e8ca114c2bfd269d46cc911cd2bd53164c75fada5e60a8201f8f69d0",
     "benchmarks/json-validation-research/strict_build_inputs.py": "54136b2970b7048d2723cd043df7ec1131fd4bc6ce8ea809a2446942293593ce",
     "benchmarks/json-validation-research/strict_graph.py": "e360dc34b1c7e6325d984ff74d6d525136718ee53accc8431d54d792c00d7576",
     "benchmarks/json-validation-research/strict_logic_inventory.json": "c4c52aacd7b5de15c43cd274b242c0c0173710f626fda92b96f7df5ed397e020",
-    "benchmarks/json-validation-research/test_measure.py": "0c2ff6109c5299d9771a965ca905a5d4ef95d652135dd5afc243d1819c554433",
+    "benchmarks/json-validation-research/test_measure.py": "6bdf3acbf8df26ac0d03df82bb62bad22f7dc3085ae8a5cc25518324521e618e",
     "benchmarks/json-validation-research/test_strict_build_inputs.py": "c4632846c0e06f72d7d3c1ebc2ce1b6bd14860d79d64e663d9deeb9485e3e167",
     "benchmarks/json-validation-research/validation_server.rt": "d523899ed6580eff2f3d7befa5fe586e43b95dc6666ae97a0b58a571900d5ace"
 }
@@ -50,7 +57,7 @@ def unique(items):
     return result
 def main():
     head=os.environ["GITHUB_SHA"]
-    require(re.fullmatch(r"[a-f0-9]{40}",head) and head not in (BASE,CANDIDATE)
+    require(re.fullmatch(r"[a-f0-9]{40}",head) and head not in (BASE,CANDIDATE,PRIOR)
             and os.environ["GITHUB_ACTIONS"]=="true" and os.environ["RUNNER_ENVIRONMENT"]=="github-hosted"
             and os.environ["GITHUB_REPOSITORY"]=="hvckfy/Rattle-Fang" and os.environ["GITHUB_REPOSITORY_ID"]=="1503609059"
             and os.environ["GITHUB_ACTOR"]==os.environ["GITHUB_TRIGGERING_ACTOR"]=="hvckfy"
@@ -64,10 +71,13 @@ def main():
     require(type(repo["id"]) is int and repo["id"]==1503609059 and repo["full_name"]=="hvckfy/Rattle-Fang"
             and type(repo["owner"]["id"]) is int and repo["owner"]["id"]==174900658 and repo["private"] is False
             and type(event["sender"]["id"]) is int and event["sender"]["id"]==174900658 and event["sender"]["login"]=="hvckfy"
-            and event["ref"]==REF and event["before"]==CANDIDATE and event["after"]==head
+            and event["ref"]==REF and event["before"]==PRIOR and event["after"]==head
             and event["created"] is False and event["deleted"] is False and event["forced"] is False)
     require(git("rev-parse","HEAD").decode().strip()==head
-            and git("rev-list","--parents","-n1",head).decode().split()==[head,CANDIDATE]
+            and git("rev-list","--parents","-n1",head).decode().split()==[head,PRIOR]
+            and git("rev-list","--parents","-n1",PRIOR).decode().split()==[PRIOR,CANDIDATE]
+            and git("rev-parse",PRIOR+"^{tree}").decode().strip()==PRIOR_TREE
+            and set(git("diff","--name-only",PRIOR,head).decode().splitlines())==CONFIRMATION_DELTA
             and git("rev-list","--parents","-n1",CANDIDATE).decode().split()==[CANDIDATE,BASE]
             and git("rev-parse",BASE+"^{tree}").decode().strip()==BASE_TREE
             and git("rev-parse",CANDIDATE+"^{tree}").decode().strip()==CANDIDATE_TREE
@@ -80,5 +90,5 @@ def main():
     for name,value in (FIXED|RESEARCH).items():
         path=ROOT/name
         require(path.is_file() and not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest()==value)
-    print("Exact owner push, candidate one-factor tree and sealed research inputs verified",flush=True)
+    print("Exact owner push, immutable prior refused research ancestry, candidate one-factor tree and sealed confirmation inputs verified",flush=True)
 if __name__=="__main__": main()
