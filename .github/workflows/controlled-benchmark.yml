@@ -1,14 +1,14 @@
-# RESEARCH BRANCH ONLY: one exact owner push, independent of #531 integration.
+# RESEARCH BRANCH ONLY: one exact owner push, #565 fixed-rate RSS ladder.
 # Neither this workflow nor the research driver is a merge candidate.
-name: 'Fang #531 stock Axum comparison (research only)'
+name: 'Fang #565 stock Axum RSS load ladder (research only)'
 on:
   push:
     branches:
-      - bench/531-owned-axum-comparison
+      - bench/565-rss-load-scaling-v1
 permissions:
   contents: read
 concurrency:
-  group: fang-531-owned-axum-comparison
+  group: fang-565-rss-load-scaling
   cancel-in-progress: false
 env:
   GOTOOLCHAIN: local
@@ -20,12 +20,13 @@ env:
   BASE_TREE: 8d8cdfe761bae0f9c159d08914b3f3b0d824e72c
   CANDIDATE: a0f1d3e39a83a2166fac3fb3bda1da8a60331d96
   CANDIDATE_TREE: f816f5654525a1aa260813c51e697e481501ec19
+  PRIOR_RESEARCH: 83b280238c14337cd93eb4be74496e44f9e00865
 defaults:
   run:
     shell: bash
 jobs:
   sample:
-    name: Strict exact legacy, owned and stock Axum mixed comparison
+    name: Strict exact legacy, owned and stock Axum 512-client RSS ladder
     if: >-
       github.repository == 'hvckfy/Rattle-Fang' &&
       github.repository_id == '1503609059' &&
@@ -38,9 +39,9 @@ jobs:
       github.event.repository.owner.id == 174900658 &&
       github.event.repository.private == false &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/531-owned-axum-comparison' &&
+      github.ref == 'refs/heads/bench/565-rss-load-scaling-v1' &&
       github.event.ref == github.ref &&
-      github.event.before == 'a0f1d3e39a83a2166fac3fb3bda1da8a60331d96' &&
+      github.event.before == '83b280238c14337cd93eb4be74496e44f9e00865' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
@@ -57,10 +58,11 @@ jobs:
           test "$GITHUB_ACTOR" = hvckfy
           test "$GITHUB_ACTOR_ID" = 174900658
           test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/531-owned-axum-comparison
+          test "$GITHUB_REF" = refs/heads/bench/565-rss-load-scaling-v1
           test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_RUN_ATTEMPT" = 1
-          python3 -I - <<'PY'
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          python3 -I -B - <<'PY'
           import json, os, re
           def require(ok):
               if not ok:
@@ -81,7 +83,7 @@ jobs:
                   and type(event["sender"]["id"]) is int and event["sender"]["id"]==174900658
                   and event["sender"]["login"]=="hvckfy")
           require(re.fullmatch(r"[a-f0-9]{40}",os.environ["GITHUB_SHA"]) is not None
-                  and event["ref"]==os.environ["GITHUB_REF"] and event["before"]==os.environ["CANDIDATE"]
+                  and event["ref"]==os.environ["GITHUB_REF"] and event["before"]==os.environ["PRIOR_RESEARCH"]
                   and event["after"]==os.environ["GITHUB_SHA"]
                   and event["created"] is False and event["deleted"] is False and event["forced"] is False)
           PY
@@ -94,15 +96,15 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --strict -c <<'HASH'
-          2c5ba640ff0461d9017d0c225e2f4a9ef58dec0983d953d9c7ff056830bf1c35  benchmarks/completion-axum-research/verify_owner.py
+          f81f39da18e048a0705e8badaf5c4eb698474c4bcc93bff4a29de2bed0b3eb54  benchmarks/completion-axum-research/verify_rss_owner.py
           HASH
-          python3 -I benchmarks/completion-axum-research/verify_owner.py
+          python3 -I -B benchmarks/completion-axum-research/verify_rss_owner.py
       - name: Create isolated evidence roots and finite source/design controls
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/comparison-output" "$RUNNER_TEMP/comparison-bin" "$RUNNER_TEMP/comparison-raw"
-          python3 -I -m unittest discover -s benchmarks/completion-axum-research -p 'test_*.py'
-          python3 -I -m unittest discover -s benchmarks -p 'test_run.py'
+          python3 -I -B -m unittest discover -s benchmarks/completion-axum-research -p 'test_*.py'
+          python3 -I -B -m unittest discover -s benchmarks -p 'test_run.py'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -123,7 +125,7 @@ jobs:
           set -euo pipefail
           test "$(go env GOVERSION)" = go1.26.12
           unset GOFLAGS
-          python3 -I benchmarks/completion-axum-research/precision_client.py prepare --directory "$RUNNER_TEMP/comparison-precision"
+          python3 -I -B benchmarks/completion-axum-research/precision_client.py prepare --directory "$RUNNER_TEMP/comparison-precision"
           (
             cd "$RUNNER_TEMP/comparison-precision"
             go test -count=1 main.go main_test.go
@@ -132,11 +134,11 @@ jobs:
             cd "$RUNNER_TEMP/comparison-precision"
             go build -trimpath -o "$RUNNER_TEMP/comparison-bin/client" main.go
           )
-          python3 -I benchmarks/completion-axum-research/precision_client.py bind --directory "$RUNNER_TEMP/comparison-precision" \
+          python3 -I -B benchmarks/completion-axum-research/precision_client.py bind --directory "$RUNNER_TEMP/comparison-precision" \
             --binary "$RUNNER_TEMP/comparison-bin/client" --test-log "$RUNNER_TEMP/comparison-output/precision-client-tests.log" \
             --output "$RUNNER_TEMP/comparison-output/precision-client.json"
       - name: Both exact O3 no-fallback Fang source/graph/verdict/publication images
-        run: bash benchmarks/completion-axum-research/build-fang.sh
+        run: bash benchmarks/completion-axum-research/rss-build-fang.sh
       - name: Build original unmodified locked stock Axum fixture
         working-directory: benchmarks/axum
         run: |
@@ -154,29 +156,32 @@ jobs:
           cargo build --release --locked 2>&1 | tee "$output/cargo-build.log"
           cargo tree --locked > "$output/cargo-tree.log"
           install -m 755 "$CARGO_TARGET_DIR/release/axum-server" "$RUNNER_TEMP/comparison-bin/axum"
-          python3 -I ../completion-axum-research/axum_receipt.py --output "$output" \
+          python3 -I -B ../completion-axum-research/axum_receipt.py --output "$output" \
             --binary "$RUNNER_TEMP/comparison-bin/axum" --published "$CARGO_TARGET_DIR/release/axum-server"
           git diff --exit-code -- Cargo.lock Cargo.toml rust-toolchain.toml src/main.rs
-      - name: Old A/A qualification then all six arms in isolated loopback
+      - name: Fixed all-system qualification then admitted whole-rate arms and separate memory diagnostics
         run: |
           set -euo pipefail
-          sudo ip netns add fang-531-axum-comparison
+          test -n "${ImageVersion:-}"
+          init_ns="$(sudo readlink /proc/1/ns/cgroup)"
+          [[ "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]
+          sudo ip netns add fang-565-rss-scaling
           cleanup() {
             status=$?
             trap - EXIT
-            if ! sudo ip netns del fang-531-axum-comparison; then exit 1; fi
+            if ! sudo ip netns del fang-565-rss-scaling; then exit 1; fi
             exit "$status"
           }
           trap cleanup EXIT
-          sudo ip -n fang-531-axum-comparison link set lo up
+          sudo ip -n fang-565-rss-scaling link set lo up
           # Only fixed metadata and tool PATH/HOME for the supervisor.
           # The comparison itself gives measured children an even smaller environment.
           sudo bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
-            nsenter --net=/run/netns/fang-531-axum-comparison --setuid "$(id -u)" --setgid "$(id -g)" \
+            nsenter --net=/run/netns/fang-565-rss-scaling --setuid "$(id -u)" --setgid "$(id -g)" \
             env -i "PATH=$PATH" "HOME=$HOME" "RATTLE_COMMIT=$RATTLE_COMMIT" \
-              "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
-              "ImageVersion=${ImageVersion:-unknown}" \
-              python3 -I benchmarks/completion-axum-research/measure.py \
+              "GITHUB_SHA=$GITHUB_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+              "ImageVersion=$ImageVersion" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" \
+              python3 -I -B benchmarks/completion-axum-research/rss_measure.py \
               --head "$CANDIDATE" --precision-receipt "$RUNNER_TEMP/comparison-output/precision-client.json" \
               --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output" \
             2>&1 | tee "$RUNNER_TEMP/comparison-output/harness.log"
@@ -188,11 +193,11 @@ jobs:
           else
             echo "No complete qualified comparison; see exact earlier gate/receipt. No merge clearance from this study." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Retain strict native proof/stock build/precision/qualifier and raw mixed arrays
+      - name: Retain strict native proof/stock build/precision/qualifications, raw arrays and separate memory receipts
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-531-axum-comparison-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fang-565-rss-scaling-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/comparison-output/
           retention-days: 30
           if-no-files-found: warn
