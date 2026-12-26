@@ -1,0 +1,37 @@
+/* The first request of each new connection, and every thread switch on the server CPU. $1 is the server port, $2 the CPU. */
+BEGIN { printf("READY\n"); }
+tracepoint:sock:inet_sock_set_state
+/args->sport == $1 && args->newstate == 1/
+{ @step[args->dport] = 1; printf("E %ld %d\n", nsecs, args->dport); }
+kretprobe:inet_csk_accept
+/retval != 0/
+{
+  $sk = (struct sock *)retval;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  if ($sk->__sk_common.skc_num == $1 && @step[$far]) { printf("A %ld %d\n", nsecs, $far); }
+}
+kprobe:sock_def_readable
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  if ($sk->__sk_common.skc_num == $1 && @step[$far] == 1) { @step[$far] = 2; printf("D %ld %d\n", nsecs, $far); }
+}
+kprobe:tcp_recvmsg
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  if ($sk->__sk_common.skc_num == $1 && @step[$far]) { printf("R %ld %d %d\n", nsecs, $far, tid); }
+}
+kprobe:tcp_sendmsg
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  if ($sk->__sk_common.skc_num == $1 && @step[$far]) { delete(@step[$far]); printf("W %ld %d\n", nsecs, $far); }
+}
+tracepoint:sched:sched_switch
+/cpu == $2/
+{ printf("S %ld %d %d %s\n", nsecs, args->prev_pid, args->next_pid, args->next_comm); }
+tracepoint:sched:sched_wakeup
+/args->target_cpu == $2/
+{ printf("K %ld %d\n", nsecs, args->pid); }
+END { clear(@step); }

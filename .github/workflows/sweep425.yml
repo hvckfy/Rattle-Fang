@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [sweep]
+        kind: [first]
         sample: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -38,13 +38,15 @@ jobs:
           path: ${{ runner.temp }}/bin
       - name: Prepare
         run: |
+          sudo apt-get update -q >/dev/null && sudo apt-get install -qy bpftrace >/dev/null
+          bpftrace --version
           chmod +x "$RUNNER_TEMP"/bin/*
           cp "$RUNNER_TEMP/bin/fang" "$RUNNER_TEMP/bin/same"
           sha256sum "$RUNNER_TEMP"/bin/*
       - name: Measure in a separate network namespace
         run: |
           grep -m1 'model name' /proc/cpuinfo; uname -r
-          names=(fang same rare often axum)
+          names=(fang rare axum)
           servers=(); for name in "${names[@]}"; do servers+=("$name=$RUNNER_TEMP/bin/$name"); done
           sudo ip netns add side
           sudo ip -n side link set lo up
