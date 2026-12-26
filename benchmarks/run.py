@@ -440,8 +440,8 @@ def observe_client(command, out, err, env, port, identity, enabled, telemetry):
 def placements(cpus, root=Path("/sys/devices/system/cpu")):
     """Share all CPUs, give server and client disjoint halves, or give the server a single CPU.
 
-    The halves keep the threads of a core on one side. The single CPU leaves the client enough CPU time to
-    show the tail of the server, but its core also runs a client thread when the core has two.
+    The halves keep the threads of a core on one side. The single CPU is meant to leave the client more spare
+    CPU time. It does not isolate the server: its core also runs a client thread when the core has two.
     """
     cores = {}
     for cpu in cpus:
