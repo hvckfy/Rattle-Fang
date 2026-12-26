@@ -1,0 +1,293 @@
+#![dialect(Rust)]
+
+// Research fixture only: one bounded application-owned timer queue.
+// Nonmergeable post-scope allocator diagnostic image. Original owner queue,
+// wire path and six passive observations are byte-identical to the prior fixture.
+// The sole extra intervention is main-thread std::alloc::release_kept, after
+// both thread scopes return. No production edits or queue shrink.
+use fang::{ApplicationError, CompletionConfig, CompletionSender, ConcurrentConfig,
+    Response, RouterBuilder, Server, ServerConfig, Status};
+use std::collections::VecDeque;
+use std::io::{self, Read};
+use std::mem::{align_of, size_of};
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const JSON: &[u8] = b"{\"message\":\"Hello, World!\"}";
+const EXTRA: usize = 1024;
+const MAX_SUBMISSIONS: usize = 1_000_000;
+const SNAPSHOTS: usize = 6;
+// One atomic contains completed count and last producer checkpoint. State
+// in the queue is sampled under its existing mutex, not at a global barrier.
+const STAGES: usize = 8;
+
+struct Job {
+    due: Instant,
+    sender: CompletionSender,
+}
+struct State {
+    jobs: VecDeque<Job>,
+    closed: bool,
+    submitted: usize,
+    taken: usize,
+    max_queued: usize,
+}
+struct Coordinator {
+    state: Mutex<State>,
+    available: Condvar,
+    failed: AtomicBool,
+    progress: AtomicUsize,
+}
+
+fn finish(mut sender: CompletionSender) -> Result<(), ApplicationError> {
+    if !sender.set_status(Status::Ok) { return Err(ApplicationError::Internal); }
+    sender.content_type(b"application/json").map_err(|_| ApplicationError::Internal)?;
+    if !sender.append(JSON) { return Err(ApplicationError::Internal); }
+    match sender.publish() {
+        Ok(true) => Ok(()),
+        _ => Err(ApplicationError::Internal),
+    }
+}
+
+// Byte-exact semantic operations of finish(), with one last-checkpoint store
+// after each successful step. A store is NOT a census of the Cell/receiver.
+fn finish_observed(mut sender: CompletionSender, progress: &AtomicUsize, done: usize)
+    -> Result<(), ApplicationError> {
+    if !sender.set_status(Status::Ok) { return Err(ApplicationError::Internal); }
+    progress.store(done * STAGES + 2, Ordering::Release);
+    sender.content_type(b"application/json").map_err(|_| ApplicationError::Internal)?;
+    progress.store(done * STAGES + 3, Ordering::Release);
+    if !sender.append(JSON) { return Err(ApplicationError::Internal); }
+    progress.store(done * STAGES + 4, Ordering::Release);
+    match sender.publish() {
+        Ok(true) => Ok(()),
+        _ => Err(ApplicationError::Internal),
+    }
+}
+
+impl Coordinator {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(State { jobs: VecDeque::new(), closed: false,
+                submitted: 0, taken: 0, max_queued: 0 }),
+            available: Condvar::new(),
+            failed: AtomicBool::new(false),
+            progress: AtomicUsize::new(0),
+        }
+    }
+
+    fn submit(&self, sender: CompletionSender, delay: Duration) -> Result<(), ApplicationError> {
+        // Queue order is due order: every admitted job has the same delay,
+        // and its monotonic due time is assigned under this short lock.
+        // Leave one place in the cap for the worker's owned job.
+        let mut state = self.state.lock().map_err(|_| ApplicationError::Internal)?;
+        if state.closed || state.jobs.len() >= EXTRA - 1 || state.submitted >= MAX_SUBMISSIONS {
+            self.failed.store(true, Ordering::Release);
+            return Err(ApplicationError::Internal);
+        }
+        let now = Instant::try_now().map_err(|_| ApplicationError::Internal)?;
+        let due = now.checked_add(delay).ok_or(ApplicationError::Internal)?;
+        state.jobs.push_back(Job { due, sender });
+        state.submitted += 1;
+        let len = state.jobs.len();
+        if len > state.max_queued { state.max_queued = len; }
+        drop(state);
+        self.available.notify_one();
+        Ok(())
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        // The supervisor closes stdin only after every client has exited.
+        if !state.jobs.is_empty() { self.failed.store(true, Ordering::Release); }
+        drop(state);
+        self.available.notify_all();
+    }
+
+    fn next(&self, done: usize) -> Option<Job> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.closed { return None; }
+            if let Some(job) = state.jobs.pop_front() {
+                // The queue count and producer-taken checkpoint share the
+                // existing lock. Each job is removed exactly once.
+                state.taken += 1;
+                self.progress.store(done * STAGES + 1, Ordering::Release);
+                return Some(job);
+            }
+            state = self.available.wait(state).unwrap();
+        }
+    }
+
+    fn serve(&self, stop: &AtomicBool) {
+        let mut done = 0;
+        while let Some(job) = self.next(done) {
+            // Fixed delay and FIFO allow one sleep until the earliest due
+            // job; no polling and no network worker sleeps on the result.
+            thread::sleep(job.due.saturating_duration_since(Instant::now()));
+            if stop.load(Ordering::Acquire) {
+                self.failed.store(true, Ordering::Release);
+                return;
+            }
+            if finish_observed(job.sender, &self.progress, done).is_err() {
+                self.failed.store(true, Ordering::Release);
+            } else {
+                done += 1;
+                // Sender has returned from successful publish; receiver and
+                // last charged owner may still exist. Do not equate this with refund.
+                self.progress.store(done * STAGES, Ordering::Release);
+            }
+        }
+    }
+
+    // Only called by main after the outer scope has returned. Keep the queue
+    // and router alive on both sides of the intervention; no shrink or drop.
+    fn joined_receipt(&self, stage: usize, expected: usize) -> io::Result<()> {
+        let state = self.state.lock().unwrap();
+        let packed = self.progress.load(Ordering::Acquire);
+        if !state.closed || !state.jobs.is_empty()
+            || self.failed.load(Ordering::Acquire)
+            || state.submitted != expected || state.taken != expected
+            || packed != expected * STAGES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let capacity = state.jobs.capacity();
+        let peak = state.max_queued;
+        let submitted = state.submitted;
+        let taken = state.taken;
+        let queued = state.jobs.len();
+        drop(state);
+        println!("RSS-POSTJOIN 1 {} {} {} {} {} {} {} {} {} {}",
+            stage, capacity, submitted, taken, peak, packed / STAGES,
+            packed % STAGES, queued, 1, 0);
+        Ok(())
+    }
+
+    fn observe(&self, sequence: usize) {
+        let state = self.state.lock().unwrap();
+        let queued = state.jobs.len();
+        let capacity = state.jobs.capacity();
+        let submitted = state.submitted;
+        let taken = state.taken;
+        let peak = state.max_queued;
+        let packed = self.progress.load(Ordering::Acquire);
+        let failed = self.failed.load(Ordering::Acquire);
+        let closed = state.closed;
+        drop(state);
+        let completed = packed / STAGES;
+        let phase = packed % STAGES;
+        let failed_word = if failed { 1 } else { 0 };
+        let closed_word = if closed { 1 } else { 0 };
+        // Bounded scalar-only output, outside the queue lock. The logical
+        // queued sender has no Response before finish; phase 4 means append
+        // succeeded but publication may already be moving it to the Cell.
+        println!("RSS-OWNER 1 {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            sequence, queued, capacity, submitted, taken, peak, completed, phase,
+            failed_word, closed_word, size_of::<Job>(), align_of::<Job>(),
+            size_of::<CompletionSender>(), align_of::<CompletionSender>(),
+            size_of::<Response>(), JSON.len());
+    }
+}
+
+fn main() -> io::Result<()> {
+    // The pinned harness sends the same strict flags to both fixtures.
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let mut workers = false;
+    let mut mixed = false;
+    let mut deferred = false;
+    let mut delay = None;
+    let mut expected = None;
+    while let Some(option) = args.next_bytes() {
+        if option == b"--workers=64" && !workers { workers = true; }
+        else if option == b"--mixed" && !mixed { mixed = true; }
+        else if option == b"--deferred" && !deferred { deferred = true; }
+        else if option == b"--wait-ms=20" && delay.is_none() { delay = Some(Duration::from_millis(20)); }
+        else if option == b"--allocator-rate=1000" && expected.is_none() { expected = Some(9216usize); }
+        else if option == b"--allocator-rate=8000" && expected.is_none() { expected = Some(25088usize); }
+        else { return Err(io::ErrorKind::InvalidInput.into()); }
+    }
+    let Some(delay) = delay else { return Err(io::ErrorKind::InvalidInput.into()); };
+    let Some(expected) = expected else { return Err(io::ErrorKind::InvalidInput.into()); };
+    if !workers || !mixed || !deferred { return Err(io::ErrorKind::InvalidInput.into()); }
+    let queue = Arc::new(Coordinator::new());
+    let handler_queue = queue.clone();
+    let mut builder = RouterBuilder::new(&[]);
+    builder.add_pattern_with_context(b"GET", b"/plaintext", |_, _| Response::text("Hello, World!"), &[]).unwrap();
+    builder.add_pattern_with_completion(b"GET", b"/json", JSON.len(), move |_, _, sender| {
+        if delay == Duration::ZERO { finish(sender) }
+        else { handler_queue.submit(sender, delay) }
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    let limits = ConcurrentConfig { workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO };
+    let completion = CompletionConfig {
+        extra_count: EXTRA,
+        initialized_bytes: EXTRA * (16512 + 2 * JSON.len()),
+    };
+    thread::scope(|scope| -> io::Result<()> {
+        let coordinator = if delay == Duration::ZERO { None } else {
+            Some(scope.spawn(|| queue.serve(&stop)))
+        };
+        let control = scope.spawn(|| {
+            let mut input = [0u8; 1];
+            let mut sequence = 0;
+            let result = loop {
+                match io::stdin().read(&mut input) {
+                    Ok(1) if input[0] == b'D' && sequence == SNAPSHOTS => break Ok(()),
+                    Ok(1) if input[0] == b'S' && sequence < SNAPSHOTS => {
+                        sequence += 1;
+                        queue.observe(sequence);
+                    }
+                    Ok(_) => {
+                        println!("RSS-CONTROL-REFUSED 1 {}", sequence);
+                        break Err(io::Error::from(io::ErrorKind::InvalidData));
+                    },
+                    Err(error) => break Err(error),
+                }
+            };
+            stop.store(true, Ordering::Release);
+            queue.close();
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent_with_completion(&router, &stop, limits, completion);
+        control.join().unwrap()?;
+        if let Some(worker) = coordinator { worker.join().unwrap(); }
+        served?;
+        if queue.failed.load(Ordering::Acquire) { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(())
+    })?;
+
+    // scope() waits for the scoped TLS destructors, unlike join() alone.
+    // The supervisor then waits for the sole actual kernel TID and unchanged
+    // process/FD identity before sending C or R. It cannot admit a request.
+    queue.joined_receipt(1, expected)?;
+    let mut input = [0u8; 1];
+    match io::stdin().read(&mut input) {
+        Ok(1) if input[0] == b'C' => {},
+        Ok(1) if input[0] == b'R' => { std::alloc::release_kept(); },
+        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+        Err(error) => return Err(error),
+    }
+    queue.joined_receipt(2, expected)?;
+    match io::stdin().read(&mut input) {
+        Ok(1) if input[0] == b'X' => {},
+        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+        Err(error) => return Err(error),
+    }
+    // Require exact command end; reject an extra/repeated command.
+    match io::stdin().read(&mut input) {
+        Ok(0) => {},
+        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+        Err(error) => return Err(error),
+    }
+    drop(router);
+    drop(queue);
+    Ok(())
+}

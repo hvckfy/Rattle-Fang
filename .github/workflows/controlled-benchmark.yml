@@ -1,14 +1,14 @@
-# RESEARCH BRANCH ONLY: one exact owner push, #565 passive queue/residency diagnostic.
+# RESEARCH BRANCH ONLY: one exact owner push, #565 post-outer-scope allocator diagnostic.
 # Neither this workflow nor the research driver is a merge candidate.
-name: 'Fang #565 passive owner residency (research only)'
+name: 'Fang #565 post-scope allocator residency (research only)'
 on:
   push:
     branches:
-      - bench/565-passive-owner-residency-v1
+      - bench/565-postjoin-allocator-v1
 permissions:
   contents: read
 concurrency:
-  group: fang-565-passive-owner-residency
+  group: fang-565-postjoin-allocator
   cancel-in-progress: false
 env:
   GOTOOLCHAIN: local
@@ -20,13 +20,13 @@ env:
   BASE_TREE: 8d8cdfe761bae0f9c159d08914b3f3b0d824e72c
   CANDIDATE: a0f1d3e39a83a2166fac3fb3bda1da8a60331d96
   CANDIDATE_TREE: f816f5654525a1aa260813c51e697e481501ec19
-  PRIOR_RESEARCH: 0b7e15ad2c64351f994526e9a3051b9cf7bf9e91
+  PRIOR_RESEARCH: 6fdb2cafae4ca52ba83e3de25f72c3e2c53da547
 defaults:
   run:
     shell: bash
 jobs:
   sample:
-    name: Strict exact legacy, owned and separate observed fixture
+    name: Strict original U and separate same-image post-scope allocator diagnostic
     if: >-
       github.repository == 'hvckfy/Rattle-Fang' &&
       github.repository_id == '1503609059' &&
@@ -39,9 +39,9 @@ jobs:
       github.event.repository.owner.id == 174900658 &&
       github.event.repository.private == false &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/565-passive-owner-residency-v1' &&
+      github.ref == 'refs/heads/bench/565-postjoin-allocator-v1' &&
       github.event.ref == github.ref &&
-      github.event.before == '0b7e15ad2c64351f994526e9a3051b9cf7bf9e91' &&
+      github.event.before == '6fdb2cafae4ca52ba83e3de25f72c3e2c53da547' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
@@ -58,7 +58,7 @@ jobs:
           test "$GITHUB_ACTOR" = hvckfy
           test "$GITHUB_ACTOR_ID" = 174900658
           test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/565-passive-owner-residency-v1
+          test "$GITHUB_REF" = refs/heads/bench/565-postjoin-allocator-v1
           test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -96,9 +96,9 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --strict -c <<'HASH'
-          369c39369cb22875ce009ee89ecabf059dc074ec00a6e6d9e49ebc0389be5b44  benchmarks/completion-axum-research/verify_owner_residency.py
+          288a432870381a436836b21affd67d84333993d109b066dd33f04d6a63b88124  benchmarks/completion-axum-research/verify_owner_allocator.py
           HASH
-          python3 -I -B benchmarks/completion-axum-research/verify_owner_residency.py
+          python3 -I -B benchmarks/completion-axum-research/verify_owner_allocator.py
       - name: Create isolated evidence roots and finite source/design controls
         run: |
           set -euo pipefail
@@ -137,9 +137,9 @@ jobs:
           python3 -I -B benchmarks/completion-axum-research/precision_client.py bind --directory "$RUNNER_TEMP/comparison-precision" \
             --binary "$RUNNER_TEMP/comparison-bin/client" --test-log "$RUNNER_TEMP/comparison-output/precision-client-tests.log" \
             --output "$RUNNER_TEMP/comparison-output/precision-client.json"
-      - name: Three exact O3 no-fallback Fang source/graph/verdict/publication images
-        run: bash benchmarks/completion-axum-research/rss-build-owned-observed.sh
-      - name: Fixed two mirrored six-arm diagnostic blocks (no production ranking)
+      - name: Three exact O3 no-fallback original U and separate I source/graph/verdict/publication images
+        run: bash benchmarks/completion-axum-research/rss-build-owned-allocator.sh
+      - name: Fixed two mirrored four-arm allocator diagnostic blocks (no performance ranking)
         run: |
           set -euo pipefail
           test -n "${ImageVersion:-}"
@@ -205,29 +205,29 @@ jobs:
               "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" "ImageVersion=$ImageVersion" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" \
               "FANG_RESEARCH_INIT_NET_NS=$init_net" "FANG_RESEARCH_EXPECT_NET_NS=$expected_net" \
               "FANG_RESEARCH_UID=$uid" "FANG_RESEARCH_GID=$gid" \
-              python3 -I -B benchmarks/completion-axum-research/owner_measure.py \
+              python3 -I -B benchmarks/completion-axum-research/allocator_measure.py \
               --precision-receipt "$RUNNER_TEMP/comparison-output/precision-client.json" \
               --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output" \
             2>&1 | tee "$RUNNER_TEMP/comparison-output/harness.log"
-      - name: Verify actual isolated namespace removal against retained owner receipt
+      - name: Verify actual isolated namespace removal against retained allocator receipt
         run: |
           set -euo pipefail
-          python3 -I -B benchmarks/completion-axum-research/owner_measure.py --verify-cleanup \
+          python3 -I -B benchmarks/completion-axum-research/allocator_measure.py --verify-cleanup \
             --precision-receipt "$RUNNER_TEMP/comparison-output/precision-client.json" \
             --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output"
       - name: Publish scoped summary (no automatic clearance)
         if: ${{ always() }}
         run: |
-          if [[ -f "$RUNNER_TEMP/comparison-output/summary.md" && -f "$RUNNER_TEMP/comparison-output/owner-cleanup-verified.json" ]]; then
+          if [[ -f "$RUNNER_TEMP/comparison-output/summary.md" && -f "$RUNNER_TEMP/comparison-output/allocator-cleanup-verified.json" ]]; then
             cat "$RUNNER_TEMP/comparison-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "No complete diagnostic; see exact earlier gate/receipt. No merge clearance from this study." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Retain strict U/I native proof/precision, all raw arrays and separate owner/memory receipts
+      - name: Retain strict U/I proof/precision, raw arrays and post-scope allocator receipts
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-565-passive-owner-residency-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fang-565-postjoin-allocator-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/comparison-output/
           retention-days: 30
           if-no-files-found: warn

@@ -377,6 +377,8 @@ FIXTURE_PINS = {
               "sha256": "330dae71ba5dca38774320ace829f6e3dad45a0c7fa7de72bb4bec499e298568"},
     "owned-observed": {"git_blob": "7ac8d7ea5636332fc2f8f2bba18e4af9fde78154", "bytes": 10267,
                        "sha256": "fd378717d92d806c2db61eb72845b01549d1a61fec1d40221ac197fccb20ccf0"},
+    "owned-allocator-postjoin": {"git_blob": "cd3b85b31007993da4be39416f02a70f11e860f1", "bytes": 12819,
+                                "sha256": "907fbfd56ad77c51924f2c57c15d1a1863048f443cab868f30382a60e41c4403"},
 }
 
 
@@ -386,7 +388,8 @@ def fixture_bytes(kind, repo, owned_fixture):
         require(owned_fixture is None, "ordinary arm must not take an owned source")
         origin = repo / "benchmarks" / "fang_server.rt"
     else:
-        expected_name = "owned_server.rt" if kind == "owned" else "owned_observed_server.rt"
+        expected_name = {"owned":"owned_server.rt","owned-observed":"owned_observed_server.rt",
+                         "owned-allocator-postjoin":"owned_allocator_postjoin_server.rt"}[kind]
         require(owned_fixture is not None and owned_fixture.is_absolute()
                 and owned_fixture.name == expected_name, "missing exact owned source")
         origin = owned_fixture
