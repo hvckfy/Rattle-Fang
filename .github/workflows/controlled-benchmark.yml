@@ -1,14 +1,14 @@
-# RESEARCH BRANCH ONLY: one exact owner push, #565 fixed-rate RSS ladder.
+# RESEARCH BRANCH ONLY: one exact owner push, #565 method qualification; no server ranking.
 # Neither this workflow nor the research driver is a merge candidate.
-name: 'Fang #565 stock Axum RSS load ladder (research only)'
+name: 'Fang #565 timerfd generator same-host qualification (research only)'
 on:
   push:
     branches:
-      - bench/565-rss-load-scaling-v1.1
+      - bench/565-timerfd-pacer-qualification-v1.2
 permissions:
   contents: read
 concurrency:
-  group: fang-565-rss-load-scaling
+  group: fang-565-timerfd-pacer-qualification-v1.2
   cancel-in-progress: false
 env:
   GOTOOLCHAIN: local
@@ -20,13 +20,13 @@ env:
   BASE_TREE: 8d8cdfe761bae0f9c159d08914b3f3b0d824e72c
   CANDIDATE: a0f1d3e39a83a2166fac3fb3bda1da8a60331d96
   CANDIDATE_TREE: f816f5654525a1aa260813c51e697e481501ec19
-  PRIOR_RESEARCH: 83b280238c14337cd93eb4be74496e44f9e00865
+  PRIOR_RESEARCH: 0b7e15ad2c64351f994526e9a3051b9cf7bf9e91
 defaults:
   run:
     shell: bash
 jobs:
   sample:
-    name: Strict exact legacy, owned and stock Axum 512-client RSS ladder
+    name: Strict exact 512-client spin and zero-spin generator qualification
     if: >-
       github.repository == 'hvckfy/Rattle-Fang' &&
       github.repository_id == '1503609059' &&
@@ -39,9 +39,9 @@ jobs:
       github.event.repository.owner.id == 174900658 &&
       github.event.repository.private == false &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/565-rss-load-scaling-v1.1' &&
+      github.ref == 'refs/heads/bench/565-timerfd-pacer-qualification-v1.2' &&
       github.event.ref == github.ref &&
-      github.event.before == '83b280238c14337cd93eb4be74496e44f9e00865' &&
+      github.event.before == '0b7e15ad2c64351f994526e9a3051b9cf7bf9e91' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
@@ -58,12 +58,15 @@ jobs:
           test "$GITHUB_ACTOR" = hvckfy
           test "$GITHUB_ACTOR_ID" = 174900658
           test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/565-rss-load-scaling-v1.1
+          test "$GITHUB_REF" = refs/heads/bench/565-timerfd-pacer-qualification-v1.2
           test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          grep -qx 'VERSION_ID="24.04"' /etc/os-release
           python3 -I -B - <<'PY'
-          import json, os, re
+          import json, os, re, time
           def require(ok):
               if not ok:
                   raise SystemExit("research owner/event provenance refused")
@@ -86,6 +89,8 @@ jobs:
                   and event["ref"]==os.environ["GITHUB_REF"] and event["before"]==os.environ["PRIOR_RESEARCH"]
                   and event["after"]==os.environ["GITHUB_SHA"]
                   and event["created"] is False and event["deleted"] is False and event["forced"] is False)
+          with open(os.environ["GITHUB_ENV"],"a") as out:
+              print("FANG_PACER_START_NS="+str(time.monotonic_ns()),file=out)
           PY
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -96,13 +101,20 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --strict -c <<'HASH'
-          0363d9a3a987d456a6ad13460d22e1c4df508735a327c43a2c10b30e2da11a0d  benchmarks/completion-axum-research/verify_rss_owner.py
+          f1ca27287a685594a29ba6715877d35cd34ac42ea410a9c577c521fa673fe282  benchmarks/completion-axum-research/PACER-QUALIFICATION.md
+          c10dc0e9c69f2a28bd012ed5f53eaa892b534b57e41fe9aaeda728ebfdbd6adf  benchmarks/completion-axum-research/pacer/main.go
+          3e28031713407b2a234128f3d5302aec55d289a357e26936eeb6034e119e92c4  benchmarks/completion-axum-research/pacer/main_test.go
+          be2fd22913603d0283c0862227e076719a0e136be4417fa881d3df28ea9ca037  benchmarks/completion-axum-research/pacer_client.py
+          214ac4f3d17b01e4ee82e3af71c0069d7d7b25b0d3fc1f2281c2a2a16b684b08  benchmarks/completion-axum-research/pacer_measure.py
+          8558d114e0ed80a6fe7e6a960045bdae58fd13f4b6c47bec26718cd9acc52fd3  benchmarks/completion-axum-research/test_pacer_measure.py
+          c843ccff9c278f52e7055b26c88cfa57786f42c3799ba29aada1ef3df143bca1  benchmarks/completion-axum-research/verify_pacer_owner.py
           HASH
-          python3 -I -B benchmarks/completion-axum-research/verify_rss_owner.py
+          python3 -I -B benchmarks/completion-axum-research/verify_pacer_owner.py
       - name: Create isolated evidence roots and finite source/design controls
         run: |
           set -euo pipefail
-          mkdir "$RUNNER_TEMP/comparison-output" "$RUNNER_TEMP/comparison-bin" "$RUNNER_TEMP/comparison-raw"
+          mkdir -m 700 "$RUNNER_TEMP/comparison-output" "$RUNNER_TEMP/comparison-bin" "$RUNNER_TEMP/comparison-raw"
+          printf '%s\n' "$FANG_PACER_START_NS" > "$RUNNER_TEMP/comparison-output/job-start.txt"
           python3 -I -B -m unittest discover -s benchmarks/completion-axum-research -p 'test_*.py'
           python3 -I -B -m unittest discover -s benchmarks -p 'test_run.py'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
@@ -137,6 +149,25 @@ jobs:
           python3 -I -B benchmarks/completion-axum-research/precision_client.py bind --directory "$RUNNER_TEMP/comparison-precision" \
             --binary "$RUNNER_TEMP/comparison-bin/client" --test-log "$RUNNER_TEMP/comparison-output/precision-client-tests.log" \
             --output "$RUNNER_TEMP/comparison-output/precision-client.json"
+      - name: Materialize, test both fixed methods, and bind common instrumented generator images
+        run: |
+          set -euo pipefail
+          test "$(go env GOVERSION)" = go1.26.12
+          unset GOFLAGS
+          output="$RUNNER_TEMP/comparison-output"
+          python3 -I -B benchmarks/completion-axum-research/pacer_client.py prepare --directory "$RUNNER_TEMP/comparison-pacer"
+          for method in spin200 one-shot-timerfd-zero-spin; do
+            (
+              cd "$RUNNER_TEMP/comparison-pacer"
+              go test -count=1 -ldflags "-X main.researchPacer=$method" main.go main_test.go
+            ) 2>&1 | tee "$output/$method-tests.log"
+            (
+              cd "$RUNNER_TEMP/comparison-pacer"
+              go build -trimpath -ldflags "-X main.researchPacer=$method" -o "$RUNNER_TEMP/comparison-bin/pacer-$method" main.go
+            )
+          done
+          python3 -I -B benchmarks/completion-axum-research/pacer_client.py bind --directory "$RUNNER_TEMP/comparison-pacer" \
+            --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$output"
       - name: Both exact O3 no-fallback Fang source/graph/verdict/publication images
         run: bash benchmarks/completion-axum-research/rss-build-fang.sh
       - name: Build original unmodified locked stock Axum fixture
@@ -159,45 +190,102 @@ jobs:
           python3 -I -B ../completion-axum-research/axum_receipt.py --output "$output" \
             --binary "$RUNNER_TEMP/comparison-bin/axum" --published "$CARGO_TARGET_DIR/release/axum-server"
           git diff --exit-code -- Cargo.lock Cargo.toml rust-toolchain.toml src/main.rs
-      - name: Fixed all-system qualification then admitted whole-rate arms and separate memory diagnostics
+      - name: Fixed 108 all-system method qualifications and independent retained raw replay
         run: |
           set -euo pipefail
           test -n "${ImageVersion:-}"
-          init_ns="$(sudo readlink /proc/1/ns/cgroup)"
+          output="$RUNNER_TEMP/comparison-output"
+          init_ns="$(sudo -n readlink /proc/1/ns/cgroup)"
+          init_net="$(sudo -n readlink /proc/1/ns/net)"
           [[ "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]
-          sudo ip netns add fang-565-rss-scaling
+          [[ "$init_net" =~ ^net:\[[1-9][0-9]*\]$ ]]
+          uid="$(id -u)"; gid="$(id -g)"
+          [[ "$uid" =~ ^[1-9][0-9]*$ && "$gid" =~ ^[1-9][0-9]*$ ]]
+          ns=fang-565-pacer-v11
+          nsfile="/run/netns/$ns"
+          expected_net=""
+          # Add must succeed: never enter or remove a pre-existing namespace.
+          sudo -n ip netns add "$ns"
           cleanup() {
-            status=$?
+            local status=$? removed=false
             trap - EXIT
-            if ! sudo ip netns del fang-565-rss-scaling; then exit 1; fi
+            if sudo -n ip netns del "$ns" && [[ ! -e "$nsfile" && ! -L "$nsfile" ]]; then
+              removed=true
+            fi
+            if ! python3 -I -B - "$output" "$status" "$removed" "$expected_net" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          output,status,removed,expected=sys.argv[1:]
+          value={"schema":"fang-565-pacer-network-cleanup-v1.1","research_commit":os.environ["GITHUB_SHA"],
+                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                 "namespace_name":"fang-565-pacer-v11","network_namespace":expected or None,
+                 "removed":removed=="true","measurement_step_exit":int(status)}
+          with (Path(output)/"network-cleanup.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          PY
+            then
+              exit 1
+            fi
+            if [[ "$removed" != true ]]; then exit 1; fi
             exit "$status"
           }
           trap cleanup EXIT
-          sudo ip -n fang-565-rss-scaling link set lo up
-          # Only fixed metadata and tool PATH/HOME for the supervisor.
-          # The comparison itself gives measured children an even smaller environment.
-          sudo bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
-            nsenter --net=/run/netns/fang-565-rss-scaling --setuid "$(id -u)" --setgid "$(id -g)" \
-            env -i "PATH=$PATH" "HOME=$HOME" "RATTLE_COMMIT=$RATTLE_COMMIT" \
-              "GITHUB_SHA=$GITHUB_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
-              "ImageVersion=$ImageVersion" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" \
-              python3 -I -B benchmarks/completion-axum-research/rss_measure.py \
-              --head "$CANDIDATE" --precision-receipt "$RUNNER_TEMP/comparison-output/precision-client.json" \
-              --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output" \
-            2>&1 | tee "$RUNNER_TEMP/comparison-output/harness.log"
-      - name: Publish scoped summary (no automatic clearance)
+          sudo -n ip -n "$ns" link set lo up
+          expected_net="$(sudo -n /usr/bin/nsenter --net="$nsfile" /usr/bin/readlink /proc/self/ns/net)"
+          [[ "$expected_net" =~ ^net:\[[1-9][0-9]*\]$ && "$expected_net" != "$init_net" ]]
+          python3 -I -B - "$output" "$init_ns" "$init_net" "$expected_net" "$uid" "$gid" <<'PY'
+          import json,os,sys
+          from pathlib import Path
+          output,cgroup,initial,expected,uid,gid=sys.argv[1:]
+          value={"schema":"fang-565-pacer-network-preparation-v1.1","research_commit":os.environ["GITHUB_SHA"],
+                 "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
+                 "namespace_name":"fang-565-pacer-v11","init_cgroup_ns":cgroup,
+                 "init_network_namespace":initial,"network_namespace":expected,
+                 "uid":int(uid),"gid":int(gid),"prepared":True}
+          with (Path(output)/"network-preparation.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          PY
+          run_pacer() {
+            sudo -n bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+              /usr/bin/nsenter --net="$nsfile" --setuid "$uid" --setgid "$gid" \
+              /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "RATTLE_COMMIT=$RATTLE_COMMIT" \
+                "GITHUB_SHA=$GITHUB_SHA" "GITHUB_RUN_ID=$GITHUB_RUN_ID" "GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT" \
+                "ImageVersion=$ImageVersion" "FANG_RESEARCH_INIT_CGROUP_NS=$init_ns" \
+                "FANG_RESEARCH_INIT_NET_NS=$init_net" "FANG_RESEARCH_EXPECT_NET_NS=$expected_net" \
+                "FANG_RESEARCH_UID=$uid" "FANG_RESEARCH_GID=$gid" \
+                python3 -I -B benchmarks/completion-axum-research/pacer_measure.py "$1" \
+                --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$output"
+          }
+          run_pacer measure 2>&1 | tee "$RUNNER_TEMP/comparison-output/pacer-measure.log"
+          run_pacer replay 2>&1 | tee "$RUNNER_TEMP/comparison-output/pacer-replay.log"
+          test -z "$(git status --porcelain --untracked-files=all --ignored=matching)"
+      - name: Verify actual isolated namespace removal against retained raw replay
+        run: |
+          set -euo pipefail
+          python3 -I -B benchmarks/completion-axum-research/pacer_measure.py verify-cleanup \
+            --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output"
+      - name: Publish scoped summary (method qualification only, no server ranking)
         if: ${{ always() }}
         run: |
-          if [[ -f "$RUNNER_TEMP/comparison-output/summary.md" ]]; then
-            cat "$RUNNER_TEMP/comparison-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f "$RUNNER_TEMP/comparison-output/pacer-replay.json" && -f "$RUNNER_TEMP/comparison-output/pacer-cleanup-verified.json" ]]; then
+            python3 -I -B - "$RUNNER_TEMP/comparison-output/pacer-replay.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json,sys
+          p=json.load(open(sys.argv[1]))["qualification"]
+          print("## #565 generator method qualification (no server ranking)")
+          print("Status:",p["status"])
+          print("Required 1k/4k method bridge:",p["bridge_required"])
+          for rate,qualified in p["one_shot_method_qualified"].items():
+              print(f"- {rate} offered RPS: {'method qualified' if qualified else 'method refused'}")
+          print("No timed server comparison or RSS ranking. Independent raw review required.")
+          PY
           else
-            echo "No complete qualified comparison; see exact earlier gate/receipt. No merge clearance from this study." >> "$GITHUB_STEP_SUMMARY"
+            echo "No complete qualified generator isolation/replay/cleanup evidence; see exact earlier gate/partial raw. No ranking." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Retain strict native proof/stock build/precision/qualifications, raw arrays and separate memory receipts
+      - name: Retain strict native proof, original precision and new source/images, raw method qualification and replay
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-565-rss-scaling-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fang-565-timerfd-pacer-v1.2-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/comparison-output/
           retention-days: 30
           if-no-files-found: warn
