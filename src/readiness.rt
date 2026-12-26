@@ -33,6 +33,30 @@ pub(super) const ENDED_TOKEN: u64 = 0x4000_0000;
 /// Marks a lasting registration inside `epoll`. `wait` and `look` take it off again.
 pub(super) const LASTING_TOKEN: u64 = 0x2000_0000;
 
+// Rattle permits cfg(test) on whole items, not on struct fields or
+// statements. The test-only rule shadows the preceding rule in lexical
+// order. Only it includes the witness fields and actual syscall probes.
+macro_rules! readiness_fixture {
+    (structure $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
+        pub(super) struct $name { $($regular)* }
+    };
+    (value $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
+        $name { $($regular)* }
+    };
+    (probe $($test:tt)*) => {{}};
+}
+
+#[cfg(test)]
+macro_rules! readiness_fixture {
+    (structure $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
+        pub(super) struct $name { $($regular)* $($test)* }
+    };
+    (value $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
+        $name { $($regular)* $($test)* }
+    };
+    (probe $($test:tt)*) => {{ $($test)* }};
+}
+
 /// Descriptors that report readability to one waiter at a time.
 ///
 /// A registration for one report stays silent after it until it is armed again, so
@@ -40,21 +64,20 @@ pub(super) const LASTING_TOKEN: u64 = 0x2000_0000;
 /// reports again after a later arrival, also while somebody owns the descriptor.
 /// Arrivals that come before a report is taken can share it, so nobody may count
 /// reports. Closing a descriptor ends its registration.
-pub(super) struct Readiness {
+readiness_fixture! { structure Readiness, {
     events: OwnedFd,
     bell: OwnedFd,
-    #[cfg(test)]
+}, {
     test_ops: (AtomicUsize, AtomicUsize, AtomicUsize),
-}
+} }
 
 impl Readiness {
     pub(super) fn new() -> io::Result<Self> {
         let events = owned(linux::epoll_create1(CLOSE_ON_EXEC))?;
         let bell = owned(linux::eventfd2(0, CLOSE_ON_EXEC | NONBLOCKING))?;
-        let readiness = Self { events, bell,
-            #[cfg(test)]
+        let readiness = readiness_fixture! { value Readiness, { events, bell, }, {
             test_ops: (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)),
-        };
+        } };
         // Nobody reads the bell, so it stays readable for every waiter.
         readiness.register(readiness.bell.as_raw_fd(), READABLE, BELL)?;
         Ok(readiness)
@@ -74,8 +97,7 @@ impl Readiness {
     fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
         let event = encode(interest, token);
         let answer = linux::epoll_ctl_add(self.events.as_raw_fd() as u32, CONTROL_ADD, fd as u32, Some(&event));
-        #[cfg(test)]
-        { self.test_ops.0.fetch_add(1, Ordering::Relaxed); }
+        readiness_fixture! { probe self.test_ops.0.fetch_add(1, Ordering::Relaxed); };
         checked(answer).map(|_| ())
     }
 
@@ -105,16 +127,14 @@ impl Readiness {
     pub(super) fn arm_cancel(&self, fd: RawFd, token: u64) -> io::Result<()> {
         let event = encode(ONE_SHOT, token);
         let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
-        #[cfg(test)]
-        { self.test_ops.2.fetch_add(1, Ordering::Relaxed); }
+        readiness_fixture! { probe self.test_ops.2.fetch_add(1, Ordering::Relaxed); };
         checked(answer).map(|_| ())
     }
 
     /// Unregister a caller-owned wait source before giving up its descriptor.
     pub(super) fn remove(&self, fd: RawFd) -> io::Result<()> {
         let answer = linux::epoll_ctl_del(self.events.as_raw_fd() as u32, CONTROL_DELETE, fd as u32);
-        #[cfg(test)]
-        { self.test_ops.1.fetch_add(1, Ordering::Relaxed); }
+        readiness_fixture! { probe self.test_ops.1.fetch_add(1, Ordering::Relaxed); };
         checked(answer).map(|_| ())
     }
 

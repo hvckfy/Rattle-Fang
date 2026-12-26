@@ -20,15 +20,39 @@ enum State {
     Cancelled,
 }
 
-struct Cell {
+// Whole-item test cfg is the pinned Rattle form. The last visible
+// textual rule includes only test storage and phase observations;
+// production expands the unchanged regular fields and excludes probes.
+macro_rules! completion_fixture {
+    (structure $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
+        struct $name { $($regular)* }
+    };
+    (value $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
+        $name { $($regular)* }
+    };
+    (probe $($test:tt)*) => {{}};
+}
+
+#[cfg(test)]
+macro_rules! completion_fixture {
+    (structure $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
+        struct $name { $($regular)* $($test)* }
+    };
+    (value $name:ident, {$($regular:tt)*}, {$($test:tt)*}) => {
+        $name { $($regular)* $($test)* }
+    };
+    (probe $($test:tt)*) => {{ $($test)* }};
+}
+
+completion_fixture! { structure Cell, {
     state: Mutex<State>,
     cancelled: AtomicBool,
     notification_ack: AtomicBool,
     wake: Option<Wake>,
     charge: Option<CompletionCharge>,
-    #[cfg(test)]
+}, {
     test_pause: Mutex<Option<Arc<TestPause>>>,
-}
+} }
 
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,12 +210,12 @@ pub(super) fn pair_with_policy(charge: CompletionCharge, policy: CompletionField
             return Err(error);
         }
     };
-    let cell = Arc::new(Cell {
+    let cell = Arc::new(completion_fixture! { value Cell, {
         state: Mutex::new(State::Pending), cancelled: AtomicBool::new(false),
         notification_ack: AtomicBool::new(false), wake: Some(wake), charge: Some(charge),
-        #[cfg(test)]
+    }, {
         test_pause: Mutex::new(None),
-    });
+    } });
     let sender = CompletionSender { response: None, policy: Some(policy), cell: Some(cell.clone()) };
     let receiver = Receiver { cell: Some(cell) };
     Ok((sender, receiver))
@@ -276,12 +300,10 @@ impl CompletionSender {
             if cell.invalidate() { let _ = cell.wake().ring(); }
             return Ok(false);
         }
-        #[cfg(test)]
-        { cell.pause(TestPhase::BeforeRing); }
+        completion_fixture! { probe cell.pause(TestPhase::BeforeRing); };
         match cell.wake().ring_completion() {
             Ok(true) => {
-                #[cfg(test)]
-                { cell.pause(TestPhase::BeforeAck); }
+                completion_fixture! { probe cell.pause(TestPhase::BeforeAck); };
                 // Ready publication preceded this actual successful ring.
                 // EAGAIN/already-readable is not a new acknowledgement.
                 cell.notification_ack.store(true, Ordering::Release);
