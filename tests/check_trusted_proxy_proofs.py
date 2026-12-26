@@ -23,7 +23,7 @@ shared = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(shared)
 
 DEFECTS = (
-    ("impl-Network-new", " && ip.to_bits() % (1u32 << (32 - prefix)) == 0", "", "IPv4 host bits accepted"),
+    ("impl-Network-new", "% (1u32 << (32 - prefix)) == 0", "% (1u32 << (32 - prefix)) <= 1", "last IPv4 host bit accepted"),
     ("impl-Network-new", "ip.to_ipv4_mapped().is_none() && ", "", "mapped network accepted"),
     ("impl-Network-contains", ">> (32 - self.prefix) == 0", ">> (32 - self.prefix) <= 1",
      "last IPv4 prefix bit ignored"),
