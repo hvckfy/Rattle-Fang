@@ -1,0 +1,49 @@
+name: Callgrind probe
+
+# Research only; do not merge. Runs servers that earlier layout runs compiled.
+on:
+  push:
+    branches: [bench/570-callgrind-probe]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arm: base, run: '52003171613' }
+          - { arm: completion, run: '52003171613' }
+          - { arm: candidate, run: '52003171613' }
+          - { arm: read-noinline, run: '52011034381' }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Download the compiled server
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download '${{ matrix.run }}' --repo "$GITHUB_REPOSITORY" --name 'layout-${{ matrix.arm }}' --dir server
+          chmod +x server/fang_server
+          sha256sum server/fang_server
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq valgrind
+          valgrind --version
+          lscpu | grep 'Model name'
+      - name: Count instructions per request
+        run: timeout 1500 python3 -I benchmarks/callgrind-probe/probe.py server/fang_server out
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: callgrind-${{ matrix.arm }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
