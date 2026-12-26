@@ -18,10 +18,13 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
+# The owner gate pins this exact sibling before execution under python -I -B.
+sys.path.insert(0,str(HERE))
+import decoder_tool
 ROOT = HERE.parents[1]
-PARENT = "479c407be10ac3d9c33e7a9b50d31e5155e3f49a"
-PARENT_TREE = "253deb97d134293be74fc0f31b4eec3c0bf2c23e"
-REF = "refs/heads/bench/189-generator-trace-decoder-preflight-v2"
+PARENT = "045be8691c50b6cf3e218ebef3ff6e785d96da33"
+PARENT_TREE = "dc9348bfef5ba7b7e2e4f98d8ed188bcf2bc7564"
+REF = "refs/heads/bench/189-generator-trace-decoder-preflight-v4"
 GO_VERSION = "go1.26.12"
 SOURCE = HERE / "decoder_preflight_main.go"
 TRACE_CAP = 128 << 20
@@ -40,7 +43,7 @@ KINDS = {"Sync","Metric","Label","StackSample","RangeBegin","RangeActive","Range
          "TaskBegin","TaskEnd","RegionBegin","RegionEnd","Log","StateTransition","Experimental"}
 IMPORTS = {"context","errors","io","os","path/filepath","runtime/trace","sync"}
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
-SCHEMA = "fang-189-decoder-preflight-v2"
+SCHEMA = "fang-189-decoder-preflight-v4"
 # Fixed categories only; no raw exception message or decoded trace text.
 REASONS = {
     "identity":{"source-or-tool-identity","network-or-build-association"},
@@ -49,7 +52,9 @@ REASONS = {
                "exit","stderr","stderr-unavailable","incomplete","guard-abort"},
     "model":{"header","kind","time","event-cap","sync","marker","incomplete-marker-roster"},
     "cleanup":{"private-artifact","owned-child","network-cleanup"},
-    "prepare":{"tool-version","standard-graph","build","build-info","identity"},
+    "prepare":{"tool-version","standard-graph","build","build-info","identity",
+               "decoder-tool-identity","decoder-tool-version","decoder-tool-list","decoder-tool-graph",
+               "decoder-tool-build","decoder-tool-info","decoder-tool-unavailable"},
 }
 class Refused(Exception):
     def __init__(self, stage, reason):
@@ -92,9 +97,9 @@ def receipt(path, cap, allow_empty=False):
     raw = read_regular(path, cap, allow_empty)
     return {"bytes":len(raw),"sha256":digest(raw)}
 
-def write(path, obj):
+def write(path, obj, cap=RECEIPT_CAP):
     raw = (json.dumps(obj,sort_keys=True,indent=2,allow_nan=False)+"\n").encode()
-    need(0 < len(raw) <= RECEIPT_CAP)
+    need(0 < len(raw) <= cap)
     with path.open("xb") as stream:
         stream.write(raw)
 
@@ -213,7 +218,8 @@ def graph_records(raw):
 
 BUILD_INFO={"GOOS":"linux","GOARCH":"amd64","GOAMD64":"v1","CGO_ENABLED":"0","-trimpath":"true"}
 
-def build_info(raw,binary):
+def build_info(raw,binary,root="command-line-arguments"):
+    need(root in ("command-line-arguments","cmd/trace"),"prepare","build-info")
     lines=raw.decode("utf-8","strict").splitlines()
     need(lines and lines[0]==str(binary)+": "+GO_VERSION,"prepare","build-info")
     fields={};paths=0
@@ -225,7 +231,7 @@ def build_info(raw,binary):
         elif line.startswith(("\tmod\t","\tdep\t","\t=>\t")):
             raise Refused("prepare","build-info")
         else:
-            need(line=="\tpath\tcommand-line-arguments","prepare","build-info")
+            need(line=="\tpath\t"+root,"prepare","build-info")
             paths+=1
     need(paths==1 and all(fields.get(k)==v for k,v in BUILD_INFO.items()),"prepare","build-info")
     return dict(BUILD_INFO)
@@ -270,6 +276,7 @@ def validate_build_binding(ident,tool,source,image,graph,graph_id,build,report=N
 def prepare(output,bins,private):
     ident=identity()
     private.mkdir(mode=0o700)
+    prepared=False
     try:
         go,tool=go_path()
         env=decoder_env(go)|{"GOOS":"linux","GOARCH":"amd64","GOAMD64":"v1","CGO_ENABLED":"0",
@@ -303,9 +310,22 @@ def prepare(output,bins,private):
               "go_version":GO_VERSION,"tool":tool,"source":source,"image":binary_id,
               "build":info,"graph":receipt(output/"standard-graph.json",RECEIPT_CAP),
               "no_http_or_benchmark":True})
+        decoder_tool.materialize(sys.modules[__name__],output,bins,private,ident,go,tool)
+        need(executable(go)==tool and executable(binary)==binary_id and identity()==ident)
+        prepared=True
     finally:
         shutil.rmtree(private)
         need(absent(private),"cleanup","private-artifact")
+        if not prepared:
+            # Remove only our two fixed binary targets, not a foreign directory or file roster.
+            for name in ("trace-smoke","trace-decoder"):
+                path=bins/name
+                if not absent(path):
+                    need(stat.S_ISREG(path.lstat().st_mode) or path.is_symlink(),"cleanup","private-artifact")
+                    path.unlink()
+            need(not any(bins.iterdir()),"cleanup","private-artifact")
+            bins.rmdir()
+            need(absent(bins),"cleanup","private-artifact")
 
 class SmokeModel:
     """Bounded synthetic marker witness; deliberately not the workload model."""
@@ -376,14 +396,14 @@ def await_natural_exit(proc,started,deadline,clock=time.monotonic_ns):
     observed=clock()-started
     return natural,observed,"timeout" if observed>=deadline-started else None
 
-def decode(go,raw,folder):
+def decode(go,binary,raw,folder):
     err=folder/"decoder.err"; total=0; hasher=hashlib.sha256(); pending=b""
     natural=None; eof=False; guard=None; killed=False; model=SmokeModel(); proc=None
     started=time.monotonic_ns();deadline=started+DECODE_LIMIT_NS;observed_ns=None
     try:
         with err.open("xb") as stderr:
             try:
-                proc=subprocess.Popen([str(go),"tool","trace","-d=parsed",str(raw)],
+                proc=subprocess.Popen([str(binary),"-d=parsed",str(raw)],
                       stdout=subprocess.PIPE,stderr=stderr,env=decoder_env(go),
                       stdin=subprocess.DEVNULL,start_new_session=True,
                       preexec_fn=lambda:file_limit(STDERR_CAP))
@@ -472,6 +492,8 @@ def run_smoke(output,bins,private):
     graph,graph_id=graph_snapshot(output)
     validate_build_binding(ident,tool,receipt(SOURCE,1<<20),executable(binary),graph,graph_id,build)
     need(absent(private.parent/"build-private"),"cleanup","private-artifact")
+    tool_record,decoder_image=decoder_tool.verified(sys.modules[__name__],output,bins,ident,go,tool)
+    decoder=bins/"trace-decoder"
     # Reuse exact already-reviewed unprivileged network witness, not workload code.
     sys.path.insert(0,str(HERE))
     import host_guard as host
@@ -495,7 +517,8 @@ def run_smoke(output,bins,private):
         trace=private/"trace.bin"
         try:trace_id=receipt(trace,TRACE_CAP)
         except (OSError,Refused):raise Refused("generator","generator-trace")
-        result=validate_decoder(decode(go,trace,private))
+        need(executable(decoder)==decoder_image,"identity","source-or-tool-identity")
+        result=validate_decoder(decode(go,decoder,trace,private))
         need(receipt(trace,TRACE_CAP)==trace_id,"identity","source-or-tool-identity")
     except Refused as e:
         result={"status":"refused","stage":e.stage,"reason":e.reason}
@@ -506,10 +529,13 @@ def run_smoke(output,bins,private):
         need(absent(private),"cleanup","private-artifact")
     after=host.network_observation(output,init_cgroup)
     need(before==after and executable(go)==tool and executable(binary)==build["image"]
+         and executable(decoder)==decoder_image and tool_record==receipt(output/"decoder-tool.json",RECEIPT_CAP)
          and receipt(SOURCE,1<<20)==build["source"] and identity()==ident,
          "identity","network-or-build-association")
     write(output/"preflight.json",{"schema":SCHEMA,"identity":ident,"go_version":actual_version,
           "actual_tool":tool,"image":build["image"],"build":receipt(output/"build.json",RECEIPT_CAP),
+          "decoder_tool":tool_record,"actual_decoder_image":decoder_image,
+          "decoder_invocation":decoder_tool.INVOCATION,
           "preparation":receipt(output/"network-preparation.json",RECEIPT_CAP),
           "network_before":before,"network_after":after,"generator":generator,
           "private_trace":trace_id,"outcome":result,"private_raw_removed":True,
@@ -522,6 +548,9 @@ def verify_cleanup(output,bins,private):
     graph,graph_id=graph_snapshot(output)
     validate_build_binding(ident,tool,receipt(SOURCE,1<<20),executable(bins/"trace-smoke"),graph,graph_id,build,report)
     need(absent(private.parent/"build-private"),"cleanup","private-artifact")
+    tool_record,decoder_image=decoder_tool.verified(sys.modules[__name__],output,bins,ident,go,tool)
+    need(report["decoder_tool"]==tool_record and report["actual_decoder_image"]==decoder_image
+         and report["decoder_invocation"]==decoder_tool.INVOCATION)
     prep=read_json(output/"network-preparation.json");clean=read_json(output/"network-cleanup.json")
     supervisor=read_json(output/"supervisor-status.json")
     need(set(supervisor)=={"exit","bytes","sha256","raw_not_uploaded"} and supervisor["exit"]==0
@@ -554,15 +583,17 @@ def verify_cleanup(output,bins,private):
              and report["generator"]["stdout"]==report["generator"]["stderr"]=={"bytes":0,"sha256":EMPTY_SHA}
              and type(report["private_trace"]["bytes"]) is int and 0<report["private_trace"]["bytes"]<=TRACE_CAP
              and re.fullmatch(r"[0-9a-f]{64}",report["private_trace"]["sha256"]) is not None)
-    need({p.name for p in bins.iterdir()}=={"trace-smoke"}
+    need({p.name for p in bins.iterdir()}=={"trace-smoke","trace-decoder"}
          and {p.name for p in output.iterdir()}=={"standard-graph.json","build.json","network-preparation.json",
-                                                 "preflight.json","network-cleanup.json","supervisor-status.json"},
+                                                 "preflight.json","network-cleanup.json","supervisor-status.json",
+                                                 "decoder-tool.json","decoder-tool-graph.json"},
          "cleanup","private-artifact")
-    (bins/"trace-smoke").unlink();bins.rmdir()
+    (bins/"trace-smoke").unlink();(bins/"trace-decoder").unlink();bins.rmdir()
     need(absent(bins),"cleanup","private-artifact")
     write(output/"verified.json",{"schema":SCHEMA,"identity":ident,"outcome":{k:out[k] for k in ("status","stage","reason")},
           "build":receipt(output/"build.json",RECEIPT_CAP),"report":receipt(output/"preflight.json",RECEIPT_CAP),
-          "cleanup":receipt(output/"network-cleanup.json",RECEIPT_CAP),
+          "decoder_tool":tool_record,"actual_decoder_image":decoder_image,
+          "decoder_invocation":decoder_tool.INVOCATION,"cleanup":receipt(output/"network-cleanup.json",RECEIPT_CAP),
           "supervisor":receipt(output/"supervisor-status.json",RECEIPT_CAP),"private_removed":True,
           "no_workload_or_comparison_clearance":True})
 

@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import decoder_preflight as d
+import decoder_tool as dt
 
 def payload(raw):
     return {"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
@@ -208,6 +209,177 @@ class DecoderControls(unittest.TestCase):
             self.assertFalse(d.absent(p))
             p.unlink()
             self.assertTrue(d.absent(p))
+
+def tool_fixture():
+    root_files={field:[] for field in dt.FIELDS}
+    root_files["GoFiles"]=sorted(Path(x).name for x in dt.ROOT_PINS)
+    dep_files={field:[] for field in dt.FIELDS}
+    dep_files["GoFiles"]=["print.go"]
+    return [
+        {"package":"cmd/trace","standard":True,"imports":["fmt"],"files":root_files},
+        {"package":"fmt","standard":True,"imports":[],"files":dep_files},
+    ]
+
+class MaterializedToolControls(unittest.TestCase):
+    def test_exact_pinned_trace_root_and_standard_graph(self):
+        packages=tool_fixture()
+        paths=dt.validate_packages(d,packages)
+        self.assertEqual(set(paths),set(dt.ROOT_PINS)|{"src/fmt/print.go"})
+        bad=[
+            packages[:-1],
+            packages+[copy.deepcopy(packages[-1])],
+            list(reversed(packages)),
+            [packages[0]|{"standard":False},packages[1]],
+            [packages[0]|{"imports":["outside"]},packages[1]],
+            [packages[0],packages[1]|{"imports":["cmd/trace"]}],
+            [packages[0]|{"imports":[]},packages[1]],
+            [packages[0]|{"files":packages[0]["files"]|{"GoFiles":["main.go"]}},packages[1]],
+            [packages[0]|{"files":packages[0]["files"]|{"EmbedFiles":["extra"]}},packages[1]],
+            [packages[0],packages[1]|{"files":packages[1]["files"]|{"GoFiles":["../outside.go"]}}],
+            [packages[0],packages[1]|{"files":packages[1]["files"]|{"GoFiles":["/outside.go"]}}],
+            [packages[0],packages[1]|{"files":packages[1]["files"]|{"SFiles":["print.go"]}}],
+        ]
+        for graph in bad:
+            with self.assertRaises(d.Refused):dt.validate_packages(d,graph)
+
+    def test_actual_go_list_shape_rejects_external_and_foreign(self):
+        with tempfile.TemporaryDirectory(prefix="decoder-list-controls-") as directory:
+            root=Path(directory).resolve()
+            packages=tool_fixture()
+            raw_rows=[]
+            for p in packages:
+                target=root/"src"/p["package"];target.mkdir(parents=True)
+                raw_rows.append({"ImportPath":p["package"],"Standard":True,"Goroot":True,
+                                 "Dir":str(target),"Root":str(root),"Name":"main" if p["package"]==dt.ROOT else "fmt",
+                                 "Imports":p["imports"],**p["files"]})
+            def encoded(items):return "\n".join(json.dumps(x) for x in items).encode()
+            self.assertEqual(dt.list_packages(d,encoded(raw_rows),root),packages)
+            for delta in ({"Standard":False},{"Goroot":False},{"Module":{"Path":"external"}},
+                          {"CgoFiles":["foreign.go"]},{"CFiles":["foreign.c"]},{"Incomplete":True},
+                          {"DepsErrors":[{"Err":"fixed"}]},{"Dir":str(root)},
+                          {"Root":str(root/"wrong")},{"Name":"notmain"}):
+                with self.assertRaises(d.Refused):
+                    dt.list_packages(d,encoded([raw_rows[0]|delta,raw_rows[1]]),root)
+
+    def test_actual_tool_input_path_no_symlink(self):
+        with tempfile.TemporaryDirectory(prefix="decoder-source-controls-") as directory:
+            root=Path(directory).resolve()
+            source=root/"src";source.mkdir()
+            file=source/"valid.go";file.write_bytes(b"fixed input")
+            self.assertEqual(dt.source_record(d,root,"src/valid.go")["sha256"],payload(b"fixed input")["sha256"])
+            (source/"alias.go").symlink_to(file)
+            (source/"aliasdir").symlink_to(source,target_is_directory=True)
+            for name in ("src/alias.go","src/aliasdir/valid.go","src/../other.go","src//valid.go","/src/valid.go"):
+                with self.assertRaises((d.Refused,OSError)):dt.source_record(d,root,name)
+
+    def test_cmd_trace_build_info_path_is_not_smoke_path(self):
+        good=b"binary: go1.26.12\n\tpath\tcmd/trace\n\tbuild\t-trimpath=true\n\tbuild\tGOOS=linux\n\tbuild\tGOARCH=amd64\n\tbuild\tGOAMD64=v1\n\tbuild\tCGO_ENABLED=0\n"
+        self.assertEqual(d.build_info(good,Path("binary"),"cmd/trace"),d.BUILD_INFO)
+        for bad in (good.replace(b"cmd/trace",b"command-line-arguments"),
+                    good.replace(b"\tpath\tcmd/trace\n",b""),good+b"\tpath\tcmd/trace\n"):
+            with self.assertRaises(d.Refused):d.build_info(bad,Path("binary"),"cmd/trace")
+
+    def test_materialized_tool_and_actual_graph_binding(self):
+        ident={"head":"fixed-test"};frontend=dt.GO_FRONTEND
+        image={"bytes":d.STDERR_CAP+1,"sha256":"1"*64}
+        tools={x:payload(x.encode()) for x in dt.TOOLS}
+        packages=tool_fixture();headers=["pkg/include/textflag.h"]
+        sources=[{"path":x,**payload(b"x"),"git_blob":"2"*40}
+                 for x in sorted(set(dt.validate_packages(d,packages))|set(headers)|set(dt.POLICY_PINS))]
+        graph={"schema":d.SCHEMA,"identity":ident,"go_commit":dt.GO_COMMIT,"root":dt.ROOT,
+               "standard_only_dependencies":True,"packages":packages,"headers":headers,"sources":sources,
+               "raw_list":payload(b"list"),"compiler_tools":tools,"shipped_trace_absent":True}
+        graph_id=payload(b"bound graph")
+        version=dt.version_bytes(Path("/private/goroot"),d.GO_VERSION,Path("/private/goroot/pkg/tool/linux_amd64"))
+        version_id=payload(version)
+        steps={k:{"natural_exit":0,"guard_reason":None,"guard_terminated_child":False,
+                  "observed_ns":10,"timeout_seconds":dt.PHASE_TIMEOUTS[k],
+                  "stdout":version_id if k=="version" else payload(b"" if k=="build" else k.encode()),
+                  "stderr":payload(b"")} for k in dt.PHASES}
+        tool={"schema":d.SCHEMA,"identity":ident,"status":"prepared","go_version":d.GO_VERSION,
+              "frontend":frontend,"image":image,"build":d.BUILD_INFO,"graph":graph_id,"steps":steps,
+              "build_file_cap":dt.FILE_CAP,"build_timeout_seconds":dt.BUILD_TIMEOUT,"build_parallelism":dt.BUILD_PARALLELISM,
+              "image_exceeds_original_file_cap":True,"invocation":dt.INVOCATION,
+              "private_build_removed_required":True,"no_http_or_benchmark":True}
+        args={"ident":ident,"frontend":frontend,"compiler_tools":tools,"image":image,
+              "graph":graph,"graph_id":graph_id,"source_rows":sources,"tool":tool,"version_id":version_id}
+        dt.validate_receipt(d,**args)
+        cases=[
+            ("frontend",payload(b"wrong")),("image",payload(b"wrong")),("graph_id",payload(b"wrong")),
+            ("compiler_tools",{}),("source_rows",sources[:-1]),
+            ("graph",graph|{"schema":"wrong"}),("graph",graph|{"go_commit":"wrong"}),
+            ("graph",graph|{"root":"wrong"}),("graph",graph|{"standard_only_dependencies":False}),
+            ("graph",graph|{"shipped_trace_absent":False}),("graph",graph|{"sources":sources[:-1]}),
+            ("graph",graph|{"raw_list":payload(b"wrong")}),
+            ("tool",tool|{"status":"refused"}),("tool",tool|{"invocation":"go tool trace"}),
+            ("tool",tool|{"image_exceeds_original_file_cap":False}),
+            ("tool",tool|{"build_file_cap":d.STDERR_CAP}),("tool",tool|{"build_timeout_seconds":0}),
+            ("tool",tool|{"build_parallelism":3}),
+            ("tool",tool|{"steps":steps|{"build":steps["build"]|{"natural_exit":1}}}),
+            ("tool",tool|{"steps":steps|{"build":steps["build"]|{"observed_ns":dt.BUILD_TIMEOUT*1_000_000_000}}}),
+            ("tool",tool|{"steps":steps|{"build":steps["build"]|{"guard_reason":"timeout",
+                     "observed_ns":dt.BUILD_TIMEOUT*1_000_000_000}}}),
+            ("tool",tool|{"steps":steps|{"version":steps["version"]|{"stdout":payload(b"z"*(dt.VERSION_CAP+1))}}}),
+            ("tool",tool|{"steps":steps|{"version":steps["version"]|{"stdout":payload(b"z"*len(version))}}}),
+            ("version_id",payload(b"wrong-version")),
+            ("version_id",payload(b"z"*(dt.VERSION_CAP+1))),
+            ("tool",tool|{"steps":steps|{"build":steps["build"]|{"stderr":payload(b"wrong")}}}),
+            ("tool",tool|{"steps":steps|{"build":steps["build"]|{"stdout":payload(b"wrong")}}}),
+            ("tool",tool|{"steps":steps|{"list":steps["list"]|{"stdout":payload(b"wrong")}}}),
+            ("tool",tool|{"private_build_removed_required":False}),
+        ]
+        for key,value in cases:
+            with self.subTest(field=key):
+                with self.assertRaises(d.Refused):dt.validate_receipt(d,**(args|{key:value}))
+
+    def test_preparation_phase_boundaries_and_retained_natural_status(self):
+        class Process:
+            def __init__(self,status,expires=False):
+                self.status=status;self.expires=expires;self.waits=[];self.polls=0
+            def poll(self):
+                self.polls+=1;return self.status
+            def wait(self,timeout):
+                self.waits.append(timeout)
+                if self.expires:raise d.subprocess.TimeoutExpired("synthetic",timeout)
+                return self.status
+        for phase in dt.PHASES:
+            seconds=dt.PHASE_TIMEOUTS[phase];limit=seconds*1_000_000_000
+            start=100;deadline=start+limit
+            good={"natural_exit":0,"guard_reason":None,"guard_terminated_child":False,
+                  "observed_ns":limit-1,"timeout_seconds":seconds,
+                  "stdout":payload(b"" if phase=="build" else b"fixed positive"),"stderr":payload(b"")}
+            dt.validate_step(d,phase,good,True)
+            for before,after,status,expires,polls,waits in (
+                 (deadline-100,deadline-1,0,False,0,1),
+                 (deadline-100,deadline,0,False,0,1),
+                 (deadline-100,deadline+1,1,False,0,1),
+                 (deadline,deadline,0,False,1,0),
+                 (deadline+1,deadline+2,None,False,1,0),
+                 (deadline-100,deadline,None,True,0,1)):
+                with self.subTest(phase=phase,before=before,after=after,status=status,expires=expires):
+                    p=Process(status,expires);clock=iter((before,after))
+                    natural,observed,guard=d.await_natural_exit(p,start,deadline,lambda:next(clock))
+                    self.assertEqual(p.polls,polls);self.assertEqual(len(p.waits),waits)
+                    self.assertEqual(observed,after-start)
+                    self.assertEqual(guard,None if after<deadline and not expires else "timeout")
+                    received=good|{"natural_exit":natural,"observed_ns":observed,"guard_reason":guard}
+                    dt.validate_step(d,phase,received,False)
+                    if guard is None:dt.validate_step(d,phase,received,True)
+                    else:
+                        with self.assertRaises(d.Refused):dt.validate_step(d,phase,received,True)
+            for changes in ({"observed_ns":limit},{"observed_ns":limit+1},{"observed_ns":True},
+                            {"observed_ns":-1},{"observed_ns":2**63},{"timeout_seconds":0},
+                            {"timeout_seconds":True},{"natural_exit":True},
+                            {"guard_reason":"timeout","observed_ns":limit-1},
+                            {"guard_reason":"timeout","observed_ns":limit,"guard_terminated_child":True},
+                            {"guard_reason":"spawn","natural_exit":0},
+                            {"guard_reason":"wait-error","natural_exit":0},
+                            {"stdout":None},{"stderr":None}):
+                with self.subTest(phase=phase,changes=changes):
+                    with self.assertRaises(d.Refused):dt.validate_step(d,phase,good|changes,True)
+            killed=good|{"guard_reason":"timeout","natural_exit":None,"guard_terminated_child":True,"observed_ns":limit}
+            dt.validate_step(d,phase,killed,False)
+            with self.assertRaises(d.Refused):dt.validate_step(d,phase,killed,True)
 
 if __name__=="__main__":
     unittest.main()

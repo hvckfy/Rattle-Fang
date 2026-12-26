@@ -3,7 +3,7 @@ name: 'Fang #189 decoder-only preflight (research only)'
 on:
   push:
     branches:
-      - bench/189-generator-trace-decoder-preflight-v2
+      - bench/189-generator-trace-decoder-preflight-v4
 permissions:
   contents: read
 concurrency:
@@ -29,9 +29,9 @@ jobs:
       github.event.repository.owner.id == 174900658 &&
       github.event.repository.private == false &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/189-generator-trace-decoder-preflight-v2' &&
+      github.ref == 'refs/heads/bench/189-generator-trace-decoder-preflight-v4' &&
       github.event.ref == github.ref &&
-      github.event.before == '479c407be10ac3d9c33e7a9b50d31e5155e3f49a' &&
+      github.event.before == '045be8691c50b6cf3e218ebef3ff6e785d96da33' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
@@ -48,7 +48,7 @@ jobs:
           test "$GITHUB_ACTOR" = hvckfy
           test "$GITHUB_ACTOR_ID" = 174900658
           test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/189-generator-trace-decoder-preflight-v2
+          test "$GITHUB_REF" = refs/heads/bench/189-generator-trace-decoder-preflight-v4
           test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -78,7 +78,7 @@ jobs:
                   and event["sender"]["login"]=="hvckfy"
                   and re.fullmatch(r"[a-f0-9]{40}",os.environ["GITHUB_SHA"]) is not None
                   and event["ref"]==os.environ["GITHUB_REF"]
-                  and event["before"]=="479c407be10ac3d9c33e7a9b50d31e5155e3f49a"
+                  and event["before"]=="045be8691c50b6cf3e218ebef3ff6e785d96da33"
                   and event["after"]==os.environ["GITHUB_SHA"]
                   and event["created"] is False and event["deleted"] is False and event["forced"] is False)
           PY
@@ -91,7 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --strict -c <<'HASH'
-          faf8c7cc9dbdd97e0338f1856020515b4e5916058f70262f4bc1a0f5fcacefa8  benchmarks/radix-http-research/verify_decoder_preflight_owner.py
+          265ad8504e20afa035e2727b91b8ec28d1af6ed9accfe690685feec4361b2ea9  benchmarks/radix-http-research/verify_decoder_preflight_owner.py
           HASH
           python3 -I -B benchmarks/radix-http-research/verify_decoder_preflight_owner.py
           python3 -I -B benchmarks/radix-http-research/test_decoder_preflight.py
@@ -100,7 +100,7 @@ jobs:
           go-version: '1.26.12'
           check-latest: false
           cache: false
-      - name: Prepare isolated exact standard-library decoder smoke
+      - name: Prepare isolated tiny generator and separate pinned standard decoder
         run: |
           set -euo pipefail
           umask 077
@@ -149,7 +149,7 @@ jobs:
           import json,os,sys
           from pathlib import Path
           output,status,expected,identity,empty,removed=sys.argv[1:]
-          value={"schema":"fang-189-decoder-preflight-v2","head":os.environ["GITHUB_SHA"],
+          value={"schema":"fang-189-decoder-preflight-v4","head":os.environ["GITHUB_SHA"],
                  "run_id":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],
                  "namespace":expected or None,"identity_checked":identity=="true","pids_empty":empty=="true",
                  "removed":removed=="true","run_exit":int(status)}
@@ -221,7 +221,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum --strict -c <<'HASH'
-          faf8c7cc9dbdd97e0338f1856020515b4e5916058f70262f4bc1a0f5fcacefa8  benchmarks/radix-http-research/verify_decoder_preflight_owner.py
+          265ad8504e20afa035e2727b91b8ec28d1af6ed9accfe690685feec4361b2ea9  benchmarks/radix-http-research/verify_decoder_preflight_owner.py
           HASH
           python3 -I -B benchmarks/radix-http-research/verify_decoder_preflight_owner.py
           python3 -I -B benchmarks/radix-http-research/decoder_preflight.py verify \
@@ -236,6 +236,8 @@ jobs:
           path: |
             ${{ runner.temp }}/trace-preflight-out/standard-graph.json
             ${{ runner.temp }}/trace-preflight-out/build.json
+            ${{ runner.temp }}/trace-preflight-out/decoder-tool-graph.json
+            ${{ runner.temp }}/trace-preflight-out/decoder-tool.json
             ${{ runner.temp }}/trace-preflight-out/network-preparation.json
             ${{ runner.temp }}/trace-preflight-out/preflight.json
             ${{ runner.temp }}/trace-preflight-out/network-cleanup.json

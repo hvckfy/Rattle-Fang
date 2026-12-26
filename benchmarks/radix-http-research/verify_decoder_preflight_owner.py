@@ -9,18 +9,19 @@ import stat
 import subprocess
 
 ROOT=Path(__file__).resolve().parents[2]
-PARENT="479c407be10ac3d9c33e7a9b50d31e5155e3f49a"
-PARENT_TREE="253deb97d134293be74fc0f31b4eec3c0bf2c23e"
-REF="refs/heads/bench/189-generator-trace-decoder-preflight-v2"
+PARENT="045be8691c50b6cf3e218ebef3ff6e785d96da33"
+PARENT_TREE="dc9348bfef5ba7b7e2e4f98d8ed188bcf2bc7564"
+REF="refs/heads/bench/189-generator-trace-decoder-preflight-v4"
 SELF="benchmarks/radix-http-research/verify_decoder_preflight_owner.py"
 WORKFLOW=".github/workflows/controlled-benchmark.yml"
 PINS={
-    "benchmarks/radix-http-research/decoder_preflight_main.go": "945d571d09e54347e6cef78c877711eda66568351b1f5f1b474d036d6214fc85",
-    "benchmarks/radix-http-research/decoder_preflight.py": "f8531f5da1d3f6167f4e68821045c34c53f4bc3777d27f640d01fbee4660276c",
-    "benchmarks/radix-http-research/test_decoder_preflight.py": "8e6d9bc7c614c31ff50c38d31284a09d67efefe3bad4b6a87421657060d25e89",
-    "benchmarks/radix-http-research/README-DECODER-PREFLIGHT.md": "96e9d59d6f4c79d1f4931b777a25b7d3cbb4afbe6b7a2a25e3f276e00a3d6886",
+    "benchmarks/radix-http-research/decoder_tool.py": "0dd62221b717ffad070ed0e0f55812d2715c1e48dae58922c91cb8e81902fc36",
+    "benchmarks/radix-http-research/decoder_preflight.py": "77b0c9970adc452b5f27027ba8ee71dde24abfc56e08d21548731ce117e400e5",
+    "benchmarks/radix-http-research/test_decoder_preflight.py": "9944f4516a34194179610419ce9cb810942efd8618f1444dd8fa0f6cf54168cd",
+    "benchmarks/radix-http-research/README-DECODER-PREFLIGHT.md": "2edd51ca4214844201c0c7dd3f1ea37cca6326acd4841346e3d42ce1c0e05a46",
 }
 UNCHANGED={
+    "benchmarks/radix-http-research/decoder_preflight_main.go":"945d571d09e54347e6cef78c877711eda66568351b1f5f1b474d036d6214fc85",
     "benchmarks/radix-http-research/diagnostic_trace.py":"316b80cf4516cd020988e1ceaca5faa71a407bb67cc0e883f60217c3e017589b",
     "benchmarks/radix-http-research/diagnostic_study.py":"181b9df4a85ab349bf876a3218429cd48bbfe9803eb8769bc9f9f4b63e26a244",
     "benchmarks/radix-http-research/host_guard.py":"029d6bf9769f964f56073ff51c71eaf6128494563b88f881c524378e55fb87f4",
@@ -82,8 +83,10 @@ def main():
          and not git("status","--porcelain","--untracked-files=all","--ignored=matching"))
     before,after=tree(PARENT),tree(head)
     changed=set(PINS)|{SELF,WORKFLOW}
-    need(len(before)==1068 and len(after)==1073 and changed=={p for p in set(before)|set(after) if before.get(p)!=after.get(p)}
-         and WORKFLOW in before and set(PINS).isdisjoint(before) and SELF not in before
+    added={"benchmarks/radix-http-research/decoder_tool.py"}
+    need(len(before)==1073 and len(after)==1074
+         and changed=={p for p in set(before)|set(after) if before.get(p)!=after.get(p)}
+         and added==set(after)-set(before) and set(before)<=set(after)
          and all(p in after and after[p][0]=="100644" for p in changed))
     for path,sha in (UNCHANGED|PINS).items():
         file=ROOT/path
