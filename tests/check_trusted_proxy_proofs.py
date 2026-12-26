@@ -37,7 +37,7 @@ DEFECTS = (
      "walk past an untrusted address"),
     ("impl-Networks-client_ip", "address(trim_ows(hop))?.to_canonical()", "address(trim_ows(hop))?",
      "mapped hop kept as IPv6"),
-    ("impl-Hops-next", "&text[..start - 1]", "&text[..start]", "comma left before the taken hop"),
+    ("impl-Hops-a-next", "&text[..start - 1]", "&text[..start]", "comma left before the taken hop"),
     ("last_entry", "text[start - 1] != b','", "text[start - 1] != b';'", "another separator"),
 )
 
