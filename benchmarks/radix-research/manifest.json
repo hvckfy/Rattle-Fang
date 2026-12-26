@@ -1,0 +1,75 @@
+{
+  "protocol": "fang-189-radix-crossover-v1",
+  "parents": {
+    "1d9f740dca1430ea5ce5086a0c7fe2598274ce6e": "a5d1b89ca3440a4740a3581afc2e43d5f0dfd74d",
+    "974daeb1ef7d3ab68ea3c85b6af1b844d3971cbe": "d72dd47f7e6f7bf4cd2ccfb1d63e90fc1bc79121"
+  },
+  "overlay_trees": {
+    "indexed": "94f6a878cab152d68be9ee0ce03686c9f35a891f"
+  },
+  "copied_sha256": {
+    "dispatch_bench.rt": "1dfbd16bdf51652c1b94e03411630700973847051067b5a80013eb1ee756c5b7",
+    "check.py": "995c0b8ec599cfa6f49454e36679b6dd10d95c4609a96b7afb45b83e78c20efe",
+    "test_check.py": "c72d16e3187181ef53360ac890c87ac1a2c0e6ded988b51174dfe45021ea0b81",
+    "primary.bzl": "c913b3822800a51aa3731004837fedf5d3b188ce6c6661707459dd98481d3fb4"
+  },
+  "overlay_files": {
+    "indexed": [
+      {
+        "path": "BUILD.bazel",
+        "mode": "100644",
+        "bytes": 611,
+        "blob": "2510576970bea689951bfb63a68ed7f1d032d88c",
+        "sha256": "45aa7fd466e6526bf85bb7ed768169bb5b8a6faf0963cf9b5b23a436fb793cf0"
+      },
+      {
+        "path": "src/routing.rt",
+        "mode": "100644",
+        "bytes": 70139,
+        "blob": "7ee8d8712a1f06c6e523ab1070c3e0c34da6ac3a",
+        "sha256": "335eae95573190ab6961654881489c9be684022d201e93e6ab78e10603319f0f"
+      },
+      {
+        "path": "src/routing/dispatch_bench.rt",
+        "mode": "100644",
+        "bytes": 47447,
+        "blob": "c3678b277a0a938e77ed9d173240524fbb96a3e9",
+        "sha256": "1dfbd16bdf51652c1b94e03411630700973847051067b5a80013eb1ee756c5b7"
+      },
+      {
+        "path": "tests/route_dispatch/check.py",
+        "mode": "100644",
+        "bytes": 46424,
+        "blob": "cb59c2dc39234cc2fe5cf60c84cec05d6ad3e698",
+        "sha256": "995c0b8ec599cfa6f49454e36679b6dd10d95c4609a96b7afb45b83e78c20efe"
+      },
+      {
+        "path": "tests/route_dispatch/primary.bzl",
+        "mode": "100644",
+        "bytes": 2446,
+        "blob": "5c51164a812522d6e68d932b555866f1d724fc17",
+        "sha256": "c913b3822800a51aa3731004837fedf5d3b188ce6c6661707459dd98481d3fb4"
+      },
+      {
+        "path": "tests/route_dispatch/test_check.py",
+        "mode": "100644",
+        "bytes": 20873,
+        "blob": "20b6f7f310fe6694fc7c80d4abda0e591cbac92a",
+        "sha256": "c72d16e3187181ef53360ac890c87ac1a2c0e6ded988b51174dfe45021ea0b81"
+      }
+    ]
+  },
+  "rosters": {
+    "base_count": 299,
+    "base_sha": "8fbf4d412053055ab7b6b17a44e478318d5d3af374f970d1e29a5f1a4964e412",
+    "full_count": 311,
+    "full_sha": "29008e4c97c094cb5238f08fc873261ce3e7d0bb87aee5033ec2b6c17beb76a2",
+    "added": [
+      "fang::routing::dispatch_bench::router_crossover_oracle",
+      "fang::routing::dispatch_bench::router_crossover_wire_receipt",
+      "fang::routing::dispatch_bench::router_crossover_timing",
+      "fang::routing::dispatch_bench::router_crossover_fallback_receipt",
+      "fang::routing::dispatch_bench::router_crossover_setup_receipt"
+    ]
+  }
+}
