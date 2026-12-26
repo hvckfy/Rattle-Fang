@@ -23,6 +23,10 @@ from strict_build_inputs import RATTLE_COMPILER_SHA256
 BASE = "a0f1d3e39a83a2166fac3fb3bda1da8a60331d96"
 BASE_TREE = "f816f5654525a1aa260813c51e697e481501ec19"
 CANDIDATE_TREE = "0ffab2591be8ebf5e3bb7979355ab875ee7571e0"
+CANDIDATE = "a7973e940f6c4518e422c6566235e6082da85652"
+PREVIOUS_RESEARCH = "e97a2e85addfd9c55bcd059d4d36ecf19e3248cd"
+PREVIOUS_TREE = "d5579afefc660bd36eae49e3f60d852a60527ca1"
+PRIOR_FOCUSED_RUN = "51904871533"
 OWNED_FIXTURE_SHA = "330dae71ba5dca38774320ace829f6e3dad45a0c7fa7de72bb4bec499e298568"
 ORDINARY_FIXTURE_SHA = "b3a96773dd0af065751a2273eab461f79e4142a00e54fef1b13c2da11fc12d57"
 ARMS = ("base-1", "head-1", "base-2", "head-2")
@@ -268,18 +272,27 @@ def main():
                  for family in ("ordinary", "owned") for arm in ("base", "head")}
     originals["client"] = bin_dir / "client"
     research = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    need(subprocess.check_output(["git", "rev-parse", "HEAD^"], text=True).strip() == args.head
-         and subprocess.check_output(["git", "rev-parse", "HEAD^^"], text=True).strip() == BASE
+    need(subprocess.check_output(["git", "rev-parse", "HEAD^"], text=True).strip() == PREVIOUS_RESEARCH
+         and subprocess.check_output(["git", "rev-parse", "HEAD^^"], text=True).strip() == args.head == CANDIDATE
+         and subprocess.check_output(["git", "rev-parse", "HEAD^^^"], text=True).strip() == BASE
+         and subprocess.check_output(["git", "rev-parse", PREVIOUS_RESEARCH + "^{tree}"], text=True).strip() == PREVIOUS_TREE
          and subprocess.check_output(["git", "rev-parse", args.head + "^{tree}"], text=True).strip() == CANDIDATE_TREE,
          "wrong exact source ancestry or candidate tree")
     need(len(args.head) == 40 and all(c in "0123456789abcdef" for c in args.head)
          and args.head != BASE, "invalid clone variant identity")
+    phase_path = output / "focused-phase.json"
+    phase_receipt = json.loads(phase_path.read_text())
+    need(phase_receipt == {"schema":1,"status":"complete","phase":"proof-native-complete","exit_code":0,
+                           "research_commit":research,"head":args.head,"base":BASE},
+         "focused proof/native gate did not finish")
     proof = json.loads(args.proof_receipt.read_text())
     need(proof["status"] == "focused-positive-proof-native-ready-not-merge"
          and proof["head"] == args.head and proof["base"] == BASE
          and proof["tree"] == CANDIDATE_TREE and proof["native_test_count"] == 310
          and proof["full_mutations_required_before_merge"] is True
          and proof["candidate_graph_sha256"] == digest(output / "candidate-graph.json")
+         and proof["synthetic_envelope_sha256"] == digest(output / "synthetic-envelope.json")
+         and proof["synthetic_rejection_controls"] == 67
          and proof["baseline_native"]["native_test_count"] == 310
          and proof["baseline_native"]["native_roster"]["test_count"] == 310
          and proof["exchange"]["test_exit"] == proof["exchange"]["native_exit"] == 0,
@@ -317,18 +330,22 @@ def main():
     meta["revisions"] = {"base": BASE, "head": args.head}
     meta["candidate_tree"] = CANDIDATE_TREE
     need(meta["fang_commit"] == research and isinstance(meta["run_id"], str) and meta["run_id"].isdigit()
-         and meta["run_id"] != PRIOR_RUN and meta["run_attempt"] == "1"
+         and meta["run_id"] not in (PRIOR_RUN, PRIOR_FOCUSED_RUN) and meta["run_attempt"] == "1"
          and meta["rattle_commit"] == "3237c1496bb7566637d2bacf51c67d8c984d4e56"
          and meta["bazel_version"] == "bazel 9.3.1", "requires a fresh exact hosted run")
     meta["prior_evidence"] = {"research_commit": PRIOR_RESEARCH, "run_id": PRIOR_RUN,
                              "artifact_id": PRIOR_ARTIFACT, "status": "incomplete-or-generator-limited"}
+    meta["prior_focused_run"] = {"research_commit": PREVIOUS_RESEARCH, "run_id": PRIOR_FOCUSED_RUN,
+                                 "status": "refused-synthetic-pr-only-setup-before-actual-proof"}
     meta["harness_sha256"] = {name: digest(path) for name, path in (
         ("run.py", HERE.parent / "run.py"), ("measure.py", Path(__file__).resolve()),
         ("owned_server.rt", HERE / "owned_server.rt"), ("check_native.py", HERE / "check_native.py"),
         ("check_proof_receipt.py", HERE / "check_proof_receipt.py"),
+        ("check_research_envelope.py", HERE / "check_research_envelope.py"),
         ("strict_graph.py", HERE / "strict_graph.py"), ("strict_build_inputs.py", HERE / "strict_build_inputs.py"),
         ("strict_logic_inventory.json", HERE / "strict_logic_inventory.json"))}
     meta["focused_proof_receipt_sha256"] = digest(args.proof_receipt)
+    meta["focused_phase_receipt_sha256"] = digest(phase_path)
     meta["native_receipts"] = records
     meta["cpu_placement"] = placement
     meta["cpu_topology"] = physical

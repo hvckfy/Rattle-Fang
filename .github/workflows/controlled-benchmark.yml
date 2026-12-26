@@ -23,7 +23,7 @@ jobs:
       github.event_name == 'push' &&
       github.ref == 'refs/heads/bench/553-receiver-borrow-research' &&
       github.event.ref == github.ref &&
-      github.event.before == 'a0f1d3e39a83a2166fac3fb3bda1da8a60331d96' &&
+      github.event.before == 'e97a2e85addfd9c55bcd059d4d36ecf19e3248cd' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
@@ -40,6 +40,9 @@ jobs:
       BASE: a0f1d3e39a83a2166fac3fb3bda1da8a60331d96
       BASE_TREE: f816f5654525a1aa260813c51e697e481501ec19
       CANDIDATE_TREE: 0ffab2591be8ebf5e3bb7979355ab875ee7571e0
+      EXACT_CANDIDATE: a7973e940f6c4518e422c6566235e6082da85652
+      PREVIOUS_RESEARCH: e97a2e85addfd9c55bcd059d4d36ecf19e3248cd
+      PREVIOUS_TREE: d5579afefc660bd36eae49e3f60d852a60527ca1
     concurrency:
       group: fang-553-receiver-borrow-research
       cancel-in-progress: false
@@ -80,7 +83,7 @@ jobs:
                   and event["sender"]["login"] == "hvckfy")
           require(re.fullmatch(r"[0-9a-f]{40}", os.environ["GITHUB_SHA"]) is not None
                   and event["ref"] == os.environ["GITHUB_REF"]
-                  and event["before"] == os.environ["BASE"]
+                  and event["before"] == os.environ["PREVIOUS_RESEARCH"]
                   and event["after"] == os.environ["GITHUB_SHA"]
                   and event["created"] is False
                   and event["deleted"] is False
@@ -97,11 +100,14 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-list --parents -n1 HEAD | wc -w)" -eq 2
           test "$(git rev-list --parents -n1 HEAD^ | wc -w)" -eq 2
-          test "$(git rev-parse HEAD^^)" = "$BASE"
+          test "$(git rev-list --parents -n1 HEAD^^ | wc -w)" -eq 2
+          test "$(git rev-parse HEAD^)" = "$PREVIOUS_RESEARCH"
+          test "$(git rev-parse HEAD^^^)" = "$BASE"
           test "$(git rev-parse "$BASE^{tree}")" = "$BASE_TREE"
-          head="$(git rev-parse HEAD^)"
+          test "$(git rev-parse "$PREVIOUS_RESEARCH^{tree}")" = "$PREVIOUS_TREE"
+          head="$(git rev-parse HEAD^^)"
           [[ "$head" =~ ^[0-9a-f]{40}$ ]]
-          test "$head" != "$BASE"
+          test "$head" = "$EXACT_CANDIDATE"
           test "$(git rev-parse "$head^{tree}")" = "$CANDIDATE_TREE"
           expected="$(printf '%s\n' src/pool/completion.rt src/readiness.rt \
             tests/readiness_identity/check_proofs.py | LC_ALL=C sort)"
@@ -120,20 +126,29 @@ jobs:
             benchmarks/completion-borrow-research/strict_graph.py \
             benchmarks/completion-borrow-research/strict_logic_inventory.json \
             benchmarks/completion-borrow-research/test_strict_build_inputs.py | LC_ALL=C sort)"
-          actual="$(git diff --name-only "$head" HEAD | LC_ALL=C sort)"
+          actual="$(git diff --name-only "$head" "$PREVIOUS_RESEARCH" | LC_ALL=C sort)"
+          test "$expected" = "$actual"
+          expected="$(printf '%s\n' \
+            .github/workflows/controlled-benchmark.yml \
+            benchmarks/completion-borrow-research/README.md \
+            benchmarks/completion-borrow-research/check_proof_receipt.py \
+            benchmarks/completion-borrow-research/check_research_envelope.py \
+            benchmarks/completion-borrow-research/measure.py | LC_ALL=C sort)"
+          actual="$(git diff --name-only "$PREVIOUS_RESEARCH" HEAD | LC_ALL=C sort)"
           test "$expected" = "$actual"
           sha256sum --strict -c <<'HASHES'
-          881d4b9d93bde57cfa9aec48410efe1b43160a29c681329fd982c6487e841438  benchmarks/completion-borrow-research/README.md
+          64635bd4c1985bf409a299c33500b2ffd18ff36793f01faf55cf819a7297ebd1  benchmarks/completion-borrow-research/README.md
           330dae71ba5dca38774320ace829f6e3dad45a0c7fa7de72bb4bec499e298568  benchmarks/completion-borrow-research/owned_server.rt
           ef2bd9d53bd19d02e13fe093412a4d7db84649530ade9808f5d27bde7d66e3e9  benchmarks/completion-borrow-research/check_native.py
           b2ed33ccf571a27da43b5f4d077ca4056aad71c98f4eb060b223ffea697c2446  benchmarks/completion-borrow-research/test_native.py
-          fc77d20c1b2ee3bbac8ef68532467b1dd961925e9ec2551b849d1d6999cab66e  benchmarks/completion-borrow-research/measure.py
+          33b6d76c1f50a40f2e81e08b617ff63985a09d59c8819e15a79a47189515ea90  benchmarks/completion-borrow-research/measure.py
           e27e034bdc4f66cd9619ff2cc180200f46bc9c8f14d191758b17e6aefafc23ae  benchmarks/completion-borrow-research/test_measure.py
-          fcaa4816b73bccf259ae5f2065a5cd4c9ab569f4fbb87811cc2219806572bd6b  benchmarks/completion-borrow-research/check_proof_receipt.py
+          4c528324f17ac14ecfb15984d11f6a1b4e8a61f771ca28682a1443f14c31439b  benchmarks/completion-borrow-research/check_proof_receipt.py
           e5166587d5ddb2c6314b713703b8802d13596d5a109a7f5f3362f681a61fb312  benchmarks/completion-borrow-research/strict_build_inputs.py
           e360dc34b1c7e6325d984ff74d6d525136718ee53accc8431d54d792c00d7576  benchmarks/completion-borrow-research/strict_graph.py
           c4c52aacd7b5de15c43cd274b242c0c0173710f626fda92b96f7df5ed397e020  benchmarks/completion-borrow-research/strict_logic_inventory.json
           c4632846c0e06f72d7d3c1ebc2ce1b6bd14860d79d64e663d9deeb9485e3e167  benchmarks/completion-borrow-research/test_strict_build_inputs.py
+          5b8b2e504ff1b3d179dc5fff1e9308ff95bcf3f0cec33c31b84f7c39ad4b2aad  benchmarks/completion-borrow-research/check_research_envelope.py
           01360b0a617f1973120c33d911427befd9914cf6cc0d596ff846dc29a9d62f70  benchmarks/run.py
           c9b34617feb8f416fbfed987595b88cfc85864250fb003a9602f8f80485236f9  benchmarks/client/main.go
           8cc42e37dcaec8cf041d6feae6ee230d337e19adbda07ccc86942e84a7623f5d  benchmarks/client/main_test.go
@@ -171,6 +186,28 @@ jobs:
           root="$RUNNER_TEMP/borrow-head"
           raw="$RUNNER_TEMP/borrow-raw"
           output="$RUNNER_TEMP/borrow-output"
+          phase=checkout-toolchain
+          phase_record() {
+            local status="$1" code="$2"
+            case "$phase" in checkout-toolchain|synthetic-envelope|finite-proof-graph|proof-build|native-test|native-log|proof-graph-query|proof-graph-check|exchange-test|focused-proof-receipt|proof-shutdown|proof-native-complete) ;; *) return 1 ;; esac
+            case "$status" in running|failed|complete) ;; *) return 1 ;; esac
+            [[ "$code" =~ ^[0-9]{1,3}$ ]] && (( code <= 255 )) || return 1
+            printf '{"schema":1,"status":"%s","phase":"%s","exit_code":%s,"research_commit":"%s","head":"%s","base":"%s"}\n' \
+              "$status" "$phase" "$code" "$GITHUB_SHA" "$CANDIDATE" "$BASE" > "$output/focused-phase.json.tmp" || return 1
+            mv "$output/focused-phase.json.tmp" "$output/focused-phase.json" || return 1
+          }
+          finish_focused() {
+            local status=$?
+            trap - EXIT
+            if (( status == 0 )); then
+              [[ "$phase" == proof-native-complete ]] && phase_record complete 0 || exit 1
+            else
+              if ! phase_record failed "$status"; then echo "FOCUSED_PHASE_RECEIPT_WRITE_REFUSED" >&2; fi
+            fi
+            exit "$status"
+          }
+          trap finish_focused EXIT
+          phase_record running 0
           cd "$root"
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
           test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
@@ -178,30 +215,56 @@ jobs:
           test "$(bazel --version)" = "bazel 9.3.1"
           test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
           export FANG_PROOF_HEAD="$CANDIDATE" FANG_PROOF_BASE="$BASE"
-          python3 -I tests/readiness_identity/shard_gate.py fixtures
+          # The production shard CLI intentionally accepts only PR/dispatch
+          # and the old 308-name serving roster. Use its unchanged fixture
+          # function with an exact owner-push clone310 synthetic expectation.
+          phase=synthetic-envelope
+          phase_record running 0
+          python3 -I "$GITHUB_WORKSPACE/benchmarks/completion-borrow-research/check_research_envelope.py" \
+            --workspace "$root" --output "$output/synthetic-envelope.json"
+          phase=finite-proof-graph
+          phase_record running 0
           python3 -I tests/readiness_identity/check_proofs.py --graph-fixtures
           options=(--override_module="rattle=$RATTLE_WORKSPACE"
             --sandbox_default_allow_network=false --color=no --curses=no
             --disk_cache="$HOME/.cache/rattle-proofs")
           download='--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness([.]verdict)?|fang[.]tests[.]test-list)$'
+          phase=proof-build
+          phase_record running 0
           bazel build "${options[@]}" "$download" //:fang //:protocol_test_harness 2>&1 | tee "$raw/candidate-build.log"
+          phase=native-test
+          phase_record running 0
           bazel test "${options[@]}" "$download" --nocache_test_results --test_output=all //:protocol_test \
             2>&1 | tee "$raw/candidate-native.log"
+          phase=native-log
+          phase_record running 0
           python3 -I tests/readiness_identity/check_proofs.py --native-log "$raw/candidate-native.log"
+          phase=proof-graph-query
+          phase_record running 0
           bazel aquery "${options[@]}" --output=jsonproto --include_commandline=true \
             --include_artifacts=true --include_param_files=true 'deps(//:fang + //:protocol_test_harness)' \
             > "$raw/candidate-graph.json"
+          phase=proof-graph-check
+          phase_record running 0
           python3 -I tests/readiness_identity/check_proofs.py --proof-graph "$raw/candidate-graph.json" \
             --proof-report "$output/candidate-graph.json"
           rm -f "$raw/candidate-graph.json"
+          phase=exchange-test
+          phase_record running 0
           bazel test "${options[@]}" "$download" --nocache_test_results --test_output=all //tests:exchange_loopback_test \
             2>&1 | tee "$raw/candidate-exchange.log"
+          phase=focused-proof-receipt
+          phase_record running 0
           python3 -I "$GITHUB_WORKSPACE/benchmarks/completion-borrow-research/check_proof_receipt.py" \
             --workspace "$root" --head "$CANDIDATE" --build-log "$raw/candidate-build.log" \
             --native-log "$raw/candidate-native.log" --exchange-log "$raw/candidate-exchange.log" \
-            --graph-receipt "$output/candidate-graph.json" --output "$output/focused-proof-receipt.json"
+            --graph-receipt "$output/candidate-graph.json" --synthetic-envelope-receipt "$output/synthetic-envelope.json" \
+            --output "$output/focused-proof-receipt.json"
           git diff --exit-code HEAD -- .
+          phase=proof-shutdown
+          phase_record running 0
           bazel shutdown
+          phase=proof-native-complete
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
         with:
           go-version-file: benchmarks/gin/go.mod

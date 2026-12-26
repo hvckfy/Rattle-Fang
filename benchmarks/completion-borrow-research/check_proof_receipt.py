@@ -93,6 +93,7 @@ def main():
     parser.add_argument("--native-log", type=Path, required=True)
     parser.add_argument("--exchange-log", type=Path, required=True)
     parser.add_argument("--graph-receipt", type=Path, required=True)
+    parser.add_argument("--synthetic-envelope-receipt", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = args.workspace.resolve(strict=True)
@@ -113,6 +114,21 @@ def main():
     shard = runpy.run_path(str(root / "tests/readiness_identity/shard_gate.py"))
     require(len(checker["NATIVE_NAMES"]) == 310 and FAULTS <= set(checker["NATIVE_NAMES"]),
             "wrong exact candidate static native inventory")
+    synthetic_raw = read(args.synthetic_envelope_receipt)
+    synthetic = shard["exact_json"](synthetic_raw)
+    synthetic_keys = {"schema","status","research_commit","head","base","tree","event","run_id","run_attempt",
+                      "native_name_count","native_inventory_sha256","source_manifest_sha256","snapshot_sha256",
+                      "synthetic_rejection_controls","actual_mutations_not_run"}
+    require(set(synthetic) == synthetic_keys and synthetic["schema"] == 1
+            and synthetic["status"] == "synthetic-controls-only-not-actual-proof"
+            and synthetic["research_commit"] == os.environ["GITHUB_SHA"]
+            and synthetic["head"] == args.head and synthetic["base"] == BASE and synthetic["tree"] == TREE
+            and synthetic["event"] == "push" and synthetic["run_id"] == os.environ["GITHUB_RUN_ID"]
+            and synthetic["run_attempt"] == os.environ["GITHUB_RUN_ATTEMPT"] == "1"
+            and synthetic["native_name_count"] == 310 and synthetic["synthetic_rejection_controls"] == 67
+            and synthetic["actual_mutations_not_run"] is True
+            and all(shard["hash_value"](synthetic[key]) for key in ("native_inventory_sha256","source_manifest_sha256","snapshot_sha256")),
+            "missing exact scoped synthetic envelope receipt")
     graph_raw = read(args.graph_receipt)
     graph = shard["exact_json"](graph_raw)
     publication = shard["verify_graph"](graph, {"head_sha": args.head, "base_sha": BASE,
@@ -130,10 +146,13 @@ def main():
     baseline["native_roster"] = checker["actual_test_roster"](
         root, native_raw.decode("utf-8", errors="strict"), verdict, options)
     shard["verify_baseline"](baseline, "readiness-identity")
-    require(baseline["native_test_count"] == 310, "wrong actual native inventory count")
+    require(baseline["native_test_count"] == 310
+            and baseline["native_inventory_sha256"] == synthetic["native_inventory_sha256"],
+            "actual native roster differs from exact clone inventory")
     result = {"schema": 1, "status": "focused-positive-proof-native-ready-not-merge",
               "head": args.head, "base": BASE, "tree": TREE,
               "native_test_count": 310, "candidate_graph_sha256": sha(graph_raw),
+              "synthetic_envelope_sha256": sha(synthetic_raw), "synthetic_rejection_controls": 67,
               "baseline_native_publication": publication, "baseline_native": baseline,
               "required_new_faults": sorted(FAULTS),
               "exchange": exchange_receipt(read(args.exchange_log)),

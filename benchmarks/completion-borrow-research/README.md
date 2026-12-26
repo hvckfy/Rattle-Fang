@@ -12,16 +12,27 @@ commit has no production changes; it is deliberately not a merge candidate.
 
 ## Gates in order
 
-1. Require one exact owner push from the already-created research ref at the prior
-   #531 revision, with two single-parent commits and no force/retry. Verify the
-   code tree, exact delta and pinned source hashes; run finite checker controls.
+1. Require one exact owner push from the existing research ref at
+   `e97a2e85addfd9c55bcd059d4d36ecf19e3248cd`, with no force/retry. Verify
+   the exact three-commit ancestry and immutable code/research trees, both
+   exact deltas and pinned source hashes. The clone candidate remains
+   `a7973e940f6c4518e422c6566235e6082da85652`.
+   The previous focused run 51904871533 refused the production PR-only
+   synthetic shard envelope before executing any proof/native build. The
+   production envelope also intentionally pins the prior 308-name serving
+   roster, whereas this clone has 310. The research-only helper derives an
+   exact owner-push, clone310 synthetic expectation and invokes the unchanged
+   pinned fixture function (67 rejection controls). It never spoofs the
+   event, modifies the production shard or claims actual mutation execution.
 2. On the candidate code commit alone, build the production theorem and native
    protocol harness with the pinned Rattle/Bazel toolchain. Check actual
    linked proof graph, strict no-fallback/no-axiom verdict, identical native
    publication bytes and exact materialized test-list/all 310 native successes.
    Require both new fault tests, and all prior ownership, cancellation and
    readiness cases. Run the existing fresh loopback exchange test separately.
-   Preserve scrubbed native/graph receipts. This is a focused positive gate;
+   Preserve scrubbed native/graph receipts linked to the separate synthetic
+   envelope, and a bounded fixed phase receipt on success or failure. This
+   is a focused positive gate;
    **all existing exact mutation, public API, trusted CI and other #531 merge
    gates remain mandatory before eventual integration**.
 3. On the same hosted runner, build four strict O3 proof-bound binaries, each
