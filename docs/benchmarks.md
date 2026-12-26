@@ -73,9 +73,11 @@ On an issue, the label means that the work is expected to provide benchmark evid
 - **FANG-022:** when a policy runs on each request.
 - **FANG-035:** only when production code changes.
 - **FANG-024, FANG-025, FANG-034:** normally not needed.
-- **FANG-010:** one manual `extended` run before a release, for information and not as a release gate.
+- **FANG-010:** one manual `extended` run before a release, and one [controlled comparison](#controlled-comparison) of the release commit with the previous release. The second shows small regressions that add up over many changes. Both are for information and not a release gate.
 
 The automatic workload compares frameworks and cannot resolve a change of about 1%. For a change to request reading, dispatch, serialization, workers or connection handling, add `benchmark-controlled` as well. An opt-in feature that touches this path needs it too, to check the cost while the feature is off.
+
+The [ordinary request path budget](../tools/hot-path/README.md) runs for each change under `src/`. It counts the machine code, instructions and stack of one request, so it can show a small change that timing cannot resolve. It is not evidence of speed. When it fails or shows growth, add `benchmark-controlled`.
 
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
 
