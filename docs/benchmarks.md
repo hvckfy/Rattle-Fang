@@ -65,7 +65,7 @@ Benchmark a change that can affect work done on every request or connection.
 | `benchmark` label required | Changes to request parsing, route dispatch, middleware execution, response serialization, buffering, workers, queueing, admission or timeouts outside the automatic paths; opt-in features that run on each request, to check that the disabled path adds no noticeable cost; proof work that changes production code on these paths; any pull request that claims a performance effect. |
 | Not needed | Documentation, tests, proofs that leave production code unchanged, and helpers that run only when a handler calls them. |
 
-The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect. On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
+The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect on this workload; `benchmark-controlled` starts the separate [controlled comparison](#controlled-comparison) and `benchmark-http2` the [HTTP/2 comparison](#http2-comparison). On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
 
 On an issue, the label means that the work is expected to provide benchmark evidence. By roadmap item:
 
@@ -76,6 +76,113 @@ On an issue, the label means that the work is expected to provide benchmark evid
 - **FANG-010:** one manual `extended` run before a release, for information and not as a release gate.
 
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
+
+## HTTP/1 JSON startup controls
+
+The [startup diagnostic](../benchmarks/diagnostics.md#json-keep-alive-startup-diagnostic) compares the original [#462](https://github.com/hvckfy/Rattle-Fang/pull/462) images after two full runs showed higher keep-alive P99 at 1,024 clients. Its synchronized, staggered, traced and fixed-rate samples have their own [workflow](../.github/workflows/json-startup.yml). Keep them separate from the latency and rate matrices.
+
+The [JSON codec profile](../benchmarks/json-codec/README.md) is a separate matched default request-decoding/response-writing diagnostic, plus candidate-only opt-in 1 MiB buffered HTTP/1 profiles. It does not replace the ordinary latency matrix, imply large-payload baseline support, or constitute verified evidence before the exact hosted run is reviewed. The [historical original candidate and isolated quote-loop results](../benchmarks/json-codec/README.md#historical-484-candidate-and-quote-loop-isolation) retain both the adverse original comparison and the targeted improvements; they do not establish current-base parity.
+
+## Controlled comparison
+
+Use the [controlled comparison](../.github/workflows/controlled-benchmark.yml) when a change of about 1% matters, or when the latency matrix shows a small change that might come from the measurement itself. It is opt-in and separate from every matrix on this page. Do not mix its samples with theirs.
+
+- On a pull request, the `benchmark-controlled` label compares the exact head with the event's exact base commit. The label starts the run at once, and each later push starts a new one until the label is removed. The harness comes from the pull request's merge with its base branch, so an older branch works too. GitHub starts no run while the branch has a merge conflict. If someone adds another label, GitHub lists a skipped run for the same commit; the results stay in the run before it.
+- For a fixed pair, give two full commit hashes to a manual run. The harness then comes from the selected branch and both servers from the given commits:
+
+```sh
+gh workflow run controlled-benchmark.yml --repo hvckfy/Rattle-Fang --ref <branch> -f base=<full-commit> -f head=<full-commit>
+```
+
+One job builds both commits with the proof-enabled O3 target of the latency matrix and copies each executable twice. The copies `base-1`, `base-2`, `head-1` and `head-2` are separate files. The [driver](../benchmarks/controlled.py) replaces all four by new files before each repetition, so that a lasting difference between two equal files shows up in the spread, and it stops unless every copy has the SHA-256 digest of its build. If base and head are the same executable, the report says so and the whole run is an A/A control.
+
+It measures keep-alive plaintext and JSON with 16, 256 and 1,024 clients. Client, request count, server settings and network namespace are those of the latency matrix. Sixteen repetitions of six cells and four copies give 384 measured samples.
+
+**Order.** The latency matrix rotates its servers. That moves each server through every position but keeps its neighbors: with one reference commit, 94 of the reference's 96 samples directly follow the head. Here the order is a Latin square that is also balanced for predecessors, after [Williams (1949)](https://doi.org/10.1071/CH9490149):
+
+| Repetition | First | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| 1, 5, 9, 13 | `base-1` | `head-1` | `head-2` | `base-2` |
+| 2, 6, 10, 14 | `head-1` | `base-2` | `base-1` | `head-2` |
+| 3, 7, 11, 15 | `base-2` | `head-2` | `head-1` | `base-1` |
+| 4, 8, 12, 16 | `head-2` | `base-1` | `base-2` | `head-1` |
+
+**Within a cell** the order is balanced: in every four repetitions each copy takes each position once and directly follows each other copy once.
+
+**Between cells** it is not. All cells of a repetition use the same row, so the first sample of a cell always follows the other copy of its own build, on the cell before it. That covers four of the twelve ordered pairs of copies, and each cell always comes after the same other cell. The design keeps the direction even, because each build follows the base as often as the head, but it can't separate what a copy leaves behind from what the previous cell leaves behind. One lead-in sample before each repetition does the same for its first cell. The 16 lead-in samples stay in the results with their mark and take no part in any comparison.
+
+The report records when each sample started and ended. From those times it derives the position, the copy and cell that ran just before, and whether that sample was a lead-in. `coverage` counts the predecessors within a cell, from another cell and from a lead-in separately. The run fails if that order is not complete and balanced, or if any sample fails, lacks a value or contradicts itself: its throughput must fit its elapsed time, its latency percentiles must rise, and it can't have more stalled requests than requests. A failed run prints no comparison.
+
+**Reading the result.** Every change is a ratio within one cell and repetition. The harness averages the logarithms of these ratios, so every mean below is a geometric mean, not an arithmetic one.
+
+- **A/B** compares the geometric mean of both head copies with that of both base copies.
+- **A/A** compares the two copies of one build. It shows what the measurement does without any change. It compares single samples, so at equal noise its interval is about 1.4 times as wide.
+- **Intervals** are 95% t intervals over 16 values, one for each repetition. For the change over all cells, that value is the mean log ratio of the repetition's six cells. The 384 samples share one machine and are not independent observations, so an interval covers the spread within that run only. About one in twenty misses zero by chance.
+- **The A/B change over all cells** in throughput and server CPU per request is the primary result, chosen before any run. An interval that includes both no change and a loss of 1% is reported as **inconclusive**. It is not proof that nothing changed. The other metrics and the single cells help to find a cause; with that many intervals, some miss zero by chance.
+- **CPU shares** show how much of all CPUs the server and the client use while the requests run. Together they keep the CPUs mostly busy, so a change in server cost moves throughput by less than its own size. Server CPU per request is the clearer measure of that cost.
+- **Requests ≥1 s** counts stalled requests over all samples of a build. One stalled connection can move its whole cell.
+
+One run says nothing about the spread between runs, so repeat it before you rely on a small change, even when its interval misses zero. `combine` lists several runs of the same executables. For runs on the same kind of machine it adds their geometric mean and the spread between them, each run as one value. It does not pool different processors or CPU counts, or hosted runners with other machines. It knows a processor only by the name that the machine reports, and some virtual machines report a generic one. It accepts other commits if they built the same executables, and lists the commits, runner image and kernel of every run. It says so when pooled runs used different images or kernels, or when any runs used different versions of the harness:
+
+```sh
+python3 -I benchmarks/controlled.py combine <first>/controlled-results.json <second>/controlled-results.json
+```
+
+`combine` doesn't rely on the comparison that a file already holds. It checks that all 400 samples are there in the scheduled order, and that the readiness check, warm-up and measurement of each one passed with their exact numbers of requests and connections. From the raw measurements it derives the metrics, the order and the comparison again, and it stops if a saved value differs. It also stops if a run and attempt is listed twice, or if two samples, of one run or of two, have the same P50, P95 and P99 to the nanosecond. Those are most likely copies, whatever else differs. Two genuine samples that happen to agree in all three would be refused as well. That finds incomplete and repeated files, and edits that leave a derived value behind.
+
+It can't tell whether the raw measurements are genuine. It also reads the run's description as written: the processor, runner, commits, run number and digests. So compare a file with the artifact of its hosted run before you rely on it.
+
+It accepts only runs with the report format and design of its own harness. For an older run with another design, use the harness that wrote it: `metadata.harness` holds the digests of its files and `metadata.harness_commit` its commit, which on a pull request is GitHub's temporary merge commit.
+
+`fang-controlled-comparison-<attempt>` contains `controlled-results.json` with the digests, processor and topology, the order, every per-repetition change and all values, plus the raw latency of every request per sample. A run that was stopped early leaves its samples in `progress.jsonl`.
+
+## HTTP/2 comparison
+
+Use the [HTTP/2 comparison](../.github/workflows/http2-comparison.yml) when a change touches the experimental [cleartext HTTP/2 listener](HTTP2_EVALUATION.md#experimental-cleartext-listener-implementation). Every other matrix on this page drives HTTP/1 only. It is opt-in, and its samples do not mix with those of another matrix.
+
+- On a pull request, the `benchmark-http2` label compares the exact head with the event's exact base commit. The label starts the run at once, and each later push starts a new one until the label is removed.
+- For a fixed pair, give two full commit hashes to a manual run:
+
+```sh
+gh workflow run http2-comparison.yml --repo hvckfy/Rattle-Fang --ref <branch> -f base=<full-commit> -f head=<full-commit>
+```
+
+The workflow compares a pull request's own base and head, or a dispatched pair. The summary says where the pair came from.
+
+One job on one runner builds the same small [server](../benchmarks/h2_server.rt) with the proof-enabled O3 rule against the library of each commit, and stops unless Bazel took the library from that commit's tree. The server's target sets `fallback = False`, and the job reads Bazel's action graph of each build: the one action that proves and links the server must have `--no-fallback` exactly once, no `--fallback`, no `--axiom` and no list of axioms. Of that graph the results keep one line, with the count and SHA-256 of the action's arguments. The server allows 64 connections and uses four workers. The [driver](../benchmarks/h2_pair.py) is a Python program that writes HTTP/2 frames itself and uses only the standard library. It runs each executable as two arms, `base-1` and `base-2`, `head-1` and `head-2`, in the order of the [controlled comparison](#controlled-comparison), with a new server process for every sample. Unlike there, both arms of a build run the same file. Four short warm-up samples, one for each arm, run first. They stay in `results.json` under `warm_ups` with their place in the order, and no comparison uses them. Eight repetitions of nine cases and four arms then give 288 measured samples.
+
+| Case | What the client does |
+| --- | --- |
+| `streams-sequential` | Four threads, each with 64 connections one after another and 32 `GET /health` streams on each, one at a time. |
+| `streams-multiplexed` | The same number of streams, eight at a time. Each latency starts when its batch is sent. |
+| `idle-admission-32`, `idle-admission-60` | `streams-sequential` beside 32 or 60 connections that stay silent after their SETTINGS exchange. |
+| `active-admission` | Four threads, each with 250 connections of one request. The client closes first and sends no GOAWAY. |
+| `slot-boundary` | 63 silent connections stay open. In each of 20 rounds one more connection sends a request and ends, then a silent one takes the last slot and another connection tries the same. |
+| `close-after-error` | 200 connections in sequence. The client sends a PING on stream 3, which is a connection error, then 8 more bytes, and reads to the end. |
+| `close-held` | 64 connections in sequence with the same error. The client then neither sends nor closes until the server has closed its socket. |
+| `closing-slots` | 20 rounds. All 64 connections make the error and stay open. Once each has its GOAWAY or its end, a new connection sends one request. |
+
+**A connection carries 32 streams**, because Fang admits 32 new streams on a connection as an initial burst. After those it admits 64 a second, and 1,024 over its lifetime. These limit how many streams are opened, and a stream beyond either of them ends the whole connection with ENHANCE_YOUR_CALM. How many may be open together on a connection is a separate limit of 16. A stream beyond that one is refused alone, with a RST_STREAM of REFUSED_STREAM, and the connection goes on. `streams-multiplexed` stays below it with eight. The limits are in [http2_state](../src/http2_state.rt). So the client opens a new connection after 32 streams. In the stream and idle cases it ends each one with GOAWAY and waits for the server's end. The summary labels the throughput and server CPU of these cases connection-inclusive, because they include opening and ending the connections. Latency is reported per stream, without the connection.
+
+**At the limit of 64 connections** Fang still accepts the next one from the kernel and then closes it without reading it or sending a GOAWAY. The client sees a reset or an EOF, depending on whether its first bytes had arrived. This holds while every slot has a live connection, silent or not. `slot-boundary` records what the last free slot and one connection more get, and `closing-slots` what a new connection gets after 64 ended ones. The idle cases record the slots that the server really holds before and after the work, counted by its open sockets without the listener, next to the number requested.
+
+Each sample records operations per second, P50, P95, P99 and the maximum latency with the number of observations, server CPU per operation, client CPU, peak and final RSS, errors by kind, and changes of kernel counters: `TCPAbortOnData`, `TCPAbortOnClose`, `OutRsts` and `EstabResets` for resets, `ListenOverflows` and `ListenDrops` for the listen queue. They cover both ends of each connection, because client and server share the run's network namespace. A counter that cannot be read is `null` in the results and "unavailable" in the summary, never 0, and does not make the sample invalid. The close cases also record for each connection whether the GOAWAY arrived whole and how the connection ended.
+
+The results also hold the source of the pair, the Git tree of each commit, the Bazel options of each build, the harness commit, the SHA-256 digests of both executables, the harness, the server source and its build file, the runner's processor, CPU, core and socket counts, CPU affinity, descriptor limit, `somaxconn` and `tcp_max_syn_backlog`. `server_limits` lists the limits of the server's source, which the run does not observe, with one exception: each sample records the limit of the listen queue that `ss` reports for its server, or `null` when `ss` gives none.
+
+In the stream, idle and active cases any error, missing response or wrong body makes the sample invalid. In `slot-boundary` and the close cases a reset, an EOF, a missing GOAWAY and a refused new connection are results. Such a sample is invalid only if the server ended, a wrong answer came, another step of the client failed or five connections timed out. The run continues after an invalid sample, then fails and prints no comparison.
+
+**Reading the result.**
+
+- **A/B** compares the medians over both arms of head and base. **A/A** compares the two arms of one build and stands beside it. An A/B change no larger than the A/A changes shows nothing.
+- There is no pass or fail threshold. One run on a shared runner is not a performance claim and shows no cause.
+- **Client-limited cases.** The client is one Python process with four threads. It runs Python code on one core at a time, and the kernel's part of its work may add to that. The summary counts the samples in which it used more than 0.85 cores. With one such sample in a case, the client sets the pace: each thread waits for an answer before it sends again. Such a closed loop can't show how much the server could serve or which build serves more, so the summary prints its throughput but "client-limited" in place of every change. It still compares server CPU, memory and latency at the load that this client produced. That latency includes the client's own delays.
+- **The close cases can differ by design**, for example between a base that closes at once and a head that first waits for the client. Their times are not a regression signal by themselves. A client can read an EOF while the server still holds the socket, so `close-held` takes the closed socket from the server's list of open descriptors.
+- **P99** needs 1,000 observations, P95 200 and P50 20. With fewer the summary says n/a and keeps the maximum.
+- **Server CPU** comes in clock ticks, usually of 10 ms, and is coarse in the short cases.
+- In `closing-slots`, a head that holds a connection for a limited time may have closed some before the new one comes. "Open at the server" shows how many it still held, and "First error to new connection" how long that took.
+
+**Limitations.** It covers plain HTTP/2 only: not TLS, dynamic-table stress, flow-control stalls, or more load than this generator is known to produce. `fang-http2-comparison-<attempt>` contains `summary.md`, `results.json` with the order, every latency, ending and counter, `hashes.txt` with the digests of both, and the server's standard error for each sample. A run that was stopped early leaves its samples in `progress.jsonl`.
 
 ## Latency matrix
 
@@ -291,9 +398,13 @@ Select `matrix=rate` to compare the tail latency of Fang, Gin, Axum and Keratine
 gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch> -f matrix=rate
 ```
 
-It sends `GET /plaintext` over keep-alive connections with up to 64 requests each, from 64, 256 and 1,024 clients. In the `shared` placement, server and client use all four CPUs. In the `split` placement, each has two. Three unpaced samples per server measure the capacity of each cell. The rates are 50%, 65% and 80% of the median capacity of the slowest server, so all servers get the same rate. Four repetitions with 131,072 requests per sample alternate the server order. `rate-results.json` holds the data.
+It sends `GET /plaintext` over keep-alive connections with up to 64 requests each, from 64, 256 and 1,024 clients. In the `shared` placement, server and client use all four CPUs. In the `split` placement, each has two. In the `single` placement, the server has one and the client three, which is meant to give the client more spare CPU time. Three unpaced samples per server measure the capacity of each cell. The rates are 50%, 65% and 80% of the median capacity of the slowest server, so all servers get the same rate. Four repetitions with 131,072 requests per sample alternate the server order. `rate-results.json` holds the data.
+
+**Placements.** Do not compare results between placements. Their rates differ, because each placement has its own capacity. The CPUs are logical: on a runner with two threads per core, the server CPU of `single` shares its physical core with a client CPU, while `split` separates the cores. More spare CPU time for the client also does not prove that the server causes the remaining tail.
 
 **The schedule.** With `-rate`, the [client](../benchmarks/client/main.go) gives each request a fixed start time and counts latency from that time. A late response therefore also delays the next request of that client, and the result includes this delay. The clients do not reconnect at the same moment, and each opens its first connection before the schedule starts. The client records four parts of the latency: the wait for its previous response, its own late send, the connect, and the exchange.
+
+**Sends on time.** An idle Go process sleeps for whole milliseconds, so it would send a request that is due earlier up to 1 ms late. While a schedule runs, the client therefore holds a timer that ends this sleep every 100 µs. Readiness checks, warm-up and unpaced samples have no timer. Each fixed-rate result records the interval and the expirations read (`heartbeat_ns`, `heartbeat_expirations`). The sample fails if a read of the timer fails or if the expirations cover less than half of the schedule; `heartbeat_error` names the failure and is not a request error. [Its effect](#effect-of-the-client-timer) is large when the client is mostly idle.
 
 **Client-limited cells.** The summary marks a sample when the load generator can determine its result. Do not read such a cell as a difference between servers:
 
@@ -304,28 +415,33 @@ A sample below 99% of the offered rate counts as missed.
 
 #### Fixed-rate results
 
-Runs [51308689938](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308689938) (AMD EPYC 7763) and [51308696875](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308696875) (Intel Xeon 8573C) measure Fang `71ca286`. All 576 samples passed without a failed request and reached the offered rate. The table shows the 80% rate. Each value is the median P99 of four samples in ms, for the EPYC and then the Xeon runner:
+Runs [51850097946](https://github.com/hvckfy/Rattle-Fang/actions/runs/51850097946), [51850105471](https://github.com/hvckfy/Rattle-Fang/actions/runs/51850105471) (both Intel Xeon 6975P-C) and [51850101739](https://github.com/hvckfy/Rattle-Fang/actions/runs/51850101739) (AMD EPYC 9V74) measure Fang `0d854b7` with identical server binaries. All 1,296 samples passed without a failed request and reached the offered rate. All three runners have two physical cores with two threads each. The table shows the 80% rate. Each value is the median P99 of four samples in ms, in the order of the runs above:
 
 | Placement | Clients | Requests per second | Fang | Axum | Gin | Keratine |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Shared | 64 | 52,192 / 83,450 | 0.35 / 0.47 | 0.57 / 0.59 | 2.12 / 1.69 | 0.54 / 0.84 |
-| Shared | 256 | 56,654 / 88,466 | 0.53 / 0.69* | 0.85 / 0.70 | 3.93 / 3.29 | 1.17 / 1.38 |
-| Shared | 1,024 | 56,576 / 93,301 | 1.37 / 1.28 | 2.62 / 1.81 | 10.21 / 7.61 | 4.08 / 2.88 |
-| Split | 64 | 56,830 / 91,048 | 0.60 / 0.98 | 0.48 / 0.80 | 1.87 / 1.70 | 13.49 / 8.53 |
-| Split | 256 | 56,009 / 86,065 | 0.74 / 1.00 | 0.68 / 0.85 | 2.97 / 2.50 | 6.11 / 3.31 |
-| Split | 1,024 | 52,332 / 80,071 | 3.05 / 2.33 | 2.53 / 1.95 | 8.52 / 4.97 | 6.50 / 3.41 |
+| Shared | 64 | 116,257 / 113,670 / 77,996 | 0.17 / 0.20 / 0.33 | 0.35 / 0.37 / 0.57 | 1.42 / 1.45 / 1.86 | 0.34 / 0.45 / 1.36 |
+| Shared | 256 | 119,161 / 115,614 / 81,305 | 0.22 / 0.27 / 0.44 | 0.47 / 0.50 / 0.71 | 2.19 / 2.68 / 2.67 | 0.59 / 0.74 / 1.74 |
+| Shared | 1,024 | 130,489 / 119,692 / 78,528 | 0.61 / 0.77 / 0.99 | 1.34 / 1.59 / 1.86 | 5.36 / 6.56 / 7.18 | 1.77 / 2.01 / 3.07 |
+| Split | 64 | 127,229 / 125,254 / 83,410 | 0.46 / 0.68 / 1.15 | 0.37 / 0.63 / 0.85 | 1.35 / 1.61 / 1.74 | 6.86 / 6.95 / 25.96 |
+| Split | 256 | 118,622 / 116,732 / 81,311 | 0.45 / 0.79 / 1.18 | 0.44 / 0.77 / 0.98 | 1.90 / 2.15 / 2.28 | 2.28 / 2.46 / 7.61 |
+| Split | 1,024 | 111,636 / 103,807 / 69,493 | 1.18 / 1.72 / 2.73 | 1.29 / 1.78 / 2.69 | 3.65 / 4.06 / 4.76 | 2.47 / 2.87 / 5.82 |
+| Single | 64 | 72,070 / 71,330 / 45,434 | 0.12 / 0.13 / 0.17 | 0.13 / 0.14 / 0.19 | 0.88 / 0.96 / 1.42 | 5.84 / 6.21 / 31.34 |
+| Single | 256 | 66,320 / 64,738 / 42,223 | 0.13 / 0.15 / 0.19 | 0.14 / 0.15 / 0.23 | 1.53 / 1.63 / 2.93 | 3.20 / 3.40 / 14.99 |
+| Single | 1,024 | 65,559 / 52,117 / 33,015 | 0.23 / 0.22 / 0.32 | 0.14 / 0.15 / 0.27 | 4.20 / 4.53 / 7.17 | 3.11 / 2.63 / 8.42 |
 
-\* All four samples are client-limited (`late-sends`).
+The comparisons below pair the samples of Fang and Axum in each repetition:
 
-- **Shared CPUs:** the median P99 of Fang is lower than that of Axum and Gin in all nine cells of both runs.
-- **Split, 80% rate:** the median P99 of Axum is 8% to 19% lower than that of Fang in the paired samples. With four pairs per cell, the ranges are wide. At 50% and 65%, neither server is lower in all cells.
-- **Client limits:** the client is the limit mostly at low rates, where P99 is below 1 ms. Fang has marked samples in 13 of 36 cells, and only one of these is at the 80% rate.
+- **Shared CPUs:** P99 of Fang is lower than that of Axum in all 108 pairs, by 18% to 54% at the median of each cell.
+- **Split:** no clear difference at 50% and 65%. At 80%, P99 of Fang is higher with 64 clients (+25%, in 11 of 12 pairs) and 256 clients (+12%, in 9 of 12).
+- **Single, 1,024 clients:** P99 of Fang is higher than that of Axum: +31% at 65% and +44% at 80%, in 23 of 24 pairs. [Issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) tracks the cause.
+- **Single, 64 and 256 clients:** at 80%, P99 of Fang is lower by 8% and 11%, in 20 of 24 pairs.
+- **Client limits:** only the `single` placement has client-limited samples: 19 of 72 for Fang and Axum at 50%, and 6 of 72 at 65%. Do not rank the servers at the 50% rate there. The numbers above leave these samples out.
 
-These are two runs on two shared runners. They do not establish a general ranking.
+These are three runs on shared runners. They do not establish a general ranking.
 
 #### Effect on the measured tail
 
-[Run 51308382881](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308382881) compares this client with the earlier fixed-rate client of the diagnostic branches on four runners (one Xeon 8573C, two Xeon 6975P-C, one EPYC 7763), with 16 pairs per cell and server. In the earlier client, all clients reconnect at the same moment after every 64 requests. All 2,304 samples reached the rate without a failed request. P99 for Fang at 80% rate, as medians with the quartiles of the paired changes:
+[Run 51308382881](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308382881) compares this client, before it had its [timer](#effect-of-the-client-timer), with the earlier fixed-rate client of the diagnostic branches on four runners (one Xeon 8573C, two Xeon 6975P-C, one EPYC 7763), with 16 pairs per cell and server. In the earlier client, all clients reconnect at the same moment after every 64 requests. All 2,304 samples reached the rate without a failed request. P99 for Fang at 80% rate, as medians with the quartiles of the paired changes:
 
 | Placement | Clients | Earlier client, ms | This client, ms | Change |
 | --- | ---: | ---: | ---: | ---: |
@@ -339,6 +455,25 @@ These are two runs on two shared runners. They do not establish a general rankin
 - **Cause:** most of the earlier tail came from the simultaneous reconnects, not from the servers. Axum changes by similar amounts.
 - **Single steps:** opening the first connection early lowers P99 mainly with 256 and 1,024 clients. Spreading the reconnects lowers it further in every cell, by 34% to 88%. Less frequent garbage collection in the client (`GOGC=400`) lowers it further mainly with 1,024 clients.
 - **Cost:** the client does not need less CPU time per request. The change is 0.7% at the median and at most +4.5% in a cell. Its median peak memory with 1,024 clients rises from 74 to 120 MiB.
+
+#### Effect of the client timer
+
+[Run 51816179936](https://github.com/hvckfy/Rattle-Fang/actions/runs/51816179936) for [issue #534](https://github.com/hvckfy/Rattle-Fang/issues/534) compares the client with and without the 100 µs timer. It has 16 samples per cell and server from four runners (Xeon 6975P-C, Xeon 8370C, EPYC 9V45, EPYC 7763). Here the server has one CPU and the client three, at 40% of the capacity. The values are medians in ms, without and then with the timer:
+
+| Clients | Server | P99 of the late sends | P99 |
+| ---: | --- | ---: | ---: |
+| 64 | Fang | 0.96 / 0.07 | 1.12 / 0.17 |
+| 64 | Axum | 0.83 / 0.07 | 1.16 / 0.17 |
+| 256 | Fang | 0.99 / 0.07 | 1.16 / 0.21 |
+| 256 | Axum | 0.78 / 0.07 | 1.06 / 0.20 |
+| 1,024 | Fang | 0.90 / 0.08 | 1.09 / 0.31 |
+| 1,024 | Axum | 0.16 / 0.07 | 0.80 / 0.41 |
+
+- **Client limits:** in these cells, 85 of 96 samples are client-limited without the timer and 3 with it.
+- **Cost:** the client needs 6% to 14% more CPU time per request in these cells, and up to 6% more with shared CPUs or two CPUs each.
+- **Busy client:** with two CPUs each and 80% of the capacity, the timer does not clearly reduce the late sends, and 21 instead of 9 of 96 samples are client-limited.
+
+No request failed. Of all 1,728 samples, which include a 50 µs variant, 14 missed the offered rate.
 
 ### Axum
 

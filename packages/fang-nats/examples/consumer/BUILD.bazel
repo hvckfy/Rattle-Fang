@@ -6,3 +6,10 @@ rattle_binary(
     srcs = ["publish_example.rt"],
     deps = ["@fang//:fang", "@fang_nats//:fang_nats", "@rattle//library/std"],
 )
+
+rattle_binary(
+    name = "metadata_check",
+    root = "metadata_check.rt",
+    srcs = ["metadata_check.rt"],
+    deps = ["@fang//:fang", "@fang_nats//:fang_nats", "@rattle//library/std"],
+)

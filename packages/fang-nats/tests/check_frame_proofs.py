@@ -1,4 +1,4 @@
-"""Check the NATS wire contracts against isolated changes in a temporary package."""
+"""Check the NATS wire and metadata contracts against isolated changes in a temporary package."""
 
 import os
 import re
@@ -77,6 +77,63 @@ CASES = [
     ("protocol", "decode", "Ok((frame, next + count))", "Ok((frame, next + 2))"),
 ]
 
+# Keep the token and frame controls above in the same temporary package.
+# Mutate one production decision at a time with the JSON grammar fixed.
+METADATA_CASES = [
+    ("lex", None, "byte != b' ' && byte != b'\\t'", "byte != b'\\t' && byte != b' '"),
+    ("lex", "whitespace", r"byte != b'\r'", "byte != 12"),
+    ("lex", "numeric_step", "if digit(byte) { return Err(Error::Protocol); }",
+        "if digit(byte) { return Ok(Some(Number::Whole)); }"),
+    ("lex", "numeric", "Number::Exponent => Ok(count)", "Number::Sign | Number::Exponent => Ok(count)"),
+    ("lex", "simple_escape", "byte == b'f' || byte == b'n'", "byte == b'q' || byte == b'n'"),
+    ("lex", "string_step", "if plain { return Err(Error::Protocol); }", ""),
+    ("lex", "string_step", "Quoted::Third(true)", "Quoted::Third(false)"),
+    ("lex", "string_step", "byte >= b'C'", "byte >= b'B'"),
+    ("lex", "string", "if first != b'\"'", "if first == b'\"'"),
+
+    ("metadata", "field", 'key == b"tls_required".as_slice()', 'key == b"tls".as_slice()'),
+    ("metadata", "field", "Scope::Object | Scope::Array => (),",
+        "Scope::Object | Scope::Array => return Field::Headers,"),
+    ("metadata", "limit", "if n == 0", "if n == 1"),
+    ("metadata", "limit", "Ok(Some(MAX_PAYLOAD_BYTES))", "Ok(Some(MAX_PAYLOAD_BYTES - 1))"),
+    ("metadata", "limit", "let n = number(raw)?;", "let n = match number(raw) { Ok(v) => v, Err(_) => 1 };"),
+    ("metadata", "flag", "if old.is_some() { return Err(Error::Protocol); }\n    let Value::Flag",
+        "if matches!(old, Some(true)) { return Err(Error::Protocol); }\n    let Value::Flag"),
+    ("metadata", "exact", "if seen { return Err(Error::Protocol); }", ""),
+    ("metadata", "update", "before.info.tls_verify, value", "before.info.tls_required, value"),
+    ("metadata", "update", "Field::ServerError => return Err(Error::Server)", "Field::ServerError => return Ok(before)"),
+    ("metadata", "update", "before.stream, value, stream", "before.stream, value, name"),
+    ("metadata", "update", "before.config_name, value, name", "before.config_name, value, stream"),
+    ("metadata", "update", "before.durable, value, name", "before.durable, value, stream"),
+    ("metadata", "update", 'value, b"explicit"', 'value, b"all"'),
+    ("metadata", "update", 'before.deliver, value, b""', 'before.deliver, value, b"push"'),
+    ("metadata", "update", "before.config || !matches!", "!matches!"),
+    ("metadata", "update", "if push {", "if !push {"),
+    ("metadata", "complete", " && seen.durable && seen.ack", " && seen.ack"),
+
+    ("info", "literal", "if prefix != word", "if prefix == word"),
+    ("info", "key", "text(bytes, !matches!(scope, Scope::Object))", "text(bytes, false)"),
+    ("info", "child", "Some(Scope::Config)", "Some(Scope::Object)"),
+    ("info", "step", "!first && b != b','", "!first && b != b';'"),
+    ("info", "step", "left: cursor.left - 1", "left: cursor.left"),
+    ("info", "step", "atom(raw, !matches!(field, Field::Ignore))", "atom(raw, false)"),
+    ("info", "members", "if levels == 0", "if levels <= 1"),
+    ("info", "members", "first = false;", "first = true;"),
+    ("info", "document", "bytes.len() > MAX_LINE_BYTES", "bytes.len() >= MAX_LINE_BYTES"),
+    ("info", "document", "if str::from_utf8(bytes).is_err() { return Err(Error::Protocol); }", ""),
+    ("info", "document", "MAX_JSON_VALUES - 1", "MAX_JSON_VALUES"),
+    ("info", "document", "MAX_JSON_DEPTH - 1", "MAX_JSON_DEPTH"),
+    ("info", "document", "if !trim(end.rest).is_empty()", "if trim(end.rest).len() > 1"),
+    ("info", "validate_consumer", "Scope::Consumer, stream, consumer", "Scope::Consumer, consumer, stream"),
+
+    ("credentials", "credential_valid", "byte < 32", "byte < 31"),
+    ("credentials", "credential_valid", "value.len() > MAX_CREDENTIAL_BYTES", "value.len() >= MAX_CREDENTIAL_BYTES"),
+    ("credentials", "quote", r" || byte == b'\\'", ""),
+    ("credentials", "impl-Credentials-valid", " && credential_valid(password.as_slice())", ""),
+    ("credentials", "impl-Credentials-append", "out.len() > MAX_PREFIX_BYTES", "out.len() >= MAX_PREFIX_BYTES"),
+    ("credentials", "impl-Credentials-append", r'b",\"pass\":"', r'b",\"user\":"'),
+]
+
 
 def check(work, module, method, target):
     print(f"Requesting only {target}", flush=True)
@@ -143,12 +200,18 @@ def main():
             shutil.copyfile(PACKAGE / name, work / name)
         for name in ("src", "specs", "proofs", "tests"):
             shutil.copytree(PACKAGE / name, work / name)
-        for module, method, before, after in CASES:
+        for module, method, before, after in CASES + METADATA_CASES:
             edit(work, work / f"src/{module}.rt", module, method, before, after)
 
         # Keep a well-typed loop record but remove the decimal fold relation.
         edit(work, work / "proofs/Invariants.antt", "tokens", "number",
              "decimal_fold now.n now.byte-iterator ≡ number now.value.now", "now.n ≡ now.n")
+
+        # Keep the progress inequalities and remove just the parse relation.
+        edit(work, work / "proofs/Invariants.antt", "info", "members",
+             "(many (below now.levels) now.scope now.stream.now now.name.now now.turn-iterator now.first now.cursor\n"
+             "          ≡ members now.levels now.scope now.stream.now now.name.now now.start)",
+             "(now.cursor.left ≡ now.cursor.left)")
 
 
 if __name__ == "__main__":

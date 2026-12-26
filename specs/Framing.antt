@@ -1,0 +1,158 @@
+-- Framing selection for an HTTP/1 request head: what its header fields decide about the Host, the body
+-- framing and an upgrade.
+from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.String use String
+from Rattle.core.specs.Text.Str use SameButCase
+from Rattle.fang.types use protocol-framing-Coding as Coding, protocol-framing-Field as Field,
+    protocol-framing-Fields as Fields, protocol-framing-Framing as Framing, protocol-framing-Name as Name,
+    protocol-framing-Verdict as Verdict
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- A field name or token that spells `text` in any ASCII letter case.
+abbrev pub Named : List ℕ → String → Type 0
+Named name text = SameButCase name (bytes text)
+
+-- Each rule is selected by its own name and by no other.
+abbrev pub Classifies : List ℕ → Name → Type 0
+Classifies name rule =
+    (rule ≡ Name.Host ↔ Named name "host")
+    × (rule ≡ Name.ContentLength ↔ Named name "content-length")
+    × (rule ≡ Name.TransferEncoding ↔ Named name "transfer-encoding")
+    × (rule ≡ Name.Upgrade ↔ Named name "upgrade")
+    × (rule ≡ Name.Trailer ↔ Named name "trailer")
+    × (rule ≡ Name.Expect ↔ Named name "expect")
+
+abbrev pub fields : Bool → Framing → Bool → Fields
+fields host framing upgrade = record { host = host; framing = framing; upgrade = upgrade }
+
+-- The state before the first field.
+abbrev pub start : Fields
+start = fields false Framing.Undeclared false
+
+abbrev pub undeclared : Framing → Bool
+undeclared Framing.Undeclared = true
+undeclared _ = false
+
+-- The state after one more field, or None when the field is refused.
+abbrev pub admit : (routed http11 allow_upgrade : Bool) → Fields → Field → Option Fields
+admit _ _ _ s (Field.Host valid) = cond (s.host || not valid) None (Some (fields true s.framing s.upgrade))
+admit _ _ _ s (Field.ContentLength None) = None
+admit _ _ _ s (Field.ContentLength (Some n)) =
+    cond (undeclared s.framing) (Some (fields s.host (Framing.Length n) s.upgrade)) None
+admit _ _ _ s (Field.TransferEncoding None) = None
+admit routed http11 _ s (Field.TransferEncoding (Some coding)) =
+    cond (routed && http11 && undeclared s.framing) (Some (fields s.host (Framing.Coded coding) s.upgrade)) None
+admit routed http11 allow_upgrade s (Field.Upgrade websocket) =
+    cond (not allow_upgrade || not routed || not http11 || s.upgrade || not websocket) None
+        (Some (fields s.host s.framing true))
+admit routed _ _ s Field.Trailer = cond routed None (Some s)
+admit _ _ _ s Field.Expect = None
+admit _ _ _ s Field.Other = Some s
+
+abbrev pub is_chunked : Framing → Bool
+is_chunked (Framing.Coded Coding.Chunked) = true
+is_chunked _ = false
+
+abbrev pub is_unsupported : Framing → Bool
+is_unsupported (Framing.Coded Coding.Unsupported) = true
+is_unsupported _ = false
+
+abbrev pub length_or_zero : Framing → ℕ
+length_or_zero (Framing.Length n) = n
+length_or_zero _ = 0
+
+-- A nonzero length or any coding list declares a body.
+abbrev pub declares_body : Framing → Bool
+declares_body Framing.Undeclared = false
+declares_body (Framing.Length n) = not (eqb n 0)
+declares_body (Framing.Coded _) = true
+
+-- What the end of the head decides for the fields that it admitted. `get` says whether the method is GET.
+abbrev pub finish : (http11 get : Bool) → Fields → Verdict
+finish http11 get s =
+    cond (http11 && not s.host) Verdict.Reject
+        (cond s.upgrade
+            (cond (not get || declares_body s.framing) Verdict.Reject Verdict.Upgrade)
+            (cond (is_unsupported s.framing) Verdict.Unsupported Verdict.Proceed))
+
+-- The fields of one head in order: the state after all of them, or None when one is refused.
+abbrev pub run : (routed http11 allow_upgrade : Bool) → Fields → List Field → Option Fields
+run _ _ _ s [] = Some s
+run routed http11 allow_upgrade s (field ∷ rest) =
+    elim (admit routed http11 allow_upgrade s field)
+        [ None ↦ None | Some next ↦ run routed http11 allow_upgrade next rest ]
+
+-- What the fields of each rule say, in order.
+abbrev pub lengths : List Field → List (Option ℕ)
+lengths [] = []
+lengths (Field.ContentLength value ∷ rest) = value ∷ lengths rest
+lengths (_ ∷ rest) = lengths rest
+
+abbrev pub codings : List Field → List (Option Coding)
+codings [] = []
+codings (Field.TransferEncoding value ∷ rest) = value ∷ codings rest
+codings (_ ∷ rest) = codings rest
+
+abbrev pub hosts : List Field → List Bool
+hosts [] = []
+hosts (Field.Host valid ∷ rest) = valid ∷ hosts rest
+hosts (_ ∷ rest) = hosts rest
+
+abbrev pub upgrades : List Field → List Bool
+upgrades [] = []
+upgrades (Field.Upgrade websocket ∷ rest) = websocket ∷ upgrades rest
+upgrades (_ ∷ rest) = upgrades rest
+
+abbrev pub trailers : List Field → ℕ
+trailers [] = 0
+trailers (Field.Trailer ∷ rest) = 1 + trailers rest
+trailers (_ ∷ rest) = trailers rest
+
+abbrev pub expects : List Field → ℕ
+expects [] = 0
+expects (Field.Expect ∷ rest) = 1 + expects rest
+expects (_ ∷ rest) = expects rest
+
+-- What a part of the state says, as the fields would say it.
+abbrev pub declared_lengths : Framing → List (Option ℕ)
+declared_lengths (Framing.Length n) = Some n ∷ []
+declared_lengths _ = []
+
+abbrev pub declared_codings : Framing → List (Option Coding)
+declared_codings (Framing.Coded coding) = Some coding ∷ []
+declared_codings _ = []
+
+abbrev pub flag : Bool → List Bool
+flag false = []
+flag true = true ∷ []
+
+-- Each admitted Host, Content-Length, Transfer-Encoding and Upgrade field fills an empty part of the state
+-- with what it says, and the state changes in no other way.
+abbrev pub Fills : (before : Fields) (admitted : List Field) (after : Fields) → Type 0
+Fills before admitted after =
+    (flag after.host ≡ flag before.host ++ hosts admitted)
+    × (declared_lengths after.framing ≡ declared_lengths before.framing ++ lengths admitted)
+    × (declared_codings after.framing ≡ declared_codings before.framing ++ codings admitted)
+    × (flag after.upgrade ≡ flag before.upgrade ++ upgrades admitted)
+
+-- The fields hold no Expect and no routed Trailer, and a coding list or an upgrade only where it is allowed.
+abbrev pub Permitted : (routed http11 allow_upgrade : Bool) → List Field → Type 0
+Permitted routed http11 allow_upgrade admitted =
+    (expects admitted ≡ 0)
+    × (routed ≡ true → trailers admitted ≡ 0)
+    × ((codings admitted ≡ []) ⊎ ((routed ≡ true) × (http11 ≡ true)))
+    × ((upgrades admitted ≡ []) ⊎ ((allow_upgrade ≡ true) × (routed ≡ true) × (http11 ≡ true)))
+
+-- The fields declare no body framing, one length or one coding list, and the state holds exactly that.
+abbrev pub Declares : List Field → Framing → Type 0
+Declares admitted framing =
+    ((lengths admitted ≡ []) × (codings admitted ≡ []) × (framing ≡ Framing.Undeclared))
+    ⊎ ((n : ℕ) × (lengths admitted ≡ Some n ∷ []) × (codings admitted ≡ []) × (framing ≡ Framing.Length n))
+    ⊎ ((coding : Coding) × (lengths admitted ≡ []) × (codings admitted ≡ Some coding ∷ [])
+        × (framing ≡ Framing.Coded coding))
