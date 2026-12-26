@@ -1,5 +1,6 @@
 pub mod Framing
 pub mod HeadLines
+pub mod StreamFrame
 
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
 from Rattle.fang.types use MAX_STREAM_LIMIT
@@ -13,6 +14,7 @@ from std.Logic use ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
 pub use Rattle.fang.specs.Framing as framing
 pub use Rattle.fang.specs.HeadLines as head_lines
+pub use Rattle.fang.specs.StreamFrame as stream_frame
 
 abbrev pub all_digits : List ℕ → Bool
 all_digits [] = true

@@ -1,0 +1,195 @@
+name: Fang response stream framing
+
+on:
+  pull_request:
+    paths:
+      - 'src/stream.rt'
+      - 'src/stream/**'
+      - 'src/stream_tests.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'tests/BUILD.bazel'
+      - 'tests/exchange.rt'
+      - 'tests/check_stream_frame_proofs.py'
+      - 'tests/check_stream_graph.py'
+      - 'tests/test_stream_gate.py'
+      - 'tests/check_proof_graph.py'
+      - 'tests/test_proof_graph.py'
+      - '.github/workflows/stream-frame.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  negative-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check both graph checkers and the reading of runs against their own controls
+        run: |
+          set -euo pipefail
+          python3 -I tests/test_proof_graph.py
+          python3 -I tests/test_stream_gate.py
+      - name: Bind the theorem, typing and verdict chains in the action graph
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          # Every action that the two tested targets depend on, each with its
+          # owner, its outputs, its inputs and its whole command. The checker
+          # follows artifact ids from the sources of the proof to each verdict;
+          # a file name or a path in a command alone is not evidence.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/stream-frame-graph.json"
+          # This checker comes first, because a refusal of its own repeats nothing
+          # that the rules do not have, and this log is public. It refuses anything
+          # more or less in the command or the inputs of the 21 steps that the
+          # three verdicts and their tests rest on, a file that another action
+          # makes, and a program that is published or run in place of its verdict's.
+          python3 -I tests/check_stream_graph.py "$RUNNER_TEMP/stream-frame-graph.json" \
+            --record "$RUNNER_TEMP/stream-frame-inputs.json"
+          # Then the chains, from the sources of the proof to each verdict.
+          sources=(--code src/stream/frame.rt
+                   --spec specs/StreamFrame.antt --spec specs/Lib.antt
+                   --proof proofs/StreamFrame.antt --proof proofs/Lib.antt --proof proofs/Invariants.antt)
+          python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/stream-frame-graph.json" "${sources[@]}" \
+            --record "$RUNNER_TEMP/stream-frame-proof-chains.json" --head "$HEAD_SHA" --base "$BASE_SHA" \
+            --toolchain "rattle=$RATTLE_COMMIT" --toolchain "bazel=$(cat .bazelversion)"
+          # The same graph with one thing altered at a time: each must be refused
+          # for its own reason, and equivalent graphs accepted. Then what the
+          # record keeps: no command, and no value that the checker did not compare.
+          python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/stream-frame-graph.json" "${sources[@]}"
+          # The same graph for the first checker, with one thing altered at a time.
+          python3 -I tests/test_stream_gate.py "$RUNNER_TEMP/stream-frame-graph.json"
+          # The records have no command. That of the chains has, for each of
+          # the ten bound actions, the count and digest of its command, the
+          # count of each flag and the files that the checker compared, by
+          # relative path and artifact id; the makers of the compiler and the
+          # logic; the digest of the graph; this head, its base and the pins.
+          # The other one has the 21 steps and the published programs. Of the
+          # graph itself a later step keeps the steps that the checker compares
+          # whole and the makers of what they read, and nothing of the others.
+          test -s "$RUNNER_TEMP/stream-frame-proof-chains.json"
+          test -s "$RUNNER_TEMP/stream-frame-inputs.json"
+      - name: Build both verdicts of that graph and run their tests
+        run: |
+          set -euo pipefail
+          # With a cache Bazel leaves a verdict, which only the step that
+          # publishes it reads, out of the output folder. These are kept.
+          keep='--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness|protocol_test_io_harness|tests/exchange_loopback)([.]verdict)?$'
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false "$keep" //:fang
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false "$keep" --nocache_test_results --test_output=all \
+            //:protocol_test //tests:exchange_loopback_test
+          # The files that the checked graph ends in now exist.
+          for made in fang.theorem fang.typing fang.tests.theorem fang.tests.linked-theorem; do
+            test -f "bazel-bin/$made"
+          done
+          # At this compiler pin, native verdicts with no declared axioms
+          # do not emit an axiom ledger. The graph above has no action that
+          # declares one; a ledger on disk would still have to be empty.
+          for verdict in bazel-bin/protocol_test_harness.verdict bazel-bin/protocol_test_io_harness.verdict \
+              bazel-bin/tests/exchange_loopback.verdict; do
+            test -f "$verdict"
+            if test -e "$verdict.axioms"; then
+              test -f "$verdict.axioms"
+              test ! -s "$verdict.axioms"
+            fi
+          done
+          # The three programs that these tests ran, on disk, against the
+          # verdicts that the checked graph copies them from, byte for byte.
+          python3 -I tests/check_stream_frame_proofs.py --published "$RUNNER_TEMP/stream-frame-inputs.json" \
+            --record "$RUNNER_TEMP/stream-frame-published.json" \
+            --keep "$RUNNER_TEMP/stream-frame-runs" --graph "$RUNNER_TEMP/stream-frame-graph.json"
+      - name: Keep the record of the bound chains and of the programs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-stream-frame-proof-chains
+          path: |
+            ${{ runner.temp }}/stream-frame-proof-chains.json
+            ${{ runner.temp }}/stream-frame-inputs.json
+            ${{ runner.temp }}/stream-frame-published.json
+          if-no-files-found: error
+      - name: Reject planted production semantic defects
+        run: python3 -I tests/check_stream_frame_proofs.py --part helpers --keep "$RUNNER_TEMP/stream-frame-runs"
+      - name: Keep the reduced graphs, verdicts and programs of the accepted runs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-stream-frame-runs-helpers
+          path: ${{ runner.temp }}/stream-frame-runs
+          if-no-files-found: error
+      - name: Replay the runs that were accepted from the files that they left
+        run: python3 -I tests/check_stream_frame_proofs.py --replay "$RUNNER_TEMP/stream-frame-runs"
+
+  # Each of these is a build with proofs and a test run, about as long together
+  # as the controls above, so they run beside them.
+  negative-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Reject planted defects of the writer by wire test
+        run: python3 -I tests/check_stream_frame_proofs.py --part writer --keep "$RUNNER_TEMP/stream-frame-runs"
+      - name: Keep the reduced graphs, verdicts and programs of the accepted runs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-stream-frame-runs-writer
+          path: ${{ runner.temp }}/stream-frame-runs
+          if-no-files-found: error
+      - name: Replay the runs that were accepted from the files that they left
+        run: python3 -I tests/check_stream_frame_proofs.py --replay "$RUNNER_TEMP/stream-frame-runs"

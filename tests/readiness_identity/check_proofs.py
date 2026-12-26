@@ -430,9 +430,11 @@ CLAIMS = {
 CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
-CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt")
+CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt",
+                       "specs/StreamFrame.antt")
 LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Invariants.antt")
+                     "proofs/HeadLines.antt", "proofs/Invariants.antt",
+                     "proofs/StreamFrame.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
@@ -2600,9 +2602,9 @@ def check_graph_data(graph):
 
         # The pinned root globs all local specs and proofs. Bind exactly the
         # named files of the current root to source artifact IDs, not just
-        # Lib.antt. Contracts read all three specs; the three Fang theorem
-        # actions read all four proofs. Only the nonlinked test theorem
-        # additionally reads the three original specs, via --spec.
+        # Lib.antt. Contracts read all four specs; the three Fang theorem
+        # actions read all five proofs. Only the nonlinked test theorem
+        # additionally reads the four original specs, via --spec.
         expected = local_antt_sources(name)
         named_by_flag = {}
         local_ids = set()

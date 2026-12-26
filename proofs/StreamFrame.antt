@@ -1,0 +1,417 @@
+-- What the checked stream helpers guarantee for every size, every text and every run of writes.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.fang.specs.StreamFrame use Shrinks, advance, coming, cost, digits, ending, event, event_size, flow, hex_digit,
+    is_done, label, latched, leading, lines, plain, spend, unsent, weight
+from Rattle.fang.types use stream-frame-Ending as Ending, stream-Latch as Latch, stream-frame-Part as Part
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take, take-append-drop
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- The size line.
+
+-- The value of a hexadecimal character in lower case.
+abbrev unhex : ℕ → ℕ
+unhex char = cond (ltb char 58) (char - 48) (char - 87)
+
+-- The number that hexadecimal characters spell after the digits of `earlier`.
+abbrev pub number : (earlier : ℕ) → List ℕ → ℕ
+number earlier [] = earlier
+number earlier (char ∷ rest) = number (16 * earlier + unhex char) rest
+
+-- The size line as it is offered: without the leading zeros.
+abbrev pub shown : ℕ → List ℕ
+shown size = drop (leading size) (digits size)
+
+-- Each digit is a character from 0 to 9 or from a to f.
+pub digit_is_lower_hex : (value : ℕ)
+    → (ltb (hex_digit value) 48 || (ltb 57 (hex_digit value) && ltb (hex_digit value) 97) || ltb 102 (hex_digit value))
+    ≡ false
+digit_is_lower_hex value = grind
+
+unhex_digit : (value : ℕ) → unhex (hex_digit value) ≡ value % 16
+unhex_digit value = grind
+
+spells_1 : (size : ℕ) → size < 16 → number 0 (hex_digit size ∷ []) ≡ size
+spells_1 size fits = omega only (fits, unhex_digit size)
+
+spells_2 : (size : ℕ) → size < 256 → number 0 (hex_digit (size / 16) ∷ hex_digit size ∷ []) ≡ size
+spells_2 size fits = omega only (fits, unhex_digit (size / 16), unhex_digit size)
+
+spells_3 : (size : ℕ) → size < 4096
+    → number 0 (hex_digit (size / 256) ∷ hex_digit (size / 16) ∷ hex_digit size ∷ []) ≡ size
+spells_3 size fits = omega only (fits, unhex_digit (size / 256), unhex_digit (size / 16), unhex_digit size)
+
+spells_4 : (size : ℕ) → size < 65536
+    → number 0 (hex_digit (size / 4096) ∷ hex_digit (size / 256) ∷ hex_digit (size / 16) ∷ hex_digit size ∷ []) ≡ size
+spells_4 size fits =
+    omega only (fits, unhex_digit (size / 4096), unhex_digit (size / 256), unhex_digit (size / 16), unhex_digit size)
+
+spells_5 : (size : ℕ) → size < 1048576
+    → number 0
+        (hex_digit (size / 65536) ∷ hex_digit (size / 4096) ∷ hex_digit (size / 256) ∷ hex_digit (size / 16)
+            ∷ hex_digit size ∷ [])
+    ≡ size
+spells_5 size fits =
+    omega only (fits, unhex_digit (size / 65536), unhex_digit (size / 4096), unhex_digit (size / 256),
+        unhex_digit (size / 16), unhex_digit size)
+
+spells_6 : (size : ℕ) → size < 16777216
+    → number 0
+        (hex_digit (size / 1048576) ∷ hex_digit (size / 65536) ∷ hex_digit (size / 4096) ∷ hex_digit (size / 256)
+            ∷ hex_digit (size / 16) ∷ hex_digit size ∷ [])
+    ≡ size
+spells_6 size fits =
+    omega only (fits, unhex_digit (size / 1048576), unhex_digit (size / 65536), unhex_digit (size / 4096),
+        unhex_digit (size / 256), unhex_digit (size / 16), unhex_digit size)
+
+spells_7 : (size : ℕ) → size < 268435456
+    → number 0
+        (hex_digit (size / 16777216) ∷ hex_digit (size / 1048576) ∷ hex_digit (size / 65536)
+            ∷ hex_digit (size / 4096) ∷ hex_digit (size / 256) ∷ hex_digit (size / 16) ∷ hex_digit size ∷ [])
+    ≡ size
+spells_7 size fits =
+    omega only (fits, unhex_digit (size / 16777216), unhex_digit (size / 1048576), unhex_digit (size / 65536),
+        unhex_digit (size / 4096), unhex_digit (size / 256), unhex_digit (size / 16), unhex_digit size)
+
+-- The digits of the line spell the size.
+pub size_line_spells_the_size : (size : ℕ) → 0 < size → size ≤ 268435455
+    → number 0 (take (7 - leading size) (shown size)) ≡ size
+size_line_spells_the_size size some fits =
+    grind (some, fits, spells_1 size, spells_2 size, spells_3 size, spells_4 size, spells_5 size, spells_6 size,
+        spells_7 size)
+
+-- The line does not start with a zero.
+pub size_line_has_no_leading_zero : (size : ℕ) → 0 < size → size ≤ 268435455
+    → eqb (number 0 (take 1 (shown size))) 0 ≡ false
+size_line_has_no_leading_zero size some fits = grind
+
+-- After the digits comes the line ending and nothing else.
+pub size_line_ends_the_line : (size : ℕ) → drop (7 - leading size) (shown size) ≡ 13 ∷ 10 ∷ []
+size_line_ends_the_line size = grind
+
+-- The event of a text.
+
+-- The lines of a text: a carriage return, a line feed, or the two together end a line. A text always has a
+-- first line, and its last line is empty when the text is empty or ends with a separator. This gives the line
+-- that the text starts in, and the lines after it.
+abbrev pub whole : List ℕ × List (List ℕ) → List (List ℕ)
+whole found = found.0 ∷ found.1
+
+abbrev pub split : (returned : Bool) → List ℕ → List ℕ × List (List ℕ)
+split _ [] = ([], [])
+split returned (byte ∷ rest) =
+    cond (eqb byte 13) ([], whole (split true rest))
+        (cond (eqb byte 10) (cond returned (split false rest) ([], whole (split false rest)))
+            (byte ∷ (split false rest).0, (split false rest).1))
+
+-- Each line with the label before it and a line feed after it, and one more line feed.
+abbrev pub fields : List (List ℕ) → List ℕ
+fields [] = 10 ∷ []
+fields (line ∷ others) = label ++ line ++ 10 ∷ fields others
+
+-- The same from inside the first line.
+abbrev pub inside : List ℕ × List (List ℕ) → List ℕ
+inside found = found.0 ++ 10 ∷ fields found.1
+
+abbrev pub is_plain : List ℕ → Bool
+is_plain [] = true
+is_plain (byte ∷ rest) = not (eqb byte 13 || eqb byte 10) && is_plain rest
+
+abbrev pub all_plain : List (List ℕ) → Bool
+all_plain [] = true
+all_plain (line ∷ others) = is_plain line && all_plain others
+
+lines_step : (returned : Bool) (byte : ℕ) (rest : List ℕ)
+    → ((seen : Bool) → lines seen rest ≡ inside (split seen rest))
+    → lines returned (byte ∷ rest) ≡ inside (split returned (byte ∷ rest))
+lines_step returned byte rest later = grind (later true, later false)
+
+lines_are_fields : (text : List ℕ) (returned : Bool) → lines returned text ≡ inside (split returned text)
+lines_are_fields [] returned = refl
+lines_are_fields (byte ∷ rest) returned = lines_step returned byte rest (lines_are_fields rest)
+
+-- An event is a `data` field for each line of the text, and the empty line that ends the event.
+pub event_is_its_data_fields : (text : List ℕ) → event text ≡ fields (whole (split false text))
+event_is_its_data_fields text = grind (lines_are_fields text false)
+
+plain_step : (returned : Bool) (byte : ℕ) (rest : List ℕ)
+    → ((seen : Bool) → all_plain (whole (split seen rest)) ≡ true)
+    → all_plain (whole (split returned (byte ∷ rest))) ≡ true
+plain_step returned byte rest later = grind (later true, later false)
+
+-- No line holds a carriage return or a line feed. So the only line feeds of an event are the one after each
+-- field and the last one, and each field starts with the label: the text cannot begin another field, a comment
+-- or a second event.
+pub lines_hold_no_separator : (text : List ℕ) (returned : Bool) → all_plain (whole (split returned text)) ≡ true
+lines_hold_no_separator [] returned = refl
+lines_hold_no_separator (byte ∷ rest) returned = plain_step returned byte rest (lines_hold_no_separator rest)
+
+-- The size of an event.
+
+lines_grow : (returned : Bool) (byte : ℕ) (rest : List ℕ)
+    → length (lines returned (byte ∷ rest)) ≡ cost returned byte + length (lines (eqb byte 13) rest)
+lines_grow returned byte rest = grind
+
+lines_end : (text : List ℕ) (returned : Bool) → 2 ≤ length (lines returned text)
+lines_end [] returned = grind
+lines_end (byte ∷ rest) returned = grind (lines_grow returned byte rest, lines_end rest (eqb byte 13))
+
+abbrev Reaches : List ℕ → Type 0
+Reaches text =
+    (left : ℕ) (returned : Bool)
+    → spend left returned text
+    ≡ cond (leb (length (lines returned text)) (left + 2)) (Some (left + 2 - length (lines returned text))) None
+
+reach_step : (byte : ℕ) (rest : List ℕ) → Reaches rest → Reaches (byte ∷ rest)
+reach_step byte rest later left returned =
+    grind (lines_grow returned byte rest, lines_end rest (eqb byte 13), later (left - cost returned byte) (eqb byte 13))
+
+budget_reaches : (text : List ℕ) → Reaches text
+budget_reaches [] left returned = grind
+budget_reaches (byte ∷ rest) left returned = reach_step byte rest (budget_reaches rest) left returned
+
+-- The counted size is the length of the event, and an event of more than the limit has none.
+pub event_size_is_the_length : (limit : ℕ) (text : List ℕ)
+    → event_size limit text ≡ cond (leb (length (event text)) limit) (Some (length (event text))) None
+event_size_is_the_length limit text = grind (budget_reaches text (limit - 8) false, lines_end text false)
+
+-- An event is longer than its text. After a carriage return one byte of the text, a line feed, may add nothing.
+lines_are_longer : (text : List ℕ) (returned : Bool) → length text + cond returned 1 2 ≤ length (lines returned text)
+lines_are_longer [] returned = grind
+lines_are_longer (byte ∷ rest) returned = grind (lines_grow returned byte rest, lines_are_longer rest (eqb byte 13))
+
+-- So a text over the limit has no size, whatever is in it.
+pub over_has_no_size : (limit : ℕ) (text : List ℕ) → limit < length text → event_size limit text ≡ None
+over_has_no_size limit text over = grind (event_size_is_the_length limit text, lines_are_longer text false, over)
+
+-- The pieces of an event.
+
+-- What comes before the first separator is not longer than the text.
+pub plain_fits : (text : List ℕ) → plain text ≤ length text
+plain_fits [] = grind
+plain_fits (byte ∷ rest) = grind (plain_fits rest)
+
+-- A line and then what follows it is what follows from the start of the line.
+pub line_then_rest : (rest : List ℕ) → take (plain rest) rest ++ flow false (drop (plain rest) rest) ≡ flow false rest
+line_then_rest [] = refl
+line_then_rest (byte ∷ rest) = grind (line_then_rest rest)
+
+-- What follows a line starts with a separator,
+pub separator_follows : (rest : List ℕ) (first : ℕ) (after : List ℕ) → drop (plain rest) rest ≡ first ∷ after
+    → (eqb first 13 || eqb first 10) ≡ true
+separator_follows [] first after found = grind
+separator_follows (byte ∷ rest) first after found =
+    grind (found, λ (more : drop (plain rest) rest ≡ first ∷ after). separator_follows rest first after more)
+
+-- or is the end of the text.
+pub ends_here : (tail : List ℕ) → (0 < length tail → ⊥) → flow false tail ≡ 10 ∷ 10 ∷ 13 ∷ 10 ∷ []
+ends_here [] none = refl
+ends_here (byte ∷ rest) none = grind
+
+-- The size of an event, line by line.
+
+-- A line costs its length, and the budget goes on from its separator.
+pub line_spends : (rest : List ℕ) (left : ℕ)
+    → spend left false rest
+    ≡ cond (ltb left (plain rest)) None (spend (left - plain rest) false (drop (plain rest) rest))
+line_spends [] left = grind
+line_spends (byte ∷ rest) left = grind (line_spends rest (left - 1))
+
+-- A line and its separator cost the length of the line and seven more: the line feed and the next label.
+pub separator_spends : (rest : List ℕ) (left : ℕ) (first : ℕ) (after : List ℕ)
+    → drop (plain rest) rest ≡ first ∷ after → plain rest ≤ left → 7 ≤ left - plain rest
+    → spend left false rest ≡ spend (left - plain rest - 7) (eqb first 13) after
+separator_spends rest left first after found fits pays =
+    grind (line_spends rest left, separator_follows rest first after found, found, fits, pays)
+
+-- After a carriage return, a line feed costs nothing more, and any other byte costs what it does elsewhere.
+pub after_return : (left : ℕ) (second : ℕ) (more : List ℕ)
+    → spend left true (second ∷ more)
+    ≡ cond (eqb second 10) (spend left false more) (spend left false (second ∷ more))
+after_return left second more = grind
+
+-- At the end of the text the budget is what is left.
+pub spends_nothing : (tail : List ℕ) (left : ℕ) (returned : Bool) → (0 < length tail → ⊥)
+    → spend left returned tail ≡ Some left
+spends_nothing [] left returned none = refl
+spends_nothing (byte ∷ rest) left returned none = grind
+
+flow_step : (returned : Bool) (byte : ℕ) (rest : List ℕ)
+    → ((seen : Bool) → flow seen rest ≡ lines seen rest ++ 13 ∷ 10 ∷ [])
+    → flow returned (byte ∷ rest) ≡ lines returned (byte ∷ rest) ++ 13 ∷ 10 ∷ []
+flow_step returned byte rest later = grind (later true, later false)
+
+flow_is_lines : (text : List ℕ) (returned : Bool) → flow returned text ≡ lines returned text ++ 13 ∷ 10 ∷ []
+flow_is_lines [] returned = refl
+flow_is_lines (byte ∷ rest) returned = flow_step returned byte rest (flow_is_lines rest)
+
+-- From the first label, what is still to offer is the event and the end of the chunk.
+pub event_is_coming : (text : List ℕ) → coming Part.Label text ≡ event text ++ 13 ∷ 10 ∷ []
+event_is_coming text = grind (flow_is_lines text false)
+
+-- Pieces that each leave what `piece` promises, up to the end.
+abbrev pub Offers : Part → List ℕ → List (List ℕ) → Type 0
+Offers part rest [] = is_done part ≡ true
+Offers part rest (piece ∷ later) =
+    (next : Part) × (left : List ℕ) × (piece ++ coming next left ≡ coming part rest) × Offers next left later
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (piece ∷ later) = piece ++ joined later
+
+done_is_empty : (part : Part) (rest : List ℕ) → is_done part ≡ true → coming part rest ≡ []
+done_is_empty Part.Label rest done = grind
+done_is_empty Part.Text rest done = grind
+done_is_empty Part.Break rest done = grind
+done_is_empty Part.Last rest done = grind
+done_is_empty Part.Tail rest done = grind
+done_is_empty Part.Done rest done = refl
+
+-- However many pieces there are, together they are what was still to offer.
+pub pieces_join : (pieces : List (List ℕ)) (part : Part) (rest : List ℕ) → Offers part rest pieces
+    → joined pieces ≡ coming part rest
+pieces_join [] part rest done = grind (done_is_empty part rest done)
+pieces_join (piece ∷ later) part rest (next, left, kept, more) = grind (kept, pieces_join later next left more)
+
+-- The pieces of an event are the event and the end of the chunk.
+pub pieces_are_the_event : (text : List ℕ) (pieces : List (List ℕ)) → Offers Part.Label text pieces
+    → joined pieces ≡ event text ++ 13 ∷ 10 ∷ []
+pieces_are_the_event text pieces offered = grind (pieces_join pieces Part.Label text offered, event_is_coming text)
+
+-- The loop of the writer: it takes a piece, then goes on from what the step names, until the part is done.
+-- `fuel` bounds the steps. The step is any three functions that keep the two promises of `piece`.
+abbrev pub yields : (first : Part → List ℕ → List ℕ) (next : Part → List ℕ → Part) (left : Part → List ℕ → List ℕ)
+    → (fuel : ℕ) → Part → List ℕ → List (List ℕ)
+yields first next left zero part rest = []
+yields first next left (suc fuel) part rest =
+    cond (is_done part) [] (first part rest ∷ yields first next left fuel (next part rest) (left part rest))
+
+no_weight_is_done : (part : Part) (rest : List ℕ) → weight part rest ≤ 0 → is_done part ≡ true
+no_weight_is_done Part.Label rest none = grind
+no_weight_is_done Part.Text rest none = grind
+no_weight_is_done Part.Break rest none = grind
+no_weight_is_done Part.Last rest none = grind
+no_weight_is_done Part.Tail rest none = grind
+no_weight_is_done Part.Done rest none = refl
+
+-- With fuel for the weight of the start, the loop ends at a done part, and its pieces are those that `Offers` asks for.
+pub loop_offers : (first : Part → List ℕ → List ℕ) (next : Part → List ℕ → Part) (left : Part → List ℕ → List ℕ)
+    → ((part : Part) (rest : List ℕ) → first part rest ++ coming (next part rest) (left part rest) ≡ coming part rest)
+    → ((part : Part) (rest : List ℕ) → Shrinks part rest (next part rest) (left part rest))
+    → (fuel : ℕ) (part : Part) (rest : List ℕ) → weight part rest ≤ fuel
+    → Offers part rest (yields first next left fuel part rest)
+loop_offers first next left keeps shrinks zero part rest within = no_weight_is_done part rest within
+loop_offers first next left keeps shrinks (suc fuel) Part.Done rest within = refl
+loop_offers first next left keeps shrinks (suc fuel) Part.Label rest within =
+    (next Part.Label rest, left Part.Label rest, keeps Part.Label rest,
+     loop_offers first next left keeps shrinks fuel (next Part.Label rest) (left Part.Label rest)
+        (grind (shrinks Part.Label rest, within)))
+loop_offers first next left keeps shrinks (suc fuel) Part.Text rest within =
+    (next Part.Text rest, left Part.Text rest, keeps Part.Text rest,
+     loop_offers first next left keeps shrinks fuel (next Part.Text rest) (left Part.Text rest)
+        (grind (shrinks Part.Text rest, within)))
+loop_offers first next left keeps shrinks (suc fuel) Part.Break rest within =
+    (next Part.Break rest, left Part.Break rest, keeps Part.Break rest,
+     loop_offers first next left keeps shrinks fuel (next Part.Break rest) (left Part.Break rest)
+        (grind (shrinks Part.Break rest, within)))
+loop_offers first next left keeps shrinks (suc fuel) Part.Last rest within =
+    (next Part.Last rest, left Part.Last rest, keeps Part.Last rest,
+     loop_offers first next left keeps shrinks fuel (next Part.Last rest) (left Part.Last rest)
+        (grind (shrinks Part.Last rest, within)))
+loop_offers first next left keeps shrinks (suc fuel) Part.Tail rest within =
+    (next Part.Tail rest, left Part.Tail rest, keeps Part.Tail rest,
+     loop_offers first next left keeps shrinks fuel (next Part.Tail rest) (left Part.Tail rest)
+        (grind (shrinks Part.Tail rest, within)))
+
+-- So the loop over any such step, from the label of a text, offers exactly the event and the end of the chunk.
+pub loop_offers_the_event : (first : Part → List ℕ → List ℕ) (next : Part → List ℕ → Part)
+    (left : Part → List ℕ → List ℕ)
+    → ((part : Part) (rest : List ℕ) → first part rest ++ coming (next part rest) (left part rest) ≡ coming part rest)
+    → ((part : Part) (rest : List ℕ) → Shrinks part rest (next part rest) (left part rest))
+    → (text : List ℕ)
+    → joined (yields first next left (3 * length text + 5) Part.Label text) ≡ event text ++ 13 ∷ 10 ∷ []
+loop_offers_the_event first next left keeps shrinks text =
+    pieces_are_the_event text (yields first next left (3 * length text + 5) Part.Label text)
+        (loop_offers first next left keeps shrinks (3 * length text + 5) Part.Label text grind)
+
+-- Where the loop stands when it stops: at a done part, or where its steps ran out.
+abbrev pub lands : (next : Part → List ℕ → Part) (left : Part → List ℕ → List ℕ) → (fuel : ℕ) → Part → List ℕ → Part
+lands next left zero part rest = part
+lands next left (suc fuel) part rest =
+    cond (is_done part) part (lands next left fuel (next part rest) (left part rest))
+
+-- With fuel for the weight of the start, the steps do not run out: the loop stops at a done part.
+pub loop_ends : (next : Part → List ℕ → Part) (left : Part → List ℕ → List ℕ)
+    → ((part : Part) (rest : List ℕ) → Shrinks part rest (next part rest) (left part rest))
+    → (fuel : ℕ) (part : Part) (rest : List ℕ) → weight part rest ≤ fuel
+    → is_done (lands next left fuel part rest) ≡ true
+loop_ends next left shrinks zero part rest within = no_weight_is_done part rest within
+loop_ends next left shrinks (suc fuel) Part.Done rest within = refl
+loop_ends next left shrinks (suc fuel) Part.Label rest within =
+    loop_ends next left shrinks fuel (next Part.Label rest) (left Part.Label rest) (grind (shrinks Part.Label rest, within))
+loop_ends next left shrinks (suc fuel) Part.Text rest within =
+    loop_ends next left shrinks fuel (next Part.Text rest) (left Part.Text rest) (grind (shrinks Part.Text rest, within))
+loop_ends next left shrinks (suc fuel) Part.Break rest within =
+    loop_ends next left shrinks fuel (next Part.Break rest) (left Part.Break rest) (grind (shrinks Part.Break rest, within))
+loop_ends next left shrinks (suc fuel) Part.Last rest within =
+    loop_ends next left shrinks fuel (next Part.Last rest) (left Part.Last rest) (grind (shrinks Part.Last rest, within))
+loop_ends next left shrinks (suc fuel) Part.Tail rest within =
+    loop_ends next left shrinks fuel (next Part.Tail rest) (left Part.Tail rest) (grind (shrinks Part.Tail rest, within))
+
+-- So from the label of a text the loop is done within `3 * length text + 5` steps.
+pub loop_ends_for_the_event : (next : Part → List ℕ → Part) (left : Part → List ℕ → List ℕ)
+    → ((part : Part) (rest : List ℕ) → Shrinks part rest (next part rest) (left part rest))
+    → (text : List ℕ) → is_done (lands next left (3 * length text + 5) Part.Label text) ≡ true
+loop_ends_for_the_event next left shrinks text =
+    loop_ends next left shrinks (3 * length text + 5) Part.Label text grind
+
+-- The latch.
+
+-- A latch after writes, each with what was offered and what the socket reported.
+abbrev pub after : Latch → List (ℕ × Option ℕ) → Latch
+after latch [] = latch
+after latch (write ∷ later) =
+    after (elim (advance latch write.0 write.1) [ None ↦ latched | Some _ ↦ latch ]) later
+
+-- A shut latch lets no write go on.
+pub shut_refuses : (offered : ℕ) (report : Option ℕ) → advance latched offered report ≡ None
+shut_refuses offered None = refl
+shut_refuses offered (Some count) = refl
+
+-- A write goes on only by a count that is one of the offered bytes: not by none, and not by more.
+pub went_on_by_some : (latch : Latch) (offered : ℕ) (report : Option ℕ) (count : ℕ)
+    → advance latch offered report ≡ Some count → 0 < count
+went_on_by_some latch offered None count went = grind
+went_on_by_some latch offered (Some reported) count went = grind
+
+pub went_on_within : (latch : Latch) (offered : ℕ) (report : Option ℕ) (count : ℕ)
+    → advance latch offered report ≡ Some count → count ≤ offered
+went_on_within latch offered None count went = grind
+went_on_within latch offered (Some reported) count went = grind
+
+-- After a write that goes on, the bytes that the socket took and the bytes still to offer are the bytes that were
+-- offered: none is skipped and none is offered twice.
+pub taken_and_unsent : (latch : Latch) (bytes : List ℕ) (report : Option ℕ) (count : ℕ)
+    → advance latch (length bytes) report ≡ Some count → take count bytes ++ unsent count bytes ≡ bytes
+taken_and_unsent latch bytes None count went = grind
+taken_and_unsent latch bytes (Some reported) count went = grind (went, take-append-drop reported bytes)
+
+-- No report opens it again.
+pub shut_stays_shut : (writes : List (ℕ × Option ℕ)) → after latched writes ≡ latched
+shut_stays_shut [] = refl
+shut_stays_shut (write ∷ later) = grind (shut_refuses write.0 write.1, shut_stays_shut later)
+
+-- A body does not end with the last chunk once the latch is shut, or when the producer failed.
+pub shut_never_ends_the_body : (produced : Bool) → ending false produced latched ≡ Ending.Abandoned
+shut_never_ends_the_body true = refl
+shut_never_ends_the_body false = refl
+
+pub failed_producer_never_ends_the_body : (latch : Latch) → ending false false latch ≡ Ending.Abandoned
+failed_producer_never_ends_the_body latch = grind
+
+-- A HEAD request gets no body, whatever else holds.
+pub head_gets_no_body : (produced : Bool) (latch : Latch) → ending true produced latch ≡ Ending.HeadOnly
+head_gets_no_body produced latch = refl

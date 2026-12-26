@@ -3,12 +3,14 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
 from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given,
-    protocol-head_lines-impl-Lines-run-given
+    protocol-head_lines-impl-Lines-run-given, stream-frame-event_size-given, stream-frame-plain-given
+use Rattle.fang.specs.StreamFrame as stream_frame
 from Rattle.fang.specs use capped_decimal, hpack_trim
 from Rattle.fang.specs.HeadLines use plain
+from Rattle.fang.specs.StreamFrame use spend
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from native.List use length, take
-from std.Bool use true
+from std.Bool use false, true
 from std.Path use ◌≡◌
 
 -- Reading the rest from the current size gives what reading the whole field from zero does.
@@ -36,4 +38,21 @@ hpack_context-impl-Table-evict_to = record {
       × (now.self.old.max ≡ now.args.self.old.max)
       × (now.self.old.allowed ≡ now.args.self.old.allowed);
   evict-measure = λ now. now.self.bytes;
+}
+
+-- Spending on the lines still to come from what is left gives what spending on the whole text from the start does.
+abbrev pub stream-frame-event_size {𝓁} : stream-frame-event_size-given {𝓁, _}
+stream-frame-event_size = record {
+  lines = λ now.
+      (spend now.left false now.rest.now ≡ spend (now.limit - 8) false now.text.now)
+      × now.left ≤ now.limit;
+  lines-measure = λ now. length now.rest;
+}
+
+-- The bytes so far were all plain, so the first separator of the rest is that of the text.
+abbrev pub stream-frame-plain {𝓁} : stream-frame-plain-given {𝓁, _}
+stream-frame-plain = record {
+  loop-byte = λ now.
+      (now.count + stream_frame.plain now.byte-iterator ≡ stream_frame.plain now.text.now)
+      × (now.count + length now.byte-iterator ≡ length now.text.now);
 }

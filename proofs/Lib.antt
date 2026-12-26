@@ -3,6 +3,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Framing
 pub mod HeadLines
+pub mod StreamFrame
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
@@ -13,6 +14,8 @@ from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
+from Rattle.fang.crate.proofs.StreamFrame use after_return, ends_here, line_spends, line_then_rest, over_has_no_size,
+    plain_fits, separator_follows, separator_spends, spends_nothing
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
@@ -29,6 +32,11 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as stream-frame-default_tactic
+pub ruleset stream-frame-piece-default_tactic = (auto, plain_fits, line_then_rest, separator_follows, ends_here)
+pub ruleset stream-frame-event_size-default_tactic =
+    (auto, plain_fits, separator_follows, line_spends, separator_spends, after_return, spends_nothing,
+        over_has_no_size)
 
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same

@@ -3,40 +3,58 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+mod frame;
+#[cfg(test)]
+mod frame_tests;
+
+use frame::{Ending, Part};
+
 const CLOSED: RequestError = "stream write failed";
+
+/// Whether a stream may still offer bytes. Nothing opens it again. Its methods are checked in `frame`, and only
+/// they read or set the flag.
+struct Latch {
+    shut: bool,
+}
 
 /// A producer borrows this writer only during its synchronous call. All writes
 /// share the head's deadline. Any error permanently disables further writes.
+///
+/// The size line of each chunk, the pieces of an event, the failure latch and the choice of how the body ends
+/// are checked in `frame`. This writer offers those bytes to the socket in that order and reads the clock.
 pub struct StreamWriter<'a> {
     socket: &'a mut TcpStream,
     start: Instant,
     timeout: Duration,
     limit: usize,
-    failed: bool,
+    latch: Latch,
 }
 
 pub(super) fn send(socket: &mut TcpStream, head: &[u8], is_head: bool, producer: crate::protocol::Producer,
     config: &ServerConfig) -> Option<()> {
     let mut writer = StreamWriter { socket, start: Instant::try_now().ok()?, timeout: config.write_timeout,
-        limit: config.response_body_limit, failed: false };
+        limit: config.response_body_limit, latch: Latch::open() };
     writer.bytes(head).ok()?;
-    if !is_head {
+    let produced = if is_head { false } else {
         writer.flush().ok()?;
-        producer(&mut writer).ok()?;
-        // Even when the producer ignored an error, bytes cannot clear the latch.
-        writer.bytes(b"0\r\n\r\n").ok()?;
+        producer(&mut writer).is_ok()
+    };
+    // A producer that ignored an error cannot end the body: the latch stays shut.
+    match writer.latch.ending(is_head, produced) {
+        Ending::HeadOnly => Some(()),
+        Ending::Terminal => writer.bytes(b"0\r\n\r\n").ok(),
+        Ending::Abandoned => None,
     }
-    Some(())
 }
 
 impl<'a> StreamWriter<'a> {
     fn fail<T>(&mut self) -> Result<T, RequestError> {
-        self.failed = true;
+        self.latch.close();
         Err(CLOSED)
     }
 
     fn budget(&mut self) -> Result<Duration, RequestError> {
-        if self.failed { return Err(CLOSED); }
+        if self.latch.is_shut() { return Err(CLOSED); }
         match remaining(self.start, self.timeout, self.timeout) {
             Some(left) => Ok(left),
             None => self.fail(),
@@ -46,35 +64,30 @@ impl<'a> StreamWriter<'a> {
     /// There is no application queue to drain. Checks state and deadline, not peer delivery.
     pub fn flush(&mut self) -> Result<(), RequestError> { self.budget().map(|_| ()) }
 
+    /// Offer bytes to the socket until it has taken them all. The deadline is sampled before each write, so a
+    /// write that starts in time may end late. Taken by the socket is not delivered to the peer. After a short
+    /// write the rest starts at the reported count.
     fn bytes(&mut self, mut bytes: &[u8]) -> Result<(), RequestError> {
         while !bytes.is_empty() {
             let left = self.budget()?;
             if self.socket.set_write_timeout(Some(left)).is_err() { return self.fail(); }
-            match self.socket.write(bytes) {
-                Ok(0) | Err(_) => return self.fail(),
-                Ok(n) => bytes = &bytes[n..],
-            }
+            let report = self.socket.write(bytes).ok();
+            let Some(count) = self.latch.took(bytes.len(), report) else { return Err(CLOSED) };
+            bytes = frame::unsent(bytes, count);
         }
         Ok(())
     }
 
-    fn prefix(&mut self, mut length: usize) -> Result<(), RequestError> {
-        // ServerConfig caps the unit at 64 MiB (seven hexadecimal digits).
-        let mut frame = *b"0000000\r\n";
-        let mut i = 7;
-        while length != 0 {
-            i -= 1;
-            frame[i] = b"0123456789abcdef"[length % 16];
-            length /= 16;
-        }
-        self.bytes(&frame[i..])
+    /// The size line of a chunk. An empty chunk and one over the limit have none, and that shuts the stream.
+    fn prefix(&mut self, length: usize) -> Result<(), RequestError> {
+        let Some((line, start)) = frame::size_line(length, self.limit) else { return self.fail() };
+        self.bytes(&line[start..])
     }
 
     /// Write one chunk of at most `response_body_limit` bytes. Empty writes only check state.
     pub fn write(&mut self, data: &[u8]) -> Result<(), RequestError> {
         self.flush()?;
         if data.is_empty() { return Ok(()); }
-        if data.len() > self.limit { return self.fail(); }
         self.prefix(data.len())?;
         self.bytes(data)?;
         self.bytes(b"\r\n")
@@ -84,34 +97,18 @@ impl<'a> StreamWriter<'a> {
     pub fn send_data(&mut self, text: &str) -> Result<(), RequestError> {
         self.flush()?;
         let data = text.as_bytes();
-        if data.len() > self.limit { return self.fail(); }
-        // Every input separator becomes a LF plus a new field prefix, so encoded
-        // size always exceeds input size. The initial check bounds both scans.
-        let mut size = 1;
-        let mut rest = data;
-        loop {
-            let (line, next) = line_parts(rest);
-            size += b"data: ".len() + line.len() + 1;
-            if size > self.limit { return self.fail(); }
-            match next { Some(tail) => rest = tail, None => break }
-        }
+        // The event is longer than the text, so a text over the limit is refused here as well.
+        let Some(size) = frame::event_size(data, self.limit) else { return self.fail() };
         self.prefix(size)?;
-        rest = data;
-        loop {
-            let (line, next) = line_parts(rest);
-            self.bytes(b"data: ")?;
-            self.bytes(line)?;
-            self.bytes(b"\n")?;
-            match next { Some(tail) => rest = tail, None => break }
+        let (mut part, mut rest) = (Part::Label, data);
+        while !matches!(part, Part::Done) {
+            let (piece, next, left) = frame::piece(part, rest);
+            self.bytes(piece)?;
+            part = next;
+            rest = left;
         }
-        self.bytes(b"\n\r\n")
+        Ok(())
     }
-}
-
-fn line_parts(data: &[u8]) -> (&[u8], Option<&[u8]>) {
-    let Some(i) = data.iter().position(|b| *b == b'\r' || *b == b'\n') else { return (data, None) };
-    let n = if data[i..].starts_with(b"\r\n") { 2 } else { 1 };
-    (&data[..i], Some(&data[i + n..]))
 }
 
 #[test]

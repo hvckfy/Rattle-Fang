@@ -2131,6 +2131,8 @@ FANG_SOURCE_PATHS = [
     "src/routing.rt",
     "src/server.rt",
     "src/stream.rt",
+    "src/stream/frame.rt",
+    "src/stream/frame_tests.rt",
     "src/stream_tests.rt",
     "src/suspend.rt",
     "src/text_input.rt",
@@ -3027,9 +3029,9 @@ def verify(value, provider, target, ledger, head):
         # proof/spec inventory, without claiming its whole runtime proved.
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
-                           ("Framing.antt", "HeadLines.antt", "Lib.antt"))
+                           ("Framing.antt", "HeadLines.antt", "Lib.antt", "StreamFrame.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("Framing.antt", "HeadLines.antt", "Invariants.antt", "Lib.antt"))
+                            ("Framing.antt", "HeadLines.antt", "Invariants.antt", "Lib.antt", "StreamFrame.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",
@@ -3790,6 +3792,43 @@ def controls(value, provider, target, ledger, head):
                             ("fang.rti","src/pool/identity.rt"),
                             ("fang_jose.rti","src/policy.rt")):
             drop_source(name,suffix)
+        # The response stream's checked helpers and their tests, in each of
+        # the four steps that read Fang's sources, and its specification and
+        # proofs in the one step that selects each: gone from its inputs.
+        # A second artifact with the path of one of the four files is refused
+        # in the whole graph, so that is one control for each file.
+        def detach_stream_file(name, suffix, identifier=None):
+            idx = action_index(name)
+            found = [i for i in graph.inputs(graph.actions[idx]) if graph.path(i).endswith("/" + suffix)]
+            require(len(found) == 1 and identifier in (None, found[0]),
+                    "missing or inconsistent actual stream input: " + name + " " + suffix)
+            path = graph.path(found[0])
+            reject("detached-stream-input-" + name + "-" + suffix,
+                   inputs_change(idx, lambda ids: ids.remove(found[0])),
+                   "detached or ambiguous declared input: " + path)
+            return idx, path, found[0]
+        def repeat_stream_artifact(suffix, path, identifier):
+            bad = copy.deepcopy(value)
+            fragment = next(a["pathFragmentId"] for a in value["artifacts"] if int(a["id"]) == identifier)
+            bad["artifacts"].append({"id": max(int(a["id"]) for a in value["artifacts"]) + 1, "pathFragmentId": fragment})
+            reject("repeated-stream-artifact-" + suffix, bad, "detached or ambiguous declared input: " + path)
+        for suffix in ("src/stream/frame.rt", "src/stream/frame_tests.rt"):
+            identifier = None
+            for name in ("fang.contracts", "fang.theorem", "fang.rti", "fang.rtb"):
+                _, path, identifier = detach_stream_file(name, suffix, identifier)
+            repeat_stream_artifact(suffix, path, identifier)
+        for name, suffix in (("fang.contracts", "specs/StreamFrame.antt"), ("fang.theorem", "proofs/StreamFrame.antt")):
+            idx, path, identifier = detach_stream_file(name, suffix)
+            repeat_stream_artifact(suffix, path, identifier)
+            word = "StreamFrame.antt=" + path
+            unselected = "wrong exact proof/spec inventory: --antt"
+            reject("unselected-stream-file-" + name, args_change(idx, lambda a: remove_selector(a, word)), unselected)
+            reject("absent-stream-file-" + name, combined_change(idx,
+                   lambda a: remove_selector(a, word), lambda ids: ids.remove(identifier)), unselected)
+            # Another real file of the crate under the stream's name.
+            other = path.removesuffix("StreamFrame.antt") + "Lib.antt"
+            reject("renamed-stream-file-" + name, args_change(idx,
+                   lambda a: a.__setitem__(a.index(word), "StreamFrame.antt=" + other)), unselected)
         # Bind every added extra-permit source to the same actual source
         # identity across contracts, theorem, interface and body producers.
         # Removing it from any one role must fail the exact inventory;
