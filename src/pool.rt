@@ -939,6 +939,21 @@ impl<'a> Pool<'a> {
 
     /// Close a connection that needs no further attention.
     fn release(&self, lease: Lease) {
+        // With neither extra owner, there is no wait to detach or charge
+        // to retain. Preserve close -> retire -> room publication exactly.
+        if lease.connection.session.is_none() && lease.connection.deferred.is_none() {
+            let Lease { index, turn, connection } = lease;
+            drop(connection);
+            let reusable = self.retire(index, turn);
+            let mut room = self.room.lock().unwrap();
+            if reusable { room.free.push(index); } else { room.exhausted += 1; }
+            return;
+        }
+        self.release_extra(lease);
+    }
+
+    #[inline(never)]
+    fn release_extra(&self, lease: Lease) {
         let Lease { index, turn, mut connection } = lease;
         let upgraded = connection.session.is_some();
         let deferred = connection.deferred.is_some();
