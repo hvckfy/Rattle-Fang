@@ -21,12 +21,23 @@ BASE = "fc496a7f169ca639ddc6504baed5336853015b64"
 HEAD = "a0f1d3e39a83a2166fac3fb3bda1da8a60331d96"
 ARMS = ("base-1", "head-1", "base-2", "head-2")
 SQUARE = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
-CELLS = (
+# First reproduce the original 128-sample design without changing its order.
+CONFIRM_CELLS = (
     ("mixed-20-low", "mixed", 20, 1000),
     ("mixed-20-high", "mixed", 20, 4000),
     ("mixed-zero", "mixed", 0, 4000),
     ("fast-only", "plaintext", 0, 4000),
 )
+# The prior mixed-zero control had two late-sends-limited samples. Run a
+# separate, predetermined lower-offer control after confirmation, regardless
+# of the confirmation result. Never adapt the rate or keep only lucky rows.
+TARGET_CELLS = (("mixed-zero-low", "mixed", 0, 2000),)
+PHASES = (("confirmation", CONFIRM_CELLS), ("targeted-low", TARGET_CELLS))
+CELLS = CONFIRM_CELLS + TARGET_CELLS
+CELL_PHASE = {cell[0]: phase for phase, cells in PHASES for cell in cells}
+PRIOR_RESEARCH = "1e4056030a92028ef3243307461ea8eae77f4342"
+PRIOR_RUN = "51879508036"
+PRIOR_ARTIFACT = "17887878678"
 REPETITIONS = 8
 CLIENTS = 128
 REQUESTS = 16384
@@ -110,13 +121,23 @@ def interval(values):
             "low": 100 * math.expm1(avg - radius), "high": 100 * math.expm1(avg + radius)}
 
 
+def plan_blocks():
+    """Predeclared phase, repetition, rotating cell order and balanced arm order."""
+    for phase, cells in PHASES:
+        for rep in range(1, REPETITIONS + 1):
+            order = tuple(ARMS[i] for i in SQUARE[(rep - 1) % len(SQUARE)])
+            rotation = (rep - 1) % len(cells)
+            yield phase, rep, cells[rotation:] + cells[:rotation], order
+
+
 def analyze(samples):
     comparisons = {}
     for cell, workload, delay, rate in CELLS:
         rows = [r for r in samples if r["cell"] == cell]
         by_key = {(r["row"]["repetition"], r["row"]["framework"]): r for r in rows}
         expected = {(r, arm) for r in range(1, REPETITIONS + 1) for arm in ARMS}
-        if len(rows) != len(expected) or set(by_key) != expected or any("validated" not in r for r in rows):
+        if (len(rows) != len(expected) or set(by_key) != expected
+                or any("validated" not in r or r.get("phase") != CELL_PHASE[cell] for r in rows)):
             comparisons[cell] = {"status": "incomplete-or-wire-error", "samples": len(rows)}
             continue
         compatible = all(r["validated"]["eligible_for_latency_comparison"] for r in rows)
@@ -164,6 +185,10 @@ def main():
     meta["binaries"] = run.binary_identity(originals)
     meta["research_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     meta["revisions"] = {"base": BASE, "head": HEAD}
+    need(meta["run_id"] != PRIOR_RUN and meta["run_attempt"] == "1",
+         "repeat research requires a fresh hosted run, not another attempt of a failed run")
+    meta["prior_evidence"] = {"research_commit": PRIOR_RESEARCH, "run_id": PRIOR_RUN,
+                             "artifact_id": PRIOR_ARTIFACT, "status": "incomplete-or-generator-limited"}
     meta["harness_sha256"] = {name: digest(path) for name, path in (
         ("run.py", HERE.parent / "run.py"), ("measure.py", Path(__file__).resolve()),
         ("owned_server.rt", HERE / "owned_server.rt"), ("check_native.py", HERE / "check_native.py"))}
@@ -171,8 +196,9 @@ def main():
     meta["cpu_placement"] = placement
     meta["coordinator"] = "base: legacy defer_after native timer; head: capped single application timer FIFO at 20ms only"
     report = {"schema": 1, "status": "incomplete", "metadata": meta,
-              "design": {"cells": CELLS, "arms": ARMS, "square": SQUARE, "repetitions": REPETITIONS,
-                         "requests": REQUESTS, "clients": CLIENTS, "batch": BATCH},
+              "design": {"cells": CELLS, "phases": PHASES, "arms": ARMS, "square": SQUARE,
+                         "repetitions": REPETITIONS, "requests": REQUESTS, "clients": CLIENTS, "batch": BATCH,
+                         "expected_samples": len(CELLS) * REPETITIONS * len(ARMS)},
               "samples": [], "comparisons": {}}
 
     def publish():
@@ -180,14 +206,16 @@ def main():
         lines = ["## #531 owned completion end-to-end research", "",
                  f"Base {BASE}; head {HEAD}; status: {report['status']}.",
                  "Fixed offered RPS; this is not maximum throughput or an isolated scheduler comparison.",
-                 "A/A and A/B within each cell; independent review required even if all samples are valid."]
+                 "A/A and A/B within each cell; independent review required even if all samples are valid.",
+                 f"Prior run {PRIOR_RUN}, artifact {PRIOR_ARTIFACT}, retained unchanged.",
+                 "Original four-cell confirmation first; predetermined 2000 RPS mixed-zero control second."]
         for cell, item in report["comparisons"].items():
-            lines.append(f"- {cell}: {item['status']} ({item['samples']} samples)")
+            lines.append(f"- {CELL_PHASE[cell]} / {cell}: {item['status']} ({item['samples']} samples)")
         (output / "summary.md").write_text("\n".join(lines) + "\n")
 
     publish()
-    for rep in range(1, REPETITIONS + 1):
-        fresh = bin_dir / f"copies-{rep}"
+    for phase, rep, cells, order in plan_blocks():
+        fresh = bin_dir / (f"copies-{rep}" if phase == "confirmation" else f"copies-targeted-low-{rep}")
         fresh.mkdir()
         binaries = {"client": originals["client"]}
         for arm in ARMS:
@@ -195,9 +223,6 @@ def main():
             origin = originals[arm.partition("-")[0]]
             shutil.copy2(origin, binaries[arm])
             need(digest(origin) == digest(binaries[arm]), "A/A binary copy changed")
-        order = [ARMS[i] for i in SQUARE[(rep - 1) % len(SQUARE)]]
-        rotation = (rep - 1) % len(CELLS)
-        cells = CELLS[rotation:] + CELLS[:rotation]
         for cell in cells:
             label, workload, delay, rate = cell
             for arm in order:
@@ -206,16 +231,19 @@ def main():
                                   extended_tail=True, rate=rate)
                 started = time.monotonic()
                 row = run.sample(arm, workload, CLIENTS, "keep-alive", rep, binaries, output, env, diagnostic)
-                record = {"cell": label, "row": row, "started_seconds": started, "finished_seconds": time.monotonic()}
+                record = {"phase": phase, "cell": label, "row": row,
+                          "started_seconds": started, "finished_seconds": time.monotonic()}
                 try:
                     record["validated"] = validate_sample(row, output, cell)
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     record["invalid_reason"] = str(error)
                 report["samples"].append(record)
                 publish()
-                print(label, rep, arm, "valid" if "validated" in record else "invalid", flush=True)
+                print(phase, label, rep, arm, "valid" if "validated" in record else "invalid", flush=True)
     report["comparisons"] = analyze(report["samples"])
-    passed = all(row["status"] == "measured-review-required" for row in report["comparisons"].values())
+    passed = (len(report["samples"]) == report["design"]["expected_samples"]
+              and set(report["comparisons"]) == set(CELL_PHASE)
+              and all(row["status"] == "measured-review-required" for row in report["comparisons"].values()))
     report["status"] = "complete-review-required" if passed else "incomplete-or-generator-limited"
     publish()
     return 0 if passed else 1

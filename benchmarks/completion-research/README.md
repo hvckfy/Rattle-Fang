@@ -3,12 +3,14 @@
 Exact base `fc496a7f169ca639ddc6504baed5336853015b64`, exact candidate
 `a0f1d3e39a83a2166fac3fb3bda1da8a60331d96`, compiler
 `3237c1496bb7566637d2bacf51c67d8c984d4e56`, Bazel 9.3.1, Ubuntu 24.04.
-This research-only source must be exactly two commits above that candidate,
-on `bench/531-owned-completion-research` (append-only original research
-commit `6f7927bba06cc7ce6e905d1aecabc9faa12a00c0` followed by its checker
-correction). It intentionally replaces the
-already-registered controlled-benchmark workflow on the research branch
-only so it can be dispatched. Do not merge any research commit or alter
+This research-only source must be exactly three commits above that candidate,
+on `bench/531-owned-completion-research` (the append-only original research
+commit `6f7927bba06cc7ce6e905d1aecabc9faa12a00c0`, its checker correction
+`1e4056030a92028ef3243307461ea8eae77f4342`, then this preregistered repeat).
+The former attempt and all its data remain immutable. It intentionally replaces the already-registered controlled-benchmark
+workflow on the research branch only so the exact owner push can start
+this preregistered repeat without a manual command. The only other
+trigger is an explicit owner manual dispatch with the exact pins. Do not merge any research commit or alter
 master or the active #531. It does not replace the ordinary H1 A/A/A/B,
 native fault/proof, API, source archive, consumer, or package gates.
 Use hosted CI only. No local execution of fixtures or benchmarks.
@@ -49,7 +51,32 @@ mode when wait_ms is zero). The zero-delay mixed cell is thus an
 comparison of equivalent delayed scheduling. Fast-only is a configured
 candidate ordinary-route control; it does not exercise completion.
 Neither control is an apples-to-apples scheduler isolation experiment.
+A repeat at lower load uses the same zero-delay fixtures: the base still
+returns ordinary JSON, the head still grants, publishes and resumes an
+owned completion. It does not compare the same suspension primitive.
 The producer uses no new dependencies, FFI, or per-request threads.
+
+The initial completed experiment (run `51879508036`, artifact
+`17887878678`, SHA-256
+`5657ed45ed5bd270cff1fde9529de5a5838bee69284a1baa7d53444c1fe5e837`)
+recorded 128 wire-valid samples and 2,097,152 requests with zero errors.
+Two mixed-zero samples (base-2 repetition 1 and head-1 repetition 8)
+were flagged as client-limited by the existing slowest-1%-late-sends
+criterion; rates were met. Consequently the whole mixed-zero cell
+received no paired intervals and the research job failed its completeness
+criterion. Do not waive that criterion. The separate lower-offer control
+is predeclared solely to investigate that cell; the original 4,000 RPS
+cell remains mandatory in the full confirmation.
+
+The other three cells yielded scoped measurements, not automatic
+clearance. The original zero-delay absolute CPU and RSS observations
+are a useful diagnostic of the opt-in path, not proof of default-path
+regression. A later independently reviewed profiling lane should compare
+the disabled listener's ordinary route and the enabled listener's
+ordinary route, and use matching supported positive-delay suspension
+fixtures (legacy `defer_after` requires nonzero delay). Do not treat
+these as performed by this repeat. The default-route RSS investigation
+and this configured completion profile are distinct. See #553.
 
 ## Predeclared design and interpretation
 
@@ -60,9 +87,14 @@ ordinary readiness and warm-up before the timed window, 8 balanced
 repetitions, four copies (base-1 and base-2 byte-identical; head-1 and
 head-2 byte-identical). Each Williams-square row occurs twice; cells rotate
 positions across repetitions but cross-cell transitions are not balanced.
-A single run contains 128 measured samples, not 128 independent runner
-observations. The client metadata reports GOMAXPROCS=2, matching its pinned
-logical CPU partition; `cpu_affinity` is the overall four-CPU runner mask.
+The original four cells run first, preserving their exact 128-sample
+order and rates. A separate targeted phase then runs 32 samples (the same
+eight balanced four-copy repetitions at 2,000 RPS, without rotating into
+the original matrix). Both phases run even if a measurement is flagged.
+This is one fresh GitHub-hosted job, not a claim of independent physical
+hardware or 160 independent runner observations. The client metadata
+reports GOMAXPROCS=2, matching its pinned logical CPU partition;
+`cpu_affinity` is the overall four-CPU runner mask.
 
 | Cell | Offered requests/s | Workload | Intent |
 | --- | ---: | --- | --- |
@@ -71,6 +103,19 @@ logical CPU partition; `cpu_affinity` is the overall four-CPU runner mask.
 | mixed-zero | 4,000 | alternating plaintext / immediate JSON result | completion-without-external-delay control |
 | fast-only | 4,000 | plaintext | configured ordinary-route control |
 
+Only after those four confirmation cells finish, run the predeclared
+targeted phase:
+
+| Cell | Offered requests/s | Workload | Intent |
+| --- | --- | --- | --- |
+| mixed-zero-low | 2,000 | alternating plaintext / immediate JSON result | lower-offer diagnostic of completion overhead and generator headroom |
+
+There are exactly 160 samples in the planned repeat: 128 confirmation and
+32 targeted. Do not choose an offered rate after seeing partial results,
+exclude a flagged arm, substitute the targeted cell for the mandatory
+4,000 RPS cell, automatically retry a failed run, or combine samples from
+the two runs. A new measurement cannot turn the prior one green.
+
 Every delayed mixed sample must contain 8,192 fast and 8,192 waiting
 requests whose union exactly equals the raw full-latency population.
 The waiting minimum must be >=19 ms for 20 ms cells: an accidentally
@@ -78,9 +123,13 @@ immediate response does not pass. Use the existing offered-rate generator
 with raw due-to-validated latency, blocked/late/dial components, heartbeat,
 client CPU and rate diagnostics; retain all errors, unattempted counts
 and logs. Do not retry until green. If a cell misses the rate (<99%) or
-the client is flagged limited by existing calibration, report it as
-inconclusive rather than claiming server tail/capacity changes. If a
-new independently reviewed repeat is needed, preserve the original result.
+any of its 32 samples is flagged limited by existing calibration (client
+CPU share >=90% or late sends >=50% of the latency of the slowest 1%),
+report that entire cell as inconclusive, with no paired intervals.
+Every cell, including the original mixed-zero at 4,000 RPS, remains
+mandatory for complete-review-required; no automatic performance
+clearance is granted. If a new independently reviewed experiment is
+needed, preserve both complete reports and all raw data.
 
 The runner reports absolute RPS, process CPU/request and plan-lifetime
 RSS HWM, plus P50, P95, P99 and P99.9 of the overall, fast, and waiting
@@ -94,15 +143,35 @@ both identical-binary A/A contrasts, achieved rate, and raw latency
 components; repeat independent runs if necessary. There is deliberately
 no automated performance-clearance threshold.
 
-## Hosted dispatch (after independent static review, with authorization)
+## Hosted execution (after independent static review, with authorization)
 
 Do not add this workflow to master. The existing filename
 `controlled-benchmark.yml` is registered on master; the research
-branch replaces only its own copy. Verify the correction commit has exactly
-one parent (the original research commit), that parent has exactly one
-parent (the pinned candidate), and the cumulative six intended paths plus
-exactly the four checker/documentation/workflow correction paths,
-then dispatch on the research branch with the exact pins:
+branch replaces only its own copy. The `push` trigger selects that one
+research branch, and the hosted job requires the exact public repository
+and owner/actor/sender identity, the owner-only nonforced update from
+`1e4056030a92028ef3243307461ea8eae77f4342`, the event's exact new SHA,
+and attempt 1. Its base and candidate are fixed literal pins, not
+request inputs or arbitrary refs. A second event-file check fails closed
+before checkout. No public PR, other branch, schedule, workflow_run,
+self-hosted runner or home runner may execute this research workflow.
+Verify this repeat commit has exactly
+one parent (the reviewed checker correction), that parent has exactly one
+parent (the original research commit), and that commit has exactly one
+parent (the pinned candidate). Require the cumulative six intended paths
+and exactly four repeat delta paths (workflow, README, measure, tests);
+the strict native checker and fixture remain byte-identical to the
+successful proof/build phase of the prior experiment. This is a fresh
+GitHub-hosted job, not a re-run attempt of run `51879508036`.
+After independent static review and authorization, publish only the exact
+one-parent repeat commit by a normal (non-force) ref update. That single
+owner push starts the measurement; no manual command is needed. Verify
+the resulting workflow run has the exact new research SHA, branch,
+event `push`, owner actor and attempt 1. If the run appears, do not
+dispatch another one.
+
+An explicit owner manual dispatch is retained only for an authorized
+fresh experiment when no automatic run occurred, with the exact pins:
 
 ```bash
 gh workflow run controlled-benchmark.yml --repo hvckfy/Rattle-Fang \
@@ -111,10 +180,11 @@ gh workflow run controlled-benchmark.yml --repo hvckfy/Rattle-Fang \
   -f head=a0f1d3e39a83a2166fac3fb3bda1da8a60331d96
 ```
 
-If GitHub does not resolve the branch workflow (rather than the default
-workflow), stop and inspect before dispatching again; no master changes
-are implied. Verify actual new workflow name and hosted run's exact
-research head/branch and input pair. On a correct run, checkout and
+If the owner push does not produce an eligible hosted run, or GitHub
+does not resolve the research branch workflow, stop and inspect rather
+than retrying or changing the gate. No master changes are implied.
+For a separately authorized manual dispatch, verify its exact research
+head/branch, actor, event and input pair too. On a correct run, checkout and
 build snapshots retain the original core files. A separate untracked
 fixture module uses the pinned standard library read-only cache and
 declares `o3=True, fallback=False`; the unique original `server.rt` artifact

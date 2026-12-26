@@ -23,7 +23,8 @@ class MeasurementControls(unittest.TestCase):
 
     def test_incomplete_or_limited_cell_never_gets_intervals(self):
         label = measure.CELLS[0][0]
-        rows = [{"cell": label, "row": {"repetition": r, "framework": arm},
+        rows = [{"phase": measure.CELL_PHASE[label], "cell": label,
+                 "row": {"repetition": r, "framework": arm},
                  "validated": {"eligible_for_latency_comparison": True, "metrics": {"rps": 1000}}}
                 for r in range(1, measure.REPETITIONS + 1) for arm in measure.ARMS]
         self.assertEqual(measure.analyze(rows)[label]["status"], "measured-review-required")
@@ -33,6 +34,52 @@ class MeasurementControls(unittest.TestCase):
         rejected = measure.analyze(rows)[label]
         self.assertEqual(rejected["status"], "generator-limited-or-rate-missed")
         self.assertEqual(rejected["intervals"], {})
+
+    def test_exact_repeat_plan_preserves_original_order_and_adds_fixed_control(self):
+        confirmation = (
+            ("mixed-20-low", "mixed", 20, 1000),
+            ("mixed-20-high", "mixed", 20, 4000),
+            ("mixed-zero", "mixed", 0, 4000),
+            ("fast-only", "plaintext", 0, 4000),
+        )
+        target = (("mixed-zero-low", "mixed", 0, 2000),)
+        orders = (("base-1", "head-1", "head-2", "base-2"),
+                  ("head-1", "base-2", "base-1", "head-2"),
+                  ("base-2", "head-2", "head-1", "base-1"),
+                  ("head-2", "base-1", "base-2", "head-1"))
+        self.assertEqual(measure.CELLS, confirmation + target)
+        blocks = list(measure.plan_blocks())
+        self.assertEqual(len(blocks), 16)
+        for rep in range(1, 9):
+            rotate = (rep - 1) % 4
+            order = orders[rotate]
+            self.assertEqual(blocks[rep - 1],
+                             ("confirmation", rep, confirmation[rotate:] + confirmation[:rotate], order))
+            self.assertEqual(blocks[8 + rep - 1], ("targeted-low", rep, target, order))
+        keys = [(phase, rep, cell[0], arm) for phase, rep, cells, arms in blocks
+                for cell in cells for arm in arms]
+        self.assertEqual(len(keys), 160)
+        self.assertEqual(len(set(keys)), 160)
+        self.assertEqual(sum(phase == "confirmation" for phase, *_ in keys), 128)
+        self.assertEqual(sum(phase == "targeted-low" for phase, *_ in keys), 32)
+
+    def test_targeted_cell_cannot_substitute_for_original_or_ignore_limitation(self):
+        label = "mixed-zero-low"
+        rows = [{"phase": "targeted-low", "cell": label,
+                 "row": {"repetition": r, "framework": arm},
+                 "validated": {"eligible_for_latency_comparison": True, "metrics": {"rps": 2000}}}
+                for r in range(1, 9) for arm in measure.ARMS]
+        results = measure.analyze(rows)
+        self.assertEqual(results[label]["status"], "measured-review-required")
+        self.assertEqual(results["mixed-zero"]["status"], "incomplete-or-wire-error")
+        wrong_phase = copy.deepcopy(rows)
+        wrong_phase[0]["phase"] = "confirmation"
+        self.assertEqual(measure.analyze(wrong_phase)[label]["status"], "incomplete-or-wire-error")
+        rows[0]["validated"]["eligible_for_latency_comparison"] = False
+        rejected = measure.analyze(rows)[label]
+        self.assertEqual(rejected["status"], "generator-limited-or-rate-missed")
+        self.assertEqual(rejected["intervals"], {})
+        self.assertEqual(measure.analyze(rows[:-1])[label]["status"], "incomplete-or-wire-error")
 
 
 class NativeControls(unittest.TestCase):
