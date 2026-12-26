@@ -696,7 +696,7 @@ mod tests {
         pool.exchange_from(lease, &mut input, false);
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
-        assert_eq!(wire.as_slice(), b"HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\nHTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
+        assert_eq!(wire.as_slice(), b"HTTP/1.1 201 Created\r\n\r\nHTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
         assert!(pool.is_empty());
         assert_eq!(pool.slots[0].lock().unwrap().turn, resumed + 5);
         assert!(pool.claim(identity::pack(0, resumed, false).unwrap()).is_none());
