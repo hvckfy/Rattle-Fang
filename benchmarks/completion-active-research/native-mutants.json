@@ -1,0 +1,324 @@
+{
+  "schema": 1,
+  "candidate": "d2dd4c8443c7eadf559f0ba333c0347fb4b35db6",
+  "candidate_tree": "3a6107035049034068b38307a2596a26b7ce15a0",
+  "mutants": [
+    {
+      "id": "ack-before-actual-ring",
+      "path": "src/pool/completion.rt",
+      "old": "        #[cfg(test)]\n        { cell.pause(TestPhase::BeforeRing); }\n        match cell.wake().ring_completion() {",
+      "new": "        cell.notification_ack.store(true, Ordering::Release);\n        #[cfg(test)]\n        { cell.pause(TestPhase::BeforeRing); }\n        match cell.wake().ring_completion() {",
+      "mutant_blob": "f082235450ed77e65b961926146acbfb373501e5",
+      "mutant_sha256": "2009b0ba6c7026e191a76d120bfc3d15c2e80d1f1bd51f01a49ffc27dc7da43c",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park",
+        "fang::pool::completion::tests::actual_completion_ring_error_never_acknowledges_publication"
+      ],
+      "tree": "27d6a4a7c9b1a9999bfd284a50ddfcd341fa10a2",
+      "commit": "12aa06f7fdaeb8c18663dd3666fdb3a0ec699e57",
+      "shard": 0
+    },
+    {
+      "id": "full-ring-is-not-ack",
+      "path": "src/pool/completion.rt",
+      "old": "            Ok(false) => (),\n            Err(error) => {\n                // No fake notification success.",
+      "new": "            Ok(false) => cell.notification_ack.store(true, Ordering::Release),\n            Err(error) => {\n                // No fake notification success.",
+      "mutant_blob": "c410b6af977fe336d157bea8aea5cd611258e524",
+      "mutant_sha256": "743cbb6432e0da5cf9a7e21560383fd1c689829971698db27153ce8686d4a776",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park"
+      ],
+      "tree": "3b578ac48a2bfd527f1fe19592852ab6513a8a77",
+      "commit": "3fcd90076c05d83df42775a5e94c0aefa58f4e94",
+      "shard": 0
+    },
+    {
+      "id": "strict-read-count",
+      "path": "src/readiness.rt",
+      "old": "        Ok(8) if u64::from_le_bytes(count) == 1 => Ok(true),",
+      "new": "        Ok(8) => Ok(true),",
+      "mutant_blob": "74894ce8d6cd625408ecef76088a22fc93d63bae",
+      "mutant_sha256": "23c8f355250af397b0fc3502caa400df58fd09a734f863c78a7119fde7d95285",
+      "required_native_failures": [
+        "fang::readiness::completion_wake_requires_real_ack_and_single_counter",
+        "fang::pool::completion::tests::actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal"
+      ],
+      "tree": "260917b0019bb78629cc9faedff0ae6f1d2baefa",
+      "commit": "c490bc8a3b86233b9f498b141451e2ae14bc42d1",
+      "shard": 0
+    },
+    {
+      "id": "busy-must-not-consume",
+      "path": "src/pool/completion.rt",
+      "old": "            let mut state = match cell.state.try_lock() {\n                Ok(state) => state,\n                Err(_) => return ActiveReceive::Untouched,\n            };",
+      "new": "            let mut state = match cell.state.try_lock() {\n                Ok(state) => state,\n                Err(_) => return ActiveReceive::Terminal,\n            };",
+      "mutant_blob": "fef3303606cc2450bbf64ef56fbbac23fe56cdb5",
+      "mutant_sha256": "cdc9d1b0a253775a8f5e8123d1d8e8df99ecbd167670f34777312392fe6cbb6c",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park"
+      ],
+      "tree": "2fa4a4e103c9fc12b3714fe7efa8e394c08059c4",
+      "commit": "4f76f737cd6a2bafe2fe4f5adf29d87b3b3cf3a8",
+      "shard": 0
+    },
+    {
+      "id": "read-no-transfer-untouched",
+      "path": "src/pool/completion.rt",
+      "old": "                Ok(false) => return ActiveReceive::Untouched,",
+      "new": "                Ok(false) => return ActiveReceive::Terminal,",
+      "mutant_blob": "77fe9e367481d892e3f915c436901c01ab7b8d43",
+      "mutant_sha256": "6dbfb1230ebdf0454579e2504be1eea26643fe39b51c023a6a5d0d7166237909",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park"
+      ],
+      "tree": "acfd883f0815a3e56c3856cdf59532bfd9c4c612",
+      "commit": "2ca602efd81b85749fdc9e040d9070cf7eb6d4c1",
+      "shard": 0
+    },
+    {
+      "id": "source-registration-witness",
+      "path": "src/pool.rt",
+      "old": "        let result = match reply.owner.receiver.take_notified(nonce) {",
+      "new": "        let source = reply.owner.receiver.fd();\n        let source_token = identity::pack(lease.index, turn, true).unwrap();\n        self.readiness.add(source, source_token).unwrap();\n        self.readiness.remove(source).unwrap();\n        let result = match reply.owner.receiver.take_notified(nonce) {",
+      "mutant_blob": "1305b4243c985139446ed007b1ac243a16dc620b",
+      "mutant_sha256": "185d7a188421aa0edbf4e5d04900e4a05b7ab3bbeac151de159243c6d340e31e",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
+        "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge"
+      ],
+      "tree": "7b8c302e8b755342a6f058a5d4e4e05ceff9bcb2",
+      "commit": "88d25a9321d4d2fa763488a11366412d9fb13def",
+      "shard": 0
+    },
+    {
+      "id": "active-owner-nonce",
+      "path": "src/pool/completion.rt",
+      "old": "        self.cell.as_ref().map_or(false, |cell| cell.charge().nonce() == nonce\n            && !cell.cancelled.load(Ordering::Acquire))",
+      "new": "        self.cell.as_ref().map_or(false, |cell| !cell.cancelled.load(Ordering::Acquire))",
+      "mutant_blob": "b845c6c487499182d009d525e61e90ee5999412c",
+      "mutant_sha256": "63561e0796664c3d9c9f5bfd5c7865d62dad9008229257a9fffa60fefb66977f",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_transfers_exact_nonce_and_retains_cancelled_owner"
+      ],
+      "tree": "893bf696d09bbffc8837e89b9f07868a9cb37455",
+      "commit": "0eefdf7c9e34fcfe0ea8a58bcf0cfa6dba43c94b",
+      "shard": 1
+    },
+    {
+      "id": "decline-old-peer-markers",
+      "path": "src/pool.rt",
+      "old": "            && !lease.connection.ended && lease.connection.deferred.is_none()\n            && lease.connection.session.is_none() && self.may_continue()",
+      "new": "            && lease.connection.deferred.is_none()\n            && lease.connection.session.is_none() && self.may_continue()",
+      "mutant_blob": "58a2999a50d77b4cc063b2dd9892f11ae4842768",
+      "mutant_sha256": "cf8072344bb727cde2cd65e48eeb11358198c4eb46c5aa0ba834a04d28e6cd47",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_declines_old_peer_reports_nonce_and_terminal_turn"
+      ],
+      "tree": "1a02a6f8d0c01da88828dfe326c434732335aef3",
+      "commit": "8acb9f473015341f0a608b36fe64ab6bae4f5518",
+      "shard": 1
+    },
+    {
+      "id": "decline-old-missed",
+      "path": "src/pool.rt",
+      "old": "                identity::same_turn(slot.turn, lease.turn) && !slot.missed && slot.parked.is_none()\n            };",
+      "new": "                identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n            };",
+      "mutant_blob": "54d1796f0a62db827841ca516756509746b07367",
+      "mutant_sha256": "16f41802a11fc9eac440aa8ea2d23a6137ae9e50d6b38041fbcabbb7254d604a",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_declines_old_peer_reports_nonce_and_terminal_turn"
+      ],
+      "tree": "2386c183dabeb8036a573b5794f15997bc9bcef5",
+      "commit": "3950f62c1870c201fdbe649e24ddf27a5a0b6462",
+      "shard": 1
+    },
+    {
+      "id": "second-turn",
+      "path": "src/pool.rt",
+      "old": "        let resumed = identity::advance(turn);",
+      "new": "        let resumed = turn;",
+      "mutant_blob": "bc13731c7e8d74dc0ef6f575ea33231991daf9ad",
+      "mutant_sha256": "c3c5f46d858f2920864010242f618ce08962334d5e5b329eb4cf28e0439dcdba",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
+        "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge"
+      ],
+      "tree": "823427cf0cd80e6d60862aa43414b7c823d62449",
+      "commit": "fdfba335727ff37f597566034f1e8e0c5102f545",
+      "shard": 1
+    },
+    {
+      "id": "real-peer-mod",
+      "path": "src/pool.rt",
+      "old": "                self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), peer_token).is_ok()\n            } else { false }",
+      "new": "                true\n            } else { false }",
+      "mutant_blob": "712863710eb3d38e59ae9639f04630185546a30f",
+      "mutant_sha256": "0fdaa698f450df26bcf871f80f7e0812ee9d9aef54fe30cdbd85b05358a0b076",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
+        "fang::pool::completion::tests::actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal",
+        "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge"
+      ],
+      "tree": "57787064e2522679a1afae30cd80d96fc08887fd",
+      "commit": "08062feecaaf5f7da0275c734a6e1b46e31ee60a",
+      "shard": 1
+    },
+    {
+      "id": "actual-new-peer-cancellation",
+      "path": "src/pool.rt",
+      "old": "            let valid = identity::same_turn(slot.turn, lease.turn) && !slot.missed && slot.parked.is_none()\n                && self.may_continue()",
+      "new": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue()",
+      "mutant_blob": "2fb10924045480f88a2b5b01d2abb9e9f42b3ce6",
+      "mutant_sha256": "3056a785839375c0d670903d92b08166a5ed9caea6bb4f26a7d566a2277ff776",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_peer_report_stop_cancel_deadline_and_half_close"
+      ],
+      "tree": "0daa73499eaf22ca28bb92c89fc48553659b9365",
+      "commit": "26329416d3e03518a17b61030aa761e0fe2a0c96",
+      "shard": 1
+    },
+    {
+      "id": "force-lasting-rearm",
+      "path": "src/pool.rt",
+      "old": "        lease.connection.ended = false;\n        lease.connection.drained = false;\n        let reuse = reply.reuse && self.may_continue();",
+      "new": "        lease.connection.ended = false;\n        let reuse = reply.reuse && self.may_continue();",
+      "mutant_blob": "51626a0a7988cb50b8be092392206bd87b6c1799",
+      "mutant_sha256": "6c57f462444646c7978215c22bc750ab11554abc589358cfb19ab61018e29d3b",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
+        "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge"
+      ],
+      "tree": "00bfc74006c2ab53f38a570c1d8d2e4a0eadc48b",
+      "commit": "7b8ef084f1b8d4d82420fb8c005994f73dfa0ab6",
+      "shard": 2
+    },
+    {
+      "id": "last-prewrite-cancel",
+      "path": "src/pool.rt",
+      "old": "                && !self.closed.load(Ordering::Acquire) && wire.active_live(nonce) =>\n                write_response",
+      "new": "                && !self.closed.load(Ordering::Acquire) =>\n                write_response",
+      "mutant_blob": "7cc650d07d4d863454b8d630280ebad7a0ce0119",
+      "mutant_sha256": "ad6e4a06ae9703c909a8175adc1e5167035ac63638191e2f5e826bb7eb8f81d6",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_peer_report_stop_cancel_deadline_and_half_close"
+      ],
+      "tree": "bff3a377340fa3ded492801992d87c8d8a5af3b8",
+      "commit": "e37d435e477174eb3a72e08d3a46915b7e09d65e",
+      "shard": 2
+    },
+    {
+      "id": "result-cancel-latch",
+      "path": "src/pool.rt",
+      "old": "        result.invalidate();\n        self.release(lease);\n        #[cfg(test)]\n        { completion::TestPause::reach(pause, completion::TestPhase::Released); }\n        drop(result);",
+      "new": "        self.release(lease);\n        #[cfg(test)]\n        { completion::TestPause::reach(pause, completion::TestPhase::Released); }\n        drop(result);",
+      "mutant_blob": "e86d0642b08d5b974306ccaf64dfbd558e20744c",
+      "mutant_sha256": "1a0f5932989521cd04ba233c59e27658487f4f8d71882b4a416864a5e5fdcd4b",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal"
+      ],
+      "tree": "3831445aa57445a5189b10b1d7532692258bdcca",
+      "commit": "e7edecc6496ffffbcace99e1f3a008c8f0441405",
+      "shard": 2
+    },
+    {
+      "id": "terminal-receiver-early-charge",
+      "path": "src/pool.rt",
+      "old": "                reply.owner.receiver.invalidate();\n                self.release(lease);\n                #[cfg(test)]\n                { completion::TestPause::reach(pause, completion::TestPhase::Released); }\n                drop(reply);",
+      "new": "                reply.owner.receiver.invalidate();\n                drop(reply);\n                self.release(lease);\n                #[cfg(test)]\n                { completion::TestPause::reach(pause, completion::TestPhase::Released); }",
+      "mutant_blob": "c1f810405ed9a2b63b7dc0dc1812272645f3911c",
+      "mutant_sha256": "0920406abe5095adfeca8a3cbc7396c01c2b50bf1688309993af72ddb9996e1f",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_failure_retires_before_last_charge_disposal"
+      ],
+      "tree": "07b9a28cb6698af250cc64bd8e1cc2e562e22aaf",
+      "commit": "241168aff677aa8df20d9cb91ab1f4529b3ff9ed",
+      "shard": 2
+    },
+    {
+      "id": "committed-result-early-charge",
+      "path": "src/pool.rt",
+      "old": "        result.invalidate();\n        self.release(lease);\n        #[cfg(test)]\n        { completion::TestPause::reach(pause, completion::TestPhase::Released); }\n        drop(result);",
+      "new": "        result.invalidate();\n        drop(result);\n        self.release(lease);\n        #[cfg(test)]\n        { completion::TestPause::reach(pause, completion::TestPhase::Released); }",
+      "mutant_blob": "47d4b6b8dbb8d4328f1a0337a953a1be10b61efa",
+      "mutant_sha256": "74a72081b907956e8b84eafafbf018441a2bca674d59d479152ad26f1d8740bf",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_failure_retires_before_last_charge_disposal",
+        "fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge"
+      ],
+      "tree": "efbd219d6640a1ae45b86a532a9d75b593ec30a9",
+      "commit": "a48c0e62536d444bb824ba8d70d93494db3819d1",
+      "shard": 2
+    },
+    {
+      "id": "postdrain-cancelled-owner-before-peer-arm",
+      "path": "src/pool.rt",
+      "old": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "new": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "mutant_blob": "2879c27d3e688b5f9c269ae02e8d252392d69c2f",
+      "mutant_sha256": "0005f45219bd276b8956a853371ad00ca66934b206efef2399e7268110796ff0",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge"
+      ],
+      "tree": "6236448896c6cc6244f26eb3a29d3de385dd048d",
+      "commit": "a9e94064bcd63ab75f756929c61d30be79bad392",
+      "shard": 3
+    },
+    {
+      "id": "postdrain-stop-close-before-peer-arm",
+      "path": "src/pool.rt",
+      "old": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "new": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "mutant_blob": "cf71b1d732e39e55172b1226f4ac3bc49fe9a79d",
+      "mutant_sha256": "674ec0849a2e78cbcde576d8899206a34a675977190ca77ded5bc2792255a393",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge"
+      ],
+      "tree": "7a1d594b2625bf4238593a821e18f9be7f6e7c4c",
+      "commit": "c3b0efe3225fcdde1354339b0bba56ce05afde04",
+      "shard": 3
+    },
+    {
+      "id": "postdrain-expired-before-peer-arm",
+      "path": "src/pool.rt",
+      "old": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "new": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce);",
+      "mutant_blob": "5b087dfd97731e92d6e8f088e32252b18c3faff6",
+      "mutant_sha256": "28ace4012ee1d348d4f8768653fd7ae8ee312d7aac260703820ddec73d9f59dc",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_postdrain_prearm_refusals_retire_and_keep_last_charge"
+      ],
+      "tree": "77a1da4815aef002686e1ee21812d69a3b91c8d7",
+      "commit": "33b3dccdd62085050633d9aaeecac85f54c31dcf",
+      "shard": 3
+    },
+    {
+      "id": "postdrain-old-data-is-not-new-peer-cancellation",
+      "path": "src/pool.rt",
+      "old": "            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "new": "            let valid = identity::same_turn(slot.turn, lease.turn) && !slot.missed && slot.parked.is_none()\n                && self.may_continue() && !self.closed.load(Ordering::Acquire)\n                && result.active_live(nonce)\n                && matches!(Instant::try_now(), Ok(now) if now < deadline);",
+      "mutant_blob": "910be34198f0d36af98d958e7a7a3cef775d721c",
+      "mutant_sha256": "ba499a93ba72f42439856b47bee9b022ce4de2ee2cb441404fdbbf6ef8706674",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_postdrain_old_data_is_stale_and_producer_retains_charge"
+      ],
+      "tree": "11508056aded0aa19ab595a641b73a00a45694eb",
+      "commit": "099023e501ab17e67a1cfbac5fd1b84e5581ad5f",
+      "shard": 3
+    },
+    {
+      "id": "pre-read-refusal-must-not-drain",
+      "path": "src/pool/completion.rt",
+      "old": "            if !cell.notification_ack.load(Ordering::Acquire) ||\n                cell.cancelled.load(Ordering::Acquire) || cell.charge().nonce() != nonce {\n                return ActiveReceive::Untouched;\n            }",
+      "new": "            if !cell.notification_ack.load(Ordering::Acquire) ||\n                cell.cancelled.load(Ordering::Acquire) || cell.charge().nonce() != nonce {\n                let _ = cell.wake().drain_completion();\n                return ActiveReceive::Untouched;\n            }",
+      "mutant_blob": "56112e41bb3427aba85877a491b9630cddc83801",
+      "mutant_sha256": "1627c3b07bcd32531fe03e2bf5e12abe4de9745b143fecbb8270b202df638c6c",
+      "required_native_failures": [
+        "fang::pool::completion::tests::actual_active_completion_cancelled_before_read_parks_and_keeps_real_notification",
+        "fang::pool::completion::tests::actual_active_completion_transfers_exact_nonce_and_retains_cancelled_owner"
+      ],
+      "tree": "d2c1afb1f4787c9c40b21b0ca2546072b94287f3",
+      "commit": "2534f27f9478f48980ace98cc76e20abf308740f",
+      "shard": 3
+    }
+  ]
+}
