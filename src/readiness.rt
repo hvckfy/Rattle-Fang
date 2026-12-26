@@ -4,6 +4,8 @@ use std::io;
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::linux;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CLOSE_ON_EXEC: u32 = 0x80000;
 const NONBLOCKING: u32 = 0x800;
@@ -41,13 +43,18 @@ pub(super) const LASTING_TOKEN: u64 = 0x2000_0000;
 pub(super) struct Readiness {
     events: OwnedFd,
     bell: OwnedFd,
+    #[cfg(test)]
+    test_ops: (AtomicUsize, AtomicUsize, AtomicUsize),
 }
 
 impl Readiness {
     pub(super) fn new() -> io::Result<Self> {
         let events = owned(linux::epoll_create1(CLOSE_ON_EXEC))?;
         let bell = owned(linux::eventfd2(0, CLOSE_ON_EXEC | NONBLOCKING))?;
-        let readiness = Self { events, bell };
+        let readiness = Self { events, bell,
+            #[cfg(test)]
+            test_ops: (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)),
+        };
         // Nobody reads the bell, so it stays readable for every waiter.
         readiness.register(readiness.bell.as_raw_fd(), READABLE, BELL)?;
         Ok(readiness)
@@ -67,6 +74,8 @@ impl Readiness {
     fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
         let event = encode(interest, token);
         let answer = linux::epoll_ctl_add(self.events.as_raw_fd() as u32, CONTROL_ADD, fd as u32, Some(&event));
+        #[cfg(test)]
+        { self.test_ops.0.fetch_add(1, Ordering::Relaxed); }
         checked(answer).map(|_| ())
     }
 
@@ -96,12 +105,25 @@ impl Readiness {
     pub(super) fn arm_cancel(&self, fd: RawFd, token: u64) -> io::Result<()> {
         let event = encode(ONE_SHOT, token);
         let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
+        #[cfg(test)]
+        { self.test_ops.2.fetch_add(1, Ordering::Relaxed); }
         checked(answer).map(|_| ())
     }
 
     /// Unregister a caller-owned wait source before giving up its descriptor.
     pub(super) fn remove(&self, fd: RawFd) -> io::Result<()> {
-        checked(linux::epoll_ctl_del(self.events.as_raw_fd() as u32, CONTROL_DELETE, fd as u32)).map(|_| ())
+        let answer = linux::epoll_ctl_del(self.events.as_raw_fd() as u32, CONTROL_DELETE, fd as u32);
+        #[cfg(test)]
+        { self.test_ops.1.fetch_add(1, Ordering::Relaxed); }
+        checked(answer).map(|_| ())
+    }
+
+    // Counts actual syscall attempts, including failed ones. The fixed-size
+    // witness belongs to this test instance and is absent from production.
+    #[cfg(test)]
+    pub(super) fn completion_test_ops(&self) -> (usize, usize, usize) {
+        (self.test_ops.0.load(Ordering::Relaxed), self.test_ops.1.load(Ordering::Relaxed),
+            self.test_ops.2.load(Ordering::Relaxed))
     }
 
     /// Wait for the oldest report. None means that a signal interrupted the wait.
@@ -162,6 +184,31 @@ impl Wake {
         }
     }
 
+    // Only the unique HTTP/1 completion producer uses this stricter
+    // acknowledgement: an already readable descriptor is not a new ring.
+    pub(super) fn ring_completion(&self) -> io::Result<bool> {
+        match checked(linux::write(self.fd.as_raw_fd() as u32, &1u64.to_le_bytes())) {
+            Ok(8) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(error) => Err(error),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    // Nonblocking eventfd, one actual transfer of exactly one notification.
+    // Only the kernel's no-transfer outcomes may leave ownership untouched.
+    pub(super) fn drain_completion(&self) -> io::Result<bool> {
+        let mut count = [0u8; 8];
+        let answer = linux::read(self.fd.as_raw_fd() as u32, &mut count);
+        completion_drain_result(answer, count)
+    }
+
+    #[cfg(test)]
+    pub(super) fn broken_completion_test() -> Self {
+        // A newly owned epoll descriptor cannot be written as an eventfd.
+        Self { fd: owned(linux::epoll_create1(CLOSE_ON_EXEC)).unwrap() }
+    }
+
     pub(super) fn drain(&self) -> io::Result<()> {
         let mut count = [0u8; 8];
         match checked(linux::read(self.fd.as_raw_fd() as u32, &mut count)) {
@@ -171,6 +218,49 @@ impl Wake {
             _ => Err(io::ErrorKind::InvalidData.into()),
         }
     }
+}
+
+fn completion_drain_result(answer: isize, count: [u8; 8]) -> io::Result<bool> {
+    match checked(answer) {
+        Ok(8) if u64::from_le_bytes(count) == 1 => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock || error.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(error) => Err(error),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+#[test]
+fn completion_wake_requires_real_ack_and_single_counter() {
+    let wake = Wake::new().unwrap();
+    assert!(!wake.drain_completion().unwrap());
+    assert!(wake.ring_completion().unwrap());
+    assert!(wake.drain_completion().unwrap());
+    assert!(!wake.drain_completion().unwrap());
+    assert!(wake.ring_completion().unwrap());
+    assert!(wake.ring_completion().unwrap());
+    assert!(wake.drain_completion().is_err());
+    assert!(!wake.drain_completion().unwrap());
+
+    // A real full eventfd refuses another write. The ordinary H2 wake
+    // still treats already-readable as notification; HTTP/1 cannot ack it.
+    assert_eq!(checked(linux::write(wake.fd() as u32, &(u64::MAX - 1).to_le_bytes())).unwrap(), 8);
+    assert!(!wake.ring_completion().unwrap());
+    assert!(wake.ring().is_ok());
+    wake.drain().unwrap();
+    assert!(!wake.drain_completion().unwrap());
+    assert!(Wake::broken_completion_test().ring_completion().is_err());
+
+    // Finite classifier controls, not synthetic claims of kernel faults.
+    for answer in [-4isize, -11] {
+        assert!(!completion_drain_result(answer, [0; 8]).unwrap());
+    }
+    for answer in [-14isize, -4096, 0, 7, 9] {
+        assert!(completion_drain_result(answer, 1u64.to_le_bytes()).is_err());
+    }
+    for count in [0u64, 2, u64::MAX] {
+        assert!(completion_drain_result(8, count.to_le_bytes()).is_err());
+    }
+    assert!(completion_drain_result(8, 1u64.to_le_bytes()).unwrap());
 }
 
 #[test]
@@ -229,7 +319,7 @@ pub(super) fn checked(answer: isize) -> io::Result<usize> {
 pub(super) fn broken() -> Readiness {
     let events = owned(linux::eventfd2(0, CLOSE_ON_EXEC)).unwrap();
     let bell = owned(linux::eventfd2(0, CLOSE_ON_EXEC)).unwrap();
-    Readiness { events, bell }
+    Readiness { events, bell, test_ops: (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)) }
 }
 
 /// Receive what is already here. `WouldBlock` means nothing is, and zero means the peer closed.

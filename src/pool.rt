@@ -594,7 +594,11 @@ impl<'a> Pool<'a> {
                     return self.upgrade(lease, input, head, handler);
                 }
                 Next::Deferred(reply) => return self.suspend(lease, input, reply),
-                Next::Completion(reply) => return self.park_completion(lease, input, reply),
+                Next::Completion(reply) => {
+                    let Some(next_lease) = self.complete_active_or_park(lease, input, reply) else { return; };
+                    lease = next_lease;
+                    followup = true;
+                }
             }
             if input.next == input.end {
                 let Ok(now) = Instant::try_now() else { return self.finish(lease) };
@@ -711,6 +715,163 @@ impl<'a> Pool<'a> {
         } else {
             self.exchange_from(lease, input, true);
         }
+    }
+
+    // A synchronous external producer may have finished its one actual
+    // ring before this active lease reaches the park boundary. Keep the
+    // original park path for every untouched decline. A committed read
+    // never falls back to registration, even on a later terminal failure.
+    fn complete_active_or_park(&self, mut lease: Lease, input: &mut Input,
+        mut reply: Box<completion::Reply>) -> Option<Lease> {
+        if !reply.owner.receiver.notification_acknowledged() {
+            self.park_completion(lease, input, reply);
+            return None;
+        }
+        let turn = identity::advance(lease.turn);
+        let resumed = identity::advance(turn);
+        let Some(peer_token) = identity::pack(lease.index, turn, false) else {
+            self.park_completion(lease, input, reply);
+            return None;
+        };
+        // Preserve the second advance and terminal turn even when no
+        // source token will actually be installed.
+        let nonce = reply.owner.nonce;
+        let deadline = reply.owner.deadline;
+        let eligible = resumed != identity::EXHAUSTED && lease.connection.registered
+            && !lease.connection.ended && lease.connection.deferred.is_none()
+            && lease.connection.session.is_none() && self.may_continue()
+            && !self.closed.load(Ordering::Acquire)
+            && nonce == reply.owner.receiver.nonce()
+            && matches!(Instant::try_now(), Ok(now) if now < deadline)
+            && {
+                let slot = self.slots[lease.index].lock().unwrap();
+                identity::same_turn(slot.turn, lease.turn) && !slot.missed && slot.parked.is_none()
+            };
+        if !eligible {
+            self.park_completion(lease, input, reply);
+            return None;
+        }
+        // No slot or issuer lock is held during the one nonblocking
+        // eventfd read under the short mailbox state transaction.
+        let result = match reply.owner.receiver.take_notified(nonce) {
+            completion::ActiveReceive::Untouched => {
+                self.park_completion(lease, input, reply);
+                return None;
+            }
+            completion::ActiveReceive::Terminal => {
+                // Even an uncertain read may have consumed the wake.
+                // Keep the receiver charge until the actual slot retires.
+                #[cfg(test)]
+                let pause = reply.owner.receiver.pause_handle();
+                reply.owner.receiver.invalidate();
+                self.release(lease);
+                #[cfg(test)]
+                { completion::TestPause::reach(pause, completion::TestPhase::Released); }
+                drop(reply);
+                return None;
+            }
+            completion::ActiveReceive::Committed(result) => result,
+        };
+        // The transferred cell, not a producer-supplied token, supplies
+        // the actual nonce. Revalidate the unique active owner after read.
+        let armed = {
+            let mut slot = self.slots[lease.index].lock().unwrap();
+            let valid = identity::same_turn(slot.turn, lease.turn) && slot.parked.is_none()
+                && self.may_continue() && !self.closed.load(Ordering::Acquire)
+                && result.active_live(nonce)
+                && matches!(Instant::try_now(), Ok(now) if now < deadline);
+            if valid {
+                lease.turn = turn;
+                slot.turn = turn;
+                // Just as in park_completion, old lasting data/EOF reports
+                // cannot cancel the new turn. Keep the real peer MOD: its
+                // unconditional HUP/ERR interest excludes data and RDHUP.
+                slot.missed = false;
+                self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), peer_token).is_ok()
+            } else { false }
+        };
+        if !armed {
+            self.abandon_active_completion(lease, result);
+            return None;
+        }
+        #[cfg(test)]
+        { result.pause(completion::TestPhase::PeerArmed); }
+
+        // The real t1 peer report may have found this still-active slot.
+        // Such a report is cancellation, never another lease or a result.
+        let final_owner = {
+            let mut slot = self.slots[lease.index].lock().unwrap();
+            let valid = identity::same_turn(slot.turn, lease.turn) && !slot.missed && slot.parked.is_none()
+                && self.may_continue() && !self.closed.load(Ordering::Acquire)
+                && result.active_live(nonce)
+                && matches!(Instant::try_now(), Ok(now) if now < deadline);
+            if valid {
+                slot.turn = resumed;
+                lease.turn = resumed;
+                slot.missed = false;
+            }
+            valid
+        };
+        if !final_owner {
+            self.abandon_active_completion(lease, result);
+            return None;
+        }
+        // Match a real completion source claim. Force the next idle park
+        // to MOD the peer back to lasting interest at the resumed turn.
+        lease.connection.ended = false;
+        lease.connection.drained = false;
+        let reuse = reply.reuse && self.may_continue();
+        let wire = match result.into_active_wire(reply.version, reply.is_head, reuse) {
+            Ok(wire) => wire,
+            Err(result) => {
+                result.invalidate();
+                self.finish(lease);
+                #[cfg(test)]
+                { result.pause(completion::TestPhase::Released); }
+                drop(result);
+                return None;
+            }
+        };
+        #[cfg(test)]
+        { wire.pause(completion::TestPhase::BeforeWrite); }
+        let written = match Instant::try_now() {
+            Ok(start) if start < deadline && self.may_continue()
+                && !self.closed.load(Ordering::Acquire) && wire.active_live(nonce) =>
+                write_response(&mut lease.connection.stream, wire.bytes(), reuse,
+                    || remaining(start, self.config.write_timeout, self.config.write_timeout)),
+            _ => None,
+        };
+        let Some(reuse) = written else {
+            // Keep the actual body/wire through close or bounded lingering
+            // handoff and slot retirement. Latch cancellation first.
+            wire.invalidate();
+            self.finish(lease);
+            #[cfg(test)]
+            { wire.pause(completion::TestPhase::Released); }
+            drop(wire);
+            return None;
+        };
+        drop(wire);
+        lease.connection.served += 1;
+        if !reuse || !self.may_continue() {
+            let may_close = reply.may_close && input.next == input.end
+                && !readiness::is_readable(&lease.connection.stream);
+            if may_close { self.release(lease); } else { self.finish(lease); }
+            return None;
+        }
+        // Same worker, same unread bounded suffix. The caller's existing
+        // exchange loop handles reuse without unbounded recursion.
+        Some(lease)
+    }
+
+    fn abandon_active_completion(&self, lease: Lease, result: completion::ReceivedBody) {
+        #[cfg(test)]
+        let pause = result.pause_handle();
+        result.invalidate();
+        self.release(lease);
+        #[cfg(test)]
+        { completion::TestPause::reach(pause, completion::TestPhase::Released); }
+        drop(result);
     }
 
     // Register the exact already-admitted receiver (a producer may have

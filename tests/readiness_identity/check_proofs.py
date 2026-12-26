@@ -75,7 +75,8 @@ CRASH_LINE = LINE_PREFIX + (
     r"|segmentation fault\b|killed\b|traceback \(most recent call last\):|exception in thread\b)"
 )
 # Exact native inventory of this root revision: the independently observed
-# 293 existing root cases plus the 15 completion/route/ownership cases.
+# 293 existing root cases plus the 15 completion/route/ownership cases
+# and nine actual active-notification/owner cases.
 # Adding or removing a root native test requires an intentional update.
 NATIVE_NAMES = (
     "fang::a_full_send_buffer_does_not_change_the_response",
@@ -230,7 +231,15 @@ NATIVE_NAMES = (
     "fang::pool::adaptive_retires_only_uncalled_resting_workers",
     "fang::pool::an_incomplete_followup_ends_with_the_drain",
     "fang::pool::close_reaches_a_resting_worker",
+    "fang::pool::completion::tests::actual_active_completion_declines_old_peer_reports_nonce_and_terminal_turn",
+    "fang::pool::completion::tests::actual_active_completion_failure_retires_before_last_charge_disposal",
+    "fang::pool::completion::tests::actual_active_completion_peer_report_stop_cancel_deadline_and_half_close",
+    "fang::pool::completion::tests::actual_active_completion_reuses_turns_without_source_ops_and_rearms_peer",
+    "fang::pool::completion::tests::actual_active_completion_transfers_exact_nonce_and_retains_cancelled_owner",
+    "fang::pool::completion::tests::actual_active_completion_uncertain_read_and_peer_mod_failure_are_terminal",
+    "fang::pool::completion::tests::actual_active_completion_untouched_ready_busy_empty_and_full_wakes_park",
     "fang::pool::completion::tests::actual_cancel_with_ready_payload_while_mailbox_lock_is_held",
+    "fang::pool::completion::tests::actual_completion_ring_error_never_acknowledges_publication",
     "fang::pool::completion::tests::actual_del_cancel_with_late_external_producer_retains_charge",
     "fang::pool::completion::tests::actual_eventfd_publication_before_registration_and_last_body_owner",
     "fang::pool::completion::tests::actual_pool_completion_failed_add_or_peer_mod_keeps_last_owner_charge",
@@ -327,6 +336,7 @@ NATIVE_NAMES = (
     "fang::readiness::a_full_close_keeps_the_tokens_of_other_registrations",
     "fang::readiness::a_lasting_registration_reports_every_arrival",
     "fang::readiness::a_registration_reports_once_until_it_is_armed_again",
+    "fang::readiness::completion_wake_requires_real_ack_and_single_counter",
     "fang::readiness::only_lasting_registrations_report_an_end",
     "fang::readiness::reusable_wake_remains_readable_across_drain_rearm_race",
     "fang::readiness::socket_calls_never_wait_or_raise_a_signal",
