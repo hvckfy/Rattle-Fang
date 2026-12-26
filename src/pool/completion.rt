@@ -49,12 +49,13 @@ impl Cell {
 
 impl Drop for Cell {
     fn drop(&mut self) {
-        // There is no other Arc on this last-owner path. Dispose actual
-        // stored bytes and descriptor before refunding the original
-        // issuer's count+byte charge. Impossible lock failure leaks the
-        // charge instead of reporting memory/budget that may remain live.
-        let abandoned = match self.state.try_lock() {
-            Ok(mut state) => Some(mem::replace(&mut *state, State::Cancelled)),
+        // There is no other Arc on this last-owner path. Exclusive
+        // access takes the actual stored state without another mutex
+        // acquisition. Dispose stored bytes and the descriptor before
+        // refunding the original issuer's count+byte charge. If the
+        // state cannot be taken, fail closed by retaining the charge.
+        let abandoned = match self.state.get_mut() {
+            Ok(state) => Some(mem::replace(state, State::Cancelled)),
             Err(_) => None,
         };
         let clean = abandoned.is_some();
@@ -839,11 +840,95 @@ mod tests {
         });
         assert!(matches!(receiver.take_after_event().unwrap(), Receive::Gone));
         assert_eq!(readiness.wait_for(1).unwrap(), None);
-        // The Ready body was never consumed and the test's remaining
-        // actual cell owner still holds the entire charge. Final disposal
-        // clears that body and the descriptor before returning it.
+        // The Ready body was never consumed. Confirm the last actual
+        // cell owner still holds both the real payload and its full charge.
+        {
+            let state = cell.state.lock().unwrap();
+            let State::Ready(response) = &*state else { panic!("ready body retained"); };
+            assert_eq!(response.completion_body(), b"x");
+        }
         assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
-        drop(cell);
-        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+
+        // Run this actual last-owner destruction while the original
+        // issuer's refund mutex is held by another thread. The eventfd
+        // must be closed before refund can acquire that mutex. Both test
+        // threads are started and gated before the destruction, this
+        // native test runs in its own process, and no new descriptor is
+        // allocated during the observation. POLLNVAL is an actual closed
+        // descriptor witness, not a synthetic event or a failed DEL.
+        use std::os::linux;
+        use std::time::Duration;
+        let ledger_held = AtomicBool::new(false);
+        let release_ledger = AtomicBool::new(false);
+        let drop_waiting = AtomicBool::new(false);
+        let begin_drop = AtomicBool::new(false);
+        let drop_finished = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let blocker = scope.spawn(|| {
+                let refused = issuer.reserve(Kind::Deferred, 1, || {
+                    ledger_held.store(true, Ordering::Release);
+                    crate::server::wait_for_test_flag(&release_ledger);
+                    false
+                });
+                assert!(refused.is_none());
+            });
+            let waiting = &drop_waiting;
+            let begin = &begin_drop;
+            let finished = &drop_finished;
+            let last = scope.spawn(move || {
+                waiting.store(true, Ordering::Release);
+                crate::server::wait_for_test_flag(begin);
+                drop(cell);
+                finished.store(true, Ordering::Release);
+            });
+            let started = Instant::now();
+            while !(ledger_held.load(Ordering::Acquire) && drop_waiting.load(Ordering::Acquire))
+                && started.elapsed() < Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let both_waiting = ledger_held.load(Ordering::Acquire) && drop_waiting.load(Ordering::Acquire);
+            let probe = || {
+                let [a, b, c, d] = fd.to_le_bytes();
+                let mut entry = [a, b, c, d, 0, 0, 0, 0];
+                let answer = linux::poll(&mut entry, 1, 0);
+                (answer, entry[6], entry[7])
+            };
+            let mut initial: (isize, u8, u8) = (-4, 0, 0);
+            for _ in 0..4 {
+                if both_waiting && initial.0 == -4 { initial = probe(); }
+            }
+            let live_before = both_waiting && initial == (0, 0, 0);
+            begin_drop.store(true, Ordering::Release);
+
+            let mut closed_before_refund = false;
+            let mut unexpected_poll = false;
+            let started = Instant::now();
+            while live_before && !drop_finished.load(Ordering::Acquire)
+                && started.elapsed() < Duration::from_secs(5) {
+                let observed = probe();
+                if observed == (1, 0x20, 0) {
+                    closed_before_refund = true;
+                    break;
+                }
+                if observed != (0, 0, 0) && observed.0 != -4 {
+                    unexpected_poll = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            let finished_before_release = drop_finished.load(Ordering::Acquire);
+            // Always release both gates before joining or asserting, even
+            // when the native negative control reverses the disposal order.
+            release_ledger.store(true, Ordering::Release);
+            blocker.join().unwrap();
+            last.join().unwrap();
+            assert!(both_waiting && live_before, "last owner test did not observe a live source");
+            assert!(drop_finished.load(Ordering::Acquire), "last owner test did not finish");
+            assert!(!unexpected_poll, "last owner test observed unexpected poll result");
+            assert!(issuer.completion_counts() == (0, 0, 0, 0, 1, false),
+                "completion charge retained after final state drop");
+            assert!(closed_before_refund && !finished_before_release,
+                "completion source not closed before last-owner refund");
+        });
     }
 }
