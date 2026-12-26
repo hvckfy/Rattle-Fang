@@ -1478,7 +1478,7 @@ class Fixture:
              f"SELECT pg_catalog.has_column_privilege('{service}','{NS}.store_meta','singleton','SELECT WITH GRANT OPTION');"),
             ("service-insert",f"GRANT INSERT ON {NS}.account_scope TO {service};",f"REVOKE INSERT ON {NS}.account_scope FROM {service};",OWNER,
              f"SELECT pg_catalog.has_table_privilege('{service}','{NS}.account_scope','INSERT');"),
-            ("service-update",f"GRANT UPDATE ON {NS}.account_scope TO {service};",f"REVOKE UPDATE ON {NS}.account_scope FROM {service};",OWNER,
+            ("service-update",f"GRANT UPDATE ON {NS}.account_scope TO {service};",f"REVOKE UPDATE ON {NS}.account_scope FROM {service}; GRANT UPDATE(clock_floor_seconds) ON {NS}.account_scope TO {service};",OWNER,
              f"SELECT pg_catalog.has_table_privilege('{service}','{NS}.account_scope','UPDATE');"),
             ("service-delete",f"GRANT DELETE ON {NS}.account_scope TO {service};",f"REVOKE DELETE ON {NS}.account_scope FROM {service};",OWNER,
              f"SELECT pg_catalog.has_table_privilege('{service}','{NS}.account_scope','DELETE');"),
