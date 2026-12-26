@@ -1,6 +1,6 @@
 use crate::cors::{self, Cors};
 use crate::protocol::{self, CompletionFields, PolicyFieldSink, Request, Response, Status};
-use crate::pool::{CompletionAdmission, completion};
+use crate::pool::CompletionAdmission;
 use crate::CompletionSender;
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
@@ -299,11 +299,6 @@ fn enter(chain: &[Step], request: &Request, values: &mut RequestValues,
     Ok(None)
 }
 
-enum CompletionRun {
-    Response(Response),
-    Admitted(completion::Admitted),
-}
-
 impl Entry {
     fn run(&self, global: &[Step], request: &Request, body: &mut BodyReader) -> Result<Response, ErrorClass> {
         let mut values = RequestValues::new();
@@ -325,9 +320,11 @@ impl Entry {
     // Called only on the entry selected by the real compiled matcher. An
     // earlier response still gets the ordinary reverse posts and policy;
     // a completion never runs or replays posts on a pretend response.
+    // `None` means that the admission holds the issued owner.
+    #[inline(never)]
     fn run_completion(&self, router: &Router, request: &Request, body: &mut BodyReader,
-        admission: Option<&CompletionAdmission<'_>>, handler: &CompletionHandler, cap: usize)
-        -> Result<CompletionRun, ErrorClass> {
+        admission: Option<&mut CompletionAdmission<'_>>, handler: &CompletionHandler, cap: usize)
+        -> Result<Option<Response>, ErrorClass> {
         let mut values = RequestValues::new();
         let mut posts = Vec::new();
         let early = match enter(&router.global, request, &mut values, &mut posts)? {
@@ -338,7 +335,7 @@ impl Entry {
             while let Some(finalize) = posts.pop() {
                 finalize(request, &mut values, &mut response).map_err(ErrorClass::Typed)?;
             }
-            return Ok(CompletionRun::Response(response));
+            return Ok(Some(response));
         }
         if !posts.is_empty() || !body.has_ended() || body.failure().is_some() || request.upgrade
             || request.http2_context().is_some() {
@@ -351,7 +348,8 @@ impl Entry {
         // Its own bounded coordinator may retain explicitly copied inputs;
         // the framework passes no owned request, raw FD or authorization.
         handler(request, &mut values, sender).map_err(ErrorClass::Typed)?;
-        Ok(CompletionRun::Admitted(owner))
+        admission.admitted = Some(Box::new(owner));
+        Ok(None)
     }
 
     fn matches(&self, path: &[u8], mut captures: Option<&mut Vec<Capture>>) -> bool {
@@ -616,11 +614,6 @@ pub(super) enum Outcome {
     Terminal(Response),
 }
 
-pub(super) enum DispatchOutcome {
-    Response(Outcome),
-    Completion(completion::Admitted),
-}
-
 fn finish_policy(stock: Response, draft: Response, accepted: Option<()>, limit: usize) -> Result<Response, ApplicationError> {
     if accepted.is_none() { Ok(stock) }
     else if draft.valid_policy_draft(&stock, limit) { Ok(draft) }
@@ -730,34 +723,36 @@ impl Router {
     }
 
     pub(super) fn dispatch(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize) -> Result<Outcome, ApplicationError> {
-        match self.dispatch_mode(request, body, response_limit, None)? {
-            DispatchOutcome::Response(outcome) => Ok(outcome),
-            DispatchOutcome::Completion(_) => Err(ApplicationError::Internal),
-        }
+        self.dispatch_mode(request, body, response_limit, None)
     }
 
+    /// A completion route leaves its owner in `admission`. The outcome is then a 503 that the caller
+    /// replaces, so a caller that misses the owner refuses the request.
     pub(super) fn dispatch_mode(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize,
-        admission: Option<&CompletionAdmission<'_>>) -> Result<DispatchOutcome, ApplicationError> {
+        mut admission: Option<&mut CompletionAdmission<'_>>) -> Result<Outcome, ApplicationError> {
         let Some((sink, patterns)) = &self.request_log else {
             return self.dispatch_unobserved(request, body, response_limit, admission);
         };
         let started = Instant::try_now().ok();
         let route = self.request_log_route(request, patterns);
-        let result = self.dispatch_unobserved(request, body, response_limit, admission);
+        let result = match &mut admission {
+            Some(admission) => self.dispatch_unobserved(request, body, response_limit, Some(&mut **admission)),
+            None => self.dispatch_unobserved(request, body, response_limit, None),
+        };
+        let issued = matches!(&admission, Some(admission) if admission.admitted.is_some());
         let elapsed = match (started, Instant::try_now().ok()) {
             (Some(start), Some(end)) if end >= start => Some(end.duration_since(start)),
             _ => None,
         };
         let (status, draft) = match &result {
-            Ok(DispatchOutcome::Response(Outcome::Normal(response))) |
-            Ok(DispatchOutcome::Response(Outcome::Terminal(response))) => {
+            Ok(_) if issued => (None, RequestLogDraft::Deferred),
+            Ok(Outcome::Normal(response)) | Ok(Outcome::Terminal(response)) => {
                 let draft = if response.upgrade.is_some() { RequestLogDraft::Upgrade }
                     else if response.deferred.is_some() { RequestLogDraft::Deferred }
                     else if response.producer.is_some() { RequestLogDraft::Stream }
                     else { RequestLogDraft::Buffered };
                 (response.request_log_status(), draft)
             }
-            Ok(DispatchOutcome::Completion(_)) => (None, RequestLogDraft::Deferred),
             Err(error) => (protocol::request_log_error_status(error), RequestLogDraft::Rejected),
         };
         sink(&RequestLogEvent { route, status, draft, elapsed });
@@ -765,7 +760,7 @@ impl Router {
     }
 
     fn dispatch_unobserved(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize,
-        admission: Option<&CompletionAdmission<'_>>) -> Result<DispatchOutcome, ApplicationError> {
+        admission: Option<&mut CompletionAdmission<'_>>) -> Result<Outcome, ApplicationError> {
         if let (Some(policy), Some(peer)) = (&self.proxies, request.peer_addr()) {
             request.client = policy.client_ip(peer.ip(), &request.header_values(b"X-Forwarded-For"));
         }
@@ -773,7 +768,7 @@ impl Router {
             if cors::is_preflight(request) && self.entries.iter().any(|entry| entry.matches(request.path(), None)) {
                 let mut response = policy.preflight(request).map_err(|_| ApplicationError::Internal)?;
                 self.add_security_fields(&mut protocol::ResponsePolicy::new(&mut response))?;
-                return Ok(DispatchOutcome::Response(Outcome::Normal(response)));
+                return Ok(Outcome::Normal(response));
             }
         }
         if let Some(entry) = self.winner(request) {
@@ -782,12 +777,17 @@ impl Router {
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
             let draft = match &entry.handler {
-                Handler::Completion(handler, cap) => entry.run_completion(self, request, body, admission, handler, *cap),
-                _ => entry.run(&self.global, request, body).map(CompletionRun::Response),
+                Handler::Completion(handler, cap) => {
+                    match entry.run_completion(self, request, body, admission, handler, *cap) {
+                        Ok(Some(draft)) => Ok(draft),
+                        Ok(None) => return Ok(Outcome::Normal(protocol::error_draft(&ApplicationError::ServiceUnavailable))),
+                        Err(class) => Err(class),
+                    }
+                }
+                _ => entry.run(&self.global, request, body),
             };
             return match draft {
-                Ok(CompletionRun::Admitted(owner)) => Ok(DispatchOutcome::Completion(owner)),
-                Ok(CompletionRun::Response(draft)) => {
+                Ok(draft) => {
                     let mut response = draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal)?;
                     self.add_cors(request, &mut response)?;
                     self.add_security_fields(&mut protocol::ResponsePolicy::new(&mut response))?;
@@ -795,12 +795,12 @@ impl Router {
                         let id = counter.fetch_add(1, Ordering::Relaxed);
                         response.add_header(b"X-Request-ID", id.to_string().as_bytes()).map_err(|_| ApplicationError::Internal)?;
                     }
-                    Ok(DispatchOutcome::Response(Outcome::Normal(response)))
+                    Ok(Outcome::Normal(response))
                 }
                 Err(class) => {
                     let mut response = self.error(request, class, response_limit, self.route_policy(request))?;
                     self.add_cors(request, &mut response)?;
-                    Ok(DispatchOutcome::Response(Outcome::Terminal(response)))
+                    Ok(Outcome::Terminal(response))
                 }
             };
         }
@@ -819,10 +819,10 @@ impl Router {
         } else {
             (Response::method_not_allowed(allow), self.policies.method_not_allowed)
         };
-        let Some(policy) = policy else { return Ok(DispatchOutcome::Response(Outcome::Normal(stock))); };
+        let Some(policy) = policy else { return Ok(Outcome::Normal(stock)); };
         let mut draft = stock.copy_draft();
         let accepted = policy(request, &mut draft);
-        finish_policy(stock, draft, accepted, response_limit).map(|response| DispatchOutcome::Response(Outcome::Normal(response)))
+        finish_policy(stock, draft, accepted, response_limit).map(Outcome::Normal)
     }
 }
 

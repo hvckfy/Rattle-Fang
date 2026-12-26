@@ -289,7 +289,7 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
     allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>,
-    mut completion: Option<pool::CompletionAdmission<'_>>) -> Option<Next> {
+    mut completion: Option<&mut pool::CompletionAdmission<'_>>) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -332,7 +332,7 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         None => BodyReader::memory(&[]),
     };
     let wire = response_wire_mode(decision, service, config.response_body_limit, &mut body,
-        || below_cap && may_continue(), completion.as_ref())?;
+        || below_cap && may_continue(), completion)?;
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
@@ -377,17 +377,21 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
 }
 
 fn response_wire_mode<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
-    body: &mut BodyReader, may_reuse: F, completion: Option<&pool::CompletionAdmission<'_>>) -> Option<Wire> {
-    use crate::routing::{DispatchOutcome, Outcome};
+    body: &mut BodyReader, may_reuse: F,
+    mut completion: Option<&mut pool::CompletionAdmission<'_>>) -> Option<Wire> {
+    use crate::routing::Outcome;
     let mut next = Next::StagedClose;
     let wire = match decision {
         Progress::Complete(version, mut request) => {
             let result = match service {
-                Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, response_body_limit)
-                    .map(|response| DispatchOutcome::Response(Outcome::Normal(response)))),
-                Service::Compiled(router) => Some(router.dispatch_mode(&mut request, body, response_body_limit, completion)),
+                Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, response_body_limit).map(Outcome::Normal)),
+                Service::Compiled(router) => Some(match &mut completion {
+                    Some(admission) => router.dispatch_mode(&mut request, body, response_body_limit, Some(&mut **admission)),
+                    None => router.dispatch_mode(&mut request, body, response_body_limit, None),
+                }),
                 Service::Fixed => None,
             };
+            let admitted = match &mut completion { Some(admission) => admission.admitted.take(), None => None };
             // The handler may have started its answer before the body turned out to be bad.
             if let Some(error) = body.failure() {
                 let is_head = request.method() == b"HEAD";
@@ -399,21 +403,18 @@ fn response_wire_mode<F: Fn() -> bool>(decision: Progress, service: &Service, re
                 return Some(Wire::Buffered(wire, next));
             }
             if request.is_last() && body.has_ended() { next = Next::Close; }
+            if let Some(owner) = admitted {
+                // Only the actual fixed, non-reading route can issue an owner.
+                // The outcome beside it is a refusal that is never sent.
+                if !body.has_ended() || request.upgrade { return None; }
+                let is_head = request.method() == b"HEAD";
+                let reuse = may_reuse() && request.permits_reuse(version);
+                return Some(Wire::Completion(pool::completion::reply(owner, version, is_head, reuse,
+                    matches!(next, Next::Close))));
+            }
             match result {
                 None => protocol::response(Some(version)),
-                Some(Ok(DispatchOutcome::Completion(owner))) => {
-                    // Only the actual fixed, non-reading route can return an
-                    // issued owner. No preliminary response or second matcher.
-                    if completion.is_none() || !body.has_ended() || request.upgrade {
-                        return None;
-                    }
-                    let is_head = request.method() == b"HEAD";
-                    let reuse = may_reuse() && request.permits_reuse(version);
-                    return Some(Wire::Completion(Box::new(pool::completion::Reply {
-                        owner, version, is_head, reuse, may_close: matches!(next, Next::Close),
-                    })));
-                }
-                Some(Ok(DispatchOutcome::Response(outcome))) => {
+                Some(Ok(outcome)) => {
                     let (mut response, normal) = match outcome {
                         Outcome::Normal(r) => (r, true), Outcome::Terminal(r) => (r, false),
                     };

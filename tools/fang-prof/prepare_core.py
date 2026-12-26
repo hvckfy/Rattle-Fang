@@ -259,7 +259,7 @@ DEFERRED_COMPLETION_RELEASE = (
 )
 DISPATCH_MODE = (
     "pub(super) fn dispatch_mode(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize,\n"
-    "        admission: Option<&CompletionAdmission<'_>>) -> Result<DispatchOutcome, ApplicationError> {"
+    "        mut admission: Option<&mut CompletionAdmission<'_>>) -> Result<Outcome, ApplicationError> {"
 )
 
 def dispatch_anchor(text, original):
@@ -269,7 +269,7 @@ def dispatch_anchor(text, original):
     if old != 1 or new > 1:
         raise ValueError("ambiguous dispatch source layout")
     if new == 1:
-        adapter = "match self.dispatch_mode(request, body, response_limit, None)? {"
+        adapter = "        self.dispatch_mode(request, body, response_limit, None)\n"
         if text.count(adapter) != 1:
             raise ValueError("incomplete completion dispatch adapter")
         return DISPATCH_MODE

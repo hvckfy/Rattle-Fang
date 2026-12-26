@@ -110,6 +110,11 @@ pub(crate) struct Reply {
     pub(crate) may_close: bool,
 }
 
+#[inline(never)]
+pub(crate) fn reply(owner: Box<Admitted>, version: Version, is_head: bool, reuse: bool, may_close: bool) -> Box<Reply> {
+    Box::new(Reply { owner: *owner, version, is_head, reuse, may_close })
+}
+
 pub(super) enum Receive {
     /// Short state transaction in progress; the actual one-shot eventfd
     /// stays undrained. The slot owner may rearm that same source/token.

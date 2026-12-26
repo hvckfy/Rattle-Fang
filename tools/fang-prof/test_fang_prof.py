@@ -622,7 +622,7 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_core.deferred_layout(bad)
         anchor, = [anchor for anchor, stage, _ in prepare_core.INJECTIONS["src/routing.rt"] if stage == "DISPATCH"]
-        adapter = "match self.dispatch_mode(request, body, response_limit, None)? {"
+        adapter = "        self.dispatch_mode(request, body, response_limit, None)\n"
         current = anchor + "\n" + adapter + "\n" + prepare_core.DISPATCH_MODE
         self.assertEqual(prepare_core.dispatch_anchor(anchor, anchor), anchor)
         self.assertEqual(prepare_core.dispatch_anchor(current, anchor), prepare_core.DISPATCH_MODE)
