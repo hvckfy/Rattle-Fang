@@ -103,6 +103,50 @@ fn no_cleartext_tls_downgrade() {
     assert!(matches!(Client::connect(remote, &options), Err(Error::UnsupportedEndpoint)));
 }
 
+// A rejected INFO or a malformed direct variant must close the socket
+// before even a prefix of CONNECT is visible to the peer.
+fn silent_rejection(info: &'static [u8], credentials: Credentials, reason: Error) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.write_all(info).unwrap();
+        let mut byte = [0];
+        assert_eq!(socket.read(&mut byte).unwrap(), 0);
+    });
+    let options = Options::new(Duration::from_secs(3)).unwrap().with_credentials(credentials);
+    assert!(matches!(Client::connect(address, &options), Err(e) if e == reason));
+    worker.join().unwrap();
+}
+
+fn metadata_handshake() {
+    let info = b"INFO {\"max_payload\":4096,\"auth_required\":true}\r\n";
+    silent_rejection(info, Credentials::Token(b"a\r\nPING".to_vec()), Error::InvalidInput);
+    silent_rejection(info, Credentials::UserPassword(b"u".to_vec(), b"p\n".to_vec()), Error::InvalidInput);
+    silent_rejection(b"INFO {\"max_payload\":4096,\"tls_required\":false,\"tls\\u005frequired\":true}\r\n",
+        Credentials::token(b"fixture").unwrap(), Error::Protocol);
+    silent_rejection(b"INFO {\"max_payload\":4096,\"ignored\":\"\\uD800\"}\r\n",
+        Credentials::token(b"fixture").unwrap(), Error::Protocol);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        socket.write_all(b"INFO {\"x\":[{\"tls_required\":true,\"max_payload\":1}],\"max_payload\":4096}\r\n").unwrap();
+        assert_eq!(read_line(&mut socket).as_slice(),
+            b"CONNECT {\"verbose\":false,\"pedantic\":true,\"lang\":\"rattle\",\"version\":\"0.1.0\",\"protocol\":1,\"tls_required\":false,\"user\":\"a\\\"b\",\"pass\":\"p\\\\q\"}\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(b"PONG\r\n").unwrap();
+    });
+    let options = Options::new(Duration::from_secs(3)).unwrap()
+        .with_credentials(Credentials::UserPassword(b"a\"b".to_vec(), b"p\\q".to_vec()));
+    let client = Client::connect(address, &options).unwrap();
+    assert_eq!(client.max_payload().unwrap(), 4096);
+    worker.join().unwrap();
+}
+
 fn aggregate_bound() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -140,6 +184,7 @@ fn main() {
     fault(b"", Error::Disconnected);
     slow_reply_exhausts_deadline();
     no_cleartext_tls_downgrade();
+    metadata_handshake();
     aggregate_bound();
     println!("NATS fault integration passed");
 }

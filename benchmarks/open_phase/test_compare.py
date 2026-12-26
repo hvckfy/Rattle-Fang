@@ -275,6 +275,18 @@ class TestHarness(unittest.TestCase):
 
 
 class TestControls(unittest.TestCase):
+    def test_only_the_designed_placements(self):
+        offered = dict(single=1, shared=2, split=3)
+        with patch.object(compare.run, "placements", return_value=offered) as ask:
+            self.assertEqual(compare.placements([0, 1, 2, 3]), dict(shared=2, split=3))
+        ask.assert_called_once_with([0, 1, 2, 3])
+        self.assertEqual(sum(2 for _ in compare.schedule(dict(shared={}, split={}))), 336)
+
+    def test_the_long_run_is_opt_in(self):
+        text = (Path(__file__).resolve().parents[2] / ".github/workflows/json-open-phase.yml").read_text()
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'benchmark-json-phase')", text)
+        self.assertNotIn("paths:", text)
+
     def test_schedule(self):
         visits = defaultdict(list)
         for rep, options, order in compare.schedule(dict(shared={}, split={})):

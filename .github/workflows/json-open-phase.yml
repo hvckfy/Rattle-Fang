@@ -2,20 +2,23 @@ name: Fang JSON connection phase diagnostic
 
 on:
   pull_request:
-    paths:
-      - '.github/workflows/json-open-phase.yml'
-      - 'benchmarks/open_phase/**'
+    types: [opened, reopened, synchronize, labeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   open-phase:
+    # The label is an explicit request for this long run, and another label does not start it. The concurrency
+    # group belongs to the job, so that a run that skips it leaves a running diagnostic alone.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'benchmark-json-phase') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'benchmark-json-phase'))
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:

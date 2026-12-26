@@ -27,6 +27,13 @@ IMAGES = {
 # Thus each setting precedes every other three times, under both arm orders.
 PASSES = ((0, False), (1, True), (0, True), (2, False), (1, False), (2, True))
 REPETITIONS = len(PASSES)
+# run.placements may offer more. Another placement would change the number of processes and the time between pairs.
+PLACEMENTS = ("shared", "split")
+
+
+def placements(cpus):
+    offered = run.placements(cpus)
+    return {name: offered[name] for name in PLACEMENTS}
 
 
 def schedule(places):
@@ -173,7 +180,7 @@ def main():
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus) != 4:
         raise ValueError("expected four logical CPUs")
-    places = run.placements(cpus)
+    places = placements(cpus)
     binaries = {arm: args.bin_dir / name for arm, name in REVISIONS.items()}
     binaries.update(control=binaries["base"], client=args.bin_dir / "client",
                     phase_client=args.bin_dir / "phase_client")

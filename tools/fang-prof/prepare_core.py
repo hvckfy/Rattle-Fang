@@ -9,13 +9,30 @@ from pathlib import Path
 import subprocess
 import tarfile
 
+# The loop of `read_head` over one filled buffer: a run of line bytes through the checked scanner, then the byte
+# that ends a line or decides the head. HEAD_BUFFER spans the whole loop from outside, so it times runs and
+# delimiters together, and no clock runs inside the scanner.
+HEAD_LOOP = (
+    "        while input.next < input.end {\n"
+    "            input.next += head.run(&input.bytes[input.next..input.end]);\n"
+    "            if input.next == input.end { break; }\n"
+    "            let byte = input.bytes[input.next];\n"
+    "            input.next += 1;\n"
+    "            match head.push(byte) {"
+)
+
+# Both decoder layouts meet at this production caller. The error mapping is
+# deliberately outside the measured HPACK invocation.
+HPACK_PUSH_ERROR = (".map_err(|error| Fatal(if matches!(error, hpack::Error::Limit) "
+                    "{ ENHANCE } else { COMPRESSION }))?;")
+HPACK_PUSH_CALL = "        let result = self.hpack.push(fragment, end)" + HPACK_PUSH_ERROR
+
 # These spans intentionally overlap; each measures elapsed, not exclusive CPU.
 INJECTIONS = {
     "src/lib.rt": [
         ("fn fill<T: BufferedHttpTransport>(&mut self, stream: &mut T, timeout: Duration) -> Option<()> {",
          "SOCKET_FILL", "0"),
-        ("        while input.next < input.end {\n            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {",
-         "HEAD_BUFFER", "0"),
+        (HEAD_LOOP, "HEAD_BUFFER", "0"),
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
         ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
@@ -81,7 +98,8 @@ INJECTIONS = {
         ("pub(super) fn update_send_credit(&mut self, id: u32, increment: u32) -> Result<(), Error> {", "H2_WINDOW_UPDATE", "increment as usize"),
     ],
     "src/hpack.rt": [
-        ("pub(crate) fn push(&mut self, fragment: &[u8], end_headers: bool) -> Result<Option<Vec<Header>>, Error> {", "H2_HPACK_PUSH", "fragment.len()"),
+        # Register at the original position; inject only in H2_SESSION.
+        (HPACK_PUSH_CALL, "H2_HPACK_PUSH", "fragment.len()"),
         ("pub(crate) fn encode(fields: &[Header]) -> Result<Vec<u8>, Error> {", "H2_HPACK_ENCODE", "0"),
     ],
     "src/suspend.rt": [],
@@ -140,8 +158,8 @@ SPECIAL = {
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::RESUME, 0);"
     ),
     "HEAD_BUFFER": (
-        "        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n        while input.next < input.end {\n"
-        "            let byte = input.bytes[input.next];\n            input.next += 1;\n            match head.push(byte) {"
+        "        let _profile = crate::profile_meter::span(&crate::profile_meter::HEAD_BUFFER, input.end - input.next);\n"
+        + HEAD_LOOP
     ),
     "SOCKET_BODY_READ": (
         "        let count = {\n"
@@ -187,8 +205,8 @@ TAIL_HANDOFFS = {
 DEFERRED_LIFECYCLE = {
     "struct Suspended {\n    active: crate::suspend::Active,":
         "struct Suspended {\n    profile_wait: Option<crate::profile_meter::Scope>,\n    active: crate::suspend::Active,",
-    "Suspended { active, buffered, registered: false }":
-        "Suspended { active, buffered, registered: false, profile_wait: None }",
+    "Suspended { active, buffered, registered: false, permit }":
+        "Suspended { active, buffered, registered: false, permit, profile_wait: None }",
     "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
     "            slot.parked = Some(lease.connection);":
         "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
@@ -199,14 +217,12 @@ DEFERRED_LIFECYCLE = {
         "            }\n"
         "            slot.parked = Some(lease.connection);\n"
         "            crate::profile_meter::note_deferred_publication();",
-    "        let Some(pending) = lease.connection.deferred.take() else { return self.release(lease); };":
-        "        let Some(mut pending) = lease.connection.deferred.take() else { return self.release(lease); };\n"
+    "        if !refunded { drop(pending); return self.release(lease); }":
+        "        if !refunded { drop(pending); return self.release(lease); }\n"
         "        if let Some(mut wait) = pending.profile_wait.take() {\n"
         "            wait.set_completion(crate::profile_meter::Completion::Resumed);\n"
         "            drop(wait);\n"
         "        }",
-    "        let Lease { index, turn, connection } = lease;\n        let upgraded = connection.session.is_some();":
-        "        let Lease { index, turn, mut connection } = lease;\n        let upgraded = connection.session.is_some();",
     "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }":
         "        if let Some(pending) = &mut connection.deferred { drop(pending.profile_wait.take()); }\n"
         "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }",
@@ -231,10 +247,10 @@ WS_POOL = {
         "        let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
         "        let lifetime = crate::profile_meter::span(&crate::profile_meter::WS_SESSION, 0);\n"
         "        let buffered = input.bytes[input.next..input.end].to_vec();\n        input.next = 0;",
-    "        lease.connection.session = Some(Box::new(Session::new(handler, buffered, start)));":
+    "        lease.connection.session = Some(Box::new(UpgradedSession { session: Session::new(handler, buffered, start), permit }));":
         "        let mut session = Session::new(handler, buffered, start);\n"
         "        session.profile_lifetime = Some(lifetime);\n"
-        "        lease.connection.session = Some(Box::new(session));",
+        "        lease.connection.session = Some(Box::new(UpgradedSession { session, permit }));",
     "        if write_response(&mut lease.connection.stream, &head, true,\n"
     "            || remaining(start, self.config.write_timeout, self.config.write_timeout)) != Some(true) {":
         "        let written = {\n"
@@ -249,16 +265,16 @@ WS_POOL = {
     "        let upgraded = connection.session.is_some();":
         "        let upgraded = connection.session.is_some();\n"
         "        let _ws_context = if upgraded { Some(crate::profile_meter::enter_ws(index, connection.profile_generation)) } else { None };\n"
-        "        if let Some(session) = &mut connection.session { drop(session.profile_lifetime.take()); }\n"
+        "        if let Some(session) = &mut connection.session { drop(session.session.profile_lifetime.take()); }\n"
         "        let _ws_release = if upgraded { Some(crate::profile_meter::span(&crate::profile_meter::WS_RELEASE, 0)) } else { None };",
     "        if let Some(session) = &mut lease.connection.session {\n            if !self.may_continue()":
         "        if let Some(session) = &mut lease.connection.session {\n"
         "            let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
         "            if !self.may_continue()",
-    "            if let Some(session) = &mut connection.session {\n                session.abort":
+    "            if let Some(session) = &mut connection.session {\n                session.session.abort":
         "            if let Some(session) = &mut connection.session {\n"
         "                let _ws_context = crate::profile_meter::enter_ws(index, connection.profile_generation);\n"
-        "                session.abort",
+        "                session.session.abort",
 }
 
 WS_SESSION = {
@@ -365,6 +381,11 @@ H2_SERVER = {
 }
 
 H2_SESSION = {
+    HPACK_PUSH_CALL:
+        "        let result = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::H2_HPACK_PUSH, fragment.len());\n"
+        "            self.hpack.push(fragment, end)\n"
+        "        }" + HPACK_PUSH_ERROR,
     "pub(super) struct Work<'a> {\n    pub(super) identity: Identity,":
         "pub(super) struct Work<'a> {\n"
         "    pub(super) profile_generation: Option<u64>,\n"
@@ -989,6 +1010,12 @@ LOGICAL_COUNTERS = {
 }
 
 
+def add_meter_proof_import(text):
+    anchor = "from Rattle.core.specs.Lemmas.Auto use auto\n"
+    return replace_once(text, anchor,
+                        anchor + "pub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n")
+
+
 def transform(root, sample_rate=16, capacity=16384):
     trace_config(sample_rate, capacity)
     stages = []
@@ -996,6 +1023,12 @@ def transform(root, sample_rate=16, capacity=16384):
         source = root / path
         text = source.read_text()
         for anchor, stage, size in injections:
+            if stage == "H2_HPACK_PUSH":
+                # The single Rust-dialect caller has already been instrumented
+                # by H2_SESSION. Preserve the historical numeric stage order
+                # without inserting any effects into the checked decoder.
+                stages.append(stage)
+                continue
             if stage == "READINESS":
                 anchor = readiness_anchor(text, anchor)
             if stage in SPECIAL:
@@ -1087,7 +1120,14 @@ def transform(root, sample_rate=16, capacity=16384):
                                   '    name = "fang",\n    const_eval = True,\n'))
 
     # Reuse the canonical meter implementation in the isolated Fang module.
-    meter_source = (root / "tools/fang-prof/src/lib.rt").read_text()
+    native = root / "tools/fang-prof"
+    meter_source = (native / "src/lib.rt").read_text()
+    steps = root / "src/profile_meter/accumulator.rt"
+    steps.parent.mkdir()
+    steps.write_bytes((native / "src/accumulator.rt").read_bytes())
+    proofs = root / "proofs/Lib.antt"
+    # AnTT imports must precede declarations, including proof definitions.
+    proofs.write_text(add_meter_proof_import(proofs.read_text()))
     meter_source = replace_once(meter_source, "#![dialect(Rust)]\n\n", "")
     meter_source += "\n" + "\n".join(f"pub(super) static {name}: Meter = Meter::new();" for name in stages)
     meter_source += "\n" + "\n".join(f"pub(super) const ID_{name}: usize = {index};" for index, name in enumerate(stages))
@@ -1131,7 +1171,7 @@ pub fn profile_grpc_span(phase: GrpcPhase, bytes: usize) -> GrpcScope {
     meter_source += """
 pub(super) struct Scope {
     meter: &'static Meter,
-    sample: Option<Sample>,
+    sample: Option<Sample<'static>>,
     bytes: usize,
     stage: usize,
     trace: Option<TraceStart>,
