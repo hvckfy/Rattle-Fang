@@ -92,6 +92,27 @@ pub struct Request {
 fn unreadable() -> InputError { InputError::new(InputErrorKind::Document, Vec::new()) }
 
 impl Request {
+    /// One policy scan for a completed response that may be reused.
+    /// The second flag is explicit close, not simply the absence of reuse.
+    pub(super) fn connection_policy(&self, version: Version) -> (bool, bool) {
+        let mut allowed = !self.upgrade;
+        let mut reuse = matches!(version, Version::V11);
+        for (name, value) in &self.headers {
+            if !name.eq_ignore_ascii_case(b"Connection") { continue; }
+            for option in value.split(|b| *b == b',') {
+                let option = trim_ows(option);
+                if option.is_empty() { continue; }
+                if option.eq_ignore_ascii_case(b"close") { return (false, true); }
+                // A malformed option forbids reuse. Still look for a later explicit close.
+                if !allowed { continue; }
+                if !method_token(option) { allowed = false; }
+                else if option.eq_ignore_ascii_case(b"keep-alive") { reuse = true; }
+            }
+        }
+        (allowed && reuse, false)
+    }
+
+    #[cfg(test)]
     pub(super) fn permits_reuse(&self, version: Version) -> bool {
         if self.upgrade { return false; }
         let mut reuse = matches!(version, Version::V11);
@@ -2267,11 +2288,58 @@ fn connection_options_follow_version_and_all_field_lines() {
         (b"GET / HTTP/1.0\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n", false, true),
         (b"GET / HTTP/1.1\r\nHost: x\r\nConnection: foo, Keep-Alive, CLOSE\r\n\r\n", false, true),
         (b"GET / HTTP/1.1\r\nHost: x\r\nConnection: not a token\r\n\r\n", false, false),
+        (b"GET / HTTP/1.1\r\nHost: x\r\nConnection: bad/option, keep-alive\r\ncOnNeCtIoN: \tClOsE\r\n\r\n", false, true),
+        (b"GET / HTTP/1.0\r\nConnection: close, not a token\r\n\r\n", false, true),
+        (b"GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, bad/option\r\n\r\n", false, false),
+        (b"GET / HTTP/1.1\r\nHost: x\r\nProxy-Connection: close\r\n\r\n", true, false),
     ];
     for &(wire, reuse, last) in cases {
         let Progress::Complete(version, request) = parse(wire) else { panic!("invalid fixture") };
         assert_eq!(request.permits_reuse(version), reuse);
         assert_eq!(request.is_last(), last);
+        assert_eq!(request.connection_policy(version), (reuse, last));
+    }
+}
+
+#[test]
+fn single_connection_policy_matches_both_original_predicates() {
+    let names: &[&[u8]] = &[b"Connection", b"cOnNeCtIoN", b"Proxy-Connection", b"X-Field"];
+    let options: &[&[u8]] = &[b"", b" ", b",", b", \t,",
+        b"keep-alive", b" \tKeEp-AlIvE\t ", b"close", b" \tClOsE\t ", b"upgrade",
+        b"xkeep-alive", b"closeX", b"not a token", b"bad/option", b"\"close\"",
+        b"keep-alive, bad/option", b"bad/option, close", b"close, bad/option",
+        b"foo, , KEEP-ALIVE, \tclose"];
+    for version in [Version::V10, Version::V11] {
+        for upgrade in [false, true] {
+            for &left_name in names {
+                for &right_name in names {
+                    for &left in options {
+                        for &right in options {
+                            let mut request = Request::from_line(b"GET", b"/");
+                            request.upgrade = upgrade;
+                            request.headers.push((left_name.to_vec(), left.to_vec()));
+                            request.headers.push((b"Host".to_vec(), b"x".to_vec()));
+                            request.headers.push((right_name.to_vec(), right.to_vec()));
+                            assert_eq!(request.connection_policy(version),
+                                (request.permits_reuse(version), request.is_last()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A close option in the last of the 32 accepted fields still dominates.
+    for version in [Version::V10, Version::V11] {
+        for upgrade in [false, true] {
+            let mut request = Request::from_line(b"GET", b"/");
+            request.upgrade = upgrade;
+            request.headers.push((b"Connection".to_vec(), b"not a token".to_vec()));
+            for _ in 0..30 { request.headers.push((b"X-Field".to_vec(), b"value".to_vec())); }
+            request.headers.push((b"cOnNeCtIoN".to_vec(), b"keep-alive, close".to_vec()));
+            assert_eq!(request.connection_policy(version), (false, true));
+            assert_eq!(request.connection_policy(version),
+                (request.permits_reuse(version), request.is_last()));
+        }
     }
 }
 

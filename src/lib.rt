@@ -361,6 +361,12 @@ enum Wire {
     Deferred(Box<suspend::Reply>),
 }
 
+// Non-reusable responses still distinguish a client's explicit close from a
+// policy, terminal outcome or HTTP-version refusal to reuse.
+fn requested_close(request: &Request, body: &BodyReader) -> Next {
+    if request.is_last() && body.has_ended() { Next::Close } else { Next::StagedClose }
+}
+
 fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
     body: &mut BodyReader, may_reuse: F) -> Option<Wire> {
     use crate::routing::Outcome;
@@ -382,9 +388,11 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
                 }?;
                 return Some(Wire::Buffered(wire, next));
             }
-            if request.is_last() && body.has_ended() { next = Next::Close; }
             match result {
-                None => protocol::response(Some(version)),
+                None => {
+                    next = requested_close(&request, body);
+                    protocol::response(Some(version))
+                }
                 Some(Ok(outcome)) => {
                     let (mut response, normal) = match outcome {
                         Outcome::Normal(r) => (r, true), Outcome::Terminal(r) => (r, false),
@@ -421,26 +429,37 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
                             return Some(Wire::Buffered(protocol::application_error(version,
                                 ApplicationError::Internal, is_head)?, Next::StagedClose));
                         }
-                        let reuse = may_reuse() && request.permits_reuse(version);
-                        let may_close = matches!(next, Next::Close);
+                        let (permits_reuse, may_close) = request.connection_policy(version);
+                        let reuse = may_reuse() && permits_reuse;
                         return Some(Wire::Deferred(Box::new(suspend::Reply {
                             version, is_head, response, plan, reuse, may_close,
                         })));
                     } else if let Some(producer) = response.producer.take() {
                         let is_head = request.method() == b"HEAD";
                         if !is_head && matches!(version, protocol::Version::V10) {
+                            next = requested_close(&request, body);
                             protocol::application_error(version, ApplicationError::Internal, false)
                         } else {
                             let head = protocol::stream_head(version, &response, is_head);
                             return Some(Wire::Stream(head, is_head, producer));
                         }
                     } else {
-                        let reuse = normal && body.has_ended() && may_reuse() && request.permits_reuse(version);
+                        let reuse = if normal && body.has_ended() {
+                            let (permits_reuse, last) = request.connection_policy(version);
+                            if last { next = Next::Close; }
+                            may_reuse() && permits_reuse
+                        } else {
+                            next = requested_close(&request, body);
+                            false
+                        };
                         if reuse { next = Next::Request; }
                         protocol::handler_response(version, &response, request.method(), reuse)
                     }
                 }
-                Some(Err(error)) => protocol::application_error(version, error, request.method() == b"HEAD"),
+                Some(Err(error)) => {
+                    next = requested_close(&request, body);
+                    protocol::application_error(version, error, request.method() == b"HEAD")
+                }
             }
         },
         Progress::Reject(is_head) => protocol::bad_request(is_head),
@@ -575,6 +594,9 @@ fn only_a_silent_client_that_announced_its_last_request_is_closed_at_once() {
         (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", true, false),
         (b"GET / HTTP/1.0\r\n\r\n", false, false),
         (b"GET /%0 HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", false, false),
+        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: not a token\r\n\r\n", false, false),
+        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: not a token\r\nCoNnEcTiOn: close\r\n\r\n", false, true),
+        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: not a token, close\r\n\r\nGET ", false, false),
     ];
     for &(request, has_late_bytes, expected) in cases {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -590,6 +612,146 @@ fn only_a_silent_client_that_announced_its_last_request_is_closed_at_once() {
         assert_eq!(matches!(next, Next::Close), expected);
         assert_eq!(matches!(next, Next::StagedClose), !expected);
     }
+}
+
+#[cfg(test)]
+fn response_policy_request(bytes: &[u8]) -> Progress {
+    let mut head = Head::new(true);
+    head.enable_upgrade();
+    for &byte in bytes {
+        match head.push(byte) {
+            Progress::More => (),
+            decision => return decision,
+        }
+    }
+    panic!("incomplete response policy fixture")
+}
+
+#[test]
+fn buffered_connection_policy_preserves_stop_gate_and_wire() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut app = App::new();
+    app.get(b"/", |_, _| Ok(Response::new(Status::Ok, b"abc".to_vec()).unwrap())).unwrap();
+    app.head(b"/", |_, _| Ok(Response::new(Status::Ok, b"abc".to_vec()).unwrap())).unwrap();
+    app.get(b"/terminal", |_, _| Err(ApplicationError::BadRequest)).unwrap();
+    let router = app.into_router().unwrap();
+    // Request, body-ended, admits-followup, expected reuse, explicit close,
+    // actual number of admission calls, exact response bytes.
+    let cases: &[(&[u8], bool, bool, bool, bool, usize, &[u8])] = &[
+        (b"GET / HTTP/1.1\r\nHost:x\r\n\r\n", true, true, true, false, 1,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"),
+        (b"GET / HTTP/1.1\r\nHost:x\r\n\r\n", true, false, false, false, 1,
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"),
+        (b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", true, true, true, false, 1,
+            b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabc"),
+        (b"GET / HTTP/1.0\r\n\r\n", true, true, false, false, 1,
+            b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"),
+        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: bad/option\r\n\r\n", true, true, false, false, 1,
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"),
+        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: not a token\r\nConnection: close\r\n\r\n", true, true, false, true, 1,
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"),
+        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", true, false, false, true, 1,
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"),
+        (b"GET / HTTP/1.1\r\nHost:x\r\nProxy-Connection: close\r\n\r\n", true, true, true, false, 1,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc"),
+        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", false, true, false, false, 0,
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"),
+        (b"HEAD / HTTP/1.1\r\nHost:x\r\nConnection: keep-alive\r\n\r\n", true, true, true, false, 1,
+            b"HTTP/1.1 200 OK\r\n\r\n"),
+        (b"GET /terminal HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", true, true, false, true, 0,
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n"),
+        (b"GET /terminal HTTP/1.1\r\nHost:x\r\n\r\n", true, true, false, false, 0,
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\n\r\nBad Request\n"),
+    ];
+    for &(bytes, ended, permits, reuse, close, checks, expected) in cases {
+        let calls = AtomicUsize::new(0);
+        let mut body = BodyReader::memory(if ended { b"".as_slice() } else { b"x".as_slice() });
+        let result = response_wire(response_policy_request(bytes), &Service::Compiled(&router),
+            BODY_LIMIT, &mut body, || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                permits
+            }).unwrap();
+        let Wire::Buffered(wire, next) = result else { panic!("wrong buffered response kind") };
+        assert_eq!(wire.as_slice(), expected);
+        assert_eq!(matches!(&next, Next::Request), reuse);
+        assert_eq!(matches!(&next, Next::Close), close);
+        assert_eq!(matches!(&next, Next::StagedClose), !reuse && !close);
+        assert_eq!(calls.load(Ordering::Relaxed), checks);
+    }
+    // A fixed response did not consult admission even with a complete head.
+    let mut body = BodyReader::memory(&[]);
+    let result = response_wire(response_policy_request(b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n"),
+        &Service::Fixed, BODY_LIMIT, &mut body, || panic!("fixed reply consulted admission")).unwrap();
+    let Wire::Buffered(wire, Next::Close) = result else { panic!("wrong fixed close") };
+    assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nOK\n");
+}
+
+#[test]
+fn deferred_stream_and_upgrade_keep_original_admission_scope() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut app = App::new();
+    app.get(b"/defer", |_, _| Response::defer_after(Duration::from_millis(1),
+        || Ok(b"later".to_vec()))).unwrap();
+    app.get(b"/stream", |_, _| Ok(Response::stream(
+        |_| panic!("stream producer called while assembling response")))).unwrap();
+    app.head(b"/stream", |_, _| Ok(Response::stream(
+        |_| panic!("HEAD stream producer called while assembling response")))).unwrap();
+    app.websocket(b"/ws", |_, _| Response::websocket(None,
+        |_, _| panic!("websocket handler called while assembling response"))).unwrap();
+    let router = app.into_router().unwrap();
+    let mut body = BodyReader::memory(&[]);
+    let deferred_cases: &[(&[u8], bool, bool, bool)] = &[
+        (b"GET /defer HTTP/1.1\r\nHost:x\r\n\r\n", true, true, false),
+        (b"GET /defer HTTP/1.1\r\nHost:x\r\n\r\n", false, false, false),
+        (b"GET /defer HTTP/1.1\r\nHost:x\r\nConnection: bad/option, close\r\n\r\n", true, false, true),
+        (b"GET /defer HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", true, true, false),
+    ];
+    for &(bytes, permits, reuse, close) in deferred_cases {
+        let calls = AtomicUsize::new(0);
+        let result = response_wire(response_policy_request(bytes), &Service::Compiled(&router),
+            BODY_LIMIT, &mut body, || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                permits
+            }).unwrap();
+        let Wire::Deferred(reply) = result else { panic!("wrong deferred response kind") };
+        assert_eq!(reply.reuse, reuse);
+        assert_eq!(reply.may_close, close);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+    let mut unfinished = BodyReader::memory(b"x");
+    let result = response_wire(response_policy_request(
+        b"GET /defer HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n"),
+        &Service::Compiled(&router), BODY_LIMIT, &mut unfinished,
+        || panic!("unfinished deferred reply consulted admission")).unwrap();
+    let Wire::Buffered(wire, Next::StagedClose) = result else { panic!("wrong unfinished deferred response kind") };
+    assert_eq!(wire.as_slice(), b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n");
+
+    let result = response_wire(response_policy_request(
+        b"GET /stream HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n"),
+        &Service::Compiled(&router), BODY_LIMIT, &mut body,
+        || panic!("stream reply consulted admission")).unwrap();
+    let Wire::Stream(head, false, _) = result else { panic!("wrong stream response kind") };
+    assert_eq!(head.as_slice(), b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n");
+
+    let result = response_wire(response_policy_request(
+        b"GET /stream HTTP/1.0\r\nConnection: close\r\n\r\n"),
+        &Service::Compiled(&router), BODY_LIMIT, &mut body,
+        || panic!("HTTP/1.0 stream error consulted admission")).unwrap();
+    let Wire::Buffered(wire, Next::Close) = result else { panic!("wrong HTTP/1.0 stream error close") };
+    assert_eq!(wire.as_slice(), b"HTTP/1.0 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 22\r\n\r\nInternal Server Error\n");
+
+    let result = response_wire(response_policy_request(b"HEAD /stream HTTP/1.0\r\n\r\n"),
+        &Service::Compiled(&router), BODY_LIMIT, &mut body,
+        || panic!("HEAD stream consulted admission")).unwrap();
+    let Wire::Stream(head, true, _) = result else { panic!("wrong HEAD stream response kind") };
+    assert_eq!(head.as_slice(), b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n");
+
+    let result = response_wire(response_policy_request(
+        b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"),
+        &Service::Compiled(&router), BODY_LIMIT, &mut body,
+        || panic!("upgrade consulted admission")).unwrap();
+    let Wire::Upgrade(head, _) = result else { panic!("wrong websocket response kind") };
+    assert_eq!(head.as_slice(), b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
 }
 
 /// Handle one message under a budget that a second connection may already use.
