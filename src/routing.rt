@@ -1399,7 +1399,7 @@ fn radix_pending_bound_falls_back_to_complete_scan() {
 fn radix_preflight_keeps_path_any_and_observer_route() {
     let mut builder = radix_test_table(50);
     builder.add_pattern(b"GET", b"/preflight/:id", radix_test_param, &[]).unwrap();
-    builder.enable_cors(Cors::new().allow_any_origin().unwrap().allow_method(b"GET").unwrap());
+    builder.enable_cors(Cors::new().allow_any_origin().unwrap());
     builder.set_request_log_sink(|_| {});
     let router = builder.build().unwrap();
     let (_, patterns) = router.request_log.as_ref().unwrap();
