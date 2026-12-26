@@ -375,6 +375,33 @@ enum Wire {
     Completion(Box<pool::completion::Reply>),
 }
 
+// Not inlined, so that the handshake stays off the path of an ordinary response.
+#[inline(never)]
+fn upgrade_wire(version: protocol::Version, request: &protocol::Request, response: &protocol::Response,
+    upgrade: websocket::UpgradeDraft, normal: bool) -> Option<Wire> {
+    if !request.upgrade || !normal {
+        return Some(Wire::Buffered(protocol::application_error(version,
+            ApplicationError::BadRequest, request.method() == b"HEAD")?, Next::StagedClose));
+    }
+    let accept = websocket::handshake(request.method(), matches!(version, protocol::Version::V11),
+        request.body().is_empty(), &request.header_values(b"Connection"), &request.header_values(b"Upgrade"),
+        &request.header_values(b"Sec-WebSocket-Key"), &request.header_values(b"Sec-WebSocket-Version"),
+        &request.header_values(b"Origin"), upgrade.origin.as_ref().map(|origin| origin.as_slice()));
+    let head = match accept {
+        Ok(key) => protocol::websocket_head(response, &key),
+        Err(websocket::HandshakeError::Version) => return Some(Wire::Buffered(
+            protocol::websocket_wrong_version(), Next::StagedClose)),
+        Err(error) => {
+            let error = if matches!(error, websocket::HandshakeError::Origin) {
+                ApplicationError::Forbidden
+            } else { ApplicationError::BadRequest };
+            return Some(Wire::Buffered(protocol::application_error(version, error, false)?,
+                Next::StagedClose));
+        }
+    };
+    Some(Wire::Upgrade(head, upgrade.handler))
+}
+
 fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
     body: &mut BodyReader, may_reuse: F) -> Option<Wire> {
     response_wire_mode(decision, service, response_body_limit, body, may_reuse, None)
@@ -426,27 +453,7 @@ fn response_wire_mode<F: Fn() -> bool>(decision: Progress, service: &Service, re
                             ApplicationError::Internal, request.method() == b"HEAD")?, Next::StagedClose));
                     }
                     if let Some(upgrade) = response.upgrade.take() {
-                        if !request.upgrade || !normal {
-                            return Some(Wire::Buffered(protocol::application_error(version,
-                                ApplicationError::BadRequest, request.method() == b"HEAD")?, Next::StagedClose));
-                        }
-                        let accept = websocket::handshake(request.method(), matches!(version, protocol::Version::V11),
-                            request.body().is_empty(), &request.header_values(b"Connection"), &request.header_values(b"Upgrade"),
-                            &request.header_values(b"Sec-WebSocket-Key"), &request.header_values(b"Sec-WebSocket-Version"),
-                            &request.header_values(b"Origin"), upgrade.origin.as_ref().map(|origin| origin.as_slice()));
-                        let head = match accept {
-                            Ok(key) => protocol::websocket_head(&response, &key),
-                            Err(websocket::HandshakeError::Version) => return Some(Wire::Buffered(
-                                protocol::websocket_wrong_version(), Next::StagedClose)),
-                            Err(error) => {
-                                let error = if matches!(error, websocket::HandshakeError::Origin) {
-                                    ApplicationError::Forbidden
-                                } else { ApplicationError::BadRequest };
-                                return Some(Wire::Buffered(protocol::application_error(version, error, false)?,
-                                    Next::StagedClose));
-                            }
-                        };
-                        return Some(Wire::Upgrade(head, upgrade.handler));
+                        return upgrade_wire(version, &request, &response, upgrade, normal);
                     } else if let Some(plan) = response.deferred.take() {
                         let is_head = request.method() == b"HEAD";
                         if !normal || !body.has_ended() {
