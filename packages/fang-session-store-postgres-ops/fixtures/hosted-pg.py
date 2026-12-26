@@ -169,9 +169,65 @@ def run(argv,data=None,timeout=30,limit=1024*1024):
     except (OSError,subprocess.TimeoutExpired):
         raise AssertionError("bounded disposable fixture command failed") from None
 
+class FixtureCommandRefusal(AssertionError):
+    """Fixed sanitized command failure; never retain raw argv or streams."""
+    def __init__(self,argv,code,out,err):
+        super().__init__("fixed disposable fixture command refused")
+        self.diagnostic=command_diagnostic(argv,code,out,err)
+
+
+def command_diagnostic(argv,code,out,err):
+    # Fixed executable/action vocabulary only; never export argv, SQL,
+    # credentials, paths, or raw diagnostic text. The command exit and
+    # finite source-grounded markers are explanatory, never acceptance.
+    role="other-fixed"
+    if argv and argv[0]=="docker":
+        if len(argv)>=3 and argv[1:3]==["image","inspect"]: role="docker-image-inspect"
+        elif len(argv)>=3 and argv[1:3]==["container","ls"]: role="docker-container-list"
+        elif len(argv)>=2 and argv[1] in ("pull","run","inspect","logs","rm"): role="docker-"+argv[1]
+        elif len(argv)>=2 and argv[1]=="exec":
+            if "psql" in argv: role="docker-local-psql"
+            elif "pg_isready" in argv: role="docker-readiness"
+            else: role="docker-exec-fixed"
+    elif argv and argv[0]=="openssl" and len(argv)>=2 and argv[1] in ("req","x509","verify"):
+        role="openssl-"+argv[1]
+    diagnostic=out.lower()+b"\n"+err.lower()
+    exact_markers={
+        "sql-syntax":(b"syntax error at or near",),
+        "sql-permission":(b"permission denied",b"insufficient privilege"),
+        "sql-owner":(b"must be owner",b"must be superuser"),
+        "sql-constraint":(b"violates check constraint",b"violates foreign key constraint",b"duplicate key value"),
+        "sql-relation":(b"relation ",b"does not exist"),
+        "sql-role":(b"role ",b"does not exist"),
+        "sql-column":(b"column ",b"does not exist"),
+        "sql-function":(b"function ",b"does not exist"),
+        "sql-already-exists":(b"already exists",),
+        "sql-transaction":(b"current transaction is aborted",b"cannot run inside a transaction block"),
+        "sql-no-grant":(b"no privileges were granted",b"no privileges could be revoked"),
+        "sql-connection":(b"connection refused",b"server closed the connection",b"connection to server"),
+        "sql-auth":(b"password authentication failed",b"pg_hba.conf rejects connection",b"no pg_hba.conf entry"),
+        "docker-registry":(b"manifest unknown",b"pull access denied",b"toomanyrequests",b"rate limit"),
+        "docker-daemon":(b"error response from daemon",b"cannot connect to the docker daemon"),
+        "docker-missing":(b"no such container",b"no such image"),
+        "docker-mount":(b"invalid mount config",b"bind source path does not exist"),
+        "docker-network":(b"port is already allocated",b"failed to bind port",b"network is unreachable"),
+        "tls-verify":(b"certificate verify failed",b"unable to get local issuer certificate",b"hostname mismatch"),
+        "tls-input":(b"could not read",b"unable to load",b"error loading file"),
+        "timeout":(b"timed out",b"deadline exceeded"),
+    }
+    categories=sorted(name for name,words in exact_markers.items() if
+        (all(word in diagnostic for word in words) if name in ("sql-relation","sql-role","sql-column","sql-function")
+         else any(word in diagnostic for word in words)))
+    return {"role":role,"exit_code":code if type(code)is int and -256<=code<=256 else "other",
+            "stdout_bytes":len(out),"stderr_bytes":len(err),
+            "stdout_sha256":sha(out),"stderr_sha256":sha(err),
+            "categories":categories or ["unclassified"]}
+
+
 def exact(argv,data=None,timeout=30,limit=1024*1024):
     code,out,err=run(argv,data,timeout,limit)
-    require(code==0,"fixed disposable fixture command refused")
+    if code!=0:
+        raise FixtureCommandRefusal(argv,code,out,err)
     return out,err
 
 def sha_file(path,maximum):
@@ -1803,15 +1859,67 @@ class Fixture:
         require(not self.root.exists() and not self.root.is_symlink(),"private synthetic fixture inputs not removed")
 
 
+def fixture_failure(error):
+    # Source labels and line numbers only from this exact fixture module.
+    # No exception strings, raw traceback, local paths or objects escape.
+    source=Path(__file__).resolve()
+    frames=[]
+    cursor=error.__traceback__
+    while cursor is not None:
+        frame=cursor.tb_frame
+        if Path(frame.f_code.co_filename).resolve()==source:
+            name=frame.f_code.co_name
+            require(re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,80}",name) is not None
+                    and 1<=cursor.tb_lineno<=10000,"invalid fixed diagnostic source frame")
+            frames.append({"function":name,"line":cursor.tb_lineno})
+        cursor=cursor.tb_next
+    require(0<len(frames)<=32,"invalid bounded fixture failure frames")
+    if isinstance(error,FixtureCommandRefusal):
+        kind="fixed-command"
+        command=error.diagnostic
+    else:
+        kind=("assertion" if isinstance(error,AssertionError) else
+              "timeout" if isinstance(error,subprocess.TimeoutExpired) else
+              "os" if isinstance(error,OSError) else
+              "encoding" if isinstance(error,UnicodeError) else
+              "shape" if isinstance(error,(ValueError,TypeError,KeyError,IndexError)) else "other")
+        command=None
+    return {"kind":kind,"frames":frames,"command":command}
+
+
+def write_fixture_failure(output,labels,mode,fixture,primary,cleanup):
+    path=output.with_name("postgres-failure.json")
+    require(path.parent.is_dir() and not path.parent.is_symlink() and
+            not path.exists() and not path.is_symlink(),"wrong fresh fixture refusal receipt path")
+    entries=[] if fixture is None else fixture.events
+    names=[x.get("case") if isinstance(x,dict) else None for x in entries[:202]]
+    prefix_valid=(len(entries)<=201 and all(isinstance(name,str) and
+        re.fullmatch(r"[a-zA-Z0-9-]{1,100}",name) for name in names)
+        and len(names)==len(set(names)))
+    # An invalid partial event sequence is NOT accepted, and must not
+    # prevent the original sanitized refusal from being retained.
+    payload={**labels,"schema":1,"provider":mode,
+             "completed_prefix_count":min(len(entries),202),"completed_prefix_shape_valid":prefix_valid,
+             "completed_prefix_case_ids":names if prefix_valid else [],
+             "primary":primary,"cleanup":cleanup}
+    raw=(json.dumps(payload,sort_keys=True,indent=2)+"\n").encode()
+    require(len(raw)<=32768,"oversized sanitized fixture refusal receipt")
+    write_private(path,raw)
+
+
 def hosted(mode,publication,output,labels):
     # Caller separately verifies actual native/conditional image
     # publication/ledger before ever selecting loopback fixture binary.
-    fixture=Fixture(mode,publication)
     require(set(labels)=={"fang_head","fang_base","github_run_id","github_run_attempt","tree"}
-            and all(re.fullmatch(r"[a-f0-9]{40}",labels[x]) for x in ("fang_head","fang_base","tree"))
-            and fixture.run==labels["github_run_id"]+":"+labels["github_run_attempt"],
+            and all(re.fullmatch(r"[a-f0-9]{40}",labels[x]) for x in ("fang_head","fang_base","tree")),
             "wrong exact A2 PG source/run association")
+    fixture=None
+    primary=None
+    cleanup=None
     try:
+        fixture=Fixture(mode,publication)
+        require(fixture.run==labels["github_run_id"]+":"+labels["github_run_attempt"],
+                "wrong exact A2 PG source/run association")
         fixture.start()
         fixture.controls()
         result={**labels,"schema":1,"provider":mode,"run":fixture.run,"image":IMAGE,
@@ -1821,8 +1929,21 @@ def hosted(mode,publication,output,labels):
                 "exact_expression_roster_sha256":fixture.expression_digest,"exact_acl_sha256":fixture.acl_digest,
                 "final_private_state_sha256":fixture.final_state,
                 "events":fixture.events}
+    except Exception as error:
+        primary=fixture_failure(error)
+        raise
     finally:
-        fixture.cleanup()
+        try:
+            if fixture is not None:
+                fixture.cleanup()
+        except Exception as error:
+            cleanup=fixture_failure(error)
+            raise
+        finally:
+            # Preserve both original and cleanup failures if the latter
+            # masks the former. Never turn either into a successful gate.
+            if primary is not None or cleanup is not None:
+                write_fixture_failure(output,labels,mode,fixture,primary,cleanup)
     result["container_removed_exactly"]=True
     groups=(*CATALOG_CASES,"extra-column","missing-column","pgXtempYoutside","pgXtoastYtempZoutside",
             "lookup-wrong-installation","lookup-wrong-generation","lookup-wrong-key-label",
