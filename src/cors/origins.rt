@@ -5,6 +5,8 @@ use super::allow_origin::select;
 use super::lists::{has, has_sole};
 use super::WILDCARD;
 
+ghost { from Rattle.fang.specs.Cors use any_oversized };
+
 pub(super) const ORIGIN_LIMIT: usize = 512;
 pub(super) const ORIGIN_COUNT_LIMIT: usize = 64;
 
@@ -15,7 +17,7 @@ pub(super) struct Origins {
     pub(super) any_origin: bool,
     pub(super) credentials: bool,
     ghost exclusive: { any_origin ≡ true → (listed ≡ []) × (credentials ≡ false) },
-    ghost bounded: { (length listed ≤ 64) × (specs.cors.any_oversized listed ≡ false) },
+    ghost bounded: { (length listed ≤ 64) × (any_oversized listed ≡ false) },
     ghost distinct: { specs.cors.distinct false listed ≡ true },
 }
 

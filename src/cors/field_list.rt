@@ -5,6 +5,8 @@ use super::lists::{has, has_name, member_length};
 use super::WILDCARD;
 use crate::protocol::trim_ows;
 
+ghost { from Rattle.fang.specs.Cors use joined, members, permits, permits_all, same_bytes, wildcard };
+
 pub(super) const LIST_LIMIT: usize = 1024;
 
 /// A configured list and its precomputed `a, b` field value.
@@ -13,10 +15,10 @@ pub(super) struct FieldList {
     pub(super) items: Vec<Vec<u8>>,
     pub(super) line: Vec<u8>,
     fold_case: bool,
-    ghost spelled: { line ≡ specs.cors.joined items },
+    ghost spelled: { line ≡ joined items },
     ghost bounded: { length line ≤ 1024 },
     ghost distinct: { specs.cors.distinct fold_case items ≡ true },
-    ghost explicit: { specs.cors.has items specs.cors.wildcard ≡ false },
+    ghost explicit: { specs.cors.has items wildcard ≡ false },
 }
 
 impl FieldList {
@@ -39,9 +41,9 @@ impl FieldList {
     #[total]
     pub(super) fn push(&mut self, item: &[u8]) -> bool
         ensures {
-            result ≡ (not (specs.cors.same_bytes item.now specs.cors.wildcard)
+            result ≡ (not (same_bytes item.now wildcard)
                 && not (specs.cors.contains self.old.fold_case self.old.items item.now)
-                && leb (length (specs.cors.joined (self.old.items ++ [ item.now ]))) 1024)
+                && leb (length (joined (self.old.items ++ [ item.now ]))) 1024)
         }
         ensures items { self.new.items ≡ cond result (self.old.items ++ [ item.now ]) self.old.items }
         ensures fold_case { self.new.fold_case ≡ self.old.fold_case }
@@ -60,7 +62,7 @@ impl FieldList {
     /// Whether every nonempty member of these comma-separated field values is in the list.
     #[total]
     pub(super) fn contains_all(&self, fields: &[&[u8]]) -> bool
-        ensures { result ≡ specs.cors.permits_all self.now.fold_case self.now.items fields.now }
+        ensures { result ≡ permits_all self.now.fold_case self.now.items fields.now }
     {
         for &field in fields {
             if !self.contains_members(field) { return false; }
@@ -70,7 +72,7 @@ impl FieldList {
 
     #[total]
     fn contains_members(&self, mut field: &[u8]) -> bool
-        ensures { result ≡ specs.cors.permits self.now.fold_case self.now.items (specs.cors.members field.now) }
+        ensures { result ≡ permits self.now.fold_case self.now.items (members field.now) }
     {
         'requested: loop {
             let (member, rest) = field.split_at(member_length(field));
