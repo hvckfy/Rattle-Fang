@@ -1,14 +1,14 @@
-# RESEARCH BRANCH ONLY: one exact owner push, shared-corpus #189 actual HTTP route scaling.
+# RESEARCH BRANCH ONLY: one exact owner push, baseline-only generator diagnostic.
 # Neither this workflow nor the research driver is a merge candidate.
-name: 'Fang #189 shared radix HTTP versus Axum (research only)'
+name: 'Fang #189 generator wake-cluster diagnostic (research only)'
 on:
   push:
     branches:
-      - bench/189-radix-shared-http-v1.3
+      - bench/189-generator-late-cluster-diagnostic-v1
 permissions:
   contents: read
 concurrency:
-  group: fang-radix-http-v1
+  group: fang-radix-generator-diagnostic-v1
   cancel-in-progress: false
 env:
   GOTOOLCHAIN: local
@@ -18,15 +18,13 @@ env:
   CGO_ENABLED: '0'
   BASE: 1d9f740dca1430ea5ce5086a0c7fe2598274ce6e
   BASE_TREE: a5d1b89ca3440a4740a3581afc2e43d5f0dfd74d
-  CANDIDATE: 974daeb1ef7d3ab68ea3c85b6af1b844d3971cbe
-  CANDIDATE_TREE: d72dd47f7e6f7bf4cd2ccfb1d63e90fc1bc79121
-  PRIOR_RESEARCH: 974daeb1ef7d3ab68ea3c85b6af1b844d3971cbe
+  PRIOR_RESEARCH: 2686f00d45d976c6af1837465bb5f6d710bf8910
 defaults:
   run:
     shell: bash
 jobs:
   sample:
-    name: Strict Fang legacy/indexed and stock Axum shared HTTP corpus
+    name: Exact original Fang image, separate U/I client diagnostic
     if: >-
       github.repository == 'hvckfy/Rattle-Fang' &&
       github.repository_id == '1503609059' &&
@@ -39,16 +37,16 @@ jobs:
       github.event.repository.owner.id == 174900658 &&
       github.event.repository.private == false &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/bench/189-radix-shared-http-v1.3' &&
+      github.ref == 'refs/heads/bench/189-generator-late-cluster-diagnostic-v1' &&
       github.event.ref == github.ref &&
-      github.event.before == '974daeb1ef7d3ab68ea3c85b6af1b844d3971cbe' &&
+      github.event.before == '2686f00d45d976c6af1837465bb5f6d710bf8910' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
       github.event.forced == false &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 60
     steps:
       - name: Require exact trusted owner event before checkout
         run: |
@@ -58,10 +56,12 @@ jobs:
           test "$GITHUB_ACTOR" = hvckfy
           test "$GITHUB_ACTOR_ID" = 174900658
           test "$GITHUB_TRIGGERING_ACTOR" = hvckfy
-          test "$GITHUB_REF" = refs/heads/bench/189-radix-shared-http-v1.3
+          test "$GITHUB_REF" = refs/heads/bench/189-generator-late-cluster-diagnostic-v1
           test "$GITHUB_EVENT_NAME" = push
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
           # Actual early same-host monotonic start for the full-job budget.
           printf 'FANG_RESEARCH_JOB_START_NS=%s\n' "$(python3 -I -B -c 'import time; print(time.monotonic_ns())')" >> "$GITHUB_ENV"
           python3 -I -B - <<'PY'
@@ -94,13 +94,13 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify the exact candidate and research source seals
+      - name: Verify exact historical parent and diagnostic source seals
         run: |
           set -euo pipefail
           sha256sum --strict -c <<'HASH'
-          240ca9df12d36e648f1d60941fa75d7400b21fdc68c724f8d51526375ff4eefd  benchmarks/radix-http-research/verify_owner.py
+          dc715db2b2ff1ea15de3b6fcaf52d2deedc559ebe31a1a3bfd4b510514e5267b  benchmarks/radix-http-research/verify_diagnostic_owner.py
           HASH
-          python3 -I -B benchmarks/radix-http-research/verify_owner.py
+          python3 -I -B benchmarks/radix-http-research/verify_diagnostic_owner.py
       - name: Create isolated evidence roots and finite source/design controls
         run: |
           set -euo pipefail
@@ -122,49 +122,60 @@ jobs:
         with:
           go-version-file: benchmarks/gin/go.mod
           cache: false
-      - name: Build and verify the exact shared radix HTTP precision client
+      - name: Build/test unchanged U and separate reversible I client (no generator substitution)
         run: |
           set -euo pipefail
           test "$(go env GOVERSION)" = go1.26.12
           unset GOFLAGS
-          (
-            cd benchmarks/radix-http-research
-            go test -count=1 client.go client_test.go
-          ) 2>&1 | tee "$RUNNER_TEMP/comparison-output/client-tests.log"
-          (
-            cd benchmarks/radix-http-research
-            go build -trimpath -o "$RUNNER_TEMP/comparison-bin/client" client.go
-          )
-          python3 -I -B benchmarks/radix-http-research/client_receipt.py --binary "$RUNNER_TEMP/comparison-bin/client" \
-            --test-log "$RUNNER_TEMP/comparison-output/client-tests.log" \
-            --output "$RUNNER_TEMP/comparison-output/precision-client.json"
-      - name: Two exact O3 no-fallback Fang source/graph/verdict/publication images
-        run: bash benchmarks/radix-http-research/build-strict.sh
-      - name: Build/test the exact locked public Axum fixture in isolated scratch
-        run: |
-          set -euo pipefail
           output="$RUNNER_TEMP/comparison-output"
-          scratch="$RUNNER_TEMP/radix-axum"
-          target="$RUNNER_TEMP/radix-axum-target"
-          mkdir "$scratch" "$scratch/src" "$target"
-          cp benchmarks/axum/Cargo.lock benchmarks/axum/Cargo.toml benchmarks/axum/rust-toolchain.toml "$scratch/"
-          cp benchmarks/radix-http-research/axum_server.rs "$scratch/src/main.rs"
-          export CARGO_TERM_COLOR=never CARGO_TARGET_DIR="$target"
-          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS
-          (
-            cd "$scratch"
-            rustup toolchain install 1.100.1 --profile minimal
-            rustc -Vv > "$output/rustc.log"
-            cargo --version > "$output/cargo-version.log"
-            cargo test --release --locked 2>&1 | tee "$output/cargo-test.log"
-            cargo build --release --locked 2>&1 | tee "$output/cargo-build.log"
-            cargo tree --locked > "$output/cargo-tree.log"
-          )
-          install -m 755 "$target/release/axum-server" "$RUNNER_TEMP/comparison-bin/axum"
-          python3 -I -B benchmarks/radix-http-research/axum_receipt.py --output "$output" \
-            --binary "$RUNNER_TEMP/comparison-bin/axum" --published "$target/release/axum-server" --scratch "$scratch"
-          git diff --exit-code -- benchmarks/axum
-      - name: Exact wire parity, baseline-only qualification and three matched descriptive HTTP rotations
+          binaries="$RUNNER_TEMP/comparison-bin"
+          private="$RUNNER_TEMP/radix-diagnostic-build-logs"
+          mkdir -m 700 "$private"
+          for role in U I; do
+            log="$private/$role.log"
+            set +e
+            (
+              cd benchmarks/radix-http-research
+              if [[ "$role" == U ]]; then
+                go test -count=1 client.go client_test.go
+              else
+                go test -count=1 diagnostic_client.go diagnostic_support.go client_test.go
+              fi
+            ) > "$log" 2>&1
+            status=$?
+            set -e
+            python3 -I -B - "$log" "$status" "$output" "$role" <<'PY'
+          import hashlib,json,re,sys
+          from pathlib import Path
+          log,status,output,role=sys.argv[1:]; p=Path(log); out=Path(output)
+          if p.is_symlink() or not p.is_file() or p.stat().st_size>1024*1024: raise SystemExit("bounded Go test evidence refused")
+          raw=p.read_bytes()
+          value={"role":role,"exit":int(status),"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),
+                 "exact_success":int(status)==0 and re.fullmatch(rb"ok[ \t]+command-line-arguments[ \t]+[0-9]+(?:\.[0-9]+)?s\n",raw) is not None}
+          with (out/("diagnostic-build-test-"+role+".json")).open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          if not value["exact_success"]: raise SystemExit("exact Go test output refused")
+          (out/("client-tests.log" if role=="U" else "diagnostic-I-tests.log")).write_bytes(raw)
+          PY
+            (
+              cd benchmarks/radix-http-research
+              if [[ "$role" == U ]]; then
+                go build -trimpath -o "$binaries/client" client.go
+              else
+                go build -trimpath -o "$binaries/client-i" diagnostic_client.go diagnostic_support.go
+              fi
+            ) > "$private/$role.build" 2>&1
+            test ! -s "$private/$role.build"
+          done
+          python3 -I -B benchmarks/radix-http-research/client_receipt.py --binary "$binaries/client" \
+            --test-log "$output/client-tests.log" --output "$output/precision-client.json"
+          python3 -I -B benchmarks/radix-http-research/diagnostic_study.py --bind-I --bin-dir "$binaries" \
+            --output "$output" --private-root "$RUNNER_TEMP/radix-diag-private"
+          rm -- "$private/U.log" "$private/I.log" "$private/U.build" "$private/I.build"
+          rmdir -- "$private"
+      - name: Fresh exact baseline O3 no-fallback Fang source/graph/verdict/publication
+        run: bash benchmarks/radix-http-research/build-diagnostic-base.sh
+      - name: Isolated fixed eight-row baseline-only U/I scheduler diagnostic
         run: |
           set -euo pipefail
           test -n "${ImageVersion:-}"
@@ -219,8 +230,9 @@ jobs:
           with (Path(output)/"network-preparation.json").open("x",encoding="utf-8") as f:
               f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
           PY
-          # Only fixed metadata and tool PATH/HOME for the supervisor.
-          # The comparison itself gives measured children an even smaller environment.
+          # Exact metadata only; supervisor and decoder raw output stays private.
+          supervisor="$RUNNER_TEMP/radix-diagnostic-supervisor.log"
+          set +e
           sudo -n bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             /usr/bin/nsenter --net="$nsfile" --setuid "$uid" --setgid "$gid" \
             /usr/bin/env -i "PATH=$PATH" "HOME=$HOME" "RATTLE_COMMIT=$RATTLE_COMMIT" "GOTOOLCHAIN=local" \
@@ -231,29 +243,44 @@ jobs:
               "FANG_RESEARCH_JOB_START_NS=$FANG_RESEARCH_JOB_START_NS" \
               "FANG_RESEARCH_INIT_NET_NS=$init_net" "FANG_RESEARCH_EXPECT_NET_NS=$expected_net" \
               "FANG_RESEARCH_UID=$uid" "FANG_RESEARCH_GID=$gid" \
-              python3 -I -B benchmarks/radix-http-research/measure.py \
+              python3 -I -B benchmarks/radix-http-research/diagnostic_study.py \
               --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output" \
-              --axum-scratch "$RUNNER_TEMP/radix-axum" \
-            2>&1 | tee "$RUNNER_TEMP/comparison-output/harness.log"
+              --private-root "$RUNNER_TEMP/radix-diag-private" \
+            > "$supervisor" 2>&1
+          status=$?
+          set -e
+          python3 -I -B - "$supervisor" "$status" "$output" <<'PY'
+          import hashlib,json,sys
+          from pathlib import Path
+          raw,status,output=sys.argv[1:]; p=Path(raw)
+          if not p.is_file() or p.is_symlink() or p.stat().st_size>1024*1024: raise SystemExit("bounded supervisor output refused")
+          with p.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
+          value={"exit":int(status),"stdout_stderr_bytes":p.stat().st_size,"sha256":digest,"raw_not_uploaded":True}
+          with (Path(output)/"supervisor-status.json").open("x",encoding="utf-8") as f:
+              f.write(json.dumps(value,sort_keys=True,indent=2)+"\n")
+          p.unlink()
+          PY
+          test "$status" = 0
       - name: Verify actual isolated namespace removal against retained owner receipt
         run: |
           set -euo pipefail
-          python3 -I -B benchmarks/radix-http-research/measure.py --verify-cleanup \
+          test ! -e "$RUNNER_TEMP/radix-diag-private" && test ! -L "$RUNNER_TEMP/radix-diag-private"
+          python3 -I -B benchmarks/radix-http-research/diagnostic_study.py --verify-cleanup \
             --bin-dir "$RUNNER_TEMP/comparison-bin" --output "$RUNNER_TEMP/comparison-output" \
-            --axum-scratch "$RUNNER_TEMP/radix-axum"
+            --private-root "$RUNNER_TEMP/radix-diag-private"
       - name: Publish scoped summary (no automatic clearance)
         if: ${{ always() }}
         run: |
-          if [[ -f "$RUNNER_TEMP/comparison-output/summary.md" && -f "$RUNNER_TEMP/comparison-output/radix-http-cleanup-verified.json" ]]; then
+          if [[ -f "$RUNNER_TEMP/comparison-output/summary.md" && -f "$RUNNER_TEMP/comparison-output/generator-cleanup-verified.json" ]]; then
             cat "$RUNNER_TEMP/comparison-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No complete shared-corpus HTTP study; see exact earlier gate/receipt. No capacity or merge clearance." >> "$GITHUB_STEP_SUMMARY"
+            echo "No complete baseline-only generator diagnostic; see bounded gate receipts. No rate or merge clearance." >> "$GITHUB_STEP_SUMMARY"
           fi
-      - name: Retain strict Fang native proof, stock Axum lock/build, exact wire and all load/CPU/RSS receipts
+      - name: Retain baseline strict proof, fixed wire/raw arrays, sanitized selected parsed-model receipts only
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-radix-http-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fang-radix-generator-diagnostic-v1-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/comparison-output/
           retention-days: 30
           if-no-files-found: warn
