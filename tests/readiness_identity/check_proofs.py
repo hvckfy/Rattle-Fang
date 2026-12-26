@@ -430,11 +430,14 @@ CLAIMS = {
 CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
-CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt")
+CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt",
+                       "specs/Edges.antt", "specs/LineBytes.antt")
 LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Invariants.antt")
+                     "proofs/HeadLines.antt", "proofs/Invariants.antt",
+                     "proofs/Edges.antt", "proofs/LineBytes.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
+                     "src/protocol/edges.rt", "src/protocol/line_bytes.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
                      "src/pool/extra_tests.rt")
 
