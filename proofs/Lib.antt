@@ -4,14 +4,17 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub mod ChunkBodies
 pub mod Chunks
 pub mod Framing
+pub mod HeadLines
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from native.List use drop, drop-drop, take, take-append-drop
+from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
+from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
@@ -25,11 +28,25 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-line_bytes-default_t
 pub from Rattle.core.specs.Lemmas.Auto use auto as content_length-step-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as cors-allow_origin-select-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as hpack_integer-step-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as http2_server-closing-rest-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
 
 pub ruleset protocol-chunks-default_tactic = (auto, append-nil)
+
+pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
+byte_copy = all_equal {R = Equal} same
+
+pub ruleset protocol-head_lines-default_tactic = (auto, next_plain_byte)
+
+pub protocol-head_lines-impl-Lines-run-returns {𝓁} : needs.protocol-head_lines-impl-Lines-run-returns-goal {𝓁}
+protocol-head_lines-impl-Lines-run-returns known =
+    grind (run_is_its_bytes known.args.self.old known.args.line.old
+            (take known.loop-count.count known.args.bytes.now),
+        length-take_of_le known.loop-count.count known.args.bytes.now, byte_copy)
 
 -- Insertion appends a newest field while the compressed indices count
 -- backwards. This lemma is about the same vector that the decoder stores.
