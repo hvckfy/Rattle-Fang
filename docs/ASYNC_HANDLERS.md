@@ -207,7 +207,37 @@ actual-source graph, native wire/ownership tests and mutation controls do not
 prove all mutex interleavings, destructor/unwind execution, epoll delivery,
 physical allocation, external coordinator safety, authentication or an entire
 application. Ordinary matched HTTP and separate configured completion
-performance must be evaluated independently. This is not a general Future
+performance must be evaluated independently. The maintainer accepted the
+known resource tradeoff for integration of this narrow opt-in slice, not a
+claim that it is performance-neutral. [#553](https://github.com/hvckfy/Rattle-Fang/issues/553)
+must be addressed before v1.0.0.
+
+Historical configured-path evidence: [run 51879508036](https://github.com/hvckfy/Rattle-Fang/actions/runs/51879508036)
+compared base `fc496a7f` and candidate `a0f1d3e3` on a controlled
+mixed-completion research workload. The independent raw replay covered
+128 samples and 2,097,152 requests without errors. The following are
+paired A/B changes from that run, not measurements on this repin:
+
+| Configured workload | CPU/request change (95% interval) | Peak RSS change (95% interval) |
+| --- | ---: | ---: |
+| 20 ms mixed, 1,000 RPS | +5.40% [+1.10%, +9.88%] | +3.54% [+2.66%, +4.44%] |
+| 20 ms mixed, 4,000 RPS | +1.86% [-1.80%, +5.65%] | +9.66% [+8.27%, +11.06%] |
+| Fast-only configured listener | -0.23% [-2.87%, +2.48%] | +8.75% [+1.37%, +16.67%] (wide A/A) |
+
+The mixed-zero cell failed its predeclared late-send validity gate; its
+ordinary JSON bypass versus immediate owned publication is not an
+equivalent completion-path comparison. All samples are retained under
+#553. These results do not measure Axum, establish a universal scheduler
+ranking or justify relaxing a performance gate. Separately, the ordinary
+disabled-path historical comparison [run 51821707142](https://github.com/hvckfy/Rattle-Fang/actions/runs/51821707142)
+reported peak RSS 3.824219 to 4.121094 MiB (+0.296875 MiB) while its
+predeclared aggregate 1% RPS/CPU gates passed. That known cost is tracked
+separately by [#536](https://github.com/hvckfy/Rattle-Fang/issues/536) before
+v1.0.0; fresh exact current-base ordinary proof-enabled paired performance
+checks remain required before integration. Ordinary serving semantics
+remain unchanged, not necessarily its resource footprint.
+
+This is not a general Future
 executor, automatic DB lease manager, or complete Fang-Atuin auth/session
 implementation. This first serving slice captures only the built-in router
 policy fields and fixes the completion challenge to Bearer. It has no

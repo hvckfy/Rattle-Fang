@@ -1,0 +1,7 @@
+#![dialect(Rust)]
+use fang_session::IssuePlan;
+use fang_session_store::{AccountScope, DigestSelector, ProspectiveIssue};
+
+pub fn negative<'a>(selector: DigestSelector<'a>, scope: AccountScope, plan: IssuePlan) -> ProspectiveIssue<'a> {
+    ProspectiveIssue { selector, scope, plan }
+}
