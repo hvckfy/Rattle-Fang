@@ -139,7 +139,7 @@ context-slots-place-loop-index-preserved g known =
 pub context-slots-place-returns-then-accepts-clause-lends {𝓁} :
     needs.context-slots-place-returns-then-accepts-clause-lends-goal {𝓁}
 context-slots-place-returns-then-accepts-clause-lends _ known =
-    (known.loop-index.index, grind known.element-value-2.is, grind known.end-value)
+    (known.loop-index.index, (grind known.element-value-2.is, grind known.end-value))
 
 pub context-slots-place-returns-then-accepts-clause-answers {𝓁} :
     needs.context-slots-place-returns-then-accepts-clause-answers-goal {𝓁}
