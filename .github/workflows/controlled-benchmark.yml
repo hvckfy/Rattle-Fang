@@ -1,150 +1,681 @@
-name: Fang controlled comparison
+name: Fang historical extra-budget parity research
 
+# Isolated #532 measurement. This owner-only ref cannot replace any PR gate.
 on:
-  pull_request:
-    types: [opened, reopened, synchronize, labeled]
-  workflow_dispatch:
-    inputs:
-      base:
-        description: Full commit hash of the base
-        type: string
-        required: true
-      head:
-        description: Full commit hash of the head
-        type: string
-        required: true
+  push:
+    branches:
+      - bench/532-extra-budget-parity-v1
 
 permissions:
   contents: read
 
+concurrency:
+  group: fang-historical-parity-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  GIT_NO_REPLACE_OBJECTS: '1'
+
 jobs:
-  controlled:
-    name: Controlled comparison
-    # The label is an explicit request, and another label does not start this job. The concurrency group
-    # belongs to the job, so that a run that skips it leaves a running comparison alone.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (contains(github.event.pull_request.labels.*.name, 'benchmark-controlled') &&
-       (github.event.action != 'labeled' || github.event.label.name == 'benchmark-controlled'))
-    concurrency:
-      group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  readiness_shard:
+    name: readiness-identity-research-shard
+    outputs:
+      receipt_sha256: ${{ steps.receipt.outputs.receipt_sha256 }}
+      artifact_id: ${{ steps.bundle.outputs['artifact-id'] }}
+      artifact_digest: ${{ steps.bundle.outputs['artifact-digest'] }}
+    env:
+      FANG_PROOF_HEAD: ${{ github.sha }}
+      FANG_PROOF_BASE: 44a05d44f40c29222fc4e12f43330af151babfae
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    env:
-      GOTOOLCHAIN: local
-      GOOS: linux
-      GOARCH: amd64
-      GOAMD64: v1
-      CGO_ENABLED: '0'
-      BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
-      CANDIDATE: ${{ inputs.head || github.event.pull_request.head.sha }}
-    defaults:
-      run:
-        shell: bash
     steps:
-      - name: Require two different full commit hashes
+      - name: Admit exact historical owner push before checkout
         run: |
-          for revision in "$BASE" "$CANDIDATE"; do
-            if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::error::Use full lowercase commit hashes."
-              exit 1
-            fi
-          done
-          if [[ "$BASE" == "$CANDIDATE" ]]; then
-            echo "::error::Base and head must differ."
-            exit 1
-          fi
-      # Only the harness comes from here. On a pull request this is its merge with the base branch, like this
-      # workflow, so the harness is there even if the branch is older. Both servers are built from BASE and CANDIDATE.
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+          python3 -I -B - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          owner="hvckfy"
+          oid="174900658"
+          repo="hvckfy/Rattle-Fang"
+          ref="refs/heads/bench/532-extra-budget-parity-v1"
+          workflow=repo+"/.github/workflows/controlled-benchmark.yml@"+ref
+          head=os.environ.get("GITHUB_SHA","")
+          try:
+              event=json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+              repository=event["repository"]
+              principal=repository["owner"]
+              sender=event["sender"]
+              ok=(os.environ.get("GITHUB_ACTIONS")=="true"
+                  and os.environ.get("GITHUB_EVENT_NAME")=="push"
+                  and os.environ.get("GITHUB_REPOSITORY")==repo
+                  and os.environ.get("GITHUB_ACTOR")==owner
+                  and os.environ.get("GITHUB_ACTOR_ID")==oid
+                  and os.environ.get("GITHUB_TRIGGERING_ACTOR")==owner
+                  and os.environ.get("GITHUB_RUN_ATTEMPT")=="1"
+                  and os.environ.get("GITHUB_REF")==ref
+                  and os.environ.get("GITHUB_WORKFLOW_REF")==workflow
+                  and os.environ.get("GITHUB_WORKFLOW_SHA")==head
+                  and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+                  and os.environ.get("RUNNER_OS")=="Linux"
+                  and os.environ.get("RUNNER_ARCH")=="X64"
+                  and re.fullmatch(r"[a-f0-9]{40}",head)
+                  and event["ref"]==ref
+                  and event["before"]=="d901ca0b96abeb3f4109b8893a4eb038c2f49a85"
+                  and event["after"]==head
+                  and event["created"] is False
+                  and event["deleted"] is False
+                  and event["forced"] is False
+                  and repository["id"]==1503609059
+                  and repository["full_name"]==repo
+                  and principal["id"]==int(oid)
+                  and (principal.get("login")==owner or
+                       (principal.get("login") is None and principal.get("name")==owner))
+                  and sender["id"]==int(oid) and sender["login"]==owner)
+          except (OSError,ValueError,TypeError,KeyError):
+              ok=False
+          if not ok:
+              raise SystemExit("Exact historical #532 owner admission refused")
+          print("Exact historical owner push admitted")
+          PY
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 3
           persist-credentials: false
-      - name: Verify the harness checkout and test it
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/controlled-output" "$RUNNER_TEMP/controlled-bin"
-          python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
-          bash scripts/test-rss-diagnostic.sh
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.sha }}
+        run: test "$(git --no-replace-objects rev-parse HEAD)" = "$EXPECTED"
+      - name: Fast finite aggregate envelope controls (synthetic only)
+        run: python3 -I -B tests/readiness_identity/shard_gate.py fixtures
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
-      - name: Restore the standard library proofs checked on master
-        if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore standard library proofs checked on master
+        id: proof_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Let Bazel reuse the restored proofs
-        if: github.event_name == 'pull_request'
+      - name: Reuse checked standard library proofs
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
-        with:
-          go-version-file: benchmarks/gin/go.mod
-          cache: false
-      - name: Test and build the Go request generator
+      - name: Record hosted execution context (diagnostic only)
+        env:
+          STANDARD_PROOF_CACHE_HIT: ${{ steps.proof_cache.outputs.cache-hit }}
         run: |
-          log="$RUNNER_TEMP/controlled-output/go-build.log"
-          # A failure exits inside the redirected block, so print the log to the step's own output.
-          exec 3>&1
-          trap 'cat "$log" >&3' EXIT
-          {
-            go version
-            test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' benchmarks/gin/go.mod)"
-            go test benchmarks/client/main.go benchmarks/client/main_test.go
-            go build -trimpath -o "$RUNNER_TEMP/controlled-bin/client" benchmarks/client/main.go
-          } > "$log" 2>&1
-      - name: Build the proof-enabled O3 server of both commits
+          python3 -I -B - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          models=set()
+          for line in Path("/proc/cpuinfo").read_text().splitlines():
+              if line.startswith("model name"):
+                  value=line.split(":",1)[1].strip()
+                  if not re.fullmatch(r"[A-Za-z0-9@() .+_-]{1,120}",value):
+                      raise SystemExit("Unexpected hosted CPU model grammar")
+                  models.add(value)
+          cache=Path.home()/".cache/rattle-proofs"
+          cgroup=Path("/sys/fs/cgroup/cpu.max")
+          quota=cgroup.read_text().strip() if cgroup.is_file() else "unavailable"
+          if not re.fullmatch(r"(?:max|[1-9][0-9]*) [1-9][0-9]*|unavailable",quota):
+              raise SystemExit("Unexpected hosted CPU quota grammar")
+          hit=os.environ.get("STANDARD_PROOF_CACHE_HIT","")
+          if hit not in ("true","false",""):
+              raise SystemExit("Unexpected standard proof cache status")
+          print(json.dumps({"hosted_cpu_models":sorted(models),
+                "online_cpu_count":os.cpu_count(),
+                "affinity_cpu_count":len(os.sched_getaffinity(0)),
+                "root_cpu_max":quota,
+                "standard_proof_cache_hit":hit,
+                "standard_proof_cache_dir_present":cache.is_dir()},
+                sort_keys=True))
+          PY
+      - name: Check finite exact-graph checker controls
+        run: python3 -I tests/readiness_identity/check_proofs.py --graph-fixtures
+      - name: Build production theorem, its typing and the native protocol harness
+        id: graph
+        env:
+          FANG_PROOF_HEAD: ${{ github.sha }}
+          FANG_PROOF_BASE: 44a05d44f40c29222fc4e12f43330af151babfae
         run: |
-          log="$RUNNER_TEMP/controlled-output/fang-build.log"
-          exec 3>&1
-          trap 'cat "$log" >&3' EXIT
-          {
-            tree="$RUNNER_TEMP/revision"
-            git worktree add --detach "$tree" HEAD
-            for revision in "$BASE" "$CANDIDATE"; do
-              git fetch --no-tags --depth=1 origin "$revision"
-              git -C "$tree" checkout --detach "$revision"
-              test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
-              (
-                cd "$tree/benchmarks"
-                test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
-                test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-                bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-                  --sandbox_default_allow_network=false //:fang_server
-                install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/controlled-bin/$revision"
-              )
-            done
-            sha256sum "$RUNNER_TEMP/controlled-bin/"*
-          } > "$log" 2>&1
-      - name: Run the balanced samples in an isolated loopback namespace
-        run: |
-          set -o pipefail
-          sudo ip netns add controlled
-          sudo ip -n controlled link set lo up
-          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
-            nsenter --net=/run/netns/controlled --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/controlled.py measure \
-              --base "$BASE" --head "$CANDIDATE" \
-              --bin-dir "$RUNNER_TEMP/controlled-bin" --output "$RUNNER_TEMP/controlled-output" \
-              2>&1 | tee "$RUNNER_TEMP/controlled-output/harness.log"
-      - name: Publish the step summary
-        if: ${{ always() }}
-        run: |
-          if [[ -f "$RUNNER_TEMP/controlled-output/summary.md" ]]; then
-            cat "$RUNNER_TEMP/controlled-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'No samples were collected. See the failed step and any build logs.' >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          # The internal verdict is not a top-level DefaultInfo file; force
+          # exact verdict/publication materialization even for disk-cache hits.
+          download='--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness([.]verdict)?|fang[.]tests[.]test-list)$'
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --color=no --curses=no "$download" //:fang //:protocol_test_harness \
+            2>&1 | tee "$RUNNER_TEMP/readiness-baseline-build.log"
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --color=no --curses=no "$download" --nocache_test_results --test_output=all //:protocol_test \
+            2>&1 | tee "$RUNNER_TEMP/readiness-baseline-native.log"
+          python3 -I tests/readiness_identity/check_proofs.py --native-log "$RUNNER_TEMP/readiness-baseline-native.log"
+          # Select the actual configured production and plain harness closure,
+          # including the crate-with-tests and its distinct linked theorem.
+          # The checker ties each producer and consumer by artifact identity,
+          # then compares the actual published harness bytes to its proved verdict.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'deps(//:fang + //:protocol_test_harness)' > "$RUNNER_TEMP/readiness-identity-proof-graph.json"
+          mkdir -p "$RUNNER_TEMP/readiness-identity-proof-evidence"
+          python3 -I tests/readiness_identity/check_proofs.py --proof-graph "$RUNNER_TEMP/readiness-identity-proof-graph.json" \
+            --proof-report "$RUNNER_TEMP/readiness-identity-proof-evidence/graph.json"
+          rm -f "$RUNNER_TEMP/readiness-identity-proof-graph.json"
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms || test -L bazel-bin/protocol_test_harness.verdict.axioms; then
+            test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -L bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -s bazel-bin/protocol_test_harness.verdict.axioms
           fi
-      - name: Retain structured results and raw logs
-        if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - name: Reject each planted readiness identity defect and accept both positive controls
+        run: |
+          python3 -I tests/readiness_identity/check_proofs.py \
+            --shard-report "$RUNNER_TEMP/readiness-identity-proof-evidence/mutation.json"
+      - name: Bind exact graph, mutation and native publication receipt
+        id: receipt
+        run: |
+          python3 -I -B tests/readiness_identity/shard_gate.py assemble --role readiness-identity \
+            --directory "$RUNNER_TEMP/readiness-identity-proof-evidence" \
+            --build-log "$RUNNER_TEMP/readiness-baseline-build.log" \
+            --native-log "$RUNNER_TEMP/readiness-baseline-native.log"
+          rm -f "$RUNNER_TEMP/readiness-baseline-build.log" "$RUNNER_TEMP/readiness-baseline-native.log"
+      - name: Retain the successful scrubbed proof shard
+        id: bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-controlled-comparison-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/controlled-output/
+          name: fang-http1-historical-parity-readiness-proof-shard-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-identity-proof-evidence/
+          if-no-files-found: error
           retention-days: 30
-          if-no-files-found: ignore
+      - name: Retain the scrubbed baseline graph if the shard fails
+        if: ${{ failure() && !cancelled() && steps.graph.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-historical-parity-readiness-diagnostic-graph-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-identity-proof-evidence/graph.json
+          if-no-files-found: error
+          retention-days: 30
+
+  extra_even_shard:
+    name: extra-budget-even-research-shard
+    outputs:
+      receipt_sha256: ${{ steps.receipt.outputs.receipt_sha256 }}
+      artifact_id: ${{ steps.bundle.outputs['artifact-id'] }}
+      artifact_digest: ${{ steps.bundle.outputs['artifact-digest'] }}
+    env:
+      FANG_PROOF_HEAD: ${{ github.sha }}
+      FANG_PROOF_BASE: 44a05d44f40c29222fc4e12f43330af151babfae
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Admit exact historical owner push before checkout
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          owner="hvckfy"
+          oid="174900658"
+          repo="hvckfy/Rattle-Fang"
+          ref="refs/heads/bench/532-extra-budget-parity-v1"
+          workflow=repo+"/.github/workflows/controlled-benchmark.yml@"+ref
+          head=os.environ.get("GITHUB_SHA","")
+          try:
+              event=json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+              repository=event["repository"]
+              principal=repository["owner"]
+              sender=event["sender"]
+              ok=(os.environ.get("GITHUB_ACTIONS")=="true"
+                  and os.environ.get("GITHUB_EVENT_NAME")=="push"
+                  and os.environ.get("GITHUB_REPOSITORY")==repo
+                  and os.environ.get("GITHUB_ACTOR")==owner
+                  and os.environ.get("GITHUB_ACTOR_ID")==oid
+                  and os.environ.get("GITHUB_TRIGGERING_ACTOR")==owner
+                  and os.environ.get("GITHUB_RUN_ATTEMPT")=="1"
+                  and os.environ.get("GITHUB_REF")==ref
+                  and os.environ.get("GITHUB_WORKFLOW_REF")==workflow
+                  and os.environ.get("GITHUB_WORKFLOW_SHA")==head
+                  and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+                  and os.environ.get("RUNNER_OS")=="Linux"
+                  and os.environ.get("RUNNER_ARCH")=="X64"
+                  and re.fullmatch(r"[a-f0-9]{40}",head)
+                  and event["ref"]==ref
+                  and event["before"]=="d901ca0b96abeb3f4109b8893a4eb038c2f49a85"
+                  and event["after"]==head
+                  and event["created"] is False
+                  and event["deleted"] is False
+                  and event["forced"] is False
+                  and repository["id"]==1503609059
+                  and repository["full_name"]==repo
+                  and principal["id"]==int(oid)
+                  and (principal.get("login")==owner or
+                       (principal.get("login") is None and principal.get("name")==owner))
+                  and sender["id"]==int(oid) and sender["login"]==owner)
+          except (OSError,ValueError,TypeError,KeyError):
+              ok=False
+          if not ok:
+              raise SystemExit("Exact historical #532 owner admission refused")
+          print("Exact historical owner push admitted")
+          PY
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.sha }}
+        run: test "$(git --no-replace-objects rev-parse HEAD)" = "$EXPECTED"
+      - name: Fast finite aggregate envelope controls (synthetic only)
+        run: python3 -I -B tests/readiness_identity/shard_gate.py fixtures
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        id: proof_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Record hosted execution context (diagnostic only)
+        env:
+          STANDARD_PROOF_CACHE_HIT: ${{ steps.proof_cache.outputs.cache-hit }}
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          models=set()
+          for line in Path("/proc/cpuinfo").read_text().splitlines():
+              if line.startswith("model name"):
+                  value=line.split(":",1)[1].strip()
+                  if not re.fullmatch(r"[A-Za-z0-9@() .+_-]{1,120}",value):
+                      raise SystemExit("Unexpected hosted CPU model grammar")
+                  models.add(value)
+          cache=Path.home()/".cache/rattle-proofs"
+          cgroup=Path("/sys/fs/cgroup/cpu.max")
+          quota=cgroup.read_text().strip() if cgroup.is_file() else "unavailable"
+          if not re.fullmatch(r"(?:max|[1-9][0-9]*) [1-9][0-9]*|unavailable",quota):
+              raise SystemExit("Unexpected hosted CPU quota grammar")
+          hit=os.environ.get("STANDARD_PROOF_CACHE_HIT","")
+          if hit not in ("true","false",""):
+              raise SystemExit("Unexpected standard proof cache status")
+          print(json.dumps({"hosted_cpu_models":sorted(models),
+                "online_cpu_count":os.cpu_count(),
+                "affinity_cpu_count":len(os.sched_getaffinity(0)),
+                "root_cpu_max":quota,
+                "standard_proof_cache_hit":hit,
+                "standard_proof_cache_dir_present":cache.is_dir()},
+                sort_keys=True))
+          PY
+      - name: Check finite exact-graph checker controls
+        run: python3 -I tests/readiness_identity/check_proofs.py --graph-fixtures
+      - name: Build production theorem, its typing and the native protocol harness
+        id: graph
+        env:
+          FANG_PROOF_HEAD: ${{ github.sha }}
+          FANG_PROOF_BASE: 44a05d44f40c29222fc4e12f43330af151babfae
+        run: |
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          # The internal verdict is not a top-level DefaultInfo file; force
+          # exact verdict/publication materialization even for disk-cache hits.
+          download='--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness([.]verdict)?|fang[.]tests[.]test-list)$'
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --color=no --curses=no "$download" //:fang //:protocol_test_harness \
+            2>&1 | tee "$RUNNER_TEMP/readiness-baseline-build.log"
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --color=no --curses=no "$download" --nocache_test_results --test_output=all //:protocol_test \
+            2>&1 | tee "$RUNNER_TEMP/readiness-baseline-native.log"
+          python3 -I tests/readiness_identity/check_proofs.py --native-log "$RUNNER_TEMP/readiness-baseline-native.log"
+          # Select the actual configured production and plain harness closure,
+          # including the crate-with-tests and its distinct linked theorem.
+          # The checker ties each producer and consumer by artifact identity,
+          # then compares the actual published harness bytes to its proved verdict.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'deps(//:fang + //:protocol_test_harness)' > "$RUNNER_TEMP/readiness-identity-proof-graph.json"
+          mkdir -p "$RUNNER_TEMP/readiness-identity-proof-evidence"
+          python3 -I tests/readiness_identity/check_proofs.py --proof-graph "$RUNNER_TEMP/readiness-identity-proof-graph.json" \
+            --proof-report "$RUNNER_TEMP/readiness-identity-proof-evidence/graph.json"
+          rm -f "$RUNNER_TEMP/readiness-identity-proof-graph.json"
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms || test -L bazel-bin/protocol_test_harness.verdict.axioms; then
+            test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -L bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -s bazel-bin/protocol_test_harness.verdict.axioms
+          fi
+      - name: Reject each planted extra budget defect and accept all three positive controls
+        run: |
+          python3 -I tests/extra_budget/check_proofs.py \
+            --parity even --shard-report "$RUNNER_TEMP/readiness-identity-proof-evidence/mutation.json"
+      - name: Bind exact graph, mutation and native publication receipt
+        id: receipt
+        run: |
+          python3 -I -B tests/readiness_identity/shard_gate.py assemble --role extra-budget-even \
+            --directory "$RUNNER_TEMP/readiness-identity-proof-evidence" \
+            --build-log "$RUNNER_TEMP/readiness-baseline-build.log" \
+            --native-log "$RUNNER_TEMP/readiness-baseline-native.log"
+          rm -f "$RUNNER_TEMP/readiness-baseline-build.log" "$RUNNER_TEMP/readiness-baseline-native.log"
+      - name: Retain the successful scrubbed proof shard
+        id: bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-historical-parity-extra-even-proof-shard-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-identity-proof-evidence/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Retain the scrubbed baseline graph if the shard fails
+        if: ${{ failure() && !cancelled() && steps.graph.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-historical-parity-extra-even-diagnostic-graph-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-identity-proof-evidence/graph.json
+          if-no-files-found: error
+          retention-days: 30
+
+  extra_odd_shard:
+    name: extra-budget-odd-research-shard
+    outputs:
+      receipt_sha256: ${{ steps.receipt.outputs.receipt_sha256 }}
+      artifact_id: ${{ steps.bundle.outputs['artifact-id'] }}
+      artifact_digest: ${{ steps.bundle.outputs['artifact-digest'] }}
+    env:
+      FANG_PROOF_HEAD: ${{ github.sha }}
+      FANG_PROOF_BASE: 44a05d44f40c29222fc4e12f43330af151babfae
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Admit exact historical owner push before checkout
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          owner="hvckfy"
+          oid="174900658"
+          repo="hvckfy/Rattle-Fang"
+          ref="refs/heads/bench/532-extra-budget-parity-v1"
+          workflow=repo+"/.github/workflows/controlled-benchmark.yml@"+ref
+          head=os.environ.get("GITHUB_SHA","")
+          try:
+              event=json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+              repository=event["repository"]
+              principal=repository["owner"]
+              sender=event["sender"]
+              ok=(os.environ.get("GITHUB_ACTIONS")=="true"
+                  and os.environ.get("GITHUB_EVENT_NAME")=="push"
+                  and os.environ.get("GITHUB_REPOSITORY")==repo
+                  and os.environ.get("GITHUB_ACTOR")==owner
+                  and os.environ.get("GITHUB_ACTOR_ID")==oid
+                  and os.environ.get("GITHUB_TRIGGERING_ACTOR")==owner
+                  and os.environ.get("GITHUB_RUN_ATTEMPT")=="1"
+                  and os.environ.get("GITHUB_REF")==ref
+                  and os.environ.get("GITHUB_WORKFLOW_REF")==workflow
+                  and os.environ.get("GITHUB_WORKFLOW_SHA")==head
+                  and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+                  and os.environ.get("RUNNER_OS")=="Linux"
+                  and os.environ.get("RUNNER_ARCH")=="X64"
+                  and re.fullmatch(r"[a-f0-9]{40}",head)
+                  and event["ref"]==ref
+                  and event["before"]=="d901ca0b96abeb3f4109b8893a4eb038c2f49a85"
+                  and event["after"]==head
+                  and event["created"] is False
+                  and event["deleted"] is False
+                  and event["forced"] is False
+                  and repository["id"]==1503609059
+                  and repository["full_name"]==repo
+                  and principal["id"]==int(oid)
+                  and (principal.get("login")==owner or
+                       (principal.get("login") is None and principal.get("name")==owner))
+                  and sender["id"]==int(oid) and sender["login"]==owner)
+          except (OSError,ValueError,TypeError,KeyError):
+              ok=False
+          if not ok:
+              raise SystemExit("Exact historical #532 owner admission refused")
+          print("Exact historical owner push admitted")
+          PY
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify the exact checkout
+        env:
+          EXPECTED: ${{ github.sha }}
+        run: test "$(git --no-replace-objects rev-parse HEAD)" = "$EXPECTED"
+      - name: Fast finite aggregate envelope controls (synthetic only)
+        run: python3 -I -B tests/readiness_identity/shard_gate.py fixtures
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore standard library proofs checked on master
+        id: proof_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Reuse checked standard library proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Record hosted execution context (diagnostic only)
+        env:
+          STANDARD_PROOF_CACHE_HIT: ${{ steps.proof_cache.outputs.cache-hit }}
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          models=set()
+          for line in Path("/proc/cpuinfo").read_text().splitlines():
+              if line.startswith("model name"):
+                  value=line.split(":",1)[1].strip()
+                  if not re.fullmatch(r"[A-Za-z0-9@() .+_-]{1,120}",value):
+                      raise SystemExit("Unexpected hosted CPU model grammar")
+                  models.add(value)
+          cache=Path.home()/".cache/rattle-proofs"
+          cgroup=Path("/sys/fs/cgroup/cpu.max")
+          quota=cgroup.read_text().strip() if cgroup.is_file() else "unavailable"
+          if not re.fullmatch(r"(?:max|[1-9][0-9]*) [1-9][0-9]*|unavailable",quota):
+              raise SystemExit("Unexpected hosted CPU quota grammar")
+          hit=os.environ.get("STANDARD_PROOF_CACHE_HIT","")
+          if hit not in ("true","false",""):
+              raise SystemExit("Unexpected standard proof cache status")
+          print(json.dumps({"hosted_cpu_models":sorted(models),
+                "online_cpu_count":os.cpu_count(),
+                "affinity_cpu_count":len(os.sched_getaffinity(0)),
+                "root_cpu_max":quota,
+                "standard_proof_cache_hit":hit,
+                "standard_proof_cache_dir_present":cache.is_dir()},
+                sort_keys=True))
+          PY
+      - name: Check finite exact-graph checker controls
+        run: python3 -I tests/readiness_identity/check_proofs.py --graph-fixtures
+      - name: Build production theorem, its typing and the native protocol harness
+        id: graph
+        env:
+          FANG_PROOF_HEAD: ${{ github.sha }}
+          FANG_PROOF_BASE: 44a05d44f40c29222fc4e12f43330af151babfae
+        run: |
+          set -euo pipefail
+          test "$(cat .bazelversion)" = 9.3.1
+          test "$(bazel --version)" = "bazel 9.3.1"
+          test "$RATTLE_COMMIT" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          # The internal verdict is not a top-level DefaultInfo file; force
+          # exact verdict/publication materialization even for disk-cache hits.
+          download='--remote_download_regex=^bazel-out/[^/]+/bin/(protocol_test_harness([.]verdict)?|fang[.]tests[.]test-list)$'
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --color=no --curses=no "$download" //:fang //:protocol_test_harness \
+            2>&1 | tee "$RUNNER_TEMP/readiness-baseline-build.log"
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --color=no --curses=no "$download" --nocache_test_results --test_output=all //:protocol_test \
+            2>&1 | tee "$RUNNER_TEMP/readiness-baseline-native.log"
+          python3 -I tests/readiness_identity/check_proofs.py --native-log "$RUNNER_TEMP/readiness-baseline-native.log"
+          # Select the actual configured production and plain harness closure,
+          # including the crate-with-tests and its distinct linked theorem.
+          # The checker ties each producer and consumer by artifact identity,
+          # then compares the actual published harness bytes to its proved verdict.
+          bazel aquery --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false --output=jsonproto \
+            --include_commandline=true --include_artifacts=true --include_param_files=true \
+            'deps(//:fang + //:protocol_test_harness)' > "$RUNNER_TEMP/readiness-identity-proof-graph.json"
+          mkdir -p "$RUNNER_TEMP/readiness-identity-proof-evidence"
+          python3 -I tests/readiness_identity/check_proofs.py --proof-graph "$RUNNER_TEMP/readiness-identity-proof-graph.json" \
+            --proof-report "$RUNNER_TEMP/readiness-identity-proof-evidence/graph.json"
+          rm -f "$RUNNER_TEMP/readiness-identity-proof-graph.json"
+          if test -e bazel-bin/protocol_test_harness.verdict.axioms || test -L bazel-bin/protocol_test_harness.verdict.axioms; then
+            test -f bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -L bazel-bin/protocol_test_harness.verdict.axioms
+            test ! -s bazel-bin/protocol_test_harness.verdict.axioms
+          fi
+      - name: Reject each planted extra budget defect and accept all three positive controls
+        run: |
+          python3 -I tests/extra_budget/check_proofs.py \
+            --parity odd --shard-report "$RUNNER_TEMP/readiness-identity-proof-evidence/mutation.json"
+      - name: Bind exact graph, mutation and native publication receipt
+        id: receipt
+        run: |
+          python3 -I -B tests/readiness_identity/shard_gate.py assemble --role extra-budget-odd \
+            --directory "$RUNNER_TEMP/readiness-identity-proof-evidence" \
+            --build-log "$RUNNER_TEMP/readiness-baseline-build.log" \
+            --native-log "$RUNNER_TEMP/readiness-baseline-native.log"
+          rm -f "$RUNNER_TEMP/readiness-baseline-build.log" "$RUNNER_TEMP/readiness-baseline-native.log"
+      - name: Retain the successful scrubbed proof shard
+        id: bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-historical-parity-extra-odd-proof-shard-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-identity-proof-evidence/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Retain the scrubbed baseline graph if the shard fails
+        if: ${{ failure() && !cancelled() && steps.graph.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-historical-parity-extra-odd-diagnostic-graph-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-identity-proof-evidence/graph.json
+          if-no-files-found: error
+          retention-days: 30
+
+  identity_contracts_research:
+    # Research result only: never replace the production identity-contracts check.
+    name: identity-contracts-historical-parity-research
+    needs: [readiness_shard, extra_even_shard, extra_odd_shard]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      FANG_PROOF_HEAD: ${{ github.sha }}
+      FANG_PROOF_BASE: 44a05d44f40c29222fc4e12f43330af151babfae
+      READINESS_RESULT: ${{ needs.readiness_shard.result }}
+      READINESS_ARTIFACT_ID: ${{ needs.readiness_shard.outputs.artifact_id }}
+      READINESS_ARTIFACT_DIGEST: ${{ needs.readiness_shard.outputs.artifact_digest }}
+      READINESS_RECEIPT_SHA256: ${{ needs.readiness_shard.outputs.receipt_sha256 }}
+      EVEN_RESULT: ${{ needs.extra_even_shard.result }}
+      EVEN_ARTIFACT_ID: ${{ needs.extra_even_shard.outputs.artifact_id }}
+      EVEN_ARTIFACT_DIGEST: ${{ needs.extra_even_shard.outputs.artifact_digest }}
+      EVEN_RECEIPT_SHA256: ${{ needs.extra_even_shard.outputs.receipt_sha256 }}
+      ODD_RESULT: ${{ needs.extra_odd_shard.result }}
+      ODD_ARTIFACT_ID: ${{ needs.extra_odd_shard.outputs.artifact_id }}
+      ODD_ARTIFACT_DIGEST: ${{ needs.extra_odd_shard.outputs.artifact_digest }}
+      ODD_RECEIPT_SHA256: ${{ needs.extra_odd_shard.outputs.receipt_sha256 }}
+    steps:
+      - name: Admit exact historical owner push before checkout
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          owner="hvckfy"
+          oid="174900658"
+          repo="hvckfy/Rattle-Fang"
+          ref="refs/heads/bench/532-extra-budget-parity-v1"
+          workflow=repo+"/.github/workflows/controlled-benchmark.yml@"+ref
+          head=os.environ.get("GITHUB_SHA","")
+          try:
+              event=json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+              repository=event["repository"]
+              principal=repository["owner"]
+              sender=event["sender"]
+              ok=(os.environ.get("GITHUB_ACTIONS")=="true"
+                  and os.environ.get("GITHUB_EVENT_NAME")=="push"
+                  and os.environ.get("GITHUB_REPOSITORY")==repo
+                  and os.environ.get("GITHUB_ACTOR")==owner
+                  and os.environ.get("GITHUB_ACTOR_ID")==oid
+                  and os.environ.get("GITHUB_TRIGGERING_ACTOR")==owner
+                  and os.environ.get("GITHUB_RUN_ATTEMPT")=="1"
+                  and os.environ.get("GITHUB_REF")==ref
+                  and os.environ.get("GITHUB_WORKFLOW_REF")==workflow
+                  and os.environ.get("GITHUB_WORKFLOW_SHA")==head
+                  and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted"
+                  and os.environ.get("RUNNER_OS")=="Linux"
+                  and os.environ.get("RUNNER_ARCH")=="X64"
+                  and re.fullmatch(r"[a-f0-9]{40}",head)
+                  and event["ref"]==ref
+                  and event["before"]=="d901ca0b96abeb3f4109b8893a4eb038c2f49a85"
+                  and event["after"]==head
+                  and event["created"] is False
+                  and event["deleted"] is False
+                  and event["forced"] is False
+                  and repository["id"]==1503609059
+                  and repository["full_name"]==repo
+                  and principal["id"]==int(oid)
+                  and (principal.get("login")==owner or
+                       (principal.get("login") is None and principal.get("name")==owner))
+                  and sender["id"]==int(oid) and sender["login"]==owner)
+          except (OSError,ValueError,TypeError,KeyError):
+              ok=False
+          if not ok:
+              raise SystemExit("Exact historical #532 owner admission refused")
+          print("Exact historical owner push admitted")
+          PY
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Refuse missing, skipped or duplicate current-run shards
+        run: python3 -I -B tests/readiness_identity/shard_gate.py preflight
+      - name: Download exact readiness shard by ID without extraction
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.readiness_shard.outputs.artifact_id }}
+          path: ${{ runner.temp }}/readiness-shard-download
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact extra-budget-even shard by ID without extraction
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.extra_even_shard.outputs.artifact_id }}
+          path: ${{ runner.temp }}/even-shard-download
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Download exact extra-budget-odd shard by ID without extraction
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.extra_odd_shard.outputs.artifact_id }}
+          path: ${{ runner.temp }}/odd-shard-download
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Verify all three exact current-run archives, graph and proof-control identities
+        run: |
+          python3 -I -B tests/readiness_identity/shard_gate.py aggregate \
+            --readiness "$RUNNER_TEMP/readiness-shard-download" \
+            --even "$RUNNER_TEMP/even-shard-download" \
+            --odd "$RUNNER_TEMP/odd-shard-download" \
+            --out "$RUNNER_TEMP/readiness-aggregate.json"
+      - name: Retain the scrubbed combined proof acceptance
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-http1-historical-parity-aggregate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/readiness-aggregate.json
+          if-no-files-found: error
+          retention-days: 30

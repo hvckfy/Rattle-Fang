@@ -65,6 +65,37 @@ COMPLETION_EQUIVALENT = (
     "if body > server_body_limit || server_body_limit > 67108864 { return None; }",
 )
 
+# Isolated #532 historical research only. Global mutation indices are
+# fixed, not a caller-supplied range, and each shard has every positive.
+PILOT_PARENT = "d901ca0b96abeb3f4109b8893a4eb038c2f49a85"
+PILOT_REF = "refs/heads/bench/532-extra-budget-parity-v1"
+PILOT_PARITY = {
+    "even": (0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20),
+    "odd": (1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21),
+}
+
+
+def pilot_selection(parity):
+    if parity is None:
+        return "extra-budget", tuple(range(len(CASES)))
+    if (parity not in PILOT_PARITY or len(CASES) != 22
+            or sorted(PILOT_PARITY["even"] + PILOT_PARITY["odd"]) != list(range(22))
+            or set(PILOT_PARITY["even"]) & set(PILOT_PARITY["odd"])
+            or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("GITHUB_EVENT_NAME") != "push"
+            or os.environ.get("GITHUB_REF") != PILOT_REF
+            or os.environ.get("GITHUB_REPOSITORY") != "hvckfy/Rattle-Fang"
+            or os.environ.get("GITHUB_ACTOR") != "hvckfy"
+            or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"):
+        raise AssertionError("fixed historical extra budget parity pilot refused")
+    identity = subprocess.check_output(
+        ["git", "--no-replace-objects", "rev-list", "--parents", "-n", "1", "HEAD"],
+        cwd=ROOT, timeout=60, text=True,
+    ).split()
+    if identity != [os.environ.get("GITHUB_SHA"), PILOT_PARENT]:
+        raise AssertionError("wrong exact historical parity parent")
+    return "extra-budget-" + parity, PILOT_PARITY[parity]
+
 
 def build(directory, negative=False):
     # The default root build checks the shared library and the independent
@@ -243,12 +274,13 @@ def diagnostic_controls():
     print(f"{len(bad)} exact diagnostic-attribution defects refused; clean, reordered and restored "
           "fixtures accepted (no compiler action run)", flush=True)
 
-def main(report_path=None):
+def main(report_path=None, parity=None):
+    role, selected = pilot_selection(parity)
     diagnostic_controls()
     snapshot = subprocess.check_output(
         ["git", "archive", "HEAD", "--", *INPUTS], cwd=ROOT, timeout=60,
     )
-    receipt = {"schema": 1, "role": "extra-budget", "policy": BOUNDS.as_posix(),
+    receipt = {"schema": 1, "role": role, "policy": BOUNDS.as_posix(),
                "snapshot_sha256": hashlib.sha256(snapshot).hexdigest(),
                "diagnostic_controls": True, "mutations": []}
     with tempfile.TemporaryDirectory(prefix="fang-extra-budget-proof-") as directory:
@@ -257,6 +289,13 @@ def main(report_path=None):
             archive.extractall(work, filter="data")
         bounds = work / BOUNDS
         original_bytes = bounds.read_bytes()
+        if parity is not None:
+            historical = subprocess.check_output(
+                ["git", "--no-replace-objects", "show", PILOT_PARENT + ":" + BOUNDS.as_posix()],
+                cwd=ROOT, timeout=60,
+            )
+            if original_bytes != historical:
+                raise AssertionError("wrong historical extra budget policy bytes")
         original = original_bytes.decode("utf-8")
         receipt["original_policy_sha256"] = hashlib.sha256(original_bytes).hexdigest()
 
@@ -292,9 +331,12 @@ def main(report_path=None):
             positive("completion_equivalent", completion_equivalent_bytes)
             print("equivalent completion admission accepted by native tests", flush=True)
             install(original_bytes)
-            for index, (name, old, new) in enumerate(CASES):
+            for index in selected:
+                name, old, new = CASES[index]
                 mutated = replace_one(original, old, new).encode("utf-8")
                 install(mutated)
+                if parity is not None:
+                    print(f"historical extra budget mutation global-index={index} start", flush=True)
                 print(f"{name}: {old!r} -> {new!r}", flush=True)
                 rejected = build(work, negative=True)
                 owner_diagnostics = require_rejection(rejected, name)
@@ -307,6 +349,10 @@ def main(report_path=None):
                 })
                 print(f"both production and test theorem reject {name}: {old!r}", flush=True)
                 install(original_bytes)
+                if parity is not None:
+                    print(f"historical extra budget mutation global-index={index} restored", flush=True)
+            if tuple(row["index"] for row in receipt["mutations"]) != selected:
+                raise AssertionError("wrong exact selected extra budget global roster")
             positive("restored", original_bytes)
             print("restored original extra budget accepted by native tests", flush=True)
         finally:
@@ -322,4 +368,6 @@ def main(report_path=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shard-report", type=Path)
-    main(parser.parse_args().shard_report)
+    parser.add_argument("--parity", choices=("even", "odd"))
+    args = parser.parse_args()
+    main(args.shard_report, args.parity)

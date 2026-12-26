@@ -1,11 +1,8 @@
-"""Bind two isolated proof-control shards to one required current-run gate.
+"""Historical #532 research only: bind all three exact current-run shards.
 
 The existing production graph and mutation/native checkers remain the
-proof authority. This envelope prevents a missing, skipped, duplicate,
-wrong-revision/attempt, mismatched-source or detached artifact from
-substituting for those successful actual checks. It is not a trusted
-base workflow; its code has the same reviewed PR trust boundary as the
-original readiness workflow and never executes downloaded artifacts.
+proof authority. This isolated owner-push research envelope cannot replace
+any required production check and never executes downloaded artifacts.
 """
 import argparse
 import ast
@@ -27,16 +24,34 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 PIN = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 INPUTS = (".bazelversion", "BUILD.bazel", "MODULE.bazel", "src", "proofs", "specs")
+# Isolated #532 historical research. Never replace a production check
+# with this push-only gate. Each extra role has a fixed global subset.
+EXTRA_SPEC = ("tests/extra_budget/check_proofs.py", "src/pool/extra_budget/extra_policy.rt",
+              ("reserve","reserve","reserve","reserve","reserve","refund","refund","refund","refund",
+               "combine","completion_charge","completion_charge","completion_charge","completion_charge",
+               "reserve_bytes","reserve_bytes","refund_bytes","refund_bytes","next_nonce","next_nonce","append_within","append_within"))
+EXTRA_PARITIES = {
+    "extra-budget-even": (0,2,4,6,8,10,12,14,16,18,20),
+    "extra-budget-odd": (1,3,5,7,9,11,13,15,17,19,21),
+}
 ROLES = {
     "readiness-identity": ("tests/readiness_identity/check_proofs.py", "src/pool/identity.rt",
                           ("advance","advance","pack","pack","pack","pack","same_turn","same_turn")),
-    "extra-budget": ("tests/extra_budget/check_proofs.py", "src/pool/extra_budget/extra_policy.rt",
-                     ("reserve","reserve","reserve","reserve","reserve","refund","refund","refund","refund",
-                      "combine","completion_charge","completion_charge","completion_charge","completion_charge",
-                      "reserve_bytes","reserve_bytes","refund_bytes","refund_bytes","next_nonce","next_nonce","append_within","append_within")),
+    "extra-budget-even": EXTRA_SPEC,
+    "extra-budget-odd": EXTRA_SPEC,
 }
-WORKFLOW = ".github/workflows/readiness-identity-proofs.yml"
+WORKFLOW = ".github/workflows/controlled-benchmark.yml"
+ORIGINAL_WORKFLOW = ".github/workflows/readiness-identity-proofs.yml"
 SELF = "tests/readiness_identity/shard_gate.py"
+HISTORICAL = "d901ca0b96abeb3f4109b8893a4eb038c2f49a85"
+HISTORICAL_TREE = "f414b830d9c33596c5f2fc5984f596dac9f46b05"
+HISTORICAL_BASE = "44a05d44f40c29222fc4e12f43330af151babfae"
+HISTORICAL_BASE_TREE = "456f037e5a56e7f24012c2ed569e35e0861daadb"
+RESEARCH_REF = "refs/heads/bench/532-extra-budget-parity-v1"
+WORKFLOW_REF = "hvckfy/Rattle-Fang/"+WORKFLOW+"@"+RESEARCH_REF
+OWNER = "hvckfy"
+OWNER_ID = 174900658
+REPO_ID = 1503609059
 GRAPH_ROLES = {
     "fang.theorem": ("//:fang","RattleTheorem","theorem","fang",False),
     "fang.tests.theorem": ("//:fang.tests","RattleTheorem","theorem","fang",True),
@@ -90,7 +105,7 @@ def encoded(value):
 
 
 def git(*args):
-    return subprocess.check_output(["git","-C",str(ROOT),*args],stderr=subprocess.PIPE,timeout=90)
+    return subprocess.check_output(["git","--no-replace-objects","-C",str(ROOT),*args],stderr=subprocess.PIPE,timeout=90)
 
 
 def pinned_regular(path):
@@ -133,17 +148,55 @@ def expected_source():
     run=os.environ["GITHUB_RUN_ID"]
     attempt=os.environ["GITHUB_RUN_ATTEMPT"]
     event=os.environ["GITHUB_EVENT_NAME"]
-    require(REV.fullmatch(head) and (not base or REV.fullmatch(base))
-            and NUM.fullmatch(run) and NUM.fullmatch(attempt)
-            and event in ("pull_request","workflow_dispatch")
-            and (bool(base)==(event=="pull_request"))
+    require(REV.fullmatch(head) and base==HISTORICAL_BASE
+            and NUM.fullmatch(run) and attempt=="1" and event=="push"
             and os.environ["GITHUB_REPOSITORY"]=="hvckfy/Rattle-Fang"
             and os.environ.get("GITHUB_ACTIONS")=="true"
-            and git("rev-parse","HEAD").decode().strip()==head,
-            "wrong exact workflow-run/head/base association")
+            and os.environ.get("GITHUB_REF")==RESEARCH_REF
+            and os.environ.get("GITHUB_SHA")==head
+            and os.environ.get("GITHUB_WORKFLOW_REF")==WORKFLOW_REF
+            and os.environ.get("GITHUB_WORKFLOW_SHA")==head
+            and os.environ.get("GITHUB_ACTOR")==OWNER
+            and os.environ.get("GITHUB_ACTOR_ID")==str(OWNER_ID)
+            and os.environ.get("GITHUB_TRIGGERING_ACTOR")==OWNER
+            and git("rev-list","--parents","-n","1","HEAD").decode().split()==[head,HISTORICAL]
+            and git("rev-parse",HISTORICAL+"^{tree}").decode().strip()==HISTORICAL_TREE
+            and git("rev-parse",HISTORICAL_BASE+"^{tree}").decode().strip()==HISTORICAL_BASE_TREE,
+            "wrong exact historical owner workflow-run/head/base association")
+    payload=json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    repo=payload["repository"]
+    sender=payload["sender"]
+    require(payload["ref"]==RESEARCH_REF and payload["before"]==HISTORICAL
+            and payload["after"]==head and payload["created"] is False
+            and payload["deleted"] is False and payload["forced"] is False
+            and repo["id"]==REPO_ID and repo["full_name"]=="hvckfy/Rattle-Fang"
+            and repo["owner"]["id"]==OWNER_ID
+            and (repo["owner"].get("login")==OWNER or
+                 (repo["owner"].get("login") is None and repo["owner"].get("name")==OWNER))
+            and sender["login"]==OWNER and sender["id"]==OWNER_ID,
+            "wrong exact historical owner push event")
     tree=git("rev-parse","HEAD^{tree}").decode().strip()
     require(REV.fullmatch(tree) and pinned_regular(".bazelversion")==b"9.3.1\n")
-    source_paths={WORKFLOW,SELF,".bazelversion"}
+    # A new research commit has its own archive metadata; every actual
+    # historical production/proof/build input and mode must be identical.
+    require(git("ls-tree","-r","-z",HISTORICAL,"--",*INPUTS)==
+            git("ls-tree","-r","-z","HEAD","--",*INPUTS),
+            "historical proof input tree changed")
+    changed=git("diff","--name-status","--no-renames",HISTORICAL,"HEAD").decode().splitlines()
+    require(sorted(changed)==sorted("M\t"+p for p in (WORKFLOW,SELF,EXTRA_SPEC[0]))
+            and git("diff","--name-only")==b"" and git("diff","--cached","--name-only")==b""
+            and not (ROOT/".bazelrc").exists() and not (ROOT/".bazelrc").is_symlink(),
+            "wrong isolated research-only path delta or dirty tracked source")
+    require(sha(pinned_regular(ORIGINAL_WORKFLOW))=="1f386b4cfe39653c4d04bd9f14fea285b43e4b3ab4007fb182219cacddda4fae"
+            and sha(pinned_regular(ROLES["readiness-identity"][0]))=="88dd00e0466af7c54b2b274b3edb3ecad1edbf916a31b5c0e30a3746f75f69e7",
+            "historical production workflow/readiness proof checker changed")
+    require(tuple(EXTRA_PARITIES)==("extra-budget-even","extra-budget-odd")
+            and all(len(indices)==11 and tuple(sorted(set(indices)))==indices
+                    for indices in EXTRA_PARITIES.values())
+            and not set(EXTRA_PARITIES["extra-budget-even"]) & set(EXTRA_PARITIES["extra-budget-odd"])
+            and sorted(sum(EXTRA_PARITIES.values(),()))==list(range(22)),
+            "wrong exact complete global parity plan")
+    source_paths={WORKFLOW,ORIGINAL_WORKFLOW,SELF,".bazelversion"}
     for script,policy,_ in ROLES.values():
         source_paths.update((script,policy))
     source_files={path:sha(pinned_regular(path)) for path in sorted(source_paths)}
@@ -168,7 +221,7 @@ def expected_source():
         require(type(equivalent) is tuple and len(equivalent)==2)
         equivalent_sha=variant(original,*equivalent)
         positives={"equivalent_policy_sha256":equivalent_sha}
-        if role=="extra-budget":
+        if role in EXTRA_PARITIES:
             completion=constants["COMPLETION_EQUIVALENT"]
             require(type(completion) is tuple and len(completion)==2)
             positives["completion_equivalent_policy_sha256"]=variant(original,*completion)
@@ -176,12 +229,17 @@ def expected_source():
                    for index,(name,old,new) in enumerate(cases)]
         all_policies=[original_sha,*positives.values(),*(case["policy_sha256"] for case in mutations)]
         require(len(set(all_policies))==len(all_policies),"non-distinct exact proof mutations")
+        if role in EXTRA_PARITIES:
+            require(len(mutations)==22,"wrong exact historical extra budget full roster")
+            mutations=[mutations[index] for index in EXTRA_PARITIES[role]]
         expected[role]={"policy":policy,"original_policy_sha256":original_sha,**positives,
                         "mutations":mutations,"native_test_count":len(native_names),
                         "native_inventory_sha256":native_inventory_sha256}
-    return {"schema":1,"head_sha":head,"base_sha":base or None,"tree":tree,"run_id":run,
+    return {"schema":1,"head_sha":head,"base_sha":base,"tree":tree,"run_id":run,
             "run_attempt":attempt,"event":event,"rattle_commit":PIN,"bazel_version":"9.3.1",
-            "source_manifest_sha256":sha(encoded(source_files)),"snapshot_sha256":snapshot,"roles":expected}
+            "source_manifest_sha256":sha(encoded(source_files)),"snapshot_sha256":snapshot,
+            "workflow_ref":WORKFLOW_REF,"workflow_sha":head,"research_ref":RESEARCH_REF,
+            "historical_parent":HISTORICAL,"historical_tree":HISTORICAL_TREE,"roles":expected}
 
 
 def publication(value):
@@ -268,7 +326,7 @@ def verify_positive(value, expected_sha):
 def verify_mutation(report, role, expected):
     suite=expected["roles"][role]
     keys={"schema","role","policy","snapshot_sha256","original_policy_sha256","mutations","equivalent","restored"}
-    if role=="extra-budget":
+    if role in EXTRA_PARITIES:
         keys.update(("diagnostic_controls","completion_equivalent"))
     require(type(report) is dict and set(report)==keys
             and type(report["schema"]) is int and report["schema"]==1 and report["role"]==role
@@ -276,14 +334,14 @@ def verify_mutation(report, role, expected):
             and report["snapshot_sha256"]==expected["snapshot_sha256"]
             and report["original_policy_sha256"]==suite["original_policy_sha256"],
             "wrong exact mutation shard source identity")
-    if role=="extra-budget":
+    if role in EXTRA_PARITIES:
         require(report["diagnostic_controls"] is True,"missing actual bounded diagnostic controls")
     equivalent_roster=verify_positive(report["equivalent"],suite["equivalent_policy_sha256"])
     restored_roster=verify_positive(report["restored"],suite["original_policy_sha256"])
     expected_roster=(suite["native_test_count"],suite["native_inventory_sha256"])
     require(equivalent_roster==restored_roster==expected_roster,
             "equivalent/restored actual native inventories differ from the exact serving roster")
-    if role=="extra-budget":
+    if role in EXTRA_PARITIES:
         completion_roster=verify_positive(report["completion_equivalent"],
                                           suite["completion_equivalent_policy_sha256"])
         require(completion_roster==expected_roster,
@@ -300,7 +358,7 @@ def verify_mutation(report, role, expected):
                 and type(row["owner_diagnostics"]) is dict
                 and set(row["owner_diagnostics"])=={"//:fang","//:fang.tests"}
                 and all(strict_positive_int(value) for value in row["owner_diagnostics"].values())
-                and (role!="extra-budget" or set(row["owner_diagnostics"].values())=={1})
+                and (role not in EXTRA_PARITIES or set(row["owner_diagnostics"].values())=={1})
                 and type(row["diagnostic_count"]) is int
                 and row["diagnostic_count"]==sum(row["owner_diagnostics"].values())
                 and hash_value(row["decoded_log_sha256"]),"detached exact counted dual-owner proof rejection")
@@ -412,7 +470,7 @@ def receipt_for(role, expected, raw):
             "dual_owner_diagnostics":diagnostics,"equivalent_and_restored":True,
             "files":{name:{"bytes":len(content),"sha256":sha(content)}
                      for name,content in sorted(raw.items())}}
-    if role=="extra-budget":
+    if role in EXTRA_PARITIES:
         result["completion_equivalent"]=True
     return result
 
@@ -455,22 +513,26 @@ def validate_needs(needs):
     roles=set()
     ids=set()
     digests=set()
+    receipt_digests=set()
     for item in needs:
         require(type(item) is dict and set(item)=={"role","result","artifact_id","artifact_digest","receipt_sha256"}
                 and item["role"] in ROLES and item["role"] not in roles and item["result"]=="success"
                 and isinstance(item["artifact_id"],str) and NUM.fullmatch(item["artifact_id"])
                 and item["artifact_id"] not in ids and hash_value(item["artifact_digest"])
-                and item["artifact_digest"] not in digests and hash_value(item["receipt_sha256"]),
+                and item["artifact_digest"] not in digests and hash_value(item["receipt_sha256"])
+                and item["receipt_sha256"] not in receipt_digests,
                 "missing/skipped/failed/duplicate proof shard artifact")
         roles.add(item["role"])
         ids.add(item["artifact_id"])
         digests.add(item["artifact_digest"])
-    require(roles==set(ROLES))
+        receipt_digests.add(item["receipt_sha256"])
+    require(roles==set(ROLES) and tuple(item["role"] for item in needs)==tuple(ROLES),
+            "wrong exact proof shard role order")
 
 
 def current_needs():
     result=[]
-    for role,stem in (("readiness-identity","READINESS"),("extra-budget","EXTRA")):
+    for role,stem in (("readiness-identity","READINESS"),("extra-budget-even","EVEN"),("extra-budget-odd","ODD")):
         result.append({"role":role,"result":os.environ.get(stem+"_RESULT",""),
                        "artifact_id":os.environ.get(stem+"_ARTIFACT_ID",""),
                        "artifact_digest":os.environ.get(stem+"_ARTIFACT_DIGEST",""),
@@ -532,6 +594,30 @@ def repack(files, duplicate=None):
     return stream.getvalue()
 
 
+def verify_extra_union(needs, accepted, expected):
+    # Call only with each actual archive already independently checked.
+    # Replay the complete actual mutation reports, then bind the exact
+    # nonoverlapping global index/role/source/owner roster into one receipt.
+    validate_needs(needs)
+    require(len(accepted)==len(needs),"missing exact accepted archive")
+    rows=[]
+    for item,(_, files) in zip(needs,accepted):
+        role=item["role"]
+        if role not in EXTRA_PARITIES:
+            continue
+        mutation=exact_json(files["mutation.json"])
+        count,diagnostics,_=verify_mutation(mutation,role,expected)
+        require(count==11 and diagnostics==22
+                and tuple(row["index"] for row in mutation["mutations"])==EXTRA_PARITIES[role],
+                "wrong exact selected parity or dual-owner count")
+        rows.extend({"role":role,**row} for row in mutation["mutations"])
+    rows.sort(key=lambda row:row["index"])
+    require([row["index"] for row in rows]==list(range(22))
+            and len({row["policy_sha256"] for row in rows})==22,
+            "missing, duplicate or overlapping global extra budget mutation")
+    return rows
+
+
 def rejection_controls(needs,accepted,expected):
     count=0
     def refuses(action):
@@ -548,10 +634,11 @@ def rejection_controls(needs,accepted,expected):
         refuses(lambda n=bad:validate_needs(n))
     refuses(lambda:validate_needs(needs[:-1]))
     refuses(lambda:validate_needs(needs+[needs[0]]))
-    for key in ("role","artifact_id","artifact_digest"):
+    for key in ("role","artifact_id","artifact_digest","receipt_sha256"):
         bad=copy.deepcopy(needs)
         bad[1][key]=bad[0][key]
         refuses(lambda n=bad:validate_needs(n))
+    refuses(lambda:validate_needs(list(reversed(needs))))
     for key in ("artifact_id","artifact_digest","receipt_sha256"):
         bad=copy.deepcopy(needs)
         bad[0][key]=""
@@ -580,7 +667,10 @@ def rejection_controls(needs,accepted,expected):
         raw=exact_json(files["receipt.json"])
         for key,value in (("head_sha","1"*40),("base_sha","2"*40),
                           ("run_id",expected["run_id"]+"0"),("run_attempt",expected["run_attempt"]+"0"),
-                          ("source_manifest_sha256","3"*64),("snapshot_sha256","4"*64)):
+                          ("source_manifest_sha256","3"*64),("snapshot_sha256","4"*64),
+                          ("workflow_ref","other-workflow"),("workflow_sha","5"*40),
+                          ("research_ref","refs/heads/master"),("historical_parent","6"*40),
+                          ("historical_tree","7"*40),("event","workflow_dispatch")):
             changed=copy.deepcopy(raw)
             changed["identity"][key]=value
             correlated(dict(files,**{"receipt.json":encoded(changed)}))
@@ -611,14 +701,14 @@ def rejection_controls(needs,accepted,expected):
         common_baseline=copy.deepcopy(baseline)
         altered_digest="7"*64
         require(altered_digest!=expected["roles"][item["role"]]["native_inventory_sha256"])
-        slots=["equivalent","restored"]+(["completion_equivalent"] if item["role"]=="extra-budget" else [])
+        slots=["equivalent","restored"]+(["completion_equivalent"] if item["role"] in EXTRA_PARITIES else [])
         for slot in slots:
             common_wrong[slot]["native_roster"]["inventory_sha256"]=altered_digest
         common_baseline["native_inventory_sha256"]=altered_digest
         common_baseline["native_roster"]["inventory_sha256"]=altered_digest
         correlated(dict(files,**{"mutation.json":encoded(common_wrong),
                                  "baseline.json":encoded(common_baseline)}))
-        if item["role"]=="extra-budget":
+        if item["role"] in EXTRA_PARITIES:
             wrong=copy.deepcopy(mutation)
             wrong.pop("completion_equivalent")
             correlated(dict(files,**{"mutation.json":encoded(wrong)}))
@@ -632,6 +722,39 @@ def rejection_controls(needs,accepted,expected):
             wrong=copy.deepcopy(mutation)
             wrong["completion_equivalent"]["native_roster"]["inventory_sha256"]="9"*64
             correlated(dict(files,**{"mutation.json":encoded(wrong)}))
+        if item["role"] in EXTRA_PARITIES:
+            # Even a complete-length, correctly rehashed alternate shard
+            # cannot replace a single exact globally anchored mutant.
+            other=next(role for role in EXTRA_PARITIES if role!=item["role"])
+            other_row=expected["roles"][other]["mutations"][0]
+            alternatives=[]
+            wrong=copy.deepcopy(mutation)
+            wrong["mutations"][1]=copy.deepcopy(wrong["mutations"][0])
+            alternatives.append(wrong)
+            wrong=copy.deepcopy(mutation)
+            wrong["mutations"][0]["index"]=22
+            alternatives.append(wrong)
+            wrong=copy.deepcopy(mutation)
+            wrong["mutations"][0].update(other_row)
+            alternatives.append(wrong)
+            wrong=copy.deepcopy(mutation)
+            wrong["mutations"][0],wrong["mutations"][1]=wrong["mutations"][1],wrong["mutations"][0]
+            alternatives.append(wrong)
+            wrong=copy.deepcopy(mutation)
+            wrong["mutations"][0]["policy_sha256"]="a"*64
+            alternatives.append(wrong)
+            wrong=copy.deepcopy(mutation)
+            wrong["mutations"][0]["compiler_exit"]=0
+            alternatives.append(wrong)
+            wrong=copy.deepcopy(mutation)
+            wrong["mutations"].append(copy.deepcopy(wrong["mutations"][0]))
+            alternatives.append(wrong)
+            wrong=copy.deepcopy(mutation)
+            wrong["mutations"][0]["index"]=False
+            alternatives.append(wrong)
+            require(len(alternatives)==8)
+            for wrong in alternatives:
+                correlated(dict(files,**{"mutation.json":encoded(wrong)}))
         wrong=copy.deepcopy(mutation)
         wrong["mutations"].pop()
         correlated(dict(files,**{"mutation.json":encoded(wrong)}))
@@ -649,12 +772,30 @@ def rejection_controls(needs,accepted,expected):
         verdict=next(row for row in wrong["checked_actions"] if row["step"]=="verdict")
         verdict["explicit_no_fallback"]=False
         correlated(dict(files,**{"graph.json":encoded(wrong)}))
-    require(count==67,"wrong exact aggregate corruption control inventory")
+    # Exact same-run valid extra archive under the other role still refuses.
+    for i,j in ((1,2),(2,1)):
+        meta=dict(needs[i],artifact_digest=needs[j]["artifact_digest"],
+                  receipt_sha256=needs[j]["receipt_sha256"])
+        refuses(lambda data=accepted[j][0],item=meta:verify_bundle(data,item,expected))
+    # Exercise the actual union gate, not just individual ZIP validators.
+    refuses(lambda:verify_extra_union(needs,accepted[:-1],expected))
+    swapped=list(accepted)
+    swapped[1],swapped[2]=swapped[2],swapped[1]
+    refuses(lambda:verify_extra_union(needs,swapped,expected))
+    dup=list(accepted)
+    dup[2]=dup[1]
+    refuses(lambda:verify_extra_union(needs,dup,expected))
+    changed=copy.deepcopy(accepted)
+    wrong=exact_json(changed[1][1]["mutation.json"])
+    wrong["mutations"][0],wrong["mutations"][1]=wrong["mutations"][1],wrong["mutations"][0]
+    changed[1][1]["mutation.json"]=encoded(wrong)
+    refuses(lambda:verify_extra_union(needs,changed,expected))
+    require(count==139,"wrong exact aggregate corruption control inventory")
     return count
 
 
-def aggregate(readiness,extra,out,expected,needs):
-    archives={"readiness-identity":readiness,"extra-budget":extra}
+def aggregate(readiness,even,odd,out,expected,needs):
+    archives={"readiness-identity":readiness,"extra-budget-even":even,"extra-budget-odd":odd}
     accepted=[]
     receipts=[]
     for item in needs:
@@ -662,7 +803,7 @@ def aggregate(readiness,extra,out,expected,needs):
         receipt,files=verify_bundle(data,item,expected)
         accepted.append((data,files))
         receipts.append(receipt)
-    require(len(receipts)==2 and {item["role"] for item in receipts}==set(ROLES)
+    require(len(receipts)==3 and {item["role"] for item in receipts}==set(ROLES)
             and all(item["identity"]==expected_identity(expected) for item in receipts)
             and len({(row["baseline_native"]["native_test_count"],row["baseline_native"]["native_inventory_sha256"])
                      for row in receipts})==1,"baseline native inventories differ across exact same source shards")
@@ -670,12 +811,14 @@ def aggregate(readiness,extra,out,expected,needs):
     # binaries on different runner instances; each is independently
     # graph-bound to its exact same source snapshot. Compare records,
     # never substitute one build's verdict for the other.
+    union=verify_extra_union(needs,accepted,expected)
     count=rejection_controls(needs,accepted,expected)
     report={"schema":1,"identity":expected_identity(expected),"completed_shards":needs,
-            "actual_receipts":receipts,"finite_aggregate_rejection_controls":count}
+            "actual_receipts":receipts,"extra_budget_global_mutants":union,
+            "finite_aggregate_rejection_controls":count}
     with out.open("xb") as file:
         file.write(encoded(report))
-    print("Exact current readiness and extra-budget shards accepted; aggregate corruption controls rejected: "+str(count),flush=True)
+    print("Exact historical readiness and all 22 dual-owner extra budget mutants accepted; aggregate corruption controls rejected: "+str(count),flush=True)
 
 
 def fixture_signal(expected):
@@ -714,7 +857,7 @@ def fixture_signal(expected):
                   "original_policy_sha256":spec["original_policy_sha256"],
                   "equivalent":positive(spec["equivalent_policy_sha256"]),
                   "restored":positive(spec["original_policy_sha256"]),"mutations":[]}
-        if role=="extra-budget":
+        if role in EXTRA_PARITIES:
             mutation["diagnostic_controls"]=True
             mutation["completion_equivalent"]=positive(spec["completion_equivalent_policy_sha256"])
         for expected_row in spec["mutations"]:
@@ -743,6 +886,7 @@ def fixture_signal(expected):
         needs.append(item)
         accepted.append((archive,actual_files))
     validate_needs(needs)
+    require(len(verify_extra_union(needs,accepted,expected))==22)
     count=rejection_controls(needs,accepted,expected)
     print("Finite synthetic shard-envelope controls accepted exact counted positives and rejected "
           +str(count)+" corruptions; no actual proof run",flush=True)
@@ -760,7 +904,8 @@ def main():
     sub.add_parser("fixtures")
     combined=sub.add_parser("aggregate")
     combined.add_argument("--readiness",type=Path,required=True)
-    combined.add_argument("--extra",type=Path,required=True)
+    combined.add_argument("--even",type=Path,required=True)
+    combined.add_argument("--odd",type=Path,required=True)
     combined.add_argument("--out",type=Path,required=True)
     args=parser.parse_args()
     expected=expected_source()
@@ -772,7 +917,7 @@ def main():
     elif args.action=="fixtures":
         fixture_signal(expected)
     else:
-        aggregate(args.readiness,args.extra,args.out,expected,current_needs())
+        aggregate(args.readiness,args.even,args.odd,args.out,expected,current_needs())
 
 
 if __name__=="__main__":
