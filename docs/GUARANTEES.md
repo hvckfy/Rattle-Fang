@@ -54,7 +54,7 @@ The split-input protocol test retains one decoder across CR and LF and finishes 
 
 `Cors` itself is in the Rust dialect, so these remain tested, not proved: the grammar of an origin and of a token, the exclusion of `CONNECT`, the `max_age` cap, that `preflight` grants fields only after all three decisions hold, the fields that it and `decorate` write, `Vary`, and that a failed write discards the response. Selecting the request's fields by name is also outside the contracts. None of this is a guarantee about browsers or authentication.
 
-The [CORS policy workflow](../.github/workflows/cors-policy.yml) checks the contracts on the exact pull request head and [plants eight mistakes](../tests/check_cors_policy_proofs.py) that the theorem of the library and the theorem of the library with its tests must both refuse. The historical jobs above predate these contracts.
+The [CORS policy workflow](../.github/workflows/cors-policy.yml) checks the contracts on the exact pull request head and [plants eight mistakes](../tests/check_cors_policy_proofs.py) that the theorem of the library and the theorem of the library with its tests must both refuse, with no other error in the build. An equivalent version of the code and the restored original must prove, pass the unit and loopback tests, and run as the exact bytes of their verdicts. The action graph binds the helpers, their callers `cors.rt` and `protocol.rt`, and the invariants to both verdicts. The historical jobs above predate these contracts.
 
 ### Request-head framing selection
 

@@ -20,6 +20,7 @@ on:
       - 'tests/exchange.rt'
       - 'tests/check_cors_policy_proofs.py'
       - 'tests/check_head_lines_proofs.py'
+      - 'tests/readiness_identity/check_proofs.py'
       - 'tests/check_proof_graph.py'
       - 'tests/test_proof_graph.py'
       - '.github/workflows/cors-policy.yml'
@@ -57,6 +58,8 @@ jobs:
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Reuse checked standard library proofs
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check the graph checker against its own controls
+        run: python3 -I -m unittest discover -s tests -p 'test_proof_graph.py'
       - name: Bind the theorem, typing and verdict chains in the action graph
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -74,13 +77,21 @@ jobs:
             --sandbox_default_allow_network=false --output=jsonproto \
             --include_commandline=true --include_artifacts=true --include_param_files=true \
             'deps(//:protocol_test) union deps(//tests:exchange_loopback_test)' > "$RUNNER_TEMP/cors-graph.json"
-          sources=(--code src/cors/allow_origin.rt --code src/cors/lists.rt --code src/cors/field_list.rt
-                   --code src/cors/origins.rt --code src/protocol/whitespace.rt
-                   --spec specs/Cors.antt --spec specs/Whitespace.antt --spec specs/Lib.antt
-                   --proof proofs/Cors.antt --proof proofs/Whitespace.antt --proof proofs/Lib.antt)
+          # The helpers with their callers, and the invariants of their types.
+          helpers=(--code src/cors/allow_origin.rt --code src/cors/lists.rt --code src/cors/field_list.rt
+                   --code src/cors/origins.rt --code src/protocol/whitespace.rt --spec specs/Lib.antt --proof proofs/Lib.antt)
+          cors=(--code src/cors.rt --spec specs/Cors.antt --proof proofs/Invariants.antt --proof proofs/Cors.antt)
+          whitespace=(--code src/protocol.rt --spec specs/Whitespace.antt --proof proofs/Whitespace.antt)
+          sources=("${cors[@]}" "${whitespace[@]}" "${helpers[@]}")
           python3 -I tests/check_proof_graph.py "$RUNNER_TEMP/cors-graph.json" "${sources[@]}" \
             --record "$RUNNER_TEMP/cors-proof-chains.json" --head "$HEAD_SHA" --base "$BASE_SHA" \
             --toolchain "rattle=$RATTLE_COMMIT" --toolchain "bazel=$(cat .bazelversion)"
+          # The same graph with one thing altered at a time. The controls detach or
+          # replace the first source of each kind, so each order covers a caller:
+          # `cors.rt` with the invariants, then `protocol.rt` with its own proofs.
+          python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/cors-graph.json" "${sources[@]}"
+          python3 -I tests/test_proof_graph.py "$RUNNER_TEMP/cors-graph.json" \
+            "${whitespace[@]}" "${cors[@]}" "${helpers[@]}"
           # The whole graph has the command of every action below the two
           # targets, so it is not kept. The record has no command: for each of
           # the ten bound actions the count and digest of its command, the
@@ -116,5 +127,5 @@ jobs:
               test ! -s "$verdict.axioms"
             fi
           done
-      - name: Reject planted production semantic defects
+      - name: Accept equivalent and restored code, and reject planted defects
         run: python3 -I tests/check_cors_policy_proofs.py
