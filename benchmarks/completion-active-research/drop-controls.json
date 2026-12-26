@@ -1,0 +1,79 @@
+{
+  "schema": "fang-553-exclusive-drop-controls-v1",
+  "base": "a0f1d3e39a83a2166fac3fb3bda1da8a60331d96",
+  "base_tree": "f816f5654525a1aa260813c51e697e481501ec19",
+  "base_proof_base": "fc496a7f169ca639ddc6504baed5336853015b64",
+  "candidate": "e35a74b0440085a6a91240d91de2cca16e7fef2e",
+  "candidate_tree": "c619c000deb131456a6e876e5e34b7937667107e",
+  "file": "src/pool/completion.rt",
+  "native_count": 308,
+  "native_inventory": "f440f1ba62f485f98846882bdb38a63689e870ed6f1a2a481fced0ca7f546c91",
+  "test": "fang::pool::completion::tests::actual_cancel_with_ready_payload_while_mailbox_lock_is_held",
+  "old": {
+    "bytes": 40689,
+    "blob": "6528c0025a10d8d45613b8eacdc7f54fb01d35e6",
+    "sha": "53d7d683c428b9999cf927cf3ff53ab53c860bdfdf20e4cbc472905ace41da7a",
+    "tree": "f816f5654525a1aa260813c51e697e481501ec19",
+    "leaf_count": 967
+  },
+  "new": {
+    "bytes": 44970,
+    "blob": "b76ea80793d9cb3476fb928c00d3bd7a56e6535e",
+    "sha": "fc13c6bc98934a4bdf441b716be1e453af55e021123121ff55c178776aa87aea",
+    "tree": "c619c000deb131456a6e876e5e34b7937667107e",
+    "leaf_count": 967
+  },
+  "exact_reversible": {
+    "production": {
+      "old": "        // There is no other Arc on this last-owner path. Dispose actual\n        // stored bytes and descriptor before refunding the original\n        // issuer's count+byte charge. Impossible lock failure leaks the\n        // charge instead of reporting memory/budget that may remain live.\n        let abandoned = match self.state.try_lock() {\n            Ok(mut state) => Some(mem::replace(&mut *state, State::Cancelled)),\n            Err(_) => None,\n        };",
+      "new": "        // There is no other Arc on this last-owner path. Exclusive\n        // access takes the actual stored state without another mutex\n        // acquisition. Dispose stored bytes and the descriptor before\n        // refunding the original issuer's count+byte charge. If the\n        // state cannot be taken, fail closed by retaining the charge.\n        let abandoned = match self.state.get_mut() {\n            Ok(state) => Some(mem::replace(state, State::Cancelled)),\n            Err(_) => None,\n        };"
+    },
+    "test": {
+      "old": "        // The Ready body was never consumed and the test's remaining\n        // actual cell owner still holds the entire charge. Final disposal\n        // clears that body and the descriptor before returning it.\n        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n        drop(cell);\n        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));",
+      "new": "        // The Ready body was never consumed. Confirm the last actual\n        // cell owner still holds both the real payload and its full charge.\n        {\n            let state = cell.state.lock().unwrap();\n            let State::Ready(response) = &*state else { panic!(\"ready body retained\"); };\n            assert_eq!(response.completion_body(), b\"x\");\n        }\n        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));\n\n        // Run this actual last-owner destruction while the original\n        // issuer's refund mutex is held by another thread. The eventfd\n        // must be closed before refund can acquire that mutex. Both test\n        // threads are started and gated before the destruction, this\n        // native test runs in its own process, and no new descriptor is\n        // allocated during the observation. Keep the original epoll\n        // owner alive: its real registration was already removed.\n        // Another DEL returns ENOENT for the open, unregistered eventfd\n        // and EBADF after the actual descriptor closes.\n        use std::time::Duration;\n        let ledger_held = AtomicBool::new(false);\n        let release_ledger = AtomicBool::new(false);\n        let drop_waiting = AtomicBool::new(false);\n        let begin_drop = AtomicBool::new(false);\n        let drop_finished = AtomicBool::new(false);\n        thread::scope(|scope| {\n            let blocker = scope.spawn(|| {\n                let refused = issuer.reserve(Kind::Deferred, 1, || {\n                    ledger_held.store(true, Ordering::Release);\n                    crate::server::wait_for_test_flag(&release_ledger);\n                    false\n                });\n                assert!(refused.is_none());\n            });\n            let waiting = &drop_waiting;\n            let begin = &begin_drop;\n            let finished = &drop_finished;\n            let last = scope.spawn(move || {\n                waiting.store(true, Ordering::Release);\n                crate::server::wait_for_test_flag(begin);\n                drop(cell);\n                finished.store(true, Ordering::Release);\n            });\n            let started = Instant::now();\n            while !(ledger_held.load(Ordering::Acquire) && drop_waiting.load(Ordering::Acquire))\n                && started.elapsed() < Duration::from_secs(3) {\n                thread::sleep(Duration::from_millis(1));\n            }\n            let both_waiting = ledger_held.load(Ordering::Acquire) && drop_waiting.load(Ordering::Acquire);\n            let initial = if both_waiting {\n                match readiness.remove(fd) {\n                    Err(error) => error.raw_os_error(),\n                    Ok(()) => None,\n                }\n            } else {\n                None\n            };\n            let live_before = both_waiting && initial == Some(2);\n            begin_drop.store(true, Ordering::Release);\n\n            let mut closed_before_refund = false;\n            let mut unexpected_remove = false;\n            let started = Instant::now();\n            while live_before && !drop_finished.load(Ordering::Acquire)\n                && started.elapsed() < Duration::from_secs(5) {\n                let observed = match readiness.remove(fd) {\n                    Err(error) => error.raw_os_error(),\n                    Ok(()) => None,\n                };\n                if observed == Some(9) {\n                    closed_before_refund = true;\n                    break;\n                }\n                if observed != Some(2) {\n                    unexpected_remove = true;\n                    break;\n                }\n                thread::sleep(Duration::from_millis(1));\n            }\n            let finished_before_release = drop_finished.load(Ordering::Acquire);\n            // Always release both gates before joining or asserting, even\n            // when the native negative control reverses the disposal order.\n            release_ledger.store(true, Ordering::Release);\n            blocker.join().unwrap();\n            last.join().unwrap();\n            assert!(both_waiting && live_before, \"last owner test did not observe a live source\");\n            assert!(drop_finished.load(Ordering::Acquire), \"last owner test did not finish\");\n            assert!(!unexpected_remove, \"last owner test observed unexpected DEL result\");\n            assert!(issuer.completion_counts() == (0, 0, 0, 0, 1, false),\n                \"completion charge retained after final state drop\");\n            assert!(closed_before_refund && !finished_before_release,\n                \"completion source not closed before last-owner refund\");\n        });"
+    }
+  },
+  "variants": {
+    "equivalent": {
+      "bytes": 44922,
+      "blob": "3c165364e3304640ebeaa0c347566783ccfa70a8",
+      "sha": "daeb7e643202e82a4225adc13892610f6d3a2ee47dc426f24f1fcfb13d28cede",
+      "tree": "d8dc230ccc8c1f4c550c96983cabcbb8ce556aed",
+      "leaf_count": 967,
+      "commit": "714e6a72a7ca16ffb2ea878b4f3bf93dd3040d32",
+      "old": "        // There is no other Arc on this last-owner path. Exclusive\n        // access takes the actual stored state without another mutex\n        // acquisition. Dispose stored bytes and the descriptor before\n        // refunding the original issuer's count+byte charge. If the\n        // state cannot be taken, fail closed by retaining the charge.\n        let abandoned = match self.state.get_mut() {\n            Ok(state) => Some(mem::replace(state, State::Cancelled)),\n            Err(_) => None,\n        };",
+      "new": "        // There is no other Arc on this last-owner path. Dispose actual\n        // stored bytes and descriptor before refunding the original\n        // issuer's count+byte charge. Impossible lock failure leaks the\n        // charge instead of reporting memory/budget that may remain live.\n        let abandoned = match self.state.try_lock() {\n            Ok(mut state) => Some(mem::replace(&mut *state, State::Cancelled)),\n            Err(_) => None,\n        };",
+      "panic": null
+    },
+    "order": {
+      "bytes": 44970,
+      "blob": "a9d9668db9d15a561e3adf1bcc5e32123b0f5ee8",
+      "sha": "c71e1281d5fe4a7d85ab51c48e21d283f4d6c0390c45c386c4ad345b4267560b",
+      "tree": "3a6e3fecbd38bb82f8750a288156305ab12a9c1d",
+      "leaf_count": 967,
+      "commit": "5631fcc73e0d88f3fdc3252be59492b4adf836d7",
+      "old": "        drop(abandoned);\n        drop(self.wake.take());\n        if clean {\n            drop(self.charge.take());\n        } else if let Some(charge) = self.charge.take() {\n            mem::forget(charge);\n        }",
+      "new": "        drop(abandoned);\n        if clean {\n            drop(self.charge.take());\n        } else if let Some(charge) = self.charge.take() {\n            mem::forget(charge);\n        }\n        drop(self.wake.take());",
+      "panic": {
+        "message": "completion source not closed before last-owner refund",
+        "line": 932,
+        "column": 13
+      }
+    },
+    "refusal": {
+      "bytes": 44853,
+      "blob": "73a2b570e83a09819bcdb4cf307745089ccf3615",
+      "sha": "bf221bfdb70cfbf81182bef25de528cb30ff61e063ffab4d73928d470e4f3e1d",
+      "tree": "0c0add6a3aedbf1eb23bc547f47f98953a4be956",
+      "leaf_count": 967,
+      "commit": "3b9158cfdfdce4b3499d935d1d91b003a56b88b6",
+      "old": "        let abandoned = match self.state.get_mut() {\n            Ok(state) => Some(mem::replace(state, State::Cancelled)),\n            Err(_) => None,\n        };",
+      "new": "        let abandoned: Option<State> = None;",
+      "panic": {
+        "message": "completion charge retained after final state drop",
+        "line": 927,
+        "column": 13
+      }
+    }
+  }
+}
