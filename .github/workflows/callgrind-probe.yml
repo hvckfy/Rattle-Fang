@@ -39,7 +39,9 @@ jobs:
           valgrind --version
           lscpu | grep 'Model name'
       - name: Count instructions per request
-        run: timeout 1500 python3 -I benchmarks/callgrind-probe/probe.py server/fang_server out
+        run: |
+          gcc -O1 -shared -fPIC -o stack.so benchmarks/callgrind-probe/stack.c
+          timeout 1500 python3 -I benchmarks/callgrind-probe/probe.py server/fang_server out stack.so
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

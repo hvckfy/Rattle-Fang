@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Count executed instructions per keep-alive request under Callgrind. Research only."""
 import json
+import os
 import re
 import socket
 import subprocess
@@ -27,9 +28,11 @@ def request(connection, name):
 def run(binary, name, requests, output):
     command = ["valgrind", "--tool=callgrind", "--cache-sim=yes", "--branch-sim=yes",
                f"--callgrind-out-file={output}", str(binary)]
+    environment = {**os.environ, "LD_PRELOAD": str(Path(sys.argv[3]).resolve())}
     log = output.with_suffix(".log")
     with log.open("wb") as errors:
-        server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                                  env=environment)
         try:
             ready = server.stdout.readline().split()
             if len(ready) != 2 or ready[0] != b"READY":
