@@ -14,7 +14,8 @@ take_one_more : (count : ℕ) (error : InputError) (rest : List InputError)
 take_one_more zero error rest some = grind
 take_one_more (suc count) error rest some = grind
 
-room_is_filled : (errors more : List InputError)
+-- Any kept errors are followed by exactly as many as the limit of 32 still allows.
+pub room_is_filled : (errors more : List InputError)
     → length errors ≤ 32
     → kept_all errors more ≡ errors ++ take (32 - length errors) more
 room_is_filled errors [] fits = grind (append-nil errors)

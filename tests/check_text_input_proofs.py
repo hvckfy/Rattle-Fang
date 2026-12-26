@@ -42,9 +42,10 @@ CONTRACTS = (
      "a record error without its field"),
 )
 
-# The contracts follow the constant, so only the theorem that states the limit as a number can reject this.
+# The contracts follow the constant, so only the theorems that state the limit as a number can reject this.
+# `first_errors_are_kept` follows from this lemma, where the induction meets the limit.
 LIMIT = (REPORT, "const ERROR_LIMIT: usize = 32;", "const ERROR_LIMIT: usize = 33;")
-LIMIT_THEOREM = "first_errors_are_kept"
+LIMIT_THEOREM = "room_is_filled"
 
 EQUIVALENT = (UNSIGNED, "if byte < b'0' || byte > b'9'", "if b'0' > byte || b'9' < byte")
 
