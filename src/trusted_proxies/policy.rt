@@ -80,7 +80,7 @@ impl Network {
 #[derive(Drop)]
 pub(super) struct Networks {
     entries: Vec<Network>,
-    ghost bounded: { length entries ≤ types.trusted_proxies-policy-NETWORK_LIMIT },
+    ghost bounded: { length entries ≤ 64 },
 }
 
 impl Networks {
@@ -94,7 +94,7 @@ impl Networks {
     /// Returns whether there was room for `network`.
     #[total]
     pub(super) fn push(&mut self, network: Network) -> bool
-        ensures { result ≡ ltb (length self.old.entries) types.trusted_proxies-policy-NETWORK_LIMIT }
+        ensures { result ≡ ltb (length self.old.entries) 64 }
         ensures entries { self.new.entries ≡ cond result (self.old.entries ++ [ network ]) self.old.entries }
     {
         if self.entries.len() >= NETWORK_LIMIT { return false; }
