@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "stream_server",
+    root = "stream_server.rt",
+    srcs = ["stream_server.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+    # A comparison of two builds must not hide one that only a weaker build could finish.
+    fallback = False,
+)
