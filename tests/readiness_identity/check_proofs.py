@@ -75,7 +75,8 @@ CRASH_LINE = LINE_PREFIX + (
     r"|segmentation fault\b|killed\b|traceback \(most recent call last\):|exception in thread\b)"
 )
 # Exact native inventory of this root revision: the independently observed
-# 293 existing root cases plus the 15 completion/route/ownership cases.
+# 293 existing root cases plus 15 completion/route/ownership cases and
+# the two preboxed completion owner cases.
 # Adding or removing a root native test requires an intentional update.
 NATIVE_NAMES = (
     "fang::a_full_send_buffer_does_not_change_the_response",
@@ -237,6 +238,8 @@ NATIVE_NAMES = (
     "fang::pool::completion::tests::actual_pool_completion_peer_reset_cancels_but_read_half_close_does_not",
     "fang::pool::completion::tests::actual_pool_completion_ready_busy_delete_failure_and_terminal_turn",
     "fang::pool::completion::tests::actual_pool_completion_stop_serializes_blocked_ready_and_claimed_publications",
+    "fang::pool::completion::tests::actual_preboxed_completion_dropped_before_registration_keeps_charge",
+    "fang::pool::completion::tests::actual_preboxed_completion_preserves_suffix_on_busy_and_stop",
     "fang::pool::completion::tests::busy_receiver_preserves_real_oneshot_wake_until_rearm",
     "fang::pool::completion::tests::producer_abandonment_rings_without_fake_ready_body",
     "fang::pool::deferred_source_at_last_live_turn_retires_without_invoking_callback",

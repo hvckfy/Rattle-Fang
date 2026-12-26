@@ -267,7 +267,7 @@ enum Next {
     StagedClose,
     Upgrade(Vec<u8>, websocket::EventHandler),
     Deferred(Box<suspend::Reply>),
-    Completion(Box<pool::completion::Reply>),
+    Completion(pool::PreparedCompletion),
 }
 
 /// The instant from which `Request::interruption` reports `Deadline`, measured from dispatch.
@@ -368,7 +368,7 @@ enum Wire {
     Stream(Vec<u8>, bool, protocol::Producer),
     Upgrade(Vec<u8>, websocket::EventHandler),
     Deferred(Box<suspend::Reply>),
-    Completion(Box<pool::completion::Reply>),
+    Completion(pool::PreparedCompletion),
 }
 
 fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
@@ -409,7 +409,7 @@ fn response_wire_mode<F: Fn() -> bool>(decision: Progress, service: &Service, re
                     }
                     let is_head = request.method() == b"HEAD";
                     let reuse = may_reuse() && request.permits_reuse(version);
-                    return Some(Wire::Completion(Box::new(pool::completion::Reply {
+                    return Some(Wire::Completion(pool::PreparedCompletion::new(pool::completion::Reply {
                         owner, version, is_head, reuse, may_close: matches!(next, Next::Close),
                     })));
                 }

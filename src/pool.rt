@@ -127,6 +127,21 @@ struct ParkedCompletion {
     registered: bool,
 }
 
+// The dispatch-to-park owner is already in its final private allocation.
+// The buffer is initially empty and the source has not been registered.
+// Neither the caller nor another completion can replace this owner.
+pub(super) struct PreparedCompletion {
+    pending: Box<Pending>,
+}
+
+impl PreparedCompletion {
+    pub(super) fn new(reply: completion::Reply) -> Self {
+        Self { pending: Box::new(Pending::Completion(ParkedCompletion {
+            reply, buffered: Vec::new(), registered: false,
+        })) }
+    }
+}
+
 impl ParkedCompletion {
     fn valid(&self, now: Instant) -> bool {
         now < self.reply.owner.deadline && self.reply.owner.nonce == self.reply.owner.receiver.nonce()
@@ -715,33 +730,43 @@ impl<'a> Pool<'a> {
 
     // Register the exact already-admitted receiver (a producer may have
     // published before ADD). Both descriptor tokens use the next real turn.
-    fn park_completion(&self, mut lease: Lease, input: &mut Input, reply: Box<completion::Reply>) {
+    fn park_completion(&self, mut lease: Lease, input: &mut Input, prepared: PreparedCompletion) {
         let turn = identity::advance(lease.turn);
         let Some(peer_token) = identity::pack(lease.index, turn, false) else { return self.release(lease); };
         let Some(source_token) = identity::pack(lease.index, turn, true) else { return self.release(lease); };
-        let source = reply.owner.receiver.fd();
-        let suffix = input.bytes[input.next..input.end].to_vec();
-        input.next = 0;
-        input.end = 0;
-        let mut pending = ParkedCompletion { reply: *reply, buffered: suffix, registered: false };
-        let mut slot = self.slots[lease.index].lock().unwrap();
-        let valid = identity::same_turn(slot.turn, lease.turn) && self.may_continue()
-            && !self.closed.load(Ordering::Acquire)
-            && matches!(Instant::try_now(), Ok(now) if pending.valid(now));
-        if valid {
-            lease.turn = turn;
-            slot.turn = turn;
-            // Old lasting peer reports cannot cancel a different turn.
-            slot.missed = false;
-            pending.registered = self.readiness.add(source, source_token).is_ok();
-            if pending.registered && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), peer_token).is_ok() {
-                lease.connection.deferred = Some(Box::new(Pending::Completion(pending)));
-                slot.parked = Some(lease.connection);
-                return;
-            }
+        let mut boxed = prepared.pending;
+        // End the borrow before handing the same allocation to the lease.
+        // Keep suffix allocation outside the slot lock, as before.
+        let (mut slot, armed) = {
+            let Pending::Completion(pending) = &mut *boxed else {
+                lease.connection.deferred = Some(boxed);
+                return self.release(lease);
+            };
+            let source = pending.reply.owner.receiver.fd();
+            pending.buffered = input.bytes[input.next..input.end].to_vec();
+            input.next = 0;
+            input.end = 0;
+            let mut slot = self.slots[lease.index].lock().unwrap();
+            let valid = identity::same_turn(slot.turn, lease.turn) && self.may_continue()
+                && !self.closed.load(Ordering::Acquire)
+                && matches!(Instant::try_now(), Ok(now) if pending.valid(now));
+            let armed = if valid {
+                lease.turn = turn;
+                slot.turn = turn;
+                // Old lasting peer reports cannot cancel a different turn.
+                slot.missed = false;
+                pending.registered = self.readiness.add(source, source_token).is_ok();
+                pending.registered && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), peer_token).is_ok()
+            } else { false };
+            (slot, armed)
+        };
+        if armed {
+            lease.connection.deferred = Some(boxed);
+            slot.parked = Some(lease.connection);
+            return;
         }
         drop(slot);
-        lease.connection.deferred = Some(Box::new(Pending::Completion(pending)));
+        lease.connection.deferred = Some(boxed);
         self.release(lease);
     }
 

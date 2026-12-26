@@ -458,7 +458,9 @@ mod tests {
                 pool.readiness.remove(lease.connection.stream.as_raw_fd()).unwrap();
             }
             pool.park_completion(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },
-                Box::new(Reply { owner, version: Version::V10, is_head: false, reuse: false, may_close: false }));
+                super::super::PreparedCompletion::new(Reply {
+                    owner, version: Version::V10, is_head: false, reuse: false, may_close: false,
+                }));
             assert_unanswered(&mut client);
             assert!(pool.is_empty());
             assert!(pool.claim(first).is_none());
@@ -480,6 +482,124 @@ mod tests {
             drop(next);
             assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 2, false));
         }
+    }
+
+    #[test]
+    fn actual_preboxed_completion_dropped_before_registration_keeps_charge() {
+        use super::super::{Pool, PreparedCompletion};
+        use crate::{CompletionConfig, ServerConfig, Service};
+        use crate::server::{assert_unanswered, requested};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let config = ServerConfig::default();
+        let stop = AtomicBool::new(false);
+        let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+        pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut client, stream) = requested(&listener);
+        pool.admit(stream, None, Instant::now());
+        let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
+        let lease = pool.claim(first).unwrap();
+        let mut admission = pool.completion_admission(&lease).unwrap();
+        admission.set_deadline(None, Duration::from_secs(5)).unwrap();
+        let (mut sender, owner) = admission.grant(1, |_| Ok(())).unwrap();
+        assert!(sender.set_status(Status::Created));
+        assert!(sender.append(b"x"));
+        let source = owner.receiver.fd();
+        let prepared = PreparedCompletion::new(Reply {
+            owner, version: Version::V10, is_head: false, reuse: false, may_close: false,
+        });
+        // The prepared owner is not yet a registered/parked lease.
+        drop(prepared);
+        assert!(sender.is_cancelled());
+        let issuer = pool.extra.as_ref().unwrap();
+        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
+        assert!(issuer.reserve_completion(1, &*pool.open, &stop).is_none());
+        // The actual producer keeps the descriptor live; it had no prior
+        // source registration to remove. A temporary registration proves it.
+        assert!(pool.readiness.remove(source).is_err());
+        pool.readiness.add(source, 7).unwrap();
+        pool.readiness.remove(source).unwrap();
+        pool.release(lease);
+        assert_unanswered(&mut client);
+        assert!(pool.is_empty());
+        assert!(!sender.publish().unwrap());
+        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+    }
+
+    #[test]
+    fn actual_preboxed_completion_preserves_suffix_on_busy_and_stop() {
+        use super::super::{identity, Pending, Pool, PreparedCompletion};
+        use crate::{CompletionConfig, Input, ServerConfig, Service};
+        use crate::server::{assert_unanswered, requested};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let config = ServerConfig::default();
+        let stop = AtomicBool::new(false);
+        let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+        pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut client, stream) = requested(&listener);
+        pool.admit(stream, None, Instant::now());
+        let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
+        let lease = pool.claim(first).unwrap();
+        let turn = identity::advance(lease.turn);
+        let token = identity::pack(0, turn, true).unwrap();
+        let mut admission = pool.completion_admission(&lease).unwrap();
+        admission.set_deadline(None, Duration::from_secs(5)).unwrap();
+        let (mut sender, owner) = admission.grant(1, |_| Ok(())).unwrap();
+        let source = owner.receiver.fd();
+        let nonce = owner.nonce;
+        let cell = sender.cell.as_ref().unwrap().clone();
+        assert!(sender.set_status(Status::Created));
+        assert!(sender.append(b"x"));
+        let prepared = PreparedCompletion::new(Reply {
+            owner, version: Version::V11, is_head: false, reuse: true, may_close: false,
+        });
+        const SUFFIX: &[u8] = b"GET /health HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n";
+        // Model the unread suffix in an already claimed input. This
+        // fixture checks its ownership, not parsing or pipeline wire order.
+        let mut input = Input { bytes: [0; 1024], next: 3, end: 3 + SUFFIX.len() };
+        input.bytes[3..input.end].copy_from_slice(SUFFIX);
+        pool.park_completion(lease, &mut input, prepared);
+        assert_eq!((input.next, input.end), (0, 0));
+        assert!(pool.claim(first).is_none());
+        let inspect = || {
+            let slot = pool.slots[0].lock().unwrap();
+            assert_eq!(slot.turn, turn);
+            let connection = slot.parked.as_ref().unwrap();
+            let pending = connection.deferred.as_ref().unwrap();
+            let Pending::Completion(pending) = &**pending else { panic!("expected completion"); };
+            assert!(pending.registered);
+            assert_eq!(pending.reply.owner.nonce, nonce);
+            assert_eq!(pending.reply.owner.receiver.fd(), source);
+            assert_eq!(pending.buffered.as_slice(), SUFFIX);
+        };
+        inspect();
+        assert!(sender.publish().unwrap());
+        assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
+        let lease = pool.claim(token).unwrap();
+        {
+            let _held = cell.state.lock().unwrap();
+            pool.resume_completion(lease, &mut input);
+        }
+        inspect();
+        assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
+        // Stop disposes the actual parked owner while preserving charge
+        // held by the test's remaining real Arc, not a second receiver.
+        stop.store(true, Ordering::Release);
+        pool.close();
+        assert_unanswered(&mut client);
+        assert!(pool.is_empty());
+        assert!(pool.claim(token).is_none());
+        assert!(pool.readiness.remove(source).is_err());
+        assert!(cell.cancelled.load(Ordering::Acquire));
+        let issuer = pool.extra.as_ref().unwrap();
+        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
+        drop(cell);
+        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
     }
 
     #[test]
