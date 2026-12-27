@@ -21,6 +21,9 @@ ENCODED = re.compile(rf"{ESCAPE.pattern}|({CHARACTER_REFERENCE})")
 BACKTICKS = re.compile(r"`+")
 ANGLE_TARGET = re.compile(r"<((?:\\.|[^<>\\\n])*)>")
 HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]+(.*?))?[ \t]*")
+# Leading whitespace, block quote markers and list markers, where a tab stands for columns.
+INDENTATION = re.compile(r"[ \t>]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*")
+LIST_ITEM = re.compile(r" {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?=\S)")
 THEMATIC_BREAK = re.compile(r" {0,3}([*_-])(?:[ \t]*\1){2,}[ \t]*")
 SETEXT_UNDERLINE = re.compile(r" {0,3}(?:=+|-+)[ \t]*")
 LINK_DEFINITION = re.compile(r" {0,3}\[(?!\^)(?:\\.|[^\[\]\\])+\]:")
@@ -113,11 +116,13 @@ def destinations(paragraph):
 
 
 def paragraphs(lines):
+    """Yield the first line number and the lines of each paragraph and heading, without code blocks."""
     fence = ""
-    list_indent = 0
+    list_indents = [0]
     previous_depth = 0
     paragraph = []
     for number, line in enumerate(lines, 1):
+        line = INDENTATION.sub(lambda match: match[0].expandtabs(4), line, count=1)
         if fence:
             container = re.match(rf"(?: {{0,3}}>[ \t]?){{{fence_depth}}}", line)
             if container:
@@ -132,36 +137,43 @@ def paragraphs(lines):
         prefix = re.match(r"(?: {0,3}>[ \t]?)*", line)[0]
         depth = prefix.count(">")
         body = line[len(prefix):]
-        previous_indent = list_indent
         if depth != previous_depth:
-            list_indent = 0
+            list_indents = [0]
         previous_depth = depth
-        if body.strip() and not body.startswith(" " * list_indent):
-            list_indent = 0
-        if THEMATIC_BREAK.fullmatch(body[list_indent:]):
+        open_indents = list_indents
+        if body.strip():
+            list_indents = [indent for indent in list_indents if body.startswith(" " * indent)]
+        content = body[list_indents[-1]:]
+        if THEMATIC_BREAK.fullmatch(content):
             if paragraph:
                 yield first, paragraph
                 paragraph = []
             continue
-        item = re.match(r" {0,3}(?:[-+*]|\d{1,9}[.)]) {1,4}(?=\S)", body)
-        if item:
-            list_indent = item.end()
-        content = body[list_indent:]
+        # An indented line continues an open paragraph; otherwise it is a code block.
+        if not paragraph and content.startswith("    "):
+            continue
+        is_item = False
+        while item := LIST_ITEM.match(content):
+            is_item = True
+            list_indents.append(list_indents[-1] + item.end())
+            content = content[item.end():]
         marker = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", content)
         heading = HEADING.fullmatch(content)
         if paragraph and (
-            not content.strip() or marker or item or heading
-            or depth != paragraph_depth or previous_indent != list_indent
+            not content.strip() or marker or is_item or heading or depth != paragraph_depth
         ):
             yield first, paragraph
             paragraph = []
-        elif paragraph and SETEXT_UNDERLINE.fullmatch(content):
-            yield first, paragraph
-            paragraph = []
-            continue
+        elif paragraph:
+            # The line continues the paragraph even when it is indented less than its list item.
+            list_indents = open_indents
+            if SETEXT_UNDERLINE.fullmatch(content):
+                yield first, paragraph
+                paragraph = []
+                continue
         if marker and (marker[1][0] == "~" or "`" not in marker[2]):
             fence = marker[1]
-            fence_depth, fence_indent = depth, list_indent
+            fence_depth, fence_indent = depth, list_indents[-1]
         elif heading:
             yield number, [content]
         elif content.strip():

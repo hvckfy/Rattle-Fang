@@ -7,8 +7,9 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { createSatteriMarkdownProcessor } from '@astrojs/markdown-satteri';
 import { markdownToHtml } from 'satteri';
+import { PAGE_TITLE_ID, readDocument } from './documents.mjs';
 import { rewriteLinks } from './links.mjs';
-import { readPage } from './pages.mjs';
+import { readPage, titleFailures } from './pages.mjs';
 
 const fixtures = JSON.parse(
   readFileSync(new URL('../../scripts/doc-link-fixtures.json', import.meta.url), 'utf8'),
@@ -19,39 +20,53 @@ for (const [name, text] of Object.entries(fixtures.files)) {
   mkdirSync(path.dirname(path.join(repoRoot, name)), { recursive: true });
   writeFileSync(path.join(repoRoot, name), text);
 }
-const staged = new Map(Object.entries(fixtures.pages).map(([source, id]) => [source, { id }]));
-const rewrite = (markdown) => rewriteLinks(markdown, 'README.md', { repoRoot, staged });
+const staged = new Map(
+  Object.entries(fixtures.pages).map(([source, id]) => [
+    source,
+    readDocument({ source, id }, fixtures.files[source]),
+  ]),
+);
+
+/** Stage the text as README.md, the way stage-docs.mjs does. */
+function stage(markdown) {
+  const document = readDocument({ source: 'README.md', id: 'index' }, markdown);
+  const site = { repoRoot, staged: new Map([...staged, ['README.md', document]]) };
+  return { document, ...rewriteLinks(document.body, document.source, site) };
+}
 const renderedLinks = (markdown) =>
   readPage(markdownToHtml(markdown).html).links.map(({ href }) => decodeURI(href));
 
 for (const { name, markdown, hrefs, error } of fixtures.links) {
   test(`link: ${name}`, () => {
     if (error) {
-      assert.throws(() => rewrite(markdown), (thrown) => thrown.message.includes(`: ${error}`));
+      assert.throws(() => stage(markdown), (thrown) => thrown.message.includes(`: ${error}`));
       return;
     }
-    const { body, links } = rewrite(markdown);
+    const { body, links } = stage(markdown);
     assert.deepEqual(links, hrefs);
     assert.deepEqual(renderedLinks(body), hrefs.map(decodeURI));
   });
 }
 
 const processor = await createSatteriMarkdownProcessor({ syntaxHighlight: false });
-for (const { markdown, anchors } of fixtures.headings) {
-  test(`heading ids: ${JSON.stringify(markdown)}`, async () => {
-    const { code } = await processor.render(markdown);
-    assert.deepEqual([...readPage(code).ids.keys()], anchors);
+for (const { markdown, ids, error } of fixtures.headings) {
+  test(`staged heading ids: ${JSON.stringify(markdown)}`, async () => {
+    const { document, body } = stage(markdown);
+    const { code } = await processor.render(body);
+    const page = readPage(`<h1 id="${PAGE_TITLE_ID}">${document.title}</h1>${code}`);
+    assert.deepEqual([...page.ids.keys()], ids);
+    assert.deepEqual(titleFailures(page, document), error ? [error] : []);
   });
 }
 
 test('links to missing, absolute and outside paths are refused', () => {
   for (const target of ['missing.md', '/Guide.md', '../Guide.md', 'docs/']) {
-    assert.throws(() => rewrite(`[Guide](${target})`), /no repository file/);
+    assert.throws(() => stage(`[Guide](${target})`), /no repository file/);
   }
 });
 
 test('labels, titles and text around a link are kept', () => {
-  const { body } = rewrite('A · [*See* \\] [x]](Guide.md \'a "b"\'), then `[c](Guide.md)`.');
+  const { body } = stage('A · [*See* \\] [x]](Guide.md \'a "b"\'), then `[c](Guide.md)`.');
   assert.equal(
     body,
     'A · [*See* \\] [x]](</Rattle-Fang/guide/> "a \\"b\\""), then `[c](Guide.md)`.',
@@ -59,7 +74,7 @@ test('labels, titles and text around a link are kept', () => {
 });
 
 test('images use the raw source and may be inside a link', () => {
-  const { body, links } = rewrite('[![Mark](Guide.md)](docs/Status.md)');
+  const { body, links } = stage('[![Mark](Guide.md)](docs/Status.md)');
   assert.deepEqual(links, ['/Rattle-Fang/status/']);
   assert.equal(
     body,
@@ -68,5 +83,5 @@ test('images use the raw source and may be inside a link', () => {
 });
 
 test('rattle fences use the Rust grammar', () => {
-  assert.equal(rewrite('```rattle\nlet rattle = 1;\n```').body, '```rust\nlet rattle = 1;\n```');
+  assert.equal(stage('```rattle\nlet rattle = 1;\n```').body, '```rust\nlet rattle = 1;\n```');
 });

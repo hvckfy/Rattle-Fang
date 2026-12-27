@@ -9,6 +9,7 @@ import { statSync } from 'node:fs';
 import path from 'node:path';
 import { markdownToMdast } from 'satteri';
 import { RAW_REPO_URL, REPO_BRANCH, REPO_URL, routeFor } from './docs-manifest.mjs';
+import { PAGE_TITLE_ID } from './documents.mjs';
 
 const EXTERNAL_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 const HTML_LINK_RE = /<(?:a|img)\b[^>]*\b(?:href|src)\s*=/i;
@@ -33,11 +34,16 @@ function hasUnrecognizedLink(text) {
 /** Site target of a link that is written relative to its canonical source file. */
 function siteTarget(target, source, isImage, { repoRoot, staged }) {
   if (!target) throw new Error(`${source}: empty link target`);
-  if (target.startsWith('#') || EXTERNAL_RE.test(target)) return target;
+  if (EXTERNAL_RE.test(target)) return target;
 
-  const [, pathname, suffix] = target.match(/^([^?#]*)([^]*)$/);
+  const [, pathname, query, fragment] = target.match(/^([^?#]*)([^#]*)([^]*)$/);
   const decoded = decodeURIComponent(pathname);
   const resolved = decoded ? path.posix.join(path.posix.dirname(source), decoded) : source;
+  const document = staged.get(resolved);
+  const linksToTitle =
+    document?.titleAnchor && decodeURIComponent(fragment.slice(1)) === document.titleAnchor;
+  const suffix = query + (linksToTitle ? `#${PAGE_TITLE_ID}` : fragment);
+  if (target.startsWith('#')) return suffix;
   if (
     path.posix.isAbsolute(decoded) ||
     resolved.startsWith('../') ||
@@ -46,8 +52,7 @@ function siteTarget(target, source, isImage, { repoRoot, staged }) {
     throw new Error(`${source}: no repository file for link target ${target}`);
   }
 
-  const doc = staged.get(resolved);
-  if (doc && !isImage) return routeFor(doc.id) + suffix;
+  if (document && !isImage) return routeFor(document.id) + suffix;
   const encoded = resolved.split('/').map(encodeURIComponent).join('/');
   const root = isImage ? RAW_REPO_URL : `${REPO_URL}/blob`;
   return `${root}/${REPO_BRANCH}/${encoded}${suffix}`;
@@ -56,8 +61,9 @@ function siteTarget(target, source, isImage, { repoRoot, staged }) {
 /**
  * Rewrite the links of a Markdown document and label ```rattle fences as Rust.
  *
- * `site` has the repository root and the map of staged documents by source path. Returns
- * the new Markdown and the target of every link, in document order.
+ * `site` has the repository root and the map of staged documents by source path. A link to
+ * the title of a staged document gets the id that the rendered title has. Returns the new
+ * Markdown and the target of every link, in document order.
  */
 export function rewriteLinks(markdown, source, site) {
   const edits = [];

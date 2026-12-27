@@ -40,7 +40,7 @@ During staging:
   HTML links. Use inline Markdown links. `scripts/check-docs.py` in the repository root
   applies the same rules to all tracked Markdown, and both checkers run the cases in
   `scripts/doc-link-fixtures.json`.
-- Frontmatter is generated: the first H1 becomes the page title, the first
+- Frontmatter is generated: the H1 that starts a document becomes the page title, the first
   substantive paragraph becomes the description, and the edit link points at the
   canonical source file. The README renders as a splash landing page whose hero
   tagline is derived from its intro paragraph.
@@ -51,12 +51,23 @@ During staging:
   dialect uses Rust syntax; Shiki ships no Rattle grammar). This is a display
   choice only.
 
-After the build, `scripts/check-dist.mjs` parses the rendered pages. Every site link,
-including the sidebar, must lead to a rendered page and to an existing `id`; an `id`
-must be unique; assets must stay under the base path. The links in the prose of each
-page must match the targets that its canonical source resolves to. The landing page must
-have its getting started action in the main block. The anchors are the ids that Astro
-generates, so the page title has the id `_top` instead of a heading anchor.
+The page title has the id `_top` on the site, not the heading anchor that GitHub gives it.
+Staging points links to a title at `_top`. GitHub also counts the title when it numbers
+repeated headings, and Astro does not. The page check therefore refuses a heading that
+repeats the title of its page.
+
+After the build, `scripts/check-dist.mjs` parses the page of each document in the table and
+checks that:
+
+- the title is the only `h1` and has the id `_top`, and every `id` is unique;
+- each link to this site, including the sidebar, leads to one of these pages and to an
+  existing `id`;
+- the links in the prose match the targets that the canonical source resolves to;
+- a root-relative `href` or `src` of any other element starts with the base path;
+- the landing page has its getting started action in the main block.
+
+It does not request external links, look for the asset files or check other pages, such as
+the 404 page.
 
 Search (Pagefind), light/dark/auto themes, syntax highlighting with copy buttons,
 and responsive layout are Starlight built-ins. The Fang identity is a restrained
@@ -67,8 +78,8 @@ CSS palette override plus the SVG mark in `src/assets/` and `public/favicon.svg`
 Requires Node `24.24.0` (see `.nvmrc`). Direct dependencies are pinned exactly:
 `astro@7.5.2` and `@astrojs/starlight@0.43.3`. `package-lock.json` is committed;
 the hosted workflow installs exactly its locked dependency tree with `npm ci`.
-The scripts and tests import `satteri` and `@astrojs/markdown-satteri` from that tree,
-where Starlight already requires them. They are not direct dependencies.
+The scripts and tests import `satteri`, `github-slugger` and `@astrojs/markdown-satteri` from
+that tree, where Astro or Starlight already requires them. They are not direct dependencies.
 
 ```sh
 npm run build    # stage canonical docs, then astro build -> dist/

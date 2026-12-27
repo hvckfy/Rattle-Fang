@@ -5,8 +5,8 @@
 // Git-ignored `src/content/docs/` directory using the known route IDs from
 // docs-manifest.mjs. For each source it:
 //
-// - extracts the first H1 as the page title (Starlight renders the title, so the
-//   Markdown H1 is removed to avoid duplication)
+// - uses the H1 that starts the document as the page title (Starlight renders the
+//   title, so the Markdown H1 is removed) and points links to it at the title id
 // - rewrites links resolved against the original repository path: staged
 //   documents map to base-prefixed site routes with query/hash preserved, other
 //   repository files map to GitHub source URLs on the default branch, and
@@ -21,34 +21,22 @@
 // fences are highlighted with the Rust grammar: Rattle's Rust dialect uses Rust
 // syntax, and Shiki has no Rattle grammar. This is a display choice only.
 
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  DOCS,
   REPO_BRANCH,
   REPO_URL,
   ROADMAP_BENCHMARKS_ANCHOR,
   ROADMAP_BENCHMARKS_TASK,
   routeFor,
 } from './docs-manifest.mjs';
+import { readDocuments } from './documents.mjs';
 import { rewriteLinks } from './links.mjs';
 
 const siteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(siteDir, '..');
 const outDir = path.join(siteDir, 'src', 'content', 'docs');
-
-/** Remove the first H1; Starlight renders the frontmatter title instead. */
-function extractTitle(body, fallback) {
-  const lines = body.split('\n');
-  const index = lines.findIndex((line) => /^#\s+/.test(line));
-  if (index === -1) return { title: fallback, body };
-  const title = lines[index].replace(/^#\s+/, '').replace(/\s+#+\s*$/, '').trim();
-  lines.splice(index, 1);
-  if (lines[index] === '') lines.splice(index, 1);
-  return { title: title || fallback, body: lines.join('\n').replace(/^\n+/, '') };
-}
 
 function toPlainText(markdown) {
   return markdown
@@ -130,31 +118,19 @@ function frontmatterFor(doc, title, description, tagline) {
 }
 
 async function main() {
-  const staged = new Map();
-  for (const doc of DOCS) {
-    if (!existsSync(path.join(repoRoot, doc.source))) {
-      if (doc.optional) {
-        console.log(`skip ${doc.source} (not tracked; /${doc.id}/ route omitted)`);
-        continue;
-      }
-      throw new Error(`Canonical source missing: ${doc.source}`);
-    }
-    staged.set(doc.source, doc);
-  }
+  const staged = readDocuments(repoRoot);
 
   // The output directory is fully generated; wipe it so removed sources never linger.
   await rm(outDir, { recursive: true, force: true });
 
   for (const doc of staged.values()) {
-    const raw = await readFile(path.join(repoRoot, doc.source), 'utf8');
-    let { title, body } = extractTitle(raw, doc.fallbackTitle);
-    if (doc.id === 'roadmap') body = injectRoadmapAnchor(body);
-    ({ body } = rewriteLinks(body, doc.source, { repoRoot, staged }));
+    const source = doc.id === 'roadmap' ? injectRoadmapAnchor(doc.body) : doc.body;
+    const { body } = rewriteLinks(source, doc.source, { repoRoot, staged });
 
     const paragraph = firstParagraphText(body);
     const description = paragraph ? clamp(paragraph, 200) : undefined;
     const tagline = doc.splash ? heroTagline(body) : undefined;
-    const output = frontmatterFor(doc, title, description, tagline) + body;
+    const output = frontmatterFor(doc, doc.title, description, tagline) + body;
 
     const destination = path.join(outDir, `${doc.id}.md`);
     await mkdir(path.dirname(destination), { recursive: true });

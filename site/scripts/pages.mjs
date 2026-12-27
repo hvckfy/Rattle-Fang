@@ -1,17 +1,22 @@
-// Reads rendered pages with an HTML parser and checks their links, anchors and assets.
+// Reads the rendered pages of canonical documents with an HTML parser. Checks their
+// titles, ids and links to rendered pages, and the base path of their assets.
 
 import { htmlToHast } from 'satteri';
 import { SITE_BASE, SITE_ORIGIN } from './docs-manifest.mjs';
+import { PAGE_TITLE_ID } from './documents.mjs';
+
+const textOf = (node) => node.value ?? (node.children ?? []).map(textOf).join('');
 
 /**
- * Collect the ids, links, asset targets and h1 count of a page in one walk.
+ * Collect the ids, h1 elements, links and asset targets of a page. An asset target is the
+ * `href` or `src` of any element other than a link.
  *
  * The region of a link is `content` for canonical prose, `heading` for the anchor link
  * that Starlight adds to a heading, `main` for the rest of the main block, such as the
  * landing page actions, and `navigation` for everything else.
  */
 export function readPage(html) {
-  const page = { ids: new Map(), links: [], assets: [], primaryHeadings: 0 };
+  const page = { ids: new Map(), links: [], assets: [], titles: [] };
   const visit = (node, parentRegion) => {
     let region = parentRegion;
     if (node.type === 'element') {
@@ -19,7 +24,7 @@ export function readPage(html) {
       if (node.tagName === 'main') region = 'main';
       if (className.includes('sl-markdown-content')) region = 'content';
       if (className.includes('sl-anchor-link')) region = 'heading';
-      if (node.tagName === 'h1') page.primaryHeadings += 1;
+      if (node.tagName === 'h1') page.titles.push({ id, text: textOf(node) });
       if (id !== undefined) page.ids.set(id, (page.ids.get(id) ?? 0) + 1);
       if (node.tagName === 'a') {
         if (href !== undefined) page.links.push({ href, region });
@@ -37,11 +42,30 @@ export function hasLink(page, region, target) {
   return page.links.some((link) => link.region === region && link.href === target);
 }
 
-/** Problems of one page. `pages` maps the route of every rendered page to its `readPage` result. */
-export function pageFailures(route, pages) {
-  const { ids, links, assets, primaryHeadings } = pages.get(route);
+/**
+ * Check the rendered title of a document.
+ *
+ * GitHub counts the title when it numbers repeated headings, but Starlight does not. A
+ * heading that repeats the title would have different anchors on both, so it is refused.
+ */
+export function titleFailures({ titles, ids }, { title, titleAnchor }) {
   const failures = [];
-  if (primaryHeadings === 0) failures.push('no primary heading');
+  if (titles.length !== 1 || titles[0].id !== PAGE_TITLE_ID || titles[0].text !== title) {
+    failures.push(`the only h1 must be "${title}" with the id ${PAGE_TITLE_ID}`);
+  }
+  if (ids.has(titleAnchor)) failures.push(`a heading repeats the title anchor: ${titleAnchor}`);
+  return failures;
+}
+
+/**
+ * Check the ids of a page, its links to this site and the base path of its assets.
+ *
+ * `pages` maps the route of every rendered page to its `readPage` result. External links
+ * and the existence of asset files are not checked.
+ */
+export function pageFailures(route, pages) {
+  const { ids, links, assets } = pages.get(route);
+  const failures = [];
   for (const [id, count] of ids) {
     if (count > 1) failures.push(`duplicate id: ${id}`);
   }

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { DOCS, SITE_BASE, routeFor } from './docs-manifest.mjs';
-import { contentLinkFailures, hasLink, pageFailures, readPage } from './pages.mjs';
+import { contentLinkFailures, hasLink, pageFailures, readPage, titleFailures } from './pages.mjs';
 
 const home = routeFor('index');
 const guide = routeFor('getting-started');
@@ -49,7 +49,7 @@ test('an anchor must be the id of exactly one element', () => {
   assert.deepEqual(failuresOf(document('<p id="a"></p><p id="a"></p>')), ['duplicate id: a']);
 });
 
-test('site links and assets must stay under the base path and lead to a rendered page', () => {
+test('site links must lead to a rendered page and assets must use the base path', () => {
   assert.deepEqual(failuresOf(document('<a href="#_top">Top</a><a href="https://example.com/x">X</a>')), []);
   assert.deepEqual(failuresOf(document('<a href="/getting-started/">Start</a>')), [
     'no rendered page for link: /getting-started/',
@@ -57,7 +57,19 @@ test('site links and assets must stay under the base path and lead to a rendered
   assert.deepEqual(failuresOf(document('<img src="/fang.svg">')), [
     'asset outside the site base: /fang.svg',
   ]);
-  assert.deepEqual(failuresOf('<!doctype html><title>Fang</title><p>&lt;h1>'), ['no primary heading']);
+});
+
+test('the document title must be the only h1 and have the title id', () => {
+  const failures = (html) => titleFailures(readPage(html), { title: 'Fang', titleAnchor: 'fang' });
+  assert.deepEqual(failures(document('')), []);
+  for (const html of [
+    '<title>Fang</title><p>&lt;h1 id="_top">Fang</p>',
+    '<h1 id="fang-page">Fang</h1>',
+    '<h1 id="_top">Other</h1>',
+    document('<h1>Second</h1>'),
+  ]) {
+    assert.equal(failures(html).length, 1, html);
+  }
 });
 
 test('rendered prose must have the links of its source, in order', () => {
