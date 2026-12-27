@@ -26,12 +26,12 @@ Artifacts contain exact binary hashes, dependency lock provenance, runner detail
 
 ## Samples, failures and interrupted runs
 
-Each sample is independent: a failed one is recorded and the series continues. The runner reads the client's report once and accepts only its exact fields, types and counts, up to 16 MiB.
+Each sample is independent: a failed one is recorded and the series continues. The runner reads the client's report once and accepts only its exact fields and types, up to 16 MiB. The operation counts, the phase order and the close counts must be possible for the client: it stops at its first incomplete phase, and it observes shutdown only after all phases are complete.
 
 | File | Content |
 | --- | --- |
 | `<budget>-<sessions>-<repetition>-<server>/sample.json` | One finished sample with all its latencies, or its failure. It replaces the client's `report.json` when that report is valid. |
-| `progress.jsonl` | The metadata, then one line for each finished sample: its row without latencies and operation errors, and the size and SHA-256 of its `sample.json`. |
+| `progress.jsonl` | The metadata, then the name, size and SHA-256 of each saved sample. It holds no results. |
 | `results.json` | `metadata` and all `samples`, joined once at the end from the verified sample files. |
 | `comparison.md` | The summary tables. |
 
@@ -40,13 +40,23 @@ A failed sample has the first known cause in `Error` and one `FailureCategory`:
 - `shutdown`: at least one session ended with an invalid response or a timeout.
 - `client`: the client reported another failure.
 - `runner`: the runner saw a process, listener or affinity failure that the client did not report.
-- `report`: both processes ended normally, but the report is missing or malformed.
+- `report`: the runner saw no failure, but the report is missing or malformed.
 
 `RunnerError` adds what the runner saw when the client gave the cause. `ReportError` explains a missing or malformed report, `RawReport` holds the first 4 KiB of a malformed one, and its `report.json` stays in the sample directory, cut at 16 MiB.
 
-In the lifecycle table, the close counts cover every attempt that reached shutdown, including failed attempts. `n/a` means that no attempt reached it, which is not the same as zero. The median stop time uses only passed samples, and `Stop time samples` gives their number. Failed samples never enter the phase table, and no table ranks the servers.
+In the lifecycle table, the close counts cover every attempt with a usable report that observed shutdown, including failed attempts. In such a report each session counts exactly once. An attempt with a missing or malformed report appears under `No usable report`. It can have reached shutdown, but its close outcomes are unknown and not counted. `n/a` means that no report observed shutdown, which is not the same as zero. The median stop time uses only passed samples, and `Stop time samples` gives their number. Failed samples never enter the phase table, and no table ranks the servers.
 
-`sample.json` and `results.json` appear only when complete. After an interruption, every finished sample is still in its own file, and `results.json` and `comparison.md` are absent. To continue on the same host with the same binaries, repeat the command with `--resume`. The runner checks the metadata, the sample order and each file against `progress.jsonl`, keeps finished samples, failed ones included, and discards and repeats only the unfinished one. `metadata.replayed_samples` and the summary then show how many samples come from before the interruption. The hosted workflow does not resume; its artifact keeps the finished samples of a stopped run.
+A sample is finished in this order: the runner writes `sample.json` under a temporary name and renames it, removes the valid `report.json`, and adds the line to `progress.jsonl`. After the last sample it writes `results.json` and then `comparison.md`, each through a temporary name. If the runner process stops, every sample with a `sample.json` is therefore kept, failed ones included. The files are not synced to the disk, so this does not cover a crash of the host.
+
+To continue, repeat the command with `--resume`:
+
+- The metadata must be equal: commit, CPU model, CPU placement, clock ticks, listener queue, kernel, runner image, tool versions, dependency locks and binary digests. This detects a changed setup, but it does not prove that the host is the same machine or has the same load. Resume only on the same host.
+- Each indexed file must match its size and SHA-256. A sample that was saved but not indexed has no recorded digest. Both kinds must be the scheduled sample, have a report that the client can produce, and have an outcome that follows from it. The summary uses these files, not the index.
+- A `report.json` that is still beside its saved copy is removed if both are equal.
+- The sample that was not saved is discarded and runs again. Any other mismatch stops the command and changes no result.
+- `metadata.replayed_samples` and the summary show how many samples were not run by the last command.
+
+The checks find accidental damage and mixed runs. They do not authenticate the files. The hosted workflow does not resume; its artifact keeps the saved samples of a stopped run.
 
 ## Verified matched result
 

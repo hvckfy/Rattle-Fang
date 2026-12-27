@@ -19,10 +19,17 @@ CLIENTS = (64, 256, 1024)
 REPETITIONS = 3
 SERVER_TIMEOUT = 15
 SAMPLE_TIMEOUT = 150
-PHASES = ("upgrade", "idle", "mixed_http", "text", "binary", "ping")
+HTTP_PROBES = 4096
+PHASE_MESSAGES = 65536
 REPORT_LIMIT = 16 * 2**20  # The largest matched report holds about 202,000 latencies in about 2 MiB.
 EXCERPT_LIMIT = 4096
 INDEX = "progress.jsonl"
+
+
+def phase_operations(sessions):
+    """Return the operations that the client expects in each phase, in its phase order."""
+    return {"upgrade": sessions, "idle": 0, "mixed_http": HTTP_PROBES,
+            "text": PHASE_MESSAGES, "binary": PHASE_MESSAGES, "ping": PHASE_MESSAGES}
 
 
 def is_text(value):
@@ -38,6 +45,10 @@ def is_count(value):
     return type(value) is int and 0 <= value < 2**64
 
 
+def is_exit_code(value):
+    return type(value) is int
+
+
 def is_number(value):
     # Go writes a whole float without a fraction.
     return is_count(value) or type(value) is float and math.isfinite(value) and value >= 0
@@ -45,6 +56,10 @@ def is_number(value):
 
 def is_affinity(value):
     return is_text(value) and re.fullmatch(r"(\d{1,4}(-\d{1,4})?(,\d{1,4}(-\d{1,4})?)*)?", value) is not None
+
+
+def is_object(value):
+    return type(value) is dict
 
 
 def optional(valid):
@@ -69,12 +84,19 @@ PHASE = {
 }
 REPORT = {
     "Status": is_text, "Error": is_text, "Sessions": is_count, "ReadyServer": PROCESS, "ReadyClient": PROCESS,
-    "Phases": items(lambda value: type(value) is dict), "OriginStatus": is_count, "MaximumEcho": is_flag,
+    "Phases": items(is_object), "OriginStatus": is_count, "MaximumEcho": is_flag,
     "OversizeCloseCode": is_count, "OversizeResult": is_text, "OverflowStatus": is_count,
     "ShutdownObserved": is_flag, "ShutdownGoingAway": is_count, "ShutdownAbrupt": is_count,
     "ShutdownInvalid": is_count, "ShutdownSeconds": is_number,
     "SlowReaderFrames": is_count, "SlowReaderOutcome": is_text, "SlowReaderHTTPNS": is_count,
 }
+# What a sample records besides its scheduled identity. `conclude` derives the rest.
+EVIDENCE = {
+    "ListenerSendQ": is_count, "ServerExitCode": is_exit_code, "ClientExitCode": is_exit_code,
+    "ShutdownWallSeconds": is_number, "RunnerError": is_text, "ReportError": is_text, "RawReport": is_text,
+    "Metrics": is_object,
+}
+INDEX_ENTRY = {"Sample": is_text, "Bytes": is_count, "SHA256": is_text}
 
 
 def check_shape(value, shape, where):
@@ -88,33 +110,58 @@ def check_shape(value, shape, where):
             raise ValueError(f"{where}.{name} has an invalid value")
 
 
+def decode(raw):
+    try:
+        return json.loads(raw.decode())
+    except RecursionError:
+        raise ValueError("JSON is nested too deeply") from None
+
+
+def check_phases(phases, sessions):
+    """Check the operation counts, and return whether the client completed all phases.
+
+    The client stops at its first incomplete phase, so only the last one can be incomplete. Each error costs at least
+    one expected operation. A failed process observation can leave a phase without either."""
+    operations = list(phase_operations(sessions).items())
+    if len(phases) > len(operations):
+        raise ValueError("report has too many phases")
+    complete = True
+    for phase, (name, expected) in zip(phases, operations):
+        check_shape(phase, PHASE, f"report phase {name}")
+        if not complete:
+            raise ValueError(f"report continues with {name} after an incomplete phase")
+        if (phase["Name"], phase["Expected"]) != (name, expected):
+            raise ValueError(f"report does not have the expected {name} phase")
+        errors = len(phase["Errors"] or [])
+        if phase["Success"] != len(phase["LatencyNS"] or []) or phase["Success"] + errors > expected:
+            raise ValueError(f"report phase {name} has inconsistent operation counts")
+        complete = phase["Success"] == expected
+    return complete and len(phases) == len(operations)
+
+
+def check_report(report, sessions):
+    """Raise ValueError unless the client can produce this report for `sessions` sessions."""
+    check_shape(report, REPORT, "report")
+    if report["Sessions"] != sessions:
+        raise ValueError("report has a different session count")
+    completed = check_phases(report["Phases"] or [], sessions)
+    observed = report["ShutdownObserved"]
+    if observed and not completed:
+        raise ValueError("report observed shutdown before all phases were complete")
+    ended = report["ShutdownGoingAway"] + report["ShutdownAbrupt"] + report["ShutdownInvalid"]
+    if ended != (sessions if observed else 0):
+        raise ValueError("report does not count each observed shutdown once")
+    passed = observed and report["ShutdownInvalid"] == 0
+    if report["Status"] != ("passed" if passed else "failed") or passed == bool(report["Error"]):
+        raise ValueError("report status does not match its outcome")
+
+
 def parse_report(raw, sessions):
     """Return the client's report, or raise ValueError unless it is complete and consistent."""
     if len(raw) > REPORT_LIMIT:
         raise ValueError(f"report exceeds {REPORT_LIMIT} bytes")
-    try:
-        report = json.loads(raw.decode())
-    except RecursionError:
-        raise ValueError("report is nested too deeply") from None
-    check_shape(report, REPORT, "report")
-    phases = report["Phases"] or []
-    for position, phase in enumerate(phases):
-        check_shape(phase, PHASE, f"report.Phases[{position}]")
-        if phase["Success"] != len(phase["LatencyNS"] or []):
-            raise ValueError(f"report.Phases[{position}] does not have one latency for each success")
-    names = tuple(phase["Name"] for phase in phases)
-    if names != PHASES[:len(names)]:
-        raise ValueError("report has unexpected phases")
-    if report["Sessions"] != sessions:
-        raise ValueError("report has a different session count")
-    ended = report["ShutdownGoingAway"] + report["ShutdownAbrupt"] + report["ShutdownInvalid"]
-    if ended != (sessions if report["ShutdownObserved"] else 0):
-        raise ValueError("report does not count each observed shutdown once")
-    if report["Status"] == "passed":
-        if report["Error"] or names != PHASES or not report["ShutdownObserved"] or report["ShutdownInvalid"]:
-            raise ValueError("passed report is incomplete or has a failure")
-    elif report["Status"] != "failed" or not report["Error"]:
-        raise ValueError("report has no valid outcome")
+    report = decode(raw)
+    check_report(report, sessions)
     return report
 
 
@@ -143,25 +190,43 @@ def affinity_failure(row):
     return None
 
 
-def settle(row, runner_error):
-    """Set the status, and for a failure its category and first known cause.
+def conclude(row):
+    """Return the sample with the outcome that follows from its evidence.
 
-    The client's own reason explains its nonzero exit, so it comes before the runner's error."""
+    A failure has a category and its first known cause. The client's own reason explains its nonzero exit, so it comes
+    before the runner's error."""
     metrics = row.get("Metrics")
     if metrics and metrics["Status"] == "failed":
-        row["FailureCategory"] = "shutdown" if metrics["ShutdownInvalid"] else "client"
-        row["Error"] = metrics["Error"][:EXCERPT_LIMIT]
-        if runner_error:
-            row["RunnerError"] = runner_error
-        return
-    if metrics and not runner_error:
-        runner_error = affinity_failure(row)
-    if runner_error:
-        row["FailureCategory"], row["Error"] = "runner", runner_error
+        category = "shutdown" if metrics["ShutdownInvalid"] else "client"
+        error = metrics["Error"][:EXCERPT_LIMIT]
+    elif "RunnerError" in row:
+        category, error = "runner", row["RunnerError"]
     elif not metrics:
-        row["FailureCategory"], row["Error"] = "report", row["ReportError"]
+        category, error = "report", row["ReportError"]
     else:
-        row["Status"] = "passed"
+        category, error = "runner", affinity_failure(row)
+        if error is None:
+            return {**row, "Status": "passed"}
+    return {**row, "Status": "failed", "FailureCategory": category, "Error": error}
+
+
+def parse_sample(raw, identity):
+    """Return a saved sample, or raise ValueError unless it is the scheduled one and its outcome follows from its evidence."""
+    row = decode(raw)
+    if type(row) is not dict or {key: row.get(key) for key in identity} != identity:
+        raise ValueError("not the scheduled sample")
+    evidence = {key: row[key] for key in EVIDENCE if key in row}
+    check_shape(evidence, {key: EVIDENCE[key] for key in evidence}, "sample")
+    if "Metrics" in evidence:
+        check_report(evidence["Metrics"], identity["Sessions"])
+    if "RunnerError" not in evidence:
+        # Without a runner error, both processes ended normally and the client's report was read.
+        finished = {"ListenerSendQ", "ShutdownWallSeconds", "ServerExitCode", "ClientExitCode"} <= evidence.keys()
+        if not finished or evidence["ServerExitCode"] or evidence["ClientExitCode"] or not {"Metrics", "ReportError"} & evidence.keys():
+            raise ValueError("sample has incomplete evidence")
+    if row != conclude({**identity, **evidence}):
+        raise ValueError("sample outcome does not follow from its evidence")
+    return row
 
 
 def wait_ready(process, stdout):
@@ -222,23 +287,22 @@ def stop(process, name):
         raise RuntimeError(f"{name} exited with {code}")
 
 
-def sample(binary, client, output, framework, budget, repetition, clients, server_cpus, client_cpus, ticks, backlog):
+def sample(identity, output, binaries, ticks, backlog):
+    """Run one fresh process pair in the new directory `output` and return its row."""
     output.mkdir()
+    clients = identity["Sessions"]
+    server_cpus = identity["RequestedServerCPUs"]
+    client_cpus = identity["RequestedClientCPUs"]
     ready = output / "shutdown.ready"
     report_file = output / "report.json"
     server_output = output / "server.stdout.log"
     env = {**os.environ, "GOMAXPROCS": str(len(server_cpus)), "TOKIO_WORKER_THREADS": str(len(server_cpus))}
-    row = {
-        "Framework": framework, "Budget": budget, "Repetition": repetition,
-        "Sessions": clients, "RequestedServerCPUs": list(server_cpus),
-        "RequestedClientCPUs": list(client_cpus), "Status": "failed",
-    }
+    row = dict(identity)
     server = None
     load = None
-    runner_error = None
     try:
         with server_output.open("wb") as out, (output / "server.stderr.log").open("wb") as log:
-            server = subprocess.Popen(["taskset", "-c", affinity_string(server_cpus), str(binary)],
+            server = subprocess.Popen(["taskset", "-c", affinity_string(server_cpus), str(binaries[identity["Framework"]])],
                                       stdout=out, stderr=log, stdin=subprocess.PIPE, env=env)
         port = wait_ready(server, server_output)
         observed = listener_backlog(port)
@@ -247,7 +311,7 @@ def sample(binary, client, output, framework, budget, repetition, clients, serve
             raise RuntimeError(f"listener Send-Q {observed}, expected {backlog}")
         env["GOMAXPROCS"] = str(len(client_cpus))
         with (output / "client.stdout.log").open("wb") as out, (output / "client.stderr.log").open("wb") as log:
-            load = subprocess.Popen(["taskset", "-c", affinity_string(client_cpus), str(client),
+            load = subprocess.Popen(["taskset", "-c", affinity_string(client_cpus), str(binaries["client"]),
                                      "-port", str(port), "-pid", str(server.pid), "-clients", str(clients),
                                      "-ticks", str(ticks), "-server-cpus", str(len(server_cpus)),
                                      "-client-cpus", str(len(client_cpus)), "-output", str(report_file),
@@ -270,7 +334,7 @@ def sample(binary, client, output, framework, budget, repetition, clients, serve
         stop(server, "server")
         row["ShutdownWallSeconds"] = time.monotonic() - shutdown
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        runner_error = str(error)
+        row["RunnerError"] = str(error)
     finally:
         if load is not None and load.poll() is None:
             load.kill()
@@ -287,8 +351,7 @@ def sample(binary, client, output, framework, budget, repetition, clients, serve
     if load is not None:
         row["ClientExitCode"] = load.returncode
         attach_report(row, report_file)
-    settle(row, runner_error)
-    return row
+    return conclude(row)
 
 
 def encode(value):
@@ -303,30 +366,8 @@ def replace_file(path, parts):
     partial.replace(path)
 
 
-def commit_sample(directory, row):
-    """Write a finished sample, the only file with its latencies, and return its index entry."""
-    raw = encode(row)
-    replace_file(directory / "sample.json", [raw])
-    if "Metrics" in row:
-        # sample.json now holds every value of the valid report.
-        (directory / "report.json").unlink(missing_ok=True)
-    return index_entry(directory.name, raw, row)
-
-
-def index_entry(name, raw, row):
-    """Identify the sample's file and repeat its row without the per-operation arrays."""
-    if "Metrics" in row:
-        phases = [{key: value for key, value in phase.items() if key not in ("LatencyNS", "Errors")}
-                  for phase in row["Metrics"]["Phases"] or []]
-        row = {**row, "Metrics": {**row["Metrics"], "Error": row["Metrics"]["Error"][:EXCERPT_LIMIT], "Phases": phases}}
-    return {"Sample": name, "Bytes": len(raw), "SHA256": hashlib.sha256(raw).hexdigest(), "Row": row}
-
-
-def read_sample(output, entry):
-    raw = (output / entry["Sample"] / "sample.json").read_bytes()
-    if len(raw) != entry["Bytes"] or hashlib.sha256(raw).hexdigest() != entry["SHA256"]:
-        raise RuntimeError(f"{entry['Sample']}/sample.json differs from its index entry")
-    return raw
+def index_entry(name, raw):
+    return {"Sample": name, "Bytes": len(raw), "SHA256": hashlib.sha256(raw).hexdigest()}
 
 
 def append_index(output, value):
@@ -334,69 +375,99 @@ def append_index(output, value):
         index.write(encode(value) + b"\n")
 
 
-def resume_index(output, metadata, names):
-    """Return the entries of an interrupted series and clear its unfinished sample.
+def commit_sample(output, name, row):
+    """Save a finished sample, drop the report that it now contains, and index it. Return its index entry."""
+    raw = encode(row)
+    replace_file(output / name / "sample.json", [raw])
+    if "Metrics" in row:
+        (output / name / "report.json").unlink()
+    entry = index_entry(name, raw)
+    append_index(output, entry)
+    return entry
 
-    The metadata, the order of the samples and the identity of every sample file must match."""
+
+def read_sample(output, entry):
+    raw = (output / entry["Sample"] / "sample.json").read_bytes()
+    if index_entry(entry["Sample"], raw) != entry:
+        raise ValueError(f"{entry['Sample']}/sample.json differs from its index entry")
+    return raw
+
+
+def replay_sample(name, raw, identity, directory):
+    """Return the row of a saved sample. Remove a report that an interruption left beside its saved copy."""
+    try:
+        row = parse_sample(raw, identity)
+        report = directory / "report.json"
+        if "Metrics" in row and report.exists():
+            if parse_report(report.read_bytes(), identity["Sessions"]) != row["Metrics"]:
+                raise ValueError("report.json differs from the saved report")
+            report.unlink()
+    except ValueError as error:
+        raise ValueError(f"{name}: {error}") from error
+    return row
+
+
+def summary_row(row):
+    """Return the row without its per-operation arrays, which the summary does not need."""
+    if "Metrics" not in row:
+        return row
+    phases = [{key: value for key, value in phase.items() if key not in ("LatencyNS", "Errors")}
+              for phase in row["Metrics"]["Phases"] or []]
+    return {**row, "Metrics": {**row["Metrics"], "Phases": phases}}
+
+
+def resume_series(output, metadata, schedule):
+    """Return the index entries and summary rows of an interrupted series, and clear its unfinished sample.
+
+    The index only names and identifies the saved samples. Every row comes from its verified file."""
     path = output / INDEX
     raw = path.read_bytes()
     complete = raw[:raw.rfind(b"\n") + 1]
     if not complete:
-        raise RuntimeError("the interrupted series has no complete index entry")
-    header, *entries = map(json.loads, complete.splitlines())
-    if header != json.loads(encode(metadata)):
-        raise RuntimeError("the interrupted series has different metadata")
-    if [entry["Sample"] for entry in entries] != names[:len(entries)]:
-        raise RuntimeError("the interrupted series has a different sample order")
+        raise ValueError("the interrupted series has no complete index entry")
+    header, *entries = map(decode, complete.splitlines())
+    if header != decode(encode(metadata)):
+        raise ValueError("the interrupted series has different metadata")
     for entry in entries:
-        read_sample(output, entry)
+        check_shape(entry, INDEX_ENTRY, "index entry")
+    names = list(schedule)
+    if [entry["Sample"] for entry in entries] != names[:len(entries)]:
+        raise ValueError("the interrupted series has a different sample order")
+    rows = [summary_row(replay_sample(name, read_sample(output, entry), schedule[name], output / name))
+            for name, entry in zip(names, entries)]
     if len(complete) != len(raw):
         os.truncate(path, len(complete))
     if len(entries) < len(names):
-        directory = output / names[len(entries)]
-        committed = directory / "sample.json"
-        if committed.exists():
-            # The interruption came between the sample's file and its index entry.
-            raw = committed.read_bytes()
-            entry = index_entry(directory.name, raw, json.loads(raw))
-            append_index(output, entry)
-            entries.append(entry)
+        name = names[len(entries)]
+        directory = output / name
+        if (directory / "sample.json").exists():
+            # The interruption came between the saved sample and its index entry.
+            raw = (directory / "sample.json").read_bytes()
+            rows.append(summary_row(replay_sample(name, raw, schedule[name], directory)))
+            entries.append(index_entry(name, raw))
+            append_index(output, entries[-1])
         elif directory.exists():
             shutil.rmtree(directory)
-    return entries
+    return entries, rows
 
 
-def run_series(output, metadata, schedule, resume=False):
-    """Run the samples that have no index entry yet. Return all entries and how many were replayed.
+def run_series(output, metadata, schedule, execute, resume=False):
+    """Run the scheduled samples that are not saved yet. Return all index entries and rows, and how many were replayed.
 
-    `schedule` maps each sample name to a function that runs it in a given new directory."""
-    names = list(schedule)
+    `schedule` maps each sample name to its identity. `execute` runs an identity in a given new directory."""
     if resume:
-        entries = resume_index(output, metadata, names)
+        entries, rows = resume_series(output, metadata, schedule)
     else:
         output.mkdir()
         append_index(output, metadata)
-        entries = []
+        entries, rows = [], []
     replayed = len(entries)
-    for name in names[replayed:]:
-        directory = output / name
-        entry = commit_sample(directory, schedule[name](directory))
-        append_index(output, entry)
-        entries.append(entry)
-        print({key: value for key, value in entry["Row"].items() if key != "Metrics"}, flush=True)
-    return entries, replayed
-
-
-def write_results(output, metadata, entries):
-    """Join the verified sample files into results.json without decoding their arrays again."""
-    def parts():
-        yield b'{"metadata":' + encode(metadata) + b',"samples":['
-        for position, entry in enumerate(entries):
-            if position:
-                yield b","
-            yield read_sample(output, entry)
-        yield b"]}\n"
-    replace_file(output / "results.json", parts())
+    for name, identity in list(schedule.items())[replayed:]:
+        row = execute(identity, output / name)
+        entries.append(commit_sample(output, name, row))
+        rows.append(summary_row(row))
+        print({key: value for key, value in row.items() if key != "Metrics"}, flush=True)
+    return entries, rows, replayed
 
 
 def median(values):
@@ -420,7 +491,7 @@ def summarize(rows, metadata):
     ]
     for budget, clients, framework in itertools.product(metadata["placement"], CLIENTS, FRAMEWORKS):
         group = [r for r in rows if r["Budget"] == budget and r["Sessions"] == clients and r["Framework"] == framework and r["Status"] == "passed"]
-        for name in PHASES:
+        for name in phase_operations(clients):
             phases = [p for r in group for p in r["Metrics"]["Phases"] if p["Name"] == name]
             if not phases:
                 lines.append(f"| {budget} | {clients} | {framework} | {name} | 0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |")
@@ -435,39 +506,59 @@ def summarize(rows, metadata):
             timings = "n/a | n/a | n/a | n/a" if name == "idle" else f"{value('RPS'):.1f} | {value('P50NS')/1e6:.3f} | {value('P95NS')/1e6:.3f} | {value('P99NS')/1e6:.3f}"
             lines.append(f"| {budget} | {clients} | {framework} | {name} | {len(phases)} | {timings} | {cpu_pct('ServerCPUFraction')} | {cpu_pct('ClientCPUFraction')} | {sum(p['ClientNearBudget'] is True for p in phases)}/{sum(p['ClientNearBudget'] is not None for p in phases)} | {rss:.3f} | {peak:.3f} | {threads:g} |")
     lines += ["", "## Lifecycle", "",
-              "Close counts cover every attempt that reached shutdown, also a failed one; n/a means that no attempt did.",
+              "Close counts cover every attempt whose usable report observed the shutdown, also a failed one; n/a means that no report did.",
+              "An attempt without a usable report can have reached shutdown. Its close outcomes are unknown and not counted.",
               "The stop time is the median of passed samples only.",
               "",
-              "| Budget | Sessions | Server | Attempts | Shutdown observed | Going-away close frames | Abrupt closes | Invalid/timeout | Stop time samples | Median stop wall ms |",
-              "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+              "| Budget | Sessions | Server | Attempts | No usable report | Shutdown observed | Going-away close frames | Abrupt closes | Invalid/timeout | Stop time samples | Median stop wall ms |",
+              "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for budget, clients, framework in itertools.product(metadata["placement"], CLIENTS, FRAMEWORKS):
         attempts = [r for r in rows if r["Budget"] == budget and r["Sessions"] == clients and r["Framework"] == framework]
-        observed = [r["Metrics"] for r in attempts if "Metrics" in r and r["Metrics"]["ShutdownObserved"]]
+        reports = [r["Metrics"] for r in attempts if "Metrics" in r]
+        observed = [m for m in reports if m["ShutdownObserved"]]
         stops = [r["ShutdownWallSeconds"] for r in attempts if r["Status"] == "passed"]
         counts = " | ".join(str(sum(m[key] for m in observed)) if observed else "n/a"
                             for key in ("ShutdownGoingAway", "ShutdownAbrupt", "ShutdownInvalid"))
         stop_ms = f"{median(stops)*1000:.2f}" if stops else "n/a"
-        lines.append(f"| {budget} | {clients} | {framework} | {len(attempts)} | {len(observed)} | {counts} | {len(stops)} | {stop_ms} |")
+        lines.append(f"| {budget} | {clients} | {framework} | {len(attempts)} | {len(attempts)-len(reports)} | {len(observed)} | {counts} | {len(stops)} | {stop_ms} |")
     failures = [r for r in rows if r["Status"] != "passed"]
     lines += ["", f"Passed {len(rows)-len(failures)}/{len(rows)} samples.", ""]
     if metadata["replayed_samples"]:
-        lines += [f"The series was interrupted and resumed. {metadata['replayed_samples']} samples come from before the last interruption.", ""]
+        lines += [f"The series was resumed. The last command did not run {metadata['replayed_samples']} of the samples.", ""]
     for row in failures:
         reason = " ".join(row["Error"].split())
         lines.append(f"- Failed ({row['FailureCategory']}) {row['Framework']} / {row['Budget']} / {row['Sessions']} / repetition {row['Repetition']}: {reason}")
     return "\n".join(lines)+"\n"
 
 
-def plan(policy, binaries, ticks, backlog):
-    """Map each sample name to the function that runs it, in measurement order."""
+def write_outputs(output, metadata, entries, rows):
+    """Write results.json and comparison.md, and return the comparison.
+
+    The verified sample files are joined as they are, without decoding their arrays again."""
+    def results():
+        yield b'{"metadata":' + encode(metadata) + b',"samples":['
+        for position, entry in enumerate(entries):
+            if position:
+                yield b","
+            yield read_sample(output, entry)
+        yield b"]}\n"
+    replace_file(output / "results.json", results())
+    summary = summarize(rows, metadata)
+    replace_file(output / "comparison.md", [summary.encode()])
+    return summary
+
+
+def plan(policy):
+    """Map each sample name to its identity, in measurement order."""
     schedule = {}
     for budget, (server, client) in policy.items():
         for clients in CLIENTS:
             for repetition in range(REPETITIONS):
                 for name in FRAMEWORKS[repetition:] + FRAMEWORKS[:repetition]:
-                    schedule[f"{budget}-{clients}-{repetition}-{name}"] = functools.partial(
-                        sample, binaries[name], binaries["client"], framework=name, budget=budget, repetition=repetition,
-                        clients=clients, server_cpus=server, client_cpus=client, ticks=ticks, backlog=backlog)
+                    schedule[f"{budget}-{clients}-{repetition}-{name}"] = {
+                        "Framework": name, "Budget": budget, "Repetition": repetition, "Sessions": clients,
+                        "RequestedServerCPUs": server, "RequestedClientCPUs": client,
+                    }
     return schedule
 
 
@@ -476,7 +567,7 @@ def main():
     for name in FRAMEWORKS + ("client", "output"):
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--resume", action="store_true",
-                        help="continue an interrupted series in --output on the same host and binaries")
+                        help="continue an interrupted series in --output with matching metadata")
     args = parser.parse_args()
     cpus = sorted(os.sched_getaffinity(0))
     policy = placement(cpus)
@@ -496,12 +587,10 @@ def main():
         "go_checksums": (Path(__file__).parent/"gin"/"go.sum").read_text(),
         "cargo_lock_sha256": hashlib.sha256((Path(__file__).parent/"axum"/"Cargo.lock").read_bytes()).hexdigest(),
     }
-    entries, replayed = run_series(args.output, metadata, plan(policy, binaries, ticks, backlog), args.resume)
+    execute = functools.partial(sample, binaries=binaries, ticks=ticks, backlog=backlog)
+    entries, rows, replayed = run_series(args.output, metadata, plan(policy), execute, args.resume)
     metadata["replayed_samples"] = replayed
-    write_results(args.output, metadata, entries)
-    rows = [entry["Row"] for entry in entries]
-    summary = summarize(rows,metadata)
-    (args.output/"comparison.md").write_text(summary)
+    summary = write_outputs(args.output, metadata, entries, rows)
     print(summary)
     return 0 if all(row["Status"]=="passed" for row in rows) else 1
 
