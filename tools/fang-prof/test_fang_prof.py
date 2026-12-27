@@ -609,7 +609,7 @@ class ProfileTests(unittest.TestCase):
         replacement = prepare_core.deferred_layout(source)[anchor]
         prepared = prepare_core.replace_once(source, anchor, replacement)
         self.assertEqual(prepared.replace(replacement, anchor), source)
-        published = "            self.expect(&lease.connection);\n"
+        published = "            self.expect(&slot, &lease.connection);\n"
         self.assertEqual(anchor.count(published), 1)
         self.assertEqual(anchor.replace(published, ""), prepare_core.DEFERRED_PUBLISH_OLD)
         # Without the publication, or with a second match, the copy must not be made.

@@ -17,7 +17,7 @@ use std::mem;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -537,7 +537,7 @@ impl<'a> Pool<'a> {
             let is_http = connection.session.is_none();
             // The registration is still good, and nothing has come that nobody has seen.
             if is_http && connection.drained && !missed {
-                self.expect(&connection);
+                self.expect(&slot, &connection);
                 slot.parked = Some(connection);
                 return;
             }
@@ -549,7 +549,7 @@ impl<'a> Pool<'a> {
             } else { self.readiness.add_lasting(fd, token) };
             if armed.is_ok() {
                 connection.registered = true;
-                self.expect(&connection);
+                self.expect(&slot, &connection);
                 slot.parked = Some(connection);
                 return;
             }
@@ -665,7 +665,7 @@ impl<'a> Pool<'a> {
             }
         }
         if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {
-            self.expect(&lease.connection);
+            self.expect(&slot, &lease.connection);
             slot.parked = Some(lease.connection);
             return;
         }
@@ -752,7 +752,7 @@ impl<'a> Pool<'a> {
             pending.registered = self.readiness.add(source, source_token).is_ok();
             if pending.registered && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), peer_token).is_ok() {
                 lease.connection.deferred = Some(Box::new(Pending::Completion(pending)));
-                self.expect(&lease.connection);
+                self.expect(&slot, &lease.connection);
                 slot.parked = Some(lease.connection);
                 return;
             }
@@ -822,7 +822,7 @@ impl<'a> Pool<'a> {
                         if self.readiness.arm(source, source_token).is_ok()
                             && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), peer_token).is_ok() {
                             lease.connection.deferred = Some(Box::new(Pending::Completion(pending)));
-                            self.expect(&lease.connection);
+                            self.expect(&slot, &lease.connection);
                             slot.parked = Some(lease.connection);
                             return;
                         }
@@ -1128,7 +1128,7 @@ impl<'a> Pool<'a> {
         let is_over = match &slot.parked {
             Some(connection) => {
                 let is_over = self.is_over(connection, now);
-                if !is_over { self.expect(connection); }
+                if !is_over { self.expect(&slot, connection); }
                 is_over
             }
             None => false,
@@ -1138,8 +1138,8 @@ impl<'a> Pool<'a> {
         Some(Lease { index, turn, connection })
     }
 
-    /// Have the sweep look at a connection as soon as it can expire. The caller holds its slot.
-    fn expect(&self, connection: &Connection) {
+    /// Have the sweep look at a connection as soon as it can expire. The guard is the proof that its slot is held.
+    fn expect(&self, _slot: &MutexGuard<'_, Slot>, connection: &Connection) {
         let first = if connection.deferred.is_some() || connection.session.is_some() {
             0 // These have deadlines of their own, so every sweep looks at them.
         } else {
