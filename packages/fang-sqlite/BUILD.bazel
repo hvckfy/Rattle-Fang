@@ -34,3 +34,22 @@ cc_test(
     copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
     deps = [":sqlite_shim"],
 )
+cc_test(
+    name = "reprepare_test",
+    srcs = ["tests/reprepare_test.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    deps = [":sqlite_shim", "@sqlite_source//:sqlite"],
+)
+# The shim source for the one test that compiles it with counted calls.
+cc_library(
+    name = "shim_source",
+    hdrs = ["shim.h"],
+    textual_hdrs = ["shim.c"],
+    visibility = ["//visibility:private"],
+)
+cc_test(
+    name = "cell_calls_test",
+    srcs = ["tests/cell_calls_test.c"],
+    copts = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"],
+    deps = [":shim_source", "@sqlite_source//:sqlite"],
+)

@@ -2,6 +2,107 @@
 
 use fang_sqlite::{Connection, Error, Value};
 
+/// Leave `reader` with a cached two-column schema of a table that now has three.
+fn widen_behind(reader: &mut Connection, writer: &mut Connection) {
+    writer.execute("DROP TABLE IF EXISTS shape", &[]).unwrap();
+    writer.execute("CREATE TABLE shape(a INTEGER, b TEXT)", &[]).unwrap();
+    writer.execute("INSERT INTO shape VALUES(1,'x')", &[]).unwrap();
+    assert_eq!(row_width(reader.query("SELECT * FROM shape", &[])), Ok(2));
+    writer.execute("ALTER TABLE shape ADD COLUMN c DEFAULT 7", &[]).unwrap();
+}
+
+fn row_width(result: Result<Vec<Vec<Value>>, Error>) -> Result<usize, Error> {
+    let rows = result?;
+    Ok(rows[0].len())
+}
+
+/// `SELECT *` from the shape table and `extra` more constant columns.
+fn select_with_extra(extra: usize) -> String {
+    let mut sql = String::from("SELECT *");
+    for _ in 0..extra { sql.push_str(",0"); }
+    sql.push_str(" FROM shape");
+    sql
+}
+
+/// A schema change by another session makes SQLite recompile the statement in
+/// its first step. The result has the shape and the charge of the actual rows.
+fn check_schema_changes(path: &str) {
+    let mut reader = Connection::file(path, 20).unwrap();
+    let mut writer = Connection::file(path, 20).unwrap();
+    let all = "SELECT * FROM shape";
+    let wide = vec![vec![Value::Integer(1), Value::Text(String::from("x")), Value::Integer(7)]];
+
+    widen_behind(&mut reader, &mut writer);
+    assert_eq!(reader.query(all, &[]).unwrap(), wide);
+    assert_eq!(reader.query(all, &[]).unwrap(), wide);
+    writer.execute("ALTER TABLE shape DROP COLUMN c", &[]).unwrap();
+    assert_eq!(row_width(reader.query(all, &[])), Ok(2));
+
+    widen_behind(&mut reader, &mut writer);
+    {
+        let mut tx = reader.transaction().unwrap();
+        assert_eq!(tx.query(all, &[]).unwrap(), wide);
+        tx.commit().unwrap();
+    }
+
+    // Seven columns and the one-byte text leave this much of the result limit.
+    let payload = fang_sqlite::MAX_RESULT_CHARGE - (32 + 7 * 48) - 1;
+    let largest = fang_sqlite::MAX_VALUE_BYTES;
+    let blobs = "SELECT *,zeroblob(?),zeroblob(?),zeroblob(?),zeroblob(?) FROM shape";
+    for (excess, expected) in [(0usize, Ok(7usize)), (1usize, Err(Error::Limit))] {
+        let last = payload - 3 * largest + excess;
+        let sizes = [
+            Value::Integer(largest as i64), Value::Integer(largest as i64),
+            Value::Integer(largest as i64), Value::Integer(last as i64),
+        ];
+        widen_behind(&mut reader, &mut writer);
+        assert_eq!(row_width(reader.query(blobs, &sizes)), expected);
+    }
+
+    widen_behind(&mut reader, &mut writer);
+    let widest = select_with_extra(fang_sqlite::MAX_COLUMNS - 3);
+    assert_eq!(row_width(reader.query(&widest, &[])), Ok(fang_sqlite::MAX_COLUMNS));
+    widen_behind(&mut reader, &mut writer);
+    let too_wide = select_with_extra(fang_sqlite::MAX_COLUMNS - 2);
+    assert_eq!(row_width(reader.query(&too_wide, &[])), Err(Error::InvalidInput));
+
+    let repeated = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?) SELECT shape.* FROM n, shape";
+    let most = fang_sqlite::MAX_ROWS;
+    widen_behind(&mut reader, &mut writer);
+    let rows = reader.query(repeated, &[Value::Integer(most as i64)]).unwrap();
+    assert_eq!(rows.len(), most);
+    for row in &rows { assert_eq!(row.len(), 3); }
+    widen_behind(&mut reader, &mut writer);
+    assert_eq!(row_width(reader.query(repeated, &[Value::Integer(most as i64 + 1)])), Err(Error::Limit));
+
+    widen_behind(&mut reader, &mut writer);
+    writer.execute("DELETE FROM shape", &[]).unwrap();
+    assert_eq!(reader.query(all, &[]).unwrap().len(), 0);
+    writer.execute("DROP TABLE shape", &[]).unwrap();
+    assert_eq!(row_width(reader.query(all, &[])), Err(Error::InvalidInput));
+}
+
+/// Report what each schedule returns before the checks stop at the first one.
+fn observe_schema_changes(path: &str) {
+    let mut reader = Connection::file(path, 20).unwrap();
+    let mut writer = Connection::file(path, 20).unwrap();
+    let all = "SELECT * FROM shape";
+    widen_behind(&mut reader, &mut writer);
+    println!("observed growth width {:?}, expected 3", row_width(reader.query(all, &[])));
+    println!("observed settled width {:?}, expected 3", row_width(reader.query(all, &[])));
+    writer.execute("ALTER TABLE shape DROP COLUMN c", &[]).unwrap();
+    println!("observed shrink width {:?}, expected 2", row_width(reader.query(all, &[])));
+    let largest = fang_sqlite::MAX_VALUE_BYTES;
+    let last = fang_sqlite::MAX_RESULT_CHARGE - (32 + 7 * 48) - 3 * largest;
+    let sizes = [
+        Value::Integer(largest as i64), Value::Integer(largest as i64),
+        Value::Integer(largest as i64), Value::Integer(last as i64),
+    ];
+    widen_behind(&mut reader, &mut writer);
+    let blobs = "SELECT *,zeroblob(?),zeroblob(?),zeroblob(?),zeroblob(?) FROM shape";
+    println!("observed one byte over the charge {:?}, expected Err(Limit)", row_width(reader.query(blobs, &sizes)));
+}
+
 fn main() {
     let path = std::env::args().nth(1).unwrap();
     let symlink = std::env::args().nth(2).unwrap();
@@ -76,6 +177,8 @@ fn main() {
     }
     drop(other);
     drop(db);
+    observe_schema_changes(&path);
+    check_schema_changes(&path);
     assert!(Connection::file(&symlink, 0).is_err());
     let mut reopened = Connection::file(&path, 0).unwrap();
     assert_eq!(reopened.query("SELECT count(*) FROM item", &[]).unwrap()[0][0], Value::Integer(2));
