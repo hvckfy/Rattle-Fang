@@ -22,7 +22,7 @@ The `inspect` path preserves its existing exposed command/shape checks and genui
 
 Every ledger read is new and is compared in full with the expected prefix, including before and after each file. The row checks repeat those of the public `check_prefix`, which still validates the manifest for each caller. A native test requires the same answer from both for each defect and position in manifests of 1, 8 and 64 files.
 
-For a plan of `N` files with `S` source bytes, of which `M` files are applied to an existing ledger, `apply` runs `check_manifest` once instead of `3 + 2M` times. Each run reads the source once for NUL, once for UTF-8 and once more for the UTF-8 of its spans. Digest requests are `N` plus the spans of files that have more than one span, instead of `N` plus all spans. The largest profile, 64 files of 64 spans, still needs 4,160 requests. These are counts from the source, not measured times.
+For a plan of `N` files with `S` source bytes, of which `M` files are applied to an existing ledger, `apply` runs `check_manifest` once instead of `3 + 2M` times. Each run scans the full source logically three times: for NUL, for UTF-8 and for the UTF-8 of its spans. Digest requests are `N` plus the spans of files that have more than one span, instead of `N` plus all spans. The largest profile, 64 files of 64 spans, still needs 4,160 requests. These are logical counts from the source. They are not measured CPU time, physical memory traffic, elapsed time or time under the held lock.
 
 ## Verification to run only after independent source review and authorization
 
