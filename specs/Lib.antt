@@ -1,6 +1,7 @@
 pub mod Framing
 pub mod HeadLines
 
+pub from RattleIntegers.Integer use leb_ℤ, positive_part
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌
 from Rattle.fang.types use MAX_STREAM_LIMIT
 from RattleGenerated.Prelude use None, Option, Some
