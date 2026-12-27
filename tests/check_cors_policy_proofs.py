@@ -64,7 +64,7 @@ LOUD = re.compile(
     re.IGNORECASE)
 # `grind` stands last in an answer written by hand, and the compiler rejects it there with this advice.
 NOT_PROVED = ("list a lemma about the terms that it did not look into, or the instance that you need, `grind (h a)`; "
-              "to give `grind` a list here, put the call in parentheses, `(grind )`")
+              "to give `grind` a list here, put the call in parentheses, `(grind …)`")
 
 
 def place(path, text, pattern):
