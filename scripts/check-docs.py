@@ -1,5 +1,11 @@
-"""Check inline repository links and plain ATX headings used in Fang documentation."""
+"""Check inline repository links and plain ATX headings used in Fang documentation.
 
+A link that this checker cannot read is an error, so no link goes unchecked. The site
+build in site/scripts/links.mjs follows the same rules: scripts/doc-link-fixtures.json
+holds the cases for both.
+"""
+
+import html
 import posixpath
 import re
 import string
@@ -10,11 +16,18 @@ from urllib.parse import unquote, urlsplit
 
 LINK_END = re.compile(r'''[ \t]+(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\((?:\\.|[^()\\\n])*\))?[ \t]*\)''')
 ESCAPE = re.compile(r"\\([" + re.escape(string.punctuation) + r"])")
+CHARACTER_REFERENCE = r"&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]*);"
+ENCODED = re.compile(rf"{ESCAPE.pattern}|({CHARACTER_REFERENCE})")
 BACKTICKS = re.compile(r"`+")
 ANGLE_TARGET = re.compile(r"<((?:\\.|[^<>\\\n])*)>")
 HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]+(.*?))?[ \t]*")
 THEMATIC_BREAK = re.compile(r" {0,3}([*_-])(?:[ \t]*\1){2,}[ \t]*")
 SETEXT_UNDERLINE = re.compile(r" {0,3}(?:=+|-+)[ \t]*")
+LINK_DEFINITION = re.compile(r" {0,3}\[(?!\^)(?:\\.|[^\[\]\\])+\]:")
+HTML_LINK = re.compile(r"<(?:a|img)\b[^>]*\b(?:href|src)\s*=", re.IGNORECASE)
+CODE_SPAN = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)")
+# Markup whose rendered text, and so whose anchor, differs from the heading source.
+HEADING_MARKUP = re.compile(rf"[\[\]<>*~\\]|(?<!\w)_|_(?!\w)|--|{CHARACTER_REFERENCE}")
 
 
 def link_target(line, start):
@@ -51,39 +64,52 @@ def link_target(line, start):
     return None
 
 
+def decode(target):
+    return ENCODED.sub(lambda match: match[1] or html.unescape(match[2]), target)
+
+
 def destinations(paragraph):
+    """Yield the line offset, the target and the error, if any, of each inline link."""
+    if LINK_DEFINITION.match(paragraph[0]):
+        yield 0, "", "unsupported link definition"
+        return
     line = "\n".join(paragraph)
-    depth = 0
+    # Open brackets: True for an image, False for a link, None inside the label of a link
+    # that contains another link and so cannot be one itself.
+    openers = []
     index = 0
-    offset = 0
     while index < len(line):
+        start = index
         char = line[index]
         index += 1
-        if char == "\n":
-            offset += 1
-            depth = 0
-        elif char == "\\" and index < len(line) and line[index] in string.punctuation:
+        if char == "\\" and index < len(line) and line[index] in string.punctuation:
             index += 1
         elif char == "`":
-            opener = BACKTICKS.match(line, index - 1)
+            opener = BACKTICKS.match(line, start)
             index = opener.end()
             for closer in BACKTICKS.finditer(line, index):
                 if closer[0] == opener[0]:
-                    breaks = line.count("\n", index, closer.start())
-                    if breaks:
-                        offset += breaks
-                        depth = 0
                     index = closer.end()
                     break
-        elif char == "[":
-            depth += 1
-        elif char == "]" and depth:
-            depth -= 1
-            if line.startswith("(", index):
-                target = link_target(line, index + 1)
-                if target:
-                    destination, index = target
-                    yield offset, ESCAPE.sub(r"\1", destination)
+        elif char == "<" and HTML_LINK.match(line, start):
+            yield line.count("\n", 0, start), "", "unsupported HTML link"
+        elif char == "[" or line.startswith("![", start):
+            image = char == "!"
+            index += image
+            openers.append(image)
+        elif char == "]" and openers:
+            image = openers.pop()
+            if not line.startswith("(", index):
+                continue
+            offset = line.count("\n", 0, start)
+            target = link_target(line, index + 1) if image is not None else None
+            if not target:
+                yield offset, "", "unrecognized link"
+                continue
+            destination, index = target
+            yield offset, decode(destination), "" if destination else "empty link target"
+            if not image:
+                openers = [opener or None for opener in openers]
 
 
 def paragraphs(lines):
@@ -146,6 +172,32 @@ def paragraphs(lines):
         yield first, paragraph
 
 
+def read_document(lines):
+    """Return the heading anchors, the links and the errors of one Markdown document."""
+    anchors = set()
+    links = []
+    errors = []
+    for first, paragraph in paragraphs(lines):
+        heading = HEADING.fullmatch(paragraph[0])
+        title = re.sub(r"(?:^|[ \t]+)#+$", "", heading[1] or "") if heading else ""
+        if HEADING_MARKUP.search(CODE_SPAN.sub("", title)):
+            errors.append((first, "heading needs plain text or code spans"))
+        elif title:
+            slug = re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
+            anchor = slug
+            suffix = 0
+            while anchor in anchors:
+                suffix += 1
+                anchor = f"{slug}-{suffix}"
+            anchors.add(anchor)
+        for offset, destination, error in destinations(paragraph):
+            if error:
+                errors.append((first + offset, error))
+            else:
+                links.append((first + offset, destination))
+    return anchors, links, errors
+
+
 def main():
     tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
     files = set(tracked) - {""}
@@ -155,7 +207,7 @@ def main():
     for name in sorted(files):
         if not name.endswith(".md"):
             continue
-        anchors = headings[name] = set()
+        headings[name] = set()
         path = Path(name)
         if path.is_symlink():
             errors.append(f"{name}: Markdown must be a regular file")
@@ -167,21 +219,12 @@ def main():
         for number, line in enumerate(lines, 1):
             if line.rstrip() != line:
                 errors.append(f"{name}:{number}: trailing whitespace")
-        for first, paragraph in paragraphs(lines):
-            heading = HEADING.fullmatch(paragraph[0])
-            title = re.sub(r"(?:^|[ \t]+)#+$", "", heading[1] or "") if heading else ""
-            if title:
-                slug = re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
-                anchor = slug
-                suffix = 0
-                while anchor in anchors:
-                    suffix += 1
-                    anchor = f"{slug}-{suffix}"
-                anchors.add(anchor)
-            for offset, destination in destinations(paragraph):
-                url = urlsplit(destination)
-                if not url.scheme and not url.netloc:
-                    links.append((name, first + offset, url))
+        headings[name], targets, refused = read_document(lines)
+        errors.extend(f"{name}:{number}: {error}" for number, error in refused)
+        for number, destination in targets:
+            url = urlsplit(destination)
+            if not url.scheme and not url.netloc:
+                links.append((name, number, url))
 
     for name, number, url in links:
         target = name

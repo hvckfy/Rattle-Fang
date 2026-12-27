@@ -10,6 +10,7 @@ on:
       - "PLAN.md"
       - "README.md"
       - "docs/**"
+      - "scripts/doc-link-fixtures.json"
       - "site/**"
 
 permissions:
@@ -40,6 +41,9 @@ jobs:
           node-version: 24.24.0
       - name: Install locked site dependencies
         run: npm ci --no-audit --no-fund
+        working-directory: site
+      - name: Check link, anchor and page fixtures
+        run: npm test
         working-directory: site
       - name: Build and verify the site
         run: npm run build

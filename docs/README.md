@@ -1,6 +1,6 @@
 # Fang documentation
 
-Fang's current default branch implements bounded HTTP/1, routing, middleware, concurrent serving, streaming, WebSockets and optional experimental integrations. The API is unstable and the framework is not production-ready. These pages describe the current default branch; the published [v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) is a source-only MVP at its own tag, not a release of all subsequent features. Version 0.1.0 is also listed in the unofficial community Rattle Registry; see [installation](GETTING_STARTED.md#installation).
+Fang's current default branch implements bounded HTTP/1, routing, middleware, concurrent serving, streaming, WebSockets and optional experimental integrations. The API is unstable and the framework is not production-ready. These pages describe the current default branch. The latest release is the source-only [v0.2.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0); the default branch also has unreleased changes. The unofficial community Rattle Registry lists only version 0.1.0. See [installation](GETTING_STARTED.md#installation) for each channel.
 
 The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) presents these repository documents. It does not maintain a separate copy of their Markdown.
 
@@ -10,16 +10,19 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | --- | --- |
 | [README](../README.md) | What Fang is and what this repository currently contains. |
 | [Code style and review](CODE_STYLE.md) | Naming, review boundaries, proof assumptions and scoped exceptions. |
+| [Fang lint checker](../tools/rattle-lint/README.md) | Experimental native naming and coverage checker for a lexical subset of Rattle; not a compiler, formatter or proof checker. |
 | [Dependency-aware CI routing](CI_IMPACT.md) | Exact affected codec gates, strict fallback, existing branch checks and the staged CI measurement policy. |
 | [Readiness proof CI sharding](ci-proof-sharding.md) | Independent readiness and extra-budget mutation shards, exact receipts, aggregate gate and timing acceptance. |
 | [Trusted standard-proof cache pilot](ci-cache-pilot.md) | Protected-master read-only cache eligibility, cold/native proof witnesses and measured warm smoke and lint comparisons. |
 | [Project plan](../PLAN.md) | MVP, framework feature-parity matrix, tasks, dependencies, and acceptance criteria. |
 | [Status](STATUS.md) | Factual current state of the repository and planned work. |
 | [Guarantee and evidence matrix](GUARANTEES.md) | Current functional contracts, proof-enabled safety checks, tests, assumptions and unproved guarantees. |
-| [Getting started](GETTING_STARTED.md) | Run the checkout-based health endpoint example in hosted CI. |
+| [Getting started](GETTING_STARTED.md) | Installation channels and the checkout-based health endpoint example in hosted CI. |
 | [OpenAPI description evaluation](OPENAPI_EVALUATION.md) | External route descriptions versus co-located metadata, independent consumer checks and explicit unsupported scope. |
 | [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
+| [RSS diagnostics](../benchmarks/rss-diagnostic.md) | Candidate manual diagnostic of one recorded peak-memory difference; not a performance result or gate. |
+| [Strike comparison](../benchmarks/strike/README.md) | Optional diagnostic against an external Strike build with proofs disabled; not equivalent proof coverage or a default comparator. |
 | [JSON codec diagnostics](../benchmarks/json-codec/README.md) | Matched default codec and candidate-only large buffered HTTP/1 profiles; exact hosted evidence pending. |
 | [Design direction](DESIGN.md) | Current unstable API reference, implemented features, limits, and non-goals, including the opt-in structured dispatch log sink. |
 | [Choosing between HTTP statuses and application errors](ERROR_HANDLING.md) | Decision guide for typed errors, redaction and explicit 401 challenges. |
@@ -41,10 +44,14 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [RabbitMQ](../packages/fang-rabbitmq/README.md) and [TLS](../packages/fang-rabbitmq/tls/README.md) | Bounded AMQP 0-9-1, confirms and mandatory returns, manual acknowledgements, explicit recovery; optional authenticated TLS. |
 | [Outbound HTTP client](../packages/fang-http-client/README.md) | Native bounded HTTP/1.1 streams, per-origin pool and cooperative cancellation; separate HTTPS/HTTP/2 work remains open. |
 | [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts and bounded buffered/persistent HTTP/1 HTTPS; separate from core. |
+| [Shared OpenSSL backend](../packages/fang-openssl-backend/README.md) | Optional native provider that the secure packages select: private OpenSSL 3.5.10 by default or explicit system compatibility; not a dependency of core. |
 | [Crypto provider](../packages/fang-crypto/README.md) | Optional bounded HMAC-SHA-256 key ownership, verification and independent consumer; no asymmetric or post-quantum capability; JWT is a separate optional package. |
 | [Bounded HS256 JWT](../packages/fang-jose/README.md) | Optional configured compact-token profile; fresh shared-backend evidence pending, no general JOSE or OAuth. |
 | [Opaque token primitives](../packages/fang-api-auth/README.md) | Optional fixed-profile CSPRNG issuance, canonical wire admission and separate keyed CLI/API-token digests; no store, historical migration, session policy or authorization. |
 | [Session lifecycle policy](../packages/fang-session/README.md) | Explicit bounded scalar issuance and eligibility candidate; no store, crypto, clock or authenticated identity. |
+| [Session store types](../packages/fang-session-store/README.md) | Candidate digest-only store observations; no database or session implementation. |
+| [PostgreSQL session authority A1](../packages/fang-session-store-postgres/README.md) | Candidate read-only catalogue observation; no session creation, lookup or authorization. |
+| [PostgreSQL session operations A2](../packages/fang-session-store-postgres-ops/README.md) | Separate candidate for lookup and self-revocation; no issuance or HTTP authorization. Hosted acceptance is pending. |
 | [Password profile](../packages/fang-password/README.md) | Fixed Argon2id password hash/verify and dedicated bounded workers; optional prepared credential owner and consuming coordinator wait candidate, separate provider boundary; no general historical compatibility. |
 | [Protocol Buffers codec](../packages/fang-protobuf/README.md) | Independent bounded native scalar, nested and repeated wire codec; no gRPC transport. |
 | [UUID values](../packages/fang-uuid/README.md) | Optional fixed 16-octet value, exact ASCII parse/format, four-form compatibility and checked explicit UUIDv7 fields with [hosted proof and fixture evidence](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361). |
@@ -56,6 +63,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Optional profiler](../tools/fang-prof/README.md) | Linux process profiling, explicit application-stage counters and an isolated bounded HTTP/1 timeline. |
 | [SQL query builder](../packages/fang-sql/README.md) | Immutable parameterized CRUD and optional PostgreSQL adapter; driver and core remain independent. |
 | [PostgreSQL migration tool](../tools/fang-migrate/README.md) | Standalone bounded additive manifest, read-only plan, explicit locked transaction apply and SHA-256 history checks. |
+| [SQLx PostgreSQL profile](../packages/fang-sqlx-profile/README.md) | Independent pure metadata checks for SQLx 0.9.1 migrations; no database connection or SQL execution. |
 | [SQLx PostgreSQL adapter](../packages/fang-sqlx-postgres/README.md) | Separate read-only strict ledger preflight and explicitly authorized reviewed transactional apply; actual digest, held session lock, distinct acknowledged/unknown commit and timing outcomes; no startup apply. |
 | [In-memory attachments](ATTACHMENT.md) | Recipe and specification for returning in-memory attachment responses. |
 | [Build-time static asset evaluation](STATIC_ASSETS_EVALUATION.md) | Optional generated-source consumer, bounded manifest and hosted proof/size comparison; no runtime filesystem serving. |

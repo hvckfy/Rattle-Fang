@@ -4,7 +4,7 @@
 
 Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle), an experimental language with machine-checked contracts and proofs. Fang implements bounded HTTP/1 serving and application development helpers, with explicit resource limits and a proof-enabled hosted Linux build. Fang is not production-ready and its API is unstable; Rattle itself warns against production use. The [guarantee and evidence matrix](docs/GUARANTEES.md) separates machine-checked contracts, tested behavior and trusted assumptions; see also [status](docs/STATUS.md) and the [design reference](docs/DESIGN.md).
 
-The descriptions below cover `master`. Download the `v0.2.0` source archive and SHA-256 manifest from the release page. [Release status](docs/STATUS.md#release-and-installation) distinguishes publication from independent reproduction. The [community registry example](docs/GETTING_STARTED.md#installation) uses `v0.1.0`. [Versions and compatibility](docs/VERSIONING.md) defines what a version promises, and the [changelog](CHANGELOG.md) lists what changed in each version and what is unreleased.
+The descriptions below cover `master`. Download the `v0.2.0` source archive and SHA-256 manifest from the release page. [Release status](docs/STATUS.md#release-and-installation) distinguishes publication from independent reproduction. The unofficial community registry lists only version `0.1.0`; [installation](docs/GETTING_STARTED.md#installation) describes each channel. [Versions and compatibility](docs/VERSIONING.md) defines what a version promises, and the [changelog](CHANGELOG.md) lists what changed in each version and what is unreleased.
 
 ## Current capabilities on master
 
@@ -64,7 +64,13 @@ The independent experimental modules below are available from the default-branch
 
 ## Quick start
 
-To depend on published `v0.1.0`, use `bazel_dep(name = "fang", version = "0.1.0")` with the [community registry configuration](docs/GETTING_STARTED.md#installation). The entry points to the immutable source archive; the pinned Rattle module and prebuilt compiler still require the [documented toolchain override](docs/STATUS.md#rattle-baseline). For current development, use a Fang checkout through Bazel's `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). That checkout-based build, not a registry-resolved build, is the verified CI path.
+Choose one [installation channel](docs/GETTING_STARTED.md#installation):
+
+- **Source archive `v0.2.0`**, the latest release: extract the archive and use Bazel's `local_path_override`.
+- **Community registry `0.1.0`**, an older version: use `bazel_dep(name = "fang", version = "0.1.0")` with the unofficial registry.
+- **Checkout of `master`**, unreleased development: use `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). Fang CI verifies this arrangement, not a registry-resolved build.
+
+Every channel needs the pinned Rattle module and prebuilt compiler from the [toolchain override](docs/STATUS.md#rattle-baseline).
 
 The [App example](tests/consumer/app_example.rt) registers `GET /healthz` and serves it on `127.0.0.1:8080`:
 

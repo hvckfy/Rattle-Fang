@@ -1,7 +1,8 @@
 // Single source of truth for staging canonical repository Markdown into the site.
-// Imported by astro.config.mjs (navigation) and stage-docs.mjs (content generation)
-// so routes, sidebar targets, and repository URLs cannot drift apart.
+// Imported by astro.config.mjs (navigation) and the staging and checking scripts, so
+// routes, sidebar targets, and repository URLs cannot drift apart.
 
+export const SITE_ORIGIN = 'https://hvckfy.github.io';
 export const SITE_BASE = '/Rattle-Fang';
 export const REPO_URL = 'https://github.com/hvckfy/Rattle-Fang';
 export const RAW_REPO_URL = 'https://raw.githubusercontent.com/hvckfy/Rattle-Fang';
@@ -48,18 +49,9 @@ export function sidebarLinkFor(id, anchor) {
   return anchor ? `${pathname}#${anchor}` : pathname;
 }
 
-// GitHub-style heading slug: lowercase, drop punctuation, spaces to hyphens.
-export function slugifyHeading(text) {
-  return text
-    .toLowerCase()
-    .trim()
-    .replace(/[^\p{L}\p{N}\s_-]+/gu, '')
-    .replace(/\s+/g, '-');
-}
-
 // Navigation targets the canonical source sections. Labels for Installation and
 // API reference match the canonical headings in GETTING_STARTED.md and DESIGN.md.
-// Section anchors are validated against the staged documents at build time.
+// check-dist.mjs checks the rendered sidebar links and their anchors after the build.
 export const SIDEBAR = [
   {
     label: 'Overview',
@@ -127,19 +119,4 @@ export function buildSidebar({ benchmarksStaged }) {
     entries.push(item);
   }
   return entries.map(toStarlightSidebarItem);
-}
-
-/** All id/anchor pairs the navigation relies on; staging validates each against staged headings. */
-export function navAnchorTargets(benchmarksStaged) {
-  const targets = [];
-  const visit = (item) => {
-    if (item.items) {
-      item.items.forEach(visit);
-      return;
-    }
-    if (item.id && item.anchor) targets.push({ id: item.id, anchor: item.anchor });
-  };
-  SIDEBAR.forEach(visit);
-  if (!benchmarksStaged) targets.push({ id: 'roadmap', anchor: ROADMAP_BENCHMARKS_ANCHOR });
-  return targets;
 }
