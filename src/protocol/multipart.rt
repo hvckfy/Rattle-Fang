@@ -360,6 +360,25 @@ fn framing_rejects_ambiguous_delimiter_lines() {
         body.extend_from_slice(suffix);
         assert!(matches!(assemble(b"b", &body, &limits), Err(MultipartError::Malformed)));
     }
+
+    // A part is judged when its delimiter line ends, so a broken delimiter comes before the limit of that part.
+    let unfinished: &[&[u8]] = &[b"", b"3", b"\r\n--b", b"\r\n--b-", b"\r\n--b\r", b"\r\n--bx", b"\r\n--b-x", b"\r\n--b\rx"];
+    for &suffix in unfinished {
+        let mut body = OVERSIZED.to_vec();
+        body.extend_from_slice(suffix);
+        assert!(matches!(assemble(b"b", &body, &ONE_BYTE), Err(MultipartError::Malformed)));
+    }
+    let finished: &[&[u8]] = &[b"\r\n--b--", b"\r\n--b--x", b"\r\n--b\r\n", b"\r\n--b\r\nX: y\r\n\r\n\r\n--b--"];
+    for &suffix in finished {
+        let mut body = OVERSIZED.to_vec();
+        body.extend_from_slice(suffix);
+        assert!(matches!(assemble(b"b", &body, &ONE_BYTE), Err(MultipartError::Limit)));
+    }
+    // Within one part, its head comes before its size. Between parts, the first error wins.
+    let mut body = b"--b\r\nX: y\r\n\r\n12\r\n".to_vec();
+    body.extend_from_slice(OVERSIZED);
+    body.extend_from_slice(b"\r\n--b--");
+    assert!(matches!(assemble(b"b", &body, &ONE_BYTE), Err(MultipartError::Malformed)));
 }
 
 #[test]
@@ -435,4 +454,29 @@ fn assembly_enforces_each_limit_at_its_boundary() {
         MultipartLimits { fields: 2, files: 1, field_bytes: 2, file_bytes: 3, total_bytes: 4 },
     ];
     for limits in &short { assert!(matches!(assemble(b"b", body, limits), Err(MultipartError::Limit))); }
+
+    // Content that starts like a delimiter counts in full.
+    let contents: &[&[u8]] = &[b"abcd", b"\r\n--", b"\r\r\r\r", b"\r\n-\r"];
+    let heads: &[&[u8]] = &[b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\n",
+        b"--b\r\nContent-Disposition: form-data; name=a; filename=f\r\n\r\n"];
+    for &content in contents {
+        for &head in heads {
+            let mut body = head.to_vec();
+            body.extend_from_slice(content);
+            body.extend_from_slice(b"\r\n--b--");
+            for (part, total) in [(4usize, 4usize), (3, 4), (4, 3)] {
+                let limits = MultipartLimits { fields: 1, files: 1, field_bytes: part, file_bytes: part, total_bytes: total };
+                match assemble(b"b", &body, &limits) {
+                    Ok(parts) => assert!(part == 4 && total == 4 && parts.len() == 1 && parts[0].data.as_slice() == content),
+                    Err(error) => assert!((part == 3 || total == 3) && matches!(error, MultipartError::Limit)),
+                }
+            }
+        }
+    }
 }
+
+// The first part has two bytes, one more than its limit.
+#[cfg(test)]
+const OVERSIZED: &[u8] = b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\n12";
+#[cfg(test)]
+const ONE_BYTE: MultipartLimits = MultipartLimits { fields: 2, files: 1, field_bytes: 1, file_bytes: 1, total_bytes: 2 };

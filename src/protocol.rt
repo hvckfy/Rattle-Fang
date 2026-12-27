@@ -2821,6 +2821,7 @@ fn query_u64_converts_one_decoded_value() {
     let absent: &[&[u8]] = &[b"/", b"/?", b"/?&&", b"/?N=1", b"/?nn=1&m=x"];
     for &raw in absent { assert!(Request::from_line(b"GET", raw).query_u64(b"n").unwrap().is_none()); }
     let valid: &[(&[u8], u64)] = &[(b"/?n=0", 0), (b"/?a=x&n=7&a=y", 7), (b"/?%6e=%31%32", 12),
+        (b"/?nn=99999&n=5&nnn=88888888&m=%39", 5), (b"/?m=n&n=5&m", 5),
         (b"/?n=18446744073709551615", u64::MAX), (b"/?n=000018446744073709551615", u64::MAX)];
     for &(raw, expected) in valid {
         assert_eq!(Request::from_line(b"GET", raw).query_u64(b"n").unwrap(), Some(expected));
@@ -2834,11 +2835,13 @@ fn query_u64_converts_one_decoded_value() {
 
 #[test]
 fn query_u64_distinguishes_failures_in_order() {
-    let invalid: &[&[u8]] = &[b"/?n=%00", b"/?n=1&x=%7f", b"/?n=1&n=2&=x", b"/?n=1&x=%", b"/?n=x&x=%1f"];
+    let invalid: &[&[u8]] = &[b"/?n=%00", b"/?n=1&x=%7f", b"/?n=1&n=2&=x", b"/?n=1&x=%", b"/?n=x&x=%1f",
+        b"/?n=3&n=4&x=%7F", b"/?n=x&n=4&x=%7F", b"/?n=3&%6e=3&%00=x", b"/?n&x=%00", b"/?n=18446744073709551616&=x"];
     for &raw in invalid {
         assert!(matches!(Request::from_line(b"GET", raw).query_u64(b"n"), Err(QueryIntegerError::InvalidQuery)));
     }
-    let repeated: &[&[u8]] = &[b"/?n=1&n=1", b"/?n=1&%6E=2", b"/?n&n", b"/?n=x&m=1&n=18446744073709551616"];
+    let repeated: &[&[u8]] = &[b"/?n=1&n=1", b"/?n=1&%6E=2", b"/?n&n", b"/?n=x&m=1&n=18446744073709551616",
+        b"/?n=x&n=4", b"/?n=4&n=x", b"/?n&n=4", b"/?n=18446744073709551616&n=4", b"/?n=1&n=2&n=3&x=y"];
     for &raw in repeated {
         assert!(matches!(Request::from_line(b"GET", raw).query_u64(b"n"), Err(QueryIntegerError::Repeated)));
     }
@@ -2861,8 +2864,17 @@ fn query_u64_distinguishes_failures_in_order() {
     let mut full = b"/?n=1".to_vec();
     for _ in 1..PAIR_LIMIT { full.extend_from_slice(b"&x"); }
     assert_eq!(Request::from_line(b"GET", &full).query_u64(b"n").unwrap(), Some(1));
-    full.extend_from_slice(b"&x");
-    assert!(matches!(Request::from_line(b"GET", &full).query_u64(b"n"), Err(QueryIntegerError::InvalidQuery)));
+    // The last admitted pair is still decoded, and one more pair comes before a repeated name.
+    full.truncate(full.len() - 1);
+    let mut repeated = full.clone();
+    repeated.extend_from_slice(b"n=2");
+    assert!(matches!(Request::from_line(b"GET", &repeated).query_u64(b"n"), Err(QueryIntegerError::Repeated)));
+    let invalid: &[&[u8]] = &[b"x&x", b"x=%7F", b"n=2&x"];
+    for &pairs in invalid {
+        let mut raw = full.clone();
+        raw.extend_from_slice(pairs);
+        assert!(matches!(Request::from_line(b"GET", &raw).query_u64(b"n"), Err(QueryIntegerError::InvalidQuery)));
+    }
 }
 
 #[test]
