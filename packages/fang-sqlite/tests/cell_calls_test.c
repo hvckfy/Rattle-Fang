@@ -39,6 +39,11 @@ static void first_row(const char *sql) {
     assert(fang_sqlite_step(db)==F_ROW);
     seen=(calls){0};
 }
+static void execute(const char *sql) {
+    assert(fang_sqlite_prepare(db,(const uint8_t *)sql,strlen(sql),0,false,false)==F_OK);
+    assert(fang_sqlite_step(db)==F_DONE);
+    fang_sqlite_finish(db);
+}
 static int32_t cell(int32_t *kind) {
     int64_t integer;
     double real;
@@ -78,10 +83,13 @@ static void check_refused_length(int length) {
     check_calls((calls){.locks=1,.counts=1,.types=1,.values=1,.lengths=1});
     fang_sqlite_finish(db);
 }
-/* The engine expands a zeroblob when its bytes are first asked for. */
+/* The engine expands this zeroblob when its bytes are first asked for. With a
+ * constant size it would already do so in the step. */
 static void check_refused_allocation(void) {
     int32_t kind;
-    first_row("SELECT zeroblob(900000)");
+    execute("CREATE TABLE size(n)");
+    execute("INSERT INTO size VALUES(900000)");
+    first_row("SELECT zeroblob(n) FROM size");
     sqlite3_hard_heap_limit64(sqlite3_memory_used());
     assert(cell(&kind)==F_MEMORY && kind==0);
     sqlite3_hard_heap_limit64(0);
