@@ -68,6 +68,8 @@ jobs:
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
             //:shim_test //:reprepare_test //:cell_calls_test
+      - name: Reject planted defects in the row width and result charge
+        run: python3 -I packages/fang-sqlite/tests/check_defects.py
       - name: Exercise a real isolated SQLite file and contention
         working-directory: packages/fang-sqlite
         run: |

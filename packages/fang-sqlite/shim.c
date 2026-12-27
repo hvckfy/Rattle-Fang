@@ -233,12 +233,13 @@ int32_t fang_sqlite_cell(uint64_t id,size_t i,int32_t *kind,int64_t *integer,dou
     if (!kind || !integer || !real) return F_INPUT;
     *kind=0; *integer=0; *real=0.0;
     slot *s=acquire(id); if (!s) return F_CLOSED;
-    switch (cell_type(s,i)) {
+    int type=cell_type(s,i);
+    switch (type) {
     case SQLITE_NULL: return release(s,0);
     case SQLITE_INTEGER: *kind=1; *integer=sqlite3_column_int64(s->stmt,(int)i); return release(s,0);
     case SQLITE_FLOAT: *kind=2; *real=sqlite3_column_double(s->stmt,(int)i); return release(s,0);
     case SQLITE_TEXT: case SQLITE_BLOB: {
-        int type=cell_type(s,i), n=0; const void *p=NULL;
+        int n=0; const void *p=NULL;
         int32_t rc=bytes(s,i,type,&p,&n);
         if (rc!=F_OK) return release(s,rc);
         *kind=type==SQLITE_TEXT ? 3 : 4;

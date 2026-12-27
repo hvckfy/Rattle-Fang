@@ -8,7 +8,7 @@
 
 typedef struct { int locks,counts,types,values,lengths; } calls;
 static calls seen;
-static int forced_length=-1;
+static const int *forced_length;
 
 static int counted_lock(pthread_mutex_t *m) { ++seen.locks; return pthread_mutex_lock(m); }
 static int counted_count(sqlite3_stmt *s) { ++seen.counts; return sqlite3_column_count(s); }
@@ -22,7 +22,7 @@ static const void *counted_blob(sqlite3_stmt *s,int i) {
 static int counted_length(sqlite3_stmt *s,int i) {
     ++seen.lengths;
     int n=sqlite3_column_bytes(s,i);
-    return forced_length<0 ? n : forced_length;
+    return forced_length ? *forced_length : n;
 }
 #define pthread_mutex_lock counted_lock
 #define sqlite3_column_count counted_count
@@ -64,18 +64,18 @@ static void check_payload(const char *sql,int32_t expected_kind,const char *payl
     assert(n<=sizeof out);
     first_row(sql);
     assert(cell(&kind)==(int32_t)n && kind==expected_kind);
-    check_calls((calls){.locks=1,.counts=2,.types=2,.values=1,.lengths=1});
+    check_calls((calls){.locks=1,.counts=1,.types=1,.values=1,.lengths=1});
     assert(fang_sqlite_copy(db,0,out,n)==F_OK && memcmp(out,payload,n)==0);
-    check_calls((calls){.locks=2,.counts=3,.types=3,.values=2,.lengths=2});
+    check_calls((calls){.locks=2,.counts=2,.types=2,.values=2,.lengths=2});
     fang_sqlite_finish(db);
 }
 static void check_refused_length(int length) {
     int32_t kind;
     first_row("SELECT 'abc'");
-    forced_length=length;
+    forced_length=&length;
     assert(cell(&kind)==F_LIMIT && kind==0);
-    forced_length=-1;
-    check_calls((calls){.locks=1,.counts=2,.types=2,.values=1,.lengths=1});
+    forced_length=NULL;
+    check_calls((calls){.locks=1,.counts=1,.types=1,.values=1,.lengths=1});
     fang_sqlite_finish(db);
 }
 /* The engine expands a zeroblob when its bytes are first asked for. */
@@ -85,7 +85,7 @@ static void check_refused_allocation(void) {
     sqlite3_hard_heap_limit64(sqlite3_memory_used());
     assert(cell(&kind)==F_MEMORY && kind==0);
     sqlite3_hard_heap_limit64(0);
-    check_calls((calls){.locks=1,.counts=2,.types=2,.values=1});
+    check_calls((calls){.locks=1,.counts=1,.types=1,.values=1});
     fang_sqlite_finish(db);
 }
 int main(void) {
