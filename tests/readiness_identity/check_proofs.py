@@ -339,6 +339,7 @@ NATIVE_NAMES = (
     "fang::request_log::status_numbers_do_not_wrap_or_inspect_diagnostic_data",
     "fang::routing::aggregate_allow_boundary_counts_only_distinct_tokens",
     "fang::routing::completion_route_without_fixed_capability_never_runs_producer",
+    "fang::routing::each_optional_policy_alone_reaches_an_ordinary_response",
     "fang::routing::pattern_grammar_and_conflicts",
     "fang::server::accept_reports_invalid_descriptor_after_poll_hint",
     "fang::server::adaptive_growth_serves_more_waiting_handlers_than_minimum",

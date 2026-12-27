@@ -231,9 +231,10 @@ equivalent completion-path comparison. All samples are retained under
 ranking or justify relaxing a performance gate. Separately, the ordinary
 disabled-path historical comparison [run 51821707142](https://github.com/hvckfy/Rattle-Fang/actions/runs/51821707142)
 reported peak RSS 3.824219 to 4.121094 MiB (+0.296875 MiB) while its
-predeclared aggregate 1% RPS/CPU gates passed. That known cost is tracked
-separately by [#536](https://github.com/hvckfy/Rattle-Fang/issues/536) before
-v1.0.0; fresh exact current-base ordinary proof-enabled paired performance
+predeclared aggregate 1% RPS/CPU gates passed. Most of that
+cost is removed: two later comparisons with the revision before this feature
+measured +1.33% and +1.34%, about 50 KiB
+([#536](https://github.com/hvckfy/Rattle-Fang/issues/536)). Fresh exact current-base ordinary proof-enabled paired performance
 checks remain required before integration. Ordinary serving semantics
 remain unchanged, not necessarily its resource footprint.
 
