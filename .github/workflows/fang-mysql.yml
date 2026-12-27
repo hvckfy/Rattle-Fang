@@ -93,8 +93,9 @@ jobs:
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
-            --sandbox_default_allow_network=false //:backend_test
+            --sandbox_default_allow_network=false //:backend_test //:peer_test
           bash ci/check-verdict.sh bazel-bin/backend_test.verdict.axioms
+          bash ci/check-verdict.sh bazel-bin/peer_test.verdict.axioms
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
             --sandbox_default_allow_network=false --test_output=errors //:mysql_test
       - name: Build independent Fang application with same conditional verdict
@@ -103,7 +104,7 @@ jobs:
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" \
             --sandbox_default_allow_network=false //:fixture
           bash ../ci/check-verdict.sh bazel-bin/fixture.verdict.axioms
-      - name: Run the same semantic fixture against the pinned backend
+      - name: Run the scripted peer and the same semantic fixture against the pinned backend
         env:
           BACKEND: ${{ matrix.backend }}
           IMAGE: ${{ matrix.image }}

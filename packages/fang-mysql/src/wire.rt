@@ -395,6 +395,56 @@ fn parameter_types_and_null_bitmap() {
 }
 
 #[test]
+fn execute_scalar_and_null_bytes() {
+    let p = [Parameter::Null(Type::I64), Parameter::Null(Type::U64), Parameter::Null(Type::Text),
+        Parameter::Null(Type::Bytes), Parameter::I64(i64::MIN), Parameter::I64(i64::MAX),
+        Parameter::U64(0), Parameter::U64(u64::MAX), Parameter::Null(Type::Text)];
+    let mut expected = b"\x17\x07\x00\x00\x00\x00\x01\x00\x00\x00\x0f\x01\x01".to_vec();
+    expected.extend_from_slice(b"\x08\x00\x08\x80\xfd\x00\xfc\x00\x08\x00\x08\x00\x08\x80\x08\x80\xfd\x00");
+    expected.extend_from_slice(b"\x00\x00\x00\x00\x00\x00\x00\x80\xff\xff\xff\xff\xff\xff\xff\x7f");
+    expected.extend_from_slice(&[0; 8]);
+    expected.extend_from_slice(&[0xff; 8]);
+    assert_eq!(execute(7, &p).unwrap(), expected);
+}
+
+#[test]
+fn execute_length_prefix_bytes() {
+    for (length, prefix) in [(0usize, &b"\x00"[..]), (1, &b"\x01"[..]), (250, &b"\xfa"[..]),
+        (251, &b"\xfc\xfb\x00"[..]), (65535, &b"\xfc\xff\xff"[..]), (65536, &b"\xfd\x00\x00\x01"[..])] {
+        let value = vec![b'x'; length];
+        let text = str::from_utf8(&value).unwrap();
+        for (kind, parameter) in [(0xfdu8, Parameter::Text(text)), (0xfc, Parameter::Bytes(&value))] {
+            let mut expected = b"\x17\x07\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01".to_vec();
+            expected.extend_from_slice(&[kind, 0]);
+            expected.extend_from_slice(prefix);
+            expected.extend_from_slice(&value);
+            assert!(execute(7, &[parameter]).unwrap() == expected);
+        }
+    }
+}
+
+#[test]
+fn execute_packet_limits() {
+    // 45 bytes precede the values of 16 parameters. 15 full values take
+    // 65,540 bytes each and leave 65,431 for the last with its prefix.
+    let value = vec![0; MAX_VALUE + 1];
+    let mut p = Vec::new();
+    for _ in 0..15 { p.push(Parameter::Bytes(&value[..MAX_VALUE])); }
+    p.push(Parameter::Bytes(&value[..65428]));
+    let packet = execute(7, &p).unwrap();
+    assert_eq!(packet.len(), MAX_PACKET);
+    assert_eq!(&packet[MAX_PACKET - 65431..MAX_PACKET - 65428], b"\xfc\x94\xff");
+    p[15] = Parameter::Bytes(&value[..65429]);
+    assert!(matches!(execute(7, &p), Err(Error::Limit)));
+    assert!(matches!(execute(7, &[Parameter::Bytes(&value)]), Err(Error::Limit)));
+    let mut p = Vec::new();
+    for _ in 0..MAX_PARAMETERS { p.push(Parameter::Null(Type::I64)); }
+    assert_eq!(execute(7, &p).unwrap().len(), 10 + 8 + 1 + 2 * MAX_PARAMETERS);
+    p.push(Parameter::Null(Type::I64));
+    assert!(matches!(execute(7, &p), Err(Error::Limit)));
+}
+
+#[test]
 fn binary_row_bounds_and_type() {
     let cols = [Column { name: b"first".to_vec(), kind: 8, collation: 63, unsigned: false },
         Column { name: b"second".to_vec(), kind: 0xfd, collation: 45, unsigned: false },
