@@ -385,7 +385,8 @@ impl<T: Transport> Session<T> {
     }
 
     /// Close the transport without sending anything, for example after a COMMIT
-    /// without an exact acknowledgement. Later operations return `Error::Closed`.
+    /// without an exact acknowledgement. Later calls send nothing: a valid one
+    /// returns `Error::Closed`, and local validation errors still apply.
     /// This does not cancel or roll back work on the server.
     pub fn retire(&mut self)
         ensures { self.new.stream ≡ None }
