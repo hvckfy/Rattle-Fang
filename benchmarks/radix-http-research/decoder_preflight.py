@@ -22,9 +22,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
 import decoder_tool
 ROOT = HERE.parents[1]
-PARENT = "045be8691c50b6cf3e218ebef3ff6e785d96da33"
-PARENT_TREE = "dc9348bfef5ba7b7e2e4f98d8ed188bcf2bc7564"
-REF = "refs/heads/bench/189-generator-trace-decoder-preflight-v4"
+PARENT = "2191961da654834b7029d6d13a9cc2101ec66d7e"
+PARENT_TREE = "1ddb20c538df4e1ec493cf93c4da663400e146cf"
+REF = "refs/heads/bench/189-generator-late-cluster-diagnostic-prepared-v2"
 GO_VERSION = "go1.26.12"
 SOURCE = HERE / "decoder_preflight_main.go"
 TRACE_CAP = 128 << 20
@@ -43,7 +43,7 @@ KINDS = {"Sync","Metric","Label","StackSample","RangeBegin","RangeActive","Range
          "TaskBegin","TaskEnd","RegionBegin","RegionEnd","Log","StateTransition","Experimental"}
 IMPORTS = {"context","errors","io","os","path/filepath","runtime/trace","sync"}
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
-SCHEMA = "fang-189-decoder-preflight-v4"
+SCHEMA = "fang-189-decoder-preflight-v6"
 # Fixed categories only; no raw exception message or decoded trace text.
 REASONS = {
     "identity":{"source-or-tool-identity","network-or-build-association"},

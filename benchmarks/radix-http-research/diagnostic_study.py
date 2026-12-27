@@ -26,12 +26,14 @@ import client_receipt
 import run
 import diagnostic_trace as observer
 import diagnostic_host as noise
+import diagnostic_decoder as decoder_binding
 
-PARENT="2686f00d45d976c6af1837465bb5f6d710bf8910"
-PARENT_TREE="88295eafa48fb69f02676a14466593ea5688f024"
-REF="refs/heads/bench/189-generator-late-cluster-diagnostic-v1"
+PARENT="2191961da654834b7029d6d13a9cc2101ec66d7e"
+PARENT_TREE="1ddb20c538df4e1ec493cf93c4da663400e146cf"
+REF="refs/heads/bench/189-generator-late-cluster-diagnostic-prepared-v2"
 PRIOR_RUN="51992170499"
 PRIOR_ARTIFACT={"id":17930766688,"bytes":14961463,"sha256":"215a792d470da86782a53ad2ff1631cba3cac943f74be07c046291f21f736265"}
+PRIOR_DIAGNOSTIC={"run_id":"52009379354","artifact_id":17938629287,"sha256":"6e7567877984a37189951020256566b868c8a10208459743f5f3d572ff621d88"}
 SCHEDULE=(("404",1,"U"),("404",1,"I"),("wild",1,"I"),("wild",1,"U"),
           ("wild",2,"U"),("wild",2,"I"),("404",2,"I"),("404",2,"U"))
 RATE=3000
@@ -42,7 +44,8 @@ PUBLIC_CAP=128<<20
 MEASUREMENT_BUDGET=25*60
 JOB_BUDGET=55*60
 RESERVE=5*60
-EXPECTED={"base":primary.ORIGINAL_V1_2_IMAGES["base"],"U":primary.ORIGINAL_V1_2_IMAGES["client"]}
+EXPECTED={"base":primary.ORIGINAL_V1_2_IMAGES["base"],"U":primary.ORIGINAL_V1_2_IMAGES["client"],
+          "I":{"bytes":6423945,"sha256":"26f54fc1d6978549bf55657f51bbb79533ffc428e534702f6b64fe2851eb6709"}}
 FIXED_SOURCE_FILES=("diagnostic_client.go","diagnostic_support.go","client.go","client_test.go")
 
 
@@ -64,6 +67,11 @@ def git(*args):
 
 def identity(path):
     return primary.identity(path)
+
+def decoder_stamp(path):
+    st=path.lstat()
+    need(stat.S_ISREG(st.st_mode) and not path.is_symlink())
+    return st.st_dev,st.st_ino,st.st_mode,st.st_size,st.st_mtime_ns,st.st_ctime_ns
 
 def ordinary(path,cap,allow_empty=False):
     st=path.lstat()
@@ -189,13 +197,35 @@ def unpaced(u,port,cell,clients,count,batch,stagger,priv,name,dest,placement):
     row,evidence,_=validate_client(out,err,code,clients,count,batch,0,dest)
     return row,evidence
 
-def trace_receipt(private,raw,outer,go,folder,raw_report):
+def attempt_identity(binding):
+    return {"decoder_image":binding["decoder"],"tool_receipt":binding["tool_receipt"],
+            "fresh_tiny_report":binding["tiny_report"],"invocation":decoder_binding.dt.INVOCATION}
+
+def validate_attempt(attempt,binding,accepted):
+    base=attempt_identity(binding)
+    need(type(attempt) is dict and all(attempt.get(k)==v for k,v in base.items()))
+    if "decoder" not in attempt:
+        need(set(attempt)==set(base)|{"parse_status","selected_model_status"}
+             and attempt["parse_status"]==attempt["selected_model_status"]=="not-reached" and not accepted)
+        return
+    need(set(attempt)==set(base)|{"decoder","parse_status","selected_model_status"}
+         and attempt["parse_status"] in ("accepted","refused")
+         and attempt["selected_model_status"] in ("accepted","refused","not-reached"))
+    result=observer.validate_stream(attempt["decoder"])
+    if attempt["selected_model_status"] in ("accepted","refused"):
+        need(result["status"]=="admitted" and attempt["parse_status"]=="accepted")
+    if attempt["parse_status"]=="refused":need(attempt["selected_model_status"]=="not-reached")
+    need(accepted==(attempt["selected_model_status"]=="accepted"))
+
+def trace_receipt(private,raw,outer,go,folder,raw_report,decoder,binding,attempt):
     trace=private/"trace.bin";anchor=private/"anchors.json"
     original=observer.bounded_file(trace,observer.TRACE_CAP)
     anchor_id=ordinary(anchor,1<<20)
     data=host.read_json(anchor,1<<20)
-    with contextlib.closing(observer.lines_from_trace(go,trace,private/"decoder.err")) as stream:
-        parsed=observer.consume(stream)
+    need(decoder_binding.prep.executable(decoder)==binding["decoder"])
+    parsed=observer.decode_model(go,decoder,trace,private/"decoder.err",attempt)
+    need(decoder_binding.prep.executable(decoder)==binding["decoder"])
+    attempt["selected_model_status"]="refused"
     metric=observer.metric_replay(data,raw["elapsed_ns"],outer,original["bytes"])
     timeline=observer.modeled_timeline(parsed,data["anchors"],raw["elapsed_ns"],outer)
     assoc=observer.associations(raw_report,timeline)
@@ -206,8 +236,11 @@ def trace_receipt(private,raw,outer,go,folder,raw_report):
     need(ordinary(folder/"anchors.json",1<<20)==anchor_id)
     write(folder/"timeline.json",timeline)
     write(folder/"associations.json",assoc)
-    result={"schema":"fang-radix-go-trace-result-v1","status":"selected-parsed-model-replayed",
-            "raw_trace":original,"raw_anchor":anchor_id,"go_version":"go1.26.12","decoder":"go tool trace -d=parsed",
+    attempt["selected_model_status"]="accepted"
+    validate_attempt(attempt,binding,True)
+    result={"schema":"fang-radix-go-trace-result-prepared-v1","status":"selected-parsed-model-replayed",
+            "raw_trace":original,"raw_anchor":anchor_id,"go_version":"go1.26.12","decoder":decoder_binding.dt.INVOCATION,
+            "decoder_attempt":attempt,
             "metric_deltas":metric,"all_metrics_available":all(v["status"]=="measured" for v in metric.values()),
             "selected":{"anchors":ordinary(folder/"anchors.json",PUBLIC_CAP),
                         "timeline":ordinary(folder/"timeline.json",PUBLIC_CAP),
@@ -216,13 +249,16 @@ def trace_receipt(private,raw,outer,go,folder,raw_report):
     write(folder/"trace-receipt.json",result)
     return result
 
-def row_sample(cell,rep,arm,binary,u,client,folder,private,placement,host_data,go):
+def row_sample(cell,rep,arm,binary,u,client,folder,private,placement,host_data,go,decoder,binding):
     folder.mkdir();private.mkdir(mode=0o700)
-    row={"schema":"fang-radix-generator-row-v1","case":cell,"routes":2,"rep":rep,"arm":arm,
+    row={"schema":"fang-radix-generator-row-prepared-v1","case":cell,"routes":2,"rep":rep,"arm":arm,
          "offered":RATE,"count":COUNT,"clients":16,"batch":64,"status":"incomplete",
          "binary":identity(binary),"client":identity(client),"warmup_client":identity(u),
          "placement":placement,"server_exit":None,"client_exit":None,"forced_kill":False,
          "diagnostic_status":"not-requested" if arm=="U" else "not-completed"}
+    if arm=="I":
+        row["trace_attempt"]=attempt_identity(binding)|{"parse_status":"not-reached","selected_model_status":"not-reached"}
+    need(decoder_binding.prep.executable(decoder)==binding["decoder"])
     server=None
     try:
         with (private/"server.raw").open("xb") as out,(private/"server.err").open("xb") as err:
@@ -274,12 +310,15 @@ def row_sample(cell,rep,arm,binary,u,client,folder,private,placement,host_data,g
         write(folder/"raw-diagnostics.json",raw_report)
         if arm=="I":
             try:
-                tr=trace_receipt(private,raw,end-begin,go,folder,raw_report)
+                tr=trace_receipt(private,raw,end-begin,go,folder,raw_report,decoder,binding,row["trace_attempt"])
                 row["diagnostic_status"]="selected-parsed-model-replayed"
                 row["trace_metrics_all_available"]=tr["all_metrics_available"]
             except (OSError,ValueError,TypeError,KeyError,IndexError,RuntimeError,subprocess.SubprocessError):
                 # Raw trace/decoded error details stay private, including on refusal.
                 row["diagnostic_status"]="trace-refused"
+                if row["trace_attempt"]["selected_model_status"]=="accepted":
+                    row["trace_attempt"]["selected_model_status"]="refused"
+                validate_attempt(row["trace_attempt"],binding,False)
                 for name in ("anchors.json","timeline.json","associations.json","trace-receipt.json"):
                     p=folder/name
                     if p.exists():p.unlink()
@@ -303,18 +342,19 @@ def row_sample(cell,rep,arm,binary,u,client,folder,private,placement,host_data,g
             server.kill();row["server_exit"]=server.wait(timeout=10);row["forced_kill"]=True
             row["status"]="structural-refused";row["refusal"]="ForcedKill"
         shutil.rmtree(private)
-        need(not private.exists())
+        need(not private.exists() and not private.is_symlink())
     row["private_raw_removed"]=True
-    need(identity(binary)==row["binary"] and identity(client)==row["client"] and identity(u)==row["warmup_client"])
+    need(identity(binary)==row["binary"] and identity(client)==row["client"] and identity(u)==row["warmup_client"]
+         and decoder_binding.prep.executable(decoder)==binding["decoder"])
     row["raw_files"]={p.name:ordinary(p,PUBLIC_CAP) for p in folder.iterdir()}
     write(folder/"row.json",row)
     return {"name":folder.name,"cell":cell,"rep":rep,"arm":arm,"row_sha256":host.digest(folder/"row.json"),
             "status":row["status"],"diagnostic_status":row["diagnostic_status"]}
 
-def replay(item,folder,binary,u,client,placement):
+def replay(item,folder,binary,u,client,placement,binding):
     path=folder/"row.json";need(item["row_sha256"]==host.digest(path))
     row=host.read_json(path,PUBLIC_CAP)
-    need(row["schema"]=="fang-radix-generator-row-v1" and row["case"]==item["cell"] and row["routes"]==2
+    need(row["schema"]=="fang-radix-generator-row-prepared-v1" and row["case"]==item["cell"] and row["routes"]==2
          and row["rep"]==item["rep"] and row["arm"]==item["arm"] and row["status"]==item["status"]
          and row["diagnostic_status"]==item["diagnostic_status"] and row["offered"]==RATE
          and row["count"]==COUNT and row["clients"]==16 and row["batch"]==64
@@ -341,11 +381,14 @@ def replay(item,folder,binary,u,client,placement):
     raw_report=observer.raw_diagnostics(raw)
     need(raw_report==host.read_json(folder/"raw-diagnostics.json",PUBLIC_CAP))
     if row["arm"]=="U":
-        need(row["diagnostic_status"]=="not-requested")
+        need(row["diagnostic_status"]=="not-requested" and "trace_attempt" not in row)
     elif row["diagnostic_status"]=="selected-parsed-model-replayed":
         receipt=host.read_json(folder/"trace-receipt.json")
-        need(receipt["raw_trace_not_uploaded"] is True and receipt["physical_overlap_or_cause_claim"] is False
-             and receipt["status"]==row["diagnostic_status"] and receipt["decoder"]=="go tool trace -d=parsed"
+        validate_attempt(row["trace_attempt"],binding,True)
+        need(receipt["schema"]=="fang-radix-go-trace-result-prepared-v1"
+             and receipt["decoder_attempt"]==row["trace_attempt"]
+             and receipt["raw_trace_not_uploaded"] is True and receipt["physical_overlap_or_cause_claim"] is False
+             and receipt["status"]==row["diagnostic_status"] and receipt["decoder"]==decoder_binding.dt.INVOCATION
              and receipt["selected"]=={name:ordinary(folder/(name+".json"),PUBLIC_CAP) for name in ("anchors","timeline","associations")})
         anchors=host.read_json(folder/"anchors.json")
         outer=row["client_finished_ns"]-row["client_spawned_ns"]
@@ -355,7 +398,12 @@ def replay(item,folder,binary,u,client,placement):
         timeline=host.read_json(folder/"timeline.json",PUBLIC_CAP)
         need(observer.validate_timeline(timeline,anchors["anchors"],raw["elapsed_ns"],outer))
         need(observer.associations(raw_report,timeline)==host.read_json(folder/"associations.json",PUBLIC_CAP))
-    else:need(row["diagnostic_status"]=="trace-refused" and "trace_failure" in row)
+    else:
+        need(row["diagnostic_status"]=="trace-refused" and "trace_failure" in row)
+        validate_attempt(row["trace_attempt"],binding,False)
+        if "decoder" in row["trace_attempt"]:
+            observed_stderr=row["trace_attempt"]["decoder"]["stderr"]
+            if observed_stderr is not None:need(row["trace_failure"]["decoder.err"]==observed_stderr)
     expected={"readiness.json","warmup.json","measurement.json","raw-diagnostics.json"}
     if row["diagnostic_status"]=="selected-parsed-model-replayed":expected|={"anchors.json","timeline.json","associations.json","trace-receipt.json"}
     need(set(row["raw_files"])==expected)
@@ -389,21 +437,29 @@ def cleanup(output):
     report=host.read_json(output/"generator-report.json",PUBLIC_CAP)
     prep=host.read_json(output/"network-preparation.json")
     gone=host.read_json(output/"network-cleanup.json")
+    witness=host.read_json(output/"network-cleanup-identity.json")
     try:(Path("/run/netns")/host.NETNS_NAME).lstat()
     except FileNotFoundError:absent=True
     else:absent=False
-    need(report["schema"]=="fang-radix-generator-diagnostic-v1" and report["status"]=="complete-raw-replay-review-required"
+    need(report["schema"]=="fang-radix-generator-diagnostic-prepared-v1" and report["status"]=="complete-raw-replay-review-required"
          and report["research"]==os.environ["GITHUB_SHA"] and report["run_id"]==os.environ["GITHUB_RUN_ID"]
          and report["attempt"]=="1"==os.environ["GITHUB_RUN_ATTEMPT"]
          and report["network"]["network_preparation_sha256"]==host.digest(output/"network-preparation.json")
-         and report["private_root_removed"] is True)
+         and report["private_root_removed"] is True
+         and report["prepared_decoder_file_stamp_unchanged_during_rows"] is True)
     primary.same_scope_cleanup(prep,gone,report["network"],os.readlink("/proc/self/ns/net"),absent,
                                report["research"],report["run_id"],report["attempt"])
+    need(witness=={"schema":"fang-radix-generator-network-cleanup-identity-v1","research_commit":report["research"],
+                   "run_id":report["run_id"],"attempt":report["attempt"],"namespace":prep["network_namespace"],
+                   "identity_checked":True,"pids_empty":True,"removed":True,"measurement_step_exit":0})
+    decoder_clean=decoder_binding.finalize(output,report["decoder_preflight"],report["network"])
     write(output/"generator-cleanup-verified.json",{"status":"complete-exact-isolation-cleanup-replay",
          "report_sha256":host.digest(output/"generator-report.json"),
          "preparation_sha256":host.digest(output/"network-preparation.json"),
-         "cleanup_sha256":host.digest(output/"network-cleanup.json"),"named_namespace_absent":True,
-         "private_raw_removed":True,"not_capacity_or_merge_clearance":True})
+         "cleanup_sha256":host.digest(output/"network-cleanup.json"),
+         "cleanup_identity_sha256":host.digest(output/"network-cleanup-identity.json"),
+         "named_namespace_absent":True,"private_raw_removed":True,"decoder_cleanup":decoder_clean,
+         "not_capacity_or_merge_clearance":True})
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -421,7 +477,8 @@ def main():
         cleanup(output);return 0
     start=time.monotonic_ns();job_start=int(os.environ["FANG_RESEARCH_JOB_START_NS"]);head=git("rev-parse","HEAD")
     need(head==os.environ["GITHUB_SHA"] and os.environ["GITHUB_RUN_ATTEMPT"]=="1"
-         and os.environ["GITHUB_RUN_ID"].isdigit() and os.environ["GITHUB_RUN_ID"]!=PRIOR_RUN
+         and os.environ["GITHUB_RUN_ID"].isdigit()
+         and os.environ["GITHUB_RUN_ID"] not in (PRIOR_RUN,PRIOR_DIAGNOSTIC["run_id"],decoder_binding.PRIOR["run_id"])
          and os.environ["GITHUB_REF"]==REF and os.environ["GITHUB_ACTOR"]=="hvckfy"
          and os.environ["GITHUB_ACTOR_ID"]=="174900658" and os.environ["GITHUB_REPOSITORY"]=="hvckfy/Rattle-Fang"
          and os.environ["GITHUB_REPOSITORY_ID"]=="1503609059" and os.environ["RUNNER_ENVIRONMENT"]=="github-hosted"
@@ -434,7 +491,14 @@ def main():
     go=fixed_go();originals={"base":bins/"base","U":bins/"client","I":bins/"client-i"}
     images,proof,u,i=prove_inputs(output,originals)
     actual=host.host_identity()
-    network=host.network_observation(output,actual["init_cgroup_ns"]);listener=host.calibrate_queue()
+    network=host.network_observation(output,actual["init_cgroup_ns"])
+    # The fresh tiny smoke must be actually admitted, not merely a green job,
+    # and the exact prepared path/content identity is used by all I rows.
+    binding=decoder_binding.tiny_admitted(output,network)
+    decoder=decoder_binding.roots(output)[1]/"trace-decoder"
+    need(all(not decoder.samefile(p) for p in originals.values()))
+    decoder_file_stamp=decoder_stamp(decoder)
+    listener=host.calibrate_queue()
     cpus=sorted(os.sched_getaffinity(0));split=run.placements(cpus)["split"]
     placement={"server":split["server"],"client":split["client"]}
     need(actual["cpu_affinity"]==cpus and len(cpus)==4 and actual["effective_cpu_capacity"]==4.0
@@ -444,9 +508,10 @@ def main():
         cmd,env=run.pinned(["/usr/bin/python3","-I","-B","-c","import json,os; print(json.dumps(sorted(os.sched_getaffinity(0))))"],primary.ENV,placement[role])
         masks[role]=json.loads(subprocess.check_output(cmd,env=env,timeout=5))
         need(masks[role]==sorted(placement[role]))
-    report={"schema":"fang-radix-generator-diagnostic-v1","status":"incomplete","research":head,"tree":git("rev-parse","HEAD^{tree}"),
+    report={"schema":"fang-radix-generator-diagnostic-prepared-v1","status":"incomplete","research":head,"tree":git("rev-parse","HEAD^{tree}"),
             "parent":PARENT,"parent_tree":PARENT_TREE,"base":primary.BASE,"base_tree":primary.BASE_TREE,
             "run_id":os.environ["GITHUB_RUN_ID"],"attempt":"1","prior_primary_run":PRIOR_RUN,"prior_primary_artifact":PRIOR_ARTIFACT,
+            "prior_generator_diagnostic":PRIOR_DIAGNOSTIC,"decoder_preflight":binding,
             "host":public_host(actual),"network":network,"placement":placement,"taskset_masks":masks,"listener_calibration":listener,
             "images":images,"proof":proof,"U":u,"I":i,
             "design":{"rows":[list(x) for x in SCHEDULE],"rate":RATE,"count":COUNT,"clients":16,"batch":64,
@@ -474,23 +539,33 @@ def main():
                 st=path.stat();pair=(st.st_dev,st.st_ino)
                 need(pair not in physical and identity(path)==images[key] and not path.samefile(originals[key]))
                 physical.add(pair)
-            item=row_sample(cell,rep,arm,server,originals["U"],client,rowsdir/label,private/label,placement,actual,go)
+            item=row_sample(cell,rep,arm,server,originals["U"],client,rowsdir/label,private/label,placement,actual,go,decoder,binding)
             report["rows"].append(item);publish()
-            row=replay(item,rowsdir/label,server,originals["U"],client,placement);rows.append(row)
-            need(all(identity(p)==images[k] for k,p in originals.items()))
+            row=replay(item,rowsdir/label,server,originals["U"],client,placement,binding);rows.append(row)
+            need(all(identity(p)==images[k] for k,p in originals.items())
+                 and decoder_binding.prep.executable(decoder)==binding["decoder"]
+                 and decoder_stamp(decoder)==decoder_file_stamp)
             print(label,item["status"],item["diagnostic_status"],flush=True)
             if row["status"]=="structural-refused":
                 report["status"]="structural-refused-no-comparison";publish();return 1
-        need(len(physical)==16 and actual==host.host_identity() and network==host.network_observation(output,actual["init_cgroup_ns"]))
+        need(len(physical)==16 and actual==host.host_identity() and network==host.network_observation(output,actual["init_cgroup_ns"])
+             and decoder_binding.tiny_admitted(output,network)==binding
+             and decoder_stamp(decoder)==decoder_file_stamp)
+        report["prepared_decoder_file_stamp_unchanged_during_rows"]=True
         report["observer_overhead"]=pairs(rows)
+        report["diagnostic_scope"]={"all_load_rows_eligible":all(r["status"]=="eligible" for r in rows),
+               "all_instrumented_models_admitted":all(r["diagnostic_status"]=="selected-parsed-model-replayed" for r in rows if r["arm"]=="I"),
+               "all_measured_and_warmup_tcp_deltas_zero":all(not any(r["validated"]["tcp_delta"].values())
+                    and not any(r["validated"]["warmup_tcp_delta"].values()) for r in rows),
+               "not_primary_qualification_or_candidate_performance":True}
         report["final_budget"]=budget(start,job_start,[],time.monotonic_ns())
         need(report["final_budget"]["prospective_fit"])
     finally:
         shutil.rmtree(private)
-        need(not private.exists())
+        need(not private.exists() and not private.is_symlink())
         report["private_root_removed"]=True;publish()
     report["status"]="complete-raw-replay-review-required";publish()
-    (output/"summary.md").write_text("# Baseline-only generator diagnostic\n\nEight fixed rows; no rate selection, Fang/Axum ranking or merge clearance. Go parsed-timeline model is conditional, not physical causal proof.\n",encoding="utf-8")
+    (output/"summary.md").write_text("# Baseline-only generator diagnostic (prepared decoder)\n\nFresh exact tiny smoke admitted before eight fixed rows; no rate selection, Fang/Axum ranking or merge clearance. Go parsed-timeline model is conditional, not physical causal proof.\n",encoding="utf-8")
     return 0
 
 if __name__=="__main__":sys.exit(main())

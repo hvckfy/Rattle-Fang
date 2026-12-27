@@ -1,7 +1,9 @@
 import copy
+import hashlib
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
 import diagnostic_trace as o
@@ -149,5 +151,126 @@ class DiagnosticControls(unittest.TestCase):
         self.assertIn('row["readiness"],ready_e=unpaced(u,',driver)
         self.assertIn('row["warmup"],warm_e=unpaced(u,',driver)
         self.assertIn('shutil.rmtree(private)',driver)
+
+def id_of(raw):
+    return {"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+
+def stream_receipt(**delta):
+    item={"eof":True,"natural_exit":0,"guard_reason":None,"guard_terminated_child":False,
+          "observed_ns":10,"stdout":id_of(b"synthetic parsed"),"stderr":id_of(b"")}
+    item.update(delta)
+    reason=o.stream_reason(item)
+    return item|{"reason":reason,"status":"admitted" if reason is None else "refused"}
+
+class PreparedDecoderControls(unittest.TestCase):
+    def test_strict_operational_receipt_and_natural_late_boundary(self):
+        clean=stream_receipt()
+        self.assertEqual(o.validate_stream(clean)["status"],"admitted")
+        cases=[
+            {"natural_exit":1},{"stderr":id_of(b"fixed failure")},{"stderr":None},
+            {"stdout":id_of(b"")},{"natural_exit":None,"eof":False},
+            {"guard_reason":"timeout","observed_ns":o.DECODE_LIMIT_NS},
+            {"guard_reason":"timeout","natural_exit":None,"observed_ns":o.DECODE_LIMIT_NS,"guard_terminated_child":True},
+            {"guard_reason":"selector-expired-before-deadline","natural_exit":None,"eof":False,
+             "observed_ns":o.DECODE_LIMIT_NS-1},
+            {"guard_reason":"wait-expired-before-deadline","natural_exit":None,"eof":True,
+             "observed_ns":o.DECODE_LIMIT_NS-1},
+            {"guard_reason":"utf8","natural_exit":None,"eof":False},
+        ]
+        for delta in cases:
+            receipt=stream_receipt(**delta)
+            self.assertEqual(o.validate_stream(receipt)["status"],"refused")
+            with self.assertRaises(ValueError):o.validate_stream(receipt|{"status":"admitted","reason":None})
+        for delta in ({"observed_ns":o.DECODE_LIMIT_NS},{"observed_ns":True},{"observed_ns":-1},
+                      {"guard_terminated_child":True},
+                      {"guard_reason":"timeout","observed_ns":1},
+                      {"guard_reason":"timeout","natural_exit":None,"eof":False,"observed_ns":o.DECODE_LIMIT_NS-1},
+                      {"guard_reason":"timeout","natural_exit":0,"eof":False,"observed_ns":o.DECODE_LIMIT_NS},
+                      {"guard_reason":"selector-expired-before-deadline","natural_exit":None,"eof":False,
+                       "observed_ns":o.DECODE_LIMIT_NS},
+                      {"guard_reason":"selector-expired-before-deadline","natural_exit":None,"eof":True,
+                       "observed_ns":o.DECODE_LIMIT_NS-1},
+                      {"guard_reason":"wait-expired-before-deadline","natural_exit":None,"eof":True,
+                       "observed_ns":o.DECODE_LIMIT_NS},
+                      {"guard_reason":"wait-expired-before-deadline","natural_exit":None,"eof":False,
+                       "observed_ns":o.DECODE_LIMIT_NS-1},
+                      {"stdout":{"bytes":o.PARSED_CAP+65537,"sha256":"1"*64}},
+                      {"stderr":{"bytes":o.STDERR_CAP+1,"sha256":"1"*64}}):
+            with self.assertRaises(ValueError):o.validate_stream(stream_receipt(**delta))
+
+    def test_early_selector_or_wait_expiry_is_never_observed_timeout(self):
+        self.assertEqual(o.selector_expiry(o.DECODE_LIMIT_NS-1),"selector-expired-before-deadline")
+        self.assertEqual(o.selector_expiry(o.DECODE_LIMIT_NS),"timeout")
+        self.assertEqual(o.selector_expiry(o.DECODE_LIMIT_NS+1),"timeout")
+        class Process:
+            def __init__(self,status,expires=False):
+                self.status=status;self.expires=expires;self.waits=[];self.polls=0
+            def poll(self):
+                self.polls+=1;return self.status
+            def wait(self,timeout):
+                self.waits.append(timeout)
+                if self.expires:raise o.prep.subprocess.TimeoutExpired("synthetic",timeout)
+                return self.status
+        start=100;limit=o.DECODE_LIMIT_NS;deadline=start+limit
+        cases=[
+            (deadline-100,deadline-1,None,True,(None,limit-1,"wait-expired-before-deadline"),1,0),
+            (deadline-100,deadline,None,True,(None,limit,"timeout"),1,0),
+            (deadline-100,deadline+1,None,True,(None,limit+1,"timeout"),1,0),
+            (deadline-100,deadline-1,0,False,(0,limit-1,None),1,0),
+            (deadline-100,deadline,0,False,(0,limit,"timeout"),1,0),
+            (deadline,deadline,0,False,(0,limit,"timeout"),0,1),
+        ]
+        for before,after,status,expires,expected,waits,polls in cases:
+            proc=Process(status,expires);clock=iter((before,after))
+            self.assertEqual(o.observed_wait(proc,start,deadline,lambda:next(clock)),expected)
+            self.assertEqual(len(proc.waits),waits)
+            self.assertEqual(proc.polls,polls)
+
+    def test_model_failure_drains_without_restarting_or_relaxing_model(self):
+        def run(rows,receipt,accepted):
+            seen=[];starts=[]
+            def fake(go,binary,raw,stderr,out):
+                starts.append(1)
+                for item in rows:
+                    seen.append(item)
+                    yield item
+                out.update(receipt)
+            attempt={}
+            with mock.patch.object(o,"lines_from_trace",side_effect=fake):
+                if accepted:
+                    parsed=o.decode_model(None,None,None,None,attempt)
+                    self.assertEqual(parsed["sync_count"],3)
+                else:
+                    with self.assertRaises(ValueError):o.decode_model(None,None,None,None,attempt)
+            self.assertEqual(seen,rows)
+            self.assertEqual(starts,[1])
+            self.assertEqual(attempt["decoder"],receipt)
+            return attempt
+        good=run(parsed_fixture(),stream_receipt(),True)
+        self.assertEqual(good["parse_status"],"accepted")
+        bad=run(["not a legal event",*parsed_fixture()],stream_receipt(),False)
+        self.assertEqual(bad["parse_status"],"refused")
+        self.assertEqual(bad["decoder"]["status"],"admitted")
+        other=run(parsed_fixture(),stream_receipt(natural_exit=1),False)
+        self.assertEqual(other["parse_status"],"accepted")
+        self.assertEqual(other["decoder"]["status"],"refused")
+
+    def test_full_trace_attempt_exact_prepared_identity_and_refusal(self):
+        binding={"decoder":d.decoder_binding.EXPECTED_DECODER,"tool_receipt":id_of(b"tool"),
+                 "tiny_report":id_of(b"tiny")}
+        identity=d.attempt_identity(binding)
+        before=identity|{"parse_status":"not-reached","selected_model_status":"not-reached"}
+        d.validate_attempt(before,binding,False)
+        accepted=identity|{"decoder":stream_receipt(),"parse_status":"accepted","selected_model_status":"accepted"}
+        d.validate_attempt(accepted,binding,True)
+        for delta in ({"decoder_image":id_of(b"other")},{"tool_receipt":id_of(b"other")},
+                      {"fresh_tiny_report":id_of(b"other")},{"invocation":"go tool trace"},
+                      {"parse_status":"refused"},{"decoder":stream_receipt(natural_exit=1)},
+                      {"selected_model_status":"refused"}):
+            with self.assertRaises(ValueError):d.validate_attempt(accepted|delta,binding,True)
+        refused=accepted|{"parse_status":"refused","selected_model_status":"not-reached"}
+        d.validate_attempt(refused,binding,False)
+        with self.assertRaises(ValueError):d.validate_attempt(before,binding,True)
+        self.assertEqual(d.EXPECTED["I"],{"bytes":6423945,"sha256":"26f54fc1d6978549bf55657f51bbb79533ffc428e534702f6b64fe2851eb6709"})
 
 if __name__=="__main__":unittest.main()

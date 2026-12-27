@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fixed Go1.26.12 parsed-timeline model, never a physical overlap proof."""
 import bisect
+import contextlib
 import hashlib
 import math
 import os
@@ -10,6 +11,7 @@ import resource
 import selectors
 import subprocess
 import time
+import decoder_preflight as prep
 
 TRACE_CAP=128<<20
 PARSED_CAP=1<<30
@@ -67,38 +69,135 @@ def limit_child():
     resource.setrlimit(resource.RLIMIT_FSIZE,(STDERR_CAP,STDERR_CAP))
 
 
-def lines_from_trace(go,raw,stderr):
-    # No raw decoded trace or stderr is emitted/uploaded; bounded streaming
-    # to the exact selected parser. The tool uses the pinned trace reader.
-    deadline=time.monotonic()+DECODE_TIMEOUT;total=0;pending=b""
-    with stderr.open("xb") as err:
-        proc=subprocess.Popen([str(go),"tool","trace","-d=parsed",str(raw)],stdout=subprocess.PIPE,
-                              stderr=err,env={"PATH":"/usr/bin:/bin:"+str(go.parent),"HOME":os.environ["HOME"],
-                                              "GOTOOLCHAIN":"local","LANG":"C.UTF-8","LC_ALL":"C.UTF-8"},
-                              preexec_fn=limit_child)
-        sel=selectors.DefaultSelector()
+DECODE_LIMIT_NS=DECODE_TIMEOUT*1_000_000_000
+STREAM_GUARDS={"spawn","timeout","selector-expired-before-deadline","wait-expired-before-deadline",
+               "read-error","output-cap","line-cap","utf8","trailing-line","abandoned"}
+
+def stream_reason(value):
+    if value["guard_reason"] is not None:return value["guard_reason"]
+    if not value["eof"] or value["natural_exit"] is None:return "incomplete"
+    if value["natural_exit"]!=0:return "exit"
+    if value["stdout"]["bytes"]>PARSED_CAP:return "output-cap"
+    if value["stderr"] is None:return "stderr-unavailable"
+    if value["stderr"]["bytes"]!=0:return "stderr"
+    if value["stdout"]["bytes"]==0:return "empty-output"
+    return None
+
+def validate_stream(result):
+    fields={"eof","natural_exit","guard_reason","guard_terminated_child","observed_ns","stdout","stderr","status","reason"}
+    need(type(result) is dict and set(result)==fields
+         and type(result["eof"]) is type(result["guard_terminated_child"]) is bool
+         and type(result["observed_ns"]) is int and 0<=result["observed_ns"]<2**63
+         and (result["natural_exit"] is None or type(result["natural_exit"]) is int and -255<=result["natural_exit"]<=255)
+         and (result["guard_reason"] is None or result["guard_reason"] in STREAM_GUARDS)
+         and (result["guard_reason"] is not None or not result["guard_terminated_child"] and result["observed_ns"]<DECODE_LIMIT_NS)
+         and (result["guard_reason"]!="timeout" or result["observed_ns"]>=DECODE_LIMIT_NS)
+         and (result["guard_reason"]!="selector-expired-before-deadline" or result["observed_ns"]<DECODE_LIMIT_NS
+              and not result["eof"] and result["natural_exit"] is None)
+         and (result["guard_reason"]!="wait-expired-before-deadline" or result["observed_ns"]<DECODE_LIMIT_NS
+              and result["eof"] and result["natural_exit"] is None)
+         and (result["natural_exit"] is None or result["eof"] and not result["guard_terminated_child"]
+              and (result["guard_reason"] is None or result["guard_reason"]=="timeout" and result["observed_ns"]>=DECODE_LIMIT_NS)))
+    for field,cap in (("stdout",PARSED_CAP+65536),("stderr",STDERR_CAP)):
+        q=result[field]
+        if q is None:
+            need(field=="stderr");continue
+        need(type(q) is dict and set(q)=={"bytes","sha256"} and type(q["bytes"]) is int and 0<=q["bytes"]<=cap
+             and isinstance(q["sha256"],str) and re.fullmatch(r"[a-f0-9]{64}",q["sha256"]) is not None
+             and (q["bytes"]!=0 or q["sha256"]==prep.EMPTY_SHA))
+    reason=stream_reason(result)
+    need(result["reason"]==reason and result["status"]==("admitted" if reason is None else "refused"))
+    return result
+
+def selector_expiry(observed_ns):
+    need(type(observed_ns) is int and observed_ns>=0)
+    return "timeout" if observed_ns>=DECODE_LIMIT_NS else "selector-expired-before-deadline"
+
+def observed_wait(proc,started,deadline,clock=time.monotonic_ns):
+    natural,observed,guard=prep.await_natural_exit(proc,started,deadline,clock)
+    if guard=="timeout" and observed<deadline-started:
+        need(natural is None)
+        guard="wait-expired-before-deadline"
+    return natural,observed,guard
+
+def lines_from_trace(go,binary,raw,stderr,result):
+    # Direct exact prepared cmd/trace. Keep original caps/environment, no raw
+    # parsed stream or stderr uploaded. The model consumes exactly these lines.
+    started=time.monotonic_ns();deadline=started+DECODE_LIMIT_NS
+    total=0;hasher=hashlib.sha256();pending=b"";proc=None;sel=None
+    natural=None;eof=False;guard=None;killed=False;observed=None
+    try:
         try:
-            sel.register(proc.stdout,selectors.EVENT_READ)
-            fd=proc.stdout.fileno();os.set_blocking(fd,False)
-            while True:
-                left=deadline-time.monotonic()
-                need(left>0)
-                if not sel.select(left):raise ValueError("fixed trace decode timeout")
-                chunk=os.read(fd,65536)
-                if not chunk:break
-                total+=len(chunk);need(total<=PARSED_CAP)
-                pending+=chunk
-                while b"\n" in pending:
-                    line,pending=pending.split(b"\n",1)
-                    need(len(line)<=LINE_CAP)
-                    yield line.decode("utf-8","strict")
-                need(len(pending)<=LINE_CAP)
-            need(not pending and 0<total<=PARSED_CAP
-                 and proc.wait(timeout=max(0.1,deadline-time.monotonic()))==0)
-            need(stderr.stat().st_size==0)
-        finally:
-            sel.close();proc.stdout.close()
-            if proc.poll() is None:proc.kill();proc.wait(timeout=5)
+            with stderr.open("xb") as err:
+                proc=subprocess.Popen([str(binary),"-d=parsed",str(raw)],stdout=subprocess.PIPE,
+                                      stderr=err,env=prep.decoder_env(go),stdin=subprocess.DEVNULL,
+                                      start_new_session=True,preexec_fn=limit_child)
+        except (OSError,ValueError,subprocess.SubprocessError):
+            guard="spawn"
+        if proc is not None and guard is None:
+            try:
+                sel=selectors.DefaultSelector()
+                sel.register(proc.stdout,selectors.EVENT_READ)
+                fd=proc.stdout.fileno();os.set_blocking(fd,False)
+                while guard is None:
+                    now=time.monotonic_ns();left=deadline-now
+                    if left<=0:
+                        observed=now-started;guard=selector_expiry(observed);break
+                    if not sel.select(left/1_000_000_000):
+                        observed=time.monotonic_ns()-started
+                        guard=selector_expiry(observed);break
+                    try:chunk=os.read(fd,65536)
+                    except BlockingIOError:continue
+                    except OSError:guard="read-error";break
+                    if not chunk:
+                        eof=True
+                        if time.monotonic_ns()>=deadline:
+                            natural,observed,guard=observed_wait(proc,started,deadline)
+                        break
+                    total+=len(chunk);hasher.update(chunk)
+                    if total>PARSED_CAP:guard="output-cap";break
+                    pending+=chunk
+                    while b"\n" in pending:
+                        line,pending=pending.split(b"\n",1)
+                        if len(line)>LINE_CAP:guard="line-cap";break
+                        try:text=line.decode("utf-8","strict")
+                        except UnicodeError:guard="utf8";break
+                        yield text
+                    if len(pending)>LINE_CAP:guard="line-cap"
+                if guard is None and pending:guard="trailing-line"
+                if guard is None:
+                    natural,observed,guard=observed_wait(proc,started,deadline)
+            except (OSError,ValueError,subprocess.SubprocessError):
+                if guard is None:guard="read-error"
+    finally:
+        if observed is None:observed=time.monotonic_ns()-started
+        if guard is None and not eof:guard="abandoned"
+        if sel is not None:sel.close()
+        if proc is not None:
+            proc.stdout.close()
+            if proc.poll() is None:killed=prep.stop_owned(proc) or killed
+        try:stderr_id=prep.receipt(stderr,STDERR_CAP,True)
+        except (OSError,prep.Refused):stderr_id=None
+        value={"eof":eof,"natural_exit":natural,"guard_reason":guard,"guard_terminated_child":killed,
+               "observed_ns":observed,"stdout":{"bytes":total,"sha256":hasher.hexdigest()},"stderr":stderr_id}
+        reason=stream_reason(value)
+        result.update(value|{"status":"admitted" if reason is None else "refused","reason":reason})
+
+def decode_model(go,binary,raw,stderr,attempt):
+    # A model failure is not a decoder failure. Drain the same bounded stream
+    # after its first model refusal solely to observe natural decoder status;
+    # never resume or relax the full original consume() model.
+    receipt={};model=None;parse_status="refused"
+    with contextlib.closing(lines_from_trace(go,binary,raw,stderr,receipt)) as stream:
+        try:
+            model=consume(stream)
+            parse_status="accepted"
+        except (ValueError,TypeError,KeyError,IndexError,RuntimeError,OverflowError):
+            for _ in stream:pass
+    validate_stream(receipt)
+    attempt.update({"decoder":receipt,"parse_status":parse_status,"selected_model_status":"not-reached"})
+    need(receipt["status"]=="admitted" and parse_status=="accepted")
+    return model
 
 
 def classify_range(name,scope,workers):
