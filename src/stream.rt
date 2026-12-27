@@ -1,4 +1,4 @@
-use crate::{remaining, BufferedHttpTransport, RequestError, ServerConfig, StreamTransport};
+use crate::{remaining, RequestError, ServerConfig, StreamTransport};
 use std::time::{Duration, Instant};
 
 const CLOSED: RequestError = "stream write failed";

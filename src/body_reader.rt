@@ -1,7 +1,7 @@
 //! Request bodies that a handler reads while they arrive.
 
 use crate::protocol::{ChunkError, Chunks, Head};
-use crate::{remaining, BufferedHttpTransport, Input, StreamTransport, MAX_STREAM_LIMIT};
+use crate::{remaining, Input, StreamTransport, MAX_STREAM_LIMIT};
 use std::time::{Duration, Instant};
 
 const MAX_SECONDS: u64 = 86400;
@@ -71,7 +71,9 @@ impl<'a> Wire<'a> {
         if self.input.next == self.input.end {
             if !may_wait { return Ok(None); }
             let timeout = self.wait()?;
-            if self.input.fill(&mut self.stream, timeout).is_none() { return Err(BodyError::Interrupted); }
+            let count = self.stream.read_with_timeout(&mut self.input.bytes, timeout)
+                .map_err(|_| BodyError::Interrupted)?;
+            self.input.filled(count).ok_or(BodyError::Interrupted)?;
         }
         let byte = self.input.bytes[self.input.next];
         self.input.next += 1;
@@ -175,7 +177,7 @@ impl<'a> BodyReader<'a> {
 #[cfg(test)]
 fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize) -> (Vec<u8>, Option<BodyError>, usize) {
     use crate::protocol::Progress;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
     let mut parsed = Head::new(true);

@@ -129,10 +129,14 @@ impl BufferedHttpTransport for TcpStream {
 // Native sockets keep their direct I/O path.
 enum StreamTransport<'a> {
     Tcp(&'a mut TcpStream),
-    External(&'a mut dyn BufferedHttpTransport),
+    External(&'a mut (dyn BufferedHttpTransport + Send + Sync)),
 }
 
-impl BufferedHttpTransport for StreamTransport<'_> {
+fn external_stream<T: BufferedHttpTransport + Send + Sync>(transport: &mut T) -> StreamTransport<'_> {
+    StreamTransport::External(transport)
+}
+
+impl StreamTransport<'_> {
     fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
         match self {
             Self::Tcp(socket) => socket.read_with_timeout(data, timeout),
@@ -163,9 +167,13 @@ impl Input {
     }
 
     fn fill<T: BufferedHttpTransport>(&mut self, stream: &mut T, timeout: Duration) -> Option<()> {
+        let count = stream.read_with_timeout(&mut self.bytes, timeout).ok()?;
+        self.filled(count)
+    }
+
+    fn filled(&mut self, count: usize) -> Option<()> {
         self.next = 0;
         self.end = 0;
-        let count = stream.read_with_timeout(&mut self.bytes, timeout).ok()?;
         if count == 0 || count > self.bytes.len() { return None; }
         self.end = count;
         Some(())
@@ -1152,7 +1160,7 @@ pub fn serve_buffered_http1<T: BufferedHttpTransport>(transport: &mut T, router:
 pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
     transport: &mut T, router: &Router, peer: SocketAddr, config: &ServerConfig,
     max_requests: usize, may_continue: F) -> io::Result<()> {
-    serve_transport(transport, router, peer, config, max_requests, may_continue, false)
+    serve_transport(transport, router, peer, config, max_requests, may_continue, None)
 }
 
 /// Serve HTTP/1 over a caller-owned transport with reader routes and terminal
@@ -1161,15 +1169,16 @@ pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
 /// buffered body cap and read deadline for streamed bodies. Only fully read
 /// requests with ordinary responses may reuse the connection. Stream writes
 /// share one write deadline. Upgrades and deferred responses remain unsupported.
-pub fn serve_streaming_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
+/// The transport bounds preserve the reader and writer's thread-safety traits.
+pub fn serve_streaming_http1_repeated<T: BufferedHttpTransport + Send + Sync, F: Fn() -> bool>(
     transport: &mut T, router: &Router, peer: SocketAddr, config: &ServerConfig,
     max_requests: usize, may_continue: F) -> io::Result<()> {
-    serve_transport(transport, router, peer, config, max_requests, may_continue, true)
+    serve_transport(transport, router, peer, config, max_requests, may_continue, Some(external_stream::<T>))
 }
 
 fn serve_transport<T: BufferedHttpTransport, F: Fn() -> bool>(
     transport: &mut T, router: &Router, peer: SocketAddr, config: &ServerConfig,
-    max_requests: usize, may_continue: F, streaming: bool) -> io::Result<()> {
+    max_requests: usize, may_continue: F, streaming: Option<fn(&mut T) -> StreamTransport<'_>>) -> io::Result<()> {
     config.validate()?;
     if config.request_body_budget.is_some() || max_requests == 0 || max_requests > 100 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -1195,7 +1204,7 @@ fn serve_transport<T: BufferedHttpTransport, F: Fn() -> bool>(
             _ => None,
         };
         let mut held = Reservation::new(None);
-        let (response, reuse) = if !streaming && limits.is_some() {
+        let (response, reuse) = if streaming.is_none() && limits.is_some() {
             let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
             remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
             if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
@@ -1214,21 +1223,23 @@ fn serve_transport<T: BufferedHttpTransport, F: Fn() -> bool>(
                 // only the deadline is reported.
                 request.set_signal(protocol::Signal::new(None, None, handler_deadline(config)?));
             }
-            let mut body = request_reader(StreamTransport::External(transport), &mut input, &head, limits,
-                config, &mut decision).ok_or(io::ErrorKind::InvalidData)?;
+            let mut body = match (limits, streaming) {
+                (Some(limit), Some(borrow)) => request_reader(borrow(transport), &mut input, &head, Some(limit),
+                    config, &mut decision).ok_or(io::ErrorKind::InvalidData)?,
+                _ => BodyReader::memory(&[]),
+            };
             let wire = response_wire(decision, &Service::Compiled(router), config.response_body_limit, &mut body,
                 || index + 1 < max_requests && may_continue()).ok_or(io::ErrorKind::InvalidData)?;
             drop(body);
-            match wire {
-                Wire::Buffered(response, next) => (response, matches!(next, Next::Request)),
-                Wire::Stream(head, is_head, producer) if streaming => {
+            match (wire, streaming) {
+                (Wire::Buffered(response, next), _) => (response, matches!(next, Next::Request)),
+                (Wire::Stream(head, is_head, producer), Some(borrow)) => {
                     drop(held);
-                    stream::send(StreamTransport::External(transport), &head, is_head, producer, config)
+                    stream::send(borrow(transport), &head, is_head, producer, config)
                         .ok_or(io::ErrorKind::Other)?;
                     return if may_continue() { Ok(()) } else { Err(io::ErrorKind::Interrupted.into()) };
                 }
-                Wire::Stream(_, _, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) | Wire::Completion(_) =>
-                    (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false),
+                _ => (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false),
             }
         };
         drop(held);
