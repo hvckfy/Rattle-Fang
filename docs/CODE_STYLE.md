@@ -31,6 +31,8 @@ For example, [#531](https://github.com/hvckfy/Rattle-Fang/pull/531) did not edit
 | #531 | 27,454 bytes | 5,848 bytes | +1.14% | +7.8% |
 | #531 with #571 | 11,329 bytes | 2,520 bytes | +0.6% | +1.1% |
 
+[#573](https://github.com/hvckfy/Rattle-Fang/pull/573) then moved rare branches out of routing and response code. The deepest stack of a `/plaintext` request fell from 11,200 to 9,744 bytes. CPU per request fell below its value before #531, by 0.34% and 0.90% in two comparisons, and resident memory is 1.3% above it. `exchange_from` itself grew to 19,312 bytes, so judge the whole path and not one function.
+
 ### Rules
 
 - Put code that only an error, an optional policy or a special response needs into its own private function. Streamed, deferred and WebSocket responses are special.
