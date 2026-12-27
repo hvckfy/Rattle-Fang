@@ -4,6 +4,7 @@
 Never edit the checked-out source. All anchors must match exactly once.
 """
 import argparse
+import hashlib
 import re
 from pathlib import Path
 import subprocess
@@ -390,6 +391,9 @@ WS_SESSION_STAGES = ["WS_CALLBACK", "WS_PAYLOAD_COPY", "WS_QUEUE_REJECT", "WS_QU
 # Separate H2 owner/stream domains: preserve native Identity and its equality;
 # only the generated Session owns a non-reused profiler generation.
 H2_COMPLETION_POLICY = "h2_completion_attempt_v2"
+H2_SOCKET_CORRELATION_POLICY = "h2_connection_socket_observation_v1"
+# Exact numeric stage-to-name roster from the generated archive, not CORE_NAMES order.
+H2_SOCKET_STAGE_MAP_SHA256 = "cb26a6606963dd07d73aa99accc6525dd972259c07d4f4058618f0f4f22ca417"
 # Keep one attempt per mailbox removal. The scope ends at classification or
 # the completion Result, before any write, error handling, arm or retirement.
 H2_COMPLETION_BOUNDARY = {
@@ -410,6 +414,13 @@ H2_COMPLETION_BOUNDARY = {
         "            false\n"
         "        };\n"
         "        if !keep { retire(slot, readiness, token(index, generation), time)?; }",
+}
+
+# The ordinary owner observes its socket, not the stream that completed.
+# Scope only that single observation in the generated copy.
+H2_SOCKET_OBSERVATION = {
+    "        if self.session.can_read() && !self.session.has_work() && !readiness::is_readable(&self.socket) {\n            self.write_turn(time)?;\n        }":
+        "        if self.session.can_read() && !self.session.has_work() {\n            let readable = {\n                let _context = self.session.profile_context(0);\n                readiness::is_readable(&self.socket)\n            };\n            if !readable {\n                self.write_turn(time)?;\n            }\n        }",
 }
 
 H2_SERVER = {
@@ -457,6 +468,7 @@ H2_SERVER = {
         "    fn arm(&mut self, readiness: &Readiness, token: u64, time: u64) -> io::Result<bool> {\n"
         "        let _context = self.session.profile_context(0);\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_OWNER_ARM, 0);",
+    **H2_SOCKET_OBSERVATION,
     **H2_COMPLETION_BOUNDARY,
 }
 
@@ -1173,6 +1185,9 @@ def transform(root, sample_rate=16, capacity=16384):
 
     stages.extend(name for _, name in TLS_STAGES)
     stages.extend(name for _, name in GRPC_STAGES)
+    stage_map = "".join(f"{index} {name.lower()}\n" for index, name in enumerate(stages))
+    if hashlib.sha256(stage_map.encode("ascii")).hexdigest() != H2_SOCKET_STAGE_MAP_SHA256:
+        raise ValueError("unexpected generated H2 socket correlation stage map")
     provider = root / "packages/fang-https-openssl/src/lib.rt"
     text = provider.read_text()
     for old, new in TLS_PROVIDER.items():
@@ -1292,6 +1307,7 @@ pub fn print_core_profile() {
     meter_source += "\n".join(f'    print_meter("{name.lower()}", &{name});' for name in stages) + "\n"
     meter_source += "\n".join(f'    println!("TRACE_STAGE {index} {name.lower()}");' for index, name in enumerate(stages)) + "\n"
     meter_source += f'    println!("TRACE_PHASE_POLICY {H2_COMPLETION_POLICY}");'
+    meter_source += "\n" + f'    println!("TRACE_CORRELATION_POLICY {H2_SOCKET_CORRELATION_POLICY} {H2_SOCKET_STAGE_MAP_SHA256}");'
     meter_source += "\n" + "\n".join(f'    LOGICAL_{name}.report("{name.lower()}");' for name in LOGICAL_NAMES)
     meter_source += "\n    print_trace();\n}\n"
     (root / "src/profile_meter.rt").write_text(meter_source)

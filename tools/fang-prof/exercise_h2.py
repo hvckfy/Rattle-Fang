@@ -116,6 +116,7 @@ def validate(trace, stages, target, streams=None, connections=None):
     if trace is None or set(stages) != set(ex.CORE_NAMES):
         raise RuntimeError("missing core profile")
     ex.require_h2_completion_policy(trace)
+    socket_observations = ex.h2_connection_socket_observations(trace)
     meta = trace["metadata"]
     assert meta["recorded"] and not meta["counter_overflow"] and not meta["generation_exhausted"], meta
     for stage in stages.values():
@@ -206,6 +207,7 @@ def validate(trace, stages, target, streams=None, connections=None):
     else:
         assert outcomes["terminal"]["count"] == 0, outcomes
     return {"retained_pair_status": "observed" if queue_worker else "no_retained_pair",
+            "socket_observations": socket_observations,
             "retained_connection_identities": len(conn), "retained_connection_lifetimes": connections_seen,
             "retained_stream_identities": len(stream), "queue_worker_pairs": queue_worker,
             "handler_worker_pairs": handler_worker, "worker_completion_pairs": worker_completion,
@@ -303,6 +305,7 @@ def main():
                 row = run((args.core_binary if core else args.binary).resolve(), core, False,
                           args.output / f"{name}-{rep}-{int(core)}", name, mask)
                 rows.append(dict(row, repetition=rep))
+    normal_socket_observations = ex.require_normal_h2_socket_observations(rows)
     target = run(args.core_binary.resolve(), True, True, args.output / "target", "shared", masks["shared"])
     comparisons = {}
     fields = ("streams_per_second_including_connections", "batch_p99_ns", "server_cpu_ns_per_completed_stream",
@@ -322,8 +325,11 @@ def main():
                 "min_percent": min(changes) if changes else None, "max_percent": max(changes) if changes else None}
     if ex.h2_profile_inputs(args.binary.resolve(), args.core_binary.resolve(), Path(__file__).resolve()) != inputs:
         raise RuntimeError("H2 profiling input files changed")
-    report = {"schema_version": 2, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    report = {"schema_version": 3, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
               "h2_completion_phase_policy": ex.H2_COMPLETION_POLICY, "profile_input_files": inputs,
+              "h2_socket_correlation_policy": ex.H2_SOCKET_CORRELATION_POLICY,
+              "h2_socket_stage_map_sha256": ex.H2_SOCKET_STAGE_MAP_SHA256,
+              "normal_socket_observations": normal_socket_observations,
               "toolchain": os.environ.get("RATTLE_COMMIT"), "cpu_model": ex.cpu_model(), "kernel": platform.release(),
               "placements": masks, "samples": rows, "target": target, "paired_by_placement": comparisons}
     (args.output / "http2-comparison.json").write_text(json.dumps(report, indent=2) + "\n")

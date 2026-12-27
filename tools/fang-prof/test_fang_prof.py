@@ -1,5 +1,6 @@
 import unittest
 import io
+import hashlib
 import json
 import subprocess
 from unittest.mock import patch, Mock
@@ -385,6 +386,145 @@ class ProfileTests(unittest.TestCase):
                           current + policy.rstrip("\n") + " extra\n" + meta, current + policy):
             with self.assertRaises(RuntimeError):
                 exercise.parse_timeline(malformed)
+
+    def h2_socket_stage_names(self):
+        # Match the actual transform registration order, including per-file additions,
+        # not CORE_NAMES, which is an older name-only vocabulary.
+        stages = []
+        additions = {
+            "src/routing.rt": ["HANDLER"],
+            "src/pool.rt": ["DEFERRED_WAIT", *prepare_core.WS_POOL_STAGES],
+            "src/websocket.rt": prepare_core.WS_SESSION_STAGES,
+            "src/http2_server.rt": prepare_core.H2_SERVER_STAGES,
+            "src/http2_session.rt": prepare_core.H2_SESSION_STAGES,
+            "src/suspend.rt": ["DEFERRED_CALLBACK"],
+        }
+        for path, injections in prepare_core.INJECTIONS.items():
+            stages.extend(stage for _, stage, _ in injections)
+            stages.extend(additions.get(path, ()))
+        stages.extend(name for _, name in prepare_core.TLS_STAGES)
+        stages.extend(name for _, name in prepare_core.GRPC_STAGES)
+        return tuple(stage.lower() for stage in stages)
+
+    def test_h2_socket_observation_scope_is_source_bound(self):
+        source = (Path(prepare_core.__file__).resolve().parents[2] / "src/http2_server.rt").read_text()
+        anchor, replacement = next(iter(prepare_core.H2_SOCKET_OBSERVATION.items()))
+        self.assertEqual(len(prepare_core.H2_SOCKET_OBSERVATION), 1)
+        self.assertEqual(prepare_core.H2_SERVER[anchor], replacement)
+        self.assertEqual(source.count(anchor), 1)
+        transformed = prepare_core.replace_once(source, anchor, replacement)
+        self.assertEqual(replacement.count("readiness::is_readable(&self.socket)"), 1)
+        self.assertEqual(replacement.count("self.write_turn(time)?"), 1)
+        self.assertEqual(replacement.count("self.session.profile_context(0)"), 1)
+        self.assertLess(replacement.index("self.session.can_read() && !self.session.has_work()"),
+                        replacement.index("let readable = {"))
+        self.assertLess(replacement.index("self.session.profile_context(0)"),
+                        replacement.index("readiness::is_readable(&self.socket)"))
+        self.assertLess(replacement.index("readiness::is_readable(&self.socket)"),
+                        replacement.index("if !readable"))
+        self.assertLess(replacement.index("if !readable"), replacement.index("self.write_turn(time)?"))
+        self.assertEqual(prepare_core.replace_once(transformed, replacement, anchor), source)
+        for wrong in ("", anchor + anchor):
+            with self.assertRaises(ValueError):
+                prepare_core.replace_once(wrong, anchor, replacement)
+
+    def test_h2_socket_policy_has_exact_generated_stage_map(self):
+        names = self.h2_socket_stage_names()
+        self.assertEqual(len(names), 150)
+        self.assertEqual(set(names), set(exercise.CORE_NAMES))
+        self.assertNotEqual(names, exercise.CORE_NAMES)
+        self.assertEqual(names[exercise.H2_SOCKET_PEEK_STAGE], "socket_peek")
+        self.assertEqual(exercise.H2_SOCKET_PEEK_STAGE, 17)
+        stage_map = "".join(f"{i} {name}\n" for i, name in enumerate(names))
+        self.assertEqual(hashlib.sha256(stage_map.encode("ascii")).hexdigest(),
+                         exercise.H2_SOCKET_STAGE_MAP_SHA256)
+        self.assertEqual(prepare_core.H2_SOCKET_STAGE_MAP_SHA256, exercise.H2_SOCKET_STAGE_MAP_SHA256)
+        self.assertEqual(prepare_core.H2_SOCKET_CORRELATION_POLICY, exercise.H2_SOCKET_CORRELATION_POLICY)
+
+    def h2_socket_timeline(self, records, *, names=None, socket_policy=True):
+        names = self.h2_socket_stage_names() if names is None else names
+        header = "".join(f"TRACE_STAGE {index} {name}\n" for index, name in enumerate(names))
+        phase = f"TRACE_PHASE_POLICY {exercise.H2_COMPLETION_POLICY}\n"
+        policy = f"TRACE_CORRELATION_POLICY {exercise.H2_SOCKET_CORRELATION_POLICY} {exercise.H2_SOCKET_STAGE_MAP_SHA256}\n"
+        meta = f"TRACE_META 1 16 {len(records)} 0 0 0 0 0\n"
+        events = "".join(f"TRACE_EVENT {names.index(name)} {slot} {generation} {ordinal} "
+                         f"{start} {duration} {quantity} {completion} {domain}\n"
+                         for name, slot, generation, ordinal, start, duration, quantity, completion, domain in records)
+        return exercise.parse_timeline(header + phase + (policy if socket_policy else "") + meta + events)
+
+    def test_h2_socket_policy_and_specific_stage_domain(self):
+        peek = ("socket_peek", 2, 9, 0, 3, 1, 1, 0, 3)
+        trace = self.h2_socket_timeline([peek])
+        exercise.require_h2_socket_correlation_policy(trace)
+        self.assertEqual(trace["events"][0]["correlation"],
+                         {"slot": 2, "generation": 9, "stream_id": 0, "kind": "http2_connection"})
+        for record in (("socket_peek", 2, 9, 1, 3, 1, 1, 0, 4),
+                       ("socket_peek", 2, 9, 1, 3, 1, 1, 0, 3),
+                       ("socket_peek", 2, 0, 0, 3, 1, 1, 0, 3),
+                       ("socket_peek", 2, 9, 0, 3, 1, 2, 0, 3),
+                       ("socket_peek", 2, 9, 0, 3, 1, 1, 1, 3),
+                       ("socket_peek", 0, 9, 0, 3, 1, 1, 0, 5),
+                       ("route_lookup", 2, 9, 0, 3, 1, 0, 0, 3)):
+            with self.assertRaises(RuntimeError):
+                self.h2_socket_timeline([record])
+        with self.assertRaises(RuntimeError):
+            self.h2_socket_timeline([peek], socket_policy=False)
+        with self.assertRaises(RuntimeError):
+            self.h2_socket_timeline([peek], names=exercise.CORE_NAMES)
+        old = self.h2_socket_timeline([], socket_policy=False)
+        exercise.require_h2_completion_policy(old)
+        self.assertNotIn("h2_socket_correlation_policy", old)
+        with self.assertRaises(RuntimeError):
+            exercise.require_h2_socket_correlation_policy(old)
+        # Existing generic H1 and uncorrelated parsing remain unchanged.
+        h1 = ("socket_peek", 2, 9, 1, 3, 1, 1, 0, 1)
+        uncorrelated = ("socket_peek", 0, 0, 0, 3, 1, 1, 0, 0)
+        for record in (h1, uncorrelated):
+            self.assertEqual(self.h2_socket_timeline([record])["events"],
+                             self.h2_socket_timeline([record], socket_policy=False)["events"])
+            with self.assertRaises(RuntimeError):
+                exercise.h2_connection_socket_observations(self.h2_socket_timeline([record]))
+
+    def test_h2_socket_marker_shape_and_order(self):
+        names = self.h2_socket_stage_names()
+        header = "".join(f"TRACE_STAGE {index} {name}\n" for index, name in enumerate(names))
+        phase = f"TRACE_PHASE_POLICY {exercise.H2_COMPLETION_POLICY}\n"
+        policy = f"TRACE_CORRELATION_POLICY {exercise.H2_SOCKET_CORRELATION_POLICY} {exercise.H2_SOCKET_STAGE_MAP_SHA256}\n"
+        meta = "TRACE_META 1 16 0 0 0 0 0 0\n"
+        exercise.require_h2_socket_correlation_policy(exercise.parse_timeline(header + phase + policy + meta))
+        for bad in (header + phase + policy + policy + meta,
+                    header + policy + phase + meta, policy + header + phase + meta,
+                    header + policy + meta, header + phase + meta + policy,
+                    header + phase + policy.rstrip("\n") + " extra\n" + meta,
+                    header + phase + policy.replace(exercise.H2_SOCKET_STAGE_MAP_SHA256, "0" * 64) + meta,
+                    header + phase + policy.replace(exercise.H2_SOCKET_CORRELATION_POLICY, "unknown") + meta,
+                    header + phase + policy):
+            with self.assertRaises(RuntimeError):
+                exercise.parse_timeline(bad)
+
+    def test_h2_socket_retained_lifetime_and_normal_positive(self):
+        peek = ("socket_peek", 2, 9, 0, 3, 1, 1, 0, 3)
+        lifetime = ("h2_connection", 2, 9, 0, 0, 8, 0, 0, 3)
+        def observations(records):
+            return exercise.h2_connection_socket_observations(self.h2_socket_timeline(records))
+        matched = observations([peek, lifetime])
+        self.assertEqual(matched, {"status": "observed", "retained_observations": 1,
+                                  "retained_own_lifetime_pairs": 1, "without_retained_own_lifetime": 0})
+        missing = observations([peek, ("h2_connection", 2, 10, 0, 0, 8, 0, 0, 3)])
+        self.assertEqual(missing, {"status": "no_retained_pair", "retained_observations": 1,
+                                  "retained_own_lifetime_pairs": 0, "without_retained_own_lifetime": 1})
+        self.assertEqual(observations([lifetime])["status"], "not_observed")
+        for records in ([peek, ("h2_connection", 2, 9, 0, 0, 2, 0, 0, 3)], [peek, lifetime, lifetime]):
+            with self.assertRaises(RuntimeError):
+                observations(records)
+        def row(report, arm="core_instrumented"):
+            return {"arm": arm, "correlation_checks": {"socket_observations": report}}
+        self.assertEqual(exercise.require_normal_h2_socket_observations([row(missing), row(matched)]),
+                         {"status": "observed", "normal_core_rows": 2, "retained_observations": 2,
+                          "retained_own_lifetime_pairs": 1, "without_retained_own_lifetime": 1})
+        for rows in ([], [row(missing)], [row(matched, "baseline")]):
+            with self.assertRaises(RuntimeError):
+                exercise.require_normal_h2_socket_observations(rows)
 
     def test_h2_profile_input_files_are_bound(self):
         with tempfile.TemporaryDirectory() as name:
