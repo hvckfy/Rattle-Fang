@@ -321,11 +321,31 @@ fn a_connection_that_parks_during_a_sweep_keeps_its_time() {
     }
 }
 
+/// Wait until a thread of this process sleeps in the lock of a slot. The kernel shows the system call
+/// of the thread, and the first argument of a futex call is the lock.
+fn await_lock(pool: &Pool<'_>, index: usize, task: &str) {
+    let slot = (&pool.slots[index] as *const Mutex<Slot>).addr();
+    let path = format!("/proc/self/task/{}/syscall", task);
+    let start = Instant::now();
+    loop {
+        // Either "running", or the number of the call and its arguments in hexadecimal digits.
+        let call = std::fs::read_to_string(path.as_str()).unwrap();
+        let address = call.split(' ').nth(1).unwrap_or("0x").bytes().skip(2)
+            .fold(0usize, |value, digit| value * 16 + (digit as char).to_digit(16).unwrap() as usize);
+        if address >= slot && address - slot < mem::size_of::<Mutex<Slot>>() { return; }
+        assert!(start.elapsed() < Duration::from_secs(5), "the thread did not wait for the slot");
+        thread::yield_now();
+    }
+}
+
 #[test]
 fn a_connection_gives_its_time_under_the_lock_of_its_slot() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = long_waits();
     let stop = AtomicBool::new(false);
+    // The first field is the number of this thread.
+    let own = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+    let task = own.split(' ').next().unwrap();
     // A sweep first resets the time and then takes the slots. It would lose a time that comes
     // between the two from a connection that does not wait yet.
     for case in 0..4 {
@@ -348,7 +368,7 @@ fn a_connection_gives_its_time_under_the_lock_of_its_slot() {
             let holder = scope.spawn(|| {
                 let held = pool.slots[0].lock().unwrap();
                 is_held.store(true, Ordering::Release);
-                thread::sleep(Duration::from_millis(20));
+                await_lock(&pool, 0, task);
                 let due = pool.due.load(Ordering::Acquire);
                 drop(held);
                 due
