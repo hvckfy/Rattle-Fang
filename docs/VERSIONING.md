@@ -71,6 +71,8 @@ This is not a stable-API or production-readiness declaration. The [status refere
 
 The canonical release is the GitHub source release: the protected tag, the source archive and the `SHA256SUMS` manifest that the [source release workflow](../.github/workflows/release.yml) builds and reproduces from the tag. It contains no compiler or executable. Publication is the maintainer's release gate, defined in the [release milestones](../PLAN.md#release-milestones): protected tags (verified in #120), a verified candidate on `master` and a reproduced source archive come first. A project that depends on a release can pin the archive by its SHA-256 digest.
 
+The source archive is a snapshot of the Fang superproject, not a recursive checkout. It includes the submodule declaration and [documented optional checkout pin](../README.md#optional-external-process-library-checkout), but not the independently maintained `rattle_process` source contents. This does not change Fang's default build or published registry dependency.
+
 Registries are a separate distribution channel. Fang 0.1.0 is listed in the unofficial community Rattle Registry ([source metadata](https://rattle.onle.gs/modules/fang/0.1.0/source.json), added by [registry PR #106](https://github.com/papaonlegs/rattle-registry/pull/106)); the entry points to the GitHub release archive and pins its SHA-256 digest. The registry is maintained outside this repository, is not a prerequisite for a release, and does not change what a version promises. It does not provide Rattle itself: a consumer still pins the Rattle toolchain with a module override at the revision that the release names. [Installation](GETTING_STARTED.md#installation) shows the registry configuration and the toolchain override.
 
 ## Changelog
