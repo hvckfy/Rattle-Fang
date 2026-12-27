@@ -73,6 +73,7 @@ def inside(outer, inner):
 def validate(trace, stages, target, rpcs=None, connections=None):
     if trace is None or set(stages) != set(ex.CORE_NAMES):
         raise RuntimeError("missing gRPC core profile")
+    ex.require_h2_completion_policy(trace)
     meta = trace["metadata"]
     assert meta["recorded"] and not meta["counter_overflow"] and not meta["generation_exhausted"], meta
     for stage in stages.values():
@@ -279,6 +280,7 @@ def main():
     parser.add_argument("--core-binary", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    inputs = ex.h2_profile_inputs(args.binary.resolve(), args.core_binary.resolve(), Path(__file__).resolve())
     args.output.mkdir()
     masks = ex.placements(sorted(os.sched_getaffinity(0)), "both")
     rows = []
@@ -305,7 +307,10 @@ def main():
             comparisons[name][field] = {"pairs": len(changes),
                 "median_percent": statistics.median(changes) if changes else None,
                 "min_percent": min(changes) if changes else None, "max_percent": max(changes) if changes else None}
-    report = {"schema_version": 1, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+    if ex.h2_profile_inputs(args.binary.resolve(), args.core_binary.resolve(), Path(__file__).resolve()) != inputs:
+        raise RuntimeError("H2 profiling input files changed")
+    report = {"schema_version": 2, "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "h2_completion_phase_policy": ex.H2_COMPLETION_POLICY, "profile_input_files": inputs,
               "toolchain": os.environ.get("RATTLE_COMMIT"), "cpu_model": ex.cpu_model(), "kernel": platform.release(),
               "placements": masks, "samples": rows, "target": target, "paired_by_placement": comparisons}
     (args.output / "grpc-comparison.json").write_text(json.dumps(report, indent=2) + "\n")

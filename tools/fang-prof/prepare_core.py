@@ -389,6 +389,29 @@ WS_SESSION_STAGES = ["WS_CALLBACK", "WS_PAYLOAD_COPY", "WS_QUEUE_REJECT", "WS_QU
 
 # Separate H2 owner/stream domains: preserve native Identity and its equality;
 # only the generated Session owns a non-reused profiler generation.
+H2_COMPLETION_POLICY = "h2_completion_attempt_v2"
+# Keep one attempt per mailbox removal. The scope ends at classification or
+# the completion Result, before any write, error handling, arm or retirement.
+H2_COMPLETION_BOUNDARY = {
+    "    while let Some(completion) = mailbox.take() {":
+        "    while let Some(completion) = mailbox.take() {\n"
+        "        let _context = crate::profile_meter::enter_h2(completion.identity.slot(), completion.profile_generation, completion.id);\n"
+        "        let profile_completion = crate::profile_meter::span(&crate::profile_meter::H2_COMPLETION, 0);",
+    "let keep = match peer.session.complete_at(completion, time)":
+        "let publication = peer.session.complete_at(completion, time);\n"
+        "            drop(profile_completion);\n"
+        "            let keep = match publication",
+    "            keep && peer.arm(readiness, token(index, generation), time)?\n"
+    "        } else { false };\n"
+    "        if !keep { retire(slot, readiness, token(index, generation), time)?; }":
+        "            keep && peer.arm(readiness, token(index, generation), time)?\n"
+        "        } else {\n"
+        "            drop(profile_completion);\n"
+        "            false\n"
+        "        };\n"
+        "        if !keep { retire(slot, readiness, token(index, generation), time)?; }",
+}
+
 H2_SERVER = {
     "    fn submit(&self, work: Work<'a>) -> bool {":
         "    fn submit(&self, mut work: Work<'a>) -> bool {",
@@ -434,10 +457,7 @@ H2_SERVER = {
         "    fn arm(&mut self, readiness: &Readiness, token: u64, time: u64) -> io::Result<bool> {\n"
         "        let _context = self.session.profile_context(0);\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_OWNER_ARM, 0);",
-    "    while let Some(completion) = mailbox.take() {":
-        "    while let Some(completion) = mailbox.take() {\n"
-        "        let _context = crate::profile_meter::enter_h2(completion.identity.slot(), completion.profile_generation, completion.id);\n"
-        "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_COMPLETION, 0);",
+    **H2_COMPLETION_BOUNDARY,
 }
 
 H2_SESSION = {
@@ -1270,7 +1290,8 @@ pub fn profile_deferred_publications() -> usize { DEFERRED_PUBLICATIONS.load(Ord
 pub fn print_core_profile() {
 """
     meter_source += "\n".join(f'    print_meter("{name.lower()}", &{name});' for name in stages) + "\n"
-    meter_source += "\n".join(f'    println!("TRACE_STAGE {index} {name.lower()}");' for index, name in enumerate(stages))
+    meter_source += "\n".join(f'    println!("TRACE_STAGE {index} {name.lower()}");' for index, name in enumerate(stages)) + "\n"
+    meter_source += f'    println!("TRACE_PHASE_POLICY {H2_COMPLETION_POLICY}");'
     meter_source += "\n" + "\n".join(f'    LOGICAL_{name}.report("{name.lower()}");' for name in LOGICAL_NAMES)
     meter_source += "\n    print_trace();\n}\n"
     (root / "src/profile_meter.rt").write_text(meter_source)

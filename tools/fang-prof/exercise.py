@@ -107,6 +107,7 @@ WS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("ws_"))
 WS_SHARED_NAMES = frozenset(("socket_write", "socket_receive", "socket_send", "park", "release", "finish",
                              "epoll_ctl_add", "epoll_ctl_mod", "epoll_ctl_del"))
 H2_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("h2_"))
+H2_COMPLETION_POLICY = "h2_completion_attempt_v2"
 TLS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("tls_"))
 GRPC_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("grpc_"))
 GRPC_H2_ADDITION = frozenset(("h2_terminal_trailer_written",))
@@ -221,6 +222,7 @@ def parse_timeline(stdout):
     meta = None
     events = []
     row_width = None
+    phase_policy = None
     for line in stdout.splitlines():
         if line.startswith("TRACE_STAGE "):
             parts = line.split()
@@ -231,6 +233,13 @@ def parse_timeline(stdout):
             if stage >= len(CORE_NAMES) or stage in names or name in names.values() or name not in CORE_NAMES:
                 raise RuntimeError("invalid timeline stage")
             names[stage] = name
+        elif line.startswith("TRACE_PHASE_POLICY"):
+            if (phase_policy is not None or meta is not None
+                    or line != f"TRACE_PHASE_POLICY {H2_COMPLETION_POLICY}"
+                    or frozenset(names.values()) != frozenset(CORE_NAMES)
+                    or set(names) != set(range(len(names)))):
+                raise RuntimeError("invalid timeline phase policy")
+            phase_policy = H2_COMPLETION_POLICY
         elif line.startswith("TRACE_META "):
             if meta is not None:
                 raise RuntimeError("duplicate timeline metadata")
@@ -287,7 +296,7 @@ def parse_timeline(stdout):
                            "start_ns": start, "duration_ns": duration, "logical_bytes": logical_bytes,
                            "completion": outcomes[completion]})
     if meta is None:
-        if names or events:
+        if names or events or phase_policy is not None:
             raise RuntimeError("timeline lacks metadata")
         return None
     vocabulary = frozenset(names.values())
@@ -314,6 +323,25 @@ def parse_timeline(stdout):
     if "h2_queue_wait" in groups:
         result["h2_queue_outcomes"] = {outcome: trace_distribution([event for event in groups["h2_queue_wait"]
             if event["completion"] == outcome]) for outcome in ("dequeued", "terminal")}
+        result["h2_completion_phase_policy"] = phase_policy
+    return result
+
+
+def require_h2_completion_policy(timeline):
+    if timeline is None or timeline.get("h2_completion_phase_policy") != H2_COMPLETION_POLICY:
+        raise RuntimeError("missing current H2 completion phase policy")
+
+
+def h2_profile_inputs(binary, core_binary, driver):
+    """Digests of the input files, not a certificate of a running process."""
+    source = Path(__file__).resolve()
+    paths = {"binary_sha256": binary, "core_binary_sha256": core_binary,
+             "prepare_core_sha256": source.with_name("prepare_core.py"),
+             "exercise_sha256": source, "driver_sha256": driver}
+    result = {}
+    for name, path in paths.items():
+        with path.open("rb") as stream:
+            result[name] = hashlib.file_digest(stream, "sha256").hexdigest()
     return result
 
 

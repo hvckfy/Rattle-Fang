@@ -330,6 +330,77 @@ class ProfileTests(unittest.TestCase):
         self.assertLess(terminal.index("reply.trailer_pos += length"), terminal.index("H2_TERMINAL_TRAILER_WRITTEN"))
         self.assertIn("if trailing && last && terminal", terminal)
 
+    def test_h2_completion_attempt_scope_ends_before_write(self):
+        source = (Path(prepare_core.__file__).resolve().parents[2] / "src/http2_server.rt").read_text()
+        anchors = prepare_core.H2_COMPLETION_BOUNDARY
+        self.assertEqual(len(anchors), 3)
+        transformed = source
+        for anchor, replacement in anchors.items():
+            self.assertEqual(prepare_core.H2_SERVER[anchor], replacement)
+            transformed = prepare_core.replace_once(transformed, anchor, replacement)
+            for wrong in ("", anchor + anchor):
+                with self.assertRaises(ValueError):
+                    prepare_core.replace_once(wrong, anchor, replacement)
+        loop = transformed.split("while let Some(completion) = mailbox.take() {", 1)[1].split("\nfn serve", 1)[0]
+        self.assertEqual(loop.count("H2_COMPLETION"), 1)
+        self.assertEqual(loop.count("drop(profile_completion);"), 2)
+        begin = loop.index("let profile_completion")
+        early = loop.index("continue;")
+        publication = loop.index("let publication = peer.session.complete_at(completion, time);")
+        matched_end = loop.index("drop(profile_completion);")
+        result = loop.index("let keep = match publication", matched_end)
+        absent_end = loop.index("drop(profile_completion);", matched_end + 1)
+        self.assertLess(begin, early)
+        self.assertLess(early, publication)
+        self.assertLess(publication, matched_end)
+        self.assertLess(matched_end, result)
+        for action in ("peer.write_turn(time)", "peer.write_completion(time)", "peer.handle(", "peer.arm("):
+            if action in loop:
+                self.assertLess(result, loop.index(action))
+        self.assertLess(loop.index("peer.arm("), absent_end)
+        self.assertLess(absent_end, loop.index("retire(slot,"))
+        for anchor, replacement in reversed(tuple(anchors.items())):
+            transformed = prepare_core.replace_once(transformed, replacement, anchor)
+        self.assertEqual(transformed, source)
+
+    def test_h2_completion_phase_policy_is_explicit(self):
+        self.assertEqual(prepare_core.H2_COMPLETION_POLICY, exercise.H2_COMPLETION_POLICY)
+        def header(names):
+            return "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(names)) + "\n"
+        current = header(exercise.CORE_NAMES)
+        previous = header(tuple(name for name in exercise.CORE_NAMES if name in exercise.PRE_GRPC_VOCABULARY))
+        meta = "TRACE_META 1 4 0 0 0 0 0 0\n"
+        policy = f"TRACE_PHASE_POLICY {exercise.H2_COMPLETION_POLICY}\n"
+        trace = exercise.parse_timeline(current + policy + meta)
+        self.assertEqual(trace["h2_completion_phase_policy"], exercise.H2_COMPLETION_POLICY)
+        exercise.require_h2_completion_policy(trace)
+        for legacy in (exercise.parse_timeline(current + meta), exercise.parse_timeline(previous + meta), None):
+            if legacy is not None:
+                self.assertIsNone(legacy["h2_completion_phase_policy"])
+            with self.assertRaisesRegex(RuntimeError, "missing current H2 completion phase policy"):
+                exercise.require_h2_completion_policy(legacy)
+        for malformed in (current + policy + policy + meta, policy + current + meta,
+                          current + meta + policy, previous + policy + meta,
+                          current + "TRACE_PHASE_POLICY unknown\n" + meta,
+                          current + policy.rstrip("\n") + " extra\n" + meta, current + policy):
+            with self.assertRaises(RuntimeError):
+                exercise.parse_timeline(malformed)
+
+    def test_h2_profile_input_files_are_bound(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            files = [folder / label for label in ("ordinary", "isolated", "driver")]
+            for index, path in enumerate(files):
+                path.write_bytes(bytes([index]))
+            before = exercise.h2_profile_inputs(*files)
+            self.assertEqual(set(before), {"binary_sha256", "core_binary_sha256", "driver_sha256",
+                                           "prepare_core_sha256", "exercise_sha256"})
+            self.assertTrue(all(len(value) == 64 for value in before.values()))
+            self.assertEqual(before, exercise.h2_profile_inputs(*files))
+            files[1].write_bytes(b"different")
+            after = exercise.h2_profile_inputs(*files)
+            self.assertEqual({key for key in before if before[key] != after[key]}, {"core_binary_sha256"})
+
     def test_tls_domains_and_exact_prior_h2_vocabulary(self):
         def header(names):
             return "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(names))
