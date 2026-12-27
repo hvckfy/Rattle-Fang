@@ -3,14 +3,18 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌^◌, ◌≤◌
 from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given,
-    input_error-report-several-given, protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given,
-    text_input-values-all-given, text_input-values-optional-given
+    html-escaping-escape-given, input_error-report-several-given, mime-lookup-last_extension-given,
+    protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given, text_input-values-all-given,
+    text_input-values-optional-given
 from Rattle.fang.specs use capped_decimal, capped_number, hpack_trim
 from Rattle.fang.specs.HeadLines use plain
+from Rattle.fang.specs.Html use escaped
 from Rattle.fang.specs.InputErrors use only_rules
+from Rattle.fang.specs.Mime use last_extension
 from Rattle.fang.specs.TextInput use all, found_first, values
 from Rattle.fang.types use MAX_STREAM_LIMIT
-from native.List use length, take
+from RattleGenerated.Prelude use None
+from native.List use drop, length, take
 from std.Bool use cond, false, true
 from std.List use ◌++◌
 from std.Path use ◌≡◌
@@ -28,6 +32,21 @@ protocol-head_lines-impl-Lines-run = record {
   loop-count = λ now.
       now.count ≤ now.most × now.most ≤ length now.bytes.now × plain (take now.count now.bytes.now) ≡ true;
   loop-count-measure = λ now. now.most - now.count;
+}
+
+-- What is written, then the rest escaped, is the whole text escaped.
+abbrev pub html-escaping-escape {𝓁} : html-escaping-escape-given {𝓁, _}
+html-escaping-escape = record {
+  loop-byte = λ now.
+      (now.out ++ escaped now.byte-iterator ≡ escaped now.bytes.now) × (length now.out ≤ now.cap);
+}
+
+-- No dot is at `start` or after it.
+abbrev pub mime-lookup-last_extension {𝓁} : mime-lookup-last_extension-given {𝓁, _}
+mime-lookup-last_extension = record {
+  loop-start = λ now.
+      (now.start ≤ length now.name.now) × (last_extension (drop now.start now.name.now) ≡ None);
+  loop-start-measure = λ now. now.start;
 }
 
 -- Reading the rest from the current number gives what reading all the digits from zero does.

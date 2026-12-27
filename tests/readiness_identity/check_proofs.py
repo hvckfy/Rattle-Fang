@@ -121,6 +121,9 @@ NATIVE_NAMES = (
     "fang::hpack::tests::outbound_never_indexes_sensitive_fields",
     "fang::hpack::tests::partial_block_failure_discards_context_and_stays_poisoned",
     "fang::html::escapes_entities_and_preserves_other_utf8",
+    "fang::html::every_ascii_byte_is_kept_or_spelled_as_its_entity",
+    "fang::html::expansion_is_bounded_for_each_entity_width",
+    "fang::html::invalid_utf8_is_rejected",
     "fang::html::output_is_bounded_by_body_limit",
     "fang::http2_fields::authority_is_genuinely_normalized_and_rejects_ambiguous_values",
     "fang::http2_fields::buffered_response_maps_status_headers_body_and_head",
@@ -149,7 +152,9 @@ NATIVE_NAMES = (
     "fang::http2_session::absolute_stream_deadline_does_not_extend_on_data_progress",
     "fang::http2_session::cancelled_callback_retains_global_budget_until_completion_drops",
     "fang::http2_session::context_observes_cancellation_and_deadline_without_owning_socket",
+    "fang::http2_session::data_during_early_rejection_restores_only_connection_credit",
     "fang::http2_session::early_response_is_included_in_goaway_before_or_after_first_write",
+    "fang::http2_session::excess_stream_credit_is_fatal_only_while_receiving",
     "fang::http2_session::expect_is_answered_without_body_and_then_stream_cancelled",
     "fang::http2_session::foreign_and_replaced_session_completions_never_publish",
     "fang::http2_session::goaway_last_dispatched_and_new_headers_are_not_routed",
@@ -160,6 +165,7 @@ NATIVE_NAMES = (
     "fang::http2_session::preface_headers_data_router_and_partial_output_are_connected",
     "fang::http2_session::queued_work_cancelled_or_expired_before_callback_never_invokes_handler",
     "fang::http2_session::refused_stream_still_updates_hpack_context_for_later_admitted_stream",
+    "fang::http2_session::remote_end_cancels_only_unwritten_stream_updates",
     "fang::http2_session::reset_after_partial_header_finishes_cursor_but_never_sends_body",
     "fang::http2_session::reset_after_trailing_header_start_finishes_selected_wire_only",
     "fang::http2_session::response_trailers_follow_body_and_are_not_flow_controlled",
@@ -171,14 +177,20 @@ NATIVE_NAMES = (
     "fang::http2_session::zero_peer_hpack_table_is_updated_at_every_response_block_start",
     "fang::http2_state::connection_and_stream_receive_credit_are_independent",
     "fang::http2_state::control_and_stream_rate_buckets_bound_abuse",
+    "fang::http2_state::depleted_connection_blocks_other_streams_until_credit_arrives",
+    "fang::http2_state::exhausted_stream_charges_only_the_connection_on_error",
     "fang::http2_state::first_settings_and_duplicate_settings_are_applied_in_wire_order",
     "fang::http2_state::goaway_freezes_last_processed_and_refuses_new_work",
     "fang::http2_state::headers_trailers_and_dispatch_lifecycle",
+    "fang::http2_state::later_settings_in_the_same_frame_cannot_revive_a_refunded_selection",
+    "fang::http2_state::padding_and_discard_credit_survive_stream_shutdown_once",
     "fang::http2_state::pending_headers_after_local_abort_discard_without_second_reset",
+    "fang::http2_state::refundable_stream_bytes_count_towards_both_overflow_checks",
     "fang::http2_state::reserved_control_positions_cannot_be_consumed_by_normal_work",
     "fang::http2_state::send_window_negative_zero_terminal_and_fair_stream_progress",
     "fang::http2_state::settings_ack_requires_a_completed_local_write",
     "fang::http2_state::settings_reduction_refunds_unstarted_data_before_any_write",
+    "fang::http2_state::settings_reduction_tracks_updates_and_commit_across_stream_removal",
     "fang::http2_state::skipped_ids_cannot_open_but_raced_closed_frames_can_be_discarded",
     "fang::http2_state::streams_and_global_admission_are_bounded_and_monotonic",
     "fang::http2_state::unstarted_and_partial_selected_frames_have_distinct_reset_accounting",
@@ -944,15 +956,18 @@ CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
 CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt",
-                       "specs/InputErrors.antt", "specs/RecordErrors.antt", "specs/TextInput.antt")
+                       "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
+                       "specs/RecordErrors.antt", "specs/TextInput.antt")
 LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Invariants.antt",
-                     "proofs/InputErrors.antt", "proofs/TextInput.antt")
+                     "proofs/HeadLines.antt", "proofs/Html.antt",
+                     "proofs/InputErrors.antt", "proofs/Invariants.antt",
+                     "proofs/Mime.antt", "proofs/TextInput.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
                      "src/pool/extra_tests.rt", "src/pool/completion.rt",
-                     "src/routing.rt", "src/cors.rt", "src/server.rt")
+                     "src/routing.rt", "src/cors.rt", "src/server.rt",
+                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt")
 
 
 def local_antt_sources(name):
