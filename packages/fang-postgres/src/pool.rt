@@ -319,13 +319,18 @@ fn check_full_slots(mut state: Slots<usize>, capacity: usize) {
 mod checkout_tests {
     use super::*;
     use crate::{AuthResponse, Authenticator};
+    use std::fs;
     use std::io;
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::mem::size_of;
+    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
     use std::thread;
     use std::time::Instant;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     const PROBE: Duration = Duration::from_millis(10);
+    const SHORT: Duration = Duration::from_millis(300);
+    const ROUNDS: usize = 50;
+    const SYS_FUTEX: &str = "202";
 
     // Hold a connector or transport destructor at a known point until a
     // competing checkout has tested the real pool. Bound both sides.
@@ -408,6 +413,16 @@ mod checkout_tests {
         let mut conn = Session::authenticate(peer, "u", "d", &mut Auth, TIMEOUT, TIMEOUT)?;
         if active { conn.begin()?; }
         Ok(conn)
+    }
+
+    // Answers one reset, after the pause.
+    fn resettable(resetting: Arc<Pause>) -> Result<Session<Peer>, Error> {
+        let peer = Peer {
+            input: b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I",
+            resetting: Some(resetting),
+            retiring: None,
+        };
+        Session::authenticate(peer, "u", "d", &mut Auth, TIMEOUT, TIMEOUT)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -536,12 +551,7 @@ mod checkout_tests {
         let limit = Duration::from_millis(300);
         let pool = SessionPool::with_connector(1, limit, move |_| {
             if !first.swap(false, Ordering::SeqCst) { return Err(Error::Io); }
-            let peer = Peer {
-                input: b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I",
-                resetting: Some(on_reset.clone()),
-                retiring: None,
-            };
-            Session::authenticate(peer, "u", "d", &mut Auth, TIMEOUT, TIMEOUT)
+            resettable(on_reset.clone())
         }).unwrap();
         let lease = pool.checkout(TIMEOUT).unwrap();
         thread::scope(|scope| {
@@ -557,4 +567,78 @@ mod checkout_tests {
         });
         assert!(matches!(pool.checkout(TIMEOUT), Err(Error::Io)));
     }
+
+    fn thread_id() -> usize {
+        let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
+        stat.split(' ').next().unwrap().parse().unwrap()
+    }
+
+    // Whether the kernel has queued the thread on the condition variable.
+    fn is_queued(thread: usize, condvar: &Condvar) -> bool {
+        let Ok(call) = fs::read_to_string(format!("/proc/self/task/{}/syscall", thread)) else { return false; };
+        let mut fields = call.split(' ');
+        let (Some(number), Some(word)) = (fields.next(), fields.next()) else { return false; };
+        let Ok(word) = usize::from_str_radix(word.trim_start_matches("0x"), 16) else { return false; };
+        let start = condvar as *const Condvar as usize;
+        number == SYS_FUTEX && word >= start && word < start + size_of::<Condvar>()
+    }
+
+    fn wait_until_queued(thread: &AtomicUsize, condvar: &Condvar) {
+        let start = Instant::now();
+        while !is_queued(thread.load(Ordering::Acquire), condvar) {
+            assert!(start.elapsed() < TIMEOUT, "the waiter did not reach the condition variable");
+            thread::yield_now();
+        }
+    }
+
+    // One release while A and then B are queued for the only slot. The futex queue is
+    // first in, first out, so the release notifies A. Keep the lock from A until its
+    // deadline has passed. Return whether that order happened, and what B got.
+    fn expire_notified_waiter(pool: &SessionPool<Peer>, reuse: bool) -> (bool, Option<Error>) {
+        let held = pool.checkout(TIMEOUT).unwrap();
+        let ids = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let checkout = |id: &AtomicUsize, timeout| {
+            id.store(thread_id(), Ordering::Release);
+            pool.checkout(timeout).err()
+        };
+        thread::scope(|scope| {
+            let started = Instant::now();
+            let a = scope.spawn(|| checkout(&ids[0], SHORT));
+            wait_until_queued(&ids[0], &pool.room);
+            let queued = Instant::now();
+            let b = scope.spawn(|| checkout(&ids[1], TIMEOUT));
+            wait_until_queued(&ids[1], &pool.room);
+            let release = scope.spawn(move || if reuse { held.release().unwrap(); } else { drop(held); });
+            let state = loop {
+                if let Ok(state) = pool.state.try_lock() {
+                    if state.available() { break state; }
+                }
+                assert!(started.elapsed() < TIMEOUT, "the slot was not released");
+            };
+            let notified_in_time = started.elapsed() < SHORT;
+            thread::sleep(SHORT.saturating_sub(queued.elapsed()));
+            drop(state);
+            release.join().unwrap();
+            let expired = a.join().unwrap() == Some(Error::Timeout);
+            (notified_in_time && expired, b.join().unwrap())
+        })
+    }
+
+    fn check_handoff(reuse: bool) {
+        let pause = Arc::new(Pause::new());
+        pause.resume.store(true, Ordering::Release);
+        let pool = SessionPool::with_connector(1, TIMEOUT, move |_| resettable(pause.clone())).unwrap();
+        for _ in 0..ROUNDS {
+            let (a_expired, b) = expire_notified_waiter(&pool, reuse);
+            assert_eq!(b, None, "the next waiter missed the free slot");
+            if a_expired { return; }
+        }
+        panic!("no waiter expired between its notice and the lock");
+    }
+
+    #[test]
+    fn expired_waiter_passes_on_a_reset_session() { check_handoff(true); }
+
+    #[test]
+    fn expired_waiter_passes_on_a_free_slot() { check_handoff(false); }
 }
