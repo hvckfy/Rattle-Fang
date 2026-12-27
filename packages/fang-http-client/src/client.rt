@@ -497,12 +497,12 @@ fn received_section_bounds(){
         assert_eq!(r.read(&mut [0;1]),Ok(1));
         assert_eq!(r.read(&mut [0;1]).err(),error);
     }
-    for count in [MAX_FIELDS,MAX_FIELDS+1]{
+    for count in [wire::MAX_FIELDS,wire::MAX_FIELDS+1]{
         let mut input=start.to_vec();
         input.extend_from_slice(&field_line_count(count));input.extend_from_slice(b"\r\n");
         match receive(&input,1,wire::Method::Get){
-            Ok(head)=>{assert_eq!(count,MAX_FIELDS);assert_eq!(head.fields().len(),count);}
-            Err(e)=>{assert_eq!(count,MAX_FIELDS+1);assert_eq!(e,Error::Limit);}
+            Ok(head)=>{assert_eq!(count,wire::MAX_FIELDS);assert_eq!(head.fields().len(),count);}
+            Err(e)=>{assert_eq!(count,wire::MAX_FIELDS+1);assert_eq!(e,Error::Limit);}
         }
     }
 }
