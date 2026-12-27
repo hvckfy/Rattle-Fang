@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Distinct WebSocket session/message profiling fixture, not HTTP RPS."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import importlib.util
 import json
@@ -109,14 +108,11 @@ def matched_load(port, client_cpus):
                     times.append(time.monotonic_ns() - begin)
                 close_session(conn)
         return times
-    start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=ex.CLIENTS) as pool:
-        futures = [pool.submit(client) for _ in range(ex.CLIENTS)]
-        times = sorted(t for future in futures for t in future.result())
-    elapsed = time.monotonic() - start
+    results, elapsed = ex.timed_load(client, ex.CLIENTS)
+    times = [n for result in results for n in result]
     return {"sessions": ex.CLIENTS * SESSIONS_PER_CLIENT, "echoed_messages": len(times),
             "elapsed_seconds": elapsed, "messages_per_second_including_sessions": len(times) / elapsed,
-            "echo_p99_ns": times[(len(times) * 99 + 99) // 100 - 1]}
+            "echo_p99_ns": ex.p99(times)}
 
 
 def target_load(port, idle):

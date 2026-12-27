@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Profile the existing cleartext HTTP/2 wire fixture in distinct stream units."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -48,15 +47,12 @@ def load(port, cpus):
                     raise RuntimeError("invalid multiplex response")
                 durations.append(duration)
         return durations
-    start = time.monotonic()
-    with ThreadPoolExecutor(max_workers=ex.CLIENTS) as pool:
-        futures = [pool.submit(client) for _ in range(ex.CLIENTS)]
-        times = sorted(n for future in futures for n in future.result())
-    elapsed = time.monotonic() - start
+    results, elapsed = ex.timed_load(client, ex.CLIENTS)
+    times = [n for result in results for n in result]
     streams = len(times) * STREAMS_PER_BATCH
     return {"connections": len(times), "completed_streams": streams, "multiplex_batches": len(times),
             "elapsed_seconds": elapsed, "streams_per_second_including_connections": streams / elapsed,
-            "batch_p99_ns": times[(len(times) * 99 + 99) // 100 - 1]}
+            "batch_p99_ns": ex.p99(times)}
 
 
 def ping(conn, opaque):
