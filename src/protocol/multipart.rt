@@ -116,11 +116,14 @@ enum FrameState {
 }
 
 // Finds delimiter lines one byte at a time, so input can be split anywhere.
-// Held bytes are always a prefix of the delimiter and need no other storage.
+// It keeps positions and never copies content.
 struct Framer {
     delimiter: Vec<u8>,
     state: FrameState,
-    in_part: bool,
+    // The number of bytes read.
+    position: usize,
+    // Where the current part starts, or `None` before the first delimiter line.
+    part_start: Option<usize>,
 }
 
 impl Framer {
@@ -128,50 +131,45 @@ impl Framer {
         let mut delimiter = b"\r\n--".to_vec();
         delimiter.extend_from_slice(boundary);
         // The first delimiter line has no preceding CRLF.
-        Self { delimiter, state: FrameState::Content(2), in_part: false }
+        Self { delimiter, state: FrameState::Content(2), position: 0, part_start: None }
     }
 
-    // Append content to `part`. `Some(true)` means a delimiter line ended that part.
-    fn push(&mut self, byte: u8, part: &mut Vec<u8>) -> Option<bool> {
-        match self.state {
+    // Return the start and end of the part that a delimiter line ended with this byte.
+    fn push(&mut self, byte: u8) -> Result<Option<(usize, usize)>, MultipartError> {
+        self.position += 1;
+        self.state = match self.state {
             FrameState::Content(matched) => {
                 if byte == self.delimiter[matched] {
-                    self.state = if matched + 1 == self.delimiter.len() { FrameState::Delimiter }
-                        else { FrameState::Content(matched + 1) };
-                    return Some(false);
-                }
-                if !self.in_part { return None; }
-                part.extend_from_slice(&self.delimiter[..matched]);
-                // CR occurs only at the start of the delimiter.
-                if byte == b'\r' {
-                    self.state = FrameState::Content(1);
+                    if matched + 1 == self.delimiter.len() { FrameState::Delimiter } else { FrameState::Content(matched + 1) }
+                } else if self.part_start.is_none() {
+                    return Err(MultipartError::Malformed);
                 } else {
-                    part.push(byte);
-                    self.state = FrameState::Content(0);
+                    // CR occurs only at the start of the delimiter.
+                    FrameState::Content(if byte == b'\r' { 1 } else { 0 })
                 }
-                Some(false)
             }
-            FrameState::Delimiter if byte == b'\r' => self.advance(FrameState::PartLf),
-            FrameState::Delimiter if byte == b'-' => self.advance(FrameState::CloseDash),
+            FrameState::Delimiter if byte == b'\r' => FrameState::PartLf,
+            FrameState::Delimiter if byte == b'-' => FrameState::CloseDash,
             FrameState::PartLf if byte == b'\n' => {
+                let ended = self.ended_part();
                 self.state = FrameState::Content(0);
-                let ended = self.in_part;
-                self.in_part = true;
-                Some(ended)
+                self.part_start = Some(self.position);
+                return Ok(ended);
             }
             FrameState::CloseDash if byte == b'-' => {
                 self.state = FrameState::Closed;
-                Some(self.in_part)
+                return Ok(self.ended_part());
             }
-            FrameState::Closed if byte == b'\r' => self.advance(FrameState::FinalLf),
-            FrameState::FinalLf if byte == b'\n' => self.advance(FrameState::Done),
-            _ => None,
-        }
+            FrameState::Closed if byte == b'\r' => FrameState::FinalLf,
+            FrameState::FinalLf if byte == b'\n' => FrameState::Done,
+            _ => return Err(MultipartError::Malformed),
+        };
+        Ok(None)
     }
 
-    fn advance(&mut self, state: FrameState) -> Option<bool> {
-        self.state = state;
-        Some(false)
+    // Both endings of a delimiter line, CRLF and `--`, have two bytes.
+    fn ended_part(&self) -> Option<(usize, usize)> {
+        self.part_start.map(|start| (start, self.position - 2 - self.delimiter.len()))
     }
 
     fn finished(&self) -> bool { matches!(self.state, FrameState::Closed | FrameState::Done) }
@@ -186,7 +184,6 @@ struct PartHead {
 struct Assembler<'a> {
     framer: Framer,
     limits: &'a MultipartLimits,
-    part: Vec<u8>,
     parts: Vec<MultipartPart>,
     files: usize,
     total: usize,
@@ -194,20 +191,24 @@ struct Assembler<'a> {
 
 impl<'a> Assembler<'a> {
     fn new(boundary: &[u8], limits: &'a MultipartLimits) -> Self {
-        Self { framer: Framer::new(boundary), limits, part: Vec::new(), parts: Vec::new(), files: 0, total: 0 }
+        Self { framer: Framer::new(boundary), limits, parts: Vec::new(), files: 0, total: 0 }
     }
 
-    fn push(&mut self, input: &[u8]) -> Result<(), MultipartError> {
-        for &byte in input {
-            if self.framer.push(byte, &mut self.part).ok_or(MultipartError::Malformed)? { self.complete_part()?; }
+    // Continue with the bytes of `received` that earlier calls have not read. It is the whole
+    // body so far, so parts stay in place until they are accepted.
+    fn push(&mut self, received: &[u8]) -> Result<(), MultipartError> {
+        while self.framer.position < received.len() {
+            let byte = received[self.framer.position];
+            if let Some((start, end)) = self.framer.push(byte)? { self.complete_part(&received[start..end])?; }
         }
         Ok(())
     }
 
-    fn complete_part(&mut self) -> Result<(), MultipartError> {
-        let end = head_end(&self.part)?;
-        let head = part_head(&self.part[..end])?;
-        let data = &self.part[end + HEAD_END.len()..];
+    // Check the head and every limit before copying the content.
+    fn complete_part(&mut self, part: &[u8]) -> Result<(), MultipartError> {
+        let end = head_end(part)?;
+        let head = part_head(&part[..end])?;
+        let data = &part[end + HEAD_END.len()..];
         let is_file = head.filename.is_some();
         let (count, most, size) = if is_file { (self.files, self.limits.files, self.limits.file_bytes) }
             else { (self.parts.len() - self.files, self.limits.fields, self.limits.field_bytes) };
@@ -217,7 +218,6 @@ impl<'a> Assembler<'a> {
         if is_file { self.files += 1; }
         self.parts.push(MultipartPart { name: head.name, filename: head.filename,
             content_type: head.content_type, data: data.to_vec() });
-        self.part.clear();
         Ok(())
     }
 
@@ -331,17 +331,26 @@ fn every_input_split_yields_the_same_parts() {
     for split in 0..=body.len() {
         let mut assembler = Assembler::new(b"b-", &limits);
         assembler.push(&body[..split]).unwrap();
-        assembler.push(&body[split..]).unwrap();
+        assembler.push(body).unwrap();
         check_parts(&assembler.finish().unwrap(), expected);
     }
     let mut assembler = Assembler::new(b"b-", &limits);
-    for byte in body { assembler.push(&[*byte]).unwrap(); }
+    for end in 1..=body.len() { assembler.push(&body[..end]).unwrap(); }
     check_parts(&assembler.finish().unwrap(), expected);
 
     // The last CRLF is optional. Every shorter input is truncated.
     for end in 0..body.len() {
         let complete = end == body.len() - 2;
         assert_eq!(assemble(b"b-", &body[..end], &limits).is_ok(), complete);
+    }
+
+    // The second part breaks the total limit, and the split does not change where that is reported.
+    let over = b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\n12\r\n--b\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n-\r\n--b--";
+    let four = MultipartLimits { total_bytes: 4, ..MultipartLimits::default() };
+    for split in 0..over.len() {
+        let mut assembler = Assembler::new(b"b", &four);
+        assembler.push(&over[..split]).unwrap();
+        assert!(matches!(assembler.push(over), Err(MultipartError::Limit)));
     }
 }
 
