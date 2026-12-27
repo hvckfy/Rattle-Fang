@@ -2,12 +2,16 @@
 //! Existing history is checked before any target DDL. Plan uses a readonly
 //! repeatable snapshot and never creates metadata or takes the writer lock.
 use super::{Error, Manifest, Migration, HEADER};
-use fang_postgres::{Field, Parameter, QueryResult, Session, Transport, TransactionStatus};
+use fang_postgres::{DmlPolicy, Field, Parameter, QueryResult, Session, Transport, TransactionStatus};
+use std::time::Duration;
 
 const PRESENT: &str = "SELECT pg_catalog.to_regclass('public.__fang_migrations') IS NOT NULL";
 const HISTORY: &str = "SELECT version, digest FROM public.__fang_migrations ORDER BY version LIMIT 65";
 const CREATE: &str = "CREATE TABLE public.__fang_migrations (version integer PRIMARY KEY CHECK (version BETWEEN 1 AND 64), digest bytea NOT NULL CHECK (pg_catalog.octet_length(digest)=32))";
 const APPEND: &str = "INSERT INTO public.__fang_migrations(version,digest) VALUES ($1,$2)";
+// The driver's longest operation limit. Its strict calls take an explicit one,
+// and a shorter limit could abandon a slow COMMIT that the session would await.
+const ACKNOWLEDGEMENT_SECONDS: u64 = 60;
 // Fixed coordination namespace for this tool; the server scopes advisory locks
 // to one database. Metadata names never come from the manifest.
 const LOCK: &str = "SELECT pg_catalog.pg_try_advisory_xact_lock(1178685005, 1)";
@@ -33,6 +37,25 @@ fn digest<T:Transport>(db:&mut Session<T>, migration:&Migration<'_>) -> Result<V
     }
 }
 
+/// Record one migration. INSERT 0 0, for example from a trigger that suppresses
+/// the row, is synchronized and lets the caller roll back.
+fn record<T:Transport>(db:&mut Session<T>, version:i32, digest:&[u8]) -> Result<(),Error> {
+    let inserted=db.query_dml_with_timeout(APPEND,&[Parameter::I32(version),Parameter::Bytes(digest)],
+        DmlPolicy::InsertOne,TransactionStatus::InTransaction,Duration::from_secs(ACKNOWLEDGEMENT_SECONDS))
+        .map_err(|_|Error::Backend)?;
+    if inserted.affected_rows==1 { Ok(()) } else { Err(Error::Backend) }
+}
+
+/// Require the exact COMMIT tag and Idle. Once sent, anything else leaves the
+/// outcome of a write unknown, even an SQL error. Never retry or roll back.
+fn commit<T:Transport>(db:&mut Session<T>, write:bool) -> Result<(),Error> {
+    if db.transaction_status()!=Some(TransactionStatus::InTransaction) { return Err(Error::Backend); }
+    db.query_command_with_timeout("COMMIT",&[],b"COMMIT",TransactionStatus::Idle,
+        Duration::from_secs(ACKNOWLEDGEMENT_SECONDS))
+        .map_err(|_|if write { Error::CommitUnknown } else { Error::Backend })?;
+    Ok(())
+}
+
 fn process<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) -> Result<Vec<i32>,Error> {
     // Do not inherit a stale repeatable-read writer snapshot from the session.
     let mode=if write { "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE" }
@@ -43,23 +66,20 @@ fn process<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) 
     let exists=flag(&query(db,PRESENT,&[])?)?;
     let history=if exists { query(db,HISTORY,&[])?.rows } else { Vec::new() };
     if history.len()>manifest.entries.len() { return Err(Error::Drift); }
-    let mut digests=Vec::new();
-    for (index,m) in manifest.entries.iter().enumerate() {
-        let hash=digest(db,m)?;
-        if let Some(record)=history.get(index) {
-            match record.as_slice() {
-                [Field::I32(n),Field::Bytes(stored)] if *n==m.version && stored.len()==32 && stored==&hash => {},
-                _=>return Err(Error::Drift),
-            }
+    for (m,record) in manifest.entries.iter().zip(history.iter()) {
+        let expected=digest(db,m)?;
+        match record.as_slice() {
+            [Field::I32(n),Field::Bytes(stored)] if *n==m.version && stored==&expected => {},
+            _=>return Err(Error::Drift),
         }
-        digests.push(hash);
     }
     if write && !exists { query(db,CREATE,&[])?; }
     let mut pending=Vec::new();
-    for (i,m) in manifest.entries.iter().enumerate().skip(history.len()) {
+    for m in manifest.entries.iter().skip(history.len()) {
         if write {
+            let hash=digest(db,m)?;
             query(db,&m.ddl(),&[])?;
-            query(db,APPEND,&[Parameter::I32(m.version),Parameter::Bytes(&digests[i])])?;
+            record(db,m.version,&hash)?;
         }
         pending.push(m.version);
     }
@@ -70,7 +90,7 @@ fn transaction<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bo
     if db.transaction_status()!=Some(TransactionStatus::Idle) { return Err(Error::State); }
     db.begin().map_err(|_|Error::Backend)?;
     match process(db,manifest,write) {
-        Ok(ids) => { db.commit().map_err(|_|Error::Backend)?; Ok(ids) },
+        Ok(ids) => { commit(db,write)?; Ok(ids) },
         Err(e) => { db.rollback().map_err(|_|Error::Backend)?; Err(e) },
     }
 }
@@ -81,7 +101,8 @@ pub fn plan<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>) -> Result<V
 }
 
 /// Explicit apply; returns ordinals only after the commit is acknowledged.
-/// A transport loss during commit leaves its outcome unknown: reconnect and plan.
+/// `Error::CommitUnknown` means that COMMIT was sent without an exact
+/// acknowledgement: discard the session, reconnect and plan. Nothing is retried.
 pub fn apply<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>) -> Result<Vec<i32>,Error> {
     transaction(db,manifest,true)
 }

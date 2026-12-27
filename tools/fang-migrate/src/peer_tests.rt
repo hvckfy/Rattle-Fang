@@ -324,7 +324,7 @@ fn refused_commit(commit: Vec<u8>, status: Option<TransactionStatus>) {
     let mut script = Server::new(None);
     script.commit = commit;
     let (mut db, server) = connect(script);
-    assert!(apply(&mut db, &manifest).is_err());
+    assert_eq!(apply(&mut db, &manifest), Err(Error::CommitUnknown));
     assert_eq!(db.transaction_status(), status);
     let server = server.lock().unwrap();
     assert_eq!(server.count("COMMIT"), 1);
@@ -354,7 +354,7 @@ fn a_lost_commit_is_resolved_by_a_new_plan() {
     let mut script = Server::new(None);
     script.commit = Vec::new();
     let (mut db, server) = connect(script);
-    assert!(apply(&mut db, &manifest).is_err());
+    assert_eq!(apply(&mut db, &manifest), Err(Error::CommitUnknown));
     // The closed session sends nothing more.
     let sent = server.lock().unwrap().statements.len();
     assert_eq!(apply(&mut db, &manifest), Err(Error::State));

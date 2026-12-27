@@ -12,7 +12,12 @@ const HISTORY_NAME: &str = "__fang_migrations";
 
 /// Errors never include database credentials, script text, or diagnostic payloads.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum Error { Format, Limit, Identifier, Version, Drift, Busy, Backend, State }
+pub enum Error {
+    Format, Limit, Identifier, Version, Drift, Busy, Backend, State,
+    /// `apply` sent COMMIT but received no exact acknowledgement, so the batch
+    /// may or may not be committed. Every other error precedes COMMIT.
+    CommitUnknown,
+}
 
 #[derive(Clone, Copy)]
 enum Operation { Create, Add }

@@ -16,11 +16,11 @@ const HISTORY_TABLE:&str="CREATE TABLE public.__fang_migrations (version integer
 
 /// Apply against an existing history table whose trigger prevents the record.
 /// Neither DDL nor history may remain, and the session must stay usable.
-fn refused_history(db:&mut Connection, manifest:&Manifest<'_>, function:&str, trigger:&str) {
+fn refused_history(db:&mut Connection, manifest:&Manifest<'_>, function:&str, trigger:&str, expected:Error) {
     db.query(HISTORY_TABLE,&[]).unwrap();
     db.query(function,&[]).unwrap();
     db.query(trigger,&[]).unwrap();
-    assert!(apply(db,manifest).is_err());
+    assert_eq!(apply(db,manifest),Err(expected));
     assert_eq!(db.transaction_status(),Some(TransactionStatus::Idle));
     assert!(!exists(db,"public.first_table"));
     assert_eq!(db.query("SELECT version FROM public.__fang_migrations",&[]).unwrap().rows.len(),0);
@@ -48,11 +48,11 @@ fn main() {
     // INSERT 0 0: the trigger suppresses the row without an SQL error.
     refused_history(&mut db,&root,
         "CREATE FUNCTION public.refuse_history() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
-        "CREATE TRIGGER refuse BEFORE INSERT ON public.__fang_migrations FOR EACH ROW EXECUTE FUNCTION public.refuse_history()");
+        "CREATE TRIGGER refuse BEFORE INSERT ON public.__fang_migrations FOR EACH ROW EXECUTE FUNCTION public.refuse_history()",Error::Backend);
     // INSERT 0 1, then PostgreSQL refuses COMMIT itself.
     refused_history(&mut db,&root,
         "CREATE FUNCTION public.refuse_history() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION USING MESSAGE = TG_NAME; END'",
-        "CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON public.__fang_migrations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.refuse_history()");
+        "CREATE CONSTRAINT TRIGGER refuse AFTER INSERT ON public.__fang_migrations DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.refuse_history()",Error::CommitUnknown);
     other.begin().unwrap();
     assert_eq!(other.query("SELECT pg_catalog.pg_try_advisory_xact_lock(1178685005,1)",&[]).unwrap().rows,vec![vec![Field::Bool(true)]]);
     assert_eq!(apply(&mut db,&root),Err(Error::Busy));
