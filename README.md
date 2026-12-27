@@ -58,6 +58,12 @@ The independent experimental modules below are available from the default-branch
 | [SQLx PostgreSQL backend preflight](packages/fang-sqlx-postgres/README.md) | Explicitly owned read-only PostgreSQL session, native digest and strict existing-ledger checks under nonblocking held SQLx lock; no SQL execution or initialization. |
 | [Explicit SQLx PostgreSQL apply](packages/fang-sqlx-postgres/README.md#explicit-trusted-transactional-apply) | Separate caller-reviewed immutable DDL, required historical-schema admission, one transaction per file and strict command acknowledgement with no automatic migration or replay. |
 
+### Optional external process library checkout
+
+The independently maintained [rattle_process 0.1.0](https://github.com/hvckfy/rattle-process/tree/84a64e1be1fd0897bc4f53e2bfee215a895a7823) (MIT) is a Git submodule at `packages/rattle-process`, pinned to commit `84a64e1be1fd0897bc4f53e2bfee215a895a7823`. It is not a dependency of Fang's core or default build, and the Fang proof and test workflows do not build it. Its own platform and proof scope are documented upstream.
+
+A normal Fang clone remains sufficient. To fetch the optional checkout in an existing clone, run `git submodule update --init -- packages/rattle-process`; a new clone can opt in with `git clone --recurse-submodules https://github.com/hvckfy/Rattle-Fang.git`. Both use the recorded commit, not a moving upstream branch. The canonical Fang source archive contains the submodule URL and this documented pin, not the submodule's source contents; obtain the independent checkout at this commit if you need it.
+
 ## Performance
 
 [Fang, Gin, Axum and Keratine comparisons](docs/benchmarks.md) cover matched HTTP loopback workloads and specialized diagnostics, including [blocking and owned-continuation waiting comparisons](docs/ASYNC_HANDLERS.md#hosted-evaluation-results), [CPU affinity](docs/benchmarks.md#two-cpus-each-for-server-and-client) and memory. [WebSocket diagnostics](benchmarks/websocket/README.md) are separate. Results are linked to exact revisions/runs; shared runners, client contention and different scheduling/resource policies limit general conclusions. These are not claims of universal performance superiority.
