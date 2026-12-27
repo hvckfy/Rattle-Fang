@@ -1,6 +1,7 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, BodyLimits, BodyReader, Request, RequestValues, Response, Router, ServerConfig, Status};
+use fang::{App, ApplicationError, BodyLimits, BodyReader, Request, RequestValues, Response, Router, ServerConfig, Status,
+    StreamWriter};
 use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, Outcome};
 use std::fs;
 use std::io;
@@ -106,9 +107,21 @@ fn main() -> io::Result<()> {
         Response::new(Status::Ok, request.body().to_vec()).ok_or(ApplicationError::Internal)
     })?;
     app.route_with_reader(b"POST", b"/read-stream", BodyLimits { bytes: 64, time: timeout },
-        |_: &Request, _: &mut RequestValues, _: &mut BodyReader| panic!("unsupported reader called"))?;
+        |_: &Request, _: &mut RequestValues, reader: &mut BodyReader| {
+            let mut body = Vec::new();
+            let mut part = [0; 7];
+            loop {
+                let count = reader.read(&mut part).map_err(|_| ApplicationError::BadRequest)?;
+                if count == 0 { break; }
+                body.extend_from_slice(&part[..count]);
+            }
+            Response::new(Status::Ok, body).ok_or(ApplicationError::Internal)
+        })?;
     app.get(b"/write-stream", |_: &Request, _: &mut RequestValues| {
-        Ok(Response::stream(|_| panic!("unsupported producer called")))
+        Ok(Response::stream(|writer: &mut StreamWriter| {
+            writer.write(b"abc")?;
+            writer.write(b"de")
+        }))
     })?;
     app.get(b"/defer", |_: &Request, _: &mut RequestValues| {
         Response::defer_after(Duration::from_secs(1), || panic!("unsupported deferred continuation called"))

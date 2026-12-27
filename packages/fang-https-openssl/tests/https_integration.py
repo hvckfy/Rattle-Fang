@@ -163,6 +163,10 @@ HEALTH = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; cha
 ECHO = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"
 
 
+STREAM_HEAD = b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+STREAM_BODY = b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+
+
 def exercise(f, first, second, wrong):
     for version, name in [(ssl.TLSVersion.TLSv1_2, "TLSv1.2"), (ssl.TLSVersion.TLSv1_3, "TLSv1.3")]:
         wire, cert, selected, negotiated = f.request(GET, version=version, alpn=["http/1.1"])
@@ -198,8 +202,8 @@ def exercise(f, first, second, wrong):
     assert f.request(b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc")[0] == ECHO
     assert f.request(b"POST /echo HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")[0] == ECHO
     assert f.request(b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 65\r\n\r\n")[0].startswith(b"HTTP/1.0 413")
-    assert f.request(b"POST /read-stream HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\n\r\na")[0].startswith(b"HTTP/1.0 501")
-    assert f.request(b"GET /write-stream HTTP/1.1\r\nHost:x\r\n\r\n")[0].startswith(b"HTTP/1.0 501")
+    assert f.request(b"POST /read-stream HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc")[0] == ECHO
+    assert f.request(b"GET /write-stream HTTP/1.1\r\nHost:x\r\n\r\n")[0] == STREAM_HEAD + STREAM_BODY
     head = f.request(b"HEAD /health HTTP/1.1\r\nHost:x\r\n\r\n")[0]
     assert head == b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
     wire, cert, _, _ = f.request(b"POST /bad-reload HTTP/1.1\r\nHost:x\r\nContent-Length: 0\r\n\r\n")
@@ -299,7 +303,8 @@ def exercise_persistent(f, first, second):
     with open_tls(f) as tls, tls.makefile("rb") as reader:
         tls.sendall(GET + b"GET /write-stream HTTP/1.1\r\nHost:x\r\n\r\n")
         expect_response(reader, b"healthy")
-        assert read_response(reader)[0].startswith(b"HTTP/1.0 501")
+        assert reader.read(len(STREAM_HEAD)) == STREAM_HEAD
+        assert reader.read(len(STREAM_BODY)) == STREAM_BODY
         assert reader.read(1) == b""
     with open_tls(f) as tls, tls.makefile("rb") as reader:
         tls.sendall(GET + b"GET /defer HTTP/1.1\r\nHost:x\r\n\r\n" +
@@ -311,12 +316,10 @@ def exercise_persistent(f, first, second):
         assert reader.read(1) == b""
     for framing in (b"Content-Length: 0\r\n", b""):
         with open_tls(f) as tls, tls.makefile("rb") as reader:
-            tls.sendall(GET + b"POST /read-stream HTTP/1.1\r\nHost:x\r\n" + framing + b"\r\n"
-                        b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n")
+            tls.sendall(GET + b"POST /read-stream HTTP/1.1\r\nHost:x\r\n" + framing + b"\r\n" + CLOSE_GET)
             expect_response(reader, b"healthy")
-            status, headers, body = read_response(reader)
-            assert status.startswith(b"HTTP/1.0 501") and headers[b"connection"] == b"close"
-            assert body == b"Not Implemented\n"
+            expect_response(reader, b"")
+            expect_response(reader, b"healthy", close=True)
             assert reader.read(1) == b""
     wait_fds(f.process, baseline)
     # This synchronous transport has two workers and keeps both occupied while
