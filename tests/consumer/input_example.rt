@@ -28,8 +28,12 @@ fn limit(request: &Request) -> Result<u64, InputError> {
 
 fn tenant(request: &Request) -> Result<Vec<u8>, InputError> {
     let values = request.header_values(b"X-Tenant");
-    if values.len() != 1 { return Err(InputError::new(InputErrorKind::Missing, b"X-Tenant".to_vec())); }
-    TextValue::new("X-Tenant", values[0]).string()
+    let kind = match values.len() {
+        0 => InputErrorKind::Missing,
+        1 => return TextValue::new("X-Tenant", values[0]).string(),
+        _ => InputErrorKind::Duplicate,
+    };
+    Err(InputError::new(kind, b"X-Tenant".to_vec()))
 }
 
 fn prices(request: &Request) -> Result<Prices, InputError> {
