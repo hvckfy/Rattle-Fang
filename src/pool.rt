@@ -206,6 +206,9 @@ pub(super) struct Pool<'a> {
     /// Milliseconds from `epoch` until a parked connection can expire. It changes
     /// under the lock of that connection's slot, so a sweep misses no connection.
     due: AtomicU64,
+    /// The timeouts in milliseconds. Every connection that starts to wait needs them.
+    idle_millis: u64,
+    read_millis: u64,
     room: Mutex<Room>,
     /// A worker could not wait for readiness.
     failure: Mutex<Option<io::Error>>,
@@ -241,6 +244,8 @@ impl<'a> Pool<'a> {
             slots,
             epoch: Instant::try_now()?,
             due: AtomicU64::new(u64::MAX),
+            idle_millis: config.idle_timeout.as_millis() as u64,
+            read_millis: config.read_timeout.as_millis() as u64,
             room: Mutex::new(Room { free, exhausted: 0, lingering: VecDeque::new() }),
             failure: Mutex::new(None),
             service,
@@ -1138,8 +1143,7 @@ impl<'a> Pool<'a> {
         let first = if connection.deferred.is_some() || connection.session.is_some() {
             0 // These have deadlines of their own, so every sweep looks at them.
         } else {
-            due_policy::first_visit(self.millis(connection.since), self.config.idle_timeout.as_millis() as u64,
-                self.config.read_timeout.as_millis() as u64, connection.served != 0)
+            due_policy::first_visit(self.millis(connection.since), self.idle_millis, self.read_millis, connection.served != 0)
         };
         // Most connections expire later than the oldest one, so this rarely writes.
         if first < self.due.load(Ordering::Acquire) { self.due.fetch_min(first, Ordering::AcqRel); }
