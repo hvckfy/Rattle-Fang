@@ -223,6 +223,10 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
 
 **FANG-035 [#350](https://github.com/hvckfy/Rattle-Fang/issues/350) — [Checked on b9f1f3b](https://github.com/hvckfy/Rattle-Fang/actions/runs/51491887697/job/159129504422).** The optional [NATS codec](packages/fang-nats/README.md#single-frame-contracts) specifies the consumed frame and remaining bytes, checked decimal and header bounds, subscription filters, literal subjects and binary PUB encoding. The [matrix](docs/GUARANTEES.md) distinguishes these transitions from INFO metadata, the transport and JetStream acknowledgement.
 
+#### HTTP/2 flow control
+
+**FANG-035 [#341](https://github.com/hvckfy/Rattle-Fang/issues/341) — Credit transitions implemented, hosted verification pending.** The cleartext listener uses [contracts](src/http2_credit.rt) for connection and stream receive credit, signed stream SETTINGS changes and a single DATA reservation up to the first committed byte. Isolated [proof controls](tests/h2spec/check_credit_proofs.py) must accept an equivalent guard and reject 17 planted defects. See the [guarantee matrix](docs/GUARANTEES.md#http2-flow-control) for the protocol tests, terminal error and I/O assumptions.
+
 #### Protobuf wire bounds
 
 **FANG-035 [#365](https://github.com/hvckfy/Rattle-Fang/issues/365) — Cursor and writer transitions CI-verified.** The optional [wire codec](packages/fang-protobuf/README.md#cursor-and-writer-contracts) uses [contracts](packages/fang-protobuf/src/bounds.rt) for input admission, prefix and suffix splits, checked payload lengths, UTF-8, inherited depth, matching group ends and complete or unchanged appends. [Hosted attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/51468468650/job/159051315219) at `0cf3d730cfdd687c856c18c6ea0a1920844a6691` checked `//:fang_protobuf`, ran `//:wire_test`, rejected all 16 [planted defects](packages/fang-protobuf/tests/check_bounds_proofs.py) in their expected methods and passed two-way interoperability with official Python Protobuf 7.37.1. Scalar encoding, schema semantics and transport are separate.
