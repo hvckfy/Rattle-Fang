@@ -1002,6 +1002,190 @@
       "path": "fang::BufferedHttpTransport",
       "scope": "experimental_transport"
     },
+    "fang::CompletionConfig.extra_count|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub extra_count : usize",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::server::CompletionConfig",
+      "path": "fang::CompletionConfig.extra_count",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionConfig.initialized_bytes|field": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub initialized_bytes : usize",
+      "details": {},
+      "kind": "field",
+      "origin": "crate::server::CompletionConfig",
+      "path": "fang::CompletionConfig.initialized_bytes",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionConfig|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct CompletionConfig",
+      "details": {
+        "has_private_fields": false,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::server::CompletionConfig",
+      "path": "fang::CompletionConfig",
+      "reexport": "crate::server::CompletionConfig",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender::add_header|method|impl CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender",
+        "RequestError": "crate::routing::RequestError"
+      },
+      "declaration": "impl CompletionSender ; pub fn add_header ( & mut self , name : & [ u8 ] , value : & [ u8 ] ) -> Result < ( ) , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl CompletionSender"
+      },
+      "kind": "method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::add_header",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender::append|method|impl CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender"
+      },
+      "declaration": "impl CompletionSender ; pub fn append ( & mut self , data : & [ u8 ] ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl CompletionSender"
+      },
+      "kind": "method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::append",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender::content_type|method|impl CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender",
+        "RequestError": "crate::routing::RequestError"
+      },
+      "declaration": "impl CompletionSender ; pub fn content_type ( & mut self , value : & [ u8 ] ) -> Result < ( ) , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl CompletionSender"
+      },
+      "kind": "method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::content_type",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender::is_cancelled|method|impl CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender"
+      },
+      "declaration": "impl CompletionSender ; pub fn is_cancelled ( & self ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl CompletionSender"
+      },
+      "kind": "method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::is_cancelled",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender::publish|method|impl CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl CompletionSender ; pub fn publish ( mut self ) -> io :: Result < bool >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl CompletionSender"
+      },
+      "kind": "method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::publish",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender::retry_after|method|impl CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender",
+        "RequestError": "crate::routing::RequestError"
+      },
+      "declaration": "impl CompletionSender ; pub fn retry_after ( & mut self , seconds : u32 ) -> Result < ( ) , RequestError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl CompletionSender"
+      },
+      "kind": "method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::retry_after",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender::set_status|method|impl CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender",
+        "Status": "crate::protocol::Status"
+      },
+      "declaration": "impl CompletionSender ; pub fn set_status ( & mut self , status : Status ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl CompletionSender"
+      },
+      "kind": "method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::set_status",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct CompletionSender",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender",
+      "reexport": "crate::pool::completion::CompletionSender",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender|trait_impl|impl Drop for CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender"
+      },
+      "declaration": "impl Drop for CompletionSender",
+      "details": {},
+      "kind": "trait_impl",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::CompletionSender|trait_impl|impl Drop for CompletionSender::drop|method": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender"
+      },
+      "declaration": "impl Drop for CompletionSender ; fn drop ( & mut self )",
+      "details": {
+        "impl_header": "impl Drop for CompletionSender"
+      },
+      "kind": "trait_method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::drop",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::ConcurrentConfig.drain_timeout|field": {
       "attributes": [],
       "bindings": {
@@ -4987,6 +5171,27 @@
       "path": "fang::RouterBuilder::add_group_pattern",
       "scope": "experimental_pre_1_core"
     },
+    "fang::RouterBuilder::add_pattern_with_completion|method|impl RouterBuilder": {
+      "attributes": [],
+      "bindings": {
+        "ApplicationError": "crate::context::ApplicationError",
+        "CompletionSender": "crate::pool::completion::CompletionSender",
+        "ContextLayer": "crate::routing::ContextLayer",
+        "Request": "crate::protocol::Request",
+        "RequestError": "crate::routing::RequestError",
+        "RequestValues": "crate::context::RequestValues",
+        "RouterBuilder": "crate::routing::RouterBuilder"
+      },
+      "declaration": "impl RouterBuilder ; pub fn add_pattern_with_completion < F > ( & mut self , method : & [ u8 ] , pattern : & [ u8 ] , body_cap : usize , handler : F , layers : & [ ContextLayer ] ) -> Result < ( ) , RequestError > where F : Fn ( & Request , & mut RequestValues , CompletionSender ) -> Result < ( ) , ApplicationError > + Send + Sync + 'static",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl RouterBuilder"
+      },
+      "kind": "method",
+      "origin": "crate::routing::RouterBuilder",
+      "path": "fang::RouterBuilder::add_pattern_with_completion",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::RouterBuilder::add_pattern_with_context|method|impl RouterBuilder": {
       "attributes": [],
       "bindings": {
@@ -5721,6 +5926,26 @@
       "kind": "method",
       "origin": "crate::server::Server",
       "path": "fang::Server::run_adaptive",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Server::run_concurrent_with_completion|method|impl Server": {
+      "attributes": [],
+      "bindings": {
+        "AtomicBool": "std::sync::atomic::AtomicBool",
+        "CompletionConfig": "crate::server::CompletionConfig",
+        "ConcurrentConfig": "crate::server::ConcurrentConfig",
+        "Router": "crate::routing::Router",
+        "Server": "crate::server::Server",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl Server ; pub fn run_concurrent_with_completion ( self , router : & Router , stop : & AtomicBool , limits : ConcurrentConfig , completion : CompletionConfig ) -> io :: Result < ( ) >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Server"
+      },
+      "kind": "method",
+      "origin": "crate::server::Server",
+      "path": "fang::Server::run_concurrent_with_completion",
       "scope": "experimental_pre_1_core"
     },
     "fang::Server::run_concurrent|method|impl Server": {

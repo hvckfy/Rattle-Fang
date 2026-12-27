@@ -1,0 +1,250 @@
+{
+  "schema": 1,
+  "rows": [
+    {
+      "path": "packages/fang-api-auth/ci/check_verdict.py",
+      "mode": "100644",
+      "sha": "8ca5a8914312638e53bcd5486a2eabc1358bcdd8"
+    },
+    {
+      "path": "packages/fang-api-auth/expected-axioms.txt",
+      "mode": "100644",
+      "sha": "a18489c18ad5cfa3c33e76114245856e837648e1"
+    },
+    {
+      "path": "packages/fang-openssl-backend/BUILD.bazel",
+      "mode": "100644",
+      "sha": "166d140eddfb7e246605b152d33e9dc668d8c85d"
+    },
+    {
+      "path": "packages/fang-openssl-backend/MODULE.bazel",
+      "mode": "100644",
+      "sha": "0c9c2dd54bc75ae311955e3d265d375ab322cec4"
+    },
+    {
+      "path": "packages/fang-openssl-backend/build-provider.sh",
+      "mode": "100755",
+      "sha": "d07894a02a2fc1c6b91f3ca11e4d2e0c388aaa16"
+    },
+    {
+      "path": "packages/fang-openssl-backend/ci/check_graph.py",
+      "mode": "100644",
+      "sha": "1d6070cd045323928e30ccbe269178150f8572ee"
+    },
+    {
+      "path": "packages/fang-openssl-backend/include/fang_openssl_backend/selection.h",
+      "mode": "100644",
+      "sha": "9b1c1d4854c6692e0754c54bc14c2e484aaa362b"
+    },
+    {
+      "path": "packages/fang-openssl-backend/include/fang_openssl_backend/tls_profile.h",
+      "mode": "100644",
+      "sha": "cae6774853c8d1951e9c50c69f67652f01b7525e"
+    },
+    {
+      "path": "packages/fang-openssl-backend/provenance/BUILD.bazel",
+      "mode": "100644",
+      "sha": "6df88442f4e8320c9d2269ac0ffbd47ebd05c817"
+    },
+    {
+      "path": "packages/fang-openssl-backend/provenance/source-pin.txt",
+      "mode": "100644",
+      "sha": "6b44487aed80c75db32df64191c987b73fc3aa5a"
+    },
+    {
+      "path": "packages/fang-openssl-backend/provenance/verify-source.sh",
+      "mode": "100755",
+      "sha": "a7302e65a9c0a74a45aa9922073944c65dda290d"
+    },
+    {
+      "path": "packages/fang-openssl-backend/source_repository.bzl",
+      "mode": "100644",
+      "sha": "c30d0f2abe6413fecb69acd1fce3c2831dbd038e"
+    },
+    {
+      "path": "packages/fang-postgres-secure/.bazelrc",
+      "mode": "100644",
+      "sha": "f6772d6c50ac868d01d5f83fe0818e4ad1be343f"
+    },
+    {
+      "path": "packages/fang-postgres-secure/.bazelversion",
+      "mode": "100644",
+      "sha": "3b74042132a683b3543766b643b14c4e8ad6d698"
+    },
+    {
+      "path": "packages/fang-postgres-secure/BUILD.bazel",
+      "mode": "100644",
+      "sha": "c3e79b36182afbc597b135670b7175d33e7ef17b"
+    },
+    {
+      "path": "packages/fang-postgres-secure/MODULE.bazel",
+      "mode": "100644",
+      "sha": "37da7a419423e06d5fbf501eff1144d256750649"
+    },
+    {
+      "path": "packages/fang-postgres-secure/src/lib.rt",
+      "mode": "100644",
+      "sha": "3e96b5e472e8cc8d5788220d0eb929cc8135c073"
+    },
+    {
+      "path": "packages/fang-postgres-secure/src/scram.rt",
+      "mode": "100644",
+      "sha": "1e1aaa81a06b7e2d53847116d0bb84b0473eae8f"
+    },
+    {
+      "path": "packages/fang-postgres/.bazelversion",
+      "mode": "100644",
+      "sha": "3b74042132a683b3543766b643b14c4e8ad6d698"
+    },
+    {
+      "path": "packages/fang-postgres/BUILD.bazel",
+      "mode": "100644",
+      "sha": "a8b1989df8903c45f4158f985e112240767f8492"
+    },
+    {
+      "path": "packages/fang-postgres/MODULE.bazel",
+      "mode": "100644",
+      "sha": "61e65b5c3b6ff041c4f23f91947d0108ca2a493d"
+    },
+    {
+      "path": "packages/fang-postgres/proofs/Invariants.antt",
+      "mode": "100644",
+      "sha": "1474a0a15fdbe7e25e3b71ee278b520e55b65b4a"
+    },
+    {
+      "path": "packages/fang-postgres/proofs/Lib.antt",
+      "mode": "100644",
+      "sha": "67bb63331eb2176abd12df5316d8ed36d5a5115a"
+    },
+    {
+      "path": "packages/fang-postgres/specs/Lib.antt",
+      "mode": "100644",
+      "sha": "181aac20b12f6654cb74ca1b64f0d05fe908182b"
+    },
+    {
+      "path": "packages/fang-postgres/src/accounting.rt",
+      "mode": "100644",
+      "sha": "ac2eed45d22164ca7fbaa72aee92ed17aaf2a876"
+    },
+    {
+      "path": "packages/fang-postgres/src/connection.rt",
+      "mode": "100644",
+      "sha": "536dffd0841f365f359a892b58e7d68ea97ae8b1"
+    },
+    {
+      "path": "packages/fang-postgres/src/dml.rt",
+      "mode": "100644",
+      "sha": "840bc2820653c241fa83e48577d18c31b9d001a0"
+    },
+    {
+      "path": "packages/fang-postgres/src/lib.rt",
+      "mode": "100644",
+      "sha": "81cc6cc8f74d785410c21f20604d031ade1f8c77"
+    },
+    {
+      "path": "packages/fang-postgres/src/pool.rt",
+      "mode": "100644",
+      "sha": "144cb2b01defb56ccc1d934973995b4d5949d2cf"
+    },
+    {
+      "path": "packages/fang-postgres/src/protocol.rt",
+      "mode": "100644",
+      "sha": "f06b8484c5e410efda329d63a5e58b759772db81"
+    },
+    {
+      "path": "packages/fang-postgres/src/slots.rt",
+      "mode": "100644",
+      "sha": "8ef85a1b7d6590ae61caaf1f0f26a124d1f1ae00"
+    },
+    {
+      "path": "packages/fang-postgres/src/wire.rt",
+      "mode": "100644",
+      "sha": "c0b45305e9b26f2ca75eac23c9d84b3c0753f8c3"
+    },
+    {
+      "path": "packages/fang-session-store/ci/check_graph.py",
+      "mode": "100644",
+      "sha": "d718b3d0a8fcec94b0af61fd755171ef86a6680b"
+    },
+    {
+      "path": "packages/fang-session-store/ci/check_hosted.py",
+      "mode": "100644",
+      "sha": "76ca5db2c3a4a60a96a7ddfbc99632afa4d22669"
+    },
+    {
+      "path": "packages/fang-session-store/ci/check_logs.py",
+      "mode": "100644",
+      "sha": "8d32053118025ec5df9369d39f3ad5f0c5b3fb74"
+    },
+    {
+      "path": "packages/fang-session-store/ci/materialize.py",
+      "mode": "100644",
+      "sha": "8cc39f4832506ec65b834d7e506ddc01b9a38599"
+    },
+    {
+      "path": "packages/fang-session/ci/check_graph.py",
+      "mode": "100644",
+      "sha": "c48cff2e50546cc71eb8418cf1a161ca2873ec92"
+    },
+    {
+      "path": "packages/fang-session/ci/materialize.py",
+      "mode": "100644",
+      "sha": "91ebca5a8d9617f4d7fe27b65802a42f06075392"
+    },
+    {
+      "path": "packages/fang-session/ci/pins.py",
+      "mode": "100644",
+      "sha": "2260fe3ddaefe49575cd5f14d1880395868b8144"
+    },
+    {
+      "path": "packages/fang-tls-openssl/.bazelrc",
+      "mode": "100644",
+      "sha": "7e061c7ac4cb2cba86d71af0b0ee466569434770"
+    },
+    {
+      "path": "packages/fang-tls-openssl/.bazelversion",
+      "mode": "100644",
+      "sha": "3b74042132a683b3543766b643b14c4e8ad6d698"
+    },
+    {
+      "path": "packages/fang-tls-openssl/BUILD.bazel",
+      "mode": "100644",
+      "sha": "c74acef2198ec2a8ea2002737ad5059c96dc0631"
+    },
+    {
+      "path": "packages/fang-tls-openssl/MODULE.bazel",
+      "mode": "100644",
+      "sha": "b6522d8354b6ca665c1c11b9437091dc33fb6597"
+    },
+    {
+      "path": "packages/fang-tls-openssl/ci/install-openssl.sh",
+      "mode": "100644",
+      "sha": "67756bc4a0d2500090f3efd4895c8688eb58d12a"
+    },
+    {
+      "path": "packages/fang-tls-openssl/shim.c",
+      "mode": "100644",
+      "sha": "fd1134a16e31cab4ee52e315e11ca2a01c871a57"
+    },
+    {
+      "path": "packages/fang-tls-openssl/src/crypto.rt",
+      "mode": "100644",
+      "sha": "7036e3a1b18348412dc8b3c892c805dcb91b9fd0"
+    },
+    {
+      "path": "packages/fang-tls-openssl/src/ffi.rt",
+      "mode": "100644",
+      "sha": "399143ddbe6230e9482ab9ed0e290c7e47954cec"
+    },
+    {
+      "path": "packages/fang-tls-openssl/src/lib.rt",
+      "mode": "100644",
+      "sha": "68916aebbdfba3b7176173b150d31b0d80bcce9a"
+    },
+    {
+      "path": "packages/fang-tls-openssl/tls_policy.h",
+      "mode": "100644",
+      "sha": "5bfea5687b69da02f799c7a09fb32c5a0f57266f"
+    }
+  ]
+}

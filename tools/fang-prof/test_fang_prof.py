@@ -589,8 +589,7 @@ class ProfileTests(unittest.TestCase):
     def test_deferred_publication_and_disposal_scope_anchors(self):
         publish = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "slot.parked" in old)
         self.assertLess(publish.index("arm_cancel"), publish.index("DEFERRED_WAIT"))
-        self.assertLess(publish.index("Completion::Terminal"), publish.index("self.expect("))
-        self.assertLess(publish.index("self.expect("), publish.index("slot.parked"))
+        self.assertLess(publish.index("Completion::Terminal"), publish.index("slot.parked"))
         self.assertLess(publish.index("slot.parked"), publish.index("note_deferred_publication"))
         resume = next(new for old, new in prepare_core.DEFERRED_LIFECYCLE.items() if "if !refunded" in old)
         self.assertLess(resume.index("if !refunded"), resume.index("Completion::Resumed"))
@@ -606,15 +605,46 @@ class ProfileTests(unittest.TestCase):
 
     def test_deferred_publication_anchor_matches_the_current_pool(self):
         source = (Path(__file__).resolve().parents[2] / "src/pool.rt").read_text()
-        anchor, replacement = next(item for item in prepare_core.DEFERRED_LIFECYCLE.items() if "slot.parked" in item[0])
+        anchor = prepare_core.DEFERRED_PUBLISH_NEW
+        replacement = prepare_core.deferred_layout(source)[anchor]
         prepared = prepare_core.replace_once(source, anchor, replacement)
         self.assertEqual(prepared.replace(replacement, anchor), source)
         published = "            self.expect(&lease.connection);\n"
         self.assertEqual(anchor.count(published), 1)
+        self.assertEqual(anchor.replace(published, ""), prepare_core.DEFERRED_PUBLISH_OLD)
         # Without the publication, or with a second match, the copy must not be made.
-        for text in (source.replace(anchor, anchor.replace(published, "")), source + anchor):
+        for text in (source.replace(anchor, prepare_core.DEFERRED_PUBLISH_OLD), source + anchor):
             with self.assertRaises(ValueError):
                 prepare_core.replace_once(text, anchor, replacement)
+
+    def test_completion_owner_layout_keeps_exact_legacy_wait_and_dispatch_anchors(self):
+        old = prepare_core.DEFERRED_LAYOUT_OLD + "\n" + prepare_core.DEFERRED_RELEASE_OLD
+        new = prepare_core.DEFERRED_LAYOUT_NEW + "\n" + prepare_core.DEFERRED_RELEASE_NEW
+        self.assertEqual(prepare_core.deferred_layout(old), prepare_core.DEFERRED_LIFECYCLE)
+        variants = prepare_core.deferred_layout(new)
+        self.assertEqual(len(variants), len(prepare_core.DEFERRED_LIFECYCLE))
+        publish = variants[prepare_core.DEFERRED_PUBLISH_NEW]
+        self.assertLess(publish.index("Pending::Legacy"), publish.index("DEFERRED_WAIT"))
+        self.assertLess(publish.index("Completion::Terminal"), publish.index("self.expect("))
+        self.assertLess(publish.index("self.expect("), publish.index("slot.parked"))
+        self.assertLess(publish.index("slot.parked"), publish.index("note_deferred_publication"))
+        release = variants[prepare_core.DEFERRED_RELEASE_NEW]
+        self.assertLess(release.index("profile_wait.take()"), release.index("remove_wait"))
+        for bad in (old + new, new + prepare_core.DEFERRED_RELEASE_OLD,
+                    old + prepare_core.DEFERRED_RELEASE_NEW,
+                    prepare_core.DEFERRED_LAYOUT_NEW + "\n",
+                    new + prepare_core.DEFERRED_LAYOUT_NEW):
+            with self.assertRaises(ValueError):
+                prepare_core.deferred_layout(bad)
+        anchor, = [anchor for anchor, stage, _ in prepare_core.INJECTIONS["src/routing.rt"] if stage == "DISPATCH"]
+        adapter = "match self.dispatch_mode(request, body, response_limit, None)? {"
+        current = anchor + "\n" + adapter + "\n" + prepare_core.DISPATCH_MODE
+        self.assertEqual(prepare_core.dispatch_anchor(anchor, anchor), anchor)
+        self.assertEqual(prepare_core.dispatch_anchor(current, anchor), prepare_core.DISPATCH_MODE)
+        for bad in (current + prepare_core.DISPATCH_MODE, current + anchor,
+                    anchor + prepare_core.DISPATCH_MODE, prepare_core.DISPATCH_MODE):
+            with self.assertRaises(ValueError):
+                prepare_core.dispatch_anchor(bad, anchor)
 
     def test_deferred_wait_completion_and_pipeline_identity(self):
         header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.LEGACY_CORE_NAMES))
