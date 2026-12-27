@@ -28,9 +28,24 @@ Nonblocking mode affects other handles to the same socket description; a caller
 should not use those handles concurrently. Socket wait registrations are explicitly
 removed before ownership leaves the pool, including cancellation.
 The server retains only the bounded unread receive-buffer suffix, response
-metadata, one wait descriptor and the continuation. A pending wait shares the
-queue-sized parking allowance with WebSocket upgrades; excess admission returns
-503. The serial and adaptive servers do not support this experimental API.
+metadata, one wait descriptor and the continuation. A pending wait takes one
+place of an allowance that it shares with WebSocket sessions; without a free
+place the client gets a 503. The serial and adaptive servers do not support
+this experimental API.
+
+The allowance depends on the listener:
+
+| Listener | Places | Shared by |
+| --- | --- | --- |
+| `run_concurrent` | `queue_capacity` | deferred responses, WebSocket sessions |
+| `run_concurrent_with_completion` | `extra_count`, at most `queue_capacity` | deferred responses, WebSocket sessions, [completions](#owned-result-completion) |
+
+With `queue_capacity` 2 and `extra_count` 1, one held completion therefore
+refuses the next deferred response, even while a connection slot is free. A
+deferred response returns its place before its callback runs, a session when it
+ends, and a completion when its last owner is dropped. The places do not limit
+running callbacks. [Descriptor limits](DESIGN.md#descriptor-limits) lists the
+descriptors that these waits need.
 
 Waits must be nonzero and at most 60 seconds. A timer has additional bounded
 scheduling grace of at most the configured read timeout and 60 seconds. Socket
@@ -146,6 +161,14 @@ fields or allocating a wake source. The reservation accounts for response
 body, combined metadata and eventual serialized wire; it is not a bound on
 allocator capacity, RSS, kernel buffers, borrowed request bytes or independently
 retained application allocations. Refusal issues no external producer.
+
+The listener returns `InvalidInput` before any worker starts if a completion
+route could never be admitted: B is above `response_body_limit`, or its charge is
+above `initialized_bytes`. A ceiling of 3 bytes needs a response limit of at
+least 3 and 16,518 initialized bytes. Without this check such a route would
+answer every request with a 503 that no retry can resolve. A 503 for a place or
+bytes that another owner holds is temporary. Other listeners do not check the
+routes, because they never admit a completion.
 
 The selected handler receives a borrowed request, request-local values and one
 owned `CompletionSender`. It must do only short admission/handoff work and
