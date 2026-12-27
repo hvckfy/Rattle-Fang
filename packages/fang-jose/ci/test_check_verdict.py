@@ -1,8 +1,21 @@
 """Finite hosted-only helper controls; full positive/negative graph is real aquery."""
 import unittest
+from pathlib import Path
 
-from check_verdict import (LEDGER_BLOCKS, LEDGER_HEADER, LEDGER_FOOTER, Graph, flag_value,
-                           forbidden, indexed, ledger_headers, values)
+from check_verdict import (FANG_SOURCE_PATHS, LEDGER_BLOCKS, LEDGER_HEADER, LEDGER_FOOTER, Graph,
+                           flag_value, forbidden, indexed, ledger_headers, values)
+
+
+class FangSourceInventory(unittest.TestCase):
+    def test_exact_reviewed_root_source_inventory(self):
+        # The hosted test runs in the full exact Fang checkout. A new root
+        # source must be reviewed in the literal manifest before the graph
+        # check; the verifier never derives its allowlist from the checkout.
+        repository = Path(__file__).resolve().parents[3]
+        source_paths = sorted(path.relative_to(repository).as_posix()
+                              for path in (repository / "src").rglob("*.rt") if path.is_file())
+        self.assertEqual(len(FANG_SOURCE_PATHS), len(set(FANG_SOURCE_PATHS)))
+        self.assertEqual(sorted(FANG_SOURCE_PATHS), source_paths)
 
 
 class ExactSelectors(unittest.TestCase):
