@@ -109,3 +109,6 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/protobuf-venv"
           "$RUNNER_TEMP/protobuf-venv/bin/python" -m pip install --no-deps --require-hashes -r ../../../packages/fang-protobuf/tests/requirements.txt
           "$RUNNER_TEMP/protobuf-venv/bin/python" oracle.py bazel-bin/consumer
+      - name: Check name bounds and message graphs on official descriptor requests
+        working-directory: tools/fang-protoc
+        run: '"$RUNNER_TEMP/protobuf-venv/bin/python" tests/check_descriptors.py bazel-bin/protoc_gen_rattle'
