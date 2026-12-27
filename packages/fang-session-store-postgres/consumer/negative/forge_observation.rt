@@ -1,0 +1,8 @@
+#![dialect(Rust)]
+
+// Negative external consumer: a private historical report cannot be forged.
+use fang_session_store_postgres::CatalogObservation;
+
+fn main() {
+    let _ = CatalogObservation { profile_version: 1 };
+}

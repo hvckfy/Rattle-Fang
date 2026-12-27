@@ -1,11 +1,20 @@
 #![dialect(Rust)]
 
-// Issuer-owned move-only permits for the existing HTTP/1 suspended/upgrade
-// allowance. This lock is used only by the two extra-owner paths.
+// Issuer-owned move-only permits for the HTTP/1 suspended/upgrade allowance
+// and privately staged completion owner. No ordinary request takes this lock.
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 mod extra_policy;
 
 pub(super) const MAX_EXTRA: usize = extra_policy::MAX_EXTRA;
+
+// Check both immutable protected and producer metadata before copying a
+// new field. Reuse the exact proved addition/cap relation used for bodies.
+pub(super) fn metadata_fits(fields: usize, bytes: usize, protected_fields: usize, protected_bytes: usize, cost: usize) -> bool {
+    let Some(count) = fields.checked_add(protected_fields) else { return false; };
+    let Some(used) = bytes.checked_add(protected_bytes) else { return false; };
+    extra_policy::append_within(count, 1, 32) && extra_policy::append_within(used, cost, 8192)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind { Deferred, Upgrade }
@@ -13,17 +22,23 @@ pub(super) enum Kind { Deferred, Upgrade }
 struct Counts {
     deferred: usize,
     upgrades: usize,
+    completion: usize,
+    completion_bytes: usize,
+    last_completion_nonce: u64,
     failed: bool,
 }
 
 impl Counts {
-    fn new() -> Self { Self { deferred: 0, upgrades: 0, failed: false } }
+    fn new() -> Self { Self { deferred: 0, upgrades: 0, completion: 0,
+        completion_bytes: 0, last_completion_nonce: 0, failed: false } }
 
     fn reserve(&mut self, kind: Kind, limit: usize, allow: bool) -> bool {
         if self.failed { return false; }
         let next = match kind {
-            Kind::Deferred => extra_policy::reserve(self.deferred, self.upgrades, limit, allow),
-            Kind::Upgrade => extra_policy::reserve(self.upgrades, self.deferred, limit, allow),
+            Kind::Deferred => extra_policy::combine(self.upgrades, self.completion)
+                .and_then(|other| extra_policy::reserve(self.deferred, other, limit, allow)),
+            Kind::Upgrade => extra_policy::combine(self.deferred, self.completion)
+                .and_then(|other| extra_policy::reserve(self.upgrades, other, limit, allow)),
         };
         let Some(next) = next else { return false; };
         match kind {
@@ -36,8 +51,10 @@ impl Counts {
     fn refund(&mut self, kind: Kind) -> bool {
         if self.failed { return false; }
         let next = match kind {
-            Kind::Deferred => extra_policy::refund(self.deferred, self.upgrades),
-            Kind::Upgrade => extra_policy::refund(self.upgrades, self.deferred),
+            Kind::Deferred => extra_policy::combine(self.upgrades, self.completion)
+                .and_then(|other| extra_policy::refund(self.deferred, other)),
+            Kind::Upgrade => extra_policy::combine(self.deferred, self.completion)
+                .and_then(|other| extra_policy::refund(self.upgrades, other)),
         };
         let Some(next) = next else {
             // An impossible mismatch is not repaired by guessing which
@@ -51,18 +68,97 @@ impl Counts {
         }
         true
     }
+
+    // One transaction: no new count/bytes/nonce are assigned on any refusal.
+    // Called with the issuer's state lock, not a user-provided callback.
+    fn reserve_completion(&mut self, limit: usize, byte_limit: usize,
+        amount: usize, allow: bool) -> Option<u64> {
+        if self.failed || !allow { return None; }
+        let other = extra_policy::combine(self.deferred, self.upgrades)?;
+        let count = extra_policy::reserve(self.completion, other, limit, true)?;
+        let bytes = extra_policy::reserve_bytes(self.completion_bytes, amount, byte_limit)?;
+        let nonce = extra_policy::next_nonce(self.last_completion_nonce)?;
+        self.completion = count;
+        self.completion_bytes = bytes;
+        self.last_completion_nonce = nonce;
+        Some(nonce)
+    }
+
+    fn refund_completion(&mut self, amount: usize) -> bool {
+        if self.failed { return false; }
+        let other = extra_policy::combine(self.deferred, self.upgrades);
+        let count = other.and_then(|total| extra_policy::refund(self.completion, total));
+        let bytes = extra_policy::refund_bytes(self.completion_bytes, amount);
+        let (Some(count), Some(bytes)) = (count, bytes) else {
+            self.failed = true;
+            return false;
+        };
+        self.completion = count;
+        self.completion_bytes = bytes;
+        true
+    }
 }
 
-/// One issuing ledger for both kinds, shared only by its own permit owners.
-pub(super) struct ExtraBudget { ledger: Arc<Mutex<Counts>> }
+/// One issuing ledger for all three kinds, shared only by its own permit owners.
+pub(super) struct ExtraBudget {
+    ledger: Arc<Mutex<Counts>>,
+    completion_limits: Option<CompletionLimits>,
+}
+
+#[derive(Clone, Copy)]
+struct CompletionLimits {
+    count: usize,
+    bytes: usize,
+    body: usize,
+}
 
 impl ExtraBudget {
-    pub(super) fn new() -> Self { Self { ledger: Arc::new(Mutex::new(Counts::new())) } }
+    pub(super) fn completion_enabled(&self) -> bool { self.completion_limits.is_some() }
+
+    /// Existing issuer for legacy suspended/upgrade paths only.
+    pub(super) fn new() -> Self {
+        Self { ledger: Arc::new(Mutex::new(Counts::new())), completion_limits: None }
+    }
+
+    /// The actual fixed server creates one issuer with immutable limits
+    /// before workers start. New completion grants cannot choose their
+    /// own aggregate cap. A legacy-only issuer cannot admit completion.
+    pub(super) fn with_completion_limits(count: usize, bytes: usize, body: usize) -> Option<Self> {
+        if count == 0 || count > MAX_EXTRA || bytes < 16512 ||
+            extra_policy::completion_charge(body, body).is_none() {
+            return None;
+        }
+        Some(Self { ledger: Arc::new(Mutex::new(Counts::new())),
+            completion_limits: Some(CompletionLimits { count, bytes, body }) })
+    }
 
     pub(super) fn reserve<F: FnOnce() -> bool>(&self, kind: Kind, limit: usize, allow: F) -> Option<ExtraPermit> {
+        // Existing callers may request a smaller legacy allowance, but
+        // never widen an issuer that has a fixed shared completion cap.
+        let limit = self.completion_limits.map_or(limit, |fixed| limit.min(fixed.count));
         let Ok(mut counts) = self.ledger.lock() else { return None; };
         if !counts.reserve(kind, limit, allow()) { return None; }
         Some(ExtraPermit { ledger: Some(self.ledger.clone()), kind })
+    }
+
+    /// Reserve the same real extra count plus the entire initialized logical
+    /// completion amount before allocating a body or creating its wake source.
+    /// The actual compiled-route grant supplies the fixed server-owned limits.
+    pub(super) fn reserve_completion(&self, body_cap: usize, open: &AtomicBool, stop: &AtomicBool)
+        -> Option<CompletionCharge> {
+        let fixed = self.completion_limits?;
+        let amount = extra_policy::completion_charge(body_cap, fixed.body)?;
+        let Ok(mut counts) = self.ledger.lock() else { return None; };
+        let allowed = open.load(Ordering::Acquire) && !stop.load(Ordering::Acquire);
+        let nonce = counts.reserve_completion(fixed.count, fixed.bytes, amount, allowed)?;
+        Some(CompletionCharge { ledger: Some(self.ledger.clone()), amount, body_cap, nonce })
+    }
+
+    #[cfg(test)]
+    pub(super) fn completion_counts(&self) -> (usize, usize, usize, usize, u64, bool) {
+        let counts = self.ledger.lock().unwrap();
+        (counts.deferred, counts.upgrades, counts.completion, counts.completion_bytes,
+            counts.last_completion_nonce, counts.failed)
     }
 
     #[cfg(test)]
@@ -95,6 +191,33 @@ impl ExtraPermit {
 impl Drop for ExtraPermit {
     fn drop(&mut self) {
         if self.ledger.is_some() { let _ = self.return_charge(); }
+    }
+}
+
+/// Only the last real completion owner may drop this move-only charge.
+/// Unlike a legacy ExtraPermit there is no callable early-refund method.
+pub(super) struct CompletionCharge {
+    ledger: Option<Arc<Mutex<Counts>>>,
+    amount: usize,
+    body_cap: usize,
+    nonce: u64,
+}
+
+impl CompletionCharge {
+    pub(super) fn body_cap(&self) -> usize { self.body_cap }
+    pub(super) fn nonce(&self) -> u64 { self.nonce }
+    pub(super) fn permits_append(&self, initialized: usize, added: usize) -> bool {
+        extra_policy::append_within(initialized, added, self.body_cap)
+    }
+}
+
+impl Drop for CompletionCharge {
+    // A real last-owner refund may contend on the same short issuer
+    // mutex. This is not a lock-free or wait-free resource operation.
+    fn drop(&mut self) {
+        let Some(ledger) = self.ledger.take() else { return; };
+        let Ok(mut counts) = ledger.lock() else { return; };
+        let _ = counts.refund_completion(self.amount);
     }
 }
 
@@ -194,5 +317,109 @@ mod tests {
         assert_eq!(issuer.counts(), (0, 0, false));
         assert!(issuer.reserve(Kind::Deferred, 1, || true).is_some());
         assert!(issuer.reserve(Kind::Upgrade, 1, || true).is_some());
+    }
+
+    #[test]
+    fn completion_reservation_is_atomic_across_count_bytes_nonce_and_stop() {
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        assert!(ExtraBudget::with_completion_limits(0, 16512, 0).is_none());
+        assert!(ExtraBudget::with_completion_limits(1025, 16512, 0).is_none());
+        assert!(ExtraBudget::with_completion_limits(1, 16511, 0).is_none());
+        assert!(ExtraBudget::with_completion_limits(1, 16512, 67108865).is_none());
+        assert!(ExtraBudget::new().reserve_completion(0, &open, &stop).is_none());
+        assert_eq!(extra_policy::completion_charge(0, 0), Some(16512));
+        assert_eq!(extra_policy::completion_charge(67108864, 67108864), Some(134234240));
+        assert_eq!(extra_policy::completion_charge(1, 0), None);
+        assert_eq!(extra_policy::completion_charge(0, 67108865), None);
+        assert_eq!(extra_policy::combine(1023, 1), Some(1024));
+        assert_eq!(extra_policy::combine(1024, 1), None);
+        assert_eq!(extra_policy::combine(usize::MAX, usize::MAX), None);
+        assert_eq!(extra_policy::reserve_bytes(usize::MAX, 1, usize::MAX), None);
+        assert_eq!(extra_policy::refund_bytes(0, 1), None);
+        assert_eq!(extra_policy::next_nonce(u64::MAX), None);
+        assert!(!extra_policy::append_within(usize::MAX, 1, usize::MAX));
+
+        // This issuer admits at most three total extra owners and two
+        // complete one-byte reservations, regardless of offered kind/cap.
+        let issuer = ExtraBudget::with_completion_limits(3, 33028, 1).unwrap();
+        let deferred = issuer.reserve(Kind::Deferred, 1024, || true).unwrap();
+        let upgraded = issuer.reserve(Kind::Upgrade, 1024, || true).unwrap();
+        assert!(issuer.reserve_completion(2, &open, &stop).is_none());
+        let first = issuer.reserve_completion(1, &open, &stop).unwrap();
+        assert_eq!(first.nonce(), 1);
+        assert_eq!(issuer.completion_counts(), (1, 1, 1, 16514, 1, false));
+        assert!(issuer.reserve_completion(1, &open, &stop).is_none());
+        assert!(issuer.reserve(Kind::Deferred, 1024, || true).is_none());
+        assert!(issuer.reserve(Kind::Upgrade, 1024, || true).is_none());
+        drop(upgraded);
+        let second = issuer.reserve_completion(1, &open, &stop).unwrap();
+        assert_eq!(second.nonce(), 2);
+        // A count is free after the legacy owner drops, but the
+        // immutable byte cap cannot admit even a zero-length body.
+        drop(deferred);
+        assert!(issuer.reserve_completion(0, &open, &stop).is_none());
+        assert_eq!(issuer.completion_counts(), (0, 0, 2, 33028, 2, false));
+        stop.store(true, Ordering::Release);
+        drop(first);
+        assert!(issuer.reserve_completion(0, &open, &stop).is_none());
+        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 2, false));
+        drop(second);
+        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 2, false));
+        open.store(false, Ordering::Release);
+        stop.store(false, Ordering::Release);
+        assert!(issuer.reserve_completion(0, &open, &stop).is_none());
+
+        let mut counts = Counts::new();
+        counts.last_completion_nonce = u64::MAX;
+        assert!(counts.reserve_completion(1, 16512, 16512, true).is_none());
+        assert_eq!(counts.completion, 0);
+        assert_eq!(counts.completion_bytes, 0);
+        assert_eq!(counts.last_completion_nonce, u64::MAX);
+        assert!(!counts.refund_completion(1));
+        assert!(counts.failed);
+        assert!(counts.reserve_completion(1, 16512, 16512, true).is_none());
+    }
+
+    #[test]
+    fn concurrent_three_kinds_share_fixed_last_count_and_byte_admission() {
+        let issuer = ExtraBudget::with_completion_limits(1, 16514, 1).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let start = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let deferred = scope.spawn(|| {
+                crate::server::wait_for_test_flag(&start);
+                issuer.reserve(Kind::Deferred, 1024, || true)
+            });
+            let upgrade = scope.spawn(|| {
+                crate::server::wait_for_test_flag(&start);
+                issuer.reserve(Kind::Upgrade, 1024, || true)
+            });
+            let completion = scope.spawn(|| {
+                crate::server::wait_for_test_flag(&start);
+                issuer.reserve_completion(1, &open, &stop)
+            });
+            start.store(true, Ordering::Release);
+            let one = deferred.join().unwrap();
+            let two = upgrade.join().unwrap();
+            let three = completion.join().unwrap();
+            let count = one.is_some() as usize + two.is_some() as usize + three.is_some() as usize;
+            assert_eq!(count, 1);
+            let (deferred, upgraded, completed, bytes, nonce, failed) = issuer.completion_counts();
+            assert_eq!(deferred + upgraded + completed, 1);
+            assert_eq!(completed, three.is_some() as usize);
+            assert_eq!(bytes, if three.is_some() { 16514 } else { 0 });
+            assert_eq!(nonce, if three.is_some() { 1 } else { 0 });
+            assert!(!failed);
+            assert!(issuer.reserve(Kind::Deferred, 1024, || true).is_none());
+            assert!(issuer.reserve(Kind::Upgrade, 1024, || true).is_none());
+            assert!(issuer.reserve_completion(0, &open, &stop).is_none());
+            drop(one);
+            drop(two);
+            drop(three);
+        });
+        let (deferred, upgraded, completed, bytes, _, failed) = issuer.completion_counts();
+        assert_eq!((deferred, upgraded, completed, bytes, failed), (0, 0, 0, 0, false));
     }
 }

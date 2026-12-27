@@ -45,6 +45,7 @@ These rules apply to everyone and every tool working in this repository.
 
 - Prioritize correctness. Minimize unnecessary allocations, copies, synchronization, and blocking. Profile and benchmark before adding complex optimizations.
 - Follow the [benchmark policy](docs/benchmarks.md#when-to-run-benchmarks) to decide when a change needs a benchmark. Use reproducible benchmarks for performance changes and investigate measurable regressions. Support performance, production, and platform claims with evidence. Document safety invariants, assumptions, and guarantees for any unsafe code.
+- Keep rare and optional work out of the [ordinary request path](docs/CODE_STYLE.md#the-ordinary-request-path). The compiler can inline it there without a visible change in the source. When the [budget check](tools/hot-path/README.md) fails, follow [the procedure](docs/CODE_STYLE.md#when-the-budget-check-fails). Do not raise the budget only to make the check pass.
 
 ## 8. Security
 
