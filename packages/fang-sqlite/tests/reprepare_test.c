@@ -31,6 +31,12 @@ static int32_t cell(uint64_t h,size_t i,int64_t *number) {
     double real;
     return fang_sqlite_cell(h,i,&kind,number,&real);
 }
+/* A SELECT * from the shape table with this many more constant columns. */
+static void with_extra(char *sql,int extra) {
+    strcpy(sql,"SELECT *");
+    for (int i=0;i<extra;++i) strcat(sql,",0");
+    strcat(sql," FROM shape");
+}
 /* The row in progress has exactly this many readable cells. */
 static void check_row_width(uint64_t h,int32_t width) {
     int64_t number;
@@ -98,9 +104,8 @@ static void check_failed_reprepare(uint64_t reader,uint64_t writer) {
     fang_sqlite_finish(reader);
 
     /* 64 result columns that become 65. */
-    char sql[256]="SELECT *";
-    for (int i=0;i<62;++i) strcat(sql,",0");
-    strcat(sql," FROM shape");
+    char sql[256];
+    with_extra(sql,62);
     reset(writer,reader);
     prepare(reader,sql,true);
     assert(fang_sqlite_columns(reader)==64);
@@ -109,6 +114,16 @@ static void check_failed_reprepare(uint64_t reader,uint64_t writer) {
     assert(cell(reader,0,&number)==F_STATE);
     fang_sqlite_finish(reader);
     check_query_width(reader,3);
+}
+/* The width that is known before the first step is still admitted there. */
+static void check_admission_before_step(uint64_t reader,uint64_t writer) {
+    char sql[256];
+    reset(writer,reader);
+    with_extra(sql,63);
+    assert(fang_sqlite_prepare(reader,(const uint8_t *)sql,strlen(sql),0,true,false)==F_INPUT);
+    assert(fang_sqlite_columns(reader)==F_STATE);
+    assert(fang_sqlite_step(reader)==F_STATE);
+    check_query_width(reader,2);
 }
 static void check_busy(uint64_t reader,uint64_t writer,const char *path) {
     int64_t number;
@@ -154,6 +169,7 @@ int main(void) {
     check_growth_and_shrink(reader,writer);
     check_change_before_prepare(reader,writer);
     check_failed_reprepare(reader,writer);
+    check_admission_before_step(reader,writer);
     check_busy(reader,writer,path);
     check_change_between_rows(reader,writer,F_BUSY);
     fang_sqlite_close(reader);

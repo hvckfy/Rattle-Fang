@@ -40,8 +40,9 @@ Limits: SQL 64 KiB, 128 anonymous parameters, 4 MiB aggregate bound input payloa
 
 SQLite prepares a statement from the schema that its connection has cached. If another connection or process changed that schema, SQLite recompiles the statement inside its first step, so `SELECT *` can return more or fewer columns than it had after prepare. This also happens when the change finished before `query` was called. See SQLite's reference for [prepared statements](https://www.sqlite.org/c3ref/prepare.html).
 
-- `query` reads the column count when the first row is available, before it charges or allocates that row. The rows have the actual shape, and the charge covers every returned cell.
+- `query` reads the column count when the first row is available, before it charges or allocates that row. The rows have the actual shape, and the charge covers every returned cell. The limit of 64 columns is still checked at prepare, before the first step.
 - If the new shape has more than 64 columns or the table is gone, `query` returns `Error::InvalidInput`. If another session holds the lock, it returns `Error::Busy`. No rows are returned with an error.
+- After the first step, `query` also refuses a width of 0 or more than 64 with `Error::InvalidData`. This check is preventive: in the tests the engine refuses such a statement before it returns a row.
 - The width of the first row holds for the whole result. A read that has started keeps its snapshot: with a rollback journal the other session's change is refused as busy, and in WAL mode it applies to the next query. The tests check this for the pinned engine; the adapter does not check the width of each later row.
 - The adapter does not report that the schema changed. Name the columns in the SQL if the application depends on their number or order.
 

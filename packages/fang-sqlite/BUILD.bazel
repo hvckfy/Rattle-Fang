@@ -43,6 +43,7 @@ cc_test(
 # The shim source for the one test that compiles it with counted calls.
 cc_library(
     name = "shim_source",
+    testonly = True,
     hdrs = ["shim.h"],
     textual_hdrs = ["shim.c"],
     visibility = ["//visibility:private"],
