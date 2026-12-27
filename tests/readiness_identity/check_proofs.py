@@ -121,6 +121,9 @@ NATIVE_NAMES = (
     "fang::hpack::tests::outbound_never_indexes_sensitive_fields",
     "fang::hpack::tests::partial_block_failure_discards_context_and_stays_poisoned",
     "fang::html::escapes_entities_and_preserves_other_utf8",
+    "fang::html::every_ascii_byte_is_kept_or_spelled_as_its_entity",
+    "fang::html::expansion_is_bounded_for_each_entity_width",
+    "fang::html::invalid_utf8_is_rejected",
     "fang::html::output_is_bounded_by_body_limit",
     "fang::http2_fields::authority_is_genuinely_normalized_and_rejects_ambiguous_values",
     "fang::http2_fields::buffered_response_maps_status_headers_body_and_head",
@@ -945,14 +948,17 @@ CLAIMS = {
 CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
-CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt")
+CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt",
+                       "specs/Html.antt", "specs/Mime.antt")
 LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Invariants.antt")
+                     "proofs/HeadLines.antt", "proofs/Html.antt",
+                     "proofs/Invariants.antt", "proofs/Mime.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
                      "src/pool/extra_tests.rt", "src/pool/completion.rt",
-                     "src/routing.rt", "src/cors.rt", "src/server.rt")
+                     "src/routing.rt", "src/cors.rt", "src/server.rt",
+                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt")
 
 
 def local_antt_sources(name):
