@@ -1,12 +1,21 @@
 """Validate Strike's actual wire behavior and listener on the hosted runner."""
 import http.client
+import importlib.util
 import pathlib
-import re
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+
+_READINESS_SPEC = importlib.util.spec_from_file_location(
+    "strike_readiness_record", pathlib.Path(__file__).resolve().with_name("readiness_record.py")
+)
+if _READINESS_SPEC is None or _READINESS_SPEC.loader is None:
+    raise RuntimeError("readiness parser source unavailable")
+READINESS = importlib.util.module_from_spec(_READINESS_SPEC)
+_READINESS_SPEC.loader.exec_module(READINESS)
+
 
 PAYLOADS = {
     "/plaintext": ("text/plain; charset=utf-8", b"Hello, World!"),
@@ -34,12 +43,13 @@ def main(executable):
         try:
             deadline = time.monotonic() + 10
             port = None
+            reader = READINESS.ReadinessLog("strike")
             while time.monotonic() < deadline:
                 if server.poll() is not None:
                     raise RuntimeError("Strike exited before ready")
-                match = re.search(r"strike: listening on http://127\.0\.0\.1:(\d+)", log.read_text())
-                if match:
-                    port = int(match.group(1))
+                observed = reader.read(log)
+                if observed is not None and time.monotonic() < deadline:
+                    port = observed
                     break
                 time.sleep(0.02)
             assert port is not None, "no listener readiness"
