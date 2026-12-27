@@ -154,14 +154,11 @@ impl<T: Timed> Channel<T> {
     }
 }
 
-/// The channel and the transaction status that the server last confirmed on it.
-/// They are dropped together, so no status outlives its channel.
-struct Session { channel: Channel<TlsStream>, active: bool }
-
 /// A single authenticated synchronous session. Any protocol/SQL/transport
 /// failure during an exchange closes it; no implicit retry or reconnect.
 pub struct Connection {
-    session: Option<Session>,
+    channel: Option<Channel<TlsStream>>,
+    active: bool,
     database: String,
     timeout: Duration,
 }
@@ -217,63 +214,71 @@ impl Connection {
         }
         if !authenticated { return Err(Error::Authentication); }
         if channel.command_ok(SET_CHARSET, &deadline)?.in_transaction { return Err(Error::Protocol); }
-        Ok(Self { session: Some(Session { channel, active: false }), database: config.database.clone(), timeout: operation_timeout })
+        Ok(Self { channel: Some(channel), active: false, database: config.database.clone(), timeout: operation_timeout })
     }
 
-    /// False once a failed exchange has retired the session.
-    pub fn is_open(&self) -> bool { self.session.is_some() }
+    pub fn is_open(&self) -> bool { self.channel.is_some() }
+    pub fn in_transaction(&self) -> bool { self.active }
 
-    /// The transaction status that the server last confirmed on this open
-    /// session. A retired session returns false, which does not say whether
-    /// the server committed or rolled back.
-    pub fn in_transaction(&self) -> bool { matches!(&self.session, Some(session) if session.active) }
-
-    /// Prepare, execute and close one statement. Invalid input is refused
-    /// before the exchange and keeps the session; any later error retires it.
     pub fn execute(&mut self, sql: &str, parameters: &[Parameter<'_>]) -> Result<Reply, Error> {
         let prepare = wire::prepare(sql)?;
         // Validate parameter count and sizes before touching the network.
         let mut execute = wire::execute(0, parameters)?;
         let deadline = Deadline::new(self.timeout)?;
-        let mut session = self.session.take().ok_or(Error::Closed)?;
-        session.channel.budget = wire::MAX_RESULT;
-        let (reply, active) = execute_statement(&mut session.channel, &prepare, &mut execute, parameters.len(), &deadline)?;
-        session.active = active;
-        self.session = Some(session);
-        Ok(reply)
+        let mut channel = self.channel.take().ok_or(Error::Closed)?;
+        channel.budget = wire::MAX_RESULT;
+        let result = execute_statement(&mut channel, &prepare, &mut execute, parameters.len(), &deadline);
+        match result {
+            Ok((reply, active)) => {
+                self.active = active;
+                self.channel = Some(channel);
+                Ok(reply)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    /// Run one transaction command that must change the server status to `active`.
-    fn transition(&mut self, command: &[u8], active: bool) -> Result<(), Error> {
-        if self.is_open() && self.in_transaction() == active { return Err(Error::InvalidInput); }
+    fn fixed(&mut self, sql: &[u8]) -> Result<(), Error> {
         let deadline = Deadline::new(self.timeout)?;
-        let mut session = self.session.take().ok_or(Error::Closed)?;
-        session.channel.budget = wire::MAX_RESULT;
-        if session.channel.command_ok(command, &deadline)?.in_transaction != active { return Err(Error::Protocol); }
-        session.active = active;
-        self.session = Some(session);
+        let mut channel = self.channel.take().ok_or(Error::Closed)?;
+        channel.budget = wire::MAX_RESULT;
+        let done = channel.command_ok(sql, &deadline)?;
+        self.active = done.in_transaction;
+        self.channel = Some(channel);
         Ok(())
     }
 
-    /// Like `commit` and `rollback`, returns `Closed` on a retired session and
-    /// `InvalidInput` if the open session already has the requested status.
-    pub fn begin(&mut self) -> Result<(), Error> { self.transition(b"\x03START TRANSACTION", true) }
-    pub fn commit(&mut self) -> Result<(), Error> { self.transition(b"\x03COMMIT", false) }
-    pub fn rollback(&mut self) -> Result<(), Error> { self.transition(b"\x03ROLLBACK", false) }
+    pub fn begin(&mut self) -> Result<(), Error> {
+        if self.active { return Err(Error::InvalidInput); }
+        self.fixed(b"\x03START TRANSACTION")?;
+        if !self.active { self.channel = None; return Err(Error::Protocol); }
+        Ok(())
+    }
+    pub fn commit(&mut self) -> Result<(), Error> {
+        if !self.active { return Err(Error::InvalidInput); }
+        self.fixed(b"\x03COMMIT")?;
+        if self.active { self.channel = None; return Err(Error::Protocol); }
+        Ok(())
+    }
+    pub fn rollback(&mut self) -> Result<(), Error> {
+        if !self.active { return Err(Error::InvalidInput); }
+        self.fixed(b"\x03ROLLBACK")?;
+        if self.active { self.channel = None; return Err(Error::Protocol); }
+        Ok(())
+    }
 
     // Only idle sessions returned explicitly to a pool are eligible for reset.
     pub(crate) fn reset(&mut self) -> Result<(), Error> {
-        if self.in_transaction() { return Err(Error::InvalidInput); }
+        if self.active { return Err(Error::InvalidInput); }
         let deadline = Deadline::new(self.timeout)?;
-        let mut session = self.session.take().ok_or(Error::Closed)?;
-        let channel = &mut session.channel;
+        let mut channel = self.channel.take().ok_or(Error::Closed)?;
         channel.budget = wire::MAX_RESULT;
         if channel.command_ok(b"\x1f", &deadline)?.in_transaction { return Err(Error::Protocol); }
         let mut select = vec![2];
         select.extend_from_slice(self.database.as_bytes());
         if channel.command_ok(&select, &deadline)?.in_transaction { return Err(Error::Protocol); }
         if channel.command_ok(SET_CHARSET, &deadline)?.in_transaction { return Err(Error::Protocol); }
-        self.session = Some(session);
+        self.channel = Some(channel);
         Ok(())
     }
 }
