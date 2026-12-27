@@ -2119,6 +2119,7 @@ FANG_SOURCE_PATHS = [
     "src/lib.rt",
     "src/mime.rt",
     "src/pool.rt",
+    "src/pool/completion.rt",
     "src/pool/extra_budget.rt",
     "src/pool/extra_budget/extra_policy.rt",
     "src/pool/extra_tests.rt",
@@ -3803,7 +3804,8 @@ def controls(value, provider, target, ledger, head):
         fang_inputs = baseline["producer_records"]["fang.contracts"]["checked_inputs"]
         for suffix in ("src/pool/extra_budget.rt",
                        "src/pool/extra_budget/extra_policy.rt",
-                       "src/pool/extra_tests.rt"):
+                       "src/pool/extra_tests.rt",
+                       "src/pool/completion.rt"):
             sources = [(p, i) for p, i in fang_inputs.items() if p.endswith(suffix)]
             require(len(sources) == 1, "missing exact extra-permit source control: " + suffix)
             path, identifier = sources[0]

@@ -60,10 +60,10 @@ Benchmark a change that can affect work done on every request or connection.
 
 | Trigger | Applies to |
 | --- | --- |
-| Automatic on pull requests | Changes to `benchmarks/**`, `.github/workflows/benchmarks.yml`, `src/server.rt`, `src/pool.rt`, `src/readiness.rt`, `src/stream.rt`, `src/buffered_body.rt`, `MODULE.bazel*` or `.bazel*`. |
+| Automatic on pull requests | Any change under `src/`, `proofs/` or `benchmarks/`, to build files, toolchain pins, `.github/` or `scripts/`, and any path that the [classifier](../scripts/classify-ci-changes.py) does not recognize. A later push can reuse a successful run of an earlier head of the same pull request when it changes none of these. |
 | Automatic on `master` | Pushes that match the path filter in the [workflow](../.github/workflows/benchmarks.yml). |
-| `benchmark` label required | Changes to request parsing, route dispatch, middleware execution, response serialization, buffering, workers, queueing, admission or timeouts outside the automatic paths; opt-in features that run on each request, to check that the disabled path adds no noticeable cost; proof work that changes production code on these paths; any pull request that claims a performance effect. |
-| Not needed | Documentation, tests, proofs that leave production code unchanged, and helpers that run only when a handler calls them. |
+| `benchmark` label required | Changes outside the automatic paths, such as an optional package or a tool, when the pull request claims a performance effect or affects work done on each request. |
+| Not needed | Documentation, tests, proofs that leave production code unchanged, and helpers that run only when a handler calls them. CI may still run the workload if the change is in an automatic path. |
 
 The pull request author adds the label, and the reviewer checks the choice. Adding it starts the workload for the current head. Each later push runs the workload again until the label is removed. Other labels have no effect on this workload; `benchmark-controlled` starts the separate [controlled comparison](#controlled-comparison) and `benchmark-http2` the [HTTP/2 comparison](#http2-comparison). On a pull request from a fork, the label takes effect on the next push; to start it sooner, a maintainer reruns all jobs of the latest **Fang benchmarks** run. If CI cannot read the labels or classify the changed paths, it runs the workload. Otherwise the required `benchmark` check is skipped, which does not block merging.
 
@@ -73,7 +73,11 @@ On an issue, the label means that the work is expected to provide benchmark evid
 - **FANG-022:** when a policy runs on each request.
 - **FANG-035:** only when production code changes.
 - **FANG-024, FANG-025, FANG-034:** normally not needed.
-- **FANG-010:** one manual `extended` run before a release, for information and not as a release gate.
+- **FANG-010:** one manual `extended` run before a release, and one [controlled comparison](#controlled-comparison) of the release commit with the previous release. The second shows small regressions that add up over many changes. Both are for information and not a release gate.
+
+The automatic workload compares frameworks and cannot resolve a change of about 1%. For a change to request reading, dispatch, serialization, workers or connection handling, add `benchmark-controlled` as well. An opt-in feature that touches this path needs it too, to check the cost while the feature is off.
+
+The [ordinary request path budget](../tools/hot-path/README.md) runs for each change under `src/`. It counts the machine code, instructions and stack of one request, so it can show a small change that timing cannot resolve. It is not evidence of speed. When it fails or shows growth, add `benchmark-controlled`.
 
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
 
@@ -398,7 +402,9 @@ Select `matrix=rate` to compare the tail latency of Fang, Gin, Axum and Keratine
 gh workflow run benchmarks.yml --repo hvckfy/Rattle-Fang --ref <branch> -f matrix=rate
 ```
 
-It sends `GET /plaintext` over keep-alive connections with up to 64 requests each, from 64, 256 and 1,024 clients. In the `shared` placement, server and client use all four CPUs. In the `split` placement, each has two. Three unpaced samples per server measure the capacity of each cell. The rates are 50%, 65% and 80% of the median capacity of the slowest server, so all servers get the same rate. Four repetitions with 131,072 requests per sample alternate the server order. `rate-results.json` holds the data.
+It sends `GET /plaintext` over keep-alive connections with up to 64 requests each, from 64, 256 and 1,024 clients. In the `shared` placement, server and client use all four CPUs. In the `split` placement, each has two. In the `single` placement, the server has one and the client three, which is meant to give the client more spare CPU time. Three unpaced samples per server measure the capacity of each cell. The rates are 50%, 65% and 80% of the median capacity of the slowest server, so all servers get the same rate. Four repetitions with 131,072 requests per sample alternate the server order. `rate-results.json` holds the data.
+
+**Placements.** Do not compare results between placements. Their rates differ, because each placement has its own capacity. The CPUs are logical: on a runner with two threads per core, the server CPU of `single` shares its physical core with a client CPU, while `split` separates the cores. More spare CPU time for the client also does not prove that the server causes the remaining tail.
 
 **The schedule.** With `-rate`, the [client](../benchmarks/client/main.go) gives each request a fixed start time and counts latency from that time. A late response therefore also delays the next request of that client, and the result includes this delay. The clients do not reconnect at the same moment, and each opens its first connection before the schedule starts. The client records four parts of the latency: the wait for its previous response, its own late send, the connect, and the exchange.
 
@@ -413,26 +419,29 @@ A sample below 99% of the offered rate counts as missed.
 
 #### Fixed-rate results
 
-These results come from the client before it had its [timer](#effect-of-the-client-timer). Do not compare them with results of the current client.
-
-Runs [51308689938](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308689938) (AMD EPYC 7763) and [51308696875](https://github.com/hvckfy/Rattle-Fang/actions/runs/51308696875) (Intel Xeon 8573C) measure Fang `71ca286`. All 576 samples passed without a failed request and reached the offered rate. The table shows the 80% rate. Each value is the median P99 of four samples in ms, for the EPYC and then the Xeon runner:
+Runs [51850097946](https://github.com/hvckfy/Rattle-Fang/actions/runs/51850097946), [51850105471](https://github.com/hvckfy/Rattle-Fang/actions/runs/51850105471) (both Intel Xeon 6975P-C) and [51850101739](https://github.com/hvckfy/Rattle-Fang/actions/runs/51850101739) (AMD EPYC 9V74) measure Fang `0d854b7` with identical server binaries. All 1,296 samples passed without a failed request and reached the offered rate. All three runners have two physical cores with two threads each. The table shows the 80% rate. Each value is the median P99 of four samples in ms, in the order of the runs above:
 
 | Placement | Clients | Requests per second | Fang | Axum | Gin | Keratine |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Shared | 64 | 52,192 / 83,450 | 0.35 / 0.47 | 0.57 / 0.59 | 2.12 / 1.69 | 0.54 / 0.84 |
-| Shared | 256 | 56,654 / 88,466 | 0.53 / 0.69* | 0.85 / 0.70 | 3.93 / 3.29 | 1.17 / 1.38 |
-| Shared | 1,024 | 56,576 / 93,301 | 1.37 / 1.28 | 2.62 / 1.81 | 10.21 / 7.61 | 4.08 / 2.88 |
-| Split | 64 | 56,830 / 91,048 | 0.60 / 0.98 | 0.48 / 0.80 | 1.87 / 1.70 | 13.49 / 8.53 |
-| Split | 256 | 56,009 / 86,065 | 0.74 / 1.00 | 0.68 / 0.85 | 2.97 / 2.50 | 6.11 / 3.31 |
-| Split | 1,024 | 52,332 / 80,071 | 3.05 / 2.33 | 2.53 / 1.95 | 8.52 / 4.97 | 6.50 / 3.41 |
+| Shared | 64 | 116,257 / 113,670 / 77,996 | 0.17 / 0.20 / 0.33 | 0.35 / 0.37 / 0.57 | 1.42 / 1.45 / 1.86 | 0.34 / 0.45 / 1.36 |
+| Shared | 256 | 119,161 / 115,614 / 81,305 | 0.22 / 0.27 / 0.44 | 0.47 / 0.50 / 0.71 | 2.19 / 2.68 / 2.67 | 0.59 / 0.74 / 1.74 |
+| Shared | 1,024 | 130,489 / 119,692 / 78,528 | 0.61 / 0.77 / 0.99 | 1.34 / 1.59 / 1.86 | 5.36 / 6.56 / 7.18 | 1.77 / 2.01 / 3.07 |
+| Split | 64 | 127,229 / 125,254 / 83,410 | 0.46 / 0.68 / 1.15 | 0.37 / 0.63 / 0.85 | 1.35 / 1.61 / 1.74 | 6.86 / 6.95 / 25.96 |
+| Split | 256 | 118,622 / 116,732 / 81,311 | 0.45 / 0.79 / 1.18 | 0.44 / 0.77 / 0.98 | 1.90 / 2.15 / 2.28 | 2.28 / 2.46 / 7.61 |
+| Split | 1,024 | 111,636 / 103,807 / 69,493 | 1.18 / 1.72 / 2.73 | 1.29 / 1.78 / 2.69 | 3.65 / 4.06 / 4.76 | 2.47 / 2.87 / 5.82 |
+| Single | 64 | 72,070 / 71,330 / 45,434 | 0.12 / 0.13 / 0.17 | 0.13 / 0.14 / 0.19 | 0.88 / 0.96 / 1.42 | 5.84 / 6.21 / 31.34 |
+| Single | 256 | 66,320 / 64,738 / 42,223 | 0.13 / 0.15 / 0.19 | 0.14 / 0.15 / 0.23 | 1.53 / 1.63 / 2.93 | 3.20 / 3.40 / 14.99 |
+| Single | 1,024 | 65,559 / 52,117 / 33,015 | 0.23 / 0.22 / 0.32 | 0.14 / 0.15 / 0.27 | 4.20 / 4.53 / 7.17 | 3.11 / 2.63 / 8.42 |
 
-\* All four samples are client-limited (`late-sends`).
+The comparisons below pair the samples of Fang and Axum in each repetition:
 
-- **Shared CPUs:** the median P99 of Fang is lower than that of Axum and Gin in all nine cells of both runs.
-- **Split, 80% rate:** the median P99 of Axum is 8% to 19% lower than that of Fang in the paired samples. With four pairs per cell, the ranges are wide. At 50% and 65%, neither server is lower in all cells.
-- **Client limits:** the client is the limit mostly at low rates, where P99 is below 1 ms. Fang has marked samples in 13 of 36 cells, and only one of these is at the 80% rate.
+- **Shared CPUs:** P99 of Fang is lower than that of Axum in all 108 pairs, by 18% to 54% at the median of each cell.
+- **Split:** no clear difference at 50% and 65%. At 80%, P99 of Fang is higher with 64 clients (+25%, in 11 of 12 pairs) and 256 clients (+12%, in 9 of 12).
+- **Single, 1,024 clients:** P99 of Fang is higher than that of Axum: +31% at 65% and +44% at 80%, in 23 of 24 pairs. [Issue #425](https://github.com/hvckfy/Rattle-Fang/issues/425) tracks the cause.
+- **Single, 64 and 256 clients:** at 80%, P99 of Fang is lower by 8% and 11%, in 20 of 24 pairs.
+- **Client limits:** only the `single` placement has client-limited samples: 19 of 72 for Fang and Axum at 50%, and 6 of 72 at 65%. Do not rank the servers at the 50% rate there. The numbers above leave these samples out.
 
-These are two runs on two shared runners. They do not establish a general ranking.
+These are three runs on shared runners. They do not establish a general ranking.
 
 #### Effect on the measured tail
 

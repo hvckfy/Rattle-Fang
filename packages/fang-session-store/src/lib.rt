@@ -1,0 +1,257 @@
+#![dialect(Rust)]
+
+//! Optional schema-neutral observations and typed PostgreSQL parameter
+//! bindings for protected digest-only sessions. Nothing here opens a
+//! connection, executes SQL, verifies a password, reads a clock, grants a
+//! principal or returns a durable transaction receipt.
+mod policy;
+mod postgres;
+#[cfg(test)]
+mod tests;
+
+use fang_session::{next_credential_epoch, IssuePlan, SessionPolicy};
+use fang_postgres::{CommandResult, DmlPolicy, DmlResult, TransactionStatus};
+
+pub use crate::postgres::{DigestSelector, Profile, StoredSessionObservation, decode_projected_session};
+
+pub const MAX_CLEANUP_BATCH: u64 = policy::MAX_CLEANUP_BATCH;
+
+/// Redacted observation failures. Do not retain row data, digests, key
+/// material, account identifiers, SQL or a driver error in a diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservationError { Shape, Value, Detached }
+
+fn nonnegative(value: i64) -> Option<u64> {
+    if value < 0 { return None; }
+    let decoded = value as u64;
+    if !policy::fits_bigint(decoded) || decoded as i64 != value { return None; }
+    Some(decoded)
+}
+
+fn signed(value: u64) -> Option<i64> {
+    if !policy::fits_bigint(value) { return None; }
+    let encoded = value as i64;
+    if encoded < 0 || encoded as u64 != value { return None; }
+    Some(encoded)
+}
+
+/// Positive numeric key ID of a configured authoritative key. This is
+/// neither key material nor a proof that the configuration is stable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct KeyId(i64);
+
+impl KeyId {
+    pub fn new(value: i64) -> Option<Self> {
+        if value <= 0 { return None; }
+        Some(Self(value))
+    }
+    pub fn as_bigint(&self) -> i64 { self.0 }
+}
+
+/// The first projection profile uses explicitly positive PostgreSQL bigint
+/// tenant and account identifiers. Identity and tenant authority are
+/// application-owned; this type never infers either from token bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AccountScope {
+    tenant: i64,
+    account: i64,
+}
+
+impl AccountScope {
+    pub fn new(tenant: i64, account: i64) -> Option<Self> {
+        if tenant <= 0 || account <= 0 { return None; }
+        Some(Self { tenant, account })
+    }
+    pub fn tenant(&self) -> i64 { self.tenant }
+    pub fn account(&self) -> i64 { self.account }
+
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        policy::same_scope(self.tenant as u64, self.account as u64,
+            other.tenant as u64, other.account as u64)
+    }
+}
+
+/// Caller-supplied snapshot coordinates, NOT proof of a credential check.
+/// A concrete adapter must bind revision to its authoritative verifier
+/// and re-read scope, epoch and revision under the actual account lock.
+/// A true password verification completion belongs to its coordinator.
+#[derive(Clone, Copy)]
+pub struct CredentialStamp {
+    scope: AccountScope,
+    epoch: u64,
+    verifier_revision: u64,
+}
+
+impl CredentialStamp {
+    pub fn from_observed(scope: AccountScope, epoch: i64, verifier_revision: i64) -> Option<Self> {
+        Some(Self { scope, epoch: nonnegative(epoch)?, verifier_revision: nonnegative(verifier_revision)? })
+    }
+    pub fn scope(&self) -> AccountScope { self.scope }
+    pub fn epoch(&self) -> u64 { self.epoch }
+    pub fn verifier_revision(&self) -> u64 { self.verifier_revision }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.scope.matches(&other.scope) && policy::same_version(self.epoch, self.verifier_revision,
+            other.epoch, other.verifier_revision)
+    }
+}
+
+/// Observed charged retained counts from one authoritative transaction.
+/// Include undelivered, expired, revoked-retained and uncertain rows.
+/// No reservation, refund or actual row ownership is established here.
+#[derive(Clone, Copy)]
+pub struct RetainedCounts {
+    scope: AccountScope,
+    account: u64,
+    total: u64,
+}
+
+impl RetainedCounts {
+    pub fn from_observed(scope: AccountScope, account: i64, total: i64) -> Option<Self> {
+        let account = nonnegative(account)?;
+        let total = nonnegative(total)?;
+        if !policy::valid_retained(account, total) { return None; }
+        Some(Self { scope, account, total })
+    }
+    pub fn scope(&self) -> AccountScope { self.scope }
+    pub fn account(&self) -> u64 { self.account }
+    pub fn total(&self) -> u64 { self.total }
+}
+
+/// Scalar nonregression observation for a caller-owned trusted absolute
+/// sample and durable account time floor. Not a real clock or a durable
+/// floor update. The caller must persist the actual same-account floor
+/// under its authoritative lock, even on an expired-session denial.
+#[derive(Clone, Copy)]
+pub struct ClockObservation {
+    scope: AccountScope,
+    seconds: u64,
+}
+
+impl ClockObservation {
+    pub fn from_sample(scope: AccountScope, now_seconds: u64, stored_floor: i64) -> Option<Self> {
+        let floor = nonnegative(stored_floor)?;
+        if !policy::accepts_sample(now_seconds, floor) { return None; }
+        Some(Self { scope, seconds: now_seconds })
+    }
+    pub fn scope(&self) -> AccountScope { self.scope }
+    pub fn seconds(&self) -> u64 { self.seconds }
+    /// Prospective next durable floor, not a persisted value.
+    pub fn prospective_floor(&self) -> i64 { self.seconds as i64 }
+}
+
+/// Existing V7 lifecycle policy with explicit signed bigint representability.
+/// No hidden default or unbounded fallback on malformed observation.
+pub struct PgSessionPolicy {
+    lifecycle: SessionPolicy,
+}
+
+impl PgSessionPolicy {
+    pub fn new(account_cap: i64, total_cap: i64, max_lifetime_seconds: i64) -> Option<Self> {
+        let account_cap = nonnegative(account_cap)?;
+        let total_cap = nonnegative(total_cap)?;
+        let lifetime = nonnegative(max_lifetime_seconds)?;
+        Some(Self { lifecycle: SessionPolicy::new(account_cap, total_cap, lifetime)? })
+    }
+
+    /// Compose one typed digest with a prospective V7 issue plan. These
+    /// observations do not authenticate the password, lock the account,
+    /// advance a charge, execute an insert or publish a raw token.
+    /// The caller must use an actual successful verification snapshot
+    /// and re-read the current stamp/counts/floor and active profile/key
+    /// configuration under the same authoritative transaction.
+    pub fn plan_issue<'a>(&self, selector: DigestSelector<'a>, active_profile: Profile, active_key_id: KeyId,
+        verification_observation: &CredentialStamp, current: &CredentialStamp, counts: &RetainedCounts, clock: &ClockObservation,
+        lifetime_seconds: u64) -> Option<ProspectiveIssue<'a>> {
+        if selector.profile() != active_profile || selector.key_id() != active_key_id { return None; }
+        if !verification_observation.matches(current) || !counts.scope.matches(&current.scope)
+            || !clock.scope.matches(&current.scope) { return None; }
+        let plan = self.lifecycle.plan_issue(clock.seconds, lifetime_seconds,
+            counts.account, counts.total, current.epoch)?;
+        // V7 accepts unsigned bounds; this adapter must not silently
+        // narrow any observed/prospective value into a signed backend.
+        signed(plan.issued_at_seconds())?;
+        signed(plan.expires_at_seconds())?;
+        signed(plan.issued_limit_seconds())?;
+        signed(plan.credential_epoch())?;
+        signed(plan.account_sessions_after())?;
+        signed(plan.total_sessions_after())?;
+        Some(ProspectiveIssue { selector, scope: current.scope, plan })
+    }
+}
+
+/// Typed digest and nonsecret prospective issue metadata only. It cannot
+/// be constructed from bare digest bytes or a raw bearer. An application
+/// retains its one-time raw token separately and never passes it here.
+/// This is NOT a durable receipt, reservation, authentication or principal.
+pub struct ProspectiveIssue<'a> {
+    pub(crate) selector: DigestSelector<'a>,
+    pub(crate) scope: AccountScope,
+    pub(crate) plan: IssuePlan,
+}
+
+impl ProspectiveIssue<'_> {
+    pub fn scope(&self) -> AccountScope { self.scope }
+    pub fn plan(&self) -> &IssuePlan { &self.plan }
+
+    /// Require exactly one reported row in a transaction. The Postgres
+    /// counted InsertOne grammar also admits zero; zero is not issuance.
+    /// An actual DmlResult is only a command acknowledgement (not COMMIT),
+    /// and public driver observation values can be fabricated by callers.
+    pub fn matches_insert_observation(&self, result: &DmlResult) -> bool {
+        result.status == TransactionStatus::InTransaction && policy::exact_rows(result.affected_rows, 1)
+    }
+}
+
+/// Positive bounded physical-cleanup candidate. Selection, actual scope,
+/// locks, deletion and atomic durable refund are not established by this
+/// value. A logical revoke or a socket disconnect must never use it.
+pub struct CleanupPlan {
+    selected: u64,
+    prospective: RetainedCounts,
+}
+
+impl CleanupPlan {
+    /// The selected value is the authoritative number of physically removable
+    /// rows that the application observed within its exact locked batch.
+    /// The explicit batch bound must be positive and at most 1024. Zero
+    /// selected rows have no refund plan; do not treat them as a mutation.
+    pub fn from_observed(counts: &RetainedCounts, selected: u64, max_batch: u64) -> Option<Self> {
+        let (account, total) = policy::refund_counts(counts.account, counts.total, selected, max_batch)?;
+        Some(Self { selected, prospective: RetainedCounts { scope: counts.scope, account, total } })
+    }
+
+    pub fn scope(&self) -> AccountScope { self.prospective.scope }
+
+    /// Strict existing PostgreSQL counted DELETE acknowledgement range.
+    /// The caller must execute only the separately reviewed exact scoped SQL.
+    pub fn delete_policy(&self) -> DmlPolicy {
+        DmlPolicy::Delete { minimum: self.selected, maximum: self.selected }
+    }
+
+    /// Report a prospective counter update for the same transaction only.
+    /// No counter may be published/refunded after a command error, a count
+    /// mismatch, a rollback, or an uncertain COMMIT.
+    pub fn after_delete_observation(&self, result: &DmlResult) -> Option<RetainedCounts> {
+        if result.status != TransactionStatus::InTransaction
+            || !policy::exact_rows(result.affected_rows, self.selected) { return None; }
+        Some(self.prospective)
+    }
+}
+
+/// Compare the exact command/status observation shape. This is a pure check
+/// on publicly constructible driver values, not a COMMIT receipt. A concrete
+/// adapter must actually use query_command_with_timeout("COMMIT", [], b"COMMIT",
+/// Idle, ...) on its exclusive chosen secure session lease. Any error or
+/// ambiguous outcome denies response/publication and cannot release a charge.
+pub fn matches_commit_observation(result: &CommandResult) -> bool {
+    result.status == TransactionStatus::Idle && result.command.as_slice() == b"COMMIT"
+}
+
+/// Next signed backend epoch, reusing the existing lifecycle increment.
+/// None at signed exhaustion/negative observation; never reset or wrap.
+/// Use only in a transaction that advances the verifier and revokes all
+/// affected sessions atomically; this value is not a revocation receipt.
+pub fn next_pg_credential_epoch(current: i64) -> Option<i64> {
+    signed(next_credential_epoch(nonnegative(current)?)?)
+}
