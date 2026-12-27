@@ -366,6 +366,34 @@ impl<T: Transport> Session<T> {
         Ok(DmlResult { affected_rows: rows, status: self.status })
     }
 
+    /// `query_command_with_timeout` with the session's configured timeout.
+    pub fn query_command(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        expected_tag: &[u8], expected_status: TransactionStatus) -> Result<CommandResult, Error>
+        ensures { self.new.timeout ≡ self.old.timeout }
+        ensures { elim result [ Ok _ ↦ (self.new.stream ≢ None) × (self.new.status ≡ expected_status) | Err _ ↦ ⊤ ] }
+    {
+        self.query_command_with_timeout(sql, parameters, expected_tag, expected_status, self.timeout)
+    }
+
+    /// `query_dml_with_timeout` with the session's configured timeout.
+    pub fn query_dml(&mut self, sql: &str, parameters: &[Parameter<'_>],
+        policy: DmlPolicy, expected_status: TransactionStatus) -> Result<DmlResult, Error>
+        ensures { self.new.timeout ≡ self.old.timeout }
+        ensures { elim result [ Ok _ ↦ (self.new.stream ≢ None) × (self.new.status ≡ expected_status) | Err _ ↦ ⊤ ] }
+    {
+        self.query_dml_with_timeout(sql, parameters, policy, expected_status, self.timeout)
+    }
+
+    /// Close the transport without sending anything, for example after a COMMIT
+    /// without an exact acknowledgement. Later operations return `Error::Closed`.
+    /// This does not cancel or roll back work on the server.
+    pub fn retire(&mut self)
+        ensures { self.new.stream ≡ None }
+        ensures { self.new.timeout ≡ self.old.timeout }
+    {
+        self.stream = None;
+    }
+
     // The typed count cannot outlive a NoData/ReadyForQuery mismatch. Keep
     // this check separate from the decoder's early CommandComplete validation:
     // neither phase may turn an incomplete/contradictory response into success.
@@ -773,6 +801,22 @@ fn terminal_message_must_fit_the_same_budget() {
             assert_eq!(conn.transaction_status(), Some(TransactionStatus::Idle));
         }
     }
+}
+
+#[test]
+fn strict_calls_use_the_session_timeout_until_retirement() {
+    let input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05T1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T".to_vec();
+    let stream = DummyTransport { input, pos: 0, output: Vec::new() };
+    let timeout = Duration::from_secs(2);
+    let active = TransactionStatus::InTransaction;
+    let mut conn = Session { stream: Some(stream), status: TransactionStatus::Idle, timeout };
+    assert_eq!(conn.query_command("BEGIN", &[], b"BEGIN", active).unwrap().status, active);
+    assert_eq!(conn.query_dml("INSERT INTO t VALUES (1)", &[], DmlPolicy::InsertOne, active),
+        Ok(DmlResult { affected_rows: 1, status: active }));
+    conn.retire();
+    assert_eq!(conn.timeout, timeout);
+    assert_eq!(conn.transaction_status(), None);
+    assert_eq!(conn.query_command("COMMIT", &[], b"COMMIT", TransactionStatus::Idle), Err(Error::Closed));
 }
 
 #[test]

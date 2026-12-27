@@ -12,12 +12,7 @@ const HISTORY_NAME: &str = "__fang_migrations";
 
 /// Errors never include database credentials, script text, or diagnostic payloads.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum Error {
-    Format, Limit, Identifier, Version, Drift, Busy, Backend, State,
-    /// `apply` sent COMMIT but received no exact acknowledgement, so the batch
-    /// may or may not be committed. Every other error precedes COMMIT.
-    CommitUnknown,
-}
+pub enum Error { Format, Limit, Identifier, Version, Drift, Busy, Backend, State }
 
 #[derive(Clone, Copy)]
 enum Operation { Create, Add }
@@ -58,6 +53,10 @@ struct Migration<'a> {
     kind: Kind,
 }
 impl Migration<'_> {
+    /// PostgreSQL's completion tag for `ddl`.
+    fn command_tag(&self) -> &'static [u8] {
+        match self.operation { Operation::Create=>b"CREATE TABLE", Operation::Add=>b"ALTER TABLE" }
+    }
     fn ddl(&self) -> String {
         match self.operation {
             Operation::Create => format!("CREATE TABLE public.{} ({} {})", self.table.quoted(), self.column.quoted(), self.kind.sql()),

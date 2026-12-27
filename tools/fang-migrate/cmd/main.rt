@@ -24,7 +24,6 @@ fn execute() -> Result<(), &'static str> {
     let ids=result.map_err(|e|match e {
         fang_migrate::Error::Drift=>"stored migration history differs from manifest",
         fang_migrate::Error::Busy=>"another migration is running; retry later",
-        fang_migrate::Error::CommitUnknown=>"commit was not acknowledged and its outcome is unknown; reconnect and plan",
         _=>"database operation failed; reconnect and plan before retrying",
     })?;
     db.close().map_err(|_|"database session close failed; reconnect and plan")?;
