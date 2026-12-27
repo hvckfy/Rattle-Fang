@@ -32,6 +32,43 @@ fn exchange(pool:&Pool<TcpConnector,fang_http_client::TcpTransport>,q:&Request)-
     assert_eq!(bytes,b"abc");assert!(response.complete_message());drop(response);
     lease.release()
 }
+fn is_open(peer:&mut TcpStream)->io::Result<bool>{
+    peer.set_read_timeout(Some(Duration::from_millis(50)))?;
+    match peer.read(&mut [0;1]){
+        Ok(n)=>{assert_eq!(n,0);Ok(false)}
+        Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)=>Ok(true),
+        Err(e)=>Err(e),
+    }
+}
+// Two idle TCP connections of different ages, as their peer sees them.
+fn expired_idle_socket()->io::Result<()>{
+    let idle_timeout=Duration::from_secs(1);
+    let listener=TcpListener::bind("127.0.0.1:0")?;
+    let origin=Origin::new(listener.local_addr()?,"localhost").unwrap();
+    let pool=Pool::new(TcpConnector,origin,2,idle_timeout).unwrap();
+    let older=pool.checkout(timeouts()).unwrap();
+    let (mut older_peer,_)=listener.accept()?;
+    let newer=pool.checkout(timeouts()).unwrap();
+    let (mut newer_peer,_)=listener.accept()?;
+    older.release().unwrap();
+    let returned=Instant::try_now()?;
+    newer.release().unwrap();
+    while Instant::try_now()?.checked_duration_since(returned).unwrap()<idle_timeout{
+        pool.checkout(timeouts()).unwrap().release().unwrap();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(is_open(&mut older_peer)?);
+    // Two checkouts at once reach the expired connection, which is closed and replaced.
+    let newer=pool.checkout(timeouts()).unwrap();
+    let fresh=pool.checkout(timeouts()).unwrap();
+    let (mut fresh_peer,_)=listener.accept()?;
+    assert!(!is_open(&mut older_peer)?);
+    assert!(is_open(&mut newer_peer)?);
+    assert!(is_open(&mut fresh_peer)?);
+    drop(newer);drop(fresh);
+    println!("an expired idle TCP session stays open until a checkout reaches it");
+    Ok(())
+}
 fn main()->io::Result<()>{
     let listener=TcpListener::bind("127.0.0.1:0")?;
     let origin=Origin::new(listener.local_addr()?,"localhost").unwrap();
@@ -96,5 +133,5 @@ fn main()->io::Result<()>{
         drop(pool);peer.join().unwrap()
     })?;
     println!("lazy idle expiry retires the old TCP session before new admission");
-    Ok(())
+    expired_idle_socket()
 }

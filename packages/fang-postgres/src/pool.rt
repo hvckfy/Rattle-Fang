@@ -328,8 +328,7 @@ mod checkout_tests {
 
     const TIMEOUT: Duration = Duration::from_secs(5);
     const PROBE: Duration = Duration::from_millis(10);
-    const SHORT: Duration = Duration::from_millis(300);
-    const ROUNDS: usize = 50;
+    const SHORT: Duration = Duration::from_secs(1);
     const SYS_FUTEX: &str = "202";
 
     // Hold a connector or transport destructor at a known point until a
@@ -413,16 +412,6 @@ mod checkout_tests {
         let mut conn = Session::authenticate(peer, "u", "d", &mut Auth, TIMEOUT, TIMEOUT)?;
         if active { conn.begin()?; }
         Ok(conn)
-    }
-
-    // Answers one reset, after the pause.
-    fn resettable(resetting: Arc<Pause>) -> Result<Session<Peer>, Error> {
-        let peer = Peer {
-            input: b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I",
-            resetting: Some(resetting),
-            retiring: None,
-        };
-        Session::authenticate(peer, "u", "d", &mut Auth, TIMEOUT, TIMEOUT)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -551,7 +540,12 @@ mod checkout_tests {
         let limit = Duration::from_millis(300);
         let pool = SessionPool::with_connector(1, limit, move |_| {
             if !first.swap(false, Ordering::SeqCst) { return Err(Error::Io); }
-            resettable(on_reset.clone())
+            let peer = Peer {
+                input: b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x10DISCARD ALL\0Z\0\0\0\x05I",
+                resetting: Some(on_reset.clone()),
+                retiring: None,
+            };
+            Session::authenticate(peer, "u", "d", &mut Auth, TIMEOUT, TIMEOUT)
         }).unwrap();
         let lease = pool.checkout(TIMEOUT).unwrap();
         thread::scope(|scope| {
@@ -573,9 +567,10 @@ mod checkout_tests {
         stat.split(' ').next().unwrap().parse().unwrap()
     }
 
-    // Whether the kernel has queued the thread on the condition variable.
-    fn is_queued(thread: usize, condvar: &Condvar) -> bool {
-        let Ok(call) = fs::read_to_string(format!("/proc/self/task/{}/syscall", thread)) else { return false; };
+    // Whether Linux reports that the thread sleeps in a futex call on the condition variable.
+    fn is_asleep(thread: &AtomicUsize, condvar: &Condvar) -> bool {
+        let path = format!("/proc/self/task/{}/syscall", thread.load(Ordering::Acquire));
+        let Ok(call) = fs::read_to_string(path) else { return false; };
         let mut fields = call.split(' ');
         let (Some(number), Some(word)) = (fields.next(), fields.next()) else { return false; };
         let Ok(word) = usize::from_str_radix(word.trim_start_matches("0x"), 16) else { return false; };
@@ -583,62 +578,71 @@ mod checkout_tests {
         number == SYS_FUTEX && word >= start && word < start + size_of::<Condvar>()
     }
 
-    fn wait_until_queued(thread: &AtomicUsize, condvar: &Condvar) {
+    fn wait_until_asleep(thread: &AtomicUsize, condvar: &Condvar) {
         let start = Instant::now();
-        while !is_queued(thread.load(Ordering::Acquire), condvar) {
-            assert!(start.elapsed() < TIMEOUT, "the waiter did not reach the condition variable");
+        while !is_asleep(thread, condvar) {
+            assert!(start.elapsed() < SHORT, "unavailable: the waiter was not seen asleep");
             thread::yield_now();
         }
     }
 
-    // One release while A and then B are queued for the only slot. The futex queue is
-    // first in, first out, so the release notifies A. Keep the lock from A until its
-    // deadline has passed. Return whether that order happened, and what B got.
-    fn expire_notified_waiter(pool: &SessionPool<Peer>, reuse: bool) -> (bool, Option<Error>) {
-        let held = pool.checkout(TIMEOUT).unwrap();
+    // The only slot is taken. A, with the shorter deadline, and B both sleep in checkout.
+    // Under the lock, free the slot as a release does and send its one notice. A is seen to
+    // take it while B sleeps on. Keep the lock until the deadline of A has passed: A must
+    // time out, and B must still get the slot. There is one attempt. If the kernel wakes B,
+    // or A is late, the test fails as unavailable, which says nothing about the pool.
+    fn expire_notified_waiter<F>(pool: &SessionPool<Peer>, free: F) -> Option<Error>
+    where F: FnOnce(&mut Slots<Session<Peer>>) {
         let ids = [AtomicUsize::new(0), AtomicUsize::new(0)];
-        let checkout = |id: &AtomicUsize, timeout| {
+        let checkout = |id: &AtomicUsize, limit| {
             id.store(thread_id(), Ordering::Release);
-            pool.checkout(timeout).err()
+            pool.checkout(limit).err()
         };
         thread::scope(|scope| {
             let started = Instant::now();
             let a = scope.spawn(|| checkout(&ids[0], SHORT));
-            wait_until_queued(&ids[0], &pool.room);
-            let queued = Instant::now();
+            wait_until_asleep(&ids[0], &pool.room);
+            let asleep = Instant::now();
             let b = scope.spawn(|| checkout(&ids[1], TIMEOUT));
-            wait_until_queued(&ids[1], &pool.room);
-            let release = scope.spawn(move || if reuse { held.release().unwrap(); } else { drop(held); });
-            let state = loop {
-                if let Ok(state) = pool.state.try_lock() {
-                    if state.available() { break state; }
-                }
-                assert!(started.elapsed() < TIMEOUT, "the slot was not released");
-            };
-            let notified_in_time = started.elapsed() < SHORT;
-            thread::sleep(SHORT.saturating_sub(queued.elapsed()));
+            wait_until_asleep(&ids[1], &pool.room);
+
+            let mut state = pool.state.lock().unwrap();
+            free(&mut *state);
+            pool.room.notify_one();
+            while is_asleep(&ids[0], &pool.room) {
+                assert!(is_asleep(&ids[1], &pool.room), "unavailable: the notice woke B");
+            }
+            assert!(started.elapsed() < SHORT, "unavailable: A may have timed out before the notice");
+            assert!(is_asleep(&ids[1], &pool.room), "unavailable: B is awake too");
+            thread::sleep(SHORT.saturating_sub(asleep.elapsed()));
             drop(state);
-            release.join().unwrap();
-            let expired = a.join().unwrap() == Some(Error::Timeout);
-            (notified_in_time && expired, b.join().unwrap())
+
+            assert_eq!(a.join().unwrap(), Some(Error::Timeout));
+            let state = pool.state.lock().unwrap();
+            let stranded = state.available() && is_asleep(&ids[1], &pool.room);
+            drop(state);
+            assert!(!stranded, "B still sleeps beside a free slot");
+            b.join().unwrap()
         })
     }
 
-    fn check_handoff(reuse: bool) {
-        let pause = Arc::new(Pause::new());
-        pause.resume.store(true, Ordering::Release);
-        let pool = SessionPool::with_connector(1, TIMEOUT, move |_| resettable(pause.clone())).unwrap();
-        for _ in 0..ROUNDS {
-            let (a_expired, b) = expire_notified_waiter(&pool, reuse);
-            assert_eq!(b, None, "the next waiter missed the free slot");
-            if a_expired { return; }
-        }
-        panic!("no waiter expired between its notice and the lock");
+    #[test]
+    fn expired_waiter_leaves_an_idle_session_to_the_next() {
+        let pool = SessionPool::with_connector(1, TIMEOUT, |_| session(false, None)).unwrap();
+        let mut lease = pool.checkout(TIMEOUT).unwrap();
+        let next = expire_notified_waiter(&pool, |state| {
+            let conn = lease.connection.take().unwrap();
+            assert!(state.recycle(&mut lease.held, conn, true, true, true).is_none());
+        });
+        assert_eq!(next, None);
     }
 
     #[test]
-    fn expired_waiter_passes_on_a_reset_session() { check_handoff(true); }
-
-    #[test]
-    fn expired_waiter_passes_on_a_free_slot() { check_handoff(false); }
+    fn expired_waiter_leaves_a_free_slot_to_the_next() {
+        let pool = SessionPool::with_connector(1, TIMEOUT, |_| session(false, None)).unwrap();
+        let mut lease = pool.checkout(TIMEOUT).unwrap();
+        drop(lease.connection.take());
+        let next = expire_notified_waiter(&pool, |state| assert!(state.retire(&mut lease.held)));
+        assert_eq!(next, None);
+    }
 }
