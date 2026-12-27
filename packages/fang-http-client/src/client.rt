@@ -141,13 +141,16 @@ impl<T:TimedTransport> Connection<T>{
         if !self.fill(budget)?{return Err(Error::Protocol);}
         let b=self.buffer[self.start];self.start+=1;Ok(b)
     }
-    fn line(&mut self,budget:&Budget<'_>)->Result<Vec<u8>,Error>{
-        let mut line=Vec::new();
+    /// Read one line into `line` without its CRLF. `charged` counts the bytes of its section, CRLFs included.
+    fn line(&mut self,line:&mut Vec<u8>,charged:&mut usize,limit:usize,budget:&Budget<'_>)->Result<(),Error>{
+        line.clear();
         loop{
             let b=self.byte(budget)?;
             if b==b'\r'{
                 if self.byte(budget)?!=b'\n'{return Err(Error::Protocol);}
-                return Ok(line);
+                if line.len()+2>limit-*charged{return Err(Error::Limit);}
+                *charged+=line.len()+2;
+                return Ok(());
             }
             if b==b'\n'{return Err(Error::Protocol);}
             if line.len()>=MAX_LINE{return Err(Error::Limit);}
@@ -155,18 +158,18 @@ impl<T:TimedTransport> Connection<T>{
         }
     }
     fn receive_head(&mut self,budget:&Budget<'_>,method:wire::Method)->Result<ResponseHead,Error>{
-        let mut charged=0usize;
+        let mut line=Vec::new();let mut charged=0usize;
         for _ in 0..MAX_INTERIM+1{
-            let mut block=Vec::new();
+            self.line(&mut line,&mut charged,MAX_HEAD,budget)?;
+            if line.is_empty(){return Err(Error::Protocol);}
+            let mut head=wire::HeadParser::new(&line);
             loop{
-                let line=self.line(budget)?;
-                let n=line.len()+2;
-                if n>MAX_HEAD-charged{return Err(Error::Limit);}
-                charged+=n;
-                block.extend_from_slice(&line);block.extend_from_slice(b"\r\n");
+                self.line(&mut line,&mut charged,MAX_HEAD,budget)?;
                 if line.is_empty(){break;}
+                // A bad line is reported after the last one, so limit, framing and I/O errors take precedence.
+                head=head.and_then(|head|head.field(&line));
             }
-            let head=wire::head(&block,method)?;
+            let head=head?.finish(method)?;
             if head.status()>=200{return Ok(head);}
             if !head.persistent(){return Err(Error::Protocol);}
         }
@@ -266,19 +269,16 @@ impl<T:TimedTransport> Response<'_,T>{
                         if self.connection.byte(&self.budget)?!=b'\r' || self.connection.byte(&self.budget)?!=b'\n'{return Err(Error::Protocol);}
                         self.chunk_end=false;
                     }
-                    let line=self.connection.line(&self.budget)?;
-                    if line.len()+2>MAX_CHUNK_META-self.chunk_meta{return Err(Error::Limit);}
-                    self.chunk_meta+=line.len()+2;
+                    let mut line=Vec::new();
+                    self.connection.line(&mut line,&mut self.chunk_meta,MAX_CHUNK_META,&self.budget)?;
                     let n=wire::chunk_size(&line)?;
                     if n==0{
                         let mut charged=0usize;
                         loop{
-                            let bytes=self.connection.line(&self.budget)?;
-                            if bytes.len()+2>MAX_TRAILERS-charged{return Err(Error::Limit);}
-                            charged+=bytes.len()+2;
-                            if bytes.is_empty(){break;}
+                            self.connection.line(&mut line,&mut charged,MAX_TRAILERS,&self.budget)?;
+                            if line.is_empty(){break;}
                             if self.trailers.len()>=32{return Err(Error::Limit);}
-                            self.trailers.push(wire::trailer(&bytes)?);
+                            self.trailers.push(wire::trailer(&line)?);
                         }
                         self.complete()?;return Ok(0);
                     }

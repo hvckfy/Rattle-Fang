@@ -23,8 +23,8 @@ Each I/O call receives the lesser of its configured stage timeout and the remain
 | Logical resource | Limit |
 | --- | --- |
 | Request/response head including interim heads | 16 KiB |
-| Individual head/chunk/trailer line | 4 KiB |
-| Initial fields / trailer fields | 64 / 32 |
+| Individual head/chunk/trailer line without its CRLF | 4 KiB; a received line counts as sent by the peer, a request field as `name: value` |
+| Initial fields / trailer fields | 64 / 32; a request includes its generated Host and Content-Length, so `add_header` accepts 62 |
 | Request target | 2 KiB |
 | Request or response body | 16 MiB, streamed in caller buffers |
 | Chunk count / cumulative chunk size-line bytes | 65,536 / 1 MiB |
