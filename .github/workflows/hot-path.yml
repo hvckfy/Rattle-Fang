@@ -1,0 +1,139 @@
+name: Ordinary request path
+
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'benchmarks/fang_server.rt'
+      - 'benchmarks/BUILD.bazel'
+      - 'benchmarks/MODULE.bazel'
+      - 'benchmarks/.bazelversion'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel'
+      - '.bazelversion'
+      - 'tools/hot-path/**'
+      - '.github/workflows/hot-path.yml'
+  # The result of master is what a pull request is compared with.
+  push:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'benchmarks/fang_server.rt'
+      - 'benchmarks/BUILD.bazel'
+      - 'benchmarks/MODULE.bazel'
+      - 'benchmarks/.bazelversion'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel'
+      - '.bazelversion'
+      - 'tools/hot-path/**'
+      - '.github/workflows/hot-path.yml'
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full commit hash to measure
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  budget:
+    name: Ordinary request path budget
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      REVISION: ${{ inputs.revision || github.event.pull_request.head.sha || github.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require a full commit hash
+        run: '[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      # Only the measurement and the budget come from here. On a pull request this is its merge with the base branch,
+      # like this workflow, so both are there even if the branch is older. The server is built from REVISION.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.REVISION }}
+          path: measured
+          persist-credentials: false
+      - name: Verify the measured checkout and test the measurement
+        run: |
+          test "$(git -C measured rev-parse HEAD)" = "$REVISION"
+          python3 -I tools/hot-path/test_hot_path.py
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse the restored proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the proof-enabled O3 server
+        working-directory: measured/benchmarks
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/fang_server"
+          sha256sum "$RUNNER_TEMP/fang_server"
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq valgrind
+          valgrind --version
+      - name: Measure one request
+        run: |
+          gcc -O1 -Wall -Wextra -Werror -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
+          python3 -I tools/hot-path/hot_path.py measure "$RUNNER_TEMP/fang_server" "$RUNNER_TEMP/loader" "$RUNNER_TEMP/hot-path"
+      - name: Fetch the latest result of master
+        if: github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Without an earlier result the budget still applies, and the report says that it has no comparison.
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/hot-path.yml/runs?branch=master&event=push&status=completed&per_page=1"
+          read -r run revision < <(gh api "$runs" --jq '.workflow_runs[0] | select(.) | "\(.id) \(.head_sha)"') || true
+          if [[ "${run:-}" =~ ^[0-9]+$ ]] && gh run download "$run" --repo "$GITHUB_REPOSITORY" --name hot-path --dir "$RUNNER_TEMP/master"; then
+            echo "PREVIOUS=$revision" >> "$GITHUB_ENV"
+          else
+            echo "::notice::No earlier result of master is available."
+          fi
+      - name: Check the budget
+        run: |
+          status=0
+          options=()
+          if [[ -n "${PREVIOUS:-}" ]]; then
+            options=(--previous "$RUNNER_TEMP/master/result.json" --revision "${PREVIOUS:0:8}")
+          fi
+          python3 -I tools/hot-path/hot_path.py check "$RUNNER_TEMP/hot-path/result.json" tools/hot-path/budget.json \
+            "${options[@]}" > "$RUNNER_TEMP/hot-path/summary.md" || status=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/hot-path/summary.md"
+          if ((status == 3)); then
+            echo "::error title=Ordinary request path over budget::See the step summary for the functions that changed and docs/CODE_STYLE.md for the procedure."
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: hot-path
+          path: |
+            ${{ runner.temp }}/hot-path/result.json
+            ${{ runner.temp }}/hot-path/summary.md
+          if-no-files-found: warn
+          retention-days: 90

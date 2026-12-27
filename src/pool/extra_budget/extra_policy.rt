@@ -31,3 +31,74 @@ pub(super) fn refund(selected: usize, other: usize) -> Option<usize>
     if sum > MAX_EXTRA as u128 || selected == 0 { return None; }
     Some(selected - 1)
 }
+
+
+/// Combine the two other kinds without wrap or an invented free slot.
+#[total]
+pub(super) fn combine(left: usize, right: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb (left + right) 1024) (Some (left + right)) None
+    }
+{
+    let total = left as u128 + right as u128;
+    if total > MAX_EXTRA as u128 { return None; }
+    Some(total as usize)
+}
+
+/// Conservative initialized body/wire and metadata/framing reservation.
+/// The higher layer must also bound actual metadata, body and wire copies.
+#[total]
+pub(super) fn completion_charge(body: usize, server_body_limit: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb server_body_limit 67108864)
+          (cond (leb body server_body_limit) (Some (body + body + 16512)) None)
+          None
+    }
+{
+    if server_body_limit > 67108864 || body > server_body_limit { return None; }
+    Some(body + body + 16512)
+}
+
+/// No partial charge on over-limit or overflowing aggregate.
+#[total]
+pub(super) fn reserve_bytes(charged: usize, amount: usize, limit: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb (charged + amount) limit) (Some (charged + amount)) None
+    }
+{
+    let aggregate = charged as u128 + amount as u128;
+    if aggregate > limit as u128 { return None; }
+    Some(aggregate as usize)
+}
+
+/// Refuse an inconsistent refund without underflowing.
+#[total]
+pub(super) fn refund_bytes(charged: usize, amount: usize) -> Option<usize>
+    ensures {
+        result ≡ cond (leb amount charged) (Some (charged - amount)) None
+    }
+{
+    if amount > charged { return None; }
+    Some(charged - amount)
+}
+
+/// Issuer-local one-shot identity. A new issuer may reuse numeric values,
+/// but the move-only owners cannot select another issuer or receiver.
+#[total]
+pub(super) fn next_nonce(last: u64) -> Option<u64>
+    ensures {
+        result ≡ cond (ltb last 18446744073709551615) (Some (last + 1)) None
+    }
+{
+    if last == u64::MAX { return None; }
+    Some(last + 1)
+}
+
+/// Only copy initialized bytes that fit the already charged body cap.
+#[total]
+pub(super) fn append_within(used: usize, addition: usize, cap: usize) -> bool
+    ensures { result ≡ leb (used + addition) cap }
+{
+    let total = used as u128 + addition as u128;
+    total <= cap as u128
+}
