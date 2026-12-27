@@ -2111,9 +2111,11 @@ FANG_SOURCE_PATHS = [
     "src/http2_session.rt",
     "src/http2_state.rt",
     "src/input_error.rt",
+    "src/input_error/report.rt",
     "src/json.rt",
     "src/json_bounds.rt",
     "src/json_record.rt",
+    "src/json_record/summary.rt",
     "src/json_tree.rt",
     "src/lib.rt",
     "src/mime.rt",
@@ -2129,6 +2131,7 @@ FANG_SOURCE_PATHS = [
     "src/protocol/framing.rt",
     "src/protocol/head_lines.rt",
     "src/protocol/multipart.rt",
+    "src/protocol/unsigned.rt",
     "src/readiness.rt",
     "src/referrer_policy.rt",
     "src/request_log.rt",
@@ -2138,6 +2141,7 @@ FANG_SOURCE_PATHS = [
     "src/stream_tests.rt",
     "src/suspend.rt",
     "src/text_input.rt",
+    "src/text_input/values.rt",
     "src/trusted_proxies.rt",
     "src/websocket.rt",
     "src/worker_policy.rt"
@@ -3031,10 +3035,11 @@ def verify(value, provider, target, ledger, head):
         # proof/spec inventory, without claiming its whole runtime proved.
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
-                           ("Framing.antt", "HeadLines.antt", "Html.antt", "Lib.antt", "Mime.antt"))
+                           ("Framing.antt", "HeadLines.antt", "Html.antt", "InputErrors.antt", "Lib.antt",
+                            "Mime.antt", "RecordErrors.antt", "TextInput.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("Framing.antt", "HeadLines.antt", "Html.antt", "Invariants.antt", "Lib.antt",
-                             "Mime.antt"))
+                            ("Framing.antt", "HeadLines.antt", "Html.antt", "InputErrors.antt",
+                             "Invariants.antt", "Lib.antt", "Mime.antt", "TextInput.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",

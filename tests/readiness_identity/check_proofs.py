@@ -197,6 +197,9 @@ NATIVE_NAMES = (
     "fang::http2_state::unstarted_and_partial_selected_frames_have_distinct_reset_accounting",
     "fang::http2_state::window_overflow_error_scope_and_closed_updates",
     "fang::input_error::collected_errors_are_bounded",
+    "fang::input_error::first_errors_are_kept_in_order",
+    "fang::input_error::only_rules_are_unprocessable",
+    "fang::input_error::unusual_paths_are_escaped_or_refused",
     "fang::json::admission_arithmetic_never_wraps_or_spends_the_closer",
     "fang::json::depth_counts_empty_and_nonempty_containers",
     "fang::json::explicit_document_limits_and_quote_expansion",
@@ -217,6 +220,7 @@ NATIVE_NAMES = (
     "fang::json_record::nested_output_keeps_the_document_limits",
     "fang::json_record::nested_values_make_one_valid_document",
     "fang::json_record::numbers_are_written_without_loss",
+    "fang::json_record::record_error_responses_have_exact_status_and_body",
     "fang::json_record::record_errors_separate_missing_duplicate_and_wrong_fields",
     "fang::json_record::record_fields_decode_to_owned_values",
     "fang::json_record::writer_keeps_order_and_reads_back",
@@ -378,6 +382,9 @@ NATIVE_NAMES = (
     "fang::stream_tests::unsupported_suppressed_and_replaced_producers_never_run",
     "fang::terminal_drain_progress_does_not_restart_total_budget",
     "fang::terminal_response_survives_kernel_buffered_pipeline_tail",
+    "fang::text_input::conversions_read_the_whole_value",
+    "fang::text_input::lookup_counts_exact_names_in_order",
+    "fang::text_input::repeated_names_are_refused_without_their_values",
     "fang::text_input::text_conversions_name_the_field",
     "fang::trusted_proxies::client_is_the_nearest_untrusted_hop",
     "fang::trusted_proxies::invalid_networks_are_rejected",
@@ -950,10 +957,12 @@ CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
 CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt",
-                       "specs/Html.antt", "specs/Mime.antt")
+                       "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
+                       "specs/RecordErrors.antt", "specs/TextInput.antt")
 LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
                      "proofs/HeadLines.antt", "proofs/Html.antt",
-                     "proofs/Invariants.antt", "proofs/Mime.antt")
+                     "proofs/InputErrors.antt", "proofs/Invariants.antt",
+                     "proofs/Mime.antt", "proofs/TextInput.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
@@ -3123,9 +3132,9 @@ def check_graph_data(graph):
 
         # The pinned root globs all local specs and proofs. Bind exactly the
         # named files of the current root to source artifact IDs, not just
-        # Lib.antt. Contracts read all three specs; the three Fang theorem
-        # actions read all four proofs. Only the nonlinked test theorem
-        # additionally reads the three original specs, via --spec.
+        # Lib.antt. Contracts read all the specs; the three Fang theorem
+        # actions read all the proofs. Only the nonlinked test theorem
+        # additionally reads the original specs, via --spec.
         expected = local_antt_sources(name)
         named_by_flag = {}
         local_ids = set()
