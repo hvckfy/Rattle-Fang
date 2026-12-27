@@ -13,7 +13,7 @@ const IDLE: u8 = b'I';
 const FAILED: u8 = b'E';
 const PARSED: &[u8] = b"1\0\0\0\x042\0\0\0\x04";
 /// Not the driver's 60-second maximum, so that a fixed limit is noticed.
-const LIMIT: Duration = Duration::from_secs(50);
+const LIMIT_SECONDS: u64 = 50;
 const SYNC: &[u8] = b"S\0\0\0\x04";
 
 fn frame(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
@@ -170,7 +170,9 @@ fn applied(count: u8) -> Vec<(i32, Vec<u8>)> {
 
 struct Peer(Arc<Mutex<Server>>);
 
-fn check_timeout(timeout: Duration) { assert!(timeout <= LIMIT && timeout.as_secs() >= 40); }
+fn check_timeout(timeout: Duration) {
+    assert!(timeout <= Duration::from_secs(LIMIT_SECONDS) && timeout.as_secs() >= LIMIT_SECONDS - 10);
+}
 
 impl Transport for Peer {
     fn read_with_timeout(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
@@ -198,7 +200,8 @@ impl Authenticator for Trust {
 
 fn connect(server: Server) -> (Session<Peer>, Arc<Mutex<Server>>) {
     let server = Arc::new(Mutex::new(server));
-    let session = Session::authenticate(Peer(server.clone()), "u", "d", &mut Trust, LIMIT, LIMIT).unwrap();
+    let limit = Duration::from_secs(LIMIT_SECONDS);
+    let session = Session::authenticate(Peer(server.clone()), "u", "d", &mut Trust, limit, limit).unwrap();
     server.lock().unwrap().request.clear(); // the startup message
     (session, server)
 }
