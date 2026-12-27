@@ -75,7 +75,7 @@ impl<T> Slots<T> {
         self.idle.len() + self.leased + self.reserved
     }
 
-    // Whether `acquire` would not wait.
+    // Whether `acquire` would not wait. Only the pool tests use it.
     #[total]
     pub(crate) fn available(&self) -> bool
         ensures {

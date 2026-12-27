@@ -94,6 +94,13 @@ jobs:
               test ! -s "$ledger"
             fi
           done
+      - name: Keep the native test log
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fang-postgres-test-log-${{ github.run_attempt }}
+          path: packages/fang-postgres/bazel-testlogs/protocol_test/test.log
+          retention-days: 30
       - name: Exercise malformed peer and deadline cases
         working-directory: packages/fang-postgres
         run: timeout 30 ./bazel-bin/peer_test

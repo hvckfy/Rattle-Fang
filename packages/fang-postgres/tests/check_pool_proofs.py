@@ -19,6 +19,8 @@ CASES = [
     ("new_extended", "capacity > MAX_EXTENDED_CONNECTIONS", "capacity > MAX_CONNECTIONS"),
     ("new_extended", "capacity == 0 || capacity > MAX_EXTENDED_CONNECTIONS", "capacity > MAX_EXTENDED_CONNECTIONS"),
     ("live", "self.idle.len() + self.leased + self.reserved", "self.idle.len() + self.leased"),
+    ("available", "!self.idle.is_empty() || self.live() < self.capacity", "self.live() < self.capacity"),
+    ("available", "self.live() < self.capacity", "self.live() <= self.capacity"),
     ("acquire", "self.reserved += 1;", "self.leased += 1;"),
     ("publish", "!idle || !timely { return None;", "!idle { return None;"),
     ("publish", "!idle || !timely { return None;", "!timely { return None;"),
