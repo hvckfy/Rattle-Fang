@@ -148,6 +148,8 @@ impl Input {
 }
 
 // Bytes in next..end belong to this connection, not necessarily this message.
+// Not inlined, so that the exchange loop does not keep this frame while a handler runs.
+#[inline(never)]
 fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: Instant, routed: bool,
     config: &ServerConfig, may_read: F, allow_upgrade: bool) -> Option<(Head, Progress)> {
     let mut head = Head::new(routed);
@@ -168,6 +170,8 @@ fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &
 }
 
 /// Complete a request with its whole body. Other decisions stay as they are.
+// Not inlined for the same reason as `read_head`.
+#[inline(never)]
 fn read_body<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: Instant, config: &ServerConfig,
     held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {
     let (version, mut request) = match decision {
