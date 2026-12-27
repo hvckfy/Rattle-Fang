@@ -26,6 +26,7 @@ typedef struct {
     sqlite3_stmt *stmt;
     bool row, done, internal_tx, poisoned;
     size_t params, bound, bind_bytes;
+    int width; /* Columns of the first row, or 0 before it. */
     unsigned ticks;
 } slot;
 static slot slots[SLOTS];
@@ -69,7 +70,7 @@ static int32_t release(slot *s, int32_t rc) {
 }
 static void finish(slot *s) {
     if (s->stmt) sqlite3_finalize(s->stmt);
-    s->stmt=NULL; s->row=false; s->done=false; s->params=0; s->bound=0; s->bind_bytes=0;
+    s->stmt=NULL; s->row=false; s->done=false; s->params=0; s->bound=0; s->bind_bytes=0; s->width=0;
 }
 static int progress(void *context) {
     slot *s=context;
@@ -202,6 +203,14 @@ int32_t fang_sqlite_step(uint64_t id) {
     if (!s->stmt || s->done || s->bound!=s->params) return release(s,F_STATE);
     int rc=sqlite3_step(s->stmt);
     s->row=rc==SQLITE_ROW; s->done=rc!=SQLITE_ROW;
+    if (s->row) {
+        /* The first step can recompile the statement with another width. The
+           caller sizes and charges every row by the first one, so refuse a
+           later row that differs. */
+        int width=sqlite3_column_count(s->stmt);
+        if (!s->width) s->width=width;
+        if (width!=s->width) { s->row=false; s->done=true; return release(s,F_DATA); }
+    }
     return release(s,result(rc));
 }
 int32_t fang_sqlite_columns(uint64_t id) {
@@ -233,12 +242,13 @@ int32_t fang_sqlite_cell(uint64_t id,size_t i,int32_t *kind,int64_t *integer,dou
     if (!kind || !integer || !real) return F_INPUT;
     *kind=0; *integer=0; *real=0.0;
     slot *s=acquire(id); if (!s) return F_CLOSED;
-    switch (cell_type(s,i)) {
+    int type=cell_type(s,i);
+    switch (type) {
     case SQLITE_NULL: return release(s,0);
     case SQLITE_INTEGER: *kind=1; *integer=sqlite3_column_int64(s->stmt,(int)i); return release(s,0);
     case SQLITE_FLOAT: *kind=2; *real=sqlite3_column_double(s->stmt,(int)i); return release(s,0);
     case SQLITE_TEXT: case SQLITE_BLOB: {
-        int type=cell_type(s,i), n=0; const void *p=NULL;
+        int n=0; const void *p=NULL;
         int32_t rc=bytes(s,i,type,&p,&n);
         if (rc!=F_OK) return release(s,rc);
         *kind=type==SQLITE_TEXT ? 3 : 4;
