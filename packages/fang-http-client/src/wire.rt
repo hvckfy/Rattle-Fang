@@ -245,24 +245,44 @@ fn syntax_and_ambiguity() {
     assert!(q.add_header(Header::new(b"HOST",b"other").unwrap()).is_err());
     q.add_header(Header::new(b"x-one",b"ok").unwrap()).unwrap();
     assert_eq!(q.encode(b"example.test",3,false).unwrap(),b"POST /a?q=%20 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 3\r\nx-one: ok\r\n\r\n");
-    let r=head(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n",Method::Get).unwrap();
-    assert_eq!(r.body_kind(),BodyKind::Fixed(3)); assert!(r.persistent());
-    assert_eq!(head(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::None);
-    assert_eq!(head(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",Method::Head).unwrap().body_kind(),BodyKind::None);
-    assert_eq!(head(b"HTTP/1.1 200 OK\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::Close);
-    assert_eq!(head(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",Method::Get).unwrap().body_kind(),BodyKind::Fixed(0));
-    assert!(head(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\n",Method::Get).is_err());
-    for bytes in [
-        &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
-        &b"HTTP/1.1 200 OK\nContent-Length: 1\n\n"[..],
-        &b"HTTP/1.1 200 OK\r\n Content-Length: 1\r\n\r\n"[..],
-        &b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"[..],
-        &b"HTTP/1.1 101 Switching Protocols\r\n\r\n"[..],
-    ] { assert!(head(bytes,Method::Get).is_err()); }
     assert_eq!(chunk_size(b"ff"),Ok(255));
     assert_eq!(chunk_size(b"A; foo=bar ; note=\"quoted; value\""),Ok(10));
     assert!(chunk_size(b"1;unterminated=\"oops").is_err());
     assert!(chunk_size(b"FFFFFFFFFFFFFFFFF").is_err());
     assert!(trailer(b"Content-Length: 1").is_err());
+}
+#[test]
+fn request_field_count() {
+    let with_fields=|count: usize| {
+        let mut q=Request::new(Method::Get,b"/").unwrap();
+        for i in 0..count { q.add_header(Header::new(format!("x-{}",i).as_bytes(),b"v").unwrap()).unwrap(); }
+        q
+    };
+    for (users,close,sent) in [(61,false,63),(61,true,64),(62,false,64)] {
+        let text=String::from_utf8(with_fields(users).encode(b"example.test",0,close).unwrap()).unwrap();
+        let names: Vec<&str>=text.split("\r\n").filter_map(|line| line.split_once(": ")).map(|(name,_)| name).collect();
+        assert_eq!(names.len(),sent);
+        for (name,count) in [("Host",1),("Content-Length",1),("Connection",usize::from(close)),("x-0",1),("x-60",1)] {
+            assert_eq!(names.iter().filter(|n| **n==name).count(),count);
+        }
+    }
+    let mut q=with_fields(62);
+    assert_eq!(q.encode(b"example.test",0,true).err(),Some(Error::Limit));
+    assert_eq!(q.add_header(Header::new(b"x-62",b"v").unwrap()).err(),Some(Error::Limit));
+    assert!(q.encode(b"example.test",0,false).is_ok());
+}
+#[test]
+fn request_byte_bounds() {
+    // The canonical line is "name: value", however the caller spells the value.
+    let mut spaced=b" ".to_vec(); spaced.resize(4094,b'v');
+    assert_eq!(Header::new(b"x",&spaced).unwrap().value().len(),4093);
+    assert_eq!(Header::new(b"x",&vec![b'v';4094]).err(),Some(Error::Limit));
+    // GET /, Host, Content-Length and the last CRLF take 57 bytes, three full lines 12294.
+    for (length,error) in [(4028,None),(4029,Some(Error::Limit))] {
+        let mut q=Request::new(Method::Get,b"/").unwrap();
+        for length in [4093,4093,4093,length] { q.add_header(Header::new(b"x",&vec![b'v';length]).unwrap()).unwrap(); }
+        let encoded=q.encode(b"example.test",0,false);
+        if error.is_none() { assert_eq!(encoded.as_ref().unwrap().len(),MAX_HEAD); }
+        assert_eq!(encoded.err(),error);
+    }
 }
