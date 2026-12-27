@@ -173,8 +173,8 @@ impl Statement<'_> {
             if code != 1 { return Err(error(code)); }
             if rows.len() >= MAX_ROWS { return Err(Error::Limit); }
             // The first step can recompile the statement for a schema that
-            // another session changed. Only its row has the actual width,
-            // which then holds until the end of the result.
+            // another session changed. Only its row has the actual width.
+            // The shim refuses a later row with a different one.
             if rows.is_empty() { columns = self.columns()?; }
             charged = charge::add_row(charged, columns).ok_or(Error::Limit)?;
             let mut row = Vec::with_capacity(columns);

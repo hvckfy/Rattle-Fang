@@ -26,6 +26,7 @@ typedef struct {
     sqlite3_stmt *stmt;
     bool row, done, internal_tx, poisoned;
     size_t params, bound, bind_bytes;
+    int width; /* Columns of the first row, or 0 before it. */
     unsigned ticks;
 } slot;
 static slot slots[SLOTS];
@@ -69,7 +70,7 @@ static int32_t release(slot *s, int32_t rc) {
 }
 static void finish(slot *s) {
     if (s->stmt) sqlite3_finalize(s->stmt);
-    s->stmt=NULL; s->row=false; s->done=false; s->params=0; s->bound=0; s->bind_bytes=0;
+    s->stmt=NULL; s->row=false; s->done=false; s->params=0; s->bound=0; s->bind_bytes=0; s->width=0;
 }
 static int progress(void *context) {
     slot *s=context;
@@ -202,6 +203,14 @@ int32_t fang_sqlite_step(uint64_t id) {
     if (!s->stmt || s->done || s->bound!=s->params) return release(s,F_STATE);
     int rc=sqlite3_step(s->stmt);
     s->row=rc==SQLITE_ROW; s->done=rc!=SQLITE_ROW;
+    if (s->row) {
+        /* The first step can recompile the statement with another width. The
+           caller sizes and charges every row by the first one, so refuse a
+           later row that differs. */
+        int width=sqlite3_column_count(s->stmt);
+        if (!s->width) s->width=width;
+        if (width!=s->width) { s->row=false; s->done=true; return release(s,F_DATA); }
+    }
     return release(s,result(rc));
 }
 int32_t fang_sqlite_columns(uint64_t id) {

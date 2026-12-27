@@ -43,7 +43,7 @@ SQLite prepares a statement from the schema that its connection has cached. If a
 - `query` reads the column count when the first row is available, before it charges or allocates that row. The rows have the actual shape, and the charge covers every returned cell. The limit of 64 columns is still checked at prepare, before the first step.
 - If the new shape has more than 64 columns or the table is gone, `query` returns `Error::InvalidInput`. If another session holds the lock, it returns `Error::Busy`. No rows are returned with an error.
 - After the first step, `query` also refuses a width of 0 or more than 64 with `Error::InvalidData`. This check is preventive: in the tests the engine refuses such a statement before it returns a row.
-- The width of the first row holds for the whole result. A read that has started keeps its snapshot: with a rollback journal the other session's change is refused as busy, and in WAL mode it applies to the next query. The tests check this for the pinned engine; the adapter does not check the width of each later row.
+- Every row has the width of the first one. The shim reads the column count again on each step and refuses a row with a different width with `Error::InvalidData`. This check is preventive too: SQLite documents [isolation](https://www.sqlite.org/isolation.html) of a started read from other connections, but not a stable column count, and no test has seen the engine change it. In the tests, a change that another session makes between two rows is refused as busy with a rollback journal, and applies to the next query in WAL mode.
 - The adapter does not report that the schema changed. Name the columns in the SQL if the application depends on their number or order.
 
 ## Provenance and guarantee boundary

@@ -141,8 +141,8 @@ static void check_busy(uint64_t reader,uint64_t writer,const char *path) {
     assert(sqlite3_close(owner)==SQLITE_OK);
     check_query_width(reader,3);
 }
-/* A started read keeps its snapshot, so the width of its first row holds for
- * every later row. A rollback journal refuses the change; WAL admits it. */
+/* In these two schedules a started read keeps its width. A rollback
+ * journal refuses the change; WAL admits it. */
 static void check_change_between_rows(uint64_t reader,uint64_t writer,int32_t change) {
     reset(writer,reader);
     prepare(reader,SHAPE,true);

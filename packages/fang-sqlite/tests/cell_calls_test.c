@@ -9,9 +9,14 @@
 typedef struct { int locks,counts,types,values,lengths; } calls;
 static calls seen;
 static const int *forced_length;
+static const int *forced_width;
 
 static int counted_lock(pthread_mutex_t *m) { ++seen.locks; return pthread_mutex_lock(m); }
-static int counted_count(sqlite3_stmt *s) { ++seen.counts; return sqlite3_column_count(s); }
+static int counted_count(sqlite3_stmt *s) {
+    ++seen.counts;
+    int n=sqlite3_column_count(s);
+    return forced_width ? *forced_width : n;
+}
 static int counted_type(sqlite3_stmt *s,int i) { ++seen.types; return sqlite3_column_type(s,i); }
 static const unsigned char *counted_text(sqlite3_stmt *s,int i) {
     ++seen.values; return sqlite3_column_text(s,i);
@@ -83,6 +88,26 @@ static void check_refused_length(int length) {
     check_calls((calls){.locks=1,.counts=1,.types=1,.values=1,.lengths=1});
     fang_sqlite_finish(db);
 }
+/* The engine is not known to change the width between rows, so force it. */
+static void check_changed_width(int width) {
+    int32_t kind;
+    first_row("SELECT 1,2 UNION ALL SELECT 3,4");
+    forced_width=&width;
+    assert(fang_sqlite_step(db)==F_DATA);
+    forced_width=NULL;
+    assert(cell(&kind)==F_STATE);
+    assert(fang_sqlite_step(db)==F_STATE);
+    fang_sqlite_finish(db);
+}
+/* Each row costs one lock and one width read, besides its cells. */
+static void check_row_calls(void) {
+    first_row("SELECT 1,2 UNION ALL SELECT 3,4");
+    assert(fang_sqlite_step(db)==F_ROW);
+    check_calls((calls){.locks=1,.counts=1});
+    assert(fang_sqlite_step(db)==F_DONE);
+    check_calls((calls){.locks=2,.counts=1});
+    fang_sqlite_finish(db);
+}
 /* The engine expands this zeroblob when its bytes are first asked for. With a
  * constant size it would already do so in the step. */
 static void check_refused_allocation(void) {
@@ -111,6 +136,9 @@ int main(void) {
     check_refused_length((int)MAX_VALUE+1);
     check_refused_length(-2);
     check_refused_allocation();
+    check_row_calls();
+    check_changed_width(3);
+    check_changed_width(1);
     fang_sqlite_close(db);
     return 0;
 }
