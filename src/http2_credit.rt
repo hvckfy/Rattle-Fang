@@ -325,8 +325,7 @@ impl Outbound {
         ensures {
             cond result
                 ((self.new.id ≡ 0) × (self.new.window ≡ self.old.window)
-                 × (self.new.started ≡ false) × (self.new.bytes ≡ 0)
-                 × (self.old.bytes ≤ self.old.window → self.new.window ≡ self.old.window - self.old.bytes + self.old.bytes))
+                 × (self.new.started ≡ false) × (self.new.bytes ≡ 0))
                 (self.new ≡ self.old)
         }
     {
