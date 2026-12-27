@@ -164,14 +164,28 @@ pub fn quote_json_string(bytes: &[u8]) -> Result<Vec<u8>, JsonError> {
 
 /// Quote one string with an explicit encoded-byte ceiling, including both quotes and every escape.
 pub fn quote_json_string_with_limits(bytes: &[u8], limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
-    let maximum = limits.max_bytes();
-    if !json_bounds::fits_append(maximum, 0, 0, bytes.len(), 1) { return Err(JsonError::TooLarge); }
+    check_text(bytes, limits)?;
+    let mut out = Vec::new();
+    append_quoted(&mut out, bytes, limits.max_bytes())?;
+    Ok(out)
+}
+
+/// Refuse text that cannot fit an empty document of this limit, and then text that is not UTF-8.
+pub(crate) fn check_text(bytes: &[u8], limits: JsonLimits) -> Result<(), JsonError> {
+    if !json_bounds::fits_append(limits.max_bytes(), 0, 0, bytes.len(), 1) { return Err(JsonError::TooLarge); }
     std::str::from_utf8(bytes).map_err(|_| JsonError::Invalid)?;
+    Ok(())
+}
+
+/// Quote checked text at the end of `out`, which can grow to `maximum` bytes.
+/// A failed call can leave a part of the string in `out`.
+pub(crate) fn append_quoted(out: &mut Vec<u8>, bytes: &[u8], maximum: usize) -> Result<(), JsonError> {
+    if !json_bounds::fits_append(maximum, out.len(), 0, bytes.len(), 1) { return Err(JsonError::TooLarge); }
     let digits = b"0123456789abcdef";
-    let mut out = vec![b'"'];
     // Both quotes have already been admitted. Debit only the bytes emitted
     // inside them: remaining is always maximum - 1 - out.len().
-    let mut remaining = maximum - 2;
+    let mut remaining = maximum - out.len() - 2;
+    out.push(b'"');
     for &b in bytes {
         let size = match b { b'"' | b'\\' => 2, 0..=31 => 6, _ => 1 };
         if !json_bounds::admits(size, remaining) { return Err(JsonError::TooLarge); }
@@ -187,7 +201,7 @@ pub fn quote_json_string_with_limits(bytes: &[u8], limits: JsonLimits) -> Result
         }
     }
     out.push(b'"');
-    Ok(out)
+    Ok(())
 }
 
 pub(crate) struct Cursor<'a> {
@@ -656,5 +670,23 @@ fn quote_credit_matches_all_escape_widths_and_closer() {
             let short = JsonLimits::new(expected.len() - 1).unwrap();
             assert!(matches!(quote_json_string_with_limits(raw, short), Err(JsonError::TooLarge)));
         }
+    }
+}
+
+#[test]
+fn appended_text_is_charged_to_the_bytes_already_written() {
+    let mut out = b"[0,".to_vec();
+    // Text that cannot fit even without escapes writes nothing.
+    assert!(matches!(append_quoted(&mut out, b"abc", 7), Err(JsonError::TooLarge)));
+    assert_eq!(out.as_slice(), b"[0,");
+    append_quoted(&mut out, b"abc", 8).unwrap();
+    assert_eq!(out.as_slice(), b"[0,\"abc\"");
+    assert!(matches!(append_quoted(&mut b"[0,".to_vec(), b"a\n", 11), Err(JsonError::TooLarge)));
+    let mut out = b"[0,".to_vec();
+    append_quoted(&mut out, b"a\n", 12).unwrap();
+    assert_eq!(out.as_slice(), b"[0,\"a\\u000a\"");
+    // `out` can already be at or above the maximum.
+    for maximum in 0..=4 {
+        assert!(matches!(append_quoted(&mut b"[0,".to_vec(), b"", maximum), Err(JsonError::TooLarge)));
     }
 }

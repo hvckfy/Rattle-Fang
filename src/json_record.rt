@@ -2,8 +2,8 @@ use crate::json::DEPTH_LIMIT;
 use crate::json_bounds;
 #[cfg(test)]
 use crate::JsonTree;
-use crate::{quote_json_string_with_limits, ApplicationError, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText,
-    Response, Status};
+use crate::json::{append_quoted, check_text, parse_integer};
+use crate::{ApplicationError, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText, Response, Status};
 #[cfg(test)]
 use crate::BODY_LIMIT;
 
@@ -79,17 +79,14 @@ impl<'a> JsonObject<'a> {
 
     /// Convert a required number without a fraction or exponent.
     pub fn integer(&self, name: &'static str) -> Result<i64, JsonRecordError> {
-        match self.document.field_i64(name) {
-            Ok(value) => value.ok_or(JsonRecordError::Missing(name)),
-            Err(JsonIntegerError::Lookup(error)) => Err(lookup_error(name, error)),
-            Err(JsonIntegerError::NotNumber | JsonIntegerError::NotInteger) => Err(JsonRecordError::WrongType(name)),
-            Err(JsonIntegerError::OutOfRange) => Err(JsonRecordError::OutOfRange(name)),
-        }
+        decode_integer(name, &self.required(name)?)
     }
 
     pub fn optional_integer(&self, name: &'static str) -> Result<Option<i64>, JsonRecordError> {
-        if self.optional(name)?.is_none() { return Ok(None); }
-        Ok(Some(self.integer(name)?))
+        match self.optional(name)? {
+            Some(value) => Ok(Some(decode_integer(name, &value)?)),
+            None => Ok(None),
+        }
     }
 
     /// Accept exactly `true` or `false`.
@@ -134,6 +131,14 @@ fn decode_string(name: &'static str, value: &JsonText) -> Result<Vec<u8>, JsonRe
     value.decode_string().map_err(|_| JsonRecordError::WrongType(name))
 }
 
+fn decode_integer(name: &'static str, value: &JsonText) -> Result<i64, JsonRecordError> {
+    parse_integer(value.as_bytes()).map_err(|error| match error {
+        JsonIntegerError::Lookup(error) => lookup_error(name, error),
+        JsonIntegerError::NotNumber | JsonIntegerError::NotInteger => JsonRecordError::WrongType(name),
+        JsonIntegerError::OutOfRange => JsonRecordError::OutOfRange(name),
+    })
+}
+
 fn decode_boolean(name: &'static str, value: &JsonText) -> Result<bool, JsonRecordError> {
     match value.as_bytes() {
         b"true" => Ok(true),
@@ -156,9 +161,9 @@ impl JsonWriter {
     pub fn with_limits(limits: JsonLimits) -> Self { Self { members: Container::new(b'{', limits) } }
 
     /// Quote UTF-8 bytes.
-    pub fn string(self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
-        let text = quote_json_string_with_limits(value, self.members.limits)?;
-        self.member(name, &text)
+    pub fn string(mut self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
+        self.members.append_string(Some(name), value)?;
+        Ok(self)
     }
 
     pub fn integer(self, name: &str, value: i64) -> Result<Self, JsonError> {
@@ -192,8 +197,7 @@ impl JsonWriter {
     pub fn finish(self) -> Vec<u8> { self.members.close(b'}') }
 
     fn member(mut self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
-        let key = quote_json_string_with_limits(name.as_bytes(), self.members.limits)?;
-        self.members.append(Some(&key), value)?;
+        self.members.append(Some(name), value)?;
         Ok(self)
     }
 }
@@ -210,9 +214,9 @@ impl JsonArray {
     pub fn with_limits(limits: JsonLimits) -> Self { Self { elements: Container::new(b'[', limits) } }
 
     /// Quote UTF-8 bytes.
-    pub fn string(self, value: &[u8]) -> Result<Self, JsonError> {
-        let text = quote_json_string_with_limits(value, self.elements.limits)?;
-        self.element(&text)
+    pub fn string(mut self, value: &[u8]) -> Result<Self, JsonError> {
+        self.elements.append_string(None, value)?;
+        Ok(self)
     }
 
     pub fn integer(self, value: i64) -> Result<Self, JsonError> { self.element(value.to_string().as_bytes()) }
@@ -247,7 +251,7 @@ impl JsonArray {
 }
 
 struct Container {
-    // Always leaves room for the closing delimiter.
+    // Leaves room for the closing delimiter unless a call failed, which consumes the writer.
     out: Vec<u8>,
     // Container levels, this one included.
     depth: usize,
@@ -263,19 +267,35 @@ impl Container {
         Ok(())
     }
 
-    fn append(&mut self, key: Option<&[u8]>, value: &[u8]) -> Result<(), JsonError> {
+    fn append(&mut self, name: Option<&str>, value: &[u8]) -> Result<(), JsonError> {
+        self.begin(name, value.len())?;
+        self.out.extend_from_slice(value);
+        Ok(())
+    }
+
+    /// Quote the value in place. Text that is not UTF-8 is `Invalid` even if no room is left for it.
+    fn append_string(&mut self, name: Option<&str>, value: &[u8]) -> Result<(), JsonError> {
+        check_text(value, self.limits)?;
+        self.begin(name, value.len() + 2)?;
+        append_quoted(&mut self.out, value, self.limits.max_bytes() - 1)
+    }
+
+    /// Write the comma and the name, and keep room for `value_bytes` and the closing delimiter.
+    fn begin(&mut self, name: Option<&str>, value_bytes: usize) -> Result<(), JsonError> {
+        let maximum = self.limits.max_bytes();
         let is_first = self.out.len() == 1;
         let comma = if is_first { 0 } else { 1 };
-        let (key_bytes, colon) = match key { Some(name) => (name.len(), 1), None => (0, 0) };
-        if !json_bounds::fits_append(self.limits.max_bytes(), self.out.len(), key_bytes, value.len(), comma + colon) {
+        // A name has two quotes and a colon. Its escapes are charged when it is quoted.
+        let (name_bytes, syntax) = match name { Some(name) => (name.len(), 3), None => (0, 0) };
+        if !json_bounds::fits_append(maximum, self.out.len(), name_bytes, value_bytes, comma + syntax) {
             return Err(JsonError::TooLarge);
         }
         if !is_first { self.out.push(b','); }
-        if let Some(name) = key {
-            self.out.extend_from_slice(name);
+        if let Some(name) = name {
+            // The colon and the closing delimiter follow the name.
+            append_quoted(&mut self.out, name.as_bytes(), maximum - value_bytes - 2)?;
             self.out.push(b':');
         }
-        self.out.extend_from_slice(value);
         Ok(())
     }
 
@@ -310,6 +330,28 @@ fn record_fields_decode_to_owned_values() {
         assert!(none.optional_integer("x").unwrap().is_none());
         assert!(none.optional_boolean("x").unwrap().is_none());
     }
+}
+
+#[test]
+fn optional_integers_keep_the_errors_of_required_ones() {
+    let accepted: &[(&[u8], i64)] = &[(b"{\"x\":0}", 0), (b"{\"x\":-0}", 0), (b"{\"y\":[],\"\\u0078\": 7 }", 7),
+        (b"{\"x\":-9223372036854775808}", i64::MIN), (b"{\"x\":9223372036854775807}", i64::MAX)];
+    for &(text, expected) in accepted {
+        assert_eq!(object(text).optional_integer("x").unwrap(), Some(expected));
+        assert_eq!(object(text).integer("x").unwrap(), expected);
+    }
+    for text in [b"{\"x\":1.0}".as_slice(), b"{\"x\":1e3}", b"{\"x\":99999999999999999999.5}", b"{\"x\":\"1\"}",
+        b"{\"x\":true}", b"{\"x\":[1]}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::WrongType("x"))));
+        assert!(matches!(object(text).integer("x"), Err(JsonRecordError::WrongType("x"))));
+    }
+    for text in [b"{\"x\":9223372036854775808}".as_slice(), b"{\"x\":-9223372036854775809}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::OutOfRange("x"))));
+    }
+    for text in [b"{\"x\":null,\"x\":1}".as_slice(), b"{\"x\":1,\"x\":null}", b"{\"x\":\"a\",\"\\u0078\":1}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::Duplicate("x"))));
+    }
+    assert!(matches!(object(b"[]").optional_integer("x"), Err(JsonRecordError::NotObject)));
 }
 
 #[test]
@@ -371,6 +413,44 @@ fn writer_limit_covers_the_complete_document() {
     assert_eq!(JsonWriter::new().string("a", &value).unwrap().finish().len(), BODY_LIMIT);
     value.push(b'x');
     assert!(matches!(JsonWriter::new().string("a", &value), Err(JsonError::TooLarge)));
+}
+
+#[test]
+fn full_containers_refuse_more_text() {
+    // `["` and `"]` take 4 bytes.
+    let full = || JsonArray::new().string(&vec![b'x'; BODY_LIMIT - 4]).unwrap();
+    assert_eq!(full().finish().len(), BODY_LIMIT);
+    assert!(matches!(full().string(&vec![b'x'; BODY_LIMIT - 2]), Err(JsonError::TooLarge)));
+    assert!(matches!(full().string(b""), Err(JsonError::TooLarge)));
+    // Text that fits an empty document is checked for UTF-8 before the space that is left.
+    assert!(matches!(full().string(b"\xff"), Err(JsonError::Invalid)));
+    assert!(matches!(full().string(&vec![0xff; BODY_LIMIT - 2]), Err(JsonError::Invalid)));
+    assert!(matches!(full().string(&vec![0xff; BODY_LIMIT - 1]), Err(JsonError::TooLarge)));
+    let small = JsonLimits::new(8).unwrap();
+    assert!(matches!(JsonWriter::with_limits(small).string("long name", b"\xff"), Err(JsonError::Invalid)));
+    assert!(matches!(JsonWriter::with_limits(small).string("long name", b""), Err(JsonError::TooLarge)));
+}
+
+#[cfg(test)]
+fn escaped_object(max_bytes: usize) -> Result<JsonWriter, JsonError> {
+    JsonWriter::with_limits(JsonLimits::new(max_bytes).unwrap())
+        .string("\x01", b"\"\xc3\xa9")?.string("\\", b"\x02")?.integer("\n", 7)
+}
+
+#[cfg(test)]
+fn escaped_array(max_bytes: usize) -> Result<JsonArray, JsonError> {
+    JsonArray::with_limits(JsonLimits::new(max_bytes).unwrap()).string(b"\x01\xc3\xa9")?.null()?.string(b"\\")
+}
+
+#[test]
+fn escapes_in_names_and_values_share_one_budget() {
+    let text = b"{\"\\u0001\":\"\\\"\xc3\xa9\",\"\\\\\":\"\\u0002\",\"\\u000a\":7}";
+    assert_eq!(escaped_object(text.len()).unwrap().finish().as_slice(), text);
+    for max_bytes in 2..text.len() { assert!(matches!(escaped_object(max_bytes), Err(JsonError::TooLarge))); }
+
+    let text = b"[\"\\u0001\xc3\xa9\",null,\"\\\\\"]";
+    assert_eq!(escaped_array(text.len()).unwrap().finish().as_slice(), text);
+    for max_bytes in 2..text.len() { assert!(matches!(escaped_array(max_bytes), Err(JsonError::TooLarge))); }
 }
 
 #[test]
