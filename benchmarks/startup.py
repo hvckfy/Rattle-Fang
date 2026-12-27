@@ -87,8 +87,6 @@ def analyze(row, output):
     row["phases"] = phases(raw, row["clients"], REQUESTS // row["clients"], BATCH,
                            trace=options["trace"], rate=options.get("rate", 0), stagger_ms=options["stagger_ms"])
     metrics = run.latency_metrics(row)
-    if row["measurement"]["server_cpu_window"]["delta_ticks"] == 0:
-        metrics["server_cpu_us_per_request"] = None
     for name, phase in row["phases"].items():
         for p in ("p50_ms", "p95_ms", "p99_ms"):
             metrics[f"{name}_{p}"] = phase[p]

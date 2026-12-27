@@ -86,11 +86,22 @@ def cpu_snapshot(pid):
         return None
 
 
+def measured_ticks(ticks):
+    """Return a CPU difference in clock ticks, or None if it is missing or below one tick."""
+    return ticks if ticks is not None and ticks > 0 else None
+
+
+def server_cpu_us_per_request(phase):
+    window = phase["server_cpu_window"]
+    ticks = measured_ticks(window["delta_ticks"])
+    return None if ticks is None else 1e6 * ticks / window["ticks_per_second"] / phase["successes"]
+
+
 def cpu_percent(before, after):
     if before is None or after is None:
         return unavailable("server CPU counters were not readable")
-    ticks = after[0] - before[0]
-    if ticks <= 0:
+    ticks = measured_ticks(after[0] - before[0])
+    if ticks is None:
         return unavailable("server CPU delta is below the procfs clock-tick resolution")
     return observed(100 * ticks / os.sysconf("SC_CLK_TCK") / (after[1] - before[1]))
 
@@ -480,6 +491,43 @@ def rated_connections(clients, per_client, batch):
 
 HEARTBEAT_NS = 100_000  # The interval in the client.
 HEARTBEAT_FIELDS = ("heartbeat_ns", "heartbeat_expirations", "heartbeat_error")
+RATED_PARTS = ("blocked_ns", "late_ns", "dial_ns")
+MIXED_PARTS = ("fast_latency_ns", "wait_latency_ns")
+SLOWEST_PERCENT_RULE = "ceil(count / 100) requests, ties to the earlier request"
+
+
+def check_client_result(raw, expected, *, mixed, rated):
+    """Reject malformed client output before it is sorted. Failed and missing requests are valid output."""
+    if not isinstance(raw, dict):
+        raise ValueError("invalid client result: not an object")
+
+    def integers(name, values, minimum, maximum):
+        if not isinstance(values, list) or any(type(value) is not int or not minimum <= value <= maximum for value in values):
+            raise ValueError(f"invalid client result: {name}")
+        return values
+
+    elapsed, = integers("elapsed_ns", [raw.get("elapsed_ns")], 1, 2**63 - 1)
+    integers("connections", [raw.get("connections")], 0, 2**63 - 1)
+    errors = raw.get("errors")
+    if not isinstance(errors, list) or not all(isinstance(error, str) for error in errors):
+        raise ValueError("invalid client result: errors")
+    latencies = integers("latency_ns", raw.get("latency_ns"), 1, elapsed)
+    if len(latencies) > expected:
+        raise ValueError(f"invalid client result: {len(latencies)} latencies for {expected} requests")
+    # The client leaves out empty lists.
+    fast, waiting = (integers(name, raw.get(name, []), 1, elapsed) for name in MIXED_PARTS)
+    if sorted(fast + waiting) != (sorted(latencies) if mixed else []):
+        raise ValueError("invalid client result: the mixed latencies are not those of all requests")
+    parts = [integers(name, raw.get(name, []), 0, elapsed) for name in RATED_PARTS]
+    if any(len(part) != (len(latencies) if rated else 0) for part in parts):
+        raise ValueError("invalid client result: incomplete or unexpected request timings")
+    if any(sum(times) > latency for latency, *times in zip(latencies, *parts)):
+        raise ValueError("invalid client result: request timings exceed their latency")
+
+
+def slowest_percent(latencies):
+    """Return the indexes of the slowest 1%, by SLOWEST_PERCENT_RULE. This is not the set of requests above P99."""
+    return sorted(range(len(latencies)), key=latencies.__getitem__, reverse=True)[:math.ceil(len(latencies) / 100)]
 
 
 def rate_metrics(raw, offered, client_cpus):
@@ -492,21 +540,24 @@ def rate_metrics(raw, offered, client_cpus):
     if (any(type(value) is not int or value <= 0 for value in beat.values()) or beat["heartbeat_ns"] != HEARTBEAT_NS
             or 2 * HEARTBEAT_NS * beat["heartbeat_expirations"] < raw["elapsed_ns"]):
         raise ValueError(f"the heartbeat of the request generator did not cover the schedule: {beat}")
+    if type(raw.get("cpu_ns")) is not int or raw["cpu_ns"] <= 0:
+        raise ValueError("the CPU time of the request generator is unavailable")
     exchange = [latency - sum(others) for latency, *others in zip(raw["latency_ns"], *parts)]
     named = dict(zip(("blocked", "late", "connect", "exchange"), (*parts, exchange)))
 
-    def at(values, percent):
-        return sorted(values)[math.ceil(len(values) * percent / 100) - 1] / 1e6
+    def at(ordered, percent):
+        return ordered[math.ceil(count * percent / 100) - 1] / 1e6
 
-    slowest = sorted(range(count), key=lambda index: raw["latency_ns"][index])[-max(1, count // 100):]
+    late, exchanges = sorted(raw["late_ns"]), sorted(exchange)
+    slowest = slowest_percent(raw["latency_ns"])
     whole = sum(raw["latency_ns"][index] for index in slowest)
     tail = {name: sum(values[index] for index in slowest) / whole for name, values in named.items()}
     achieved = count * 1e9 / raw["elapsed_ns"] / offered
     cpu = raw["cpu_ns"] / raw["elapsed_ns"] / client_cpus
     limits = (["client-cpu"] if cpu >= CLIENT_CPU_LIMIT else []) + (["late-sends"] if tail["late"] >= LATE_TAIL_LIMIT else [])
     return dict(offered_rps=offered, achieved_ratio=achieved, rate_met=achieved >= RATE_MET, client_cpu_share=cpu,
-                late_p50_ms=at(raw["late_ns"], 50), late_p99_ms=at(raw["late_ns"], 99),
-                exchange_p50_ms=at(exchange, 50), exchange_p99_ms=at(exchange, 99),
+                slowest_percent_rule=SLOWEST_PERCENT_RULE, late_p50_ms=at(late, 50), late_p99_ms=at(late, 99),
+                exchange_p50_ms=at(exchanges, 50), exchange_p99_ms=at(exchanges, 99),
                 connects=sum(connect > 0 for connect in raw["dial_ns"]), slowest_percent_share=tail, client_limits=limits,
                 **beat)
 
@@ -543,6 +594,7 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         switches_after, client_cpu_after = context_switches(pid), children_cpu_seconds()
         tcp_after = listener["tcp_after"] if listener is not None else tcp_snapshot()
     raw = json.loads(stdout.read_text())
+    check_client_result(raw, clients * per_client, mixed=workload == "mixed", rated=bool(diagnostic and "rate" in diagnostic))
     times = sorted(raw["latency_ns"])
     expected = clients * per_client
     rated = bool(diagnostic and "rate" in diagnostic)
@@ -1005,10 +1057,6 @@ def adaptive_summary(report):
             return f"{statistics.median(values):,.{digits}f}" if values and None not in values else "n/a"
         def phase_metric(row, phase, metric):
             return row[phase][metric]
-        def cpu(row, phase):
-            window = row[phase]["server_cpu_window"]
-            ticks = window["delta_ticks"]
-            return None if ticks is None else ticks * 1e6 / window["ticks_per_second"] / row[phase]["successes"]
         def memory(row, phase, field):
             return (row.get("memory", {}).get(phase, {}).get("status", {}).get("value") or {}).get(field)
         def mib(value):
@@ -1018,8 +1066,8 @@ def adaptive_summary(report):
             median([row["measurement"]["latency_ms"]["p99"] for row in valid]),
             median([phase_metric(row, "reburst", "requests_per_second") for row in valid], 0),
             median([row["reburst"]["latency_ms"]["p99"] for row in valid]),
-            median([cpu(row, "measurement") for row in valid]),
-            median([cpu(row, "reburst") for row in valid]),
+            median([server_cpu_us_per_request(row["measurement"]) for row in valid]),
+            median([server_cpu_us_per_request(row["reburst"]) for row in valid]),
             median([mib(memory(row, "readiness", "VmRSS")) for row in valid]),
             median([mib(memory(row, "quiet", "VmRSS")) for row in valid]),
             median([mib(row["server_peak_rss_bytes"]["value"]) for row in valid]),
@@ -1320,15 +1368,12 @@ def fang_only_cases(matrix, arms):
 def latency_metrics(row):
     measurement = row["measurement"]
     requests = measurement["successes"]
-    ticks = measurement["server_cpu_window"]["delta_ticks"]
     before, after = (measurement["server_context_switches"][side]["value"] for side in ("before", "after"))
     rss = row["server_peak_rss_bytes"]["value"]
     result = dict(
         requests_per_second=measurement["requests_per_second"],
         **{f"{name}_ms": measurement["latency_ms"][name] for name in ("p50", "p95", "p99")},
-        server_cpu_us_per_request=(
-            None if ticks is None
-            else 1e6 * ticks / measurement["server_cpu_window"]["ticks_per_second"] / requests),
+        server_cpu_us_per_request=server_cpu_us_per_request(measurement),
         client_cpu_us_per_request=1e6 * measurement["client_cpu"]["seconds"] / requests,
         server_switches_per_request=None if before is None or after is None else (after - before) / requests,
         server_peak_rss_mib=None if rss is None else rss / 2**20,

@@ -1,4 +1,6 @@
+import copy
 import json
+import runpy
 import tempfile
 import subprocess
 import sys
@@ -6,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
+from run import (SERVER_TIMEOUT, SLOWEST_PERCENT_RULE, adaptive_cases, adaptive_summary, check_client_result, cpu_percent, latency_metrics, slowest_percent, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
                  diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
                  observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections, request_phase,
                  run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
@@ -567,6 +569,28 @@ class LatencyTests(unittest.TestCase):
             (task / "status").write_text("voluntary_ctxt_switches:\tunknown\n")
             self.assertIn("reason", context_switches(42, proc))
 
+    def test_a_cpu_difference_below_one_tick_is_unavailable_everywhere(self):
+        for ticks, cost, share, shown in ((None, None, None, "n/a"), (0, None, None, "n/a"), (-1, None, None, "n/a"),
+                                          (1, 10.0, 0.5, "10.00")):
+            with self.subTest(ticks=ticks):
+                row = latency_row("fang", 1, cpu_ticks=ticks)
+                self.assertEqual(latency_metrics(row)["server_cpu_us_per_request"], cost)
+                after = None if ticks is None else (5 + ticks, 3.0)
+                with patch("run.os.sysconf", return_value=100):
+                    self.assertEqual(cpu_percent((5, 1.0), after)["value"], share)
+                # The unavailable value can be on either side of a comparison.
+                for reference, change in (("base", cost and -98.0), ("fang", cost and 4900.0)):
+                    results = latency_comparisons([latency_row("base", 1), row], reference)
+                    compared = next(result for result in results if result["framework"] != reference)
+                    found = compared["change_percent"]["server_cpu_us_per_request"]
+                    if change is None:
+                        self.assertIsNone(found)
+                    else:
+                        self.assertAlmostEqual(found["median"], change)
+                row.update(reburst=latency_row("fang", 1)["measurement"], diagnostic=dict(wait_ms=0, arm="fixed-64"))
+                text = adaptive_summary(dict(status="passed", samples=[row], metadata=dict(fang_commit="test", cpu_model="test")))
+                self.assertIn(f"| 1,000 | 1.00 | 1,000 | 1.00 | {shown} | 500.00 |", text)
+
     def test_connection_tracking_reports_unreadable_counters(self):
         with tempfile.TemporaryDirectory() as temp:
             (Path(temp) / "nf_conntrack_count").write_text("12\n")
@@ -656,6 +680,118 @@ class LatencyTests(unittest.TestCase):
                                         "--bin-dir", "unused", "--output", "unused"]), \
                 patch("sys.stderr"), self.assertRaises(SystemExit):
             main()
+
+
+def client_raw(**change):
+    return dict(dict(latency_ns=[1000, 3000, 2000, 1000], errors=[], elapsed_ns=8000, connections=1), **change)
+
+
+def fake_client(path, measured, requests):
+    """Answer the readiness and warm-up requests correctly, and the measured requests with a given text."""
+    path.write_text(f"""#!{sys.executable}
+import json, sys
+count, clients, batch = (int(sys.argv[sys.argv.index(name) + 1]) for name in ("-requests", "-clients", "-batch"))
+print("client evidence", file=sys.stderr)
+measured = {measured!r}
+if measured is None or count * clients != {requests}:
+    measured = json.dumps(dict(latency_ns=[1000] * count * clients, errors=[], elapsed_ns=1000000,
+                               connections=clients * -(-count // batch)))
+print(measured)
+""")
+    path.chmod(0o755)
+
+
+class ClientResultTests(unittest.TestCase):
+    def check(self, raw, expected=4, mixed=False, rated=False):
+        check_client_result(raw, expected, mixed=mixed, rated=rated)
+
+    def test_complete_and_failed_results_are_well_formed(self):
+        self.check(client_raw())
+        self.check(client_raw(latency_ns=[1, 8000], errors=["reset"]))  # Both limits of a latency.
+        self.check(client_raw(latency_ns=[], errors=["refused"], connections=0))
+        self.check(client_raw(fast_latency_ns=[1000, 2000], wait_latency_ns=[3000, 1000]), mixed=True)
+        self.check(client_raw(latency_ns=[], errors=["refused"], connections=0), mixed=True)
+        parts = dict(blocked_ns=[0, 1000, 0, 0], late_ns=[1000, 1000, 0, 0], dial_ns=[0, 1000, 0, 0])
+        self.check(client_raw(**parts), rated=True)  # The parts can make up the whole latency.
+        self.check(client_raw(latency_ns=[], errors=["refused"], connections=0), rated=True)
+
+    def test_malformed_results_are_rejected(self):
+        for raw in (None, [], 1, {}):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "invalid client result"):
+                self.check(raw)
+        for name in client_raw():
+            raw = client_raw()
+            del raw[name]
+            with self.subTest(missing=name), self.assertRaisesRegex(ValueError, name):
+                self.check(raw)
+        for name, values in dict(
+                elapsed_ns=(None, 0, -1, True, 8000.0, float("nan"), "8000", 2**63), connections=(None, -1, False, 1.0),
+                errors=(None, {}, "reset", [None]),
+                latency_ns=(None, {}, "1000", *([1000, value] for value in (None, 0, -1, True, 1.5, float("nan"), float("inf"), 8001))),
+                ).items():
+            for value in values:
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    self.check(client_raw(**{name: value}))
+        with self.assertRaisesRegex(ValueError, "4 latencies for 3 requests"):
+            self.check(client_raw(), expected=3)
+
+    def test_mixed_latencies_must_be_those_of_all_requests(self):
+        for change in ({}, dict(fast_latency_ns=[1000, 2000]), dict(fast_latency_ns=[1000, 2000], wait_latency_ns=[3000]),
+                       dict(fast_latency_ns=[1000, 2000], wait_latency_ns=[3000, 1001]),
+                       dict(fast_latency_ns=[1000, 2000], wait_latency_ns=None)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.check(client_raw(**change), mixed=True)
+        with self.assertRaisesRegex(ValueError, "mixed"):
+            self.check(client_raw(fast_latency_ns=[1000, 2000], wait_latency_ns=[3000, 1000]))
+
+    def test_rated_timings_must_be_complete_and_fit_their_latency(self):
+        parts = dict(blocked_ns=[0] * 4, late_ns=[0] * 4, dial_ns=[0] * 4)
+        for name in parts:
+            for value in (None, [], [0] * 3, [0] * 5, [0, 0, 0, -1], [0, 0, 0, False], [0, 0, 0, 1001]):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    self.check(client_raw(**{**parts, name: value}), rated=True)
+        with self.assertRaisesRegex(ValueError, "exceed"):
+            self.check(client_raw(**dict(parts, blocked_ns=[500, 0, 0, 0], late_ns=[501, 0, 0, 0])), rated=True)
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            self.check(client_raw(**parts))
+
+    def run_sequence(self, measure, requests):
+        """Malformed output fails its own sample, keeps the evidence and does not stop the next sample."""
+        valid = dict(latency_ns=[1000] * requests, errors=[], elapsed_ns=1000000, connections=requests // 16)
+        cases = (("{}", "elapsed_ns"), (json.dumps(dict(valid, latency_ns=None)), "latency_ns"),
+                 (json.dumps(valid)[:-1], "delimiter"), ("", "Expecting value"), (None, None))
+        for number, (measured, reason) in enumerate(cases, 1):
+            with self.subTest(measured=(measured or "")[:40]), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                server, client = root / "server", root / "client"
+                server.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.read()\nprint('LOG_RECORDS 0 0')\n")
+                server.chmod(0o755)
+                fake_client(client, measured, requests)
+                row = measure(server, client, root, number)
+                logs = root / row["logs"]
+                if reason is None:
+                    self.assertEqual((row["status"], row["reason"]), ("passed", None))
+                else:
+                    self.assertEqual((row["status"], row["measurement"]), ("failed", None))
+                    self.assertIn(reason, row["reason"])
+                    self.assertEqual((logs / "measurement.json").read_text(), measured + "\n")
+                self.assertEqual(row["warmup"]["status"], "passed")
+                self.assertEqual(row["server_exit_code"], 0)
+                self.assertEqual((logs / "measurement.stderr.log").read_text(), "client evidence\n")
+
+    def test_a_sample_keeps_malformed_output_and_the_next_sample_runs(self):
+        def measure(server, client, output, repetition):
+            with patch("run.await_port", return_value=1):
+                return sample("fang", "json", 16, "keep-alive", repetition, dict(fang=server, client=client), output, {})
+        self.run_sequence(measure, 4096)
+
+    def test_a_request_log_sample_keeps_malformed_output_and_the_next_sample_runs(self):
+        log = runpy.run_path(str(Path(__file__).parent / "request_log" / "run.py"))
+
+        def measure(server, client, output, repetition):
+            with patch.dict(log["HARNESS"], await_port=Mock(return_value=1), listener_context=Mock(), verify_backlog=Mock()):
+                return log["sample"](server, client, output, {}, "disabled", "json", "keep-alive", 16, repetition, {})
+        self.run_sequence(measure, log["REQUESTS"])
 
 
 def rate_raw(count=200, blocked=0, late=1000, connect=0, exchange=9000, cpu=0.5, client_cpus=2, rate=1000):
@@ -772,6 +908,42 @@ class RateTests(unittest.TestCase):
         self.assertEqual(load["client_limits"], ["late-sends"])
         self.assertAlmostEqual(load["slowest_percent_share"]["late"], 50 / 59)
         self.assertEqual((load["late_p50_ms"], load["late_p99_ms"], load["exchange_p99_ms"]), (0.001, 0.001, 0.009))
+
+    def test_the_slowest_percent_rounds_up_and_prefers_earlier_requests(self):
+        for count, slowest in ((1, 1), (99, 1), (100, 1), (101, 2), (200, 2), (65536, 656)):
+            with self.subTest(count=count):
+                self.assertEqual(slowest_percent([5] * count), list(range(slowest)))
+        latencies = [1] * 100 + [3, 2, 3, 2]
+        self.assertEqual(slowest_percent(latencies), [100, 102])
+        self.assertEqual(slowest_percent([]), [])
+
+    def test_equal_latencies_take_the_parts_of_the_earlier_request(self):
+        for first, last, limits in ((6000, 1000, ["late-sends"]), (1000, 6000, [])):
+            raw = rate_raw(count=100)
+            raw["late_ns"][0], raw["late_ns"][-1] = first, last
+            load = rate_metrics(raw, 1000, 2)
+            with self.subTest(first=first):
+                self.assertAlmostEqual(load["slowest_percent_share"]["late"], first / 10000)
+                self.assertEqual((load["client_limits"], load["slowest_percent_rule"]), (limits, SLOWEST_PERCENT_RULE))
+
+    def test_percentiles_and_the_slowest_percent_use_their_own_order(self):
+        raw = rate_raw(count=250)
+        # Every late send occurs twice and every exchange 50 times, in an order that no list shares.
+        raw["late_ns"] = [index * 37 % 125 * 1000 for index in range(250)]
+        raw["latency_ns"] = [late + 9000 + index % 5 * 1000 for index, late in enumerate(raw["late_ns"])]
+        before = copy.deepcopy(raw)
+        load = rate_metrics(raw, 1000, 2)
+        self.assertEqual(raw, before)
+        self.assertEqual([load[name] for name in ("late_p50_ms", "late_p99_ms", "exchange_p50_ms", "exchange_p99_ms")],
+                         [0.062, 0.123, 0.011, 0.013])
+        # Requests 27 and 152 tie for the last of the three places.
+        self.assertEqual(slowest_percent(raw["latency_ns"]), [54, 179, 27])
+        self.assertAlmostEqual(load["slowest_percent_share"]["late"], (123 + 123 + 124) / (136 + 136 + 135))
+
+    def test_a_rate_needs_the_cpu_time_of_the_client(self):
+        for value in (None, 0, -1, True, 1.5):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "CPU time"):
+                rate_metrics(dict(rate_raw(), cpu_ns=value), 1000, 2)
 
     def test_a_missed_rate_is_reported_without_blaming_the_client(self):
         load = rate_metrics(rate_raw(), 1020, 2)
