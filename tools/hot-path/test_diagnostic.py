@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Controls for the version 2 diagnostic. They need neither Valgrind nor a server."""
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import diagnostic
+import hot_path
+
+
+def disassembly(*functions):
+    """Text in the form of `objdump -d --insn-width=15`. A function is (address, name, [(length, instruction), ...])."""
+    lines = []
+    for address, name, instructions in functions:
+        lines += ["", f"{address:016x} <{name}>:"]
+        for length, instruction in instructions:
+            lines.append(f"  {address:x}:\t{'90 ' * length:<45}\t{instruction}")
+            address += length
+    return "\n".join(lines) + "\n"
+
+
+CODE = {name: {"frame": frame, "size": 1000, "call_sites": 1}
+        for name, frame in (("work", 100), ("a", 10), ("b", 20), ("leaf", 40), ("text", 50), ("encode", 60))}
+
+
+def one(lines=2, growth=4000, frames=("work", "a"), other=0):
+    """The details of one repetition: a chain of calls through `frames`. The first function has the lines and growth."""
+    functions = {name: {"lines": [], "growth": 0} for name in frames}
+    functions[frames[0]] = {"lines": list(range(lines)), "growth": growth}
+    return {"functions": functions, "other_growth": other, "calls": list(zip(frames, frames[1:]))}
+
+
+def record(plaintext=None, encoded=None):
+    """A record as it is read from a file."""
+    details = {"plaintext": plaintext or [one(frames=("work", "text"))] * 3, "json": encoded or [one(frames=("work", "encode"))] * 3}
+    return json.loads(diagnostic.canonical(diagnostic.build(details, CODE)))
+
+
+class Code(unittest.TestCase):
+    def test_the_size_includes_the_last_instruction_and_not_a_gap(self):
+        code = diagnostic.parse_code(disassembly(
+            (0x1000, "one", [(1, "ret")]),
+            (0x1010, "jump", [(1, "push   %rbp"), (7, "sub    $0x7f8,%rsp"), (5, "call   1000 <one>"), (5, "jmp    1000 <one>")]),
+            (0x1100, "padded", [(1, "ret"), (15, "data16 cs nopw 0x0(%rax,%rax,1)")])))
+        self.assertEqual({function: found["size"] for function, found in code.items()}, {"one": 1, "jump": 18, "padded": 16})
+        self.assertEqual(code["jump"], {"frame": 8 + 8 + 0x7f8, "size": 18, "call_sites": 0})
+        self.assertEqual(code["one"]["call_sites"], 1)
+
+    def test_a_disassembly_without_instruction_bytes_is_refused(self):
+        for text in ("", "0000000000001000 <work>:\n    1000:\tpush   %rbp\n"):
+            with self.assertRaises(ValueError):
+                diagnostic.parse_code(text)
+
+
+class Selection(unittest.TestCase):
+    """Growth for 2,000 additional requests, so 1,000 is the limit."""
+
+    def select(self, calls):
+        found = diagnostic.select(calls)
+        self.assertEqual(diagnostic.select(dict(reversed(calls.items()))), found)
+        return found
+
+    def test_the_limit_applies_to_one_caller_and_to_the_sum(self):
+        for count, ordinary in ((999, False), (1000, True), (1200, True)):
+            expected = ({"work", "leaf"}, {("work", "leaf")}) if ordinary else (set(), set())
+            self.assertEqual(self.select({("work", "leaf"): count}), expected)
+        base = {("work", "a"): 2000, ("work", "b"): 2000}
+        for counts, ordinary in (((600, 600), True), ((500, 500), True), ((500, 499), False)):
+            shared = {("a", "leaf"): counts[0], ("b", "leaf"): counts[1]}
+            functions, calls = self.select({**base, **shared})
+            self.assertEqual(functions, {"work", "a", "b"} | ({"leaf"} if ordinary else set()))
+            self.assertEqual(calls, set(base) | (set(shared) if ordinary else set()))
+
+    def test_a_negative_growth_counts_in_the_sum_but_supports_nothing(self):
+        base = {("work", "a"): 2000, ("work", "b"): 2000, ("a", "leaf"): 700, ("b", "leaf"): 600}
+        self.assertNotIn("leaf", self.select({**base, ("sweep", "leaf"): -301})[0])
+        functions, calls = self.select({**base, ("work", "leaf"): -300})
+        self.assertIn("leaf", functions)
+        self.assertEqual(calls, set(base))
+
+    def test_a_rare_caller_or_call_supports_nothing(self):
+        calls = {("work", "a"): 2000, ("a", "leaf"): 600, ("sweep", "leaf"): 600}
+        self.assertEqual(self.select(calls), ({"work", "a", "leaf"}, {("work", "a"), ("a", "leaf")}))
+        calls = {("work", "a"): 2000, ("work", "b"): 2000, ("a", "leaf"): 1200, ("b", "leaf"): 600}
+        self.assertEqual(self.select(calls)[1], {("work", "a"), ("work", "b"), ("a", "leaf")})
+
+    def test_a_recursive_call_is_not_another_caller(self):
+        calls = {("work", "a"): 2000, ("work", "b"): 2000, ("a", "leaf"): 600, ("b", "leaf"): 600, ("leaf", "leaf"): 1200}
+        self.assertEqual(self.select(calls), ({"work", "a", "b", "leaf"}, set(calls)))
+
+
+class Details(unittest.TestCase):
+    def test_every_observed_instruction_counts_with_its_sign(self):
+        # `start` runs only in the low profile, and one address of `work` runs less often in the high one.
+        low = {("work", 0x1000): 500, ("work", 0x1040): 90, ("start", 0x5000): 3000}, {("work", "leaf"): 500}
+        high = ({("work", 0x1000): 2500, ("work", 0x1040): 50, ("leaf", 0x2000): 2000, ("sweep", 0x3000): 1000},
+                {("work", "leaf"): 2500})
+        found = diagnostic.detail(low, high)
+        self.assertEqual(found["functions"], {"work": {"lines": {0x40}, "growth": 1960}, "leaf": {"lines": {0x80}, "growth": 2000}})
+        self.assertEqual(found["other_growth"], -2000)
+        total = sum(kept["growth"] for kept in found["functions"].values()) + found["other_growth"]
+        self.assertEqual(total, sum(high[0].values()) - sum(low[0].values()))
+        metrics = diagnostic.summarize(found, CODE)
+        self.assertEqual([metrics[metric] for metric in diagnostic.METRICS], [2, 2, -1, 140])
+
+    def test_profiles_without_an_ordinary_function_are_refused(self):
+        same = {("work", 0x1000): 500}, {("work", "leaf"): 500}
+        with self.assertRaises(ValueError):
+            diagnostic.detail(same, same)
+
+
+class Stack(unittest.TestCase):
+    def deepest(self, calls, frames):
+        found = diagnostic.deepest(set(frames), calls, frames)
+        self.assertEqual(diagnostic.deepest(set(frames), calls[::-1], frames), found)
+        return found
+
+    def test_mutual_recursion_counts_each_function_once_in_any_order(self):
+        # Version 1 gives 110 or 130, depending on the order.
+        self.assertEqual(self.deepest([("a", "b"), ("b", "a"), ("x", "b")], {"a": 20, "b": 10, "x": 100}),
+                         (130, [["x"], ["a", "b"]]))
+
+    def test_a_group_is_a_conservative_estimate(self):
+        # Only `a` connects `b`, `c` and `d`, so the deepest simple path is b, a, c, leaf with 111.
+        calls = [("a", "b"), ("b", "a"), ("a", "c"), ("c", "a"), ("a", "d"), ("d", "a"), ("c", "leaf")]
+        self.assertEqual(self.deepest(calls, {"a": 1, "b": 10, "c": 95, "d": 3, "leaf": 5}), (114, [["a", "b", "c", "d"], ["leaf"]]))
+
+    def test_without_mutual_recursion_the_path_is_simple(self):
+        calls = [("x", "a"), ("x", "b"), ("a", "leaf"), ("b", "leaf"), ("a", "a")]
+        self.assertEqual(self.deepest(calls, {"x": 100, "a": 20, "b": 10, "leaf": 5}), (125, [["x"], ["a"], ["leaf"]]))
+
+    def test_the_graph_has_limits(self):
+        # 2 ** 200 paths, and more levels than Python allows for recursion.
+        ladder = [(f"{side}{level}", f"{other}{level + 1}") for level in range(200) for side in "ab" for other in "ab"]
+        self.assertEqual(self.deepest(ladder, {f"{side}{level}": 1 for level in range(201) for side in "ab"})[0], 201)
+        chain = [(f"{level}", f"{level + 1}") for level in range(1500)]
+        self.assertEqual(self.deepest(chain, {f"{level}": 1 for level in range(1501)})[0], 1501)
+        frames, calls = {"a": 1, "b": 2, "c": 3}, [("a", "b"), ("b", "c")]
+        for functions, edges, refused in ((3, 2, False), (2, 2, True), (3, 1, True)):
+            with mock.patch.multiple(diagnostic, MAX_FUNCTIONS=functions, MAX_CALLS=edges):
+                with self.assertRaises(ValueError) if refused else contextlib.nullcontext():
+                    self.assertEqual(self.deepest(calls, frames)[0], 6)
+
+
+class Record(unittest.TestCase):
+    def test_each_metric_has_the_details_of_its_own_repetition(self):
+        found = record([one(5, 10000, ("work", "a"), 4000), one(7, 6000, ("work", "text"), 6000),
+                        one(9, 8000, ("work", "leaf"), 2000)])
+        workload = found["workloads"]["plaintext"]
+        self.assertEqual(workload["chosen"], {"code_lines": 1, "instructions": 2, "other_instructions": 0, "stack_bytes": 2})
+        self.assertEqual([one["stack_bytes"] for one in workload["repetitions"]], [110, 150, 140])
+        self.assertEqual(diagnostic.chosen(found, "plaintext", "stack_bytes")["path"], [["work"], ["leaf"]])
+        self.assertEqual(set(diagnostic.by_name(found, "plaintext")), {"work", "text"})
+
+    def test_the_first_repetition_wins_a_tie(self):
+        found = record([one(9, 8000), one(7, 8000), one(7, 6000)])
+        self.assertEqual(found["workloads"]["plaintext"]["chosen"],
+                         {"code_lines": 1, "instructions": 0, "other_instructions": 0, "stack_bytes": 0})
+
+
+class Loading(unittest.TestCase):
+    def run_report(self, current, previous=None):
+        """The output of `report`. A record is a value to store, or None for no file."""
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory, name) for name in ("diagnostic.json", "previous.json")]
+            for path, value in zip(paths, (current, previous)):
+                if value is not None:
+                    path.write_text(value if isinstance(value, str) else json.dumps(value))
+            command = ["diagnostic.py", "report", str(paths[0]), "--previous", str(paths[1]), "--revision", "abc"]
+            output = io.StringIO()
+            with mock.patch.object(sys, "argv", command), contextlib.redirect_stdout(output):
+                diagnostic.main()
+            return output.getvalue()
+
+    def refused(self):
+        """(What is wrong, a record that must be refused)."""
+        yield from (("empty", ""), ("a list", "[]"), ("no version", {}))
+        for version in (None, 1, 3, "2", 2.0):
+            yield f"version {version!r}", {**record(), "version": version}
+
+        def changed(name, change):
+            found = record([one(5, 10000), one(7, 6000, ("work", "text")), one(9, 8000, ("work", "leaf"))])
+            change(found, found["workloads"]["plaintext"], found["workloads"]["plaintext"]["repetitions"][1])
+            return name, found
+
+        for part in ("requests", "workloads", "functions"):
+            yield changed(f"no {part}", lambda found, workload, middle: found.pop(part))
+        for part in ("chosen", "repetitions"):
+            yield changed(f"no {part}", lambda found, workload, middle: workload.pop(part))
+        for part in record()["workloads"]["json"]["repetitions"][0]:
+            yield changed(f"no {part} in a repetition", lambda found, workload, middle: middle.pop(part))
+        for metric in diagnostic.METRICS:
+            yield changed(f"no chosen {metric}", lambda found, workload, middle: workload["chosen"].pop(metric))
+            for wrong in (0, 1, 2, 3, None):
+                name, found = changed(f"{metric} from repetition {wrong}", lambda *_: None)
+                chosen = found["workloads"]["plaintext"]["chosen"]
+                if chosen[metric] != wrong:
+                    chosen[metric] = wrong
+                    yield name, found
+            yield changed(f"another {metric}", lambda found, workload, middle: middle.update({metric: middle[metric] + 1}))
+            yield changed(f"{metric} is not an integer",
+                          lambda found, workload, middle: middle.update({metric: float(middle[metric])}))
+        yield changed("other requests", lambda found, workload, middle: found.update(requests=1000))
+        yield changed("no json", lambda found, workload, middle: found["workloads"].pop("json"))
+        yield changed("another workload", lambda found, workload, middle: found["workloads"].update(other=workload))
+        yield changed("two repetitions", lambda found, workload, middle: workload["repetitions"].pop())
+        yield changed("repetitions in another order", lambda found, workload, middle: workload["repetitions"].reverse())
+        yield changed("the path of another repetition",
+                      lambda found, workload, middle: middle.update(path=workload["repetitions"][0]["path"]))
+        yield changed("the functions of another repetition",
+                      lambda found, workload, middle: middle.update(functions=workload["repetitions"][0]["functions"]))
+        yield changed("no functions", lambda found, workload, middle: middle.update(functions={}, calls=[]))
+        yield changed("one more line", lambda found, workload, middle: middle["functions"]["work"]["lines"].append(99))
+        yield changed("a line twice", lambda found, workload, middle: middle["functions"]["work"]["lines"].append(6))
+        yield changed("a negative line", lambda found, workload, middle: middle["functions"]["work"]["lines"].insert(0, -1))
+        yield changed("a fractional growth", lambda found, workload, middle: middle["functions"]["work"].update(growth=6000.0))
+        yield changed("another growth", lambda found, workload, middle: middle["functions"]["work"].update(growth=1))
+        yield changed("a fractional other growth", lambda found, workload, middle: middle.update(other_growth=0.0))
+        yield changed("no call", lambda found, workload, middle: middle["calls"].clear())
+        yield changed("a call twice", lambda found, workload, middle: middle["calls"].append(["work", "text"]))
+        yield changed("a call of an unknown function", lambda found, workload, middle: middle["calls"].append(["work", "x"]))
+        yield changed("an unknown field", lambda found, workload, middle: middle.update(note=1))
+        yield changed("no code of a function", lambda found, workload, middle: found["functions"].pop("text"))
+        yield changed("code of an unused function", lambda found, workload, middle: found["functions"].update(x=CODE["a"]))
+        yield changed("another frame", lambda found, workload, middle: found["functions"]["text"].update(frame=58))
+        yield changed("a frame below the return address", lambda found, workload, middle: found["functions"]["a"].update(frame=0))
+        yield changed("a negative size", lambda found, workload, middle: found["functions"]["text"].update(size=-1))
+        yield changed("no size", lambda found, workload, middle: found["functions"]["text"].pop("size"))
+
+    def test_a_consistent_record_is_accepted(self):
+        text = self.run_report(record(), record())
+        self.assertIn("What changed since `abc`", text)
+        self.assertNotIn("not comparable", text)
+
+    def test_a_record_that_does_not_follow_from_its_details_is_refused(self):
+        for name, current in self.refused():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.run_report(current, record())
+        with self.assertRaises(FileNotFoundError):
+            self.run_report(None, record())
+
+    def test_such_an_earlier_record_is_not_compared(self):
+        for name, previous in (("no file", None), *self.refused()):
+            with self.subTest(name):
+                text = self.run_report(record(), previous)
+                self.assertIn("The earlier record is not comparable: ", text)
+                self.assertIn("No comparison with an earlier version 2 record is available.", text)
+                self.assertNotIn("What changed since", text)
+
+    def test_a_record_too_large_for_the_estimate_is_refused(self):
+        current = record()
+        with mock.patch.object(diagnostic, "MAX_FUNCTIONS", 1), self.assertRaises(ValueError):
+            self.run_report(current)
+
+
+class Report(unittest.TestCase):
+    def test_both_workloads_show_their_own_functions_and_stack(self):
+        after = record(encoded=[one(5, frames=("work", "encode"))] * 3)
+        text = diagnostic.report(after)
+        for name, function, total in (("plaintext", "text", 150), ("json", "encode", 160)):
+            section = text.split(f"### Largest functions, {name}\n")[1].split("###")[0]
+            self.assertIn(f"Stack estimate, {name}: `work` 100 → `{function}` {total - 100}\n", section)
+            self.assertIn(f"| `{function}` | 0 | 1,000 | {total - 100} | 1 |", section)
+            self.assertIn(f"| {name} | Stack estimate, bytes | {total} |", text)
+        text = diagnostic.report(after, record(), "abc")
+        self.assertIn("| None |", text.split("on `master`, plaintext\n")[1].split("###")[0])
+        self.assertIn("| `work` | 2 → 5 | 1,000 | 100 | 1 |", text.split("on `master`, json\n")[1])
+        self.assertIn("| json | 64-byte code lines | 2 | 5 |", text)
+
+    def test_a_missing_name_is_not_reported_as_inlined(self):
+        text = diagnostic.report(record([one(frames=("work", "leaf"))] * 3), record(), "abc")
+        self.assertIn("| `leaf` (new on this path) | 0 | 0 → 1,000 | 0 → 40 | 0 → 1 |", text)
+        self.assertIn("| `text` (gone from this path) | 0 | 1,000 → 0 | 50 → 0 | 1 → 0 |", text)
+        self.assertIn("can be inlined, renamed or no longer called", text)
+
+    def test_a_group_is_labelled_as_an_estimate(self):
+        looped = one(frames=("work", "a", "b"))
+        looped["calls"].append(("b", "a"))
+        text = diagnostic.report(record([looped] * 3))
+        self.assertIn("`work` 100 → (`a` 10 + `b` 20: conservative estimate, not a simple path)\n", text)
+        self.assertEqual(text.count("not a simple path"), 1)
+
+    def test_the_report_and_the_gate_stay_separate(self):
+        self.assertIn("has no budget and does not decide the check", diagnostic.report(record()))
+        # The gate cannot read a version 2 record as its own result.
+        budget = json.loads((HERE / "budget.json").read_text())
+        with self.assertRaises(KeyError):
+            hot_path.exceeded(record(), budget)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -79,6 +79,8 @@ The automatic workload compares frameworks and cannot resolve a change of about 
 
 The [ordinary request path budget](../tools/hot-path/README.md) runs for each change under `src/`. It counts the machine code, instructions and stack of one request, so it can show a small change that timing cannot resolve. It is not evidence of speed. When it fails or shows growth, add `benchmark-controlled`.
 
+Only version 1 of this measurement has a budget and decides the check. Its report also has a version 2 diagnostic with corrected definitions. Do not compare values of the two versions. The published figures for [#531](https://github.com/hvckfy/Rattle-Fang/pull/531), such as the stack of 14,528 bytes in [#572](https://github.com/hvckfy/Rattle-Fang/pull/572), are version 1. A budget for version 2 first needs a [reviewed baseline calibration and an A/A control with an identical image](../tools/hot-path/README.md#before-version-2-can-become-the-gate).
+
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
 
 ## HTTP/1 JSON startup controls
