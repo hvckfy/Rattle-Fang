@@ -161,9 +161,8 @@ impl JsonWriter {
     pub fn with_limits(limits: JsonLimits) -> Self { Self { members: Container::new(b'{', limits) } }
 
     /// Quote UTF-8 bytes.
-    pub fn string(mut self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
-        self.members.append_string(Some(name), value)?;
-        Ok(self)
+    pub fn string(self, name: &str, value: &[u8]) -> Result<Self, JsonError> {
+        Ok(Self { members: self.members.append_string(Some(name), value)? })
     }
 
     pub fn integer(self, name: &str, value: i64) -> Result<Self, JsonError> {
@@ -214,9 +213,8 @@ impl JsonArray {
     pub fn with_limits(limits: JsonLimits) -> Self { Self { elements: Container::new(b'[', limits) } }
 
     /// Quote UTF-8 bytes.
-    pub fn string(mut self, value: &[u8]) -> Result<Self, JsonError> {
-        self.elements.append_string(None, value)?;
-        Ok(self)
+    pub fn string(self, value: &[u8]) -> Result<Self, JsonError> {
+        Ok(Self { elements: self.elements.append_string(None, value)? })
     }
 
     pub fn integer(self, value: i64) -> Result<Self, JsonError> { self.element(value.to_string().as_bytes()) }
@@ -274,10 +272,11 @@ impl Container {
     }
 
     /// Quote the value in place. Text that is not UTF-8 is `Invalid` even if no room is left for it.
-    fn append_string(&mut self, name: Option<&str>, value: &[u8]) -> Result<(), JsonError> {
+    fn append_string(mut self, name: Option<&str>, value: &[u8]) -> Result<Self, JsonError> {
         check_text(value, self.limits)?;
         self.begin(name, value.len() + 2)?;
-        append_quoted(&mut self.out, value, self.limits.max_bytes() - 1)
+        append_quoted(&mut self.out, value, self.limits.max_bytes() - 1)?;
+        Ok(self)
     }
 
     /// Write the comma and the name, and keep room for `value_bytes` and the closing delimiter.
