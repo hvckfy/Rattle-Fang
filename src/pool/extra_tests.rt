@@ -285,6 +285,7 @@ fn a_connection_that_parks_during_a_sweep_keeps_its_time() {
                 let mut expired = leases[1].take().unwrap();
                 expired.connection.since = lease.connection.since;
                 pool.park(expired);
+                assert!(waits(&pool, 1));
             }
             lease.connection.since = now;
             pool.due.store(0, Ordering::Release);
