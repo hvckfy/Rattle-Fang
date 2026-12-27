@@ -5,6 +5,8 @@ on:
     paths:
       - 'src/cors.rt'
       - 'src/cors/**'
+      - 'src/lib.rt'
+      - 'src/protocol.rt'
       - 'src/protocol/whitespace.rt'
       - 'proofs/Cors.antt'
       - 'proofs/Whitespace.antt'

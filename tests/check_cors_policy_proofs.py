@@ -15,8 +15,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE / "readiness_identity")]
-from check_head_lines_proofs import (
-    ANSWERS, ERROR, INPUTS, ROOT, build, enclosing, replace_one, require_rejection)
+from check_head_lines_proofs import ANSWERS, INPUTS, ROOT, build, replace_one
 import check_proofs as native
 
 LOOPBACK = ("tests/BUILD.bazel", "tests/exchange.rt")
@@ -57,106 +56,128 @@ TERMINAL = "ERROR: Build did NOT complete successfully"
 REJECTED = re.compile(
     r"ERROR: .*Checking the theorem of (//:fang(?:\.tests)?) failed: \(Exit 1\): rattle failed: "
     r"error executing RattleTheorem command \(from _library rule target \1\)(?: .*)?")
-FOOTER = re.compile(r"^found \d+ errors?$", re.MULTILINE)
-# An error line of another form than the compiler's `error: ` and Bazel's `ERROR: `, or a crash.
-UNRELATED = re.compile(
-    r"^(?!error: |ERROR: )[ \t]*(?:(?i:error:|fatal(?: error)?:|internal (?:compiler )?error\b|segmentation fault\b"
-    r"|killed\b|traceback \(most recent call last\):|thread .+ panicked at\b))", re.MULTILINE)
+FOOTER = re.compile(r"found \d+ errors?")
+# A line that reports an error or a crash, whatever stands before the report.
+LOUD = re.compile(
+    r"\b(?:error|fatal|failed|exception):|\binternal (?:compiler )?error\b|\bfatal error\b|\bsegmentation fault\b"
+    r"|\bkilled\b|\bcore dumped\b|\bout of memory\b|\btraceback \(most recent call last\)|\bpanicked at\b",
+    re.IGNORECASE)
+# `grind` stands last in an answer written by hand, and the compiler rejects it there with this advice.
+NOT_PROVED = ("list a lemma about the terms that it did not look into, or the instance that you need, `grind (h a)`; "
+              "to give `grind` a list here, put the call in parentheses, `(grind )`")
 
 
-def contract_of(source, function, answers):
-    """The contract of `function` rejects, or a step of the answer written for one of its goals."""
-    message = f"`{function}` has goals that its tactic doesn't prove"
-
-    def accepted(found, path, line):
-        if path == ANSWERS:
-            return (enclosing(answers, line) or "").startswith(function + "-")
-        return found == message and path == source
-    return accepted
+def place(path, text, pattern):
+    """`path:line:column` of the only match of `pattern`, or of its group."""
+    match, = re.finditer(pattern, text, re.MULTILINE)
+    start = match.start(match.lastindex or 0)
+    return f"{path}:{text.count(chr(10), 0, start) + 1}:{start - text.rfind(chr(10), 0, start)}"
 
 
-def require_only_rejection(run, name, accepted):
-    """The shared check, and the output has nothing but the two rejections and the end of the build.
+def rejection_of(source, function, code, answers):
+    """The message and the place of the one diagnostic for the contract of `function`."""
+    answer = re.escape(function + "-returns")
+    if re.search(rf"^{answer} .*\bgrind$", answers, re.MULTILINE):
+        return NOT_PROVED, place(ANSWERS, answers, rf"^{answer} .*\b(grind)$")
+    name = re.escape(function.rsplit("-", 1)[1])
+    return (f"`{function}` has goals that its tactic doesn't prove",
+            place(source, code, rf"^ *((?:pub(?:\(super\))? )?fn {name}\b)"))
 
-    Each theorem action fails once with the compiler's exit status for a
-    refused proof. Its diagnostics are at different places, and one footer
-    after them has their number. The build's failure is the last line.
+
+def require_only_rejection(run, name, expected):
+    """Each theorem action reports the expected diagnostic once, and the output reports nothing else.
+
+    So exactly five lines report an error: the two failed actions, a
+    diagnostic after each, and the end of the build, which is the last line.
     """
-    require_rejection(run, name, accepted)
-    text = run.stdout
-    if UNRELATED.search(text):
-        raise AssertionError(f"unrelated error or crash for {name}")
-    failures = list(re.finditer(r"^ERROR: .*", text, re.MULTILINE))
-    if [failure.group() for failure in failures].count(TERMINAL) != 1 or not text.rstrip().endswith("\n" + TERMINAL):
-        raise AssertionError(f"missing, repeated or early end of the build for {name}")
-    if len(failures) != 3 or not all(REJECTED.fullmatch(failure.group()) for failure in failures[:-1]):
+    message, where = expected
+    lines = run.stdout.rstrip().splitlines()
+    loud = [index for index, line in enumerate(lines) if LOUD.search(line) or line == TERMINAL]
+    if run.returncode != 1:
+        raise AssertionError(f"wrong exit status for {name}")
+    if not loud or lines[loud[-1]] != TERMINAL or loud[-1] != len(lines) - 1:
+        raise AssertionError(f"the end of the build is missing or not last for {name}")
+    if len(loud) != 5:
+        raise AssertionError(f"missing or unrelated error for {name}")
+    failures, diagnostics = loud[0:4:2], loud[1:4:2]
+    owners = [found.group(1) for found in (REJECTED.fullmatch(lines[index]) for index in failures) if found]
+    if sorted(owners) != ["//:fang", "//:fang.tests"]:
         raise AssertionError(f"not one plain rejection by each theorem action for {name}")
-    attributed = 0
-    for failure, following in zip(failures, failures[1:]):
-        block = text[failure.end():following.start()]
-        errors, footers = list(ERROR.finditer(block)), list(FOOTER.finditer(block))
-        if len({error.groups() for error in errors}) != len(errors):
-            raise AssertionError(f"repeated diagnostic for {name}")
-        expected = f"found {len(errors)} error" + ("" if len(errors) == 1 else "s")
-        if [footer.group() for footer in footers] != [expected] or footers[0].start() < errors[-1].end():
-            raise AssertionError(f"missing, wrong or misplaced footer for {name}")
-        attributed += len(errors)
-    if attributed != len(ERROR.findall(text)) or len(FOOTER.findall(text)) != 2:
-        raise AssertionError(f"diagnostic or footer outside the two actions for {name}")
+    for index in diagnostics:
+        if lines[index] != "error: " + message or lines[index + 1].strip() != "--> " + where:
+            raise AssertionError(f"another diagnostic or place for {name}")
+    footers = [index for index, line in enumerate(lines) if FOOTER.fullmatch(line)]
+    if ([lines[index] for index in footers] != ["found 1 error"] * 2
+            or not diagnostics[0] < footers[0] < failures[1] or not diagnostics[1] < footers[1] < loud[-1]):
+        raise AssertionError(f"missing, wrong or misplaced footer for {name}")
 
 
-def canaries():
+def canaries(originals, answers):
     """Altered logs that the check must refuse, each for its own reason. No compiler runs."""
-    source, function, _, _, _ = CASES[1]
-    accepted = contract_of(source, function, "")
-    error = f"error: `{function}` has goals that its tactic doesn't prove\n  --> {source}:25:1\n"
-    elsewhere, end = error.replace(":25:1", ":26:1"), TERMINAL + "\n"
+    end = TERMINAL + "\n"
 
-    def action(owner, body=error, footer="found 1 error\n", status=1):
+    def action(owner, body, footer="found 1 error\n", status=1):
         return (f"ERROR: /tmp/work/BUILD.bazel:3:15: Checking the theorem of {owner} failed: (Exit {status}): rattle "
                 f"failed: error executing RattleTheorem command (from _library rule target {owner}) rattle\n"
                 + body + footer)
 
-    library, tested = action("//:fang"), action("//:fang.tests")
-    good = library + tested + end
+    def altered(function, message, where, elsewhere):
+        """The good logs and the refused ones for the rejection of `function` with `message` at `where`."""
+        error = f"error: {message}\n  --> {where}\n"
+        library, tested = action("//:fang", error), action("//:fang.tests", error)
+        good = library + tested + end
 
-    def check(log, code=1):
-        require_only_rejection(subprocess.CompletedProcess([], code, stdout=log), function, accepted)
+        def first(body=error, **changes):
+            return action("//:fang", body, **changes) + tested + end
 
-    for log in (good, tested + library + end, action("//:fang", error + elsewhere, "found 2 errors\n") + tested + end):
-        check(log)
-    refused = (
-        ("the build passes", good, 0, "no targeted proof rejection"),
-        ("another file", good.replace(source, "src/other.rt", 1), 1, "no targeted proof rejection"),
-        ("another function", good.replace(function, "cors-lists-has", 1), 1, "no targeted proof rejection"),
-        ("another action", action("//:other") + good, 1, "unattributed"),
-        ("only the test theorem", tested + end, 1, "both production and test theorem"),
-        ("only the production theorem", library + end, 1, "both production and test theorem"),
-        ("one action twice", library + good, 1, "not one plain rejection"),
-        ("a crash status", action("//:fang", status=139) + tested + end, 1, "not one plain rejection"),
-        ("a panic", library + "thread 'main' panicked at prover\n" + tested + end, 1, "unrelated error"),
-        ("a fatal error", "fatal: out of memory\n" + good, 1, "unrelated error"),
-        ("another error form", "Error: disk full\n" + good, 1, "unrelated error"),
-        ("no end", library + tested, 1, "end of the build"),
-        ("two ends", good + end, 1, "end of the build"),
-        ("output after the end", good + "INFO: more\n", 1, "end of the build"),
-        ("no footer", action("//:fang", footer="") + tested + end, 1, "footer"),
-        ("a wrong count", action("//:fang", footer="found 2 errors\n") + tested + end, 1, "footer"),
-        ("two footers", action("//:fang", footer="found 1 error\n" * 2) + tested + end, 1, "footer"),
-        ("a diagnostic after the footer", library + elsewhere + tested + end, 1, "footer"),
-        ("one diagnostic twice", action("//:fang", error * 2, "found 2 errors\n") + tested + end, 1, "repeated"),
-        ("a diagnostic before the actions", error + good, 1, "outside the two actions"),
-        ("a footer before the actions", "found 1 error\n" + good, 1, "outside the two actions"),
-    )
-    for label, log, code, reason in refused:
-        try:
-            check(log, code)
-        except AssertionError as found:
-            if reason not in str(found):
-                raise AssertionError(f"canary refused for another reason: {label}: {found}") from None
-        else:
-            raise AssertionError(f"canary accepted: {label}")
-    print(f"{len(refused)} altered logs refused, each for its reason; 3 good ones accepted", flush=True)
+        unrelated = [(f"{prefix!r} before {report!r}", library + prefix + report + "\n" + tested + end, 1, "unrelated error")
+                     for prefix in ("", "  ", "INFO: ", "WARNING: ", "[69 / 70] ", "(12:00:00) INFO: ", "src/lib.rt:1:1: ")
+                     for report in ("error: disk full", "ERROR: disk full", "fatal: no memory", "Killed",
+                                    "thread 'main' panicked at prover", "internal compiler error")]
+        return (good, tested + library + end, "INFO: Analyzed target\n" + good), (
+            ("the build passes", good, 0, "exit status"),
+            ("Bazel crashes", good, 37, "exit status"),
+            *((f"another place: {place}", first(error.replace(where, place)), 1, "another diagnostic")
+              for place in elsewhere),
+            ("another message", first(error.replace(message, "unexpected token")), 1, "another diagnostic"),
+            ("no place", first(f"error: {message}\n"), 1, "another diagnostic"),
+            ("another action", action("//:other", error) + tested + end, 1, "not one plain rejection"),
+            ("a third action", action("//:other", error) + good, 1, "unrelated error"),
+            ("only the test theorem", tested + end, 1, "missing or unrelated"),
+            ("only the production theorem", library + end, 1, "missing or unrelated"),
+            ("one action twice", library + library + end, 1, "not one plain rejection"),
+            ("a crash status", first(status=139), 1, "not one plain rejection"),
+            ("two diagnostics", first(error * 2, footer="found 2 errors\n"), 1, "unrelated error"),
+            *unrelated,
+            ("no end", library + tested, 1, "end of the build"),
+            ("two ends", good + end, 1, "unrelated error"),
+            ("output after the end", good + "INFO: more\n", 1, "end of the build"),
+            ("no footer", first(footer=""), 1, "footer"),
+            ("a wrong count", first(footer="found 2 errors\n"), 1, "footer"),
+            ("two footers", first(footer="found 1 error\n" * 2), 1, "footer"),
+            ("a footer before the actions", "found 1 error\n" + first(footer=""), 1, "footer"),
+        )
+
+    accepted = refused = 0
+    # A contract that its tactic rejects, and one that rejects in an answer written by hand.
+    for source, function, *_ in (CASES[1], CASES[0]):
+        code = originals[source].decode("utf-8")
+        message, where = expected = rejection_of(source, function, code, answers)
+        path, line, column = where.rsplit(":", 2)
+        elsewhere = (f"src/other.rt:{line}:{column}", f"{path}:{int(line) + 1}:{column}", f"{path}:{line}:{int(column) + 1}")
+        good, wrong = altered(function, message, where, elsewhere)
+        for log in good:
+            require_only_rejection(subprocess.CompletedProcess([], 1, stdout=log), function, expected)
+        for label, log, status, reason in wrong:
+            try:
+                require_only_rejection(subprocess.CompletedProcess([], status, stdout=log), function, expected)
+            except AssertionError as found:
+                if reason not in str(found):
+                    raise AssertionError(f"canary refused for another reason: {label}: {found}") from None
+            else:
+                raise AssertionError(f"canary accepted: {label}")
+        accepted, refused = accepted + len(good), refused + len(wrong)
+    print(f"{refused} altered logs refused, each for its reason; {accepted} good ones accepted", flush=True)
 
 
 def require_loopback(work):
@@ -193,7 +214,6 @@ def require_positive(work, what):
 
 
 def main():
-    canaries()
     snapshot = subprocess.check_output(["git", "archive", "HEAD", "--", *INPUTS, *LOOPBACK], cwd=ROOT, timeout=60)
     with tempfile.TemporaryDirectory(prefix="fang-cors-policy-proof-") as directory:
         work = Path(directory)
@@ -201,6 +221,7 @@ def main():
             archive.extractall(work, filter="data")
         answers = (work / ANSWERS).read_text(encoding="utf-8")
         originals = {source: (work / source).read_bytes() for source, *_ in (*CASES, *EQUIVALENT)}
+        canaries(originals, answers)
 
         def install(source, old, new):
             text = originals[source].decode("utf-8")
@@ -219,7 +240,8 @@ def main():
             for source, function, old, new, description in CASES:
                 install(source, old, new)
                 print(f"{function} ({description}): {old!r} -> {new!r}", flush=True)
-                require_only_rejection(build(work, negative=True), function, contract_of(source, function, answers))
+                expected = rejection_of(source, function, originals[source].decode("utf-8"), answers)
+                require_only_rejection(build(work, negative=True), function, expected)
                 print(f"both production and test theorem reject {function} at its contract: {description}", flush=True)
                 restore()
 
