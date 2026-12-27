@@ -171,6 +171,8 @@ fn aggregate_bound() {
     worker.join().unwrap();
 }
 
+fn request_payload(count: usize) -> Vec<u8> { (0..count).map(|i| i as u8).collect() }
+
 // The peer lowers the limit to 1024, then sends `update` between the
 // temporary SUB and its PONG. SID 1 is live throughout, so interleaved
 // messages are queued for it.
@@ -200,13 +202,27 @@ fn request_after_info(update: &'static [u8], pings: usize, payload: usize, sent:
         assert_eq!(read_line(&mut socket), line);
         let mut body = vec![0; payload + 2];
         socket.read_exact(&mut body).unwrap();
-        assert_eq!(&body[payload..], b"\r\n");
+        let mut expected = request_payload(payload);
+        expected.extend_from_slice(b"\r\n");
+        assert!(body == expected);
         socket.write_all(b"MSG inbox 2 2\r\nok\r\n").unwrap();
+        // The same connection serves another request after cleanup.
+        assert_eq!(read_line(&mut socket).as_slice(), b"SUB inbox 3\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(b"PONG\r\n").unwrap();
+        assert_eq!(read_line(&mut socket).as_slice(), b"UNSUB 3 1\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PUB svc inbox 0\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"\r\n");
+        socket.write_all(b"MSG inbox 3 5\r\nagain\r\n").unwrap();
     });
     let mut client = Client::connect(address, &Options::new(Duration::from_secs(3)).unwrap()).unwrap();
     let other = client.subscribe(b"other", None).unwrap();
     assert_eq!(client.max_payload(), Ok(1024));
-    let result = client.request(b"svc", b"inbox", &vec![b'x'; payload]);
+    // A payload over the known limit fails before any write and keeps the
+    // connection open. The peer next reads the SUB of the valid request.
+    assert!(matches!(client.request(b"svc", b"inbox", &request_payload(1025)), Err(Error::Limit)));
+    assert!(client.is_open());
+    let result = client.request(b"svc", b"inbox", &request_payload(payload));
     if sent {
         assert_eq!(result.unwrap().payload.as_slice(), b"ok");
         if pings > 0 {
@@ -215,6 +231,7 @@ fn request_after_info(update: &'static [u8], pings: usize, payload: usize, sent:
             assert_eq!(second.headers.as_slice(), b"NATS/1.0\r\n\r\n");
             assert_eq!(second.payload.as_slice(), b"second");
         }
+        assert_eq!(client.request(b"svc", b"inbox", b"").unwrap().payload.as_slice(), b"again");
         assert!(client.is_open());
     } else {
         assert!(matches!(result, Err(Error::Limit)));
