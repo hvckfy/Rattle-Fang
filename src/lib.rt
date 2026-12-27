@@ -350,21 +350,29 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
             let may_close = matches!(next, Next::Close) && input.next == input.end && !readiness::is_readable(stream);
             Some(if may_close { Next::Close } else { Next::StagedClose })
         }
-        Wire::Stream(head, is_head, producer) => {
-            stream::send(stream, &head, is_head, producer, config)?;
-            Some(Next::StagedClose)
-        }
+        Wire::Stream(head, is_head, producer) => send_stream(stream, &head, is_head, producer, config),
         Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
         Wire::Completion(reply) => Some(Next::Completion(reply)),
         Wire::Deferred(reply) if allow_deferred => Some(Next::Deferred(reply)),
-        Wire::Deferred(reply) => {
-            let wire = protocol::application_error(reply.version, ApplicationError::ServiceUnavailable, reply.is_head)?;
-            let write_start = Instant::try_now().ok()?;
-            write_response(stream, &wire, false,
-                || remaining(write_start, config.write_timeout, config.write_timeout))?;
-            Some(Next::StagedClose)
-        }
+        Wire::Deferred(reply) => refuse_deferred(stream, &*reply, config),
     }
+}
+
+// Not inlined, so that streaming stays out of the exchange loop of an ordinary request.
+#[inline(never)]
+fn send_stream(stream: &mut TcpStream, head: &[u8], is_head: bool, producer: protocol::Producer,
+    config: &ServerConfig) -> Option<Next> {
+    stream::send(stream, head, is_head, producer, config)?;
+    Some(Next::StagedClose)
+}
+
+// Not inlined for the same reason as `send_stream`.
+#[inline(never)]
+fn refuse_deferred(stream: &mut TcpStream, reply: &suspend::Reply, config: &ServerConfig) -> Option<Next> {
+    let wire = protocol::application_error(reply.version, ApplicationError::ServiceUnavailable, reply.is_head)?;
+    let write_start = Instant::try_now().ok()?;
+    write_response(stream, &wire, false, || remaining(write_start, config.write_timeout, config.write_timeout))?;
+    Some(Next::StagedClose)
 }
 
 enum Wire {
@@ -373,6 +381,61 @@ enum Wire {
     Upgrade(Vec<u8>, websocket::EventHandler),
     Deferred(Box<suspend::Reply>),
     Completion(Box<pool::completion::Reply>),
+}
+
+// Every response that is not one complete buffer. Not inlined, so that this code and its frame stay off the path of
+// an ordinary response.
+#[inline(never)]
+fn special_wire<F: Fn() -> bool>(version: protocol::Version, request: &protocol::Request, mut response: protocol::Response,
+    normal: bool, has_ended: bool, next: Next, may_reuse: &F) -> Option<Wire> {
+    let is_head = request.method() == b"HEAD";
+    if response.has_http2_trailers() {
+        return Some(Wire::Buffered(protocol::application_error(version, ApplicationError::Internal, is_head)?,
+            Next::StagedClose));
+    }
+    if let Some(upgrade) = response.upgrade.take() {
+        return upgrade_wire(version, request, &response, upgrade, normal);
+    }
+    if let Some(plan) = response.deferred.take() {
+        if !normal || !has_ended {
+            return Some(Wire::Buffered(protocol::application_error(version, ApplicationError::Internal, is_head)?,
+                Next::StagedClose));
+        }
+        let reuse = may_reuse() && request.permits_reuse(version);
+        let may_close = matches!(next, Next::Close);
+        return Some(Wire::Deferred(Box::new(suspend::Reply { version, is_head, response, plan, reuse, may_close })));
+    }
+    let producer = response.producer.take()?;
+    if !is_head && matches!(version, protocol::Version::V10) {
+        return Some(Wire::Buffered(protocol::application_error(version, ApplicationError::Internal, false)?, next));
+    }
+    let head = protocol::stream_head(version, &response, is_head);
+    Some(Wire::Stream(head, is_head, producer))
+}
+
+fn upgrade_wire(version: protocol::Version, request: &protocol::Request, response: &protocol::Response,
+    upgrade: websocket::UpgradeDraft, normal: bool) -> Option<Wire> {
+    if !request.upgrade || !normal {
+        return Some(Wire::Buffered(protocol::application_error(version,
+            ApplicationError::BadRequest, request.method() == b"HEAD")?, Next::StagedClose));
+    }
+    let accept = websocket::handshake(request.method(), matches!(version, protocol::Version::V11),
+        request.body().is_empty(), &request.header_values(b"Connection"), &request.header_values(b"Upgrade"),
+        &request.header_values(b"Sec-WebSocket-Key"), &request.header_values(b"Sec-WebSocket-Version"),
+        &request.header_values(b"Origin"), upgrade.origin.as_ref().map(|origin| origin.as_slice()));
+    let head = match accept {
+        Ok(key) => protocol::websocket_head(response, &key),
+        Err(websocket::HandshakeError::Version) => return Some(Wire::Buffered(
+            protocol::websocket_wrong_version(), Next::StagedClose)),
+        Err(error) => {
+            let error = if matches!(error, websocket::HandshakeError::Origin) {
+                ApplicationError::Forbidden
+            } else { ApplicationError::BadRequest };
+            return Some(Wire::Buffered(protocol::application_error(version, error, false)?,
+                Next::StagedClose));
+        }
+    };
+    Some(Wire::Upgrade(head, upgrade.handler))
 }
 
 fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
@@ -418,59 +481,16 @@ fn response_wire_mode<F: Fn() -> bool>(decision: Progress, service: &Service, re
                     })));
                 }
                 Some(Ok(DispatchOutcome::Response(outcome))) => {
-                    let (mut response, normal) = match outcome {
+                    let (response, normal) = match outcome {
                         Outcome::Normal(r) => (r, true), Outcome::Terminal(r) => (r, false),
                     };
-                    if response.has_http2_trailers() {
-                        return Some(Wire::Buffered(protocol::application_error(version,
-                            ApplicationError::Internal, request.method() == b"HEAD")?, Next::StagedClose));
+                    if response.has_http2_trailers() || response.upgrade.is_some() || response.deferred.is_some()
+                        || response.producer.is_some() {
+                        return special_wire(version, &request, response, normal, body.has_ended(), next, &may_reuse);
                     }
-                    if let Some(upgrade) = response.upgrade.take() {
-                        if !request.upgrade || !normal {
-                            return Some(Wire::Buffered(protocol::application_error(version,
-                                ApplicationError::BadRequest, request.method() == b"HEAD")?, Next::StagedClose));
-                        }
-                        let accept = websocket::handshake(request.method(), matches!(version, protocol::Version::V11),
-                            request.body().is_empty(), &request.header_values(b"Connection"), &request.header_values(b"Upgrade"),
-                            &request.header_values(b"Sec-WebSocket-Key"), &request.header_values(b"Sec-WebSocket-Version"),
-                            &request.header_values(b"Origin"), upgrade.origin.as_ref().map(|origin| origin.as_slice()));
-                        let head = match accept {
-                            Ok(key) => protocol::websocket_head(&response, &key),
-                            Err(websocket::HandshakeError::Version) => return Some(Wire::Buffered(
-                                protocol::websocket_wrong_version(), Next::StagedClose)),
-                            Err(error) => {
-                                let error = if matches!(error, websocket::HandshakeError::Origin) {
-                                    ApplicationError::Forbidden
-                                } else { ApplicationError::BadRequest };
-                                return Some(Wire::Buffered(protocol::application_error(version, error, false)?,
-                                    Next::StagedClose));
-                            }
-                        };
-                        return Some(Wire::Upgrade(head, upgrade.handler));
-                    } else if let Some(plan) = response.deferred.take() {
-                        let is_head = request.method() == b"HEAD";
-                        if !normal || !body.has_ended() {
-                            return Some(Wire::Buffered(protocol::application_error(version,
-                                ApplicationError::Internal, is_head)?, Next::StagedClose));
-                        }
-                        let reuse = may_reuse() && request.permits_reuse(version);
-                        let may_close = matches!(next, Next::Close);
-                        return Some(Wire::Deferred(Box::new(suspend::Reply {
-                            version, is_head, response, plan, reuse, may_close,
-                        })));
-                    } else if let Some(producer) = response.producer.take() {
-                        let is_head = request.method() == b"HEAD";
-                        if !is_head && matches!(version, protocol::Version::V10) {
-                            protocol::application_error(version, ApplicationError::Internal, false)
-                        } else {
-                            let head = protocol::stream_head(version, &response, is_head);
-                            return Some(Wire::Stream(head, is_head, producer));
-                        }
-                    } else {
-                        let reuse = normal && body.has_ended() && may_reuse() && request.permits_reuse(version);
-                        if reuse { next = Next::Request; }
-                        protocol::handler_response(version, &response, request.method(), reuse)
-                    }
+                    let reuse = normal && body.has_ended() && may_reuse() && request.permits_reuse(version);
+                    if reuse { next = Next::Request; }
+                    protocol::handler_response(version, &response, request.method(), reuse)
                 }
                 Some(Err(error)) => protocol::application_error(version, error, request.method() == b"HEAD"),
             }
