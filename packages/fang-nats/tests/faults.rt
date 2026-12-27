@@ -171,6 +171,74 @@ fn aggregate_bound() {
     worker.join().unwrap();
 }
 
+// The peer lowers the limit to 1024, then sends `update` between the
+// temporary SUB and its PONG. SID 1 is live throughout, so interleaved
+// messages are queued for it.
+fn request_after_info(update: &'static [u8], pings: usize, payload: usize, sent: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        handshake(&mut socket);
+        assert_eq!(read_line(&mut socket).as_slice(), b"SUB other 1\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(b"INFO {\"max_payload\":1024}\r\nPONG\r\n").unwrap();
+        assert_eq!(read_line(&mut socket).as_slice(), b"SUB inbox 2\r\n");
+        assert_eq!(read_line(&mut socket).as_slice(), b"PING\r\n");
+        socket.write_all(update).unwrap();
+        socket.write_all(b"PONG\r\n").unwrap();
+        for _ in 0..pings { assert_eq!(read_line(&mut socket).as_slice(), b"PONG\r\n"); }
+        if !sent {
+            let mut byte = [0];
+            assert_eq!(socket.read(&mut byte).unwrap(), 0, "command sent after INFO lowered the limit");
+            return;
+        }
+        assert_eq!(read_line(&mut socket).as_slice(), b"UNSUB 2 1\r\n");
+        let mut line = b"PUB svc inbox ".to_vec();
+        line.extend_from_slice(payload.to_string().as_bytes());
+        line.extend_from_slice(b"\r\n");
+        assert_eq!(read_line(&mut socket), line);
+        let mut body = vec![0; payload + 2];
+        socket.read_exact(&mut body).unwrap();
+        assert_eq!(&body[payload..], b"\r\n");
+        socket.write_all(b"MSG inbox 2 2\r\nok\r\n").unwrap();
+    });
+    let mut client = Client::connect(address, &Options::new(Duration::from_secs(3)).unwrap()).unwrap();
+    let other = client.subscribe(b"other", None).unwrap();
+    assert_eq!(client.max_payload(), Ok(1024));
+    let result = client.request(b"svc", b"inbox", &vec![b'x'; payload]);
+    if sent {
+        assert_eq!(result.unwrap().payload.as_slice(), b"ok");
+        if pings > 0 {
+            assert_eq!(client.receive(other).unwrap().payload.as_slice(), b"first");
+            let second = client.receive(other).unwrap();
+            assert_eq!(second.headers.as_slice(), b"NATS/1.0\r\n\r\n");
+            assert_eq!(second.payload.as_slice(), b"second");
+        }
+        assert!(client.is_open());
+    } else {
+        assert!(matches!(result, Err(Error::Limit)));
+        assert!(!client.is_open());
+        assert!(matches!(client.receive(other), Err(Error::Closed)));
+    }
+    worker.join().unwrap();
+}
+
+fn request_honors_info_updates() {
+    request_after_info(b"INFO {\"max_payload\":512}\r\n", 0, 768, false);
+    request_after_info(b"INFO {\"max_payload\":767}\r\n", 0, 768, false);
+    request_after_info(b"INFO {\"max_payload\":4096}\r\nINFO {\"max_payload\":512}\r\n", 0, 768, false);
+    request_after_info(b"INFO {\"max_payload\":768}\r\n", 0, 768, true);
+    request_after_info(b"INFO {\"max_payload\":4096}\r\n", 0, 768, true);
+    request_after_info(b"INFO {\"headers\":true}\r\n", 0, 1024, true);
+    request_after_info(b"INFO {\"max_payload\":512}\r\nINFO {\"max_payload\":1024}\r\n", 0, 768, true);
+    request_after_info(b"INFO {\"max_payload\":1}\r\n", 0, 0, true);
+    request_after_info(b"MSG other 1 5\r\nfirst\r\nPING\r\nINFO {\"max_payload\":512}\r\nHMSG other 1 12 18\r\nNATS/1.0\r\n\r\nsecond\r\n",
+        1, 768, false);
+    request_after_info(b"MSG other 1 5\r\nfirst\r\nPING\r\nINFO {\"max_payload\":768}\r\nHMSG other 1 12 18\r\nNATS/1.0\r\n\r\nsecond\r\n",
+        1, 768, true);
+}
+
 fn main() {
     fault(b"?invalid\r\n", Error::Protocol);
     fault(b"PING\n", Error::Protocol);
@@ -186,5 +254,6 @@ fn main() {
     no_cleartext_tls_downgrade();
     metadata_handshake();
     aggregate_bound();
+    request_honors_info_updates();
     println!("NATS fault integration passed");
 }
