@@ -137,3 +137,11 @@ jobs:
             ${{ runner.temp }}/hot-path/summary.md
           if-no-files-found: warn
           retention-days: 90
+      # A changed definition of a metric is reviewed with its old and new values from the same profiles.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: hot-path-profiles
+          path: ${{ runner.temp }}/hot-path/*.callgrind
+          if-no-files-found: warn
+          retention-days: 14
