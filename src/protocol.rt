@@ -337,8 +337,10 @@ impl Request {
         self.form_pairs().map(|pairs| TextValues::new(pairs)).map_err(|_| unreadable())
     }
 
-    /// Decode the whole query, then convert the only value of one decoded name to `u64`.
+    /// Convert the only value of one decoded name to `u64`.
     ///
+    /// Every pair is decoded and checked before this returns a number, `None` or another error,
+    /// so `InvalidQuery` comes before `Repeated`, and `Repeated` before an error in the value.
     /// An absent name is `None`. Names compare byte for byte after decoding. A value is
     /// one or more ASCII digits; leading zeros are allowed, signs and whitespace are not.
     pub fn query_u64(&self, name: &[u8]) -> Result<Option<u64>, QueryIntegerError> {

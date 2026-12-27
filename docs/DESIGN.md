@@ -135,7 +135,7 @@ Each `MultipartPart` owns its `name`, optional `filename`, optional `content_typ
 
 `MediaType` reports an unusable request type or boundary, `Malformed` reports invalid or truncated framing and metadata, and `Limit` reports an exceeded caller limit or part header bound. Errors carry no input, and any error discards all parts. A part is checked when its delimiter line is complete, first its headers and then the limits, so a truncated or invalid delimiter is `Malformed` even after content above a limit. The first failing part decides the error. The helper sends no response; the handler chooses the status.
 
-Streaming to storage, `multipart/mixed` and nested parts are not supported. Fang checks each part inside the buffered request body and copies its content once, after its limits pass. So the content of all parts never exceeds the body size or `total_bytes`, in addition to the buffered body.
+Streaming to storage, `multipart/mixed` and nested parts are not supported. Fang checks each part inside the buffered request body and copies its content once, after its limits pass. So the content lengths of all returned parts add up to at most the body size and at most `total_bytes`. This sum is not the memory use of the process: it leaves out the buffered body, names and other metadata, and what the allocator adds.
 
 ### In-memory attachments
 
