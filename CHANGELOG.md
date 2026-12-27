@@ -26,6 +26,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- `fang_protoc` 0.1.0 counts the dot between a scope and a name in the bound of fewer than 512 bytes on full names. It now rejects a message, enum or service whose full name has exactly 512 bytes, which it accepted before. See [its README](tools/fang-protoc/README.md#scope-and-limits) and [#587](https://github.com/hvckfy/Rattle-Fang/issues/587).
+
 - The optional [build-time static asset evaluation](docs/STATIC_ASSETS_EVALUATION.md) adds an explicit bounded source generator and separate Rattle consumer example. The ordinary Fang build and runtime have no new dependency or filesystem lookup; exact hosted proof-cost and executable-size evidence is required for evaluation acceptance. See [#164](https://github.com/hvckfy/Rattle-Fang/issues/164).
 
 - `fang_jose` 0.1.0 adds an optional explicitly configured bounded HS256 JWT signing and verification profile, with canonical unpadded base64url, a narrow protected-header and claims policy, caller-supplied time and full MAC verification over the original encoded input before trusted claim access. It reuses the existing optional HMAC/OpenSSL provider; no new FFI or default Fang dependency. No key discovery, arbitrary claims, other algorithms, general JOSE/OAuth, replay prevention or confidentiality. See [the package reference](packages/fang-jose/README.md) and [#373](https://github.com/hvckfy/Rattle-Fang/issues/373).

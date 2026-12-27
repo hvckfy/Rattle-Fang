@@ -112,3 +112,7 @@ jobs:
       - name: Check name bounds and message graphs on official descriptor requests
         working-directory: tools/fang-protoc
         run: '"$RUNNER_TEMP/protobuf-venv/bin/python" tests/check_descriptors.py bazel-bin/protoc_gen_rattle'
+      - name: Check full-name proof rejection
+        if: github.event_name != 'push'
+        working-directory: tools/fang-protoc
+        run: python3 -I tests/check_name_proofs.py

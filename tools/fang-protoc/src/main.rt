@@ -4,6 +4,8 @@
 use fang_protobuf::{Error as WireError, Reader, Writer, MAX_MESSAGE_BYTES};
 use std::io;
 
+mod names;
+
 #[derive(Debug)]
 enum Problem {
     Wire(WireError),
@@ -34,10 +36,10 @@ fn identifier(name: &str) -> bool {
     true
 }
 
-fn qualified(package: &str, name: &str) -> Answer<String> {
+fn qualified(scope: &str, name: &str) -> Answer<String> {
     if !identifier(name) { return fail("invalid descriptor identifier"); }
-    if package.len() + name.len() >= 512 { return fail("qualified name exceeds schema limit"); }
-    if package.is_empty() { Ok(name.to_string()) } else { Ok(format!("{}.{}", package, name)) }
+    let Some(full) = names::join(scope, name) else { return fail("qualified name exceeds schema limit"); };
+    Ok(full)
 }
 
 // Escape underscores before adding separators, so different full names cannot
