@@ -342,15 +342,25 @@ impl Request {
     /// An absent name is `None`. Names compare byte for byte after decoding. A value is
     /// one or more ASCII digits; leading zeros are allowed, signs and whitespace are not.
     pub fn query_u64(&self, name: &[u8]) -> Result<Option<u64>, QueryIntegerError> {
-        let pairs = self.query_pairs().map_err(|_| QueryIntegerError::InvalidQuery)?;
         let mut found = None;
-        for (key, value) in &pairs {
-            if key.as_slice() != name { continue; }
-            if found.is_some() { return Err(QueryIntegerError::Repeated); }
-            found = Some(value.as_slice());
+        let mut repeated = false;
+        let mut count = 0;
+        let mut text = Vec::new();
+        for segment in self.raw_query().unwrap_or(b"").split(|b| *b == b'&') {
+            if segment.is_empty() { continue; }
+            if count == PAIR_LIMIT { return Err(QueryIntegerError::InvalidQuery); }
+            count += 1;
+            let (key, value) = split_pair(segment).ok_or(QueryIntegerError::InvalidQuery)?;
+            decode_into(key, b' ', &mut text).ok_or(QueryIntegerError::InvalidQuery)?;
+            let is_named = text.as_slice() == name;
+            decode_into(value, b' ', &mut text).ok_or(QueryIntegerError::InvalidQuery)?;
+            if !is_named { continue; }
+            // An invalid later pair comes before both errors, so they wait for the end of the query.
+            if found.is_some() { repeated = true; } else { found = Some(parse_u64(&text)); }
         }
+        if repeated { return Err(QueryIntegerError::Repeated); }
         match found {
-            Some(digits) => Ok(Some(parse_u64(digits)?)),
+            Some(number) => Ok(Some(number?)),
             None => Ok(None),
         }
     }
@@ -371,12 +381,19 @@ fn decode_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut pairs = Vec::new();
     for segment in raw.split(|b| *b == b'&') {
         if segment.is_empty() { continue; }
-        let end = segment.iter().position(|b| *b == b'=').unwrap_or(segment.len());
-        if end == 0 || pairs.len() == PAIR_LIMIT { return None; }
-        let start = if end == segment.len() { end } else { end + 1 };
-        pairs.push((decode(&segment[..end], b' ')?, decode(&segment[start..], b' ')?));
+        if pairs.len() == PAIR_LIMIT { return None; }
+        let (name, value) = split_pair(segment)?;
+        pairs.push((decode(name, b' ')?, decode(value, b' ')?));
     }
     Some(pairs)
+}
+
+// Split a segment at its first `=`. A bare name has an empty value, and an empty name is an error.
+fn split_pair(segment: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = segment.iter().position(|b| *b == b'=').unwrap_or(segment.len());
+    if end == 0 { return None; }
+    let start = if end == segment.len() { end } else { end + 1 };
+    Some((&segment[..end], &segment[start..]))
 }
 
 fn escaped(raw: &[u8]) -> Option<u8> {
@@ -386,6 +403,13 @@ fn escaped(raw: &[u8]) -> Option<u8> {
 
 fn decode(raw: &[u8], plus: u8) -> Option<Vec<u8>> {
     let mut decoded = Vec::new();
+    decode_into(raw, plus, &mut decoded)?;
+    Some(decoded)
+}
+
+// Replace the content of `decoded`. After a failure it holds a part of the input.
+fn decode_into(raw: &[u8], plus: u8, decoded: &mut Vec<u8>) -> Option<()> {
+    decoded.clear();
     let mut i = 0;
     while i < raw.len() {
         let byte = match raw[i] {
@@ -401,7 +425,7 @@ fn decode(raw: &[u8], plus: u8) -> Option<Vec<u8>> {
         decoded.push(byte);
         i += 1;
     }
-    Some(decoded)
+    Some(())
 }
 
 /// A response status an application may select for a routed response.
