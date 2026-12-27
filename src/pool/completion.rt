@@ -686,6 +686,89 @@ mod tests {
     }
 
     #[test]
+    fn a_completion_that_waits_during_a_sweep_ends_at_its_deadline_or_a_stop() {
+        use super::super::extra_tests::{claimed, during_sweep, input, long_waits, waits};
+        use super::super::{identity, Pool};
+        use crate::{CompletionConfig, Service};
+        use crate::server::assert_unanswered;
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = long_waits();
+        config.read_timeout = Duration::from_secs(10);
+        for case in 0..8 {
+            let (is_busy, visited, stops) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+            let stop = AtomicBool::new(false);
+            let mut pool = Pool::new(3, Service::Fixed, &config, &stop, 1).unwrap();
+            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
+            let mut clients = [None, None, None];
+            let mut leases = [None, None, None];
+            for _ in 0..3 {
+                let (client, lease) = claimed(&pool, &listener);
+                let index = lease.index;
+                clients[index] = Some(client);
+                leases[index] = Some(lease);
+            }
+            let target = if visited { 0 } else { 1 };
+            let mut lease = leases[target].take().unwrap();
+            // An ordinary wait of this connection could last 60 seconds, twice as long as this one.
+            lease.connection.served = 1;
+            let now = lease.connection.since.checked_add(config.read_timeout).unwrap();
+            if visited {
+                let mut expired = leases[1].take().unwrap();
+                expired.connection.since = lease.connection.since;
+                pool.park(expired);
+                assert!(waits(&pool, 1));
+            }
+            let mut admission = pool.completion_admission(&lease).unwrap();
+            admission.set_deadline(None, Duration::from_secs(30)).unwrap();
+            let (mut sender, owner) = admission.grant(1, |_| Ok(())).unwrap();
+            let deadline = owner.deadline;
+            let cell = sender.cell.as_ref().unwrap().clone();
+            let token = identity::pack(target, identity::advance(lease.turn), true).unwrap();
+            let reply = Box::new(Reply { owner, version: Version::V10, is_head: false, reuse: false, may_close: false });
+            let mut unpublished = None;
+            if is_busy {
+                pool.park_completion(lease, &mut input(), reply);
+                assert!(sender.set_status(Status::NoContent));
+                assert!(sender.publish().unwrap());
+                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
+                let lease = pool.claim(token).unwrap();
+                during_sweep(&pool, now, visited, || {
+                    let _mailbox = cell.state.lock().unwrap();
+                    pool.resume_completion(lease, &mut input());
+                });
+            } else {
+                unpublished = Some(sender);
+                during_sweep(&pool, now, visited, || pool.park_completion(lease, &mut input(), reply));
+            }
+            assert!(waits(&pool, target));
+            assert!(!cell.cancelled.load(Ordering::Acquire));
+            if stops {
+                stop.store(true, Ordering::Release);
+                pool.sweep(now).unwrap();
+            } else {
+                pool.sweep(deadline.checked_sub(Duration::from_nanos(1)).unwrap()).unwrap();
+                assert!(waits(&pool, target));
+                assert!(!cell.cancelled.load(Ordering::Acquire));
+                pool.sweep(deadline).unwrap();
+            }
+            assert!(!waits(&pool, target));
+            assert!(cell.cancelled.load(Ordering::Acquire));
+            assert!(pool.claim(token).is_none());
+            assert_unanswered(&mut clients[target].take().unwrap());
+            for index in 0..3 {
+                if let Some(other) = leases[index].take() { pool.release(other); }
+            }
+            assert!(pool.is_empty());
+            drop(unpublished);
+            drop(cell);
+            assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 1, false));
+        }
+    }
+
+    #[test]
     fn actual_eventfd_publication_before_registration_and_last_body_owner() {
         let issuer = ExtraBudget::with_completion_limits(2, 16518, 3).unwrap();
         let open = AtomicBool::new(true);

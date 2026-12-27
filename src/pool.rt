@@ -747,6 +747,7 @@ impl<'a> Pool<'a> {
             pending.registered = self.readiness.add(source, source_token).is_ok();
             if pending.registered && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), peer_token).is_ok() {
                 lease.connection.deferred = Some(Box::new(Pending::Completion(pending)));
+                self.expect(&lease.connection);
                 slot.parked = Some(lease.connection);
                 return;
             }
@@ -816,6 +817,7 @@ impl<'a> Pool<'a> {
                         if self.readiness.arm(source, source_token).is_ok()
                             && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), peer_token).is_ok() {
                             lease.connection.deferred = Some(Box::new(Pending::Completion(pending)));
+                            self.expect(&lease.connection);
                             slot.parked = Some(lease.connection);
                             return;
                         }
