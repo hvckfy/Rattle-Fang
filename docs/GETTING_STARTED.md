@@ -2,7 +2,7 @@
 
 Start with the [README application](../README.md#quick-start). Its `get` handler returns UTF-8 text with a trailing newline; `run()` listens on IPv4 loopback port 8080 until the process exits or the server loop fails. The application serves connections one at a time. An idle persistent client can occupy the server until its idle timeout. For bounded concurrent serving and cooperative shutdown, use `app.run_concurrent_on(address, &stop, limits)`. To change limits, timeouts or the number of requests per connection, call `app.configure(config)` and `app.set_requests_per_connection(count)` first. For a free port or a stop flag with serial serving, use `app.bind(address)?`: it returns the bound application with `local_addr()`, `run(&stop)` and `run_concurrent(&stop, limits)`. The [configuration example](../tests/consumer/app_config_example.rt) shows all of them.
 
-For a bounded opt-in deferred response in the fixed concurrent server, see [owned HTTP continuations](ASYNC_HANDLERS.md). The timer or owned readable-socket wait releases its worker; the continuation must execute synchronously when resumed and cannot be arbitrarily preempted. The serial quickstart, adaptive serving and buffered HTTPS use their existing synchronous contracts.
+For a bounded opt-in deferred response in the fixed concurrent server, see [owned HTTP continuations](ASYNC_HANDLERS.md). The timer or owned readable-socket wait releases its worker; the continuation must execute synchronously when resumed and cannot be arbitrarily preempted. The serial quickstart, adaptive serving and HTTPS use their existing synchronous contracts.
 
 ## Serial vs. concurrent App startup
 
@@ -229,7 +229,7 @@ The [root stream tests](../src/stream_tests.rt) and [non-reading-peer test](../s
 
 ## Run behind a reverse proxy
 
-A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP/1.1 to Fang. That is distinct from the separate [buffered HTTPS pilot](../packages/fang-https-openssl/README.md), which supports one HTTP/1 exchange by default or opt-in 2–100 sequential exchanges per TLS connection, not native HTTP/2 or WSS. The [nginx configuration](../tests/consumer/proxy-nginx.conf) shows the settings that matter:
+A reverse proxy can add TLS and HTTP/2 or HTTP/3 for clients while it talks HTTP/1.1 to Fang. That is distinct from the separate [HTTPS server](../packages/fang-https-openssl/README.md), which supports reader routes, chunked responses and SSE over HTTP/1.1. It serves one exchange by default or up to 100 with explicit reuse. The [nginx configuration](../tests/consumer/proxy-nginx.conf) shows the settings that matter:
 
 - **Connections:** Each idle upstream connection holds one connection slot and one file descriptor of a concurrent server, but no worker; it occupies a serial server. Keep the total `keepalive` count of all nginx worker processes well below `workers + queue_capacity`. Close idle connections before Fang's five-second idle timeout, so that nginx does not reuse a connection that Fang is closing.
 - **Server-sent events:** With buffering on, nginx can hold small events until more data arrives or the stream ends. Set `proxy_buffering off`, or add `X-Accel-Buffering: no` to the response with `add_header`.

@@ -27,7 +27,7 @@ The [official documentation website](https://hvckfy.github.io/Rattle-Fang/) pres
 | [Changelog](../CHANGELOG.md) | User-visible changes of each published version, and the unreleased changes on the default branch. |
 | [Owned HTTP continuations](ASYNC_HANDLERS.md) | Experimental timer/readable-socket continuation contract, plus the separate owned-result completion candidate and its verification boundary. |
 | [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Experimental cleartext HTTP/2 and unary gRPC pilots, stream ownership, resource limits and remaining gates. |
-| [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | Verified buffered/persistent HTTP/1 HTTPS, transport choices, ownership and remaining security gates. |
+| [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | HTTP/1 over TLS, streaming and persistence, transport choices, ownership and remaining security gates. |
 | [Response compression evaluation](COMPRESSION_EVALUATION.md) | Evaluated codec/proxy choices, HTTP negotiation, security and resource gates; no native implementation. |
 | [URL-encoded form input](FORM_INPUT.md) | Implemented URL-encoded form-body decoding, limits and failure cases. |
 | [WebSocket diagnostics](../benchmarks/websocket/README.md) | Matched echo/session measurements and limits. |
