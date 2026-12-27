@@ -1,5 +1,7 @@
 use crate::cors::{self, Cors};
-use crate::protocol::{self, Request, Response, Status};
+use crate::protocol::{self, CompletionFields, PolicyFieldSink, Request, Response, Status};
+use crate::pool::{CompletionAdmission, completion};
+use crate::CompletionSender;
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -62,11 +64,13 @@ fn append_layers(steps: &mut Vec<Step>, layers: &[ContextLayer]) {
 type LegacyHandler = fn(&Request) -> Result<Response, RequestError>;
 type OwnedHandler = Box<dyn Fn(&Request, &mut RequestValues) -> Result<Response, ApplicationError> + Send + Sync + 'static>;
 type ReadingHandler = Box<dyn Fn(&Request, &mut RequestValues, &mut BodyReader) -> Result<Response, ApplicationError> + Send + Sync + 'static>;
+type CompletionHandler = Box<dyn Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static>;
 
 enum Handler {
     Legacy(LegacyHandler),
     Context(OwnedHandler, Vec<ContextMiddleware>),
     Reading(ReadingHandler, BodyLimits),
+    Completion(CompletionHandler, usize),
 }
 
 /// An exact method-and-path route with a synchronous handler.
@@ -145,6 +149,7 @@ fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues
             f(request, values).map_err(ErrorClass::Typed)
         },
         Handler::Reading(f, _) => f(request, values, body).map_err(ErrorClass::Typed),
+        Handler::Completion(_, _) => Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable)),
     }
 }
 
@@ -294,6 +299,11 @@ fn enter(chain: &[Step], request: &Request, values: &mut RequestValues,
     Ok(None)
 }
 
+enum CompletionRun {
+    Response(Response),
+    Admitted(completion::Admitted),
+}
+
 impl Entry {
     fn run(&self, global: &[Step], request: &Request, body: &mut BodyReader) -> Result<Response, ErrorClass> {
         let mut values = RequestValues::new();
@@ -310,6 +320,38 @@ impl Entry {
             post(request, &mut values, &mut draft).map_err(ErrorClass::Typed)?;
         }
         Ok(draft)
+    }
+
+    // Called only on the entry selected by the real compiled matcher. An
+    // earlier response still gets the ordinary reverse posts and policy;
+    // a completion never runs or replays posts on a pretend response.
+    fn run_completion(&self, router: &Router, request: &Request, body: &mut BodyReader,
+        admission: Option<&CompletionAdmission<'_>>, handler: &CompletionHandler, cap: usize)
+        -> Result<CompletionRun, ErrorClass> {
+        let mut values = RequestValues::new();
+        let mut posts = Vec::new();
+        let early = match enter(&router.global, request, &mut values, &mut posts)? {
+            None => enter(&self.middleware, request, &mut values, &mut posts)?,
+            response => response,
+        };
+        if let Some(mut response) = early {
+            while let Some(finalize) = posts.pop() {
+                finalize(request, &mut values, &mut response).map_err(ErrorClass::Typed)?;
+            }
+            return Ok(CompletionRun::Response(response));
+        }
+        if !posts.is_empty() || !body.has_ended() || body.failure().is_some() || request.upgrade
+            || request.http2_context().is_some() {
+            return Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable));
+        }
+        let admission = admission.ok_or(ErrorClass::Typed(ApplicationError::ServiceUnavailable))?;
+        let (sender, owner) = admission.grant(cap, |fields| router.completion_fields(request, fields))
+            .map_err(ErrorClass::Typed)?;
+        // The application sees borrowed request data only during the call.
+        // Its own bounded coordinator may retain explicitly copied inputs;
+        // the framework passes no owned request, raw FD or authorization.
+        handler(request, &mut values, sender).map_err(ErrorClass::Typed)?;
+        Ok(CompletionRun::Admitted(owner))
     }
 
     fn matches(&self, path: &[u8], mut captures: Option<&mut Vec<Capture>>) -> bool {
@@ -449,6 +491,20 @@ impl RouterBuilder {
         self.add_reader(method, &[], pattern, limits, Box::new(handler), &[])
     }
 
+    /// Register a buffered request route whose handler submits one move-only
+    /// completion to an external bounded coordinator and returns immediately.
+    /// Only Server::run_concurrent_with_completion issues the producer.
+    /// Actual matched pre middleware executes first; an early response is
+    /// ordinary. Entered contextual post middleware is unsupported on an
+    /// admitted completion and rejects before the producer is issued.
+    /// body_cap is at most 64 MiB and cannot exceed the listener cap.
+    pub fn add_pattern_with_completion<F>(&mut self, method: &[u8], pattern: &[u8], body_cap: usize,
+        handler: F, layers: &[ContextLayer]) -> Result<(), RequestError>
+    where F: Fn(&Request, &mut RequestValues, CompletionSender) -> Result<(), ApplicationError> + Send + Sync + 'static {
+        if body_cap > crate::MAX_BODY_LIMIT { return Err("invalid completion body cap"); }
+        self.add(method, &[], pattern, Handler::Completion(Box::new(handler), body_cap), &[], &[], layers, false)
+    }
+
     /// Register a handler that reads the request body in parts below a group.
     pub fn add_group_pattern_with_reader<F>(&mut self, group: &RouteGroup, method: &[u8], pattern: &[u8],
         limits: BodyLimits, handler: F) -> Result<(), RequestError>
@@ -560,6 +616,11 @@ pub(super) enum Outcome {
     Terminal(Response),
 }
 
+pub(super) enum DispatchOutcome {
+    Response(Outcome),
+    Completion(completion::Admitted),
+}
+
 fn finish_policy(stock: Response, draft: Response, accepted: Option<()>, limit: usize) -> Result<Response, ApplicationError> {
     if accepted.is_none() { Ok(stock) }
     else if draft.valid_policy_draft(&stock, limit) { Ok(draft) }
@@ -589,12 +650,26 @@ impl Router {
     }
 
     // Fixed security fields for matched normal and early responses and CORS preflights.
-    fn add_security_fields(&self, response: &mut Response) -> Result<(), ApplicationError> {
+    fn add_security_fields<S: PolicyFieldSink>(&self, response: &mut S) -> Result<(), ApplicationError> {
         if self.nosniff {
-            response.add_header(b"X-Content-Type-Options", b"nosniff").map_err(|_| ApplicationError::Internal)?;
+            response.policy_field(b"X-Content-Type-Options", b"nosniff").map_err(|_| ApplicationError::Internal)?;
         }
         if let Some(policy) = self.referrer_policy {
-            response.add_header(b"Referrer-Policy", policy.token()).map_err(|_| ApplicationError::Internal)?;
+            response.policy_field(b"Referrer-Policy", policy.token()).map_err(|_| ApplicationError::Internal)?;
+        }
+        Ok(())
+    }
+
+    // Only the actual charged, winning route invokes this. Exactly the same
+    // matched CORS and security emission, then the actual router counter.
+    fn completion_fields(&self, request: &Request, fields: &mut CompletionFields) -> Result<(), ApplicationError> {
+        if let Some(policy) = &self.cors {
+            policy.decorate_fields(request, fields).map_err(|_| ApplicationError::Internal)?;
+        }
+        self.add_security_fields(fields)?;
+        if let Some(counter) = &self.next_request_id {
+            let id = counter.fetch_add(1, Ordering::Relaxed);
+            fields.policy_field(b"X-Request-ID", id.to_string().as_bytes()).map_err(|_| ApplicationError::Internal)?;
         }
         Ok(())
     }
@@ -655,39 +730,50 @@ impl Router {
     }
 
     pub(super) fn dispatch(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize) -> Result<Outcome, ApplicationError> {
+        match self.dispatch_mode(request, body, response_limit, None)? {
+            DispatchOutcome::Response(outcome) => Ok(outcome),
+            DispatchOutcome::Completion(_) => Err(ApplicationError::Internal),
+        }
+    }
+
+    pub(super) fn dispatch_mode(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize,
+        admission: Option<&CompletionAdmission<'_>>) -> Result<DispatchOutcome, ApplicationError> {
         let Some((sink, patterns)) = &self.request_log else {
-            return self.dispatch_unobserved(request, body, response_limit);
+            return self.dispatch_unobserved(request, body, response_limit, admission);
         };
         let started = Instant::try_now().ok();
         let route = self.request_log_route(request, patterns);
-        let result = self.dispatch_unobserved(request, body, response_limit);
+        let result = self.dispatch_unobserved(request, body, response_limit, admission);
         let elapsed = match (started, Instant::try_now().ok()) {
             (Some(start), Some(end)) if end >= start => Some(end.duration_since(start)),
             _ => None,
         };
         let (status, draft) = match &result {
-            Ok(Outcome::Normal(response)) | Ok(Outcome::Terminal(response)) => {
+            Ok(DispatchOutcome::Response(Outcome::Normal(response))) |
+            Ok(DispatchOutcome::Response(Outcome::Terminal(response))) => {
                 let draft = if response.upgrade.is_some() { RequestLogDraft::Upgrade }
                     else if response.deferred.is_some() { RequestLogDraft::Deferred }
                     else if response.producer.is_some() { RequestLogDraft::Stream }
                     else { RequestLogDraft::Buffered };
                 (response.request_log_status(), draft)
             }
+            Ok(DispatchOutcome::Completion(_)) => (None, RequestLogDraft::Deferred),
             Err(error) => (protocol::request_log_error_status(error), RequestLogDraft::Rejected),
         };
         sink(&RequestLogEvent { route, status, draft, elapsed });
         result
     }
 
-    fn dispatch_unobserved(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize) -> Result<Outcome, ApplicationError> {
+    fn dispatch_unobserved(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize,
+        admission: Option<&CompletionAdmission<'_>>) -> Result<DispatchOutcome, ApplicationError> {
         if let (Some(policy), Some(peer)) = (&self.proxies, request.peer_addr()) {
             request.client = policy.client_ip(peer.ip(), &request.header_values(b"X-Forwarded-For"));
         }
         if let Some(policy) = &self.cors {
             if cors::is_preflight(request) && self.entries.iter().any(|entry| entry.matches(request.path(), None)) {
                 let mut response = policy.preflight(request).map_err(|_| ApplicationError::Internal)?;
-                self.add_security_fields(&mut response)?;
-                return Ok(Outcome::Normal(response));
+                self.add_security_fields(&mut protocol::ResponsePolicy::new(&mut response))?;
+                return Ok(DispatchOutcome::Response(Outcome::Normal(response)));
             }
         }
         if let Some(entry) = self.winner(request) {
@@ -695,21 +781,26 @@ impl Router {
             let mut captures = Vec::new();
             entry.matches(request.path(), Some(&mut captures));
             request.captures = captures;
-            return match entry.run(&self.global, request, body) {
-                Ok(draft) => {
+            let draft = match &entry.handler {
+                Handler::Completion(handler, cap) => entry.run_completion(self, request, body, admission, handler, *cap),
+                _ => entry.run(&self.global, request, body).map(CompletionRun::Response),
+            };
+            return match draft {
+                Ok(CompletionRun::Admitted(owner)) => Ok(DispatchOutcome::Completion(owner)),
+                Ok(CompletionRun::Response(draft)) => {
                     let mut response = draft.within_limit(response_limit).map_err(|_| ApplicationError::Internal)?;
                     self.add_cors(request, &mut response)?;
-                    self.add_security_fields(&mut response)?;
+                    self.add_security_fields(&mut protocol::ResponsePolicy::new(&mut response))?;
                     if let Some(counter) = &self.next_request_id {
                         let id = counter.fetch_add(1, Ordering::Relaxed);
                         response.add_header(b"X-Request-ID", id.to_string().as_bytes()).map_err(|_| ApplicationError::Internal)?;
                     }
-                    Ok(Outcome::Normal(response))
+                    Ok(DispatchOutcome::Response(Outcome::Normal(response)))
                 }
                 Err(class) => {
                     let mut response = self.error(request, class, response_limit, self.route_policy(request))?;
                     self.add_cors(request, &mut response)?;
-                    Ok(Outcome::Terminal(response))
+                    Ok(DispatchOutcome::Response(Outcome::Terminal(response)))
                 }
             };
         }
@@ -728,10 +819,10 @@ impl Router {
         } else {
             (Response::method_not_allowed(allow), self.policies.method_not_allowed)
         };
-        let Some(policy) = policy else { return Ok(Outcome::Normal(stock)); };
+        let Some(policy) = policy else { return Ok(DispatchOutcome::Response(Outcome::Normal(stock))); };
         let mut draft = stock.copy_draft();
         let accepted = policy(request, &mut draft);
-        finish_policy(stock, draft, accepted, response_limit).map(Outcome::Normal)
+        finish_policy(stock, draft, accepted, response_limit).map(|response| DispatchOutcome::Response(Outcome::Normal(response)))
     }
 }
 
@@ -771,4 +862,13 @@ fn aggregate_allow_boundary_counts_only_distinct_tokens() {
         builder.add_pattern(&b, b"/", unused, &[]).unwrap();
         assert_eq!(builder.build().is_ok(), extra == 0);
     }
+}
+
+#[test]
+fn completion_route_without_fixed_capability_never_runs_producer() {
+    let mut builder = RouterBuilder::new(&[]);
+    builder.add_pattern_with_completion(b"GET", b"/job", 1, |_, _, _| panic!("unissued producer"), &[]).unwrap();
+    let router = builder.build().unwrap();
+    let wire = crate::testing::exchange(&router, b"GET /job HTTP/1.0\r\n\r\n").unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
 }

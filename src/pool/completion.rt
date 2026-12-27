@@ -1,0 +1,849 @@
+#![dialect(Rust)]
+
+// Actual one-shot result owner. Only a fixed concurrent compiled-route
+// grant can issue a public producer. It never owns a connection or a request.
+use super::extra_budget::CompletionCharge;
+use crate::readiness::Wake;
+use crate::protocol::{self, CompletionFields, Response, Status, Version};
+use crate::RequestError;
+use std::time::Instant;
+use std::io;
+use std::mem;
+use std::os::fd::RawFd;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+enum State {
+    Pending,
+    Ready(Response),
+    Taken,
+    Cancelled,
+}
+
+struct Cell {
+    state: Mutex<State>,
+    cancelled: AtomicBool,
+    wake: Option<Wake>,
+    charge: Option<CompletionCharge>,
+}
+
+impl Cell {
+    fn wake(&self) -> &Wake { self.wake.as_ref().expect("completion wake") }
+
+    fn charge(&self) -> &CompletionCharge { self.charge.as_ref().expect("completion charge") }
+
+    // Cancellation does not wait on the producer or state lock. If a
+    // short state transaction is in progress, that owner or the final
+    // Arc drops any stored payload. The last-owner refund may acquire
+    // the short issuer mutex. The atomic flag forbids later delivery.
+    fn invalidate(&self) -> bool {
+        let first = !self.cancelled.swap(true, Ordering::AcqRel);
+        let abandoned = match self.state.try_lock() {
+            Ok(mut state) => Some(mem::replace(&mut *state, State::Cancelled)),
+            Err(_) => None,
+        };
+        drop(abandoned);
+        first
+    }
+}
+
+impl Drop for Cell {
+    fn drop(&mut self) {
+        // There is no other Arc on this last-owner path. Dispose actual
+        // stored bytes and descriptor before refunding the original
+        // issuer's count+byte charge. Impossible lock failure leaks the
+        // charge instead of reporting memory/budget that may remain live.
+        let abandoned = match self.state.try_lock() {
+            Ok(mut state) => Some(mem::replace(&mut *state, State::Cancelled)),
+            Err(_) => None,
+        };
+        let clean = abandoned.is_some();
+        drop(abandoned);
+        drop(self.wake.take());
+        if clean {
+            drop(self.charge.take());
+        } else if let Some(charge) = self.charge.take() {
+            mem::forget(charge);
+        }
+    }
+}
+
+/// A move-only producer for one admitted fixed-concurrent HTTP/1 completion.
+/// It can prepare a bounded named status, headers and body on an external
+/// coordinator; it cannot access a request, choose a connection or write HTTP.
+/// Dropping it invalidates delivery. Do not wait for external work on a
+/// network worker. This is not a general async runtime.
+pub struct CompletionSender {
+    response: Option<Response>,
+    policy: Option<CompletionFields>,
+    cell: Option<Arc<Cell>>,
+}
+
+/// Only the owner of the actual parked lease may receive. The caller
+/// must remove its real epoll registration before releasing/cancelling
+/// this owner (the producer can still hold the descriptor).
+pub(crate) struct Receiver { cell: Option<Arc<Cell>> }
+
+/// An actual consumed result retains the same real charge until its data
+/// is disposed. A later wire owner must retain it through serialization
+/// and writing, not move the buffer out and give back the charge early.
+pub(super) struct ReceivedBody {
+    response: Option<Response>,
+    cell: Option<Arc<Cell>>,
+}
+
+// Exact receiver/nonce/deadline issued under the actual winning route.
+// Neither the producer nor another caller can name the receiver.
+pub(crate) struct Admitted {
+    pub(crate) receiver: Receiver,
+    pub(crate) nonce: u64,
+    pub(crate) deadline: Instant,
+}
+
+// The request and its values have been disposed before this reaches a
+// parked owner. Only the actual HTTP framing and reuse facts remain.
+pub(crate) struct Reply {
+    pub(crate) owner: Admitted,
+    pub(crate) version: Version,
+    pub(crate) is_head: bool,
+    pub(crate) reuse: bool,
+    pub(crate) may_close: bool,
+}
+
+pub(super) enum Receive {
+    /// Short state transaction in progress; the actual one-shot eventfd
+    /// stays undrained. The slot owner may rearm that same source/token.
+    Busy,
+    Gone,
+    Ready(ReceivedBody),
+}
+
+/// The count and byte reservation already exists before the descriptor,
+/// Arc, or body is allocated. A failed wake construction drops it.
+#[cfg(test)]
+pub(super) fn pair(charge: CompletionCharge) -> io::Result<(CompletionSender, Receiver)> {
+    let (mut sender, receiver) = pair_with_policy(charge, CompletionFields::new())?;
+    assert!(sender.set_status(Status::Ok));
+    Ok((sender, receiver))
+}
+
+pub(super) fn pair_with_policy(charge: CompletionCharge, policy: CompletionFields) -> io::Result<(CompletionSender, Receiver)> {
+    let wake = match Wake::new() {
+        Ok(wake) => wake,
+        Err(error) => {
+            drop(policy);
+            drop(charge);
+            return Err(error);
+        }
+    };
+    let cell = Arc::new(Cell {
+        state: Mutex::new(State::Pending), cancelled: AtomicBool::new(false),
+        wake: Some(wake), charge: Some(charge),
+    });
+    let sender = CompletionSender { response: None, policy: Some(policy), cell: Some(cell.clone()) };
+    let receiver = Receiver { cell: Some(cell) };
+    Ok((sender, receiver))
+}
+
+impl CompletionSender {
+    /// A delivery-cancellation hint to a bounded external coordinator.
+    /// It does not imply cancellation of a running native operation.
+    pub fn is_cancelled(&self) -> bool {
+        self.cell.as_ref().map_or(true, |cell| cell.cancelled.load(Ordering::Acquire))
+    }
+
+    /// Set the final named status exactly once, before appending data.
+    /// Other(status) is not accepted. 401 automatically gets a Bearer challenge.
+    pub fn set_status(&mut self, status: Status) -> bool {
+        if self.is_cancelled() || self.response.is_some() { return false; }
+        let Some(policy) = &self.policy else { return false; };
+        let Some(response) = Response::completion_start(status, policy) else { return false; };
+        self.response = Some(response);
+        true
+    }
+
+    /// Append only initialized bytes admitted under the exact body cap.
+    /// No copy on refusal; 204/205/304 reject nonempty data. HEAD still
+    /// validates the body cap. A cancellation race cannot permit delivery.
+    pub fn append(&mut self, data: &[u8]) -> bool {
+        let Some(cell) = &self.cell else { return false; };
+        let Some(response) = &mut self.response else { return false; };
+        if cell.cancelled.load(Ordering::Acquire) ||
+            !cell.charge().permits_append(response.completion_body_len(), data.len()) {
+            return false;
+        }
+        response.completion_append(data)
+    }
+
+    /// Add one validated application field after status selection. Protected
+    /// router, framing and standardized cookie/authentication/helper fields
+    /// are reserved. App body and custom-field confidentiality is the
+    /// application's responsibility.
+    pub fn add_header(&mut self, name: &[u8], value: &[u8]) -> Result<(), RequestError> {
+        if self.is_cancelled() { return Err("completion cancelled"); }
+        let policy = self.policy.as_ref().ok_or("completion unavailable")?;
+        self.response.as_mut().ok_or("completion status missing")?.completion_header(policy, name, value)
+    }
+
+    /// Set one validated media type; bodyless statuses reject it.
+    pub fn content_type(&mut self, value: &[u8]) -> Result<(), RequestError> {
+        if self.is_cancelled() { return Err("completion cancelled"); }
+        let policy = self.policy.as_ref().ok_or("completion unavailable")?;
+        self.response.as_mut().ok_or("completion status missing")?.completion_content_type(policy, value)
+    }
+
+    /// Set one Retry-After delay (0..=86400 seconds), only for 429 or 503.
+    pub fn retry_after(&mut self, seconds: u32) -> Result<(), RequestError> {
+        if self.is_cancelled() { return Err("completion cancelled"); }
+        let policy = self.policy.as_ref().ok_or("completion unavailable")?;
+        self.response.as_mut().ok_or("completion status missing")?.completion_retry_after(policy, seconds)
+    }
+
+    /// The external producer commits once under a short state mutex,
+    /// which may contend, then notifies outside that lock. True means
+    /// publication, not delivery. There is no application callback, KDF,
+    /// socket write or wait for an external result in this transition.
+    pub fn publish(mut self) -> io::Result<bool> {
+        let (Some(response), Some(policy)) = (self.response.take(), self.policy.take()) else { return Ok(false); };
+        let Some(response) = response.completion_finish(policy) else { return Ok(false); };
+        let mut response = Some(response);
+        let Some(cell) = self.cell.take() else { return Ok(false); };
+        let published = match cell.state.lock() {
+            Ok(mut state) => {
+                if cell.cancelled.load(Ordering::Acquire) || !matches!(&*state, State::Pending) {
+                    false
+                } else {
+                    *state = State::Ready(response.take().expect("completion response"));
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        drop(response);
+        if !published {
+            if cell.invalidate() { let _ = cell.wake().ring(); }
+            return Ok(false);
+        }
+        if let Err(error) = cell.wake().ring() {
+            // No fake notification success. The receiver's actual
+            // deadline still matters even if this wake cannot be rung.
+            cell.invalidate();
+            return Err(error);
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for CompletionSender {
+    fn drop(&mut self) {
+        drop(self.response.take());
+        drop(self.policy.take());
+        if let Some(cell) = self.cell.take() {
+            if cell.invalidate() { let _ = cell.wake().ring(); }
+        }
+    }
+}
+
+impl Receiver {
+    pub(super) fn fd(&self) -> RawFd { self.cell.as_ref().expect("completion receiver").wake().fd() }
+    pub(super) fn nonce(&self) -> u64 { self.cell.as_ref().expect("completion receiver").charge().nonce() }
+
+    /// Call only after the actual slot owner has matched its own eventfd
+    /// readiness generation. This does not grant authority from a raw
+    /// descriptor or a producer-supplied token. Never waits for a producer.
+    pub(super) fn take_after_event(&mut self) -> io::Result<Receive> {
+        let Some(cell) = self.cell.as_ref().map(|cell| cell.clone()) else { return Ok(Receive::Gone); };
+        if cell.cancelled.load(Ordering::Acquire) {
+            return Ok(Receive::Gone);
+        }
+        let body = {
+            let mut state = match cell.state.try_lock() {
+                Ok(state) => state,
+                Err(TryLockError::WouldBlock) => return Ok(Receive::Busy),
+                Err(_) => { cell.invalidate(); return Ok(Receive::Gone); }
+            };
+            // Only a matching source event can call this method. A
+            // Pending/Cancelled/Taken report cannot create a response.
+            if cell.cancelled.load(Ordering::Acquire) || !matches!(&*state, State::Ready(_)) {
+                None
+            } else {
+                let State::Ready(body) = mem::replace(&mut *state, State::Taken) else {
+                    panic!("completion state invariant");
+                };
+                Some(body)
+            }
+        };
+        let Some(body) = body else {
+            cell.invalidate();
+            return Ok(Receive::Gone);
+        };
+        if let Err(error) = cell.wake().drain() {
+            drop(body);
+            cell.invalidate();
+            return Err(error);
+        }
+        // Transfer receiver ownership into the result; Drop of the
+        // now-inert receiver cannot cancel an already consumed result.
+        Ok(Receive::Ready(ReceivedBody { response: Some(body), cell: self.cell.take() }))
+    }
+
+    /// The real pool must explicitly DEL first if the source was added.
+    /// Discard delivery without waiting for a running external producer.
+    /// Last-owner disposal may acquire the short issuer refund mutex.
+    pub(super) fn invalidate(&self) {
+        if let Some(cell) = &self.cell { cell.invalidate(); }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        if let Some(cell) = self.cell.take() { cell.invalidate(); }
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) { self.cancel(); }
+}
+
+impl ReceivedBody {
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> &[u8] { self.response.as_ref().expect("received response").completion_body() }
+
+    pub(super) fn into_wire(self, version: Version, is_head: bool, reuse: bool) -> Option<CompletionWire> {
+        let method: &[u8] = if is_head { b"HEAD" } else { b"GET" };
+        let wire = protocol::handler_response(version, self.response.as_ref()?, method, reuse)?;
+        Some(CompletionWire { wire: Some(wire), owner: Some(self) })
+    }
+}
+
+impl Drop for ReceivedBody {
+    fn drop(&mut self) {
+        drop(self.response.take());
+        drop(self.cell.take());
+    }
+}
+
+// No raw Vec escapes independently from the retained issuer owner.
+pub(super) struct CompletionWire {
+    wire: Option<Vec<u8>>,
+    owner: Option<ReceivedBody>,
+}
+
+impl CompletionWire {
+    pub(super) fn bytes(&self) -> &[u8] { self.wire.as_ref().expect("completion wire").as_slice() }
+}
+
+impl Drop for CompletionWire {
+    fn drop(&mut self) {
+        drop(self.wire.take());
+        drop(self.owner.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::extra_budget::{ExtraBudget, Kind};
+    use crate::readiness::Readiness;
+    use std::thread;
+
+    #[test]
+    fn actual_pool_completion_ready_busy_delete_failure_and_terminal_turn() {
+        use super::super::{identity, Pool};
+        use crate::{CompletionConfig, Input, RouterBuilder, ServerConfig, Service};
+        use crate::server::{assert_unanswered, requested};
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        for case in 0..3 {
+            let config = ServerConfig::default();
+            let stop = AtomicBool::new(false);
+            let held: Arc<Mutex<Option<Arc<Cell>>>> = Arc::new(Mutex::new(None));
+            let capture = held.clone();
+            let mut router = RouterBuilder::new(&[]);
+            router.add_pattern_with_completion(b"GET", b"/", 0, move |_, _, mut sender| {
+                *capture.lock().unwrap() = sender.cell.as_ref().map(|cell| cell.clone());
+                assert!(sender.set_status(Status::NoContent));
+                // The producer publishes on the real dispatch before ADD.
+                assert!(sender.publish().unwrap());
+                Ok(())
+            }, &[]).unwrap();
+            let router = router.build().unwrap();
+            let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 1).unwrap();
+            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16512 }).unwrap();
+            if case == 2 { pool.slots[0].lock().unwrap().turn = identity::EXHAUSTED - 2; }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (mut client, stream) = requested(&listener);
+            pool.admit(stream, None, Instant::now());
+            let first = pool.readiness.wait().unwrap().unwrap();
+            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+            pool.serve(pool.claim(first).unwrap(), &mut input);
+            let cell = held.lock().unwrap().take().unwrap();
+            let source = cell.wake().fd();
+            let token = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
+            let turn = pool.slots[0].lock().unwrap().turn;
+            assert_eq!(token, identity::pack(0, turn, true).unwrap());
+            assert!(pool.claim(first).is_none());
+            let lease = pool.claim(token).unwrap();
+            if case == 0 {
+                {
+                    let _held = cell.state.lock().unwrap();
+                    // The real pool must not wait or drain a busy receiver.
+                    pool.resume_completion(lease, &mut input);
+                }
+                assert_eq!(pool.slots[0].lock().unwrap().turn, turn);
+                assert!(pool.slots[0].lock().unwrap().parked.is_some());
+                assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
+                pool.resume_completion(pool.claim(token).unwrap(), &mut input);
+                let mut wire = Vec::new();
+                client.read_to_end(&mut wire).unwrap();
+                assert_eq!(wire.as_slice(), b"HTTP/1.0 204 No Content\r\nConnection: close\r\n\r\n");
+                assert_eq!(pool.room.lock().unwrap().exhausted, 0);
+            } else {
+                if case == 1 {
+                    // Remove the real descriptor behind the still-owned
+                    // registration, forcing the actual DEL to fail.
+                    pool.readiness.remove(source).unwrap();
+                }
+                pool.resume_completion(lease, &mut input);
+                assert_unanswered(&mut client);
+                assert_eq!(pool.room.lock().unwrap().exhausted, 1);
+                assert_eq!(pool.failure.lock().unwrap().is_some(), case == 1);
+            }
+            assert!(pool.claim(token).is_none());
+            assert!(pool.is_empty());
+            // The test-only retained Arc is a true last owner, not a second
+            // receiver. Even a retired HTTP slot does not refund it early.
+            let issuer = pool.extra.as_ref().unwrap();
+            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16512, 1, false));
+            drop(cell);
+            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+        }
+    }
+
+    #[test]
+    fn actual_pool_completion_failed_add_or_peer_mod_keeps_last_owner_charge() {
+        use super::super::{identity, Pool};
+        use crate::{CompletionConfig, Input, ServerConfig, Service};
+        use crate::server::{assert_unanswered, requested};
+        use std::net::TcpListener;
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        // Fault injection changes real epoll registrations, never the
+        // operating-system return values or the production park path.
+        for fail_add in [true, false] {
+            let config = ServerConfig::default();
+            let stop = AtomicBool::new(false);
+            let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (mut client, stream) = requested(&listener);
+            pool.admit(stream, None, Instant::now());
+            let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
+            let lease = pool.claim(first).unwrap();
+            let mut admission = pool.completion_admission(&lease).unwrap();
+            admission.set_deadline(None, Duration::from_secs(5)).unwrap();
+            let (mut sender, owner) = admission.grant(1, |_| Ok(())).unwrap();
+            let source = owner.receiver.fd();
+            let turn = identity::advance(lease.turn);
+            let source_token = identity::pack(0, turn, true).unwrap();
+            assert!(sender.set_status(Status::Created));
+            assert!(sender.append(b"x"));
+            if fail_add {
+                // A different registration already owns this descriptor.
+                // The failed ADD must not delete that registration.
+                pool.readiness.add(source, source_token).unwrap();
+            } else {
+                // ADD of the true source will succeed; the subsequent actual
+                // MOD of the peer descriptor must fail because it is absent.
+                pool.readiness.remove(lease.connection.stream.as_raw_fd()).unwrap();
+            }
+            pool.park_completion(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },
+                Box::new(Reply { owner, version: Version::V10, is_head: false, reuse: false, may_close: false }));
+            assert_unanswered(&mut client);
+            assert!(pool.is_empty());
+            assert!(pool.claim(first).is_none());
+            assert!(pool.claim(source_token).is_none());
+            assert_eq!(pool.room.lock().unwrap().exhausted, 0);
+            assert!(pool.failure.lock().unwrap().is_none());
+            // Only the registration that was actually added by this owner
+            // may have been deleted. The producer still owns a live fd.
+            if fail_add { pool.readiness.remove(source).unwrap(); }
+            else { assert!(pool.readiness.remove(source).is_err()); }
+            assert!(sender.is_cancelled());
+            let issuer = pool.extra.as_ref().unwrap();
+            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
+            assert!(issuer.reserve_completion(1, &*pool.open, &stop).is_none());
+            assert!(!sender.publish().unwrap());
+            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+            let next = issuer.reserve_completion(1, &*pool.open, &stop).unwrap();
+            assert_eq!(next.nonce(), 2);
+            drop(next);
+            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 2, false));
+        }
+    }
+
+    #[test]
+    fn actual_pool_completion_peer_reset_cancels_but_read_half_close_does_not() {
+        use super::super::{identity, Pool};
+        use crate::{CompletionConfig, Input, RouterBuilder, ServerConfig, Service};
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::time::Duration;
+
+        for reset in [true, false] {
+            let config = ServerConfig::default();
+            let stop = AtomicBool::new(false);
+            let handoff: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+            let capture = handoff.clone();
+            let mut router = RouterBuilder::new(&[]);
+            router.add_pattern_with_context(b"GET", b"/health", |_, _| Response::text("ok"), &[]).unwrap();
+            router.add_pattern_with_completion(b"GET", b"/held", 1, move |_, _, sender| {
+                *capture.lock().unwrap() = Some(sender);
+                Ok(())
+            }, &[]).unwrap();
+            let router = router.build().unwrap();
+            let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 2).unwrap();
+            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.write_all(b"GET /health HTTP/1.1\r\nHost:x\r\n\r\nGET /held HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n").unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            pool.admit(stream, None, Instant::now());
+            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+            // The first successful synchronous response leaves unread data
+            // at the peer, so abandoning it really resets the connection.
+            let started = Instant::now();
+            let mut sender = loop {
+                if let Some(sender) = handoff.lock().unwrap().take() { break sender; }
+                assert!(started.elapsed() < Duration::from_secs(5));
+                if let Some(token) = pool.readiness.wait_for_http1_test(1000).unwrap() {
+                    if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input); }
+                }
+            };
+            // Non-consuming MSG_PEEK must observe real queued bytes, not
+            // merely EOF/error readiness. Loopback delivery can be deferred.
+            let unread_start = Instant::now();
+            while !crate::readiness::has_bytes(&client) {
+                assert!(unread_start.elapsed() < Duration::from_secs(5), "prior response did not arrive");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(sender.set_status(Status::Created));
+            assert!(sender.append(b"x"));
+            let source = sender.cell.as_ref().unwrap().wake().fd();
+            let turn = pool.slots[0].lock().unwrap().turn;
+            let source_token = identity::pack(0, turn, true).unwrap();
+            let peer_token = identity::pack(0, turn, false).unwrap();
+            let issuer = pool.extra.as_ref().unwrap();
+            if reset {
+                drop(client);
+                // arm_cancel has one-shot HUP/ERR interest without a lasting
+                // end marker. The actual peer token, not a forged source
+                // event or sweep, transfers the exact parked lease. Ignore
+                // only genuinely stale reports from an older turn.
+                let start = Instant::now();
+                let lease = loop {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    if let Some(token) = pool.readiness.wait_for_http1_test(1000).unwrap() {
+                        if token == peer_token { break pool.claim(token).unwrap(); }
+                        assert!(pool.claim(token).is_none());
+                    }
+                };
+                pool.release(lease);
+                assert!(sender.is_cancelled());
+                assert!(pool.readiness.remove(source).is_err());
+                assert!(pool.claim(source_token).is_none());
+                assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
+                assert!(!sender.publish().unwrap());
+            } else {
+                // A client that has stopped sending may still be reading.
+                client.shutdown(Shutdown::Write).unwrap();
+                let start = Instant::now();
+                while let Some(stale) = pool.readiness.wait_for_http1_test(20).unwrap() {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    assert_ne!(stale, peer_token);
+                    assert!(pool.claim(stale).is_none());
+                }
+                assert!(!sender.is_cancelled());
+                assert!(sender.publish().unwrap());
+                let start = Instant::now();
+                let lease = loop {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    if let Some(token) = pool.readiness.wait_for_http1_test(1000).unwrap() {
+                        if token == source_token { break pool.claim(token).unwrap(); }
+                        assert!(pool.claim(token).is_none());
+                    }
+                };
+                pool.resume_completion(lease, &mut input);
+                let mut wire = Vec::new();
+                client.read_to_end(&mut wire).unwrap();
+                assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
+            }
+            assert!(pool.is_empty());
+            assert!(pool.claim(peer_token).is_none());
+            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+        }
+    }
+
+    #[test]
+    fn actual_pool_completion_stop_serializes_blocked_ready_and_claimed_publications() {
+        use super::super::{identity, Pool};
+        use crate::{CompletionConfig, Input, RouterBuilder, ServerConfig, Service};
+        use crate::server::{assert_unanswered, requested, wait_for_test_flag};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        // Three deterministic orderings: a publisher blocked on the real
+        // short mailbox lock; a Ready publication still parked; a Ready
+        // event already claimed by the actual socket owner before stop.
+        for case in 0..3 {
+            let config = ServerConfig::default();
+            let stop = AtomicBool::new(false);
+            let handoff: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+            let capture = handoff.clone();
+            let mut router = RouterBuilder::new(&[]);
+            router.add_pattern_with_completion(b"GET", b"/", 1, move |_, _, sender| {
+                *capture.lock().unwrap() = Some(sender);
+                Ok(())
+            }, &[]).unwrap();
+            let router = router.build().unwrap();
+            let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 1).unwrap();
+            pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (mut client, stream) = requested(&listener);
+            pool.admit(stream, None, Instant::now());
+            let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
+            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+            pool.serve(pool.claim(first).unwrap(), &mut input);
+            let mut sender = handoff.lock().unwrap().take().unwrap();
+            assert!(sender.set_status(Status::Created));
+            assert!(sender.append(b"x"));
+            // Test-only retained Arc prevents any ambiguity about the final
+            // owner; it never exposes another receiver to the application.
+            let cell = sender.cell.as_ref().unwrap().clone();
+            let source = cell.wake().fd();
+            let turn = pool.slots[0].lock().unwrap().turn;
+            let token = identity::pack(0, turn, true).unwrap();
+            let issuer = pool.extra.as_ref().unwrap();
+            if case == 0 {
+                let entered = AtomicBool::new(false);
+                let closed = AtomicBool::new(false);
+                thread::scope(|scope| {
+                    let lock = cell.state.lock().unwrap();
+                    let entered_ref = &entered;
+                    let publisher = scope.spawn(move || {
+                        entered_ref.store(true, Ordering::Release);
+                        sender.publish()
+                    });
+                    wait_for_test_flag(&entered);
+                    // The publisher cannot cross the state transaction while
+                    // this test lock is held. Closing the actual HTTP owner
+                    // must not wait for it or falsely refund retained bytes.
+                    stop.store(true, Ordering::Release);
+                    let closer = scope.spawn(|| {
+                        pool.close();
+                        closed.store(true, Ordering::Release);
+                    });
+                    let start = Instant::now();
+                    while !closed.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    // Capture the witness while the lock is still held,
+                    // but do not assert or join until it has been released.
+                    // Even a regression that waits on this lock can unwind
+                    // instead of hanging the scoped test until job timeout.
+                    let closed_while_locked = closed.load(Ordering::Acquire);
+                    let cancelled_while_locked = closed_while_locked && cell.cancelled.load(Ordering::Acquire);
+                    let retained_while_locked = if closed_while_locked { Some(issuer.completion_counts()) } else { None };
+                    drop(lock);
+                    closer.join().unwrap();
+                    let published = publisher.join().unwrap().unwrap();
+                    assert!(closed_while_locked, "owner close waited for the mailbox lock");
+                    assert!(cancelled_while_locked);
+                    assert_eq!(retained_while_locked, Some((0, 0, 1, 16514, 1, false)));
+                    assert!(!published);
+                });
+            } else {
+                assert!(sender.publish().unwrap());
+                let claimed = if case == 2 {
+                    assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
+                    Some(pool.claim(token).unwrap())
+                } else { None };
+                stop.store(true, Ordering::Release);
+                pool.close();
+                if let Some(lease) = claimed { pool.resume_completion(lease, &mut input); }
+                assert!(cell.cancelled.load(Ordering::Acquire));
+            }
+            assert_unanswered(&mut client);
+            assert!(pool.is_empty());
+            assert!(pool.claim(first).is_none());
+            assert!(pool.claim(token).is_none());
+            assert!(pool.readiness.remove(source).is_err());
+            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
+            drop(cell);
+            assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+        }
+    }
+
+    #[test]
+    fn actual_eventfd_publication_before_registration_and_last_body_owner() {
+        let issuer = ExtraBudget::with_completion_limits(2, 16518, 3).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let charge = issuer.reserve_completion(3, &open, &stop).unwrap();
+        assert_eq!(charge.body_cap(), 3);
+        let (mut sender, mut receiver) = pair(charge).unwrap();
+        assert_eq!(receiver.nonce(), 1);
+        assert!(sender.append(b"ab"));
+        assert!(!sender.append(b"cd"));
+        assert!(sender.append(b"c"));
+        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16518, 1, false));
+        // A producer can finish before the real owner registers its fd.
+        assert!(sender.publish().unwrap());
+        let readiness = Readiness::new().unwrap();
+        let fd = receiver.fd();
+        readiness.add(fd, 7).unwrap();
+        assert_eq!(readiness.wait_for(1000).unwrap(), Some(7));
+        let Receive::Ready(body) = receiver.take_after_event().unwrap() else { panic!("ready body"); };
+        readiness.remove(fd).unwrap();
+        assert_eq!(body.bytes(), b"abc");
+        assert!(matches!(receiver.take_after_event().unwrap(), Receive::Gone));
+        drop(receiver);
+        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16518, 1, false));
+        assert!(issuer.reserve_completion(0, &open, &stop).is_none());
+        let legacy = issuer.reserve(Kind::Deferred, 2, || true).unwrap();
+        assert!(issuer.reserve(Kind::Upgrade, 2, || true).is_none());
+        drop(body);
+        assert_eq!(issuer.completion_counts(), (1, 0, 0, 0, 1, false));
+        drop(legacy);
+        assert!(issuer.reserve_completion(0, &open, &stop).is_some());
+        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 2, false));
+    }
+
+    #[test]
+    fn actual_del_cancel_with_late_external_producer_retains_charge() {
+        let issuer = ExtraBudget::with_completion_limits(1, 16520, 4).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let (mut sender, mut receiver) = pair(
+            issuer.reserve_completion(4, &open, &stop).unwrap()).unwrap();
+        let readiness = Readiness::new().unwrap();
+        let fd = receiver.fd();
+        readiness.add(fd, 11).unwrap();
+        assert!(sender.append(b"abcd"));
+        let go = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let go_ref = &go;
+            let producer = scope.spawn(move || {
+                crate::server::wait_for_test_flag(go_ref);
+                assert!(sender.is_cancelled());
+                assert!(!sender.append(b""));
+                assert!(!sender.publish().unwrap());
+            });
+            readiness.remove(fd).unwrap();
+            receiver.cancel();
+            assert!(issuer.reserve(Kind::Deferred, 1, || true).is_none());
+            assert!(issuer.reserve_completion(0, &open, &stop).is_none());
+            assert_eq!(issuer.completion_counts(), (0, 0, 1, 16520, 1, false));
+            go.store(true, Ordering::Release);
+            producer.join().unwrap();
+        });
+        assert_eq!(readiness.wait_for(1).unwrap(), None);
+        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+    }
+
+    #[test]
+    fn busy_receiver_preserves_real_oneshot_wake_until_rearm() {
+        let issuer = ExtraBudget::with_completion_limits(1, 16514, 1).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let (mut sender, mut receiver) = pair(
+            issuer.reserve_completion(1, &open, &stop).unwrap()).unwrap();
+        let readiness = Readiness::new().unwrap();
+        let fd = receiver.fd();
+        readiness.add(fd, 17).unwrap();
+        assert!(sender.append(b"x"));
+        assert!(sender.publish().unwrap());
+        assert_eq!(readiness.wait_for(1000).unwrap(), Some(17));
+        // Deterministic short contention, without blocking on the owner
+        // or draining the eventfd. Release before rearming.
+        let cell = receiver.cell.as_ref().unwrap().clone();
+        {
+            let _held = cell.state.lock().unwrap();
+            assert!(matches!(receiver.take_after_event().unwrap(), Receive::Busy));
+        }
+        readiness.arm(fd, 17).unwrap();
+        assert_eq!(readiness.wait_for(1000).unwrap(), Some(17));
+        let Receive::Ready(body) = receiver.take_after_event().unwrap() else { panic!("ready body"); };
+        readiness.remove(fd).unwrap();
+        assert_eq!(body.bytes(), b"x");
+        drop(cell);
+        drop(body);
+        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+    }
+
+    #[test]
+    fn producer_abandonment_rings_without_fake_ready_body() {
+        let issuer = ExtraBudget::with_completion_limits(1, 16512, 0).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let (sender, mut receiver) = pair(
+            issuer.reserve_completion(0, &open, &stop).unwrap()).unwrap();
+        let readiness = Readiness::new().unwrap();
+        let fd = receiver.fd();
+        readiness.add(fd, 19).unwrap();
+        drop(sender);
+        assert_eq!(readiness.wait_for(1000).unwrap(), Some(19));
+        assert!(matches!(receiver.take_after_event().unwrap(), Receive::Gone));
+        readiness.remove(fd).unwrap();
+        drop(receiver);
+        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+    }
+
+    #[test]
+    fn actual_cancel_with_ready_payload_while_mailbox_lock_is_held() {
+        let issuer = ExtraBudget::with_completion_limits(1, 16514, 1).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let (mut sender, mut receiver) = pair(
+            issuer.reserve_completion(1, &open, &stop).unwrap()).unwrap();
+        let readiness = Readiness::new().unwrap();
+        let fd = receiver.fd();
+        readiness.add(fd, 23).unwrap();
+        assert!(sender.append(b"x"));
+        assert!(sender.publish().unwrap());
+        assert_eq!(readiness.wait_for(1000).unwrap(), Some(23));
+
+        let cell = receiver.cell.as_ref().unwrap().clone();
+        let hold = AtomicBool::new(false);
+        let release = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let locker = scope.spawn(|| {
+                let state = cell.state.lock().unwrap();
+                assert!(matches!(&*state, State::Ready(_)));
+                hold.store(true, Ordering::Release);
+                crate::server::wait_for_test_flag(&release);
+            });
+            crate::server::wait_for_test_flag(&hold);
+            // Real registration removed before invalidating delivery.
+            // Cancellation cannot acquire this state lock or wait for
+            // the holder; its atomic flag closes the receive path.
+            readiness.remove(fd).unwrap();
+            receiver.cancel();
+            assert!(cell.cancelled.load(Ordering::Acquire));
+            let counts = issuer.completion_counts();
+            assert_eq!(counts, (0, 0, 1, 16514, 1, false));
+            assert!(issuer.reserve_completion(0, &open, &stop).is_none());
+            release.store(true, Ordering::Release);
+            locker.join().unwrap();
+        });
+        assert!(matches!(receiver.take_after_event().unwrap(), Receive::Gone));
+        assert_eq!(readiness.wait_for(1).unwrap(), None);
+        // The Ready body was never consumed and the test's remaining
+        // actual cell owner still holds the entire charge. Final disposal
+        // clears that body and the descriptor before returning it.
+        assert_eq!(issuer.completion_counts(), (0, 0, 1, 16514, 1, false));
+        drop(cell);
+        assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
+    }
+}

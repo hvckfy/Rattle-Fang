@@ -36,9 +36,34 @@ CASES = (
     ("refund", "let sum = selected as u128 + other as u128;\n    if sum > MAX_EXTRA",
      "let sum = selected as u128;\n    if sum > MAX_EXTRA"),
     ("refund", "Some(selected - 1)\n}", "Some(selected)\n}"),
+    ("combine", "if total > MAX_EXTRA as u128 { return None; }",
+     "if total >= MAX_EXTRA as u128 { return None; }"),
+    ("completion_charge", "if server_body_limit > 67108864 || body > server_body_limit { return None; }",
+     "if server_body_limit >= 67108864 || body > server_body_limit { return None; }"),
+    ("completion_charge", "if server_body_limit > 67108864 || body > server_body_limit { return None; }",
+     "if server_body_limit > 67108864 || body >= server_body_limit { return None; }"),
+    ("completion_charge", "Some(body + body + 16512)", "Some(body + 16512)"),
+    ("completion_charge", "Some(body + body + 16512)", "Some(body + body + 16511)"),
+    ("reserve_bytes", "if aggregate > limit as u128 { return None; }",
+     "if aggregate >= limit as u128 { return None; }"),
+    ("reserve_bytes", "let aggregate = charged as u128 + amount as u128;",
+     "let aggregate = charged as u128;"),
+    ("refund_bytes", "if amount > charged { return None; }",
+     "if amount >= charged { return None; }"),
+    ("refund_bytes", "Some(charged - amount)", "Some(charged)"),
+    ("next_nonce", "if last == u64::MAX { return None; }",
+     "if last >= u64::MAX - 1 { return None; }"),
+    ("next_nonce", "Some(last + 1)", "Some(last)"),
+    ("append_within", "total <= cap as u128", "total < cap as u128"),
+    ("append_within", "let total = used as u128 + addition as u128;",
+     "let total = used as u128;"),
 )
 EQUIVALENT = ("if !allow || limit > MAX_EXTRA { return None; }",
               "if limit > MAX_EXTRA || !allow { return None; }")
+COMPLETION_EQUIVALENT = (
+    "if server_body_limit > 67108864 || body > server_body_limit { return None; }",
+    "if body > server_body_limit || server_body_limit > 67108864 { return None; }",
+)
 
 
 def build(directory, negative=False):
@@ -262,6 +287,11 @@ def main(report_path=None):
             install(equivalent_bytes)
             positive("equivalent", equivalent_bytes)
             print("equivalent extra budget guard accepted by native tests", flush=True)
+            completion_equivalent_bytes = replace_one(original, *COMPLETION_EQUIVALENT).encode("utf-8")
+            install(completion_equivalent_bytes)
+            positive("completion_equivalent", completion_equivalent_bytes)
+            print("equivalent completion admission accepted by native tests", flush=True)
+            install(original_bytes)
             for index, (name, old, new) in enumerate(CASES):
                 mutated = replace_one(original, old, new).encode("utf-8")
                 install(mutated)

@@ -367,3 +367,13 @@ rattle_binary(
     o3 = True,
     tags = ["manual"],
 )
+
+program_test(
+    name = "completion_example",
+    root = "completion_example.rt",
+    srcs = ["completion_example.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    interpret = False,
+    loopback = True,
+    fallback = False,
+)
