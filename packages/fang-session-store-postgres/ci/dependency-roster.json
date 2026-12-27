@@ -129,7 +129,7 @@
     {
       "path": "packages/fang-postgres/src/connection.rt",
       "mode": "100644",
-      "sha": "536dffd0841f365f359a892b58e7d68ea97ae8b1"
+      "sha": "88af3d3707695e12e381ce2069f58c1d099da78f"
     },
     {
       "path": "packages/fang-postgres/src/dml.rt",
