@@ -90,4 +90,6 @@ impl<'a> Manifest<'a> {
 }
 
 #[cfg(test)]
+mod peer_tests;
+#[cfg(test)]
 mod tests;
