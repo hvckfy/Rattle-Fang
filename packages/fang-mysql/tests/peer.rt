@@ -38,11 +38,6 @@ fn main() -> Result<(), Error> {
     let port = String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec()).map_err(|_| Error::InvalidInput)?;
     let peer = Peer { address: format!("127.0.0.1:{}", port).parse().unwrap(), ca };
 
-    for (script, error) in [("begin-error", Error::Server(1062)), ("begin-idle", Error::Protocol)] {
-        let mut conn = peer.connect(script, wait())?;
-        assert_eq!(conn.begin(), Err(error));
-        assert_retired(script, &mut conn);
-    }
     for (script, error) in [("prepare-error", Error::Server(1062)), ("prepare-lost", Error::Io),
         ("execute-error", Error::Server(1062)), ("execute-lost", Error::Io)] {
         let mut conn = peer.begun(script, wait())?;
@@ -62,6 +57,11 @@ fn main() -> Result<(), Error> {
         ("rollback-active", Error::Protocol)] {
         let mut conn = peer.begun(script, wait())?;
         assert_eq!(conn.rollback(), Err(error));
+        assert_retired(script, &mut conn);
+    }
+    for (script, error) in [("begin-error", Error::Server(1062)), ("begin-idle", Error::Protocol)] {
+        let mut conn = peer.connect(script, wait())?;
+        assert_eq!(conn.begin(), Err(error));
         assert_retired(script, &mut conn);
     }
 
