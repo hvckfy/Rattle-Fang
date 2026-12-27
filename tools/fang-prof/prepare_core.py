@@ -774,13 +774,12 @@ TLS_PROVIDER = {
 }
 
 TLS_OUTCOMES = (
-    ("Ok(Outcome::Cancelled)", "Ok(profile_outcome(Outcome::Cancelled))", 5),
-    ("Ok(Outcome::HandshakeRejected)", "Ok(profile_outcome(Outcome::HandshakeRejected))", 2),
+    ("Ok(Outcome::Cancelled)", "Ok(profile_outcome(Outcome::Cancelled))", 4),
+    ("Ok(Outcome::HandshakeRejected)", "Ok(profile_outcome(Outcome::HandshakeRejected))", 1),
     ("Ok(Outcome::ExchangeFailed)", "Ok(profile_outcome(Outcome::ExchangeFailed))", 1),
     ("Ok(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed })",
      "Ok(profile_outcome(if session.shutdown(shutdown).is_ok() { Outcome::Served } else { Outcome::ExchangeFailed }))", 1),
-    ("Ok(if may_continue() { Outcome::HandshakeRejected } else { Outcome::Cancelled })",
-     "Ok(profile_outcome(if may_continue() { Outcome::HandshakeRejected } else { Outcome::Cancelled }))", 1),
+    ("            return Ok(outcome);", "            return Ok(profile_outcome(outcome));", 1),
 )
 
 

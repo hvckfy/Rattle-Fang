@@ -26,6 +26,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- `fang_https_openssl` 0.1.0 now returns `Outcome::Cancelled` whenever `HttpsServer::serve_one_with_stop` observes a stop as the TLS handshake ends. Before, a handshake that completed just after its deadline returned `Outcome::HandshakeRejected` despite the stop. A session that completes after the deadline now also gets the bounded close_notify attempt, up to 100 ms, instead of a bare close. See [the result table](packages/fang-https-openssl/README.md#result-when-the-handshake-ends) and [#584](https://github.com/hvckfy/Rattle-Fang/issues/584).
+
 - The optional [build-time static asset evaluation](docs/STATIC_ASSETS_EVALUATION.md) adds an explicit bounded source generator and separate Rattle consumer example. The ordinary Fang build and runtime have no new dependency or filesystem lookup; exact hosted proof-cost and executable-size evidence is required for evaluation acceptance. See [#164](https://github.com/hvckfy/Rattle-Fang/issues/164).
 
 - `fang_jose` 0.1.0 adds an optional explicitly configured bounded HS256 JWT signing and verification profile, with canonical unpadded base64url, a narrow protected-header and claims policy, caller-supplied time and full MAC verification over the original encoded input before trusted claim access. It reuses the existing optional HMAC/OpenSSL provider; no new FFI or default Fang dependency. No key discovery, arbitrary claims, other algorithms, general JOSE/OAuth, replay prevention or confidentiality. See [the package reference](packages/fang-jose/README.md) and [#373](https://github.com/hvckfy/Rattle-Fang/issues/373).
