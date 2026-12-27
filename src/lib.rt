@@ -132,8 +132,23 @@ enum StreamTransport<'a> {
     External(&'a mut (dyn BufferedHttpTransport + Send + Sync)),
 }
 
-fn external_stream<T: BufferedHttpTransport + Send + Sync>(transport: &mut T) -> StreamTransport<'_> {
-    StreamTransport::External(transport)
+// The buffered entry points accept transports without thread-safety bounds.
+// Only the streaming driver may lend one to a BodyReader or StreamWriter.
+trait StreamAccess<T> {
+    fn borrow<'a>(&self, transport: &'a mut T) -> Option<StreamTransport<'a>>;
+}
+
+struct BufferedOnly;
+struct Streaming;
+
+impl<T> StreamAccess<T> for BufferedOnly {
+    fn borrow<'a>(&self, _: &'a mut T) -> Option<StreamTransport<'a>> { None }
+}
+
+impl<T: BufferedHttpTransport + Send + Sync> StreamAccess<T> for Streaming {
+    fn borrow<'a>(&self, transport: &'a mut T) -> Option<StreamTransport<'a>> {
+        Some(StreamTransport::External(transport))
+    }
 }
 
 impl StreamTransport<'_> {
@@ -1160,7 +1175,7 @@ pub fn serve_buffered_http1<T: BufferedHttpTransport>(transport: &mut T, router:
 pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
     transport: &mut T, router: &Router, peer: SocketAddr, config: &ServerConfig,
     max_requests: usize, may_continue: F) -> io::Result<()> {
-    serve_transport(transport, router, peer, config, max_requests, may_continue, None)
+    serve_transport(transport, router, peer, config, max_requests, may_continue, BufferedOnly)
 }
 
 /// Serve HTTP/1 over a caller-owned transport with reader routes and terminal
@@ -1173,12 +1188,12 @@ pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
 pub fn serve_streaming_http1_repeated<T: BufferedHttpTransport + Send + Sync, F: Fn() -> bool>(
     transport: &mut T, router: &Router, peer: SocketAddr, config: &ServerConfig,
     max_requests: usize, may_continue: F) -> io::Result<()> {
-    serve_transport(transport, router, peer, config, max_requests, may_continue, Some(external_stream::<T>))
+    serve_transport(transport, router, peer, config, max_requests, may_continue, Streaming)
 }
 
-fn serve_transport<T: BufferedHttpTransport, F: Fn() -> bool>(
+fn serve_transport<T: BufferedHttpTransport, F: Fn() -> bool, S: StreamAccess<T>>(
     transport: &mut T, router: &Router, peer: SocketAddr, config: &ServerConfig,
-    max_requests: usize, may_continue: F, streaming: Option<fn(&mut T) -> StreamTransport<'_>>) -> io::Result<()> {
+    max_requests: usize, may_continue: F, streams: S) -> io::Result<()> {
     config.validate()?;
     if config.request_body_budget.is_some() || max_requests == 0 || max_requests > 100 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -1204,45 +1219,46 @@ fn serve_transport<T: BufferedHttpTransport, F: Fn() -> bool>(
             _ => None,
         };
         let mut held = Reservation::new(None);
-        let (response, reuse) = if streaming.is_none() && limits.is_some() {
-            let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
-            remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
-            if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
-            (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false)
+        if limits.is_none() {
+            decision = read_body(transport, &mut input, start, config, &mut held, || may_continue(), &head, decision)
+                .ok_or(if may_continue() { io::ErrorKind::InvalidData } else { io::ErrorKind::Interrupted })?;
+        }
+        remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
+        if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
+        let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
+        if let Progress::Complete(_, request) = &mut decision {
+            request.set_peer(Some(peer));
+            // External transports need not expose a socket. Only the deadline is reported.
+            request.set_signal(protocol::Signal::new(None, None, handler_deadline(config)?));
+        }
+        let mut body = if limits.is_some() {
+            match streams.borrow(transport) {
+                Some(stream) => request_reader(stream, &mut input, &head, limits, config, &mut decision)
+                    .ok_or(io::ErrorKind::InvalidData)?,
+                None => {
+                    decision = Progress::Unsupported(is_head);
+                    BodyReader::memory(&[])
+                }
+            }
         } else {
-            if limits.is_none() {
-                decision = read_body(transport, &mut input, start, config, &mut held, || may_continue(), &head, decision)
-                    .ok_or(if may_continue() { io::ErrorKind::InvalidData } else { io::ErrorKind::Interrupted })?;
-            }
-            remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
-            if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
-            let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
-            if let Progress::Complete(_, request) = &mut decision {
-                request.set_peer(Some(peer));
-                // The transport need not be a plain socket and the stop check is the caller's, so
-                // only the deadline is reported.
-                request.set_signal(protocol::Signal::new(None, None, handler_deadline(config)?));
-            }
-            let mut body = match (limits, streaming) {
-                (Some(limit), Some(borrow)) => request_reader(borrow(transport), &mut input, &head, Some(limit),
-                    config, &mut decision).ok_or(io::ErrorKind::InvalidData)?,
-                _ => BodyReader::memory(&[]),
-            };
-            let wire = response_wire(decision, &Service::Compiled(router), config.response_body_limit, &mut body,
-                || index + 1 < max_requests && may_continue()).ok_or(io::ErrorKind::InvalidData)?;
-            drop(body);
-            match (wire, streaming) {
-                (Wire::Buffered(response, next), _) => (response, matches!(next, Next::Request)),
-                (Wire::Stream(head, is_head, producer), Some(borrow)) => {
-                    drop(held);
-                    stream::send(borrow(transport), &head, is_head, producer, config)
-                        .ok_or(io::ErrorKind::Other)?;
+            BodyReader::memory(&[])
+        };
+        let wire = response_wire(decision, &Service::Compiled(router), config.response_body_limit, &mut body,
+            || index + 1 < max_requests && may_continue()).ok_or(io::ErrorKind::InvalidData)?;
+        drop(body);
+        drop(held);
+        let (response, reuse) = match wire {
+            Wire::Buffered(response, next) => (response, matches!(next, Next::Request)),
+            Wire::Stream(head, head_only, producer) => {
+                if let Some(stream) = streams.borrow(transport) {
+                    stream::send(stream, &head, head_only, producer, config).ok_or(io::ErrorKind::Other)?;
                     return if may_continue() { Ok(()) } else { Err(io::ErrorKind::Interrupted.into()) };
                 }
-                _ => (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false),
+                (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false)
             }
+            Wire::Upgrade(_, _) | Wire::Deferred(_) | Wire::Completion(_) =>
+                (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false),
         };
-        drop(held);
         let write_start = Instant::try_now()?;
         let mut offset = 0;
         while offset < response.len() {
