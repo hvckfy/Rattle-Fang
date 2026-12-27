@@ -438,7 +438,11 @@ def observe_client(command, out, err, env, port, identity, enabled, telemetry):
 
 
 def placements(cpus, root=Path("/sys/devices/system/cpu")):
-    """Share all CPUs, or give server and client disjoint halves. Threads of one core stay on one side."""
+    """Share all CPUs, give server and client disjoint halves, or give the server a single CPU.
+
+    The halves keep the threads of a core on one side. The single CPU is meant to leave the client more spare
+    CPU time. It does not isolate the server: its core also runs a client thread when the core has two.
+    """
     cores = {}
     for cpu in cpus:
         topology = root / f"cpu{cpu}" / "topology"
@@ -448,11 +452,14 @@ def placements(cpus, root=Path("/sys/devices/system/cpu")):
     if len(ordered) < 2 or len(ordered) % 2:
         raise ValueError("the split needs an even number of CPUs")
     half = len(ordered) // 2
-    server, client = ordered[:half], ordered[half:]
-    return {"shared": {"server": ordered, "client": ordered, "cores": len(cores), "core_shared_by_sides": True},
-            "split": {"server": server, "client": client, "cores": len(cores),
-                      "core_shared_by_sides": any(set(threads) & set(server) and set(threads) & set(client)
-                                                  for threads in cores.values())}}
+
+    def place(server, client):
+        return {"server": server, "client": client, "cores": len(cores),
+                "core_shared_by_sides": any(set(threads) & set(server) and set(threads) & set(client)
+                                            for threads in cores.values())}
+
+    return {"shared": place(ordered, ordered), "split": place(ordered[:half], ordered[half:]),
+            "single": place(ordered[:1], ordered[1:])}
 
 
 def pinned(command, env, cpus):
