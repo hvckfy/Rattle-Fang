@@ -105,6 +105,10 @@ def read_blobs(argv, files, seconds):
     Only one request is outstanding. Its reply is read in full before the next
     request is written, so the request pipe is empty at every write, the 41 bytes
     fit in it, and neither process can wait for the other to drain a full pipe.
+
+    All waits for replies share a budget of `seconds`. The caller's work between two
+    replies uses it up as well, but is not interrupted. The final wait for the process
+    and the cleanup can take longer.
     """
     deadline = time.monotonic() + seconds
     remaining = MAX_TOTAL
