@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import pathlib
+import select
 import socket
 import ssl
 import subprocess
@@ -442,7 +443,16 @@ def exercise_body_deadlines(f):
         closed = time.monotonic()
         assert 2.5 <= closed - started < 3.8, "unexpected isolated overall deadline"
         assert closed - last < 1, "overall case could instead be idle expiry"
+    # The fixture has finished both serve outcomes and must stay alive until
+    # the original descriptor assertion completes, rather than race /proc
+    # observation with process exit. Do not retry or waive a failed observation.
+    assert select.select([f.process.stdout], [], [], 2)[0], "missing body-deadline FD checkpoint"
+    assert f.process.stdout.readline() == "BODY_DEADLINES_FDS_READY\n", "invalid body-deadline FD checkpoint"
+    assert f.process.poll() is None, "fixture exited before FD verification"
     wait_fds(f.process, baseline)
+    assert f.process.poll() is None, "fixture exited during FD verification"
+    assert f.process.stdin.write("y") == 1
+    f.process.stdin.flush()
 
 
 def exercise_producer_results(f):
@@ -556,6 +566,7 @@ def main(executable):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
+                                       stdin=subprocess.PIPE if mode == "body-deadlines" else None,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             try:
                 ready = process.stdout.readline()
@@ -578,6 +589,8 @@ def main(executable):
                 output, _ = process.communicate(timeout=10)
                 print(output, end="")
                 assert process.returncode == 0
+                if mode == "body-deadlines":
+                    assert output.count("isolated body deadlines passed") == 1, "missing body-deadline fixture completion"
                 if mode == "cancel":
                     assert output.count("cancelled") == 2, output
                 if mode == "accept-cancel":

@@ -4,7 +4,7 @@ use fang::{App, ApplicationError, BodyError, BodyLimits, BodyReader, Request, Re
     StreamWriter};
 use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, Outcome};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::thread;
@@ -280,6 +280,13 @@ fn main() -> io::Result<()> {
             assert_eq!(server.serve_one_with_stop(&router, &stop)?, Outcome::ExchangeFailed);
             assert_eq!(deadline_state.load(Ordering::Acquire), expected);
         }
+        // Both served connections and their assertions are complete. Keep the
+        // same child alive until the independent client checks descriptor cleanup.
+        io::stdout().write_all(b"BODY_DEADLINES_FDS_READY\n")?;
+        io::stdout().flush()?;
+        let mut release = [0u8; 1];
+        io::stdin().read_exact(&mut release)?;
+        assert_eq!(release, [b'y']);
         println!("isolated body deadlines passed");
         return Ok(());
     }
