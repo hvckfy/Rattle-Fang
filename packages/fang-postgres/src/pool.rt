@@ -13,6 +13,7 @@ pub struct SessionPool<T: Transport + Send + 'static> {
     connector: Box<dyn Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static>,
     operation_timeout: Duration,
     reads: &'static [&'static str],
+    inserts: &'static [&'static str],
     cache_slots: usize,
     state: Mutex<Slots<Session<T>>>,
     room: Condvar,
@@ -72,7 +73,7 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
     where F: Fn(Duration) -> Result<Session<T>, Error> + Send + Sync + 'static {
         Deadline::new(operation_timeout)?;
         Ok(Self {
-            connector: Box::new(connector), operation_timeout, reads: &[], cache_slots: 0,
+            connector: Box::new(connector), operation_timeout, reads: &[], inserts: &[], cache_slots: 0,
             state: Mutex::new(state), room: Condvar::new(),
         })
     }
@@ -96,6 +97,23 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
         Ok(self)
     }
 
+    /// Allow audited single-row inserts inside explicit controlled transactions.
+    /// Audit triggers and functions as well as the templates. Reads alone use
+    /// BEGIN READ ONLY. This opt-in permits writes and requires controlled reads.
+    pub fn with_controlled_inserts(mut self, inserts: &'static [&'static str]) -> Result<Self, Error> {
+        if self.reads.is_empty() || !self.inserts.is_empty() || inserts.is_empty() || inserts.len() > 64 {
+            return Err(Error::InvalidInput);
+        }
+        for sql in inserts {
+            wire::validate(sql, &[])?;
+            if !sql.as_bytes().starts_with(b"INSERT ") || sql.as_bytes().contains(&b';') {
+                return Err(Error::InvalidInput);
+            }
+        }
+        self.inserts = inserts;
+        Ok(self)
+    }
+
     /// Wait for a slot until the exact monotonic checkout deadline, without
     /// polling or holding the mutex while connecting or executing SQL.
     pub fn checkout(&self, timeout: Duration) -> Result<SessionLease<'_, T>, Error> {
@@ -107,7 +125,7 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
         let pending = loop {
             deadline.remaining()?;
             match state.acquire() {
-                Admission::Reuse(conn, held) => return Ok(SessionLease { pool: self, controlled: !self.reads.is_empty(), connection: Some(conn), held }),
+                Admission::Reuse(conn, held) => return Ok(SessionLease { pool: self, mode: if self.reads.is_empty() { Mode::Strict } else { Mode::Reads }, connection: Some(conn), held }),
                 Admission::Connect(pending) => break pending,
                 Admission::Wait => {
                     let (guard, _) = self.room.wait_timeout(state, deadline.remaining()?).map_err(|_| Error::Closed)?;
@@ -130,7 +148,7 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
             if !idle { return Err(Error::TransactionState); }
             return Err(Error::Protocol);
         };
-        Ok(SessionLease { pool: self, controlled: !self.reads.is_empty(), connection: Some(conn), held })
+        Ok(SessionLease { pool: self, mode: if self.reads.is_empty() { Mode::Strict } else { Mode::Reads }, connection: Some(conn), held })
     }
 }
 
@@ -147,12 +165,15 @@ impl<T: Transport + Send + 'static> Drop for Reservation<'_, T> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Strict, Reads, Transaction }
+
 /// Exclusive lease of one PostgreSQL session. Call release to reset and reuse
 /// an idle session. Drop never executes SQL and always closes an unreleased
 /// socket, including any active or failed transaction.
 pub struct SessionLease<'a, T: Transport + Send + 'static> {
     pool: &'a SessionPool<T>,
-    controlled: bool,
+    mode: Mode,
     connection: Option<Session<T>>,
     held: Held,
 }
@@ -161,17 +182,24 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
     fn connection(&mut self) -> Result<&mut Session<T>, Error> {
         // Every operation outside the controlled path requires strict reset
         // for the rest of the lease, including failed local validation.
-        self.controlled = false;
+        if self.mode == Mode::Transaction { return Err(Error::TransactionState); }
+        self.mode = Mode::Strict;
         self.connection.as_mut().ok_or(Error::Closed)
     }
 
     fn registered(&self, sql: &str) -> Option<&'static str> {
-        if self.controlled {
+        if self.mode != Mode::Strict {
             for &template in self.pool.reads {
                 if template == sql { return Some(template); }
             }
         }
         None
+    }
+
+    /// Per-session totals across checkouts. Snapshot before release or on
+    /// the next checkout of the same physical session to include its reset.
+    pub fn stats(&self) -> Option<crate::SessionStats> {
+        self.connection.as_ref().map(|session| session.stats())
     }
 
     pub fn transaction_status(&self) -> Option<TransactionStatus> {
@@ -207,6 +235,16 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
         self.connection()?.execute_many(sql, rows, timeout)
     }
 
+    pub fn execute_many_in_transaction(&mut self, sql: &str, rows: &[&[Parameter<'_>]], timeout: Duration)
+        -> Result<Vec<u64>, Error> {
+        if self.mode != Mode::Transaction {
+            return self.connection()?.execute_many_in_transaction(sql, rows, timeout);
+        }
+        if !self.pool.inserts.contains(&sql) { return Err(Error::InvalidInput); }
+        self.connection.as_mut().ok_or(Error::Closed)?.insert_batch(sql, rows, timeout,
+            TransactionStatus::InTransaction, true)
+    }
+
     /// Borrow the session for one strict command. If the declared exact tag
     /// is COMMIT and the operation fails (including local validation), close
     /// the transport, but keep the lease and its slot charge until disposal.
@@ -229,16 +267,41 @@ impl<T: Transport + Send + 'static> SessionLease<'_, T> {
     }
 
     pub fn begin(&mut self) -> Result<(), Error> { self.connection()?.begin() }
-    pub fn commit(&mut self) -> Result<(), Error> { self.connection()?.commit() }
-    pub fn rollback(&mut self) -> Result<(), Error> { self.connection()?.rollback() }
+    /// Only the registered reads and explicitly audited batches may run
+    /// between these boundaries. Ordinary begin() always takes the strict path.
+    pub fn begin_controlled(&mut self) -> Result<(), Error> {
+        if self.mode != Mode::Reads || self.transaction_status() != Some(TransactionStatus::Idle) {
+            return Err(Error::TransactionState);
+        }
+        let sql = if self.pool.inserts.is_empty() { "BEGIN READ ONLY" } else { "BEGIN" };
+        self.connection.as_mut().ok_or(Error::Closed)?.boundary(sql, b"BEGIN", TransactionStatus::InTransaction)?;
+        self.mode = Mode::Transaction;
+        Ok(())
+    }
+
+    pub fn commit(&mut self) -> Result<(), Error> {
+        if self.mode != Mode::Transaction { return self.connection()?.commit(); }
+        if self.transaction_status() != Some(TransactionStatus::InTransaction) { return Err(Error::TransactionState); }
+        self.connection.as_mut().ok_or(Error::Closed)?.boundary("COMMIT", b"COMMIT", TransactionStatus::Idle)?;
+        self.mode = Mode::Reads;
+        Ok(())
+    }
+
+    pub fn rollback(&mut self) -> Result<(), Error> {
+        if self.mode != Mode::Transaction { return self.connection()?.rollback(); }
+        self.connection.as_mut().ok_or(Error::Closed)?.boundary("ROLLBACK", b"ROLLBACK", TransactionStatus::Idle)?;
+        self.mode = Mode::Reads;
+        Ok(())
+    }
 
     /// Default to DISCARD ALL. Only an explicitly controlled lease that has
-    /// never left its registered read path may preserve idle session state.
+    /// used only audited statements and confirmed boundaries may skip reset.
     /// Any failed reset or non-idle connection is retired.
     pub fn release(mut self) -> Result<(), Error> {
         let deadline = Deadline::new(self.pool.operation_timeout)?;
         if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::TransactionState); }
-        let reusable = self.controlled || self.connection()?.discard_all(&deadline)?;
+        if self.mode == Mode::Transaction { return Err(Error::TransactionState); }
+        let reusable = self.mode == Mode::Reads || self.connection()?.discard_all(&deadline)?;
         let idle = self.transaction_status() == Some(TransactionStatus::Idle);
         let mut state = self.pool.state.lock().map_err(|_| Error::Closed)?;
         let conn = self.connection.take().ok_or(Error::Closed)?;

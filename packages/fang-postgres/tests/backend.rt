@@ -404,6 +404,68 @@ fn controlled_reads() -> Result<(), Error> {
     Ok(())
 }
 
+fn audited_transactions() -> Result<(), Error> {
+    let pool = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?.with_controlled_reads(READS, 2)?;
+    let mut lease = pool.checkout(TIMEOUT)?;
+    lease.begin_controlled()?;
+    assert_eq!(lease.begin_controlled(), Err(Error::TransactionState));
+    assert_eq!(lease.query("SET timezone TO 'UTC'", &[]), Err(Error::TransactionState));
+    assert_eq!(lease.query(READS[0], &[Parameter::I32(7)])?.rows, vec![vec![Field::I32(7)]]);
+    lease.commit()?;
+    lease.release()?;
+    let mut lease = pool.checkout(TIMEOUT)?;
+    lease.begin_controlled()?;
+    assert_eq!(lease.query(READS[0], &[Parameter::I32(8)])?.rows, vec![vec![Field::I32(8)]]);
+    lease.rollback()?;
+    let stats = lease.stats().unwrap();
+    assert_eq!(stats.exchanges, 6);
+    assert_eq!(stats.cache_hits, 1);
+    assert_eq!(stats.resets, 0);
+    assert_eq!(stats.tls_reads, 0);
+    lease.begin()?;
+    lease.commit()?;
+    assert_eq!(lease.begin_controlled(), Err(Error::TransactionState));
+    lease.release()?;
+    let mut lease = pool.checkout(TIMEOUT)?;
+    assert_eq!(lease.stats().unwrap().resets, 1);
+    lease.begin_controlled()?;
+    lease.query(READS[0], &[Parameter::I32(9)])?;
+    assert_eq!(lease.stats().unwrap().cache_hits, 1);
+    assert_eq!(lease.release(), Err(Error::TransactionState));
+    assert_eq!(pool.checkout(TIMEOUT)?.stats().unwrap().exchanges, 0);
+    Ok(())
+}
+
+fn audited_writes() -> Result<(), Error> {
+    const INSERT: &str = "INSERT INTO audited_items VALUES ($1) ON CONFLICT DO NOTHING";
+    const COUNT: &str = "SELECT count(*) FROM audited_items";
+    let mut observer = connect()?;
+    observer.query("CREATE TABLE audited_items(n int PRIMARY KEY)", &[])?;
+    let pool = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
+        .with_controlled_reads(&[COUNT], 1)?.with_controlled_inserts(&[INSERT])?;
+    let a: &[Parameter<'_>] = &[Parameter::I32(1)];
+    let b: &[Parameter<'_>] = &[Parameter::I32(2)];
+    for commit in [false, true] {
+        let mut lease = pool.checkout(TIMEOUT)?;
+        lease.begin_controlled()?;
+        assert_eq!(lease.execute_many_in_transaction("INSERT INTO audited_items VALUES (3)", &[a], TIMEOUT),
+            Err(Error::InvalidInput));
+        let before = lease.stats().unwrap();
+        assert_eq!(lease.execute_many_in_transaction(INSERT, &[a,b,a], TIMEOUT)?, vec![1u64, 1, 0]);
+        assert_eq!(lease.stats().unwrap().exchanges, before.exchanges + 1);
+        assert_eq!(lease.query(COUNT, &[])?.rows, vec![vec![Field::I64(2)]]);
+        assert_eq!(observer.query(COUNT, &[])?.rows, vec![vec![Field::I64(0)]]);
+        if commit { lease.commit()?; } else { lease.rollback()?; }
+        lease.release()?;
+    }
+    let stats = pool.checkout(TIMEOUT)?.stats().unwrap();
+    assert_eq!(stats.resets, 0);
+    assert_eq!(stats.cache_hits, 1);
+    assert_eq!(observer.query(COUNT, &[])?.rows, vec![vec![Field::I64(2)]]);
+    observer.query("DROP TABLE audited_items", &[])?;
+    Ok(())
+}
+
 fn atomic_insert_batch() -> Result<(), Error> {
     let mut conn = connect()?;
     conn.query("CREATE TEMP TABLE batch_items(n int PRIMARY KEY)", &[])?;
@@ -414,6 +476,11 @@ fn atomic_insert_batch() -> Result<(), Error> {
     assert_eq!(conn.query("SELECT count(*) FROM batch_items", &[])?.rows, vec![vec![Field::I64(0)]]);
     assert_eq!(conn.execute_many("INSERT INTO batch_items VALUES ($1) ON CONFLICT DO NOTHING",
         &[a,b,a], TIMEOUT)?, vec![1u64, 1, 0]);
+    assert_eq!(conn.execute_many_in_transaction(insert, &[a], TIMEOUT), Err(Error::TransactionState));
+    conn.begin()?;
+    assert_eq!(conn.execute_many_in_transaction(insert, &[a], TIMEOUT), Err(Error::Database(*b"23505")));
+    assert_eq!(conn.transaction_status(), Some(TransactionStatus::Failed));
+    conn.rollback()?;
     conn.begin()?;
     assert_eq!(conn.execute_many(insert, &[a], TIMEOUT), Err(Error::TransactionState));
     conn.rollback()?;
@@ -430,6 +497,8 @@ fn atomic_insert_batch() -> Result<(), Error> {
 }
 
 fn main() -> Result<(), Error> {
+    audited_transactions()?;
+    audited_writes()?;
     controlled_reads()?;
     changed_result_type_retires_cached_session()?;
     atomic_insert_batch()?;
