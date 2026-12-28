@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "policy": "Exact selected dependency source/policy and provider toolchain files from actual master f70b6f570f7e798e04aa18d544b4a60d7c736b43, including merged generic lifecycle #540. Any source change requires independent repin.",
+  "policy": "Exact source pins from f70b6f570f7e798e04aa18d544b4a60d7c736b43 with fang-postgres updated to 979a5548b9c5f7f69148d0872d6806f0dc604606 for #638. Any source change requires independent repin.",
   "rows": [
     {
       "path": "packages/fang-api-auth/.bazelrc",
@@ -175,27 +175,27 @@
     {
       "path": "packages/fang-postgres/src/accounting.rt",
       "mode": "100644",
-      "sha": "ac2eed45d22164ca7fbaa72aee92ed17aaf2a876"
+      "sha": "e9bc219e847131bfe0f8ec8047f2c6bc5d32d2f5"
     },
     {
       "path": "packages/fang-postgres/src/connection.rt",
       "mode": "100644",
-      "sha": "88af3d3707695e12e381ce2069f58c1d099da78f"
+      "sha": "dbe409033fd46b2ee392fa526c367ff4702c0f42"
     },
     {
       "path": "packages/fang-postgres/src/dml.rt",
       "mode": "100644",
-      "sha": "840bc2820653c241fa83e48577d18c31b9d001a0"
+      "sha": "02b6eb21ed2d6553de61622771146cb904cdb010"
     },
     {
       "path": "packages/fang-postgres/src/lib.rt",
       "mode": "100644",
-      "sha": "81cc6cc8f74d785410c21f20604d031ade1f8c77"
+      "sha": "5e64f162699f2d237335c54426dba4334ba5a7f5"
     },
     {
       "path": "packages/fang-postgres/src/pool.rt",
       "mode": "100644",
-      "sha": "144cb2b01defb56ccc1d934973995b4d5949d2cf"
+      "sha": "22d5ad8e1357058df5de8ae23f36b07d878d3f08"
     },
     {
       "path": "packages/fang-postgres/src/protocol.rt",
@@ -210,7 +210,7 @@
     {
       "path": "packages/fang-postgres/src/wire.rt",
       "mode": "100644",
-      "sha": "c0b45305e9b26f2ca75eac23c9d84b3c0753f8c3"
+      "sha": "0da67bc13c282cefc38ea281366112262877e1b3"
     },
     {
       "path": "packages/fang-session/.bazelversion",

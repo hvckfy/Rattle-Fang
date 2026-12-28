@@ -1130,6 +1130,21 @@
       "path": "fang::CompletionSender::retry_after",
       "scope": "experimental_pre_1_core"
     },
+    "fang::CompletionSender::set_body_owned|method|impl CompletionSender": {
+      "attributes": [],
+      "bindings": {
+        "CompletionSender": "crate::pool::completion::CompletionSender"
+      },
+      "declaration": "impl CompletionSender ; pub fn set_body_owned ( & mut self , data : Vec < u8 > ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl CompletionSender"
+      },
+      "kind": "method",
+      "origin": "crate::pool::completion::CompletionSender",
+      "path": "fang::CompletionSender::set_body_owned",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::CompletionSender::set_status|method|impl CompletionSender": {
       "attributes": [],
       "bindings": {
@@ -2122,7 +2137,7 @@
         "JsonArray": "crate::json_record::JsonArray",
         "JsonError": "crate::json::JsonError"
       },
-      "declaration": "impl JsonArray ; pub fn integer ( self , value : i64 ) -> Result < Self , JsonError >",
+      "declaration": "impl JsonArray ; pub fn integer ( mut self , value : i64 ) -> Result < Self , JsonError >",
       "details": {
         "impl_attributes": [],
         "impl_header": "impl JsonArray"
@@ -2169,7 +2184,7 @@
         "JsonArray": "crate::json_record::JsonArray",
         "JsonError": "crate::json::JsonError"
       },
-      "declaration": "impl JsonArray ; pub fn number ( self , value : f64 ) -> Result < Self , JsonError >",
+      "declaration": "impl JsonArray ; pub fn number ( mut self , value : f64 ) -> Result < Self , JsonError >",
       "details": {
         "impl_attributes": [],
         "impl_header": "impl JsonArray"
@@ -2202,7 +2217,7 @@
         "JsonArray": "crate::json_record::JsonArray",
         "JsonError": "crate::json::JsonError"
       },
-      "declaration": "impl JsonArray ; pub fn string ( self , value : & [ u8 ] ) -> Result < Self , JsonError >",
+      "declaration": "impl JsonArray ; pub fn string ( mut self , value : & [ u8 ] ) -> Result < Self , JsonError >",
       "details": {
         "impl_attributes": [],
         "impl_header": "impl JsonArray"
@@ -2210,6 +2225,21 @@
       "kind": "method",
       "origin": "crate::json_record::JsonArray",
       "path": "fang::JsonArray::string",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonArray::with_capacity|method|impl JsonArray": {
+      "attributes": [],
+      "bindings": {
+        "JsonArray": "crate::json_record::JsonArray"
+      },
+      "declaration": "impl JsonArray ; pub fn with_capacity ( capacity : usize ) -> Self",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonArray"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonArray",
+      "path": "fang::JsonArray::with_capacity",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonArray::with_limits|method|impl JsonArray": {
@@ -2240,6 +2270,196 @@
       "origin": "crate::json_record::JsonArray",
       "path": "fang::JsonArray",
       "reexport": "crate::json_record::JsonArray",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::array|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError"
+      },
+      "declaration": "impl JsonBuffer ; pub fn array ( self , key : Option < & str > ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::array",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::boolean|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError"
+      },
+      "declaration": "impl JsonBuffer ; pub fn boolean ( mut self , key : Option < & str > , flag : bool ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::boolean",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::end|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError"
+      },
+      "declaration": "impl JsonBuffer ; pub fn end ( mut self ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::end",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::finish|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError"
+      },
+      "declaration": "impl JsonBuffer ; pub fn finish ( self ) -> Result < Vec < u8 > , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::finish",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::integer|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError"
+      },
+      "declaration": "impl JsonBuffer ; pub fn integer ( mut self , key : Option < & str > , n : i64 ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::integer",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::null|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError"
+      },
+      "declaration": "impl JsonBuffer ; pub fn null ( mut self , key : Option < & str > ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::null",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::number|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError"
+      },
+      "declaration": "impl JsonBuffer ; pub fn number ( mut self , key : Option < & str > , n : f64 ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::number",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::object|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError"
+      },
+      "declaration": "impl JsonBuffer ; pub fn object ( self , key : Option < & str > ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::object",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::reuse|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonLimits": "crate::json::JsonLimits"
+      },
+      "declaration": "impl JsonBuffer ; pub fn reuse ( limits : JsonLimits , mut bytes : Vec < u8 > , retain : usize ) -> Self",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::reuse",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::string|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonError": "crate::json::JsonError"
+      },
+      "declaration": "impl JsonBuffer ; pub fn string ( mut self , key : Option < & str > , bytes : & [ u8 ] ) -> Result < Self , JsonError >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::string",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer::with_capacity|method|impl JsonBuffer": {
+      "attributes": [],
+      "bindings": {
+        "JsonBuffer": "crate::json_record::JsonBuffer",
+        "JsonLimits": "crate::json::JsonLimits"
+      },
+      "declaration": "impl JsonBuffer ; pub fn with_capacity ( limits : JsonLimits , capacity : usize ) -> Self",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonBuffer"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer::with_capacity",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonBuffer|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct JsonBuffer",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::json_record::JsonBuffer",
+      "path": "fang::JsonBuffer",
+      "reexport": "crate::json_record::JsonBuffer",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonError::Invalid|variant": {
@@ -3216,7 +3436,7 @@
         "JsonError": "crate::json::JsonError",
         "JsonWriter": "crate::json_record::JsonWriter"
       },
-      "declaration": "impl JsonWriter ; pub fn integer ( self , name : & str , value : i64 ) -> Result < Self , JsonError >",
+      "declaration": "impl JsonWriter ; pub fn integer ( mut self , name : & str , value : i64 ) -> Result < Self , JsonError >",
       "details": {
         "impl_attributes": [],
         "impl_header": "impl JsonWriter"
@@ -3263,7 +3483,7 @@
         "JsonError": "crate::json::JsonError",
         "JsonWriter": "crate::json_record::JsonWriter"
       },
-      "declaration": "impl JsonWriter ; pub fn number ( self , name : & str , value : f64 ) -> Result < Self , JsonError >",
+      "declaration": "impl JsonWriter ; pub fn number ( mut self , name : & str , value : f64 ) -> Result < Self , JsonError >",
       "details": {
         "impl_attributes": [],
         "impl_header": "impl JsonWriter"
@@ -3295,7 +3515,7 @@
         "JsonError": "crate::json::JsonError",
         "JsonWriter": "crate::json_record::JsonWriter"
       },
-      "declaration": "impl JsonWriter ; pub fn string ( self , name : & str , value : & [ u8 ] ) -> Result < Self , JsonError >",
+      "declaration": "impl JsonWriter ; pub fn string ( mut self , name : & str , value : & [ u8 ] ) -> Result < Self , JsonError >",
       "details": {
         "impl_attributes": [],
         "impl_header": "impl JsonWriter"
@@ -3303,6 +3523,21 @@
       "kind": "method",
       "origin": "crate::json_record::JsonWriter",
       "path": "fang::JsonWriter::string",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::JsonWriter::with_capacity|method|impl JsonWriter": {
+      "attributes": [],
+      "bindings": {
+        "JsonWriter": "crate::json_record::JsonWriter"
+      },
+      "declaration": "impl JsonWriter ; pub fn with_capacity ( capacity : usize ) -> Self",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl JsonWriter"
+      },
+      "kind": "method",
+      "origin": "crate::json_record::JsonWriter",
+      "path": "fang::JsonWriter::with_capacity",
       "scope": "experimental_pre_1_core"
     },
     "fang::JsonWriter::with_limits|method|impl JsonWriter": {

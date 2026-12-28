@@ -1,0 +1,67 @@
+# Measure sync operations
+
+Open the [sync profile workflow](../../.github/workflows/sync-profile.yml) summary for the PR. It compares the optimized API against the exact base SHA and against the control in the same candidate binary. The first comparison includes shared changes such as string escaping and frame reuse. The second isolates the choice of API. For prepared reads the reference uses strict reset, while both candidate modes use controlled reads. These synthetic operations do not measure end-to-end application performance.
+
+The workflow builds the base checkout with the same harness, substituting `legacy.rt` for the new API module. It runs all six orderings of the three arms, 512 operations per arm and order. The tables show medians and the range of paired percentage changes. The artifact includes raw samples, build logs, machine details and hashes.
+
+| Case | One operation | Sizes | `base` | `fast` |
+| --- | --- | --- | --- | --- |
+| `json` | Encode and compare a page with two nested objects per record | 1, 100, 1,000 records | Compose finished containers | Write one preallocated document |
+| `http` | Fetch and compare a response over a new loopback connection | 1 KiB, 64 KiB, 1 MiB | Append borrowed bytes | Transfer the same size vector |
+| `pool` | Check out and release one idle session | 1 slot | Strict reset | Controlled lease, cache off |
+| `prepared` | Lease, execute a parameterized SELECT, check the result and release | 1 slot | Controlled, cache off | Controlled, four cache slots |
+| `decode` | Fetch and count six text fields totaling 320 bytes per row | 1, 100, 1,000 rows | Owned rows | Borrowed fields |
+| `batch` | Insert a complete batch in a temporary table cleared on commit | 1, 10, 100 inserts | Explicit transaction, serial inserts | One implicit transaction and Sync |
+
+## Time a candidate on Linux
+
+Use the [pinned Rattle toolchain](../../docs/STATUS.md#rattle-baseline), Bazel 9.3.1, Python 3 and Linux procfs. Counting also requires GDB with Python support on Linux x86-64. The four database cases need the [disposable PostgreSQL fixture](../../packages/fang-postgres/README.md) on 127.0.0.1 port 15432 with database and role `fang`. Never enable trust on a production server. To omit the database, pass `--case json --case http`.
+
+```sh
+cd benchmarks/sync
+bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+  --sandbox_default_allow_network=false //:sync_profile //:sync_allocations
+python3 -I measure.py bazel-bin/sync_profile --pairs 4 --operations 512 > samples.jsonl
+python3 -I measure.py bazel-bin/sync_allocations --allocations-only > allocations.jsonl
+```
+
+Keep the exact candidate and compiler SHAs, machine description, database version, command, run URL and raw JSON lines together. The two-arm command above alternates order and runs one process per arm with 16 warmups. Verify the process exit status before using any output. A failed operation or incomplete run invalidates the comparison.
+
+## Read the results
+
+- Throughput counts complete operations per second. P50, P55, P95 and P99 use the nearest rank of the raw nanosecond samples. HTTP includes the Python client, connection setup and response check in elapsed time. All cases run serially.
+- CPU uses the child process CPU clock across all its threads divided by operation count. An unresolved interval produces `null`. Peak RSS is the process high-water mark in KiB including startup, warmup and sample storage. Neither metric includes the database or Python.
+- The diagnostic target `sync_allocations` uses the same operations with compiler inlining disabled (`fuel = 0`). GDB counts calls to the pinned runtime's allocation, zeroed allocation and resize functions between two markers across all threads. The timing target keeps O3 and runs without a debugger.
+- Each diagnostic binary must first request 257 bytes, 4,096 zeroed bytes and a resize to 513 bytes. The driver requires one call of each kind with those exact sizes before measuring workloads. A change to the ABI, registers or symbols can require an update to [the profiler](allocations.py).
+- The allocation pass runs two operations after warmup. The six integers in `requests` give calls and requested bytes for each function in calibration order. A resize counts its entire new size. These totals measure allocator requests rather than live memory or OS mappings. A warmed controlled checkout can make zero requests. The HTTP window includes worker activity and synchronization.
+
+## Compare against a revision
+
+Build both binaries again from the same harness in a separate directory. For the reference, copy `legacy.rt` over `optimized.rt` and point the `fang` and `fang_postgres` module overrides at the reference checkout. The [workflow](../../.github/workflows/sync-profile.yml) shows the exact build commands. Pass each reference binary to the matching driver. The report needs all three arms.
+
+```sh
+python3 -I measure.py bazel-bin/sync_profile --reference "$REFERENCE_TIME" --pairs 6 > paired.jsonl
+python3 -I report.py paired.jsonl 6
+python3 -I measure.py bazel-bin/sync_allocations --reference "$REFERENCE_COUNTS" --allocations-only > counts.jsonl
+python3 -I report.py counts.jsonl 1
+```
+
+Read the absolute medians alongside the paired changes. A ratio of medians can differ from the median of six ratios. A range spanning zero means that the direction changed between rounds. The allocation pass has one observation per arm. Neither table estimates a confidence interval.
+
+## Check ordinary HTTP traffic
+
+Use `traffic.py` to check whether changes to shared code affect existing applications. Build `//:fang_server` in each checkout's `benchmarks` module and the Go client from [client/main.go](../client/main.go). Pass the executables and a fresh output directory.
+
+```sh
+python3 -I traffic.py "$REFERENCE_SERVER" "$CANDIDATE_SERVER" "$CLIENT" "$OUTPUT"
+```
+
+The [loopback harness](../run.py) checks status, body, connections, request count and shutdown. It assigns two logical CPUs to the server and two others to the client. With two servers, each workload runs four pairs, alternating which server goes first. Pass `--axum "$AXUM_SERVER"` to include the [pinned Axum server](../axum/Cargo.toml) built with `cargo build --locked --release`. The three-server run uses all six orders for every workload. The mixed route uses Tokio timers in Axum and deferred responses in Fang.
+
+Repeat with `--additional` in a second fresh directory to cover the remaining eight workload and client combinations of the [historical Axum matrix](../../docs/benchmarks.md#axum). This adds keep-alive at 64 clients and new TCP at 64, 256 and 1,024 clients for both payloads. Compare within each run. The older hosted machines and CPU placement differ.
+
+Prefer a dedicated Linux network namespace with only loopback for these runs. The full matrix can exhaust a shared connection tracking table. Where Linux exposes its occupancy, the driver waits for headroom between samples and refuses to proceed after three minutes. A timeout invalidates the run. Keep its logs and restart in a fresh output directory.
+
+Keep-alive uses 65,536 requests with up to 16 per connection at 16, 256 and 1,024 clients. New TCP uses 8,192 requests at 16 clients. Mixed traffic alternates immediate plaintext with deferred JSON (1 ms) over 16,384 requests at 256 clients.
+
+Read `metrics` in `samples.jsonl` for throughput, latency in milliseconds, CPU time per request and peak process RSS in MiB. Keep each sample's `measurement.json` for raw nanoseconds. The JSON route returns static bytes and does not exercise `JsonBuffer`.
