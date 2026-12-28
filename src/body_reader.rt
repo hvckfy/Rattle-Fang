@@ -204,7 +204,7 @@ fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize)
     let (mut stream, _) = listener.accept().unwrap();
     client.write_all(&wire[split..]).unwrap();
     drop(client);
-    let mut input = Input { bytes: [0; 1024], next: 0, end: split };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: split, seen: None };
     for i in 0..split { input.bytes[i] = wire[i]; }
     let limits = BodyLimits { bytes: limit, time: Duration::from_secs(5) };
     let mut body = Vec::new();
