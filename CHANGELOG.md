@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- `Request::matches_if_none_match` offers an explicit application query for selected-representation GET/HEAD conditions, with bounded weak entity-tag list and wildcard comparison. Applications still choose the response status and metadata; ordinary unopted requests, other preconditions, Range and filesystem behavior are unchanged. See [conditional response selection](docs/DESIGN.md#conditional-response-selection) and [#108](https://github.com/hvckfy/Rattle-Fang/issues/108).
+
 - The optional [HTTPS server](packages/fang-https-openssl/README.md#streaming-over-https) accepts reader routes and sends chunked HTTP/1.1 responses and SSE. The new `serve_streaming_http1_repeated` driver supports these operations on a caller-owned transport. Both buffered-only drivers keep their existing behavior. See [#620](https://github.com/hvckfy/Rattle-Fang/issues/620).
 
 - Experimental `CompletionConfig`, `Server::run_concurrent_with_completion`, `RouterBuilder::add_pattern_with_completion` and `CompletionSender` provide the explicit fixed HTTP/1 owned-result completion candidate. A bounded external coordinator chooses the typed final status and app metadata/body after actual route admission. Protected policy fields, one readiness source, shared owner count, logical initialized bytes and last-owner disposal remain controlled by the original issuer. No automatic activation, new mandatory dependency or FFI, general async executor, hard cancellation or auth/session implementation; exact hosted gates are required. See [#508](https://github.com/hvckfy/Rattle-Fang/issues/508) and [owned result completion](docs/ASYNC_HANDLERS.md#owned-result-completion).

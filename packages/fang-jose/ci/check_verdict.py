@@ -2132,6 +2132,7 @@ FANG_SOURCE_PATHS = [
     "src/protocol/head_lines.rt",
     "src/protocol/multipart.rt",
     "src/protocol/unsigned.rt",
+    "src/protocol/validators.rt",
     "src/readiness.rt",
     "src/referrer_policy.rt",
     "src/request_log.rt",
