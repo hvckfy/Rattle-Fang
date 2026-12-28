@@ -4,6 +4,9 @@ Select `matrix=diagnostic` when dispatching the [benchmark workflow](../.github/
 
 ## Matrix
 
+For HTTP/1 samples with at least 1,024 clients, [run.py](run.py) records `descriptor_budget` after the server announces readiness. The benchmark process and the live server must each have a soft `RLIMIT_NOFILE` of at least 8,192 or an unlimited value. A failed limit lookup or a lower value fails the sample before warmup. The driver limit is the one the client inherits. A runtime may change its own limit later.
+
+The threshold uses the higher budget from the [descriptor sensitivity comparison](https://github.com/hvckfy/Rattle-Fang/issues/578#issuecomment-8145489747). It is a comparison control, not a production sizing rule. Keep raw TCP counters and client utilization when interpreting the tail. Historical samples without these fields provide no evidence about the running server's limit.
 Each condition runs twice per framework with fresh processes. Within a case the first repetition starts with Fang, the second with Gin and reversed variant order. Every process receives the same separate, untraced readiness and synchronized warm-up phases as the comparison benchmark; only `measurement.json` uses the selected variant.
 
 - Baseline: both payloads × both connection modes × 64, 256 and 1024 clients; 4096 requests, synchronized release, client tracing enabled.
