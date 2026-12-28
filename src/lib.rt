@@ -10,6 +10,7 @@ mod context;
 mod cors;
 mod html;
 mod http2_frame;
+mod http2_credit;
 mod http2_state;
 mod http2_session;
 mod http2_server;
@@ -54,13 +55,14 @@ pub use crate::input_error::{InputError, InputErrorKind, InputErrors};
 pub use crate::json::{quote_json_string, quote_json_string_with_limits, JsonError, JsonFieldError, JsonIntegerError, JsonLimits, JsonText};
 pub use crate::json_record::{JsonArray, JsonObject, JsonRecordError, JsonWriter};
 pub use crate::json_tree::{JsonTree, JsonValue};
+pub use crate::pool::completion::CompletionSender;
 pub use crate::protocol::{Interruption, MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Redirect,
     Request, Response, Status, StatusCode};
 pub use crate::referrer_policy::ReferrerPolicy;
 pub use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute};
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
     ErrorPolicy, MissPolicy, Middleware, RequestError, Route, RouteGroup, Router, RouterBuilder};
-pub use crate::server::{AdaptiveConfig, ConcurrentConfig, Server, ServerConfig};
+pub use crate::server::{AdaptiveConfig, CompletionConfig, ConcurrentConfig, Server, ServerConfig};
 pub use crate::stream::StreamWriter;
 pub use crate::text_input::{TextValue, TextValues};
 pub use crate::websocket::{WebSocketError, WebSocketEvent, WebSocketMessage, WebSocketWriter};
@@ -103,7 +105,7 @@ fn budget_left(elapsed: Duration, total: Duration, per_call: Duration) -> Option
     if left == Duration::ZERO { None } else { Some(left.min(per_call)) }
 }
 
-/// Timed partial I/O for the optional buffered HTTP/1 transport seam. A
+/// Timed partial I/O for the optional HTTP/1 transport drivers. A
 /// transport must return at most the supplied slice length, use the given
 /// positive timeout, never retain a borrowed slice, and treat zero reads as
 /// EOF. The caller owns transport setup, trust, shutdown and cancellation.
@@ -125,6 +127,48 @@ impl BufferedHttpTransport for TcpStream {
     }
 }
 
+// Hide the transport type only where a streaming callback needs to borrow it.
+// Native sockets keep their direct I/O path.
+enum StreamTransport<'a> {
+    Tcp(&'a mut TcpStream),
+    External(&'a mut (dyn BufferedHttpTransport + Send + Sync)),
+}
+
+// The buffered entry points accept transports without thread-safety bounds.
+// Only the streaming driver may lend one to a BodyReader or StreamWriter.
+trait StreamAccess<T> {
+    fn borrow<'a>(&self, transport: &'a mut T) -> Option<StreamTransport<'a>>;
+}
+
+struct BufferedOnly;
+struct Streaming;
+
+impl<T> StreamAccess<T> for BufferedOnly {
+    fn borrow<'a>(&self, _: &'a mut T) -> Option<StreamTransport<'a>> { None }
+}
+
+impl<T: BufferedHttpTransport + Send + Sync> StreamAccess<T> for Streaming {
+    fn borrow<'a>(&self, transport: &'a mut T) -> Option<StreamTransport<'a>> {
+        Some(StreamTransport::External(transport))
+    }
+}
+
+impl StreamTransport<'_> {
+    fn read_with_timeout(&mut self, data: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => socket.read_with_timeout(data, timeout),
+            Self::External(transport) => transport.read_with_timeout(data, timeout),
+        }
+    }
+
+    fn write_with_timeout(&mut self, data: &[u8], timeout: Duration) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => socket.write_with_timeout(data, timeout),
+            Self::External(transport) => transport.write_with_timeout(data, timeout),
+        }
+    }
+}
+
 struct Input {
     bytes: [u8; 1024],
     next: usize,
@@ -140,9 +184,13 @@ impl Input {
     }
 
     fn fill<T: BufferedHttpTransport>(&mut self, stream: &mut T, timeout: Duration) -> Option<()> {
+        let count = stream.read_with_timeout(&mut self.bytes, timeout).ok()?;
+        self.filled(count)
+    }
+
+    fn filled(&mut self, count: usize) -> Option<()> {
         self.next = 0;
         self.end = 0;
-        let count = stream.read_with_timeout(&mut self.bytes, timeout).ok()?;
         if count == 0 || count > self.bytes.len() { return None; }
         self.end = count;
         Some(())
@@ -150,6 +198,8 @@ impl Input {
 }
 
 // Bytes in next..end belong to this connection, not necessarily this message.
+// Not inlined, so that the exchange loop does not keep this frame while a handler runs.
+#[inline(never)]
 fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: Instant, routed: bool,
     config: &ServerConfig, may_read: F, allow_upgrade: bool) -> Option<(Head, Progress)> {
     let mut head = Head::new(routed);
@@ -170,6 +220,8 @@ fn read_head<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &
 }
 
 /// Complete a request with its whole body. Other decisions stay as they are.
+// Not inlined for the same reason as `read_head`.
+#[inline(never)]
 fn read_body<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &mut Input, start: Instant, config: &ServerConfig,
     held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {
     let (version, mut request) = match decision {
@@ -252,7 +304,7 @@ fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, peer: Option<SocketA
             Some(Next::Request) => wrote = true,
             Some(Next::Close) => return result,
             Some(Next::StagedClose) => { wrote = true; break; }
-            Some(Next::Upgrade(_, _)) | Some(Next::Deferred(_)) => return None,
+            Some(Next::Upgrade(_, _)) | Some(Next::Deferred(_)) | Some(Next::Completion(_)) => return None,
             None => { result = None; break; }
         }
     }
@@ -268,6 +320,7 @@ enum Next {
     StagedClose,
     Upgrade(Vec<u8>, websocket::EventHandler),
     Deferred(Box<suspend::Reply>),
+    Completion(Box<pool::completion::Reply>),
 }
 
 /// The instant from which `Request::interruption` reports `Deadline`, measured from dispatch.
@@ -282,13 +335,14 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
     exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
-        may_continue, may_dispatch, false, false, None)
+        may_continue, may_dispatch, false, false, None, None)
 }
 
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
-    allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>) -> Option<Next> {
+    allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>,
+    mut completion: Option<pool::CompletionAdmission<'_>>) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -314,19 +368,15 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     if !may_dispatch() { return None; }
     if let Progress::Complete(_, request) = &mut decision {
         request.set_peer(peer);
-        request.set_signal(protocol::Signal::new(Some(stream.as_raw_fd()), open.cloned(), handler_deadline(config).ok()?));
-    }
-    let mut body = match limits {
-        Some(limits) if head.length() > limits.bytes => {
-            let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
-            decision = Progress::TooLarge(is_head);
-            BodyReader::memory(&[])
+        let deadline = handler_deadline(config).ok()?;
+        request.set_signal(protocol::Signal::new(Some(stream.as_raw_fd()), open.cloned(), deadline));
+        if let Some(admission) = &mut completion {
+            admission.set_deadline(deadline, config.read_timeout)?;
         }
-        // The handler has started, so a stop no longer ends this request. Its own limits do.
-        Some(limits) => BodyReader::wire(stream, input, &head, limits, config.idle_timeout)?,
-        None => BodyReader::memory(&[]),
-    };
-    let wire = response_wire(decision, service, config.response_body_limit, &mut body, || below_cap && may_continue())?;
+    }
+    let mut body = request_reader(StreamTransport::Tcp(stream), input, &head, limits, config, &mut decision)?;
+    let wire = response_wire_mode(decision, service, config.response_body_limit, &mut body,
+        || below_cap && may_continue(), completion.as_ref())?;
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
@@ -340,20 +390,44 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
             let may_close = matches!(next, Next::Close) && input.next == input.end && !readiness::is_readable(stream);
             Some(if may_close { Next::Close } else { Next::StagedClose })
         }
-        Wire::Stream(head, is_head, producer) => {
-            stream::send(stream, &head, is_head, producer, config)?;
-            Some(Next::StagedClose)
-        }
+        Wire::Stream(head, is_head, producer) => send_stream(stream, &head, is_head, producer, config),
         Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
+        Wire::Completion(reply) => Some(Next::Completion(reply)),
         Wire::Deferred(reply) if allow_deferred => Some(Next::Deferred(reply)),
-        Wire::Deferred(reply) => {
-            let wire = protocol::application_error(reply.version, ApplicationError::ServiceUnavailable, reply.is_head)?;
-            let write_start = Instant::try_now().ok()?;
-            write_response(stream, &wire, false,
-                || remaining(write_start, config.write_timeout, config.write_timeout))?;
-            Some(Next::StagedClose)
+        Wire::Deferred(reply) => refuse_deferred(stream, &*reply, config),
+    }
+}
+
+// Once dispatch starts, the route's own deadlines apply. Empty bodies are
+// already complete, including reader routes with a zero Content-Length.
+fn request_reader<'a>(stream: StreamTransport<'a>, input: &'a mut Input, head: &Head,
+    limits: Option<BodyLimits>, config: &ServerConfig, decision: &mut Progress) -> Option<BodyReader<'a>> {
+    if let Some(limits) = limits {
+        if head.length() > limits.bytes {
+            let is_head = matches!(&*decision, Progress::Complete(_, request) if request.method() == b"HEAD");
+            *decision = Progress::TooLarge(is_head);
+        } else if head.has_body() {
+            return BodyReader::wire(stream, input, head, limits, config.idle_timeout);
         }
     }
+    Some(BodyReader::memory(&[]))
+}
+
+// Not inlined, so that streaming stays out of the exchange loop of an ordinary request.
+#[inline(never)]
+fn send_stream(stream: &mut TcpStream, head: &[u8], is_head: bool, producer: protocol::Producer,
+    config: &ServerConfig) -> Option<Next> {
+    stream::send(StreamTransport::Tcp(stream), head, is_head, producer, config)?;
+    Some(Next::StagedClose)
+}
+
+// Not inlined for the same reason as `send_stream`.
+#[inline(never)]
+fn refuse_deferred(stream: &mut TcpStream, reply: &suspend::Reply, config: &ServerConfig) -> Option<Next> {
+    let wire = protocol::application_error(reply.version, ApplicationError::ServiceUnavailable, reply.is_head)?;
+    let write_start = Instant::try_now().ok()?;
+    write_response(stream, &wire, false, || remaining(write_start, config.write_timeout, config.write_timeout))?;
+    Some(Next::StagedClose)
 }
 
 enum Wire {
@@ -361,17 +435,79 @@ enum Wire {
     Stream(Vec<u8>, bool, protocol::Producer),
     Upgrade(Vec<u8>, websocket::EventHandler),
     Deferred(Box<suspend::Reply>),
+    Completion(Box<pool::completion::Reply>),
+}
+
+// Every response that is not one complete buffer. Not inlined, so that this code and its frame stay off the path of
+// an ordinary response.
+#[inline(never)]
+fn special_wire<F: Fn() -> bool>(version: protocol::Version, request: &protocol::Request, mut response: protocol::Response,
+    normal: bool, has_ended: bool, next: Next, may_reuse: &F) -> Option<Wire> {
+    let is_head = request.method() == b"HEAD";
+    if response.has_http2_trailers() {
+        return Some(Wire::Buffered(protocol::application_error(version, ApplicationError::Internal, is_head)?,
+            Next::StagedClose));
+    }
+    if let Some(upgrade) = response.upgrade.take() {
+        return upgrade_wire(version, request, &response, upgrade, normal);
+    }
+    if let Some(plan) = response.deferred.take() {
+        if !normal || !has_ended {
+            return Some(Wire::Buffered(protocol::application_error(version, ApplicationError::Internal, is_head)?,
+                Next::StagedClose));
+        }
+        let reuse = may_reuse() && request.permits_reuse(version);
+        let may_close = matches!(next, Next::Close);
+        return Some(Wire::Deferred(Box::new(suspend::Reply { version, is_head, response, plan, reuse, may_close })));
+    }
+    let producer = response.producer.take()?;
+    if !is_head && matches!(version, protocol::Version::V10) {
+        return Some(Wire::Buffered(protocol::application_error(version, ApplicationError::Internal, false)?, next));
+    }
+    let head = protocol::stream_head(version, &response, is_head);
+    Some(Wire::Stream(head, is_head, producer))
+}
+
+fn upgrade_wire(version: protocol::Version, request: &protocol::Request, response: &protocol::Response,
+    upgrade: websocket::UpgradeDraft, normal: bool) -> Option<Wire> {
+    if !request.upgrade || !normal {
+        return Some(Wire::Buffered(protocol::application_error(version,
+            ApplicationError::BadRequest, request.method() == b"HEAD")?, Next::StagedClose));
+    }
+    let accept = websocket::handshake(request.method(), matches!(version, protocol::Version::V11),
+        request.body().is_empty(), &request.header_values(b"Connection"), &request.header_values(b"Upgrade"),
+        &request.header_values(b"Sec-WebSocket-Key"), &request.header_values(b"Sec-WebSocket-Version"),
+        &request.header_values(b"Origin"), upgrade.origin.as_ref().map(|origin| origin.as_slice()));
+    let head = match accept {
+        Ok(key) => protocol::websocket_head(response, &key),
+        Err(websocket::HandshakeError::Version) => return Some(Wire::Buffered(
+            protocol::websocket_wrong_version(), Next::StagedClose)),
+        Err(error) => {
+            let error = if matches!(error, websocket::HandshakeError::Origin) {
+                ApplicationError::Forbidden
+            } else { ApplicationError::BadRequest };
+            return Some(Wire::Buffered(protocol::application_error(version, error, false)?,
+                Next::StagedClose));
+        }
+    };
+    Some(Wire::Upgrade(head, upgrade.handler))
 }
 
 fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
     body: &mut BodyReader, may_reuse: F) -> Option<Wire> {
-    use crate::routing::Outcome;
+    response_wire_mode(decision, service, response_body_limit, body, may_reuse, None)
+}
+
+fn response_wire_mode<F: Fn() -> bool>(decision: Progress, service: &Service, response_body_limit: usize,
+    body: &mut BodyReader, may_reuse: F, completion: Option<&pool::CompletionAdmission<'_>>) -> Option<Wire> {
+    use crate::routing::{DispatchOutcome, Outcome};
     let mut next = Next::StagedClose;
     let wire = match decision {
         Progress::Complete(version, mut request) => {
             let result = match service {
-                Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, response_body_limit).map(Outcome::Normal)),
-                Service::Compiled(router) => Some(router.dispatch(&mut request, body, response_body_limit)),
+                Service::Exact(routes, chain) => Some(routing::dispatch(routes, chain, &request, response_body_limit)
+                    .map(|response| DispatchOutcome::Response(Outcome::Normal(response)))),
+                Service::Compiled(router) => Some(router.dispatch_mode(&mut request, body, response_body_limit, completion)),
                 Service::Fixed => None,
             };
             // The handler may have started its answer before the body turned out to be bad.
@@ -387,60 +523,29 @@ fn response_wire<F: Fn() -> bool>(decision: Progress, service: &Service, respons
             if request.is_last() && body.has_ended() { next = Next::Close; }
             match result {
                 None => protocol::response(Some(version)),
-                Some(Ok(outcome)) => {
-                    let (mut response, normal) = match outcome {
+                Some(Ok(DispatchOutcome::Completion(owner))) => {
+                    // Only the actual fixed, non-reading route can return an
+                    // issued owner. No preliminary response or second matcher.
+                    if completion.is_none() || !body.has_ended() || request.upgrade {
+                        return None;
+                    }
+                    let is_head = request.method() == b"HEAD";
+                    let reuse = may_reuse() && request.permits_reuse(version);
+                    return Some(Wire::Completion(Box::new(pool::completion::Reply {
+                        owner, version, is_head, reuse, may_close: matches!(next, Next::Close),
+                    })));
+                }
+                Some(Ok(DispatchOutcome::Response(outcome))) => {
+                    let (response, normal) = match outcome {
                         Outcome::Normal(r) => (r, true), Outcome::Terminal(r) => (r, false),
                     };
-                    if response.has_http2_trailers() {
-                        return Some(Wire::Buffered(protocol::application_error(version,
-                            ApplicationError::Internal, request.method() == b"HEAD")?, Next::StagedClose));
+                    if response.has_http2_trailers() || response.upgrade.is_some() || response.deferred.is_some()
+                        || response.producer.is_some() {
+                        return special_wire(version, &request, response, normal, body.has_ended(), next, &may_reuse);
                     }
-                    if let Some(upgrade) = response.upgrade.take() {
-                        if !request.upgrade || !normal {
-                            return Some(Wire::Buffered(protocol::application_error(version,
-                                ApplicationError::BadRequest, request.method() == b"HEAD")?, Next::StagedClose));
-                        }
-                        let accept = websocket::handshake(request.method(), matches!(version, protocol::Version::V11),
-                            request.body().is_empty(), &request.header_values(b"Connection"), &request.header_values(b"Upgrade"),
-                            &request.header_values(b"Sec-WebSocket-Key"), &request.header_values(b"Sec-WebSocket-Version"),
-                            &request.header_values(b"Origin"), upgrade.origin.as_ref().map(|origin| origin.as_slice()));
-                        let head = match accept {
-                            Ok(key) => protocol::websocket_head(&response, &key),
-                            Err(websocket::HandshakeError::Version) => return Some(Wire::Buffered(
-                                protocol::websocket_wrong_version(), Next::StagedClose)),
-                            Err(error) => {
-                                let error = if matches!(error, websocket::HandshakeError::Origin) {
-                                    ApplicationError::Forbidden
-                                } else { ApplicationError::BadRequest };
-                                return Some(Wire::Buffered(protocol::application_error(version, error, false)?,
-                                    Next::StagedClose));
-                            }
-                        };
-                        return Some(Wire::Upgrade(head, upgrade.handler));
-                    } else if let Some(plan) = response.deferred.take() {
-                        let is_head = request.method() == b"HEAD";
-                        if !normal || !body.has_ended() {
-                            return Some(Wire::Buffered(protocol::application_error(version,
-                                ApplicationError::Internal, is_head)?, Next::StagedClose));
-                        }
-                        let reuse = may_reuse() && request.permits_reuse(version);
-                        let may_close = matches!(next, Next::Close);
-                        return Some(Wire::Deferred(Box::new(suspend::Reply {
-                            version, is_head, response, plan, reuse, may_close,
-                        })));
-                    } else if let Some(producer) = response.producer.take() {
-                        let is_head = request.method() == b"HEAD";
-                        if !is_head && matches!(version, protocol::Version::V10) {
-                            protocol::application_error(version, ApplicationError::Internal, false)
-                        } else {
-                            let head = protocol::stream_head(version, &response, is_head);
-                            return Some(Wire::Stream(head, is_head, producer));
-                        }
-                    } else {
-                        let reuse = normal && body.has_ended() && may_reuse() && request.permits_reuse(version);
-                        if reuse { next = Next::Request; }
-                        protocol::handler_response(version, &response, request.method(), reuse)
-                    }
+                    let reuse = normal && body.has_ended() && may_reuse() && request.permits_reuse(version);
+                    if reuse { next = Next::Request; }
+                    protocol::handler_response(version, &response, request.method(), reuse)
                 }
                 Some(Err(error)) => protocol::application_error(version, error, request.method() == b"HEAD"),
             }
@@ -1072,6 +1177,25 @@ pub fn serve_buffered_http1<T: BufferedHttpTransport>(transport: &mut T, router:
 pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
     transport: &mut T, router: &Router, peer: SocketAddr, config: &ServerConfig,
     max_requests: usize, may_continue: F) -> io::Result<()> {
+    serve_transport(transport, router, peer, config, max_requests, may_continue, BufferedOnly)
+}
+
+/// Serve HTTP/1 over a caller-owned transport with reader routes and terminal
+/// HTTP/1.1 streams (including SSE). The limits, stop semantics and close
+/// obligation of `serve_buffered_http1_repeated` apply. BodyLimits replace the
+/// buffered body cap and read deadline for streamed bodies. Only fully read
+/// requests with ordinary responses may reuse the connection. Stream writes
+/// share one write deadline. Upgrades and deferred responses remain unsupported.
+/// The transport bounds preserve the reader and writer's thread-safety traits.
+pub fn serve_streaming_http1_repeated<T: BufferedHttpTransport + Send + Sync, F: Fn() -> bool>(
+    transport: &mut T, router: &Router, peer: SocketAddr, config: &ServerConfig,
+    max_requests: usize, may_continue: F) -> io::Result<()> {
+    serve_transport(transport, router, peer, config, max_requests, may_continue, Streaming)
+}
+
+fn serve_transport<T: BufferedHttpTransport, F: Fn() -> bool, S: StreamAccess<T>>(
+    transport: &mut T, router: &Router, peer: SocketAddr, config: &ServerConfig,
+    max_requests: usize, may_continue: F, streams: S) -> io::Result<()> {
     config.validate()?;
     if config.request_body_budget.is_some() || max_requests == 0 || max_requests > 100 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -1090,38 +1214,53 @@ pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
             input.end = got;
         }
         let start = Instant::try_now()?;
-        let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)
+        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)
             .ok_or(if may_continue() { io::ErrorKind::InvalidData } else { io::ErrorKind::Interrupted })?;
-        let unsupported_body = match &decision {
-            Progress::Complete(_, request) => router.body_limits(request).is_some(),
-            _ => false,
+        let limits = match &decision {
+            Progress::Complete(_, request) => router.body_limits(request),
+            _ => None,
         };
         let mut held = Reservation::new(None);
-        let (response, reuse) = if unsupported_body {
-            let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
-            remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
-            if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
-            (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false)
-        } else {
-            let mut decision = read_body(transport, &mut input, start, config, &mut held, || may_continue(), &head, decision)
+        if limits.is_none() {
+            decision = read_body(transport, &mut input, start, config, &mut held, || may_continue(), &head, decision)
                 .ok_or(if may_continue() { io::ErrorKind::InvalidData } else { io::ErrorKind::Interrupted })?;
-            remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
-            if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
-            let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
-            if let Progress::Complete(_, request) = &mut decision {
-                request.set_peer(Some(peer));
-                // The transport need not be a plain socket and the stop check is the caller's, so
-                // only the deadline is reported.
-                request.set_signal(protocol::Signal::new(None, None, handler_deadline(config)?));
+        }
+        remaining(start, config.read_timeout, config.idle_timeout).ok_or(io::ErrorKind::TimedOut)?;
+        if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
+        let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
+        if let Progress::Complete(_, request) = &mut decision {
+            request.set_peer(Some(peer));
+            // External transports need not expose a socket. Only the deadline is reported.
+            request.set_signal(protocol::Signal::new(None, None, handler_deadline(config)?));
+        }
+        let mut body = if limits.is_some() {
+            match streams.borrow(transport) {
+                Some(stream) => request_reader(stream, &mut input, &head, limits, config, &mut decision)
+                    .ok_or(io::ErrorKind::InvalidData)?,
+                None => {
+                    decision = Progress::Unsupported(is_head);
+                    BodyReader::memory(&[])
+                }
             }
-            let mut body = BodyReader::memory(&[]);
-            match response_wire(decision, &Service::Compiled(router), config.response_body_limit, &mut body,
-                || index + 1 < max_requests && may_continue()).ok_or(io::ErrorKind::InvalidData)? {
-                Wire::Buffered(response, next) => (response, matches!(next, Next::Request)),
-                Wire::Stream(_, _, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) => (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false),
-            }
+        } else {
+            BodyReader::memory(&[])
         };
+        let wire = response_wire(decision, &Service::Compiled(router), config.response_body_limit, &mut body,
+            || index + 1 < max_requests && may_continue()).ok_or(io::ErrorKind::InvalidData)?;
+        drop(body);
         drop(held);
+        let (response, reuse) = match wire {
+            Wire::Buffered(response, next) => (response, matches!(next, Next::Request)),
+            Wire::Stream(head, head_only, producer) => {
+                if let Some(stream) = streams.borrow(transport) {
+                    stream::send(stream, &head, head_only, producer, config).ok_or(io::ErrorKind::Other)?;
+                    return if may_continue() { Ok(()) } else { Err(io::ErrorKind::Interrupted.into()) };
+                }
+                (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false)
+            }
+            Wire::Upgrade(_, _) | Wire::Deferred(_) | Wire::Completion(_) =>
+                (protocol::unsupported(is_head).ok_or(io::ErrorKind::InvalidData)?, false),
+        };
         let write_start = Instant::try_now()?;
         let mut offset = 0;
         while offset < response.len() {
@@ -1164,7 +1303,7 @@ pub mod testing {
         let mut body = BodyReader::memory(&complete);
         match response_wire(decision, &Service::Compiled(router), BODY_LIMIT, &mut body, || false)? {
             Wire::Buffered(wire, _) | Wire::Stream(wire, true, _) => Some(wire),
-            Wire::Stream(_, false, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) => None,
+            Wire::Stream(_, false, _) | Wire::Upgrade(_, _) | Wire::Deferred(_) | Wire::Completion(_) => None,
         }
     }
 

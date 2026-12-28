@@ -34,6 +34,8 @@ For a proposed API change:
 
 If a new language form is outside the extractor's supported grammar, extend and review the tool in a separate PR before making that source change. The reviewed base must still be able to regenerate the proposed manifest; an incompatible manifest-schema/inventory migration needs an explicit separate maintainer-reviewed change to the trusted policy, not a candidate-only bypass. Independent historical snapshots are not equivalent to compiler-proved compatibility. The existing pinned proof-enabled CI remains required.
 
+For a measured code-generation issue, the extractor admits only the exact `#[inline(never)]` hint on an unqualified, private free function or inherent method on an exactly resolved Fang struct or enum, with a body, no contracts or other declaration attributes, and unambiguous Rust dialect ancestry without a proof-only helper. This remains limited to the independently reviewed compiler revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`. The hint is excluded from an unchanged public inventory; an API-reachable declaration, public or restricted visibility, trait declarations and trait implementations are not admitted. Because the extractor does not resolve every qualified generic expression, alias or associated constant, a marked identifier in any other non-body production declaration is conservatively refused, including private intermediary declarations. Ordinary function bodies retain the existing inventory scope. Module dialect attributes on the declaration and resolved inherent owner's ancestry must be leading, before any outer declaration attribute, and an inherent implementation containing a hint must not contain any inner attribute. No other inline or cold hint is covered. Review the exact attributed symbol and retain paired hosted performance, proof and native evidence before accepting an optimization. Do not change compiler-wide optimization, fallback or proof settings to obtain a result.
+
 The [documentation workflow](.github/workflows/docs.yml) runs on pull requests and pushes to `master` using GitHub-hosted `ubuntu-24.04`. Use single-line inline links to exact-case tracked file paths. Enclose destinations containing spaces in angle brackets. Destinations can contain balanced parentheses and take an optional quoted or parenthesized title. For fragment targets, use plain ATX headings with or without closing `#` markers.
 
 The checker skips links and headings inside backtick and tilde fences at the top level, in explicitly marked blockquotes, and in a single list item with space-indented continuation lines. It also checks final newlines and trailing whitespace. It does not fetch external links, parse all Markdown syntax, or run the Rattle toolchain. The same workflow checks the [structure of the changelog](docs/VERSIONING.md#changelog).
@@ -59,6 +61,14 @@ The [proof cache workflow](.github/workflows/proof-cache.yml) checks the pinned 
 5. Update the [guarantee and evidence matrix](docs/GUARANTEES.md) in the same contribution when a production contract, supported subset, verification scope or trusted assumption changes. Name the production helper, exact checked contract or test, SHA, target and hosted run/attempt; distinguish functional proofs, safety/typing checks, finite tests and foreign assumptions. If the proposed property cannot be stated or verified, record the gap instead of claiming a proof. Include independent package/tool scope and proof-specific negative tests where applicable.
 6. Review the complete diff against the project standards. Exclude secrets, temporary files, unrelated edits, and generated artifacts.
 
+## Write for GitHub Pages
+
+Edit canonical Markdown and link guides from the [documentation index](docs/README.md). Start with the task or result. Break long references into sections that readers can link to directly. Keep existing heading targets when moving material.
+
+For measurements, explain what changed and which conditions stayed fixed. Include the run, revision, units and caveats beside the table. Follow the [figure guide](site/README.md#figures-on-github-pages) to generate charts from the table and illustrate multi-step flows. Readers should understand the result even when images are unavailable.
+
+Review the hosted documentation and website checks. Check narrow screens, both themes, keyboard scrolling and full-size image links when reviewing the rendered site.
+
 ## Submit and merge
 
 1. Commit using [Conventional Commits](https://www.conventionalcommits.org/), such as `docs: clarify the CI baseline`. Push the task branch and open a pull request.
@@ -66,6 +76,8 @@ The [proof cache workflow](.github/workflows/proof-cache.yml) checks the pinned 
 3. Reviewers verify the documentation-impact statement against the actual change and check claims, limits, links, examples and verification evidence. Request changes when affected Markdown is missing or stale. On the proposed merge result, check the group and section of each entry. An ordinary PR must still list its changes under `Unreleased` if a release landed while it was open. For a release PR, check the new numbered section and confirm that `Unreleased` is empty. Reviewers check the reason for any omission. Merge only after acceptance criteria, required review, and applicable CI checks are satisfied. Never bypass branch protections or force-push shared history. Do not perform other destructive history operations without approval.
 4. After each successful merge, verify that the intended changes are present on the default branch. For squash or rebase merges, compare the integrated content or patch rather than relying on commit ancestry.
 5. Confirm the task branch has no unique unfinished work and no active dependent branch. Remove the completed local and remote task branches and their clean worktrees, prune stale Git references and worktree registrations, and fast-forward the local default branch. Preserve uncommitted, unique, user-created, and active work; never force cleanup or discard work that has not been verified.
+
+The optional [`rattle_process` checkout](README.md#optional-external-process-library-checkout) is an independent Git submodule. Review the exact upstream URL, gitlink commit and documented pin together whenever it changes. Ordinary Fang CI does not initialize or execute it; verify its own upstream evidence separately. The canonical source archive remains a superproject archive and does not fetch or include submodule contents.
 
 ## Reproduce the source release
 

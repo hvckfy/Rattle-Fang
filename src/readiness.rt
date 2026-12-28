@@ -114,6 +114,13 @@ impl Readiness {
         Ok(self.next(timeout_ms)?.map(|(_, token)| token))
     }
 
+    /// Bounded test-only wait with the exact marked HTTP/1 pool semantics.
+    /// The separate HTTP/2 owner's raw wait_for remains unchanged.
+    #[cfg(test)]
+    pub(super) fn wait_for_http1_test(&self, timeout_ms: u32) -> io::Result<Option<u64>> {
+        Ok(self.next(timeout_ms)?.map(mark))
+    }
+
     /// H2 TLS only: observe read half-close separately from full HUP/ERR.
     pub(super) fn add_tls_socket(&self, fd: RawFd, token: u64) -> io::Result<()> {
         self.register(fd, READABLE | PEER_CLOSED | ONE_SHOT, token)
@@ -362,7 +369,7 @@ fn a_full_close_keeps_the_tokens_of_other_registrations() {
     readiness.arm(fd, token).unwrap();
     assert_eq!(readiness.wait_for(1000).unwrap(), Some(token));
     readiness.arm_lasting(fd, 10).unwrap();
-    assert_eq!(readiness.wait().unwrap(), Some(10 | ENDED_TOKEN));
+    assert_eq!(readiness.wait_for_http1_test(1000).unwrap(), Some(10 | ENDED_TOKEN));
 }
 
 #[test]

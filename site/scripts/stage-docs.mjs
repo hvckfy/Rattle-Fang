@@ -22,6 +22,7 @@
 
 import { existsSync, statSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { stageFigures } from './figures.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -116,8 +117,9 @@ function rewriteLine(line, sourcePath, ctx) {
 function transformBody(text, sourcePath, ctx) {
   const out = [];
   let fence = null;
-  for (const rawLine of text.split('\n')) {
-    let line = rawLine;
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
     const fenceMatch = line.match(FENCE_RE);
     if (fence) {
       if (
@@ -139,6 +141,21 @@ function transformBody(text, sourcePath, ctx) {
       }
       fence = { char: marker[0], length: marker.length };
       out.push(line);
+      continue;
+    }
+    // Blank lines keep the pipe table in Markdown mode inside the HTML wrapper.
+    // Read the separator to avoid counting pipes in header labels or links.
+    const divider = lines[i + 1] ?? '';
+    if (line.startsWith('|') && /^\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/.test(divider)) {
+      const wide = divider.split('|').length - 2 > 3;
+      out.push(wide
+        ? '<div class="table-region wide" tabindex="0" role="region" aria-label="Scrollable data table">'
+        : '<div class="table-region compact">', '');
+      while (i < lines.length && lines[i].startsWith('|')) {
+        out.push(rewriteLine(lines[i++], sourcePath, ctx));
+      }
+      i--;
+      out.push('', '</div>', '');
       continue;
     }
     out.push(rewriteLine(line, sourcePath, ctx));
@@ -260,6 +277,9 @@ function frontmatterFor(doc, title, description, tagline) {
       `      link: ${JSON.stringify(routeFor('getting-started'))}`,
       '      icon: right-arrow',
       '      variant: primary',
+      '    - text: Browse docs',
+      `      link: ${JSON.stringify(routeFor('docs/index'))}`,
+      '      variant: secondary',
       `    - text: ${JSON.stringify('View on GitHub')}`,
       `      link: ${JSON.stringify(REPO_URL)}`,
       '      icon: external',
@@ -287,6 +307,8 @@ async function main() {
   const anchorsById = new Map();
 
   // The output directory is fully generated; wipe it so removed sources never linger.
+  const figureDir = path.join(siteDir, 'public', 'figures');
+  await rm(figureDir, { recursive: true, force: true });
   await rm(outDir, { recursive: true, force: true });
 
   for (const doc of staged.values()) {
@@ -295,6 +317,8 @@ async function main() {
     if (doc.id === 'roadmap' && !collectAnchors(body).has(ROADMAP_BENCHMARKS_ANCHOR)) {
       body = injectRoadmapAnchor(body);
     }
+    // Read the canonical table before adding its scrolling wrapper.
+    body = await stageFigures(doc.id, body, figureDir);
     body = transformBody(body, doc.source, ctx);
     anchorsById.set(doc.id, collectAnchors(body));
 

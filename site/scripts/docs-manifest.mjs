@@ -14,6 +14,12 @@ export const DOCS = [
   { source: 'README.md', id: 'index', fallbackTitle: 'Fang', splash: true },
   { source: 'docs/README.md', id: 'docs/index', fallbackTitle: 'Fang documentation' },
   { source: 'docs/GETTING_STARTED.md', id: 'getting-started', fallbackTitle: 'Getting started' },
+  { source: 'docs/ERROR_HANDLING.md', id: 'error-handling', fallbackTitle: 'Handle errors' },
+  { source: 'docs/FORM_INPUT.md', id: 'form-input', fallbackTitle: 'Read form data' },
+  { source: 'docs/ROUTE_GROUPS.md', id: 'route-groups', fallbackTitle: 'Group routes' },
+  { source: 'docs/ASYNC_HANDLERS.md', id: 'async-handlers', fallbackTitle: 'Defer a response' },
+  { source: 'docs/HTTPS_EVALUATION.md', id: 'https', fallbackTitle: 'HTTPS evaluation' },
+  { source: 'docs/HTTP2_EVALUATION.md', id: 'http2', fallbackTitle: 'HTTP/2 and gRPC evaluation' },
   { source: 'docs/DESIGN.md', id: 'design', fallbackTitle: 'Design direction' },
   { source: 'docs/STATUS.md', id: 'status', fallbackTitle: 'Status' },
   { source: 'docs/GUARANTEES.md', id: 'guarantees', fallbackTitle: 'Guarantee and evidence matrix' },
@@ -81,6 +87,17 @@ export const SIDEBAR = [
     ],
   },
   {
+    label: 'Guides and evaluations',
+    items: [
+      { label: 'Handle errors', id: 'error-handling' },
+      { label: 'Read form data', id: 'form-input' },
+      { label: 'Group routes', id: 'route-groups' },
+      { label: 'Defer a response', id: 'async-handlers' },
+      { label: 'HTTPS evaluation', id: 'https' },
+      { label: 'HTTP/2 and gRPC evaluation', id: 'http2' },
+    ],
+  },
+  {
     label: 'Framework reference',
     items: [
       { label: 'Design direction', id: 'design' },
@@ -109,7 +126,16 @@ export const SIDEBAR = [
 /** Benchmarks nav entry: the canonical page when tracked, otherwise the FANG-027 roadmap section. */
 function benchmarksEntry(benchmarksStaged) {
   return benchmarksStaged
-    ? { label: 'Benchmarks', id: 'benchmarks' }
+    ? {
+        label: 'Benchmarks',
+        items: [
+          { label: 'Read the results', id: 'benchmarks' },
+          { label: 'Compare at a fixed rate', id: 'benchmarks', anchor: 'fixed-rate-matrix' },
+          { label: 'Worker capacity', id: 'benchmarks', anchor: 'explicit-worker-capacity-evidence' },
+          { label: 'Workload', id: 'benchmarks', anchor: 'workload' },
+          { label: 'Reproduce a run', id: 'benchmarks', anchor: 'reproduce-on-hosted-linux' },
+        ],
+      }
     : { label: 'Benchmarks (planned)', id: 'roadmap', anchor: ROADMAP_BENCHMARKS_ANCHOR };
 }
 
@@ -140,6 +166,6 @@ export function navAnchorTargets(benchmarksStaged) {
     if (item.id && item.anchor) targets.push({ id: item.id, anchor: item.anchor });
   };
   SIDEBAR.forEach(visit);
-  if (!benchmarksStaged) targets.push({ id: 'roadmap', anchor: ROADMAP_BENCHMARKS_ANCHOR });
+  visit(benchmarksEntry(benchmarksStaged));
   return targets;
 }

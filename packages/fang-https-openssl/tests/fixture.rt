@@ -1,9 +1,10 @@
 #![dialect(Rust)]
 
-use fang::{App, ApplicationError, BodyLimits, BodyReader, Request, RequestValues, Response, Router, ServerConfig, Status};
+use fang::{App, ApplicationError, BodyError, BodyLimits, BodyReader, Request, RequestValues, Response, Router, ServerConfig, Status,
+    StreamWriter};
 use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, Outcome};
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::thread;
@@ -26,6 +27,54 @@ fn worker(server: &HttpsServer, router: &Router, index: &AtomicUsize, count: usi
     Ok(())
 }
 
+// Only the isolated sequential modes assert these observations.
+const PRODUCER_NOT_RUN: usize = 0;
+const PRODUCER_STARTED: usize = 1;
+const PRODUCER_SUCCEEDED: usize = 2;
+const PRODUCER_RETURNED_ERROR: usize = 3;
+const DEADLINE_DISABLED: usize = 0;
+const DEADLINE_IDLE: usize = 1;
+const DEADLINE_TOTAL: usize = 2;
+const DEADLINE_IDLE_OBSERVED: usize = 3;
+const DEADLINE_TOTAL_OBSERVED: usize = 4;
+
+fn observe_body_deadline(state: &AtomicUsize, case: usize, received: &[u8],
+    start: Instant, last_progress: Instant, error: BodyError) -> Result<(), ApplicationError> {
+    assert!(matches!(error, BodyError::Interrupted));
+    let now = Instant::try_now().map_err(|_| ApplicationError::Internal)?;
+    let elapsed = now.checked_duration_since(start).ok_or(ApplicationError::Internal)?;
+    let since_progress = now.checked_duration_since(last_progress).ok_or(ApplicationError::Internal)?;
+    let observed = match case {
+        DEADLINE_IDLE => {
+            assert_eq!(received, b"a");
+            assert!(elapsed >= Duration::from_millis(650) && elapsed < Duration::from_secs(2));
+            assert!(since_progress >= Duration::from_millis(650) && since_progress < Duration::from_secs(2));
+            DEADLINE_IDLE_OBSERVED
+        }
+        DEADLINE_TOTAL => {
+            assert_eq!(received, b"aaaaaaaaaaa");
+            assert!(elapsed >= Duration::from_millis(2500) && elapsed < Duration::from_millis(3800));
+            // The final actual decoded read occurred less than the configured
+            // 1.2 s idle wait ago: idle expiry cannot explain this result.
+            assert!(since_progress < Duration::from_secs(1));
+            DEADLINE_TOTAL_OBSERVED
+        }
+        _ => panic!("unexpected isolated body deadline case"),
+    };
+    state.store(observed, Ordering::Release);
+    Ok(())
+}
+
+// One unit beyond the 64 MiB ceiling for buffered bodies.
+const UNIT: usize = 65536;
+const BLOCKS: usize = 1025;
+
+fn large_response(writer: &mut StreamWriter) -> Result<(), fang::RequestError> {
+    let block = vec![b'x'; UNIT];
+    for _ in 0..BLOCKS { writer.write(&block)?; }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let mut args = std::env::args();
     args.next_bytes();
@@ -43,7 +92,12 @@ fn main() -> io::Result<()> {
     let bad_key_der = fs::read(argument(&mut args)?.as_str())?;
     let mode = argument(&mut args)?;
     let count = argument(&mut args)?.parse::<usize>().map_err(|_| io::ErrorKind::InvalidInput)?;
-    if count == 0 || count > 100 || args.next_bytes().is_some() || !matches!(mode.as_str(), "single" | "persistent" | "cancel" | "accept-cancel") { return Err(io::ErrorKind::InvalidInput.into()); }
+    if count == 0 || count > 100 || args.next_bytes().is_some() ||
+        !matches!(mode.as_str(), "single" | "persistent" | "streams" | "cancel" | "accept-cancel" |
+            "body-deadlines" | "producer-results") ||
+        (matches!(mode.as_str(), "body-deadlines" | "producer-results") && count != 2) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
 
     let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let timeout = Duration::from_secs(3);
@@ -70,6 +124,7 @@ fn main() -> io::Result<()> {
     trailing_key.extend_from_slice(b"trailing");
     let persistent = mode.as_str() != "single";
     let config = ServerConfig { request_body_limit: 64,
+        write_timeout: if mode.as_str() == "streams" { Duration::from_secs(20) } else { Duration::from_secs(5) },
         idle_timeout: if persistent { Duration::from_millis(1200) } else { Duration::from_secs(5) },
         ..ServerConfig::default() };
     assert!(HttpsServer::bind_with_keep_alive(address, ServerConfig::default(), 1, timeout, 1, &chain1, &key1).is_err());
@@ -105,11 +160,95 @@ fn main() -> io::Result<()> {
     app.post(b"/echo", |request: &Request, _: &mut RequestValues| {
         Response::new(Status::Ok, request.body().to_vec()).ok_or(ApplicationError::Internal)
     })?;
+    let deadline_state = Arc::new(AtomicUsize::new(DEADLINE_DISABLED));
+    let deadline_observer = deadline_state.clone();
     app.route_with_reader(b"POST", b"/read-stream", BodyLimits { bytes: 64, time: timeout },
-        |_: &Request, _: &mut RequestValues, _: &mut BodyReader| panic!("unsupported reader called"))?;
-    app.get(b"/write-stream", |_: &Request, _: &mut RequestValues| {
-        Ok(Response::stream(|_| panic!("unsupported producer called")))
+        move |_: &Request, _: &mut RequestValues, reader: &mut BodyReader| {
+            let case = deadline_observer.load(Ordering::Acquire);
+            let start = if matches!(case, DEADLINE_IDLE | DEADLINE_TOTAL) {
+                Some(Instant::try_now().map_err(|_| ApplicationError::Internal)?)
+            } else { None };
+            let mut last_progress = start;
+            let mut body = Vec::new();
+            let mut part = [0; 7];
+            loop {
+                let count = match reader.read(&mut part) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        if let (Some(start), Some(last)) = (start, last_progress) {
+                            observe_body_deadline(&deadline_observer, case, &body, start, last, error)?;
+                        }
+                        return Err(ApplicationError::BadRequest);
+                    }
+                };
+                if count == 0 { break; }
+                body.extend_from_slice(&part[..count]);
+                if start.is_some() {
+                    last_progress = Some(Instant::try_now().map_err(|_| ApplicationError::Internal)?);
+                }
+            }
+            Response::new(Status::Ok, body).ok_or(ApplicationError::Internal)
+        })?;
+    let producer_state = Arc::new(AtomicUsize::new(PRODUCER_NOT_RUN));
+    let success_observer = producer_state.clone();
+    app.get(b"/write-stream", move |_: &Request, _: &mut RequestValues| {
+        let observer = success_observer.clone();
+        Ok(Response::stream(move |writer: &mut StreamWriter| {
+            observer.store(PRODUCER_STARTED, Ordering::Release);
+            writer.write(b"abc")?;
+            writer.write(b"de")?;
+            observer.store(PRODUCER_SUCCEEDED, Ordering::Release);
+            Ok(())
+        }))
     })?;
+    app.head(b"/write-stream", |_: &Request, _: &mut RequestValues| {
+        Ok(Response::stream(|_| panic!("HEAD ran a producer")))
+    })?;
+    app.route_with_reader(b"POST", b"/early", BodyLimits { bytes: 64, time: timeout },
+        |_: &Request, _: &mut RequestValues, _: &mut BodyReader| Response::text("unread"))?;
+    let failure_observer = producer_state.clone();
+    app.get(b"/fail", move |_: &Request, _: &mut RequestValues| {
+        let observer = failure_observer.clone();
+        Ok(Response::stream(move |writer: &mut StreamWriter| {
+            observer.store(PRODUCER_STARTED, Ordering::Release);
+            writer.write(b"abc")?;
+            observer.store(PRODUCER_RETURNED_ERROR, Ordering::Release);
+            Err("stop after one chunk")
+        }))
+    })?;
+    // The second event depends on a separate client request made after reading the first.
+    let release = Arc::new(AtomicBool::new(false));
+    let gate = release.clone();
+    app.post(b"/release", move |_: &Request, _: &mut RequestValues| {
+        release.store(true, Ordering::Release);
+        Response::text("released")
+    })?;
+    app.get(b"/events", move |_: &Request, _: &mut RequestValues| {
+        let gate = gate.clone();
+        Ok(Response::sse(move |writer: &mut StreamWriter| {
+            writer.send_data("one")?;
+            let start = Instant::try_now().map_err(|_| "clock")?;
+            while !gate.load(Ordering::Acquire) {
+                if start.elapsed() >= Duration::from_secs(4) { return Err("missing acknowledgement"); }
+                thread::try_sleep(Duration::from_millis(5)).map_err(|_| "sleep")?;
+            }
+            writer.send_data("two")
+        }))
+    })?;
+    app.route_with_reader(b"POST", b"/large", BodyLimits { bytes: BLOCKS * UNIT, time: Duration::from_secs(20) },
+        |_: &Request, _: &mut RequestValues, reader: &mut BodyReader| {
+            let mut part = vec![0; UNIT];
+            let mut total = 0;
+            loop {
+                let count = reader.read(&mut part).map_err(|_| ApplicationError::BadRequest)?;
+                if count == 0 { break; }
+                if part[..count].iter().any(|b| *b != b'x') { return Err(ApplicationError::BadRequest); }
+                total += count;
+            }
+            if total != BLOCKS * UNIT { return Err(ApplicationError::BadRequest); }
+            Ok(Response::stream(large_response))
+        })?;
+    app.get(b"/download", |_: &Request, _: &mut RequestValues| Ok(Response::stream(large_response)))?;
     app.get(b"/defer", |_: &Request, _: &mut RequestValues| {
         Response::defer_after(Duration::from_secs(1), || panic!("unsupported deferred continuation called"))
     })?;
@@ -134,6 +273,33 @@ fn main() -> io::Result<()> {
     let router = app.into_router()?;
     let index = AtomicUsize::new(0);
     println!("READY {}", server.local_addr()?.port());
+    if mode.as_str() == "body-deadlines" {
+        for (case, expected) in [(DEADLINE_IDLE, DEADLINE_IDLE_OBSERVED),
+            (DEADLINE_TOTAL, DEADLINE_TOTAL_OBSERVED)] {
+            deadline_state.store(case, Ordering::Release);
+            assert_eq!(server.serve_one_with_stop(&router, &stop)?, Outcome::ExchangeFailed);
+            assert_eq!(deadline_state.load(Ordering::Acquire), expected);
+        }
+        // Both served connections and their assertions are complete. Keep the
+        // same child alive until the independent client checks descriptor cleanup.
+        io::stdout().write_all(b"BODY_DEADLINES_FDS_READY\n")?;
+        io::stdout().flush()?;
+        let mut release = [0u8; 1];
+        io::stdin().read_exact(&mut release)?;
+        assert_eq!(release, [b'y']);
+        println!("isolated body deadlines passed");
+        return Ok(());
+    }
+    if mode.as_str() == "producer-results" {
+        assert_eq!(producer_state.load(Ordering::Acquire), PRODUCER_NOT_RUN);
+        assert_eq!(server.serve_one_with_stop(&router, &stop)?, Outcome::Served);
+        assert_eq!(producer_state.load(Ordering::Acquire), PRODUCER_SUCCEEDED);
+        producer_state.store(PRODUCER_NOT_RUN, Ordering::Release);
+        assert_eq!(server.serve_one_with_stop(&router, &stop)?, Outcome::ExchangeFailed);
+        assert_eq!(producer_state.load(Ordering::Acquire), PRODUCER_RETURNED_ERROR);
+        println!("isolated producer results passed");
+        return Ok(());
+    }
     if mode.as_str() == "accept-cancel" {
         let start = Instant::try_now()?;
         return thread::scope(|scope| {
