@@ -341,6 +341,10 @@ fn deferred_replies_and_sessions_end_in_time_beside_an_ordinary_wait() {
             let (_peer, source) = source_pair();
             let called = Arc::new(AtomicBool::new(false));
             let before = Instant::now();
+            // Their first waits gave a time, which could hide that the next ones give none. No connection
+            // waits during this sweep, so it leaves no time.
+            pool.sweep(before.checked_add(config.idle_timeout).unwrap()).unwrap();
+            assert_eq!(pool.due_ms.load(Ordering::Acquire), u64::MAX);
             if is_session {
                 let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
                 let handler: EventHandler = Box::new(|_, _| Ok(()));
