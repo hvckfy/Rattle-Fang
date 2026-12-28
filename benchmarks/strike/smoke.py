@@ -1,4 +1,5 @@
 """Validate Strike's actual wire behavior and listener on the hosted runner."""
+from contextlib import ExitStack
 import http.client
 import importlib.util
 import pathlib
@@ -36,10 +37,17 @@ def request(connection, path, close=False):
 
 
 def main(executable):
-    with tempfile.TemporaryDirectory() as directory:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as owned:
         log = pathlib.Path(directory) / "strike.stderr"
-        with log.open("wb") as error:
-            server = subprocess.Popen([executable], stdout=subprocess.DEVNULL, stderr=error)
+        error = log.open("wb")
+        owned.callback(READINESS.close_diagnostic, error)
+        # Keep the read-only handle to the exact file before launching Strike.
+        # The diagnostic tail never reopens a path after the child runs.
+        diagnostic = log.open("rb")
+        owned.callback(READINESS.close_diagnostic, diagnostic)
+        server = subprocess.Popen([executable], stdout=subprocess.DEVNULL, stderr=error)
+        READINESS.close_diagnostic(error)
+        original = None
         try:
             deadline = time.monotonic() + 10
             port = None
@@ -83,11 +91,20 @@ def main(executable):
             server.send_signal(signal.SIGTERM)
             assert server.wait(timeout=15) == 0
             print("Strike UNPROVED external fixture: correct payloads, keep-alive cap, new TCP, graceful termination")
+        except BaseException as failure:
+            original = failure
+            raise
         finally:
-            if server.poll() is None:
-                server.kill()
-                server.wait(timeout=5)
-            print(log.read_text(), end="")
+            try:
+                if server.poll() is None:
+                    server.kill()
+                    server.wait(timeout=5)
+            except Exception:
+                if original is None:
+                    raise
+                original.add_note("Strike cleanup failed after an earlier error")
+            finally:
+                READINESS.display_diagnostic_tail(diagnostic, sys.stdout, sys.stderr)
 
 
 if __name__ == "__main__":
