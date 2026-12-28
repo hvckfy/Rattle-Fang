@@ -6,10 +6,11 @@ existing gate. Before any merge or release claim:
 
 1. The dedicated workflow/checkers are candidate source, not a hosted result.
    The source roster pins the PostgreSQL driver at
-   `979a5548b9c5f7f69148d0872d6806f0dc604606` and the remaining inputs at
+   `220018c32e0375b8da0f5b1c89324dae63d64055` and the remaining inputs at
    `f70b6f570f7e798e04aa18d544b4a60d7c736b43`. Review the driver changes
-   to frame accounting, row and UUID decoding, command handling and pool
-   reset policy. The driver keeps strict reset as its default.
+   to exchange counters, per-bind insert counts and audited transactions.
+   The driver keeps strict reset as its default. This package does not
+   opt into controlled transactions.
    Relative to the reviewed staged lifecycle source, the
    merged scalar contract differs only in layout; its hosted native-output
    capture and log checks were tightened. The graph and materialization
