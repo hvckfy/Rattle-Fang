@@ -1,0 +1,124 @@
+name: Fang sync profile
+
+on:
+  pull_request:
+    paths:
+      - 'benchmarks/sync/**'
+      - '.github/workflows/sync-profile.yml'
+  workflow_dispatch:
+    inputs:
+      reference:
+        description: Exact base commit to compare against
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-profile-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      BASE: ${{ inputs.reference || github.event.pull_request.base.sha }}
+      CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+      POSTGRES_IMAGE: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record exact inputs
+        run: |
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          git cat-file -e "$BASE^{commit}"
+          mkdir "$RUNNER_TEMP/sync-results"
+          echo "OUT=$RUNNER_TEMP/sync-results" >> "$GITHUB_ENV"
+          {
+            echo "Base $BASE"
+            echo "Candidate $CANDIDATE"
+            echo "$POSTGRES_IMAGE"
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            uname -a
+            lscpu
+            python3 --version
+            sha256sum benchmarks/sync/{*.rt,*.py,*.bazel,.bazelversion}
+          } > "$RUNNER_TEMP/sync-results/inputs.txt"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: github.event_name == 'pull_request'
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Build candidate and base with the same O3 harness
+        run: |
+          set -euo pipefail
+          echo "Rattle $RATTLE_COMMIT" >> "$OUT/inputs.txt"
+          git worktree add --detach "$RUNNER_TEMP/reference" "$BASE"
+          for arm in candidate reference; do
+            root="$GITHUB_WORKSPACE"
+            if [[ "$arm" == reference ]]; then root="$RUNNER_TEMP/reference"; fi
+            work="$RUNNER_TEMP/$arm-harness"
+            mkdir "$work"
+            cp benchmarks/sync/{*.rt,*.bazel,.bazelversion} "$work/"
+            if [[ "$arm" == reference ]]; then cp "$work/legacy.rt" "$work/optimized.rt"; fi
+            (
+              cd "$work"
+              test "$(bazel --version)" = "bazel 9.3.1"
+              bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+                --override_module="fang=$root" --override_module="fang_postgres=$root/packages/fang-postgres" \
+                --disk_cache="$HOME/.cache/rattle-proofs" --sandbox_default_allow_network=false \
+                //:sync_profile 2>&1 | tee "$OUT/$arm-build.log"
+              cp bazel-bin/sync_profile "$RUNNER_TEMP/$arm-bin"
+              sha256sum "$RUNNER_TEMP/$arm-bin" >> "$OUT/inputs.txt"
+            )
+          done
+      - name: Start disposable loopback PostgreSQL
+        run: |
+          docker run --detach --name sync-pg --publish 127.0.0.1:15432:5432 \
+            -e POSTGRES_USER=fang -e POSTGRES_DB=fang -e POSTGRES_HOST_AUTH_METHOD=trust "$POSTGRES_IMAGE"
+          timeout 90 bash -c 'until docker exec sync-pg pg_isready -h 127.0.0.1 -U fang -d fang; do sleep 1; done'
+      - name: Compare timings across all six arm orders
+        run: |
+          python3 -I benchmarks/sync/measure.py "$RUNNER_TEMP/candidate-bin" \
+            --reference "$RUNNER_TEMP/reference-bin" --pairs 6 --operations 512 > "$OUT/samples.jsonl"
+          {
+            echo "## Sync profile"
+            printf 'Base `%s` and candidate `%s`. Six rounds of 512 operations per arm.\n' "$BASE" "$CANDIDATE"
+            echo "HTTP sizes are bytes. Prepared reads vs master include reset savings. PR control isolates caching."
+            python3 -I benchmarks/sync/report.py "$OUT/samples.jsonl" 6
+          } > "$OUT/timing.md"
+          cat "$OUT/timing.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure allocations separately
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends valgrind
+          valgrind --version >> "$OUT/inputs.txt"
+          python3 -I benchmarks/sync/measure.py "$RUNNER_TEMP/candidate-bin" \
+            --reference "$RUNNER_TEMP/reference-bin" --allocations-only > "$OUT/allocations.jsonl"
+          python3 -I benchmarks/sync/report.py "$OUT/allocations.jsonl" 1 > "$OUT/allocations.md"
+          cat "$OUT/allocations.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove disposable service
+        if: always()
+        run: docker rm -f sync-pg || true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: fang-sync-profile-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sync-results/
+          retention-days: 30
+          if-no-files-found: error

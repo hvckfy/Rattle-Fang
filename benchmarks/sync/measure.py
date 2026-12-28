@@ -1,9 +1,10 @@
-"""Paired, serial Linux measurements of the same candidate's two API paths."""
+"""Paired, serial Linux measurements of the reference and both candidate API paths."""
 import argparse
+import ctypes
 import http.client
+import itertools
 import json
 import math
-import os
 from pathlib import Path
 import re
 import signal
@@ -21,9 +22,16 @@ CASES = {
 }
 
 
-def cpu_ticks(pid):
-    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    return int(fields[11]) + int(fields[12])
+def process_clock(pid):
+    # Ubuntu glibc exposes the POSIX process clock for the child, including
+    # its HTTP workers. procfs ticks cannot resolve small warmed operations.
+    clock = ctypes.c_int()
+    get_clock = ctypes.CDLL(None).clock_getcpuclockid
+    get_clock.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+    error = get_clock(pid, ctypes.byref(clock))
+    if error:
+        raise OSError(error, "clock_getcpuclockid")
+    return clock.value
 
 
 def peak_kib(pid):
@@ -62,7 +70,8 @@ def sample(binary, kind, size, mode, count, profile=None):
                 expected = b"x" * size
                 for _ in range(16):
                     exchange(port, expected)
-            before = cpu_ticks(proc.pid)
+            clock = process_clock(proc.pid)
+            before = time.clock_gettime_ns(clock)
             if kind == "http":
                 samples = []
                 start = time.monotonic_ns()
@@ -78,7 +87,7 @@ def sample(binary, kind, size, mode, count, profile=None):
                 if len(done) != 2 or done[0] != b"DONE":
                     raise ValueError(f"{kind} measurement failed")
                 elapsed = int(done[1])
-            ticks = cpu_ticks(proc.pid) - before
+            cpu = time.clock_gettime_ns(clock) - before
             rss = peak_kib(proc.pid)
             raw, _ = proc.communicate(b"S", timeout=60)
             if proc.returncode:
@@ -96,8 +105,8 @@ def sample(binary, kind, size, mode, count, profile=None):
     return {
         "ops_per_s": count * 1e9 / elapsed,
         "p99_ns": sorted(samples)[math.ceil(count * .99) - 1],
-        "cpu_ns_per_op": ticks * 1e9 / os.sysconf("SC_CLK_TCK") / count if ticks else None,
-        "cpu_ticks": ticks,
+        "cpu_ns_per_op": cpu / count if cpu > 0 else None,
+        "cpu_ns": cpu,
         "peak_rss_kib": rss,
         "latencies_ns": samples,
     }
@@ -118,32 +127,38 @@ def allocation_totals(binary, kind, size, mode, count):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--reference", type=Path)
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument("--operations", type=int, default=512)
     parser.add_argument("--pairs", type=int, default=4)
-    parser.add_argument("--allocations", action="store_true")
+    parser.add_argument("--allocations-only", action="store_true")
     args = parser.parse_args()
     if not 100 <= args.operations <= 100000 or not 1 <= args.pairs <= 100:
         parser.error("use 100..100000 operations and 1..100 pairs")
     binary = str(args.binary.resolve(strict=True))
+    arms = {"base": (binary, "base"), "fast": (binary, "fast")}
+    if args.reference:
+        arms["master"] = (str(args.reference.resolve(strict=True)), "base")
+    orders = list(itertools.permutations(arms))
     signal.signal(signal.SIGALRM, timeout)
     for kind in args.case or CASES:
         for size in CASES[kind]:
-            for pair in range(args.pairs):
-                modes = ("base", "fast") if pair % 2 == 0 else ("fast", "base")
-                for mode in modes:
-                    result = sample(binary, kind, size, mode, args.operations)
-                    print(json.dumps(dict(result, case=kind, size=size, pair=pair, mode=mode,
-                                          operations=args.operations)), flush=True)
-            if args.allocations:
-                for mode in ("base", "fast"):
-                    low, high = [allocation_totals(binary, kind, size, mode, k) for k in (16, 48)]
+            if args.allocations_only:
+                for arm, (path, mode) in arms.items():
+                    low, high = [allocation_totals(path, kind, size, mode, k) for k in (16, 48)]
                     if min(low) == 0 or high[0] < low[0] or high[1] < low[1]:
                         raise ValueError("allocator counters missing or inconclusive")
-                    print(json.dumps(dict(case=kind, size=size, mode=mode, profiler="memcheck",
+                    print(json.dumps(dict(case=kind, size=size, mode=arm, profiler="memcheck",
                                           allocations_per_op=(high[0] - low[0]) / 32,
                                           allocated_bytes_per_op=(high[1] - low[1]) / 32,
                                           totals_16=low, totals_48=high)), flush=True)
+                continue
+            for pair in range(args.pairs):
+                for arm in orders[pair % len(orders)]:
+                    path, mode = arms[arm]
+                    result = sample(path, kind, size, mode, args.operations)
+                    print(json.dumps(dict(result, case=kind, size=size, pair=pair, mode=arm,
+                                          operations=args.operations)), flush=True)
 
 
 if __name__ == "__main__":

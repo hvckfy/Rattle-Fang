@@ -3,7 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 rattle_binary(
     name = "sync_profile",
     root = "main.rt",
-    srcs = ["main.rt"],
+    srcs = ["main.rt", "legacy.rt", "optimized.rt"],
     deps = ["@fang//:fang", "@fang_postgres//:fang_postgres", "@rattle//library/std"],
     const_eval = True,
     o3 = True,

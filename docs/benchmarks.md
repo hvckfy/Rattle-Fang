@@ -110,7 +110,7 @@ One run on a shared runner does not establish a performance effect. A performanc
 
 ## Sync operations
 
-The [sync profile](../benchmarks/sync/README.md) compares nested JSON, completion bodies, pool release, prepared reads, row decoding and insert batches. It records individual durations, throughput, P99, process CPU and peak RSS. A separate optional pass estimates allocations and bytes per operation. Both arms use the same binary. Use matched revisions to measure shared implementation changes. No hosted results are available yet.
+The [sync profile](../benchmarks/sync/README.md) compares nested JSON, completion bodies, pool release, prepared reads, row decoding and insert batches. It records individual durations, throughput, P99, process CPU and peak RSS. A separate optional pass estimates allocations and bytes per operation. The hosted job compares the optimized path with both the PR base revision and a control in the candidate binary. No hosted results are available yet.
 
 ## HTTP/1 JSON startup controls
 

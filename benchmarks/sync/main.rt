@@ -1,8 +1,11 @@
 #![dialect(Rust)]
 
-use fang::{ApplicationError, CompletionConfig, ConcurrentConfig, JsonArray, JsonBuffer, JsonLimits,
-    JsonWriter, RouterBuilder, Server, ServerConfig, Status};
-use fang_postgres::{Connection, DmlPolicy, Field, FieldRef, Parameter, Pool, TransactionStatus};
+mod legacy;
+mod optimized;
+
+use fang::{ApplicationError, CompletionConfig, ConcurrentConfig, JsonLimits,
+    RouterBuilder, Server, ServerConfig, Status};
+use fang_postgres::{Connection, Field, Parameter, Pool};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -38,24 +41,7 @@ fn measure<F: FnMut() -> usize>(count: usize, counters: bool, mut operation: F) 
 fn document(n: usize, fast: bool) -> Vec<u8> {
     let limits = JsonLimits::new(1048576).unwrap();
     let tag = b"sync\"tag\n";
-    if fast {
-        let mut out = JsonBuffer::with_capacity(limits, 96 * n + 2).array(None).unwrap();
-        for _ in 0..n {
-            out = out.object(None).unwrap().integer(Some("id"), 42).unwrap()
-                .object(Some("host")).unwrap().string(Some("tag"), tag).unwrap().end().unwrap()
-                .object(Some("record")).unwrap().string(Some("data"), b"payload").unwrap().end().unwrap()
-                .end().unwrap();
-        }
-        return out.end().unwrap().finish().unwrap();
-    }
-    let mut out = JsonArray::with_limits(limits);
-    for _ in 0..n {
-        let host = JsonWriter::new().string("tag", tag).unwrap();
-        let data = JsonWriter::new().string("data", b"payload").unwrap();
-        let row = JsonWriter::new().integer("id", 42).unwrap().object("host", host).unwrap().object("record", data).unwrap();
-        out = out.object(row).unwrap();
-    }
-    out.finish()
+    if fast { optimized::document(n, limits, tag) } else { legacy::document(n, limits, tag) }
 }
 
 fn http(size: usize, fast: bool) -> io::Result<()> {
@@ -63,7 +49,7 @@ fn http(size: usize, fast: bool) -> io::Result<()> {
     routes.add_pattern_with_completion(b"GET", b"/body", size, move |_, _, mut sender| {
         let data = vec![b'x'; size];
         if !sender.set_status(Status::Ok) { return Err(ApplicationError::Internal); }
-        let accepted = if fast { sender.set_body_owned(data) } else { sender.append(&data) };
+        let accepted = if fast { optimized::body(&mut sender, data) } else { legacy::body(&mut sender, data) };
         if !accepted || !sender.publish().unwrap() { return Err(ApplicationError::Internal); }
         Ok(())
     }, &[]).unwrap();
@@ -90,15 +76,13 @@ fn http(size: usize, fast: bool) -> io::Result<()> {
 fn postgres(kind: &[u8], n: usize, fast: bool, count: usize, counters: bool) {
     if kind == b"pool" || kind == b"prepared" {
         let pool = Pool::loopback_trust(15432, "fang", "fang", 1, TIMEOUT).unwrap();
+        let pool = optimized::configure(pool, kind, fast);
         if kind == b"pool" {
-            let pool = if fast { pool.with_controlled_reads(READS, 0).unwrap() } else { pool };
             measure(count, counters, || {
                 pool.checkout(TIMEOUT).unwrap().release().unwrap();
                 1
             });
         } else {
-            // Both arms skip reset so only the Parse policy differs.
-            let pool = pool.with_controlled_reads(READS, if fast { 4 } else { 0 }).unwrap();
             measure(count, counters, || {
                 let mut lease = pool.checkout(TIMEOUT).unwrap();
                 let result = lease.query(READS[0], &[Parameter::I32(42)]).unwrap();
@@ -112,25 +96,8 @@ fn postgres(kind: &[u8], n: usize, fast: bool, count: usize, counters: bool) {
     let mut conn = Connection::connect_loopback_trust(15432, "fang", "fang", TIMEOUT).unwrap();
     if kind == b"decode" {
         measure(count, counters, || {
-            let mut size = 0;
             let params = [Parameter::I32(n as i32)];
-            if fast {
-                conn.query_each(ROWS, &params, TIMEOUT, |_, fields| {
-                    for field in fields {
-                        let FieldRef::Text(bytes) = field else { panic!("expected text"); };
-                        size += bytes.len();
-                    }
-                    Ok(())
-                }).unwrap();
-            } else {
-                let result = conn.query(ROWS, &params).unwrap();
-                for row in &result.rows {
-                    for field in row {
-                        let Field::Text(bytes) = field else { panic!("expected text"); };
-                        size += bytes.len();
-                    }
-                }
-            }
+            let size = if fast { optimized::decode(&mut conn, &params) } else { legacy::decode(&mut conn, &params) };
             assert_eq!(size, 320 * n);
             size
         });
@@ -140,20 +107,7 @@ fn postgres(kind: &[u8], n: usize, fast: bool, count: usize, counters: bool) {
         let values = [Parameter::I32(42)];
         let rows = vec![values.as_slice(); n];
         measure(count, counters, || {
-            if fast {
-                let counts = conn.execute_many(INSERT, &rows, TIMEOUT).unwrap();
-                assert!(counts.iter().all(|v| *v == 1));
-                assert_eq!(counts.len(), n);
-                counts.len()
-            } else {
-                conn.begin().unwrap();
-                for row in &rows {
-                    let result = conn.query_dml(INSERT, row, DmlPolicy::InsertOne, TransactionStatus::InTransaction).unwrap();
-                    assert_eq!(result.affected_rows, 1);
-                }
-                conn.query_command("COMMIT", &[], b"COMMIT", TransactionStatus::Idle).unwrap();
-                n
-            }
+            if fast { optimized::insert(&mut conn, &rows) } else { legacy::insert(&mut conn, &rows) }
         });
     }
 }
