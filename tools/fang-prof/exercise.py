@@ -102,6 +102,11 @@ CORE_NAMES = ('head_buffer', 'body_read', 'socket_fill', 'socket_write', 'route_
               'tls_reserve', 'tls_reserve_refused', 'tls_permit_hold', 'tls_accept_wait', 'tls_accept_call', 'tls_accept_poll', 'tls_accept_sleep', 'tls_connection', 'tls_context_new', 'tls_context_dispose', 'tls_reload', 'tls_context_lock', 'tls_session_create', 'tls_handshake_call', 'tls_handshake_ok', 'tls_handshake_error', 'tls_read_call', 'tls_read_eof', 'tls_read_error', 'tls_write_call', 'tls_write_error', 'tls_shutdown_call', 'tls_shutdown_ok', 'tls_shutdown_error', 'tls_close_ffi', 'tls_socket_drop', 'tls_outcome_served', 'tls_outcome_rejected', 'tls_outcome_exchange_failed', 'tls_outcome_cancelled', 'tls_exchange', 'tls_idle_read', 'tls_body_copy', 'h2_terminal_trailer_written',
               'grpc_dispatch', 'grpc_header_check', 'grpc_method_lookup', 'grpc_method_reject', 'grpc_media_reject', 'grpc_header_budget_reject', 'grpc_admission', 'grpc_admission_error', 'grpc_timeout_parse', 'grpc_metadata', 'grpc_metadata_field', 'grpc_check', 'grpc_deadline_observed', 'grpc_cancel_observed', 'grpc_clock_error', 'grpc_envelope_decode', 'grpc_decode_error', 'grpc_payload_borrow', 'grpc_handler', 'grpc_envelope_encode', 'grpc_encode_error', 'grpc_envelope_copy', 'grpc_draft', 'grpc_draft_ok', 'grpc_draft_deadline', 'grpc_draft_cancelled', 'grpc_draft_error', 'grpc_proto_decode', 'grpc_proto_encode')
 
+PRE_WAIT_VOCABULARY = frozenset(CORE_NAMES)
+WAIT_NAMES = ("timer_create", "timer_arm", "timer_read", "claim_slot_lock",
+              "take_room_lock", "join_watch_lock", "leave_watch_lock", "deferred_reserve",
+              "deferred_refund", "timer_resume_drop")
+CORE_NAMES += WAIT_NAMES
 WS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("ws_"))
 # These shared wrappers can run under either ownership context.
 WS_SHARED_NAMES = frozenset(("socket_write", "socket_receive", "socket_send", "park", "release", "finish",
@@ -110,11 +115,11 @@ H2_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("h2_"))
 TLS_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("tls_"))
 GRPC_NAMES = frozenset(name for name in CORE_NAMES if name.startswith("grpc_"))
 GRPC_H2_ADDITION = frozenset(("h2_terminal_trailer_written",))
-PRE_GRPC_VOCABULARY = frozenset(CORE_NAMES) - GRPC_NAMES - GRPC_H2_ADDITION
+PRE_GRPC_VOCABULARY = PRE_WAIT_VOCABULARY - GRPC_NAMES - GRPC_H2_ADDITION
 PRE_TLS_VOCABULARY = PRE_GRPC_VOCABULARY - TLS_NAMES
 # Exact known eight-field vocabularies from the deferred-only and WebSocket
 # releases. Earlier shapes without completion disposition are not this format.
-LEGACY_CORE_NAMES = tuple(name for name in CORE_NAMES if name not in H2_NAMES | TLS_NAMES | GRPC_NAMES)
+LEGACY_CORE_NAMES = tuple(name for name in CORE_NAMES if name in PRE_TLS_VOCABULARY - H2_NAMES)
 LEGACY_HTTP_DEFERRED_NAMES = tuple(name for name in LEGACY_CORE_NAMES if name not in WS_NAMES)
 LEGACY_VOCABULARIES = (frozenset(LEGACY_HTTP_DEFERRED_NAMES), frozenset(LEGACY_CORE_NAMES))
 H2_STREAM_ONLY = frozenset(("h2_body_copy", "h2_ready", "h2_work_take", "h2_queue_wait", "h2_worker_run",
@@ -197,10 +202,14 @@ def parse_logical(stdout):
 
 
 def trace_distribution(events):
-    values = sorted(event["duration_ns"] for event in events)
+    return {**duration_distribution(event["duration_ns"] for event in events),
+            "correlated_count": sum(event["correlation"] is not None for event in events)}
+
+
+def duration_distribution(durations):
+    values = sorted(durations)
     count = len(values)
-    result = {"count": count, "total_ns": sum(values),
-              "correlated_count": sum(event["correlation"] is not None for event in events)}
+    result = {"count": count, "total_ns": sum(values)}
     for label, per_mille in (("p50_ns", 500), ("p95_ns", 950), ("p99_ns", 990), ("p999_ns", 999)):
         result[label] = values[(count * per_mille + 999) // 1000 - 1] if count else None
     return result
@@ -294,7 +303,7 @@ def parse_timeline(stdout):
     legacy = vocabulary in LEGACY_VOCABULARIES
     previous = vocabulary == PRE_TLS_VOCABULARY
     previous_tls = vocabulary == PRE_GRPC_VOCABULARY
-    current = vocabulary == frozenset(CORE_NAMES)
+    current = vocabulary in (PRE_WAIT_VOCABULARY, frozenset(CORE_NAMES))
     if (not (legacy or previous or previous_tls or current) or set(names) != set(range(len(names)))
             or (legacy and row_width not in (None, 8))
             or ((current or previous or previous_tls) and row_width not in (None, 9))
@@ -346,6 +355,34 @@ def correlation_key(event):
 
 def span_end(event):
     return event["start_ns"] + event["duration_ns"]
+
+
+def timer_lateness(timeline, delay_ns):
+    """Bound timer lateness using the userspace interval containing settime."""
+    events = {}
+    for event in timeline["events"]:
+        name = event["stage"]
+        key = correlation_key(event)
+        if key is not None and name in ("timer_arm", "timer_read", "deferred_callback"):
+            group = events.setdefault(key, {})
+            if name in group:
+                raise ValueError("duplicate timer operation in request")
+            group[name] = event
+    bounds = []
+    for group in events.values():
+        if len(group) != 3:
+            continue
+        arm, read, callback = (group[k] for k in ("timer_arm", "timer_read", "deferred_callback"))
+        if span_end(arm) > read["start_ns"] or span_end(read) > callback["start_ns"]:
+            raise ValueError("inconsistent deferred timer order")
+        # A timer can fire while the worker is still inside settime. Clamp
+        # only the lower bound. Never report a missing observation as zero.
+        upper = callback["start_ns"] - arm["start_ns"] - delay_ns
+        if upper < 0:
+            raise ValueError("callback before requested timer delay")
+        bounds.append((max(0, upper - arm["duration_ns"]), upper))
+    return {key: duration_distribution(pair[i] for pair in bounds)
+            for i, key in enumerate(("lower", "upper"))}
 
 
 def validate_deferred_correlation(timeline, expect_terminal=False, expect_pipeline=False):
@@ -577,6 +614,10 @@ def run_one(binary, workload, instrumented, mode, directory, placement_name, pla
         if workload == "defer":
             assert core_stages["deferred_wait"]["calls"] == CLIENTS * PER_CLIENT
             assert core_stages["deferred_callback"]["calls"] == CLIENTS * PER_CLIENT
+            for name in ("timer_create", "timer_arm", "timer_read", "timer_resume_drop",
+                         "deferred_reserve", "deferred_refund"):
+                assert core_stages[name]["calls"] == CLIENTS * PER_CLIENT, core_stages[name]
+            result["timer_lateness_ns"] = timer_lateness(timeline, 20_000_000)
             result["deferred_correlation"] = validate_deferred_correlation(timeline)
         else:
             assert core_stages["deferred_wait"]["calls"] == 0
@@ -909,6 +950,18 @@ def comparison_markdown(report):
                     complete = sum(entry["complete"] for entry in entries)
                     lines.append(f"| {name} | {calls} | {size} | {dropped} | {complete}/{len(entries)} |")
             traces = [row["timeline"] for row in rows if row["timeline"] is not None]
+            timer_rows = [row for row in rows if "timer_lateness_ns" in row]
+            if timer_rows:
+                lines += ["", "#### Timer callback lateness", "",
+                          "Bounds from the arm call and callback start for the 20 ms fixture. "
+                          "Only complete, correlated arm/read/callback triples contribute.", "",
+                          "| Repetition | Retained | P50 lower (µs) | P50 upper (µs) | P99 lower (µs) | P99 upper (µs) |",
+                          "| --- | ---: | ---: | ---: | ---: | ---: |"]
+                for row in timer_rows:
+                    bounds = row["timer_lateness_ns"]
+                    values = [display(bounds[k][q], 1000, 3) for q in ("p50_ns", "p99_ns")
+                              for k in ("lower", "upper")]
+                    lines.append(f"| {row['repetition']} | {bounds['lower']['count']} | " + " | ".join(values) + " |")
             if traces:
                 lines += ["", "#### Retained timeline distribution", "",
                           "Nearest-rank percentiles across retained spans, not exclusive CPU. "

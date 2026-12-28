@@ -335,6 +335,11 @@ jobs:
           arguments=(--matrix "$BENCHMARK_MATRIX")
           for revision in "${revisions[@]}"; do arguments+=(--revision "$revision"); done
           command=(python3 -I benchmarks/run.py)
+          # Keep the driver's soft limit across sudo. Do not lower larger limits.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then
+            ulimit -Sn 8192
+          fi
           if [[ "$FANG_ONLY" == true || "$BENCHMARK_MATRIX" == extended || "$BENCHMARK_MATRIX" == latency || "$BENCHMARK_MATRIX" == waiting || "$BENCHMARK_MATRIX" == waiting-async || "$BENCHMARK_MATRIX" == keratine || "$BENCHMARK_MATRIX" == memory || "$BENCHMARK_MATRIX" == adaptive || "$BENCHMARK_MATRIX" == rate ]]; then
             # The runner tracks loopback connections for two minutes after they close. This matrix opens
             # enough to fill that table, and the kernel then drops new connections to every server.

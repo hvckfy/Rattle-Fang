@@ -2,7 +2,6 @@
 import argparse
 import itertools
 import json
-import math
 import os
 from pathlib import Path
 import time
@@ -47,6 +46,8 @@ def main():
     for name in ("master", "candidate", "client", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--axum", type=Path)
+    parser.add_argument("--cpus-per-side", type=int, choices=(2, 4), default=2,
+                        help="logical CPUs per process, with disjoint server and generator masks")
     parser.add_argument("--additional", action="store_true",
                         help="run the remaining eight static workload and concurrency combinations")
     args = parser.parse_args()
@@ -57,13 +58,14 @@ def main():
         binaries["axum"] = args.axum.resolve(strict=True)
         orders = list(itertools.permutations((*order, "axum")))
     cpus = sorted(os.sched_getaffinity(0))
-    if len(cpus) < 4:
-        parser.error("need at least four logical CPUs")
+    width = args.cpus_per_side
+    if len(cpus) < 2 * width:
+        parser.error(f"need at least {2 * width} logical CPUs")
     args.output.mkdir()
     with (args.output / "samples.jsonl").open("x") as stream:
         for payload, clients, mode, options, count in cases(args.additional):
-            settings = dict(variant="traffic", requests=count, trace=False, stagger_ms=0,
-                            cpus=dict(server=cpus[:2], client=cpus[2:4]), **options)
+            settings = dict(variant="traffic", requests=count, trace=False, stagger_ms=0, include_p55=True,
+                            cpus=dict(server=cpus[:width], client=cpus[width:2 * width]), **options)
             for repetition, order in enumerate(orders, 1):
                 for arm in order:
                     before = wait_for_capacity()
@@ -75,11 +77,10 @@ def main():
                                            args.output, os.environ.copy(), flags)
                     row["connection_tracking"] = [before, runner["connection_tracking"]()]
                     if row["status"] != "passed":
+                        print(json.dumps(row), file=stream, flush=True)
                         raise RuntimeError(f"{row['logs']}: {row['reason']}")
                     values = runner["latency_metrics"](row)
-                    raw = args.output / row["logs"] / "measurement.json"
-                    times = sorted(json.loads(raw.read_text())["latency_ns"])
-                    values["p55_ms"] = times[math.ceil(0.55 * count) - 1] / 1e6
+                    values["p55_ms"] = row["measurement"]["latency_ms"]["p55"]
                     row["metrics"] = values
                     print(json.dumps(row), file=stream, flush=True)
 

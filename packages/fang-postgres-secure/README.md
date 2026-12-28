@@ -8,6 +8,28 @@ This package declares version 0.1.0. It is not a published registry release. Use
 
 An [executable integration](tests/backend.rt) constructs the configuration, runs typed queries on an authenticated session and reuses a reset pool lease. A CA file and expected peer identity are required, not optional verification switches.
 
+## TLS read-ahead
+
+Each connection allocates a 4 KiB input buffer by default, including during authentication. The extended pool adds at most 512 KiB of buffer payload at 128 live connections. Use `config.with_read_ahead(false)` before `connect`, `pool` or `pool_extended` to skip this allocation and read directly into the caller's slice.
+
+The transport drains any pending plaintext first. With an empty buffer it makes at most one TLS read and bypasses the buffer for requests of 4 KiB or more. Partial reads retain the original session deadline. The buffer is cleansed on drop. `Transport::tls_reads` counts calls to `TlsStream::read_with_timeout` over the connection lifetime, including authentication, EOF and errors. The counter saturates at the maximum `u64` value. Empty requests and buffered hits add zero. A TLS read can involve multiple kernel operations.
+
+## Measure synchronization
+
+Build `//:sync_probe` with the same provider as the secure backend test. Use the disposable TLS fixture on loopback port 15434. Pass the password file and CA file as paths. Select one operation and one reader per process.
+
+```sh
+for mode in strict controlled single batch; do
+  for reader in direct buffered; do
+    ./bazel-bin/sync_probe "$password_file" "$ca_file" "$mode" "$reader"
+  done
+done
+```
+
+The probe prints the mode, buffering flag, exchanges, cache hits, resets, TLS reads and elapsed microseconds. It checks ten transactions on a single connection after authentication. Reads fetch 100 integers. Writes insert 100 rows into a fresh temporary table per transaction and check the row count. The write modes include the same DDL, validation, explicit commit and strict reset.
+
+Run `strace -qq -c -e trace=read,write,recvfrom,sendto,recvmsg,sendmsg,poll,ppoll,setsockopt` on a separate invocation to count kernel calls. Process-wide counts include startup and teardown. Keep traced timings out of performance comparisons.
+
 ## Security policy
 
 The caller supplies a resolved socket address, expected certificate identity, trusted CA file, database, user and password. There is no plaintext fallback: the driver requires the PostgreSQL SSLRequest acceptance byte, then verifies TLS through the OpenSSL adapter, then requires a complete mutually verified SCRAM-SHA-256 exchange. A trust authentication success in place of SCRAM is rejected. Password bytes are never sent directly or included in errors.

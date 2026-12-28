@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- [PostgreSQL](packages/fang-postgres/README.md#audited-transactions) adds opt-in audited transactions, per-bind insert counts before caller commit and session counters. [Secure PostgreSQL](packages/fang-postgres-secure/README.md#measure-synchronization) buffers up to 4 KiB per session by default and offers an unbuffered control. See [#652](https://github.com/hvckfy/Rattle-Fang/issues/652).
+
 - [`JsonBuffer`](docs/DESIGN.md#write-nested-json-in-one-buffer) writes nested documents in one reusable vector. `JsonWriter` and `JsonArray` accept capacity hints. [`CompletionSender::set_body_owned`](docs/ASYNC_HANDLERS.md#owned-result-completion) accepts ownership of a bounded response body. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
 - [PostgreSQL](packages/fang-postgres/README.md) adds `query_each`, `FieldRef`, binary UUID, bounded `execute_many` and opt-in controlled reads with an optional per-session prepared statement cache. The default pool still resets idle sessions. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
 - [Wakeable shutdown](docs/DESIGN.md#wakeable-shutdown) for fixed HTTP/1 workers. Share a `Shutdown` with `Server::run_concurrent_with_shutdown` to let a quiet listener sleep until activity, a deadline or a stop request. Flag-based listeners retain their current polling behavior. See [#640](https://github.com/hvckfy/Rattle-Fang/issues/640).
