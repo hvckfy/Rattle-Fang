@@ -18,16 +18,22 @@ import controlled
 import run
 
 # Server CPUs, client CPUs.
-PLACES = {"4+4": ([0, 1, 2, 3], [4, 5, 6, 7]), "2+2": ([0, 1], [2, 3]), "shared 4": ([0, 1, 2, 3], [0, 1, 2, 3])}
+PLACES = {"4+4": ([0, 1, 2, 3], [4, 5, 6, 7]), "2+2": ([0, 1], [2, 3]), "shared 4": ([0, 1, 2, 3], [0, 1, 2, 3]),
+          "2+6": ([0, 1], [2, 3, 4, 5, 6, 7])}
+COMMON = ("4+4", "2+2", "shared 4")
 GROUPS = {
     # (placement, mode, clients, requests, handler wait in ms)
-    "keep": [(place, "keep-alive", clients, 65536, None) for place in PLACES for clients in (16, 64, 256)],
-    "many": [(place, "keep-alive", 1024, 65536, None) for place in PLACES],
-    "connect": [(place, "new-tcp", clients, 32768, None) for place in PLACES for clients in (16, 256)],
+    "keep": [(place, "keep-alive", clients, 65536, None) for place in COMMON for clients in (16, 64, 256)],
+    "many": [(place, "keep-alive", 1024, 65536, None) for place in COMMON],
+    "connect": [(place, "new-tcp", clients, 32768, None) for place in COMMON for clients in (16, 256)],
+    # The client has three times the CPUs of the server, so that the server is the limit.
+    "wide": [("2+6", mode, clients, 65536, None) for mode, clients in
+             (("keep-alive", 16), ("keep-alive", 64), ("keep-alive", 256), ("keep-alive", 1024), ("new-tcp", 64))],
     "slow": [("4+4", mode, clients, 16384, 1) for mode in ("keep-alive", "new-tcp") for clients in (16, 256)],
 }
 METRICS = {
-    "requests_per_second": "Req/s", "server_cpu_us_per_request": "Server CPU/req", "p50_ms": "P50", "p99_ms": "P99",
+    "requests_per_second": "Req/s", "server_cpu_us_per_request": "Server CPU/req",
+    "client_cpu_us_per_request": "Client CPU/req", "p50_ms": "P50", "p99_ms": "P99",
     "first_p50_ms": "First P50", "first_p99_ms": "First P99", "reused_p50_ms": "Reused P50", "reused_p99_ms": "Reused P99",
     "server_switches_per_request": "Switches/req", "server_peak_rss_mib": "Peak RSS",
 }
