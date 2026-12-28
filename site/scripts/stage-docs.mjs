@@ -22,6 +22,7 @@
 
 import { existsSync, statSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { stageFigures } from './figures.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -260,6 +261,9 @@ function frontmatterFor(doc, title, description, tagline) {
       `      link: ${JSON.stringify(routeFor('getting-started'))}`,
       '      icon: right-arrow',
       '      variant: primary',
+      '    - text: Browse docs',
+      `      link: ${JSON.stringify(routeFor('docs/index'))}`,
+      '      variant: secondary',
       `    - text: ${JSON.stringify('View on GitHub')}`,
       `      link: ${JSON.stringify(REPO_URL)}`,
       '      icon: external',
@@ -287,6 +291,8 @@ async function main() {
   const anchorsById = new Map();
 
   // The output directory is fully generated; wipe it so removed sources never linger.
+  const figureDir = path.join(siteDir, 'public', 'figures');
+  await rm(figureDir, { recursive: true, force: true });
   await rm(outDir, { recursive: true, force: true });
 
   for (const doc of staged.values()) {
@@ -296,6 +302,7 @@ async function main() {
       body = injectRoadmapAnchor(body);
     }
     body = transformBody(body, doc.source, ctx);
+    body = await stageFigures(doc.id, body, figureDir);
     anchorsById.set(doc.id, collectAnchors(body));
 
     const paragraph = firstParagraphText(body);
