@@ -101,8 +101,8 @@ enum Source<'a> {
     Memory(&'a [u8]),
     /// The bytes that are still missing.
     Length(Wire<'a>, usize),
-    /// The bytes that the route still permits.
-    Chunked(Wire<'a>, Chunks, usize),
+    /// The bytes that the route still permits, with one-byte payload scratch.
+    Chunked(Wire<'a>, Chunks, usize, Vec<u8>),
 }
 
 /// The body of one request. A handler borrows it only during its synchronous call.
@@ -125,8 +125,9 @@ impl<'a> BodyReader<'a> {
     pub(super) fn wire(stream: StreamTransport<'a>, input: &'a mut Input, head: &Head, limits: BodyLimits,
         idle: Duration) -> Option<Self> {
         let wire = Wire { stream, input, start: Instant::try_now().ok()?, time: limits.time, idle };
-        let source = if head.chunked() { Source::Chunked(wire, Chunks::new(limits.bytes), limits.bytes) }
-            else { Source::Length(wire, head.length()) };
+        let source = if head.chunked() {
+            Source::Chunked(wire, Chunks::new(limits.bytes), limits.bytes, Vec::new())
+        } else { Source::Length(wire, head.length()) };
         Some(Self { source, ended: false, failure: None })
     }
 
@@ -158,17 +159,18 @@ impl<'a> BodyReader<'a> {
                 self.ended = *left == 0;
                 Ok(count)
             }
-            Source::Chunked(wire, chunks, left) => {
+            Source::Chunked(wire, chunks, left, scratch) => {
                 let mut count = 0;
-                let mut data = Vec::new();
+                // Each payload byte is popped before another byte is decoded.
+                // Keep the scratch allocation across reads, but no decoded data.
                 while count < buffer.len() {
                     let Some(byte) = wire.byte(count == 0)? else { break };
-                    match chunks.push(byte, &mut data, *left) {
+                    match chunks.push(byte, &mut *scratch, *left) {
                         Ok(true) => {
                             self.ended = true;
                             break;
                         }
-                        Ok(false) => if let Some(byte) = data.pop() {
+                        Ok(false) => if let Some(byte) = scratch.pop() {
                             buffer[count] = byte;
                             count += 1;
                             *left -= 1;
@@ -245,6 +247,24 @@ fn a_reader_returns_the_body_and_leaves_the_next_message() {
         for split in 0..=wire.len() {
             let (body, failure, rest) = read_split(chunked, wire, split, size, 6);
             assert_eq!(body.as_slice(), b"ab\r\ncd");
+            assert!(failure.is_none());
+            assert_eq!(rest, 3);
+        }
+    }
+
+    // Reuse the same decoder across several input fills and small handler reads.
+    let mut expected = [0; 1280];
+    for i in 0..expected.len() { expected[i] = b'a' + (i % 26) as u8; }
+    let mut repeated = Vec::new();
+    repeated.extend_from_slice(b"400\r\n");
+    repeated.extend_from_slice(&expected[..1024]);
+    repeated.extend_from_slice(b"\r\n100\r\n");
+    repeated.extend_from_slice(&expected[1024..]);
+    repeated.extend_from_slice(b"\r\n0\r\n\r\nGET");
+    for split in [0, 5, 6, 1024] {
+        for size in [1, 17, 257, 1024, 2048] {
+            let (body, failure, rest) = read_split(chunked, &repeated, split, size, expected.len());
+            assert_eq!(body.as_slice(), &expected[..]);
             assert!(failure.is_none());
             assert_eq!(rest, 3);
         }
