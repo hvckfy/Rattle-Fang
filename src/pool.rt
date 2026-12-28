@@ -203,11 +203,11 @@ pub(super) struct Pool<'a> {
     /// True once parked connections are closed for good.
     closed: AtomicBool,
     slots: Vec<Mutex<Slot>>,
-    /// The start of the time that `due` counts.
+    /// The start of the time that `due_ms` counts.
     epoch: Instant,
-    /// Milliseconds from `epoch` until a parked connection can expire. It changes
-    /// under the lock of that connection's slot, so a sweep misses no connection.
-    due: AtomicU64,
+    /// The time from `epoch` until a parked connection can expire. A connection lowers it under the lock
+    /// of its slot. A sweep raises it before it visits the slots, so no connection is missed.
+    due_ms: AtomicU64,
     room: Mutex<Room>,
     /// A worker could not wait for readiness.
     failure: Mutex<Option<io::Error>>,
@@ -242,7 +242,7 @@ impl<'a> Pool<'a> {
             closed: AtomicBool::new(false),
             slots,
             epoch: Instant::try_now()?,
-            due: AtomicU64::new(u64::MAX),
+            due_ms: AtomicU64::new(u64::MAX),
             room: Mutex::new(Room { free, exhausted: 0, lingering: VecDeque::new() }),
             failure: Mutex::new(None),
             service,
@@ -1105,9 +1105,9 @@ impl<'a> Pool<'a> {
         let failure = self.failure.lock().unwrap().take();
         if let Some(error) = failure { return Err(error); }
         // Before that time only a stop can end a connection here.
-        let is_due = due_policy::needs_visit(self.millis(now), self.due.load(Ordering::Acquire), self.may_continue());
+        let is_due = due_policy::needs_visit(self.millis(now), self.due_ms.load(Ordering::Acquire), self.may_continue());
         if is_due && !self.is_empty() {
-            self.due.store(u64::MAX, Ordering::Release);
+            self.due_ms.store(u64::MAX, Ordering::Release);
             for index in 0..self.slots.len() {
                 let expired = self.expire(index, now);
                 if let Some(lease) = expired { self.finish(lease); }
@@ -1141,15 +1141,15 @@ impl<'a> Pool<'a> {
 
     /// Have the sweep look at a connection as soon as it can expire. The guard is the proof that its slot is held.
     fn expect(&self, _slot: &MutexGuard<'_, Slot>, connection: &Connection) {
-        let first = if connection.deferred.is_some() || connection.session.is_some() {
+        let first_ms = if connection.deferred.is_some() || connection.session.is_some() {
             0 // These have deadlines of their own, so every sweep looks at them.
         } else {
-            let idle = self.config.idle_timeout.as_millis() as u64;
-            let read = self.config.read_timeout.as_millis() as u64;
-            due_policy::first_visit(self.millis(connection.since), idle, read, connection.served != 0)
+            let idle_ms = self.config.idle_timeout.as_millis() as u64;
+            let read_ms = self.config.read_timeout.as_millis() as u64;
+            due_policy::first_visit(self.millis(connection.since), idle_ms, read_ms, connection.served != 0)
         };
         // Most connections expire later than the oldest one, so this rarely writes.
-        if first < self.due.load(Ordering::Acquire) { self.due.fetch_min(first, Ordering::AcqRel); }
+        if first_ms < self.due_ms.load(Ordering::Acquire) { self.due_ms.fetch_min(first_ms, Ordering::AcqRel); }
     }
 
     fn millis(&self, time: Instant) -> u64 { time.duration_since(self.epoch).as_millis() as u64 }
