@@ -1,6 +1,6 @@
 # Optional Fang profiler
 
-This directory contains a standalone Linux process observer and a separate Rattle application-stage library. Neither is required by Fang or linked into ordinary Fang builds. The toolkit does not change listener, worker, parser or allocator behavior.
+This directory contains a standalone Linux process observer, an offline ELF layout inventory, and a separate Rattle application-stage library. None is required by Fang or linked into ordinary Fang builds. The toolkit does not change listener, worker, parser or allocator behavior.
 
 ## Observe an existing process
 
@@ -18,6 +18,26 @@ CPU is accounted for the process only, not descendants, kernel socket memory, or
 Mapping summaries contain only counts and virtual byte totals by anonymous, special, shared-memory or file/device category. They omit raw mapping addresses and paths; they are not per-mapping RSS, PSS or allocator accounting. `smaps_rollup` and Linux status values give process-wide resident information, and may be denied or absent. No request path, query, header, cookie, credential, body, command line or environment is collected.
 
 Duration is limited to 30 seconds; intervals must be at least 0.1 seconds. Process-file reads, thread enumeration, sample count and optional perf collection are bounded. Short-lived processes can end before the final sample; the report then records a partial measurement. Observation consumes CPU and may alter the workload.
+
+## Inspect an offline compiled fixture
+
+The optional [ELF layout inventory](elf_layout.py) reads one explicitly selected, owned, quiescent Fang build fixture without executing it or inspecting a running process. It accepts regular, non-symlink ELF64 little-endian x86-64 ET_EXEC and ET_DYN files on Linux with System V or GNU/Linux OSABI and ABI version zero (up to 64 MiB). Use a new output directory.
+
+```sh
+python3 tools/fang-prof/elf_layout.py --elf /path/to/owned-fang-fixture --output elf-layout
+```
+
+The versioned `elf-layout.json` and readable `elf-layout.md` bind the parsed bytes to a SHA-256 digest and report the exact admitted static layout. The selected file's descriptor and pathname metadata must match before and after the read. This is a bounded snapshot of a quiescent artifact, not proof against concurrent modification or an exact loaded-image measurement. No process access, executable bytes, raw virtual addresses, paths, or arbitrary ELF names are exported. The image-relative origin is the lowest PT_LOAD virtual address in the selected ELF; neither that address nor a runtime load address is reported.
+
+The receipt distinguishes file-backed and memory extents and zero-filled sizes of PT_LOAD segments; PF_X is independent of the allocated SHF_EXECINSTR section flag. Executable-section rows include file offsets when applicable and a projection status. A file-backed section requires full containment in one executable load segment and consistent projections for all intersecting executable loads. No full vaddr-to-file projection is inferred for an ambiguous or split mapping or a non-file-backed section. Only positive-size STT_FUNC entries within admitted executable sections contribute ranges; other kinds, undefined/zero-sized entries, unsupported special section indexes and excluded ranges have separate counts. Static/dynamic symbol table ordinals identify entries in exact range groups. Names are redacted; this first slice cannot label a location with a source function name. Missing section or symbol tables are explicit, not zero-size functions.
+
+Byte totals are unions of half-open image-relative ranges (or explicitly labeled file-offset ranges), not sums of alias entries. An exact alias has one range group; partially overlapping groups contribute nonexclusive coverage. The uncovered portion of admitted executable sections is not necessarily padding. The portion of executable load file-image bytes outside admitted sections can also include missing or inadmissible section coverage. Layout does not establish resident pages, RSS/PSS, physical page ownership, instruction-cache residency, stack size, sampled heat or CPU cost.
+
+The reader bounds program headers to 256, section entries to 8,192, aggregate symbol entries to 65,536, image spans to 1 TiB and the JSON report to 16 MiB. Name presence/length classification examines at most 241 bytes per name. Extended ELF counts/index encodings and layouts outside the supported subset are refused or explicitly excluded; compressed/debug data and other ELF variants are not interpreted. Tests use synthetic metadata, not executed files.
+
+The unit suite also contains an independent compiled-fixture oracle using the Ubuntu 24.04 runner's existing GNU `as`, `ld` and `readelf`. It assembles and links two tiny disposable, owned ELF files (ET_EXEC and an ET_DYN shared object, never executed), parses the complete readelf program, section and symbol table rosters, then compares the selected PT_LOAD, allocated executable-section, symbol-table and admitted function-range projections of the offline report for the same quiescent file bytes. It independently enumerates the bounded byte coverage; it does not compare unrelated raw header fields. It checks aliases, overlap, zero-size functions, file versus memory extents and static/dynamic symbol table membership. The test refuses missing tooling, mismatched data or unsupported output within its narrow fixture grammar. Tool output is temporary and not published; the test logs only the two verified file digests, row counts and aggregate coverage when both variants pass and their temporary directories have been cleaned up. The offline profiler itself does not invoke external commands. Each fixed tool invocation has a five-second timeout; selected test files and consumed tool output are capped at 64 KiB, and enumerated coverage is bounded to 64 KiB per calculation. This is a unit test, not a proof or performance measurement.
+
+The existing proof-enabled O3 hosted Fang fixture has ELF presence checks documented below. Fresh hosted execution of the compiled-fixture oracle, an independent exact table comparison on the proof-enabled O3 Fang fixture itself and actual owned-process aggregate observations remain required under [#566](https://github.com/hvckfy/Rattle-Fang/issues/566). An ET_DYN shared object is not a PIE/ASLR observation. No new runtime dependency, live observer, workflow or benchmark gate is introduced.
 
 ## Optional perf and compiler fidelity
 

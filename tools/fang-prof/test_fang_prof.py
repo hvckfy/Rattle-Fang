@@ -1,12 +1,16 @@
 import unittest
 import io
+import hashlib
 import json
 import subprocess
+import struct
 from unittest.mock import patch, Mock
 from pathlib import Path
 import tempfile
 
 import fang_prof as prof
+import elf_layout as elf
+import elf_oracle_fixture
 import prepare_core
 import exercise
 import exercise_ws
@@ -697,6 +701,187 @@ class ProfileTests(unittest.TestCase):
             path.write_bytes(b"012345")
             with self.assertRaises(ValueError):
                 prof.bounded_text(path, 5)
+
+
+class ElfLayoutTests(unittest.TestCase):
+    @staticmethod
+    def fixture(kind=2, base=0x400000, second_load=None, include_symbols=True):
+        # Synthetic metadata only: these bytes are never executed.
+        data = bytearray(0x700)
+        ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+        struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, ident, kind, 62, 1, 0,
+                         64, 0x500, 0, 64, 56, 1 if second_load is None else 2, 64, 6, 0)
+        struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0, base, 0, 0x200, 0x240, 0x1000)
+        if second_load is not None:
+            struct.pack_into("<IIQQQQQQ", data, 120, 1, 5, second_load, base + 0x100, 0,
+                             32, 32, 1)
+        strings = b"\0first\0opaque/path\0other\0zero\0undef\0not_code\0"
+        data[0x280:0x280 + len(strings)] = strings
+        symbols = [(0, 0, 0, 0, 0, 0),
+                   (1, 0x12, 0, 1, base + 0x100, 16),
+                   (7, 0x12, 0, 1, base + 0x100, 16),
+                   (19, 0x12, 0, 1, base + 0x108, 16),
+                   (25, 0x12, 0, 1, base + 0x110, 0),
+                   (30, 0x12, 0, 0, 0, 8),
+                   (36, 0x12, 0, 2, base + 0x140, 8)]
+        if include_symbols:
+            for index, row in enumerate(symbols):
+                struct.pack_into("<IBBHQQ", data, 0x300 + index * 24, *row)
+        sections = [(0,) * 10,
+                    (0, 1, 6, base + 0x100, 0x100, 64, 0, 0, 16, 0),
+                    (0, 1, 2, base + 0x140, 0x140, 16, 0, 0, 8, 0),
+                    (0, 8, 6, base + 0x200, 0x200, 16, 0, 0, 16, 0),
+                    (0, 3, 0, 0, 0x280, len(strings), 0, 0, 1, 0),
+                    (0, 2, 0, 0, 0x300, len(symbols) * 24, 4, 1, 8, 24)
+                    if include_symbols else (0,) * 10]
+        for index, row in enumerate(sections):
+            struct.pack_into("<IIQQQQIIQQ", data, 0x500 + index * 64, *row)
+        return data
+
+    def test_static_layout_aliases_overlap_and_relative_projection(self):
+        image = bytes(self.fixture())
+        report = elf.inspect(image)
+        pie = elf.inspect(bytes(self.fixture(3, 0)))
+        self.assertEqual(report["elf"]["sha256"], hashlib.sha256(image).hexdigest())
+        self.assertEqual(report["elf"]["type"], "ET_EXEC")
+        self.assertEqual(pie["elf"]["type"], "ET_DYN")
+        self.assertEqual(report["executable_sections"], pie["executable_sections"])
+        self.assertEqual(report["symbol_range_groups"], pie["symbol_range_groups"])
+        self.assertEqual(report["load_segments"][0], {
+            "program_index": 0, "permissions": "r-x", "file_offset": 0,
+            "image_relative_start": 0, "file_bytes": 512, "memory_bytes": 576,
+            "zero_filled_bytes": 64, "alignment_bytes": 4096,
+        })
+        sections = {row["section_index"]: row for row in report["executable_sections"]}
+        self.assertEqual(set(sections), {1, 3})
+        self.assertEqual(sections[1]["projection"], "file_backed")
+        self.assertEqual(sections[1]["image_relative_start"], 0x100)
+        self.assertEqual(sections[3]["projection"], "no_file_bytes")
+        self.assertIsNone(sections[3]["file_offset"])
+        self.assertEqual(report["symbol_entry_counts"], {
+            "non_function": 1, "undefined": 1, "zero_sized": 1, "unsupported_index": 0,
+            "outside_admitted_section": 1, "outside_section_range": 0, "admitted": 3,
+        })
+        one, two = report["symbol_range_groups"]
+        self.assertEqual((one["image_relative_start"], one["size_bytes"], one["file_offset"]), (0x100, 16, 0x100))
+        self.assertEqual([row["entry_index"] for row in one["entries"]], [1, 2])
+        self.assertEqual((two["image_relative_start"], two["size_bytes"]), (0x108, 16))
+        self.assertEqual(report["coverage_bytes"], {
+            "unique_executable_load_file_offsets": 512,
+            "unique_executable_load_file_image": 512,
+            "unique_executable_load_memory_image": 576,
+            "unique_admitted_executable_sections": 64,
+            "multiple_admitted_sections": 0,
+            "executable_file_image_outside_admitted_sections": 448,
+            "unique_admitted_symbol_ranges": 24,
+            "multiple_admitted_symbol_groups": 8,
+            "admitted_section_bytes_not_attributed_to_symbols": 40,
+        })
+        self.assertEqual(report["unavailable"]["resident_pages"], "not observed")
+        outputs = json.dumps(report) + elf.summary(report)
+        for hidden in ("opaque/path", "\"first\"", "\"other\"", "4194304", "0x400000"):
+            self.assertNotIn(hidden, outputs)
+
+    def test_program_flags_and_overlapping_projection_are_not_section_flags(self):
+        same = elf.inspect(bytes(self.fixture(second_load=0x100)))
+        conflict = elf.inspect(bytes(self.fixture(second_load=0x110)))
+        self.assertEqual(same["coverage_bytes"]["unique_executable_load_file_image"], 512)
+        self.assertEqual(same["coverage_bytes"]["unique_admitted_symbol_ranges"], 24)
+        self.assertEqual(conflict["executable_sections"][0]["projection"], "ambiguous")
+        self.assertEqual(conflict["symbol_range_groups"], [])
+        no_exec = self.fixture()
+        struct.pack_into("<I", no_exec, 68, 4)
+        report = elf.inspect(bytes(no_exec))
+        self.assertEqual(report["executable_sections"][0]["projection"], "unmapped_or_split")
+        self.assertEqual(report["coverage_bytes"]["unique_admitted_executable_sections"], 0)
+
+    def test_exact_table_aliases_and_section_overlap_are_nonadditive(self):
+        image = self.fixture()
+        struct.pack_into("<H", image, 60, 7)
+        image[0x400:0x430] = image[0x300:0x330]
+        struct.pack_into("<IIQQQQIIQQ", image, 0x500 + 6 * 64, 0, 11, 0, 0,
+                         0x400, 48, 4, 1, 8, 24)
+        struct.pack_into("<QQQQ", image, 0x500 + 2 * 64 + 8, 6, 0x400110, 0x110, 16)
+        report = elf.inspect(bytes(image))
+        self.assertEqual([row["kind"] for row in report["symbol_tables"]], ["static", "dynamic"])
+        self.assertEqual(len(report["symbol_range_groups"][0]["entries"]), 3)
+        self.assertEqual(report["coverage_bytes"]["unique_admitted_executable_sections"], 64)
+        self.assertEqual(report["coverage_bytes"]["multiple_admitted_sections"], 16)
+        self.assertEqual(report["coverage_bytes"]["unique_admitted_symbol_ranges"], 24)
+        self.assertEqual(report["coverage_bytes"]["multiple_admitted_symbol_groups"], 8)
+
+    def test_absent_tables_and_nonadmitted_symbols_do_not_invent_ranges(self):
+        stripped = elf.inspect(bytes(self.fixture(include_symbols=False)))
+        self.assertEqual(stripped["symbol_tables"], [])
+        self.assertEqual(stripped["coverage_bytes"]["admitted_section_bytes_not_attributed_to_symbols"], 64)
+        sectionless = self.fixture()
+        struct.pack_into("<Q", sectionless, 40, 0)
+        struct.pack_into("<H", sectionless, 60, 0)
+        report = elf.inspect(bytes(sectionless))
+        self.assertEqual(report["elf"]["section_table"], "absent")
+        self.assertEqual(report["executable_sections"], [])
+        changed = self.fixture()
+        struct.pack_into("<H", changed, 0x300 + 24 + 6, 0xffff)
+        struct.pack_into("<Q", changed, 0x300 + 2 * 24 + 8, 0x400140)
+        report = elf.inspect(bytes(changed))
+        self.assertEqual(report["symbol_entry_counts"]["unsupported_index"], 1)
+        self.assertEqual(report["symbol_entry_counts"]["outside_section_range"], 1)
+        self.assertEqual(report["symbol_entry_counts"]["admitted"], 1)
+
+    def test_bounded_and_unsupported_metadata_refused(self):
+        for offset, fmt, value in ((4, "<B", 1), (7, "<B", 9), (18, "<H", 183), (56, "<H", 0xffff),
+                                   (60, "<H", 0), (64 + 32, "<Q", 0x241),
+                                   (64 + 48, "<Q", 3), (0x500 + 5 * 64 + 56, "<Q", 16),
+                                   (0x300 + 24, "<I", 999)):
+            with self.subTest(offset=offset):
+                data = self.fixture()
+                struct.pack_into(fmt, data, offset, value)
+                with self.assertRaises(ValueError):
+                    elf.inspect(bytes(data))
+        with self.assertRaises(ValueError):
+            elf.inspect(bytes(self.fixture()[:0x600]))
+        with self.assertRaises(ValueError):
+            elf.checked_end((1 << 64) - 1, 1)
+
+    def test_owned_regular_fixture_and_report_privacy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "owned-sensitive-name"
+            payload = bytes(self.fixture())
+            path.write_bytes(payload)
+            self.assertEqual(elf.read_fixture(path), payload)
+            selected = elf.identity(path.stat())
+            changed = selected[:-1] + (selected[-1] + 1,)
+            with patch.object(elf, "identity", side_effect=[selected, selected, changed, selected]):
+                with self.assertRaises(ValueError):
+                    elf.read_fixture(path)
+            alias = root / "alias"
+            alias.symlink_to(path)
+            with self.assertRaises(ValueError):
+                elf.read_fixture(alias)
+            output = root / "report"
+            with patch("sys.argv", ["elf_layout.py", "--elf", str(path), "--output", str(output)]):
+                self.assertEqual(elf.main(), 0)
+            for name in ("elf-layout.json", "elf-layout.md"):
+                text = (output / name).read_text()
+                self.assertNotIn(str(path), text)
+                self.assertNotIn("owned-sensitive-name", text)
+                self.assertNotIn("opaque/path", text)
+            self.assertEqual(json.loads((output / "elf-layout.json").read_text())["elf"]["sha256"],
+                             hashlib.sha256(payload).hexdigest())
+
+    def test_compiled_fixed_elf_readelf_table_oracle(self):
+        receipts = []
+        for variant in ("EXEC", "DYN"):
+            with self.subTest(variant=variant):
+                try:
+                    with tempfile.TemporaryDirectory() as temporary:
+                        receipt = elf_oracle_fixture.check_compiled_fixture(Path(temporary), variant)
+                except OSError:
+                    raise AssertionError("owned compiled ELF oracle: temporary fixture unavailable") from None
+                receipts.append(receipt)
+        if len(receipts) == 2:
+            print("Owned compiled ELF oracle: " + json.dumps(receipts, sort_keys=True))
 
 
 if __name__ == "__main__":
