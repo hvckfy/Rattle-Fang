@@ -1575,8 +1575,9 @@ fn a_new_connection_can_expire_before_the_ones_that_already_wait() {
     let pool = Pool::new(2, Service::Exact(&routes, &middleware), &config, &stop, 3).unwrap();
     let waiting = |pool: &Pool| pool.slots.iter().filter(|slot| slot.lock().unwrap().parked.is_some()).count();
     let (_answered, since) = answered(&pool, &listener);
-    // Now the pool expects nothing before the idle timeout.
-    pool.sweep(since).unwrap();
+    // After this sweep the pool expects nothing before the idle timeout.
+    pool.sweep(since.checked_add(config.read_timeout).unwrap()).unwrap();
+    assert_eq!(waiting(&pool), 1);
     let _silent = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (stream, _) = listener.accept().unwrap();
     let start = Instant::now();

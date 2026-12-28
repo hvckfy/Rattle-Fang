@@ -324,15 +324,19 @@ fn a_connection_that_parks_during_a_sweep_keeps_its_time() {
 #[test]
 fn deferred_replies_and_sessions_end_in_time_beside_an_ordinary_wait() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let config = long_waits();
     for is_session in [false, true] {
+        let mut config = long_waits();
+        config.read_timeout = Duration::from_secs(10);
         for stops in [false, true] {
             let stop = AtomicBool::new(false);
             let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
             pool.enable_deferred(1);
             pool.enable_websockets(1);
-            let (_client, special) = claimed(&pool, &listener);
-            let (_other, ordinary) = claimed(&pool, &listener);
+            let (_client, mut special) = claimed(&pool, &listener);
+            let (_other, mut ordinary) = claimed(&pool, &listener);
+            // Both have had an answer, so an ordinary wait of either could last for the idle timeout.
+            special.connection.served = 1;
+            ordinary.connection.served = 1;
             let index = special.index;
             let (_peer, source) = source_pair();
             let called = Arc::new(AtomicBool::new(false));
@@ -340,14 +344,18 @@ fn deferred_replies_and_sessions_end_in_time_beside_an_ordinary_wait() {
             if is_session {
                 let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
                 let handler: EventHandler = Box::new(|_, _| Ok(()));
-                pool.upgrade(special, &mut input(), head, handler);
+                // The frame that begins here has to end within the read timeout.
+                let mut frame = input();
+                frame.bytes[0] = 0x81;
+                frame.end = 1;
+                pool.upgrade(special, &mut frame, head, handler);
             } else {
                 pool.suspend(special, &mut input(), deferred_reply(source, called.clone()));
             }
             let after = Instant::now();
             pool.park(ordinary);
-            // The reply waits 30 seconds and the session 60. Each sweep must ask for the next one.
-            let limit = Duration::from_secs(if is_session { 60 } else { 30 });
+            // Each sweep must ask for the next one.
+            let limit = if is_session { config.read_timeout } else { Duration::from_secs(30) };
             pool.sweep(before).unwrap();
             pool.sweep(before.checked_add(limit - Duration::from_nanos(1)).unwrap()).unwrap();
             assert!(waits(&pool, index));
