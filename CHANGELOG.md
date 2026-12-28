@@ -33,6 +33,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- The unversioned optional [Fang profiler ELF layout inventory](tools/fang-prof/README.md#inspect-an-offline-compiled-fixture) reports bounded static executable segment, section and symbol-range coverage and the exact selected fixture's SHA-256 without executing it or inspecting a running process. Existing profiling and ordinary Fang are unchanged; live residency and an independent exact ELF table oracle remain open under [#566](https://github.com/hvckfy/Rattle-Fang/issues/566).
+
 - The optional [OpenSSL HTTPS server](packages/fang-https-openssl/README.md#wakeable-https-workers) accepts a shared `fang::Shutdown` through `HttpsServer::serve_one_with_shutdown`. Idle acceptors can sleep after a short polling window. Existing TLS deadlines and cancellation points still apply. See [#640](https://github.com/hvckfy/Rattle-Fang/issues/640).
 
 - Link the independent MIT-licensed [`rattle_process`](README.md#optional-external-process-library-checkout) module 0.2.0 from its original upstream repository as a pinned optional Git submodule. Fang's default build and runtime have no new dependency, and the canonical Fang source archive does not include the submodule contents.
