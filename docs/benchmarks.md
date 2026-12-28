@@ -161,7 +161,7 @@ The separate diagnostic uses the same workload with inlining disabled. Each bina
 
 Each row shows medians across six orders of Fang base, Fang PR and Axum 0.8.9 with two logical CPUs for the server and two for the client. KA allows 16 requests per connection. TCP reconnects for every request. Mixed alternates an immediate response with a deferred 1 ms response. In a dedicated network namespace, all three servers use the same Go client over loopback. The [traffic driver](../benchmarks/sync/README.md#check-ordinary-http-traffic) checks response contents and clean shutdown.
 
-The standard server uses 64 workers and `run_concurrent` with flag polling. Across 16 static cases the PR changes throughput by −4.3% to +9.3% against the base. The direction varies between rounds in every case. At 1,024 keep-alive clients, Axum recorded 332 requests taking at least a second. Neither Fang build recorded one. This stretches the P99 scale. [Full HTTP results](https://github.com/hvckfy/Rattle-Fang/issues/638#issuecomment-8145017787) include CPU, RSS and ranges.
+The standard server uses 64 workers and `run_concurrent` with flag polling. Across the 14 retained static cases, median paired PR throughput changes range from −4.3% to +9.3% against the base. Every observed range crosses zero. The [full HTTP results](https://github.com/hvckfy/Rattle-Fang/issues/638#issuecomment-8145017787) include CPU, RSS and ranges. The [correction](https://github.com/hvckfy/Rattle-Fang/issues/638#issuecomment-8145498809) excludes the two 1,024-client keep-alive rows from the comparative figure, framework rankings and derived win counts. They remain in the diagnostic table below.
 
 <!-- figure: sync-traffic -->
 
@@ -170,7 +170,6 @@ The standard server uses 64 workers and `run_concurrent` with flag polling. Acro
 | JSON KA | 16 | 55,623 | 57,516 | 62,666 | 1.071 | 0.960 | 0.904 |
 | JSON KA | 64 | 70,189 | 68,224 | 72,617 | 3.404 | 3.907 | 3.098 |
 | JSON KA | 256 | 68,819 | 68,080 | 67,298 | 12.268 | 11.524 | 11.711 |
-| JSON KA | 1024 | 63,209 | 62,193 | 15,576 | 67.584 | 68.111 | 879.528 |
 | JSON TCP | 16 | 15,267 | 15,694 | 15,305 | 3.901 | 3.069 | 3.963 |
 | JSON TCP | 64 | 14,188 | 14,156 | 14,576 | 11.601 | 13.732 | 11.872 |
 | JSON TCP | 256 | 13,255 | 12,946 | 13,126 | 50.459 | 54.590 | 52.169 |
@@ -179,11 +178,19 @@ The standard server uses 64 workers and `run_concurrent` with flag polling. Acro
 | Plaintext KA | 16 | 64,025 | 64,664 | 74,635 | 0.854 | 0.825 | 0.730 |
 | Plaintext KA | 64 | 72,192 | 74,746 | 77,115 | 4.130 | 3.361 | 3.497 |
 | Plaintext KA | 256 | 79,236 | 79,016 | 81,522 | 10.674 | 10.552 | 9.836 |
-| Plaintext KA | 1024 | 65,086 | 66,354 | 15,523 | 66.269 | 64.493 | 876.075 |
 | Plaintext TCP | 16 | 16,106 | 15,671 | 15,883 | 2.702 | 4.375 | 4.285 |
 | Plaintext TCP | 64 | 14,852 | 14,937 | 15,303 | 11.695 | 12.151 | 11.728 |
 | Plaintext TCP | 256 | 13,206 | 13,246 | 13,057 | 54.001 | 45.900 | 51.934 |
 | Plaintext TCP | 1024 | 12,170 | 11,713 | 11,813 | 152.488 | 156.927 | 160.046 |
+
+#### Diagnostic only: 1,024 keep-alive clients
+
+The original run did not record actual child file-descriptor limits. Across both payloads, its 332 Axum responses taking at least one second and absence of such responses in either Fang build are observations of that setup, not evidence of an intrinsic Fang advantage. The [descriptor-limit sensitivity repeats](https://github.com/hvckfy/Rattle-Fang/issues/578#issuecomment-8145489747) varied only the test process tree's soft descriptor limit between 1,024 and 8,192, using four paired repeats per payload at each limit and verified actual server limits. Axum median throughput rose from 15,616 to 64,556 req/s for plaintext and from 15,591 to 64,142 req/s for JSON; Fang stayed near 64,000 req/s. Every sample had a positive namespace TCP retransmission delta. This establishes sensitivity to the descriptor limit, not the original run's exact cause or a clean ranking at either limit. No replacement high-concurrency ranking is reported. The two 1,024-client new-TCP rows remain in the comparative table; the separate four-worker 16-client workload below is not affected by this correction.
+
+| Workload | Clients | Base req/s | PR req/s | Axum req/s | Base P99 ms | PR P99 ms | Axum P99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| JSON KA | 1024 | 63,209 | 62,193 | 15,576 | 67.584 | 68.111 | 879.528 |
+| Plaintext KA | 1024 | 65,086 | 66,354 | 15,523 | 66.269 | 64.493 | 876.075 |
 
 ### When CPU placement changes the result
 

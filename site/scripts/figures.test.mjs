@@ -43,5 +43,9 @@ test('sync comparison keeps throughput and tail latency in separate columns', ()
   assert.equal(widths.length, 6);
   assert.equal(widths[0], 0.8 * widths[1]);
   assert.equal(widths[3], 2 * widths[4]);
+  const diagnostic = source.replace('Static JSON | 256', 'Diagnostic JSON KA | 1024')
+    .replace('100,000', '900,000').replace('4.00', '800.00');
+  const withDiagnostic = `${source}\n\n#### Diagnostic only\n\n${diagnostic}`;
+  assert.equal(render(withDiagnostic).svg, svg);
   assert.throws(() => render(source.replace('Base P99 ms', 'Base P99 µs')), /Expected a benchmark table/);
 });
