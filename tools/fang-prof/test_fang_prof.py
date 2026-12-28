@@ -10,6 +10,7 @@ import tempfile
 
 import fang_prof as prof
 import elf_layout as elf
+import elf_oracle_fixture
 import prepare_core
 import exercise
 import exercise_ws
@@ -868,6 +869,19 @@ class ElfLayoutTests(unittest.TestCase):
                 self.assertNotIn("opaque/path", text)
             self.assertEqual(json.loads((output / "elf-layout.json").read_text())["elf"]["sha256"],
                              hashlib.sha256(payload).hexdigest())
+
+    def test_compiled_fixed_elf_readelf_table_oracle(self):
+        receipts = []
+        for variant in ("EXEC", "DYN"):
+            with self.subTest(variant=variant):
+                try:
+                    with tempfile.TemporaryDirectory() as temporary:
+                        receipt = elf_oracle_fixture.check_compiled_fixture(Path(temporary), variant)
+                except OSError:
+                    raise AssertionError("owned compiled ELF oracle: temporary fixture unavailable") from None
+                receipts.append(receipt)
+        if len(receipts) == 2:
+            print("Owned compiled ELF oracle: " + json.dumps(receipts, sort_keys=True))
 
 
 if __name__ == "__main__":
