@@ -705,8 +705,16 @@ mod tests {
         let open = AtomicBool::new(true);
         let stop = AtomicBool::new(false);
         let (mut sender, mut receiver) = pair(issuer.reserve_completion(3, &open, &stop).unwrap()).unwrap();
-        assert!(!sender.set_body_owned(Vec::with_capacity(4)));
-        assert!(sender.set_body_owned(b"abc".to_vec()));
+        // The same three bytes must be rejected or accepted based on the
+        // actual reservation. A slice conversion may reserve spare space.
+        let mut oversized = Vec::with_capacity(4);
+        oversized.extend_from_slice(b"abc");
+        assert_eq!(oversized.capacity(), 4);
+        assert!(!sender.set_body_owned(oversized));
+        let mut exact = Vec::with_capacity(3);
+        exact.extend_from_slice(b"abc");
+        assert_eq!(exact.capacity(), 3);
+        assert!(sender.set_body_owned(exact));
         assert!(!sender.set_body_owned(Vec::new()));
         assert!(!sender.append(b"d"));
         assert!(sender.publish().unwrap());
@@ -715,8 +723,11 @@ mod tests {
         drop(body);
         drop(receiver);
         let (mut sender, mut receiver) = pair(issuer.reserve_completion(3, &open, &stop).unwrap()).unwrap();
+        let mut permitted = Vec::with_capacity(1);
+        permitted.push(b'x');
+        assert_eq!(permitted.capacity(), 1);
         receiver.cancel();
-        assert!(!sender.set_body_owned(b"x".to_vec()));
+        assert!(!sender.set_body_owned(permitted));
         assert!(!sender.publish().unwrap());
     }
 
