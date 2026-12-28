@@ -49,6 +49,8 @@ type result struct {
 	ElapsedNS     int64         `json:"elapsed_ns"`
 	Connections   int           `json:"connections"`
 	LatencyNS     []int64       `json:"latency_ns"`
+	FirstNS       []int64       `json:"first_ns"`  // The first request of a connection, with its connect.
+	ReusedNS      []int64       `json:"reused_ns"` // Every later request of a connection.
 	Errors        []string      `json:"errors"`
 	FastLatencyNS []int64       `json:"fast_latency_ns,omitempty"`
 	WaitLatencyNS []int64       `json:"wait_latency_ns,omitempty"`
@@ -253,6 +255,11 @@ func worker(address string, want workload, requests, batch int, begin time.Time,
 			}
 			latency := time.Since(start).Nanoseconds()
 			out.LatencyNS = append(out.LatencyNS, latency)
+			if i == 1 {
+				out.FirstNS = append(out.FirstNS, latency)
+			} else {
+				out.ReusedNS = append(out.ReusedNS, latency)
+			}
 			if plan != nil {
 				out.BlockedNS = append(out.BlockedNS, blocked)
 				out.LateNS = append(out.LateNS, late)
@@ -466,6 +473,8 @@ func measure(address string, want workload, clients, perClient, batch int, trace
 	for _, worker := range results {
 		out.Connections += worker.Connections
 		out.LatencyNS = append(out.LatencyNS, worker.LatencyNS...)
+		out.FirstNS = append(out.FirstNS, worker.FirstNS...)
+		out.ReusedNS = append(out.ReusedNS, worker.ReusedNS...)
 		out.BlockedNS = append(out.BlockedNS, worker.BlockedNS...)
 		out.LateNS = append(out.LateNS, worker.LateNS...)
 		out.DialNS = append(out.DialNS, worker.DialNS...)

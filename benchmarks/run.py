@@ -583,6 +583,10 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
                if diagnostic and diagnostic.get("extended_tail") else {}),
         } if correct else None,
     }
+    if correct:
+        for kind in ("first", "reused"):
+            values = sorted(raw[f"{kind}_ns"] or [])
+            result[f"{kind}_ms"] = {f"p{p}": values[math.ceil(len(values) * p / 100) - 1] / 1e6 for p in (50, 99)} if values else None
     if "heartbeat_error" in raw:
         result["heartbeat_error"] = raw["heartbeat_error"]  # Not a request, so not part of the counts above.
     if mixed_times is not None:
