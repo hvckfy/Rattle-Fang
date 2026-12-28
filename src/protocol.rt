@@ -2,6 +2,7 @@ mod chunk_data;
 mod framing;
 mod head_lines;
 mod multipart;
+mod unsigned;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) use self::head_lines::LINE_LIMIT;
+pub(crate) use self::unsigned::parse_u64;
 const PAIR_LIMIT: usize = 32;
 const COOKIE_LIMIT: usize = 64;
 const METADATA_LINES: usize = 32;
@@ -368,17 +370,6 @@ impl Request {
     }
 }
 
-pub(crate) fn parse_u64(digits: &[u8]) -> Result<u64, QueryIntegerError> {
-    if digits.is_empty() { return Err(QueryIntegerError::Empty); }
-    if !digits.iter().all(|b| b.is_ascii_digit()) { return Err(QueryIntegerError::NotInteger); }
-    let mut n: u64 = 0;
-    for b in digits {
-        n = n.checked_mul(10).and_then(|n| n.checked_add(u64::from(*b - b'0')))
-            .ok_or(QueryIntegerError::OutOfRange)?;
-    }
-    Ok(n)
-}
-
 fn decode_pairs(raw: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut pairs = Vec::new();
     for segment in raw.split(|b| *b == b'&') {
@@ -668,9 +659,26 @@ impl Response {
 
     // The issuer's production-linked body cap has already been checked
     // before this copying operation, even when the request was HEAD.
-    pub(super) fn completion_append(&mut self, bytes: &[u8]) -> bool {
+    pub(super) fn completion_append(&mut self, bytes: &[u8], cap: usize) -> bool {
         if forbids_content(self.reason) && !bytes.is_empty() { return false; }
+        if self.body.len() > cap || bytes.len() > cap - self.body.len() { return false; }
+        let needed = self.body.len() + bytes.len();
+        if self.body.capacity() < needed {
+            let capacity = self.body.capacity().saturating_mul(2).max(needed).min(cap);
+            let mut next = Vec::with_capacity(capacity);
+            if next.capacity() > cap { return false; }
+            next.extend_from_slice(&self.body);
+            self.body = next;
+        }
         self.body.extend_from_slice(bytes);
+        true
+    }
+
+    pub(super) fn completion_owned(&mut self, data: Vec<u8>) -> bool {
+        if !self.body.is_empty() || (forbids_content(self.reason) && !data.is_empty()) {
+            return false;
+        }
+        self.body = data;
         true
     }
 
@@ -3147,14 +3155,15 @@ fn completion_metadata_combined_bounds_and_final_status_wire() {
     assert!(response.completion_retry_after(&fields, 86401).is_err());
     response.completion_retry_after(&fields, 5).unwrap();
     assert!(response.completion_retry_after(&fields, 6).is_err());
-    assert!(response.completion_append(b"x"));
+    assert!(response.completion_append(b"x", 1));
     let response = response.completion_finish(fields).unwrap();
     assert_eq!(handler_response(Version::V11, &response, b"HEAD", false).unwrap().as_slice(),
         b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nRetry-After: 5\r\n\r\n");
     for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
         let fields = CompletionFields::new();
         let mut response = Response::completion_start(status, &fields).unwrap();
-        assert!(!response.completion_append(b"x"));
+        assert!(!response.completion_append(b"x", 1));
+        assert!(!response.completion_owned(b"x".to_vec()));
         assert!(response.completion_content_type(&fields, b"text/plain").is_err());
     }
 }

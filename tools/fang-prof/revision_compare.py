@@ -90,22 +90,40 @@ def archive_digest(source):
     return digest
 
 
-def tracked_paths(source):
-    return sorted(subprocess.check_output(["git", "-C", str(source), "ls-files", "-z"]).decode().split("\0")[:-1])
+def tracked_inputs(source, sha):
+    # Read the committed tree, not a submodule's working tree or local HEAD.
+    records = subprocess.check_output(
+        ["git", "-C", str(source), "ls-tree", "--full-tree", "-r", "-z", sha]
+    ).decode().split("\0")[:-1]
+    paths, gitlinks = [], {}
+    for record in records:
+        metadata, name = record.split("\t", 1)
+        mode, kind, oid = metadata.split()
+        paths.append(name)
+        if mode == "160000":
+            if kind != "commit" or not re.fullmatch(r"[0-9a-f]{40}", oid):
+                raise ValueError("invalid committed Gitlink: " + name)
+            gitlinks[name] = oid
+    return sorted(paths), gitlinks
 
 
-def input_digest(root, paths):
+def input_digest(root, paths, *, gitlinks=None):
     # Canonical paths and content digests; ignores untracked build outputs.
     # Record symlink targets, not contents reachable outside the archive.
+    # Gitlinks identify a commit even in archives without a submodule checkout.
     digest = hashlib.sha256()
+    gitlinks = {} if gitlinks is None else gitlinks
     for name in sorted(paths):
-        path = root / name
-        if path.is_symlink():
-            entry = ["symlink", name, os.readlink(path)]
-        elif path.is_file():
-            entry = ["file", name, digest_file(path), bool(path.stat().st_mode & 0o111)]
+        if name in gitlinks:
+            entry = ["gitlink", name, "160000", gitlinks[name]]
         else:
-            raise ValueError("expected tracked input is unavailable: " + name)
+            path = root / name
+            if path.is_symlink():
+                entry = ["symlink", name, os.readlink(path)]
+            elif path.is_file():
+                entry = ["file", name, digest_file(path), bool(path.stat().st_mode & 0o111)]
+            else:
+                raise ValueError("expected tracked input is unavailable: " + name)
         digest.update((json.dumps(entry, ensure_ascii=True) + "\n").encode())
     return digest.hexdigest()
 
@@ -153,12 +171,12 @@ def isolated_input_paths(source, isolated, paths):
 def source_identity(source, isolated, sha):
     if git(source, "rev-parse", "HEAD") != sha or git(source, "status", "--porcelain", "--untracked-files=no"):
         raise ValueError("ordinary source is not the exact clean checked-out revision")
-    paths = tracked_paths(source)
+    paths, gitlinks = tracked_inputs(source, sha)
     isolated_paths = isolated_input_paths(source, isolated, paths)
     return {"revision": sha, "tree": git(source, "rev-parse", "HEAD^{tree}"),
             "source_archive_sha256": archive_digest(source),
-            "ordinary_input_sha256": input_digest(source, paths),
-            "isolated_input_sha256": input_digest(isolated, isolated_paths)}
+            "ordinary_input_sha256": input_digest(source, paths, gitlinks=gitlinks),
+            "isolated_input_sha256": input_digest(isolated, isolated_paths, gitlinks=gitlinks)}
 
 
 def check_toolchain(source):

@@ -1,4 +1,5 @@
 import json
+import resource
 import tempfile
 import subprocess
 import sys
@@ -6,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, connection_tracking, context_switches,
+from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, check_descriptor_budget, connection_tracking, context_switches,
                  diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
                  observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections, request_phase,
                  run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
@@ -15,6 +16,38 @@ from run import (SERVER_TIMEOUT, adaptive_cases, keratine_cases, backlog_cases, 
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_descriptor_budget_checks_the_ready_server_and_driver_independently(self):
+        for driver, child, failure in ((8192, 8192, None), (8192, 1024, "server_soft"),
+                                       (8191, 16384, "driver_soft"), (resource.RLIM_INFINITY, 8192, None)):
+            report = {"clients": 1024}
+            with self.subTest(driver=driver, child=child), \
+                    patch("run.resource.getrlimit", return_value=(driver, 16384)), \
+                    patch("run.resource.prlimit", return_value=(child, 16384)) as limit:
+                if failure:
+                    with self.assertRaisesRegex(RuntimeError, failure):
+                        check_descriptor_budget(report, 42)
+                else:
+                    check_descriptor_budget(report, 42)
+                limit.assert_called_once_with(42, resource.RLIMIT_NOFILE)
+                self.assertEqual(report["descriptor_budget"],
+                                 {"minimum": 8192, "server_soft": child, "driver_soft": driver})
+
+    def test_descriptor_failure_still_shuts_down_before_any_load(self):
+        with tempfile.TemporaryDirectory() as temp, patch("run.subprocess.Popen") as popen, \
+                patch("run.await_port", return_value=4096), patch("run.request_phase") as phase, \
+                patch("run.resource.prlimit", side_effect=ProcessLookupError("server exited")):
+            binary = Path(temp) / "fang"
+            binary.write_bytes(b"x")
+            popen.return_value.wait.return_value = 0
+            report = sample("fang", "json", 1024, "keep-alive", 1,
+                            {"fang": binary, "client": binary}, Path(temp), {})
+            self.assertEqual(report["status"], "failed")
+            self.assertIn("server exited", report["reason"])
+            self.assertIsNone(report["descriptor_budget"]["server_soft"])
+            phase.assert_not_called()
+            popen.return_value.stdin.close.assert_called_once()
+            popen.return_value.wait.assert_called_once()
+
     def test_backlog_pairs_hold_load_fixed_and_reverse_order(self):
         cases = list(backlog_cases())
         self.assertEqual(len(cases), 16)
@@ -713,6 +746,7 @@ class RateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             places = placements(self.topology(temp, (0, 0, 1, 1)), Path(temp))
             options = next(case[5] for case in rate_cases(("fang",), {"single": places["single"]}, capacities))
+            options["include_p55"] = True
             commands = []
 
             def client(command, stdout, env, **_):
@@ -737,6 +771,7 @@ class RateTests(unittest.TestCase):
                     patch("run.cpu_snapshot", return_value=None), patch("run.peak_rss", return_value=unavailable("test")):
                 row = sample("fang", "plaintext", 64, "keep-alive", 1, binaries, Path(temp), {"GOMAXPROCS": "4"}, options)
         self.assertEqual(row["status"], "passed", row["reason"])
+        self.assertEqual(row["measurement"]["latency_ms"]["p55"], 0.01)
         self.assertEqual((popen.call_args.args[0][:3], popen.call_args.kwargs["env"]["GOMAXPROCS"]), (["taskset", "-c", "0"], "1"))
         self.assertEqual(commands, [(["taskset", "-c", "1,2,3"], "3")] * 3)
         load = row["measurement"]["load"]
@@ -813,6 +848,8 @@ class RateTests(unittest.TestCase):
                 client.chmod(0o755)
                 result, _ = request_phase(str(client), 1, "plaintext", 2, 4, 4, Path(temp), "warmup", {})
             self.assertEqual((result["status"], result["errors"], result["unattempted"]), (status, 0, 0))
+            if status == "passed":
+                self.assertNotIn("p55", result["latency_ms"])
 
     def test_the_heartbeat_is_required_and_kept(self):
         load = rate_metrics(rate_raw(), 1000, 2)

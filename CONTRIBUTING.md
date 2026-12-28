@@ -52,6 +52,8 @@ A newer push cancels unfinished Rattle, benchmark and archive runs of the same P
 
 The [proof cache workflow](.github/workflows/proof-cache.yml) checks the pinned Rattle standard library proofs on `master` and saves the results, keyed by the Rattle commit and Bazel version. Pull request jobs restore that cache but never save one. It contains no Fang results, so each job that runs still checks Fang's own proofs and executes its tests. If the cache is missing, for example after a toolchain update, the job checks the standard library itself and takes about eight minutes longer. Pushes to `master`, tags and manual runs do not restore the cache, so a release always gets a complete proof check.
 
+The [ordinary profiler workflow](.github/workflows/profiler.yml) allows 150 minutes for the full profiler job and 120 minutes for the revision comparison to leave room for cold verification; these are finite runner limits, not expected durations or evidence that cancelled jobs passed.
+
 ## Prepare a change
 
 1. Confirm the scope, dependencies and acceptance criteria on the claimed issue. Use the roadmap ID or issue number as the task ID.
@@ -61,6 +63,14 @@ The [proof cache workflow](.github/workflows/proof-cache.yml) checks the pinned 
 5. Update the [guarantee and evidence matrix](docs/GUARANTEES.md) in the same contribution when a production contract, supported subset, verification scope or trusted assumption changes. Name the production helper, exact checked contract or test, SHA, target and hosted run/attempt; distinguish functional proofs, safety/typing checks, finite tests and foreign assumptions. If the proposed property cannot be stated or verified, record the gap instead of claiming a proof. Include independent package/tool scope and proof-specific negative tests where applicable.
 6. Review the complete diff against the project standards. Exclude secrets, temporary files, unrelated edits, and generated artifacts.
 
+## Write for GitHub Pages
+
+Edit canonical Markdown and link guides from the [documentation index](docs/README.md). Start with the task or result. Break long references into sections that readers can link to directly. Keep existing heading targets when moving material.
+
+For measurements, explain what changed and which conditions stayed fixed. Include the run, revision, units and caveats beside the table. Follow the [figure guide](site/README.md#figures-on-github-pages) to generate charts from the table and illustrate multi-step flows. Readers should understand the result even when images are unavailable.
+
+Review the hosted documentation and website checks. Check narrow screens, both themes, keyboard scrolling and full-size image links when reviewing the rendered site.
+
 ## Submit and merge
 
 1. Commit using [Conventional Commits](https://www.conventionalcommits.org/), such as `docs: clarify the CI baseline`. Push the task branch and open a pull request.
@@ -68,6 +78,8 @@ The [proof cache workflow](.github/workflows/proof-cache.yml) checks the pinned 
 3. Reviewers verify the documentation-impact statement against the actual change and check claims, limits, links, examples and verification evidence. Request changes when affected Markdown is missing or stale. On the proposed merge result, check the group and section of each entry. An ordinary PR must still list its changes under `Unreleased` if a release landed while it was open. For a release PR, check the new numbered section and confirm that `Unreleased` is empty. Reviewers check the reason for any omission. Merge only after acceptance criteria, required review, and applicable CI checks are satisfied. Never bypass branch protections or force-push shared history. Do not perform other destructive history operations without approval.
 4. After each successful merge, verify that the intended changes are present on the default branch. For squash or rebase merges, compare the integrated content or patch rather than relying on commit ancestry.
 5. Confirm the task branch has no unique unfinished work and no active dependent branch. Remove the completed local and remote task branches and their clean worktrees, prune stale Git references and worktree registrations, and fast-forward the local default branch. Preserve uncommitted, unique, user-created, and active work; never force cleanup or discard work that has not been verified.
+
+The optional [`rattle_process` checkout](README.md#optional-external-process-library-checkout) is an independent Git submodule. Review the exact upstream URL, gitlink commit and documented pin together whenever it changes. Ordinary Fang CI does not initialize or execute it; verify its own upstream evidence separately. The canonical source archive remains a superproject archive and does not fetch or include submodule contents.
 
 ## Reproduce the source release
 

@@ -2,6 +2,7 @@
 
 //! Optional synchronous SQLite access. Foreign contracts are assumptions,
 //! not a verification of the database engine or OS storage semantics.
+mod charge;
 mod ffi;
 
 pub const MAX_SQL_BYTES: usize = 65_536;
@@ -154,21 +155,28 @@ impl Statement<'_> {
         };
         checked(code)
     }
+    fn columns(&self) -> Result<usize, Error> {
+        let n = ffi::fang_sqlite_columns(self.connection.handle);
+        if n < 0 { return Err(error(n)); }
+        let columns = n as usize;
+        if columns == 0 || columns > MAX_COLUMNS { return Err(Error::InvalidData); }
+        Ok(columns)
+    }
     fn collect(&self) -> Result<Vec<Vec<Value>>, Error> {
         let h = self.connection.handle;
-        let raw_columns = ffi::fang_sqlite_columns(h);
-        if raw_columns < 0 { return Err(error(raw_columns)); }
-        let columns = raw_columns as usize;
-        if columns == 0 || columns > MAX_COLUMNS { return Err(Error::InvalidData); }
         let mut rows = Vec::new();
-        let mut charge: usize = 0;
+        let mut columns: usize = 0;
+        let mut charged: usize = 0;
         loop {
             let code = ffi::fang_sqlite_step(h);
             if code == 2 { return Ok(rows); }
             if code != 1 { return Err(error(code)); }
             if rows.len() >= MAX_ROWS { return Err(Error::Limit); }
-            charge = charge.checked_add(32 + columns * 48).ok_or(Error::Limit)?;
-            if charge > MAX_RESULT_CHARGE { return Err(Error::Limit); }
+            // The first step can recompile the statement for a schema that
+            // another session changed. Only its row has the actual width.
+            // The shim refuses a later row with a different one.
+            if rows.is_empty() { columns = self.columns()?; }
+            charged = charge::add_row(charged, columns).ok_or(Error::Limit)?;
             let mut row = Vec::with_capacity(columns);
             for i in 0..columns {
                 let mut kind = -1;
@@ -177,9 +185,7 @@ impl Statement<'_> {
                 let n = ffi::fang_sqlite_cell(h, i, &mut kind, &mut integer, &mut real);
                 if n < 0 { return Err(error(n)); }
                 let length = n as usize;
-                if length > MAX_VALUE_BYTES { return Err(Error::Limit); }
-                charge = charge.checked_add(length).ok_or(Error::Limit)?;
-                if charge > MAX_RESULT_CHARGE { return Err(Error::Limit); }
+                charged = charge::add_payload(charged, length).ok_or(Error::Limit)?;
                 let value = match kind {
                     0 if length == 0 => Value::Null,
                     1 if length == 0 => Value::Integer(integer),

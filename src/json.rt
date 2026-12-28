@@ -164,30 +164,40 @@ pub fn quote_json_string(bytes: &[u8]) -> Result<Vec<u8>, JsonError> {
 
 /// Quote one string with an explicit encoded-byte ceiling, including both quotes and every escape.
 pub fn quote_json_string_with_limits(bytes: &[u8], limits: JsonLimits) -> Result<Vec<u8>, JsonError> {
-    let maximum = limits.max_bytes();
-    if !json_bounds::fits_append(maximum, 0, 0, bytes.len(), 1) { return Err(JsonError::TooLarge); }
+    let mut out = Vec::new();
+    quote_into(&mut out, bytes, limits.max_bytes())?;
+    Ok(out)
+}
+
+// Private callers consume the writer on failure. The ceiling excludes all
+// pending delimiters of the enclosing document.
+pub(crate) fn quote_into(out: &mut Vec<u8>, bytes: &[u8], maximum: usize) -> Result<(), JsonError> {
+    if !json_bounds::fits_append(maximum, out.len(), 0, bytes.len(), 1) { return Err(JsonError::TooLarge); }
     std::str::from_utf8(bytes).map_err(|_| JsonError::Invalid)?;
     let digits = b"0123456789abcdef";
-    let mut out = vec![b'"'];
-    // Both quotes have already been admitted. Debit only the bytes emitted
-    // inside them: remaining is always maximum - 1 - out.len().
-    let mut remaining = maximum - 2;
-    for &b in bytes {
-        let size = match b { b'"' | b'\\' => 2, 0..=31 => 6, _ => 1 };
-        if !json_bounds::admits(size, remaining) { return Err(JsonError::TooLarge); }
-        remaining -= size;
-        match b {
-            b'"' | b'\\' => { out.push(b'\\'); out.push(b); }
-            0..=31 => {
-                out.extend_from_slice(b"\\u00");
-                out.push(digits[(b / 16) as usize]);
-                out.push(digits[(b % 16) as usize]);
-            }
-            _ => out.push(b),
-        }
-    }
+    let mut extra = maximum - out.len() - 2 - bytes.len();
     out.push(b'"');
-    Ok(out)
+    // Charge only the expansion over the raw UTF-8 length. Copy runs of
+    // unescaped bytes together, including the common whole-string case.
+    let mut start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        let cost = match byte { b'"' | b'\\' => 1, 0..=31 => 5, _ => continue };
+        if !json_bounds::admits(cost, extra) { return Err(JsonError::TooLarge); }
+        extra -= cost;
+        out.extend_from_slice(&bytes[start..i]);
+        if byte <= 31 {
+            out.extend_from_slice(b"\\u00");
+            out.push(digits[(byte / 16) as usize]);
+            out.push(digits[(byte % 16) as usize]);
+        } else {
+            out.push(b'\\');
+            out.push(byte);
+        }
+        start = i + 1;
+    }
+    out.extend_from_slice(&bytes[start..]);
+    out.push(b'"');
+    Ok(())
 }
 
 pub(crate) struct Cursor<'a> {
