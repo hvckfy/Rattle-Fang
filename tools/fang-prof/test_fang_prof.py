@@ -11,6 +11,7 @@ import tempfile
 import fang_prof as prof
 import elf_layout as elf
 import elf_oracle_fixture
+import elf_profile_oracle
 import prepare_core
 import exercise
 import exercise_ws
@@ -882,6 +883,164 @@ class ElfLayoutTests(unittest.TestCase):
                 receipts.append(receipt)
         if len(receipts) == 2:
             print("Owned compiled ELF oracle: " + json.dumps(receipts, sort_keys=True))
+
+
+class ElfProfileOracleTests(unittest.TestCase):
+    PROGRAMS = """\
+Elf file type is EXEC (Executable file)
+There are 2 program headers, starting at offset 64
+
+Program Headers:
+  Type Offset VirtAddr PhysAddr FileSiz MemSiz Flg Align
+  LOAD 0x000000 0x0000000000400000 0x0000000000400000 0x000200 0x000240 R E 0x1000
+  GNU_STACK 0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW 0x10
+
+ Section to Segment mapping:
+"""
+    SECTIONS = """\
+There are 6 section headers, starting at offset 0x500:
+Section Headers:
+  [Nr] Name Type Address Off Size ES Flg Lk Inf Al
+  [ 0] NULL 0000000000000000 000000 000000 00 0 0 0
+  [ 1] .text PROGBITS 0000000000400100 000100 000010 00 AX 0 0 16
+  [ 2] .data PROGBITS 0000000000400120 000120 000008 00 WA 0 0 8
+  [ 3] .symtab SYMTAB 0000000000000000 000300 0000a8 18 4 1 8
+  [ 4] .strtab STRTAB 0000000000000000 000400 000040 00 0 0 1
+  [ 5] .shstrtab STRTAB 0000000000000000 000440 000040 00 0 0 1
+Key to Flags:
+"""
+    SYMBOLS = """\
+Symbol table '.symtab' contains 7 entries:
+ Num: Value Size Type Bind Vis Ndx Name
+   0: 0000000000000000 0 NOTYPE LOCAL DEFAULT UND
+   1: 0000000000400100 8 FUNC GLOBAL DEFAULT 1 synthetic_alpha
+   2: 0000000000400100 8 FUNC GLOBAL DEFAULT 1 synthetic_alias
+   3: 0000000000400104 8 FUNC GLOBAL DEFAULT 1 synthetic_overlap
+   4: 0000000000400110 0 FUNC GLOBAL DEFAULT 1 synthetic_empty
+   5: 0000000000000000 0 FUNC GLOBAL DEFAULT UND synthetic_undefined
+   6: 0000000000400120 8 OBJECT LOCAL DEFAULT 2 synthetic_data
+"""
+
+    @staticmethod
+    def report():
+        members = [{"table_section_index": 3, "entry_index": i, "code_section_index": 1,
+                    "name": "redacted"} for i in (1, 2, 3)]
+        return {
+            "elf": {"type": "ET_EXEC", "file_bytes": 2048, "section_table": "present"},
+            "load_segments": [{"program_index": 0, "permissions": "r-x", "file_offset": 0,
+                               "image_relative_start": 0, "file_bytes": 512, "memory_bytes": 576,
+                               "zero_filled_bytes": 64, "alignment_bytes": 4096}],
+            "executable_sections": [{"section_index": 1, "type": 1, "flags": 6, "size_bytes": 16,
+                                     "image_relative_start": 256, "file_offset": 256,
+                                     "name": "redacted", "projection": "file_backed"}],
+            "symbol_tables": [{"section_index": 3, "kind": "static", "entries": 7}],
+            "symbol_entry_counts": {"non_function": 2, "undefined": 1, "zero_sized": 1,
+                                    "unsupported_index": 0, "outside_admitted_section": 0,
+                                    "outside_section_range": 0, "admitted": 3},
+            "symbol_range_groups": [
+                {"group": 0, "image_relative_start": 256, "size_bytes": 8, "file_offset": 256,
+                 "entries": members[:2]},
+                {"group": 1, "image_relative_start": 260, "size_bytes": 8, "file_offset": 260,
+                 "entries": members[2:]}],
+            "coverage_bytes": {"unique_executable_load_file_offsets": 512,
+                               "unique_executable_load_file_image": 512,
+                               "unique_executable_load_memory_image": 576,
+                               "unique_admitted_executable_sections": 16,
+                               "multiple_admitted_sections": 0,
+                               "executable_file_image_outside_admitted_sections": 496,
+                               "unique_admitted_symbol_ranges": 12,
+                               "multiple_admitted_symbol_groups": 4,
+                               "admitted_section_bytes_not_attributed_to_symbols": 4}}
+
+    def parsed(self):
+        kind, programs = elf_profile_oracle.program_rows(self.PROGRAMS)
+        sections = elf_profile_oracle.section_rows(self.SECTIONS)
+        symbols = elf_profile_oracle.symbol_rows(self.SYMBOLS, sections)
+        return kind, programs, sections, symbols
+
+    def test_selected_table_tuples_and_independent_coverage(self):
+        receipt = elf_profile_oracle.selected_projection(self.report(), *self.parsed())
+        self.assertEqual((receipt["program_rows"], receipt["section_rows"], receipt["symbol_entries"]),
+                         (2, 6, 7))
+        self.assertEqual((receipt["symbol_range_groups"], receipt["groups_with_multiple_entries"]), (2, 1))
+        self.assertEqual(receipt["coverage_bytes"], self.report()["coverage_bytes"])
+        self.assertEqual(elf_profile_oracle.totals([(3, 4), (5, 3), (8, 0), (12, 2)]), (7, 2))
+        serialized = json.dumps(receipt)
+        # Coverage uses fixed aggregate key names; no individual coordinates.
+        for hidden in ("synthetic_", "00400100", "4194560", '"image_relative_start":', '"file_offset":'):
+            self.assertNotIn(hidden, serialized)
+
+    def test_program_interpreter_annotation_and_zero_alignment(self):
+        # Pure readelf grammar shapes, not captured output from a real image.
+        interp = "  INTERP 0x000080 0x0000000000400080 0x0000000000400080 0x000012 0x000012 R 0x1"
+        note = "      [Requesting program interpreter: /synthetic/loader]"
+        source = self.PROGRAMS.replace("2 program headers", "3 program headers")
+        source = source.replace("  LOAD ", interp + "\n" + note + "\n  LOAD ").replace("RW 0x10", "RW 0")
+        kind, programs = elf_profile_oracle.program_rows(source)
+        self.assertEqual(len(programs), 3)
+        self.assertEqual((programs[0][0], programs[1][0], programs[2][-1]), ("INTERP", "LOAD", 0))
+        _, _, sections, symbols = self.parsed()
+        report = self.report()
+        report["load_segments"][0]["program_index"] = 1
+        receipt = elf_profile_oracle.selected_projection(report, kind, programs, sections, symbols)
+        self.assertEqual((receipt["program_rows"], receipt["load_rows"]), (3, 1))
+        self.assertEqual(receipt["coverage_bytes"], report["coverage_bytes"])
+        self.assertNotIn("/synthetic/loader", json.dumps(programs))
+        self.assertNotIn("/synthetic/loader", json.dumps(receipt))
+
+        invalid = {
+            "missing": source.replace(note + "\n", ""),
+            "duplicate_note": source.replace(note, note + "\n" + note),
+            "orphan_note": self.PROGRAMS.replace("  LOAD ", note + "\n  LOAD "),
+            "incorrect_indent": source.replace(note, " " + note),
+            "excess_length": source.replace("/synthetic/loader", "/synthetic/loader-long"),
+            "unsupported_text": source.replace("/synthetic/loader", "/synthetic/loader "),
+            "duplicate_interp": source.replace("3 program headers", "4 program headers").replace(
+                interp + "\n" + note, interp + "\n" + note + "\n" + interp + "\n" + note),
+            "bare_nonzero_alignment": source.replace("RW 0\n", "RW 2\n"),
+            "bare_offset": source.replace("LOAD 0x000000", "LOAD 0"),
+        }
+        for label, malformed in invalid.items():
+            with self.subTest(case=label), self.assertRaises(elf_profile_oracle.Unavailable):
+                elf_profile_oracle.program_rows(malformed)
+
+    def test_incomplete_or_unmatched_tables_do_not_establish_a_match(self):
+        with self.assertRaises(elf_profile_oracle.Unavailable):
+            elf_profile_oracle.program_rows(self.PROGRAMS.replace("2 program headers", "3 program headers"))
+        with self.assertRaises(elf_profile_oracle.Unavailable):
+            elf_profile_oracle.section_rows(self.SECTIONS.replace("6 section headers", "7 section headers"))
+        sections = elf_profile_oracle.section_rows(self.SECTIONS)
+        for symbols in (self.SYMBOLS.rsplit("   6:", 1)[0], self.SYMBOLS + self.SYMBOLS,
+                        self.SYMBOLS.replace("   3:", "   2:")):
+            with self.assertRaises(elf_profile_oracle.Unavailable):
+                elf_profile_oracle.symbol_rows(symbols, sections)
+        wrong = self.report()
+        wrong["coverage_bytes"]["multiple_admitted_symbol_groups"] = 0
+        with self.assertRaises(elf_profile_oracle.Mismatch):
+            elf_profile_oracle.selected_projection(wrong, *self.parsed())
+        wrong = self.report()
+        wrong["symbol_range_groups"][0]["entries"][1]["entry_index"] = 3
+        with self.assertRaises(elf_profile_oracle.Mismatch):
+            elf_profile_oracle.selected_projection(wrong, *self.parsed())
+
+    def test_noncanonical_selection_and_refusal_do_not_expose_input(self):
+        with patch.object(exercise.importlib.util, "spec_from_file_location") as loader:
+            exercise.write_fixture_elf_oracle(Path("alternate"), Path("unused"), "unused", Path("unused"))
+            loader.assert_not_called()
+        with patch.object(elf_profile_oracle, "fixture_identity", side_effect=OSError("synthetic private path")):
+            refused = elf_profile_oracle.inspect_owned_fixture(Path("unused"), "unused")
+        self.assertEqual(refused["status"], "unavailable")
+        self.assertNotIn("synthetic private path", json.dumps(refused))
+
+    def test_optional_receipt_write_failure_does_not_change_ordinary_result(self):
+        directory = Path(exercise.__file__).resolve().parent
+        with (patch.object(Path, "cwd", return_value=directory),
+              patch.object(Path, "is_symlink", return_value=True),
+              patch.object(Path, "open", side_effect=OSError("synthetic private output")),
+              patch("builtins.print") as notice):
+            exercise.write_fixture_elf_oracle(Path("bazel-bin/profile_fixture"), Path("unused"),
+                                              "unused", Path("unused"))
+        notice.assert_called_once_with("Compiled ELF oracle receipt unavailable")
 
 
 if __name__ == "__main__":

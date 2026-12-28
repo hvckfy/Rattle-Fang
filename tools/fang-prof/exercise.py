@@ -775,6 +775,41 @@ def elf_capabilities(binary):
             "source_line_or_inlining_fidelity": "not established; no source-level attribution"}
 
 
+def write_fixture_elf_oracle(binary_arg, binary, digest, output):
+    # The existing hosted invocation selects this canonical Bazel output.
+    # Do not extend the diagnostic to the isolated instrumented or an
+    # alternate user-selected executable. All normal reports are already saved.
+    try:
+        if (binary_arg != Path("bazel-bin/profile_fixture")
+                or Path.cwd().resolve() != Path(__file__).resolve().parent):
+            return
+        selected = Path("bazel-bin/profile_fixture")
+        if selected.is_symlink() or not selected.is_file() or selected.resolve(strict=True) != binary:
+            report = {"schema_version": 1, "scope": "owned_profile_fixture_static_tables",
+                      "status": "unavailable", "reason": "canonical_fixture"}
+        else:
+            spec = importlib.util.spec_from_file_location(
+                "elf_profile_oracle", Path(__file__).resolve().with_name("elf_profile_oracle.py"))
+            if spec is None or spec.loader is None:
+                raise ValueError("oracle source unavailable")
+            oracle = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(oracle)
+            report = oracle.inspect_owned_fixture(binary, digest)
+    except Exception:
+        report = {"schema_version": 1, "scope": "owned_profile_fixture_static_tables",
+                  "status": "unavailable", "reason": "diagnostic_refused"}
+    try:
+        # Optional separate receipt; never change the normal comparison schema.
+        with (output / "compiled-layout-oracle.json").open("x", encoding="utf-8") as stream:
+            stream.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    except Exception:
+        # Even a receipt-write failure cannot change ordinary acceptance.
+        try:
+            print("Compiled ELF oracle receipt unavailable")
+        except Exception:
+            pass
+
+
 def memory_value(row, source, name):
     entry = row["server_metrics"]["last_memory"][source]["value"]
     return entry[name]["value"] if entry and name in entry and entry[name]["status"] == "measured" else None
@@ -1000,6 +1035,7 @@ def main():
     (args.output / "comparison.md").write_text(comparison_markdown(summary))
     print(json.dumps({"comparison_by_placement": summary["comparison_by_placement"], "elf": summary["elf"],
                       "perf_event_paranoid": paranoid}, indent=2))
+    write_fixture_elf_oracle(args.binary, binary, summary["binary_sha256"], args.output)
 
 
 if __name__ == "__main__":
