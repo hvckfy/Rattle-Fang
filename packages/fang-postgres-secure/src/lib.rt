@@ -11,12 +11,60 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-pub struct SecureTransport { stream: TlsStream }
+const READ_AHEAD_BYTES: usize = 4096;
+
+struct ReadAhead {
+    bytes: Vec<u8>,
+    start: usize,
+    end: usize,
+    tls_reads: u64,
+}
+
+impl ReadAhead {
+    fn new(enabled: bool) -> Self {
+        let bytes = if enabled { vec![0; READ_AHEAD_BYTES] } else { Vec::new() };
+        Self { bytes, start: 0, end: 0, tls_reads: 0 }
+    }
+
+    // Drain even a short prefix before touching TLS again. The session checks
+    // its original deadline between partial reads, including buffered ones.
+    fn read<F: FnOnce(&mut [u8]) -> io::Result<usize>>(&mut self, out: &mut [u8], receive: F)
+        -> io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
+        if self.start == self.end {
+            self.tls_reads = self.tls_reads.saturating_add(1);
+            if out.len() >= self.bytes.len() { return receive(out); }
+            let n = receive(self.bytes.as_mut_slice())?;
+            if n > self.bytes.len() { return Err(io::ErrorKind::InvalidData.into()); }
+            self.start = 0;
+            self.end = n;
+        }
+        let n = out.len().min(self.end - self.start);
+        out[..n].copy_from_slice(&self.bytes[self.start..self.start + n]);
+        self.start += n;
+        Ok(n)
+    }
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        if !self.bytes.is_empty() { cleanse(self.bytes.as_mut_slice()); }
+    }
+}
+
+pub struct SecureTransport {
+    stream: TlsStream,
+    input: ReadAhead,
+}
 
 impl Transport for SecureTransport {
     fn read_with_timeout(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        self.stream.read_with_timeout(buffer, timeout)
+        let stream = &mut self.stream;
+        self.input.read(buffer, |out| stream.read_with_timeout(out, timeout))
     }
+
+    fn tls_reads(&self) -> u64 { self.input.tls_reads }
+
     fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> io::Result<usize> {
         self.stream.write_with_timeout(bytes, timeout)
     }
@@ -34,6 +82,7 @@ pub struct Config {
     user: String,
     database: String,
     password: Vec<u8>,
+    read_ahead: bool,
 }
 
 impl Config {
@@ -48,7 +97,15 @@ impl Config {
         Ok(Self {
             address, identity: String::from(identity), ca_file: String::from(ca_file),
             user: String::from(user), database: String::from(database), password: password.to_vec(),
+            read_ahead: true,
         })
+    }
+
+    /// Each new session buffers up to 4096 decrypted bytes by default.
+    /// Set false to use the caller's exact read size without allocating a buffer.
+    pub fn with_read_ahead(mut self, enabled: bool) -> Self {
+        self.read_ahead = enabled;
+        self
     }
 }
 
@@ -102,7 +159,8 @@ pub fn connect(config: &Config, startup_timeout: Duration, operation_timeout: Du
     let stream = TlsStream::upgrade(socket, config.identity.as_str(), config.ca_file.as_str(),
         remaining(&start, startup_timeout)?).map_err(transport_error)?;
     let mut auth = scram::Scram::new(config.user.as_str(), &config.password)?;
-    Session::authenticate(SecureTransport { stream }, config.user.as_str(), config.database.as_str(),
+    let transport = SecureTransport { stream, input: ReadAhead::new(config.read_ahead) };
+    Session::authenticate(transport, config.user.as_str(), config.database.as_str(),
         &mut auth, remaining(&start, startup_timeout)?, operation_timeout)
 }
 
@@ -120,6 +178,54 @@ pub fn pool_extended(config: Config, capacity: usize, operation_timeout: Duratio
     SessionPool::with_extended_connector(capacity, operation_timeout, move |timeout| {
         connect(&config, timeout, operation_timeout)
     })
+}
+
+#[test]
+fn read_ahead_preserves_partial_frames_and_counts_tls_calls() {
+    let mut input = ReadAhead::new(true);
+    let mut header = [0; 5];
+    assert_eq!(input.read(&mut header, |out| {
+        assert_eq!(out.len(), READ_AHEAD_BYTES);
+        out[..7].copy_from_slice(b"D\0\0\0\x08ab");
+        Ok(7)
+    }).unwrap(), 5);
+    assert_eq!(header, *b"D\0\0\0\x08");
+    let mut body = [0; 4];
+    assert_eq!(input.read(&mut [], |_| Ok(0)).unwrap(), 0);
+    assert_eq!(input.read(&mut body, |_| Ok(0)).unwrap(), 2);
+    assert_eq!(input.tls_reads, 1);
+    assert_eq!(input.read(&mut body[2..], |out| {
+        out[..7].copy_from_slice(b"cdZ\0\0\0\x05");
+        Ok(7)
+    }).unwrap(), 2);
+    assert_eq!(body, *b"abcd");
+    assert_eq!(input.read(&mut header, |_| Ok(0)).unwrap(), 5);
+    assert_eq!(header, *b"Z\0\0\0\x05");
+    assert_eq!(input.tls_reads, 2);
+    let failed = input.read(&mut body, |_| Err(io::ErrorKind::TimedOut.into()));
+    assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(input.read(&mut body, |_| Ok(0)).unwrap(), 0);
+    assert_eq!(input.tls_reads, 4);
+}
+
+#[test]
+fn direct_reads_bypass_read_ahead() {
+    let mut input = ReadAhead::new(false);
+    let mut header = [0; 5];
+    assert_eq!(input.read(&mut header, |out| {
+        assert_eq!(out.len(), 5);
+        out[0] = b'D';
+        Ok(1)
+    }).unwrap(), 1);
+    assert_eq!(header[0], b'D');
+    assert_eq!(input.tls_reads, 1);
+    let mut buffered = ReadAhead::new(true);
+    let mut large = vec![0; READ_AHEAD_BYTES + 1];
+    assert_eq!(buffered.read(&mut large, |out| {
+        assert_eq!(out.len(), READ_AHEAD_BYTES + 1);
+        Ok(0)
+    }).unwrap(), 0);
+    assert_eq!(buffered.tls_reads, 1);
 }
 
 #[test]

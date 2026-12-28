@@ -4,7 +4,7 @@
 //! or a close arrive, the shared readiness set reports it to one worker.
 
 use crate::body_budget::BodyBudget;
-use crate::readiness::{self, Readiness, BELL, ENDED_TOKEN, LASTING_TOKEN};
+use crate::readiness::{self, AdmissionWait, Readiness, BELL, ENDED_TOKEN, LASTING_TOKEN};
 use crate::server::{CompletionConfig, ServerConfig};
 use crate::protocol::CompletionFields;
 use crate::ApplicationError;
@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TICK_MILLIS: u64 = 10;
+const RECENT_HTTP_MILLIS: u64 = 7 * TICK_MILLIS;
 /// A worker that was busy this long lets other workers run before its next report.
 const TURN_MICROS: u64 = 100;
 /// Workers that wait for reports at the same time. Every report wakes a waiting
@@ -30,6 +31,10 @@ const TURN_MICROS: u64 = 100;
 const WATCHERS: usize = 2;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
+/// Index bit 28 cannot appear in identity::pack (indices below 2048).
+/// All marker bits are clear, so readiness::mark returns it unchanged,
+/// including on HUP or ERR. Not a slot, deferred event or permanent bell.
+const LISTENER_HINT: u64 = 0x1000_0000;
 
 mod identity;
 mod due_policy;
@@ -147,6 +152,9 @@ struct Slot {
     missed: bool,
     /// A sweep came while no connection waited here, so the next one gives its time.
     swept: bool,
+    /// The current scan already covers this ordinary lease's next idle check.
+    /// Cleared under the slot lock before the acceptor enters a long wait.
+    covered: bool,
     parked: Option<Connection>,
 }
 
@@ -211,6 +219,7 @@ pub(super) struct Pool<'a> {
     room: Mutex<Room>,
     /// A worker could not wait for readiness.
     failure: Mutex<Option<io::Error>>,
+    pub(super) admission_wait: Option<&'a AdmissionWait>,
     service: Service<'a>,
     config: &'a ServerConfig,
     budget: Option<BodyBudget>,
@@ -230,7 +239,7 @@ impl<'a> Pool<'a> {
         let mut slots = Vec::with_capacity(capacity);
         let mut free = Vec::with_capacity(capacity);
         for index in 0..capacity {
-            slots.push(Mutex::new(Slot { turn: 0, missed: false, swept: false, parked: None }));
+            slots.push(Mutex::new(Slot { turn: 0, missed: false, swept: false, covered: false, parked: None }));
             free.push(index);
         }
         Ok(Self {
@@ -245,6 +254,7 @@ impl<'a> Pool<'a> {
             due_ms: AtomicU64::new(u64::MAX),
             room: Mutex::new(Room { free, exhausted: 0, lingering: VecDeque::new() }),
             failure: Mutex::new(None),
+            admission_wait: None,
             service,
             config,
             budget: config.request_body_budget.map(BodyBudget::new),
@@ -379,6 +389,12 @@ impl<'a> Pool<'a> {
     /// Serve ready connections until `close`. `spare` counts the workers beyond the number of CPUs.
     pub(super) fn work(&self, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+        // Fixed pools without surplus workers can never yield for crowding.
+        // Adaptive pools recompute their surplus as workers join and retire.
+        if self.adaptive.is_none() && spare == 0 {
+            while self.step(&mut input) {}
+            return;
+        }
         let mut start = Instant::try_now().ok();
         while self.step(&mut input) {
             let is_over = match (start, Instant::try_now()) {
@@ -421,10 +437,21 @@ impl<'a> Pool<'a> {
             Ok(None) => (),
             Err(error) => {
                 *self.failure.lock().unwrap() = Some(error);
+                // Admission may be blocked indefinitely even when no clients remain.
+                if let Some(wait) = self.admission_wait { wait.notify_failure(); }
                 return false;
             }
         }
         true
+    }
+
+    /// One registration per fixed pool. EPOLLONESHOT prevents repeated
+    /// hints while accept is delayed. Dropping the listener ends registration.
+    pub(super) fn hint_worker(&self, fd: i32, added: &mut bool) -> io::Result<()> {
+        if *added { return self.readiness.arm(fd, LISTENER_HINT); }
+        self.readiness.add(fd, LISTENER_HINT)?;
+        *added = true;
+        Ok(())
     }
 
     /// Wait for a report. When enough other workers do that already, take one that
@@ -432,10 +459,18 @@ impl<'a> Pool<'a> {
     fn next_report(&self) -> io::Result<Option<u64>> {
         if !self.join_watch(false) {
             let ready = self.readiness.look()?;
-            if ready.is_some() { return Ok(ready); }
+            if ready.is_some() && ready != Some(LISTENER_HINT) { return Ok(ready); }
             if !self.join_watch(true) { return Ok(Some(BELL)); }
         }
-        let report = self.readiness.wait();
+        // Keep this watcher reservation across the single hint. A socket
+        // report may already be queued. BELL, EINTR and errors flow through
+        // the normal path with exactly one matching leave_watch.
+        let report = loop {
+            match self.readiness.wait() {
+                Ok(Some(LISTENER_HINT)) => (),
+                other => break other,
+            }
+        };
         self.leave_watch();
         report
     }
@@ -482,7 +517,12 @@ impl<'a> Pool<'a> {
         let Some((index, evicted)) = taken else { return };
         // Closing with unread bytes would reset the response.
         if let Some(mut linger) = evicted { let _ = linger.discard(); }
-        let turn = self.slots[index].lock().unwrap().turn;
+        let turn = {
+            let mut slot = self.slots[index].lock().unwrap();
+            // The sole acceptor cannot be asleep while admitting this peer.
+            slot.covered = true;
+            slot.turn
+        };
         self.park(Lease {
             index,
             turn,
@@ -537,6 +577,7 @@ impl<'a> Pool<'a> {
                 // Its time only moves later, so it gives it again only after a sweep that found no connection here.
                 if mem::replace(&mut slot.swept, false) { self.expect(&slot, &connection); }
                 slot.parked = Some(connection);
+                if !slot.covered { self.reschedule(); }
                 return;
             }
             let wants_write = connection.session.as_ref().map_or(false, |session| session.session.wants_write());
@@ -549,6 +590,7 @@ impl<'a> Pool<'a> {
                 connection.registered = true;
                 self.expect(&slot, &connection);
                 slot.parked = Some(connection);
+                if !is_http || !slot.covered { self.reschedule(); }
                 return;
             }
         }
@@ -665,6 +707,7 @@ impl<'a> Pool<'a> {
         if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {
             self.expect(&slot, &lease.connection);
             slot.parked = Some(lease.connection);
+            self.reschedule();
             return;
         }
         drop(slot);
@@ -754,6 +797,7 @@ impl<'a> Pool<'a> {
                 lease.connection.deferred = Some(Box::new(Pending::Completion(pending)));
                 self.expect(&slot, &lease.connection);
                 slot.parked = Some(lease.connection);
+                self.reschedule();
                 return;
             }
         }
@@ -771,6 +815,8 @@ impl<'a> Pool<'a> {
             Ok(()) => true,
             Err(error) => {
                 *self.failure.lock().unwrap() = Some(error);
+                // Admission may be blocked indefinitely even when no clients remain.
+                if let Some(wait) = self.admission_wait { wait.notify_failure(); }
                 false
             }
         }
@@ -824,6 +870,7 @@ impl<'a> Pool<'a> {
                             lease.connection.deferred = Some(Box::new(Pending::Completion(pending)));
                             self.expect(&slot, &lease.connection);
                             slot.parked = Some(lease.connection);
+                            self.reschedule();
                             return;
                         }
                     }
@@ -1007,6 +1054,7 @@ impl<'a> Pool<'a> {
     /// At exhaustion there is no successor: the slot never returns to free.
     fn retire(&self, index: usize, turn: u32) -> bool {
         let mut slot = self.slots[index].lock().unwrap();
+        slot.covered = false;
         slot.turn = identity::advance(turn);
         slot.missed = false;
         slot.turn != identity::EXHAUSTED
@@ -1028,6 +1076,7 @@ impl<'a> Pool<'a> {
         let Some(linger) = parted else { return };
         if reusable && !self.closed.load(Ordering::Acquire) {
             room.lingering.push_back(linger);
+            self.reschedule();
             return;
         }
         drop(room);
@@ -1104,17 +1153,85 @@ impl<'a> Pool<'a> {
     pub(super) fn sweep(&self, now: Instant) -> io::Result<()> {
         let failure = self.failure.lock().unwrap().take();
         if let Some(error) = failure { return Err(error); }
-        // Before that time only a stop can end a connection here.
-        let is_due = due_policy::needs_visit(self.millis(now), self.due_ms.load(Ordering::Acquire), self.may_continue());
-        if is_due && !self.is_empty() {
+        let sample = self.admission_wait.is_some();
+        // Before that time only a stop can end a connection here. Wakeable admission also samples activity,
+        // so it visits the slots every time.
+        let is_due = sample
+            || due_policy::needs_visit(self.millis(now), self.due_ms.load(Ordering::Acquire), self.may_continue());
+        let occupied = {
+            let room = self.room.lock().unwrap();
+            self.slots.len().saturating_sub(room.free.len() + room.exhausted)
+        };
+        let mut observed = 0usize;
+        let mut recent = false;
+        if is_due && occupied != 0 {
             self.due_ms.store(u64::MAX, Ordering::Release);
             for index in 0..self.slots.len() {
-                let expired = self.expire(index, now);
+                let expired = self.expire(index, now, sample, &mut observed, &mut recent);
                 if let Some(lease) = expired { self.finish(lease); }
             }
         }
+        // Only admission can increase occupancy. A missing lease was running
+        // or released during the sweep. Either warrants one more short poll.
+        if let Some(wait) = self.admission_wait {
+            wait.sample_activity(recent || observed < occupied);
+        }
         self.reap(now);
         Ok(())
+    }
+
+    /// A worker owns the deadline while executing a callback or doing I/O.
+    /// Publishing another parked lease interrupts the current wait.
+    fn reschedule(&self) {
+        if let Some(wait) = self.admission_wait {
+            if let Err(error) = wait.reschedule() {
+                *self.failure.lock().unwrap() = Some(error);
+                wait.notify_failure();
+            }
+        }
+    }
+
+    /// Keep a bounded tick for websocket, deferred and close-drain state.
+    /// Ordinary quiet sockets have a known idle cutoff and a read budget.
+    pub(super) fn next_check(&self, now: Instant, wait: &AdmissionWait) -> Option<Duration> {
+        let tick = Duration::from_millis(TICK_MILLIS);
+        let mut next = {
+            let room = self.room.lock().unwrap();
+            let close = !room.lingering.is_empty();
+            if !close && room.free.len() + room.exhausted == self.slots.len() { return None; }
+            if close { Some(tick) } else { None }
+        };
+        for slot in &self.slots {
+            let mut held = slot.lock().unwrap();
+            // Publication before this point is visible under the lock.
+            // A later ordinary park must take the armed eventfd path.
+            held.covered = false;
+            let Some(connection) = &held.parked else { continue; };
+            let elapsed = now.duration_since(connection.since);
+            if elapsed < Duration::from_millis(RECENT_HTTP_MILLIS) {
+                wait.sample_activity(true);
+                return None;
+            }
+            let left = if connection.session.is_some() || connection.deferred.is_some() {
+                tick
+            } else {
+                let idle = self.config.idle_timeout;
+                let read = self.config.read_timeout;
+                let limit = if connection.served == 0 { read } else { idle + read };
+                let until_limit = limit.checked_sub(elapsed).unwrap_or(Duration::ZERO);
+                if elapsed >= idle { tick.min(until_limit) }
+                else { (idle - elapsed).min(until_limit) }
+            };
+            next = Some(match next { Some(previous) => previous.min(left), None => left });
+        }
+        next
+    }
+
+    /// Admission alone can add a connection. With no lease or lingering
+    /// close left, there is no connection deadline to sample until accept.
+    pub(super) fn idle(&self) -> bool {
+        let room = self.room.lock().unwrap();
+        room.lingering.is_empty() && room.free.len() + room.exhausted == self.slots.len()
     }
 
     fn is_empty(&self) -> bool {
@@ -1122,8 +1239,20 @@ impl<'a> Pool<'a> {
         room.free.len() + room.exhausted == self.slots.len()
     }
 
-    fn expire(&self, index: usize, now: Instant) -> Option<Lease> {
+    fn expire(&self, index: usize, now: Instant, sample: bool,
+        observed: &mut usize, recent: &mut bool) -> Option<Lease> {
         let mut slot = self.slots[index].lock().unwrap();
+        if sample {
+            // No long wait during a sweep. Every slot participating in the
+            // next long wait is unmasked under this same lock by next_check.
+            if !slot.covered { slot.covered = true; }
+            if let Some(c) = &slot.parked {
+                *observed += 1;
+                if !*recent && now.duration_since(c.since) < Duration::from_millis(RECENT_HTTP_MILLIS) {
+                    *recent = true;
+                }
+            }
+        }
         let turn = slot.turn;
         slot.swept = slot.parked.is_none();
         let is_over = match &slot.parked {
@@ -2043,4 +2172,56 @@ fn adaptive_retires_only_uncalled_resting_workers() {
         for worker in workers { worker.join().unwrap(); }
         joined.store(true, Ordering::Release);
     });
+}
+
+#[test]
+fn idle_listener_hints_wake_once_and_never_claim_a_lease() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    let mut added = false;
+    for _ in 0..2 {
+        pool.hint_worker(listener.as_raw_fd(), &mut added).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let token = pool.readiness.wait_for_http1_test(500).unwrap().unwrap();
+        assert_eq!(token, LISTENER_HINT);
+        assert!(pool.claim(token).is_none());
+        assert_eq!(pool.readiness.look().unwrap(), None);
+        assert!(listener.accept().is_ok());
+        assert!(pool.idle());
+    }
+}
+
+#[test]
+fn scheduled_check_covers_first_read_and_followup_wait() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = ServerConfig::default();
+    config.idle_timeout = Duration::from_secs(3);
+    config.read_timeout = Duration::from_secs(2);
+    let shutdown = crate::Shutdown::new().unwrap();
+    let wait = AdmissionWait::new(listener.as_raw_fd(), &shutdown).unwrap();
+    let routes: [crate::Route; 0] = [];
+    let middleware: [crate::Middleware; 0] = [];
+    let mut pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &shutdown.stopped, 3).unwrap();
+    pool.admission_wait = Some(&wait);
+    let _first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let start = Instant::now();
+    pool.admit(stream, None, start);
+    let age = Duration::from_secs(1);
+    assert_eq!(pool.next_check(start.checked_add(age).unwrap(), &wait), Some(config.read_timeout - age));
+    pool.sweep(start.checked_add(config.read_timeout).unwrap()).unwrap();
+    assert!(pool.idle());
+    let (_client, since) = answered(&pool, &listener);
+    pool.sweep(since).unwrap();
+    assert!(wait.sampled());
+    let now = since.checked_add(age).unwrap();
+    pool.sweep(now).unwrap();
+    assert!(!wait.sampled());
+    assert_eq!(pool.next_check(now, &wait), Some(config.idle_timeout - age));
+    pool.sweep(since.checked_add(config.idle_timeout).unwrap()).unwrap();
+    assert!(pool.is_empty());
 }

@@ -295,16 +295,56 @@ def deferred_layout(text):
     raise ValueError("ambiguous deferred owner layout")
 
 
+# Keep the timer owner alive during the callback, as in the original match
+# arm. Measure its normal drop separately from callback execution. Early
+# returns and cancellation still use the original implicit destructor.
 DEFERRED_CALLBACKS = {
     "                resume()":
-        "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
-        "                resume()",
+        "                let result = {\n"
+        "                    let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
+        "                    resume()\n"
+        "                };\n"
+        "                {\n"
+        "                    let _profile = crate::profile_meter::span(&crate::profile_meter::TIMER_RESUME_DROP, 0);\n"
+        "                    drop(fd);\n"
+        "                }\n"
+        "                result",
     "            ActiveWait::Readable(stream, resume) => resume(stream),":
         "            ActiveWait::Readable(stream, resume) => {\n"
         "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
         "                resume(stream)\n"
         "            },",
 }
+
+
+# These operations are nested in existing spans. The two timer helpers are
+# shared with listener admission, so attribute only correlated HTTP events
+# to a particular continuation. Scope guards must not span a condvar wait.
+WAIT_OPERATIONS = {
+    "src/suspend.rt": (
+        ("TIMER_CREATE", "linux::timerfd_create(CLOCK_MONOTONIC, CLOSE_ON_EXEC | NONBLOCKING)"),
+        ("TIMER_ARM", "linux::timerfd_settime(descriptor.as_raw_fd() as u32, 0, Some(&value), &mut old)"),
+        ("TIMER_READ", "linux::read(fd.as_raw_fd() as u32, &mut expirations)"),
+    ),
+    "src/pool.rt": (
+        ("CLAIM_SLOT_LOCK", "self.slots.get(index)?.lock().unwrap()"),
+        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let index = room.free.pop()?"),
+        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers < WATCHERS"),
+        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers > 1"),
+        ("DEFERRED_RESERVE", "self.reserve_deferred()"),
+        ("DEFERRED_REFUND", "pending.permit.is_kind(ExtraKind::Deferred) && pending.permit.return_charge()"),
+    ),
+}
+
+
+def instrument_wait_operations(text, path):
+    for name, anchor in WAIT_OPERATIONS.get(path, ()):
+        expression, separator, suffix = anchor.partition(";\n")
+        # Parentheses also disambiguate a block on the RHS of let-else.
+        measured = ("({ let _profile = crate::profile_meter::span(&crate::profile_meter::"
+                    + name + ", 0); " + expression + " })")
+        text = replace_once(text, anchor, measured + separator + suffix)
+    return text
 
 
 # WS is a session, not a continuation of its HTTP upgrade request. This
@@ -750,9 +790,14 @@ TLS_PROVIDER = {
     "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {":
         "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {\n"
         "        let _profile = profile_tls_span(TlsPhase::Reload, 0);",
-    "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
-        "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
+    "    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
+        "    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
         "        let _profile = profile_tls_span(TlsPhase::AcceptWait, 0);",
+    "                    hinted = signal.wait(&self.listener)?;":
+        "                    hinted = {\n"
+        "                        let _profile = profile_tls_span(TlsPhase::AcceptPoll, 0);\n"
+        "                        signal.wait(&self.listener)?\n"
+        "                    };",
     "            match self.listener.accept() {":
         "            let accepted = {\n"
         "                let _profile = profile_tls_span(TlsPhase::AcceptCall, 0);\n"
@@ -766,9 +811,9 @@ TLS_PROVIDER = {
     "        let _permit = self.reserve()?;":
         "        let _permit = self.reserve()?;\n"
         "        let _permit_profile = profile_tls_span(TlsPhase::PermitHold, 0);",
-    "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+    "        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };\n"
     "        let start = Instant::try_now()?;":
-        "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+        "        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };\n"
         "        let _tls_context = profile_tls_enter(profile_tls_connection_id());\n"
         "        let _connection = profile_tls_span(TlsPhase::Connection, 0);\n"
         "        let start = Instant::try_now()?;",
@@ -1083,6 +1128,16 @@ def add_meter_proof_import(text):
                         anchor + "pub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n")
 
 
+def instrument_tls_provider(text):
+    for old, new in TLS_PROVIDER.items():
+        text = replace_once(text, old, new)
+    for old, new, count in TLS_OUTCOMES:
+        if text.count(old) != count:
+            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
+        text = text.replace(old, new)
+    return text
+
+
 def transform(root, sample_rate=16, capacity=16384):
     trace_config(sample_rate, capacity)
     stages = []
@@ -1154,21 +1209,18 @@ def transform(root, sample_rate=16, capacity=16384):
                                 "lease.connection.served.saturating_add(1));")
         for old, new in LOGICAL_COUNTERS.get(path, []):
             text = replace_once(text, old, new)
+        text = instrument_wait_operations(text, path)
         # Every span has a fixed numeric vocabulary entry in the isolated copy.
         text = number_spans(text)
         source.write_text(text)
 
     stages.extend(name for _, name in TLS_STAGES)
     stages.extend(name for _, name in GRPC_STAGES)
+    # Append only. Existing stage IDs are part of the stored trace format.
+    stages.extend(name for operations in WAIT_OPERATIONS.values() for name, _ in operations)
+    stages.append("TIMER_RESUME_DROP")
     provider = root / "packages/fang-https-openssl/src/lib.rt"
-    text = provider.read_text()
-    for old, new in TLS_PROVIDER.items():
-        text = replace_once(text, old, new)
-    for old, new, count in TLS_OUTCOMES:
-        if text.count(old) != count:
-            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
-        text = text.replace(old, new)
-    provider.write_text(text)
+    provider.write_text(instrument_tls_provider(provider.read_text()))
 
     grpc = root / "packages/fang-grpc/server/src/lib.rt"
     text = grpc.read_text()

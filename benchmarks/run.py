@@ -577,6 +577,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         "latency_ms": {
             "average": statistics.mean(times) / 1e6,
             **{f"p{p}": times[math.ceil(len(times) * p / 100) - 1] / 1e6 for p in (50, 95, 99)},
+            **({"p55": times[(len(times) * 55 + 99) // 100 - 1] / 1e6}
+               if diagnostic and diagnostic.get("include_p55") else {}),
             **({"p99.9": times[math.ceil(len(times) * 0.999) - 1] / 1e6}
                if diagnostic and diagnostic.get("extended_tail") else {}),
         } if correct else None,
@@ -630,6 +632,26 @@ def server_command(binary, diagnostic):
     return command
 
 
+# The 1,024-client sensitivity control in #578 used 8,192 descriptors.
+# Keep that headroom for reconnects, parked waits and runtime descriptors.
+HIGH_CONCURRENCY_NOFILE = 8192
+
+
+def check_descriptor_budget(report, pid):
+    if report["clients"] < 1024:
+        return
+    budget = report["descriptor_budget"] = {
+        "minimum": HIGH_CONCURRENCY_NOFILE,
+        "driver_soft": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
+        "server_soft": None,
+    }
+    # A runtime can change its own inherited limit before announcing readiness.
+    budget["server_soft"] = resource.prlimit(pid, resource.RLIMIT_NOFILE)[0]
+    for key in ("driver_soft", "server_soft"):
+        if budget[key] != resource.RLIM_INFINITY and budget[key] < HIGH_CONCURRENCY_NOFILE:
+            raise RuntimeError(f"insufficient RLIMIT_NOFILE: {key}={budget[key]}, need {HIGH_CONCURRENCY_NOFILE}")
+
+
 def sample(framework, workload, clients, mode, repetition, binaries, output, env, diagnostic=None, calibration=None):
     prefix = f"{diagnostic['variant']}-" if diagnostic else ""
     logs = output / f"{prefix}{workload}-{mode}-{clients}-{repetition}-{framework}"
@@ -662,6 +684,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                 report["shutdown"] = "started/unknown"
             try:
                 port = await_port(server, stdout)
+                check_descriptor_budget(report, server.pid)
                 for phase, count in (("readiness", 1), ("warmup", max(4, 1024 // clients))):
                     report[phase], _ = request_phase(
                         binaries["client"], port, workload, 1 if phase == "readiness" else clients,

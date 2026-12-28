@@ -160,7 +160,17 @@ a database or cryptographic provider.
 A coordinator chooses a status exactly once with `set_status(Status)`. This
 profile accepts named Status variants; the Other constructor is not accepted.
 `append(&[u8])` checks the already charged body limit before copying, and 204,
-205 and 304 reject nonempty bodies. `add_header` accepts the ordinary ASCII
+205 and 304 reject nonempty bodies.
+
+For a finished `Vec<u8>`, call `set_body_owned(bytes)` after status selection
+while the draft body is empty. The sender checks cancellation, status,
+length and **capacity** against the admitted body cap, including for HEAD.
+Refusal returns `false`, consumes the input and preserves the draft. Success
+moves the allocation into the draft. Check `publish()` separately because
+cancellation can still win. The HTTP serializer can still copy bytes into
+its wire buffer. Use `append` for borrowed or over-reserved input.
+
+`add_header` accepts the ordinary ASCII
 field grammar but rejects case-fold duplicates, framing/helper fields,
 Access-Control and Sec-WebSocket prefixes, Vary, fixed policy fields,
 standard cookies, Location and authorization/authentication/challenge fields
