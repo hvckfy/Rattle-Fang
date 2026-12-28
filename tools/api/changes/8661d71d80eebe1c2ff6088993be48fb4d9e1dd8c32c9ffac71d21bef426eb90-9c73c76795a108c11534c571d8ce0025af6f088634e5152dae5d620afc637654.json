@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "8661d71d80eebe1c2ff6088993be48fb4d9e1dd8c32c9ffac71d21bef426eb90",
+  "candidate_manifest_sha256": "9c73c76795a108c11534c571d8ce0025af6f088634e5152dae5d620afc637654",
+  "classification": "potentially_breaking",
+  "issue": 403,
+  "reason": "Introduce the separately selected experimental H2-only TLS adapter in #527: new Http2TlsStep enum and Http2TlsTransport trait with their initial variants and required methods, plus Http2Server::run_tls_h2. No existing root declaration changes; the inventory conservatively classifies the new variants and trait obligations as potentially breaking.",
+  "schema_version": 1
+}
