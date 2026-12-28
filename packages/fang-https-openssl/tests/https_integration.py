@@ -163,6 +163,10 @@ HEALTH = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; cha
 ECHO = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc"
 
 
+STREAM_HEAD = b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+STREAM_BODY = b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+
+
 def exercise(f, first, second, wrong):
     for version, name in [(ssl.TLSVersion.TLSv1_2, "TLSv1.2"), (ssl.TLSVersion.TLSv1_3, "TLSv1.3")]:
         wire, cert, selected, negotiated = f.request(GET, version=version, alpn=["http/1.1"])
@@ -198,8 +202,8 @@ def exercise(f, first, second, wrong):
     assert f.request(b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc")[0] == ECHO
     assert f.request(b"POST /echo HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")[0] == ECHO
     assert f.request(b"POST /echo HTTP/1.1\r\nHost:x\r\nContent-Length: 65\r\n\r\n")[0].startswith(b"HTTP/1.0 413")
-    assert f.request(b"POST /read-stream HTTP/1.1\r\nHost:x\r\nContent-Length: 1\r\n\r\na")[0].startswith(b"HTTP/1.0 501")
-    assert f.request(b"GET /write-stream HTTP/1.1\r\nHost:x\r\n\r\n")[0].startswith(b"HTTP/1.0 501")
+    assert f.request(b"POST /read-stream HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc")[0] == ECHO
+    assert f.request(b"GET /write-stream HTTP/1.1\r\nHost:x\r\n\r\n")[0] == STREAM_HEAD + STREAM_BODY
     head = f.request(b"HEAD /health HTTP/1.1\r\nHost:x\r\n\r\n")[0]
     assert head == b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"
     wire, cert, _, _ = f.request(b"POST /bad-reload HTTP/1.1\r\nHost:x\r\nContent-Length: 0\r\n\r\n")
@@ -299,7 +303,8 @@ def exercise_persistent(f, first, second):
     with open_tls(f) as tls, tls.makefile("rb") as reader:
         tls.sendall(GET + b"GET /write-stream HTTP/1.1\r\nHost:x\r\n\r\n")
         expect_response(reader, b"healthy")
-        assert read_response(reader)[0].startswith(b"HTTP/1.0 501")
+        assert reader.read(len(STREAM_HEAD)) == STREAM_HEAD
+        assert reader.read(len(STREAM_BODY)) == STREAM_BODY
         assert reader.read(1) == b""
     with open_tls(f) as tls, tls.makefile("rb") as reader:
         tls.sendall(GET + b"GET /defer HTTP/1.1\r\nHost:x\r\n\r\n" +
@@ -311,12 +316,10 @@ def exercise_persistent(f, first, second):
         assert reader.read(1) == b""
     for framing in (b"Content-Length: 0\r\n", b""):
         with open_tls(f) as tls, tls.makefile("rb") as reader:
-            tls.sendall(GET + b"POST /read-stream HTTP/1.1\r\nHost:x\r\n" + framing + b"\r\n"
-                        b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n")
+            tls.sendall(GET + b"POST /read-stream HTTP/1.1\r\nHost:x\r\n" + framing + b"\r\n" + CLOSE_GET)
             expect_response(reader, b"healthy")
-            status, headers, body = read_response(reader)
-            assert status.startswith(b"HTTP/1.0 501") and headers[b"connection"] == b"close"
-            assert body == b"Not Implemented\n"
+            expect_response(reader, b"")
+            expect_response(reader, b"healthy", close=True)
             assert reader.read(1) == b""
     wait_fds(f.process, baseline)
     # This synchronous transport has two workers and keeps both occupied while
@@ -365,6 +368,102 @@ def exercise_persistent(f, first, second):
     print("persistent TLS descriptor cleanup and 14 connections passed")
 
 
+def read_chunk(reader, expected):
+    size = int(reader.readline(32), 16)
+    assert size == len(expected), (size, len(expected))
+    assert reader.read(size) == expected
+    assert reader.read(2) == b"\r\n"
+
+
+def exercise_streams(f):
+    baseline = fd_count(f.process)
+    never = b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n"
+    post = b"POST /read-stream HTTP/1.1\r\nHost:x\r\n"
+    # Two distinct body encodings and a follow-up request on one TLS session.
+    with open_tls(f) as tls, tls.makefile("rb") as reader:
+        fixed = post + b"Content-Length: 64\r\n\r\n" + b"x" * 64
+        chunked = post + b"Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n"
+        for start in range(0, len(fixed), 9):
+            tls.sendall(fixed[start:start+9])
+        expect_response(reader, b"x" * 64)
+        tls.sendall(chunked[:-4])
+        tls.sendall(chunked[-4:] + CLOSE_GET)
+        expect_response(reader, b"abc")
+        expect_response(reader, b"healthy", close=True)
+        assert reader.read(1) == b""
+
+    for fields, code in ((b"Content-Length: 65\r\n\r\n", 413),
+                         (b"Transfer-Encoding: chunked\r\n\r\n41\r\n", 413),
+                         (b"Transfer-Encoding: chunked\r\n\r\nz\r\n", 400)):
+        wire = f.request(post + fields + never)[0]
+        assert wire.startswith(f"HTTP/1.0 {code} ".encode()), wire
+        assert wire.count(b"HTTP/") == 1 and b"Connection: close\r\n" in wire
+
+    with open_tls(f) as tls, tls.makefile("rb") as reader:
+        tls.sendall(b"POST /early HTTP/1.1\r\nHost:x\r\nContent-Length: 3\r\n\r\nabc" + never)
+        expect_response(reader, b"unread", close=True)
+        assert reader.read(1) == b""
+
+    head = f.request(b"HEAD /write-stream HTTP/1.1\r\nHost:x\r\n\r\n" + never)[0]
+    assert head == b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+    legacy = f.request(b"GET /write-stream HTTP/1.0\r\n\r\n")[0]
+    assert legacy.startswith(b"HTTP/1.0 500 "), legacy
+    with open_tls(f) as tls, tls.makefile("rb") as reader:
+        tls.sendall(b"GET /events HTTP/1.1\r\nHost:x\r\n\r\n" + never)
+        status, headers, _ = read_response(reader)
+        assert status == b"HTTP/1.1 200 OK\r\n"
+        assert headers[b"content-type"] == b"text/event-stream"
+        assert headers[b"connection"] == b"close" and headers[b"transfer-encoding"] == b"chunked"
+        read_chunk(reader, b"data: one\n\n")
+        # A buffered producer would wait forever for this acknowledgement.
+        release = f.request(b"POST /release HTTP/1.1\r\nHost:x\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")[0]
+        assert release.endswith(b"\r\n\r\nreleased")
+        read_chunk(reader, b"data: two\n\n")
+        read_chunk(reader, b"")
+        assert reader.read(1) == b""
+
+    # Never retain the whole body on either side of the transfer.
+    with open_tls(f) as tls, tls.makefile("rb") as reader:
+        tls.settimeout(25)
+        block = b"x" * 65536
+        blocks = 1025
+        started = time.monotonic()
+        tls.sendall(b"POST /large HTTP/1.1\r\nHost:x\r\nContent-Length: " +
+                    str(len(block) * blocks).encode() + b"\r\n\r\n")
+        for _ in range(blocks):
+            tls.sendall(block)
+        assert reader.read(len(STREAM_HEAD)) == STREAM_HEAD
+        for _ in range(blocks):
+            read_chunk(reader, block)
+        read_chunk(reader, b"")
+        assert reader.read(1) == b""
+        print(f"TLS {len(block) * blocks} bytes each way in {time.monotonic() - started:.3f}s")
+
+    with open_tls(f) as tls, tls.makefile("rb") as reader:
+        tls.sendall(b"GET /fail HTTP/1.1\r\nHost:x\r\n\r\n" + never)
+        assert reader.read(len(STREAM_HEAD)) == STREAM_HEAD
+        read_chunk(reader, b"abc")
+        try:
+            assert reader.read(1) == b"", "failed stream sent a final chunk or second response"
+        except (ssl.SSLEOFError, ConnectionResetError):
+            pass
+    with open_tls(f) as tls:
+        tls.sendall(b"GET /download HTTP/1.1\r\nHost:x\r\n\r\n")
+        assert tls.recv(1) == b"H"
+        # Disconnect while the large response is still being written.
+    with open_tls(f) as tls:
+        tls.sendall(post + b"Content-Length: 8\r\n\r\na")
+        started = time.monotonic()
+        try:
+            assert tls.recv(1) == b"", "stalled upload unexpectedly got a response"
+        except (ssl.SSLError, ConnectionResetError):
+            pass
+        delay = time.monotonic() - started
+        assert 0.4 <= delay < 4, f"unexpected streaming idle deadline {delay:.3f}s"
+    assert f.request(CLOSE_GET)[0] == HEALTH
+    wait_fds(f.process, baseline)
+
+
 def exercise_cancel(f):
     with open_tls(f) as idle, idle.makefile("rb") as idle_reader:
         idle.sendall(GET)
@@ -383,7 +482,7 @@ def main(executable):
     with tempfile.TemporaryDirectory() as temporary:
         directory = pathlib.Path(temporary)
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
-        for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("cancel", 2), ("accept-cancel", 1)):
+        for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14), ("cancel", 2), ("accept-cancel", 1)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
@@ -396,6 +495,8 @@ def main(executable):
                     exercise(f, *fingerprints, wrong)
                 elif mode == "persistent":
                     exercise_persistent(f, *fingerprints)
+                elif mode == "streams":
+                    exercise_streams(f)
                 elif mode == "cancel":
                     exercise_cancel(f)
                 expected = 0 if mode == "accept-cancel" else count

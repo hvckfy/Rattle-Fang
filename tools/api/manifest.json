@@ -7166,6 +7166,22 @@
       "path": "fang::serve_one",
       "scope": "experimental_pre_1_core"
     },
+    "fang::serve_streaming_http1_repeated|fn": {
+      "attributes": [],
+      "bindings": {
+        "BufferedHttpTransport": "crate::BufferedHttpTransport",
+        "Router": "crate::routing::Router",
+        "ServerConfig": "crate::server::ServerConfig",
+        "SocketAddr": "std::net::SocketAddr",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "pub fn serve_streaming_http1_repeated < T : BufferedHttpTransport + Send + Sync , F : Fn ( ) -> bool > ( transport : & mut T , router : & Router , peer : SocketAddr , config : & ServerConfig , max_requests : usize , may_continue : F ) -> io :: Result < ( ) >",
+      "details": {},
+      "kind": "fn",
+      "origin": "crate::serve_streaming_http1_repeated",
+      "path": "fang::serve_streaming_http1_repeated",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::testing::exchange|fn": {
       "attributes": [],
       "bindings": {

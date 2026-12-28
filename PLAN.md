@@ -390,6 +390,7 @@ Current evidence is narrower than the candidate properties: Fang's root crate op
   - **Acceptance:** Consumer tests cover valid and malformed boundaries, oversized fields/files, duplicate fields, traversal filenames, interrupted writes, and cleanup.
 
 - [x] **FANG-026: Evaluate TLS, HTTP/2, and WebSocket integrations** — Done; bounded WebSockets and optional buffered HTTPS, including explicit persistence, verified; parked TLS and HTTP/2 work remain planned
+  - **HTTP/1.1 streaming ([#620](https://github.com/hvckfy/Rattle-Fang/issues/620)):** The optional [HTTPS server](packages/fang-https-openssl/README.md#streaming-over-https) uses the native reader and stream writer for bounded uploads, chunked responses and SSE. The [TLS client](packages/fang-https-openssl/tests/https_integration.py) checks incremental delivery, large transfers and connection shutdown. WebSocket transport and TLS readiness remain separate work.
   - **Objective:** Determine whether secure and upgraded transports can be supported without unsupported guarantees.
   - **Scope:** Inspect maintained implementations against pinned Rattle/ABI, ownership, platform, dependency and proof constraints. Do not write cryptography or use unverified FFI as a security claim.
   - **Dependencies:** FANG-016, FANG-019.
