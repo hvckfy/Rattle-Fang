@@ -1,6 +1,8 @@
 """Ordinary text-only readiness record controls."""
 
+from contextlib import ExitStack
 import importlib.util
+import io
 from pathlib import Path
 import tempfile
 import unittest
@@ -136,6 +138,88 @@ class ReadinessRecordTests(unittest.TestCase):
             self.assertIsNone(reader.read(path))
             self.assertEqual(reader.offset, READINESS.READ_CHUNK_BYTES)
             self.assertEqual(reader.read(path), 8080)
+
+
+class DiagnosticTailTests(unittest.TestCase):
+    def test_short_log_and_non_utf8_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ordinary.log"
+            path.write_bytes(b"Preparing fixture.\nNotice: \xff\x1b\n")
+            with path.open("rb") as stream:
+                self.assertEqual(
+                    READINESS.diagnostic_tail(stream),
+                    "Preparing fixture.\nNotice: \ufffd\ufffd\n",
+                )
+
+    def test_exact_bound_and_truncated_tail_read(self):
+        class BoundedLog(io.BytesIO):
+            def read(self, size=-1):
+                if not 0 <= size <= READINESS.MAX_DIAGNOSTIC_BYTES:
+                    raise AssertionError("diagnostic read exceeded bound")
+                return super().read(size)
+
+        tail = b"x" * READINESS.MAX_DIAGNOSTIC_BYTES
+        self.assertEqual(READINESS.diagnostic_tail(BoundedLog(tail)), tail.decode("ascii"))
+        self.assertEqual(
+            READINESS.diagnostic_tail(BoundedLog(b"old diagnostic\n" + tail)),
+            READINESS.DIAGNOSTIC_TRUNCATED + tail.decode("ascii"),
+        )
+        self.assertEqual(READINESS.diagnostic_tail(BoundedLog(b"")), "")
+
+    def test_tail_uses_the_retained_file_handle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ordinary.log"
+            path.write_bytes(b"Original fixture diagnostic.\n")
+            with path.open("rb") as stream:
+                path.rename(Path(directory) / "old.log")
+                path.write_bytes(b"Different fixture diagnostic.\n")
+                self.assertEqual(READINESS.diagnostic_tail(stream), "Original fixture diagnostic.\n")
+
+    def test_unavailable_tail_does_not_replace_startup_error(self):
+        missing = io.BytesIO()
+        missing.close()
+        output, fallback = io.StringIO(), io.StringIO()
+        with self.assertRaisesRegex(RuntimeError, "original startup failure"):
+            try:
+                raise RuntimeError("original startup failure")
+            finally:
+                READINESS.display_diagnostic_tail(missing, output, fallback)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(fallback.getvalue(), READINESS.DIAGNOSTIC_UNAVAILABLE)
+
+    def test_unavailable_display_does_not_replace_startup_error(self):
+        closed = io.StringIO()
+        closed.close()
+        with self.assertRaisesRegex(RuntimeError, "original startup failure"):
+            try:
+                raise RuntimeError("original startup failure")
+            finally:
+                READINESS.display_diagnostic_tail(io.BytesIO(b"Preparing fixture.\n"), closed, closed)
+
+    def test_diagnostic_flush_does_not_replace_startup_error(self):
+        class FailingFlush(io.StringIO):
+            def flush(self):
+                raise OSError("ordinary diagnostic flush failure")
+
+        fallback = io.StringIO()
+        with self.assertRaisesRegex(RuntimeError, "original startup failure"):
+            try:
+                raise RuntimeError("original startup failure")
+            finally:
+                READINESS.display_diagnostic_tail(
+                    io.BytesIO(b"Preparing fixture.\n"), FailingFlush(), fallback
+                )
+        self.assertEqual(fallback.getvalue(), READINESS.DIAGNOSTIC_UNAVAILABLE)
+
+    def test_diagnostic_close_does_not_replace_startup_error(self):
+        class FailingClose:
+            def close(self):
+                raise OSError("ordinary diagnostic close failure")
+
+        with self.assertRaisesRegex(RuntimeError, "original startup failure"):
+            with ExitStack() as owned:
+                owned.callback(READINESS.close_diagnostic, FailingClose())
+                raise RuntimeError("original startup failure")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Pure readiness-record classification for the isolated Strike harness."""
+"""Bounded readiness and diagnostic log helpers for the isolated Strike harness."""
 
 MAX_RECORD_BYTES = 128
 FANG_PREFIX = b"READY "
@@ -80,3 +80,44 @@ class ReadinessLog:
             chunk = stream.read(READ_CHUNK_BYTES)
         self.offset += len(chunk)
         return self.records.feed(chunk)
+
+
+MAX_DIAGNOSTIC_BYTES = 4096
+DIAGNOSTIC_TRUNCATED = f"[Strike stderr truncated: last {MAX_DIAGNOSTIC_BYTES} bytes]\n"
+DIAGNOSTIC_UNAVAILABLE = "[Strike stderr tail unavailable]\n"
+
+
+def diagnostic_tail(stream) -> str:
+    """Read the bounded tail of the caller's already-open diagnostic file."""
+    end = stream.seek(0, 2)
+    start = max(0, end - MAX_DIAGNOSTIC_BYTES)
+    stream.seek(start)
+    count = end - start
+    data = stream.read(count)
+    if len(data) != count:
+        raise OSError("diagnostic file changed during tail read")
+    decoded = data.decode("utf-8", errors="replace")
+    safe = "".join(char if char in "\n\t" or char.isprintable() else "\ufffd"
+                   for char in decoded)
+    return (DIAGNOSTIC_TRUNCATED if start else "") + safe
+
+
+def display_diagnostic_tail(stream, output, fallback):
+    """Best-effort display only; never replace the result of the smoke test."""
+    try:
+        output.write(diagnostic_tail(stream))
+        output.flush()
+    except Exception:
+        try:
+            fallback.write(DIAGNOSTIC_UNAVAILABLE)
+            fallback.flush()
+        except Exception:
+            pass
+
+
+def close_diagnostic(stream):
+    """Close an owned diagnostic handle without replacing a smoke result."""
+    try:
+        stream.close()
+    except Exception:
+        pass
