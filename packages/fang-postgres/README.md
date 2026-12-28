@@ -24,6 +24,8 @@ Use `execute_many(sql, rows, timeout)` on an idle session or lease with 1–100 
 
 Success returns one count per input in order, either 1 or 0 for a skipped insert. A server rejection rolls back the implicit transaction. The driver returns no partial counts and waits for idle synchronization before reusing a connection. A timeout, malformed reply or disconnect can leave the outcome unknown. Never assume a retry is safe.
 
+Use `execute_many_in_transaction(sql, rows, timeout)` after `begin()` on a session or lease. The same limits and ordered counts apply. One Sync ends the batch while the transaction remains open. Commit explicitly after validating every result. An ordinary SQL error must synchronize in the failed state and requires an explicit rollback. Incomplete counts or an unexpected final state close the transport. The convenience `commit()` requires the exact COMMIT tag and idle state and retires the transport on a failed acknowledgement.
+
 ## Session synchronization
 
 Startup accepts AuthenticationOk only when its body is exactly four zero bytes and the authenticator reports completion. ParameterStatus and the optional eight-byte BackendKeyData require authentication. A second key fails. The session starts only at an idle ReadyForQuery. The caller still owns security policy and mechanism-specific stage checks.
@@ -132,9 +134,17 @@ Each reservation or lease carries a private, noncopyable permit. The [contracts 
 
 Keep the default strict reset for shared or unaudited workloads. Use `pool.with_controlled_reads(templates, cache_slots)` only for fresh sessions dedicated to one database principal. Register 1–64 exact static SQL strings starting with `SELECT ` and containing no semicolon. Audit the SQL, invoked functions, views and dependencies for session effects, including advisory locks and settings. The driver cannot infer safety from the prefix.
 
-A lease that only runs registered queries through `query`, `query_with_timeout` or `query_each` may return idle without reset. Any other SQL or transaction operation requires strict reset for the rest of that lease. A controlled exchange requires a row description, matching SELECT count and idle synchronization. A reported setting change, server error or invalid response retires the connection. No operation is replayed.
+A lease that only runs registered queries through `query`, `query_with_timeout` or `query_each` may return idle without reset. Ordinary `begin()` and unregistered SQL switch to strict reset for the rest of that lease. A controlled read requires a row description, matching SELECT count and the same transaction state. A reported setting change, server error or invalid response retires the connection. No operation is replayed.
 
 Set `cache_slots` to zero to keep unnamed statements. Values 1–16 enable a per-connection LRU keyed by SQL and ordered parameter types, including typed nulls. Hits skip Parse and still describe the portal. Eviction closes the old server statement before reusing its name. A strict reset clears the cache. PostgreSQL handles replanning. If a changed result type invalidates a prepared statement, the caller receives the error and the next checkout opens or reuses another session. Drain and recreate the pool when migrating dependencies that change the audit assumptions.
+
+### Audited transactions
+
+Call `lease.begin_controlled()` on a clean controlled lease. By default this sends `BEGIN READ ONLY`. Only exact registered reads may run until `lease.commit()` or `lease.rollback()`. Unregistered SQL and the generic command interfaces fail locally. A valid boundary requires its exact command tag, no rows and the expected ReadyForQuery state. A missing or ambiguous acknowledgement retires the session. Releasing an open transaction closes it.
+
+For a dedicated writer pool, chain `with_controlled_inserts(templates)` after `with_controlled_reads`. This enables plain BEGIN and admits only 1–64 exact audited INSERT templates through `execute_many_in_transaction`. Audit triggers, defaults and functions too. The pool preserves prepared reads across a confirmed commit or rollback. The protocol cannot detect all session-local effects. Keep strict reset when these assumptions cannot be met.
+
+`Session::stats()` and `SessionLease::stats()` report saturating per-connection counters. Exchanges count query or batch attempts after local validation, including resets and transaction boundaries. Cache hits count binds that reuse a named statement. Resets count DISCARD ALL attempts. TLS reads count calls into a live secure transport, including startup. Plaintext returns zero. Compare live snapshots on the same connection. Use a single-slot pool and check out again after release to include reset work.
 
 See the [backend examples](tests/backend.rt) and [paired measurements](../../benchmarks/sync/README.md).
 
