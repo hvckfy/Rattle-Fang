@@ -1,0 +1,73 @@
+#![dialect(Rust)]
+
+//! Single-client diagnostic for the disposable PostgreSQL TLS fixture.
+use fang_postgres::{Error, Field, Parameter, TransactionStatus};
+use fang_postgres_secure::{Config, pool};
+use std::time::{Duration, Instant};
+
+const PAGE: &str = "SELECT n::int4 FROM generate_series(1,100) AS n";
+const INSERT: &str = "INSERT INTO sync_probe VALUES ($1)";
+
+fn main() -> Result<(), Error> {
+    let timeout = Duration::from_secs(5);
+    let mut args = std::env::args();
+    args.next_bytes();
+    let mut next = || String::from_utf8(args.next_bytes().ok_or(Error::InvalidInput)?.to_vec())
+        .map_err(|_| Error::InvalidInput);
+    let path = next()?;
+    let ca = next()?;
+    let mode = next()?;
+    let buffered = match next()?.as_str() {
+        "direct" => false,
+        "buffered" => true,
+        _ => return Err(Error::InvalidInput),
+    };
+    if args.next_bytes().is_some() { return Err(Error::InvalidInput); }
+    let password = std::fs::read(path.as_str()).map_err(|_| Error::Io)?;
+    let address = "127.0.0.1:15434".parse().map_err(|_| Error::InvalidInput)?;
+    let config = Config::new(address, "localhost", &ca, "fang", "fang", &password)?.with_read_ahead(buffered);
+    let db = pool(config, 1, timeout)?.with_controlled_reads(&[PAGE], 1)?;
+    let mut lease = db.checkout(timeout)?;
+    let before = lease.stats().ok_or(Error::Closed)?;
+    let start = Instant::now();
+    for _ in 0..10 {
+        match mode.as_str() {
+            "strict" | "controlled" => {
+                if mode == "strict" { lease.begin()?; } else { lease.begin_controlled()?; }
+                let page = lease.query(PAGE, &[])?;
+                assert_eq!(page.rows.len(), 100);
+                assert_eq!(page.rows[99], vec![Field::I32(100)]);
+            }
+            "single" | "batch" => {
+                lease.begin()?;
+                lease.query("CREATE TEMP TABLE sync_probe(n int) ON COMMIT DROP", &[])?;
+                let row: &[Parameter<'_>] = &[Parameter::I32(1)];
+                if mode == "batch" {
+                    assert_eq!(lease.execute_many_in_transaction(INSERT, &[row; 100], timeout)?, vec![1u64; 100]);
+                } else {
+                    for _ in 0..100 {
+                        lease.query_command_with_timeout(INSERT, row, b"INSERT 0 1",
+                            TransactionStatus::InTransaction, timeout)?;
+                    }
+                }
+                assert_eq!(lease.query("SELECT count(*) FROM sync_probe", &[])?.rows, vec![vec![Field::I64(100)]]);
+            }
+            _ => return Err(Error::InvalidInput),
+        }
+        lease.commit()?;
+        lease.release()?;
+        lease = db.checkout(timeout)?;
+    }
+    let elapsed = start.elapsed().as_micros();
+    let after = lease.stats().ok_or(Error::Closed)?;
+    let exchanges = after.exchanges - before.exchanges;
+    let hits = after.cache_hits - before.cache_hits;
+    let resets = after.resets - before.resets;
+    let reads = after.tls_reads - before.tls_reads;
+    assert_eq!(exchanges, match mode.as_str() { "controlled" => 30, "strict" => 40, "batch" => 60, _ => 1050 });
+    assert_eq!(hits, if mode == "controlled" { 9 } else { 0 });
+    assert_eq!(resets, if mode == "controlled" { 0 } else { 10 });
+    assert!(reads > 0);
+    println!("{} {} {} {} {} {} {}", mode, buffered, exchanges, hits, resets, reads, elapsed);
+    Ok(())
+}

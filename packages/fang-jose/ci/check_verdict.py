@@ -2104,6 +2104,8 @@ FANG_SOURCE_PATHS = [
     "src/hpack_integer.rt",
     "src/hpack_table.rt",
     "src/html.rt",
+    "src/html/escaping.rt",
+    "src/http2_credit.rt",
     "src/http2_fields.rt",
     "src/http2_frame.rt",
     "src/http2_server.rt",
@@ -2111,12 +2113,15 @@ FANG_SOURCE_PATHS = [
     "src/http2_session.rt",
     "src/http2_state.rt",
     "src/input_error.rt",
+    "src/input_error/report.rt",
     "src/json.rt",
     "src/json_bounds.rt",
     "src/json_record.rt",
+    "src/json_record/summary.rt",
     "src/json_tree.rt",
     "src/lib.rt",
     "src/mime.rt",
+    "src/mime/lookup.rt",
     "src/pool.rt",
     "src/pool/completion.rt",
     "src/pool/extra_budget.rt",
@@ -2128,6 +2133,7 @@ FANG_SOURCE_PATHS = [
     "src/protocol/framing.rt",
     "src/protocol/head_lines.rt",
     "src/protocol/multipart.rt",
+    "src/protocol/unsigned.rt",
     "src/readiness.rt",
     "src/referrer_policy.rt",
     "src/request_log.rt",
@@ -2137,6 +2143,7 @@ FANG_SOURCE_PATHS = [
     "src/stream_tests.rt",
     "src/suspend.rt",
     "src/text_input.rt",
+    "src/text_input/values.rt",
     "src/trusted_proxies.rt",
     "src/websocket.rt",
     "src/worker_policy.rt"
@@ -3030,9 +3037,11 @@ def verify(value, provider, target, ledger, head):
         # proof/spec inventory, without claiming its whole runtime proved.
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
-                           ("ContextSlots.antt", "Framing.antt", "HeadLines.antt", "Lib.antt"))
+                           ("ContextSlots.antt", "Framing.antt", "HeadLines.antt", "Html.antt", "InputErrors.antt", "Lib.antt",
+                            "Mime.antt", "RecordErrors.antt", "TextInput.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("ContextSlots.antt", "Framing.antt", "HeadLines.antt", "Invariants.antt", "Lib.antt"))
+                            ("ContextSlots.antt", "Framing.antt", "HeadLines.antt", "Html.antt", "InputErrors.antt",
+                             "Invariants.antt", "Lib.antt", "Mime.antt", "TextInput.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",
@@ -3813,6 +3822,19 @@ def controls(value, provider, target, ledger, head):
                 reject("detached-extra-permit-source-" + name + "-" + suffix,
                        inputs_change(idx, lambda ids: ids.remove(identifier)),
                        "detached or ambiguous declared input: " + path)
+        # Bind the newly integrated HTTP/2 source through the same actual
+        # independent Fang consumer producers, without admitting unrelated sources.
+        credit_sources = [(path, identifier) for path, identifier in fang_inputs.items()
+                          if path.endswith("src/http2_credit.rt")]
+        require(len(credit_sources) == 1, "missing exact HTTP/2 credit source control")
+        credit_path, credit_id = credit_sources[0]
+        for name in fang_roles:
+            idx = action_index(name)
+            require(unique_input(idx, credit_path) == credit_id,
+                    "inconsistent actual HTTP/2 credit source identity")
+            reject("detached-http2-credit-source-" + name,
+                   inputs_change(idx, lambda ids: ids.remove(credit_id)),
+                   "detached or ambiguous declared input: " + credit_path)
         foreign = baseline["producer_records"]["fang_jose.rti"]["checked_inputs"]
         foreign_sources = [(p, i) for p, i in foreign.items() if p.endswith("src/policy.rt")]
         require(len(foreign_sources) == 1, "missing real extra source control")

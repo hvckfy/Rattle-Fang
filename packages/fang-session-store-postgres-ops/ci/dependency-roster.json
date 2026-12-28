@@ -154,7 +154,7 @@
     {
       "path": "packages/fang-postgres-secure/BUILD.bazel",
       "mode": "100644",
-      "sha": "c3e79b36182afbc597b135670b7175d33e7ef17b"
+      "sha": "c5f5f832ba392ebf3d0e2462d9313f3226922b8b"
     },
     {
       "path": "packages/fang-postgres-secure/MODULE.bazel",
@@ -164,7 +164,7 @@
     {
       "path": "packages/fang-postgres-secure/src/lib.rt",
       "mode": "100644",
-      "sha": "3e96b5e472e8cc8d5788220d0eb929cc8135c073"
+      "sha": "87a86548d26581d5b7f566d5b74815bce240de7f"
     },
     {
       "path": "packages/fang-postgres-secure/src/scram.rt",
@@ -204,27 +204,27 @@
     {
       "path": "packages/fang-postgres/src/accounting.rt",
       "mode": "100644",
-      "sha": "ac2eed45d22164ca7fbaa72aee92ed17aaf2a876"
+      "sha": "e9bc219e847131bfe0f8ec8047f2c6bc5d32d2f5"
     },
     {
       "path": "packages/fang-postgres/src/connection.rt",
       "mode": "100644",
-      "sha": "536dffd0841f365f359a892b58e7d68ea97ae8b1"
+      "sha": "5072c42311120339007ca3dc107ca321e24c8032"
     },
     {
       "path": "packages/fang-postgres/src/dml.rt",
       "mode": "100644",
-      "sha": "840bc2820653c241fa83e48577d18c31b9d001a0"
+      "sha": "02b6eb21ed2d6553de61622771146cb904cdb010"
     },
     {
       "path": "packages/fang-postgres/src/lib.rt",
       "mode": "100644",
-      "sha": "81cc6cc8f74d785410c21f20604d031ade1f8c77"
+      "sha": "8b7e7f9c9bef0a5fe306fac633150a4fbd2601bf"
     },
     {
       "path": "packages/fang-postgres/src/pool.rt",
       "mode": "100644",
-      "sha": "144cb2b01defb56ccc1d934973995b4d5949d2cf"
+      "sha": "9b9a82bda546e65a3893afe06aad23573eafcba1"
     },
     {
       "path": "packages/fang-postgres/src/protocol.rt",
@@ -239,7 +239,7 @@
     {
       "path": "packages/fang-postgres/src/wire.rt",
       "mode": "100644",
-      "sha": "c0b45305e9b26f2ca75eac23c9d84b3c0753f8c3"
+      "sha": "0da67bc13c282cefc38ea281366112262877e1b3"
     },
     {
       "path": "packages/fang-session-store-postgres/ci/check_authority_graph.py",
