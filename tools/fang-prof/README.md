@@ -108,6 +108,24 @@ The machine-readable timeline reports retained events, capacity drops, contended
 
 ## Deferred lifecycle and logical suffix sizes
 
+### Inspect timer and scheduler costs
+
+Use the isolated core fixture with `exercise.py --placement both`. Compare each placement with its own uninstrumented control. The ordinary library does not contain these meters.
+
+| Span | Measured interval | Limit |
+| --- | --- | --- |
+| `timer_create`, `timer_arm`, `timer_read` | Linux timer creation, programming and expiration read | The listener also uses timer helpers. Only request-correlated events identify a deferred request. |
+| `timer_resume_drop` | Dropping the owned timer after the callback returns | Excludes cancellation and early errors. This measures the destructor scope, not an observed kernel close time. |
+| `claim_slot_lock`, `take_room_lock` | Acquiring the connection slot or admission room lock | Includes lookup and lock acquisition, excludes protected work. |
+| `join_watch_lock`, `leave_watch_lock` | Acquiring the watch lock on entry and exit | Excludes the condition variable wait. |
+| `deferred_reserve`, `deferred_refund` | Requesting and returning a deferred permit | Includes policy and ledger work. A returned permit does not mean the callback finished. |
+
+For the 20 ms timer fixture, `timer_lateness_ns` reports bounds on callback delay beyond the requested wait. The kernel arms the timer between entry to and return from the arm call. Subtract the requested delay from the interval between arm return and callback start for the lower bound (at least zero), or use arm entry for the upper bound. Only complete arm, read and callback triples with the same slot, connection generation and request ordinal contribute. Missing triples produce no observation. A missing percentile is `null`.
+
+The bounds include scheduling and instrumentation overhead. They do not locate the kernel wakeup or measure exclusive CPU. Never add nested spans. New stage identifiers follow the prior vocabulary. Older traces keep their original stages without synthetic timer or lock samples.
+
+### Interpret continuation ownership
+
 Only the isolated core copy attaches a wait scope to each successfully armed parked continuation, immediately before publishing it into the slot under the slot lock. The scope owns its sampled identity and timestamp independently of the executing thread or readiness registration turn. It adds one fixed-size optional field to the existing isolated suspended record, not a second buffer, descriptor or unbounded trace queue. A `resumed` wait ends when the pending state is taken at entry to the resume path, before unregistering the wait descriptor or invoking a callback. It is not a guarantee that the callback runs or succeeds; deadline or shutdown checks can still reject the resume. A `terminal` wait ends before terminal release removes the descriptor and drops the pending state; the scope's default terminal disposition also covers disposal without an explicit resume. Failed admission or registration before publication creates no parked-wait span. This measures a userspace publication-to-resume/disposal interval, not exact timer readiness, queue dwell or exclusive off-CPU stacks.
 
 The `deferred_callback` span wraps only invocation of the owned timer or readable-socket callback inside the active wait's finish path, excluding timerfd consumption, body validation, serialization and writing. The `resume` span is the wider envelope, so durations overlap. The `deferred_buffer_copy` and `deferred_buffer_restore` spans report the logical lengths of the copied unread suffix and its restoration to worker input, including legitimate zero-byte copies. They do not measure heap allocations, allocator metadata or total process-resident bytes. The existing body-budget counters remain logical offered reservation sizes.

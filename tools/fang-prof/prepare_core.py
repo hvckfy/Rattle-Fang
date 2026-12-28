@@ -288,16 +288,56 @@ def deferred_layout(text):
     raise ValueError("ambiguous deferred owner layout")
 
 
+# Keep the timer owner alive during the callback, as in the original match
+# arm. Measure its normal drop separately from callback execution. Early
+# returns and cancellation still use the original implicit destructor.
 DEFERRED_CALLBACKS = {
     "                resume()":
-        "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
-        "                resume()",
+        "                let result = {\n"
+        "                    let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
+        "                    resume()\n"
+        "                };\n"
+        "                {\n"
+        "                    let _profile = crate::profile_meter::span(&crate::profile_meter::TIMER_RESUME_DROP, 0);\n"
+        "                    drop(fd);\n"
+        "                }\n"
+        "                result",
     "            ActiveWait::Readable(stream, resume) => resume(stream),":
         "            ActiveWait::Readable(stream, resume) => {\n"
         "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
         "                resume(stream)\n"
         "            },",
 }
+
+
+# These operations are nested in existing spans. The two timer helpers are
+# shared with listener admission, so attribute only correlated HTTP events
+# to a particular continuation. Scope guards must not span a condvar wait.
+WAIT_OPERATIONS = {
+    "src/suspend.rt": (
+        ("TIMER_CREATE", "linux::timerfd_create(CLOCK_MONOTONIC, CLOSE_ON_EXEC | NONBLOCKING)"),
+        ("TIMER_ARM", "linux::timerfd_settime(descriptor.as_raw_fd() as u32, 0, Some(&value), &mut old)"),
+        ("TIMER_READ", "linux::read(fd.as_raw_fd() as u32, &mut expirations)"),
+    ),
+    "src/pool.rt": (
+        ("CLAIM_SLOT_LOCK", "self.slots.get(index)?.lock().unwrap()"),
+        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let index = room.free.pop()?"),
+        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers < WATCHERS"),
+        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers > 1"),
+        ("DEFERRED_RESERVE", "self.reserve_deferred()"),
+        ("DEFERRED_REFUND", "pending.permit.is_kind(ExtraKind::Deferred) && pending.permit.return_charge()"),
+    ),
+}
+
+
+def instrument_wait_operations(text, path):
+    for name, anchor in WAIT_OPERATIONS.get(path, ()):
+        expression, separator, suffix = anchor.partition(";\n")
+        # Parentheses also disambiguate a block on the RHS of let-else.
+        measured = ("({ let _profile = crate::profile_meter::span(&crate::profile_meter::"
+                    + name + ", 0); " + expression + " })")
+        text = replace_once(text, anchor, measured + separator + suffix)
+    return text
 
 
 # WS is a session, not a continuation of its HTTP upgrade request. This
@@ -1162,12 +1202,16 @@ def transform(root, sample_rate=16, capacity=16384):
                                 "lease.connection.served.saturating_add(1));")
         for old, new in LOGICAL_COUNTERS.get(path, []):
             text = replace_once(text, old, new)
+        text = instrument_wait_operations(text, path)
         # Every span has a fixed numeric vocabulary entry in the isolated copy.
         text = number_spans(text)
         source.write_text(text)
 
     stages.extend(name for _, name in TLS_STAGES)
     stages.extend(name for _, name in GRPC_STAGES)
+    # Append only. Existing stage IDs are part of the stored trace format.
+    stages.extend(name for operations in WAIT_OPERATIONS.values() for name, _ in operations)
+    stages.append("TIMER_RESUME_DROP")
     provider = root / "packages/fang-https-openssl/src/lib.rt"
     provider.write_text(instrument_tls_provider(provider.read_text()))
 
