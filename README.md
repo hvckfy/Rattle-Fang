@@ -60,9 +60,9 @@ The independent experimental modules below are available from the default-branch
 
 ### Optional external process library checkout
 
-The independently maintained [rattle_process 0.1.0](https://github.com/hvckfy/rattle-process/tree/84a64e1be1fd0897bc4f53e2bfee215a895a7823) (MIT) is a Git submodule at `packages/rattle-process`, pinned to commit `84a64e1be1fd0897bc4f53e2bfee215a895a7823`. It is not a dependency of Fang's core or default build, and the Fang proof and test workflows do not build it. Its own platform and proof scope are documented upstream.
+The independently maintained [rattle_process 0.2.0](https://github.com/papaonlegs/rattle-process/tree/1d1ea2f641ecc63ecd9c342c7a3858265c6695aa) (MIT) is a Git submodule at `packages/rattle-process`, pinned to commit `1d1ea2f641ecc63ecd9c342c7a3858265c6695aa` from the original upstream repository. The version is the upstream module version. It is not a dependency of Fang's core or default build, and the Fang proof and test workflows do not build it. Its own platform and proof scope are documented upstream.
 
-A normal Fang clone remains sufficient. To fetch the optional checkout in an existing clone, run `git submodule update --init -- packages/rattle-process`; a new clone can opt in with `git clone --recurse-submodules https://github.com/hvckfy/Rattle-Fang.git`. Both use the recorded commit, not a moving upstream branch. The canonical Fang source archive contains the submodule URL and this documented pin, not the submodule's source contents; obtain the independent checkout at this commit if you need it.
+A normal Fang clone remains sufficient. In an existing clone, synchronize the recorded URL with `git submodule sync -- packages/rattle-process`, then fetch the optional checkout with `git submodule update --init -- packages/rattle-process`. A new clone can opt in with `git clone --recurse-submodules https://github.com/hvckfy/Rattle-Fang.git`. Both use the recorded commit, not a moving upstream branch. The canonical Fang source archive contains the submodule URL and this documented pin, not the submodule's source contents; obtain the independent checkout at this commit if you need it.
 
 ## Performance
 
