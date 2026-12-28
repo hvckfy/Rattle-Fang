@@ -90,10 +90,10 @@ impl Budget {
 
     // Reserve the whole frame, including tag and length word, before allocating.
     #[total]
-    pub(crate) fn body(&mut self, size: usize) -> Result<Vec<u8>, Error>
+    pub(crate) fn body(&mut self, size: usize) -> Result<usize, Error>
         ensures {
             elim result [
-                Ok bytes ↦ (length bytes ≡ size) × (size + 4 ≤ types.wire-MAX_FRAME_BYTES)
+                Ok admitted ↦ (admitted ≡ size) × (size + 4 ≤ types.wire-MAX_FRAME_BYTES)
                     × (self.new.bytes + size + 5 ≡ self.old.bytes) × (self.new.messages ≡ self.old.messages)
               | Err reason ↦ ((self.old.bytes < size + 5) ⊎ (types.wire-MAX_FRAME_BYTES < size + 4))
                     × (self.new ≡ self.old) × (reason ≡ types.Error.Limit)
@@ -102,7 +102,7 @@ impl Budget {
     {
         if size > MAX_FRAME_BYTES - 4 || size + 5 > self.bytes { return Err(Error::Limit); }
         self.bytes -= size + 5;
-        Ok(vec![0; size])
+        Ok(size)
     }
 }
 
