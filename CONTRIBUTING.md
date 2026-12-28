@@ -52,6 +52,8 @@ A newer push cancels unfinished Rattle, benchmark and archive runs of the same P
 
 The [proof cache workflow](.github/workflows/proof-cache.yml) checks the pinned Rattle standard library proofs on `master` and saves the results, keyed by the Rattle commit and Bazel version. Pull request jobs restore that cache but never save one. It contains no Fang results, so each job that runs still checks Fang's own proofs and executes its tests. If the cache is missing, for example after a toolchain update, the job checks the standard library itself and takes about eight minutes longer. Pushes to `master`, tags and manual runs do not restore the cache, so a release always gets a complete proof check.
 
+The [ordinary profiler workflow](.github/workflows/profiler.yml) allows 150 minutes for the full profiler job and 120 minutes for the revision comparison to leave room for cold verification; these are finite runner limits, not expected durations or evidence that cancelled jobs passed.
+
 ## Prepare a change
 
 1. Confirm the scope, dependencies and acceptance criteria on the claimed issue. Use the roadmap ID or issue number as the task ID.
