@@ -107,18 +107,36 @@ def program_rows(output):
     kinds = re.findall(r"^Elf file type is (EXEC|DYN) \([^\r\n]+\)$", output, re.M)
     require(len(kinds) == 1, "image_kind")
     rows = []
+    interpreter_size = None
+    saw_interpreter = False
     for line in roster(output, "Program Headers:",
                        ["Type", "Offset", "VirtAddr", "PhysAddr", "FileSiz", "MemSiz", "Flg", "Align"]):
+        if interpreter_size is not None:
+            # GNU readelf prints this auxiliary line immediately after PT_INTERP.
+            # Admit only the ordinary bounded absolute-path form; discard its text.
+            note = re.fullmatch(r" {6}\[Requesting program interpreter: (/[A-Za-z0-9._/+:-]{1,4094})\]", line)
+            require(note is not None and len(note.group(1)) + 1 <= interpreter_size,
+                    "program_interpreter_annotation")
+            interpreter_size = None
+            continue
         if not line.strip():
             break
         fields = line.split()
         require(len(fields) >= 7 and all(re.fullmatch(r"0x[0-9a-fA-F]+", value)
-                                         for value in fields[1:6] + fields[-1:]), "program_row")
+                                         for value in fields[1:6]), "program_row")
+        # GNU readelf's wide alignment column uses alternative-form hex;
+        # zero is printed as bare 0. No other bare number is a valid column.
+        require(fields[-1] == "0" or re.fullmatch(r"0x[0-9a-fA-F]+", fields[-1]), "program_row")
         flags = "".join(fields[6:-1])
         require(set(flags) <= set("RWE") and len(set(flags)) == len(flags), "program_flags")
         offset, address, _, filesz, memsz = (int(value, 16) for value in fields[1:6])
+        if fields[0] == "INTERP":
+            require(not saw_interpreter and 1 < filesz <= 4096, "program_interpreter_annotation")
+            saw_interpreter = True
+            interpreter_size = filesz
         rows.append((fields[0], offset, address, filesz, memsz, flags, int(fields[-1], 16)))
         require(len(rows) <= count, "program_count")
+    require(interpreter_size is None, "program_interpreter_annotation")
     require(len(rows) == count, "program_count")
     return "ET_" + kinds[0], rows
 

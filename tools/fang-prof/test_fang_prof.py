@@ -970,6 +970,40 @@ Symbol table '.symtab' contains 7 entries:
         for hidden in ("synthetic_", "00400100", "4194560", '"image_relative_start":', '"file_offset":'):
             self.assertNotIn(hidden, serialized)
 
+    def test_program_interpreter_annotation_and_zero_alignment(self):
+        # Pure readelf grammar shapes, not captured output from a real image.
+        interp = "  INTERP 0x000080 0x0000000000400080 0x0000000000400080 0x000012 0x000012 R 0x1"
+        note = "      [Requesting program interpreter: /synthetic/loader]"
+        source = self.PROGRAMS.replace("2 program headers", "3 program headers")
+        source = source.replace("  LOAD ", interp + "\n" + note + "\n  LOAD ").replace("RW 0x10", "RW 0")
+        kind, programs = elf_profile_oracle.program_rows(source)
+        self.assertEqual(len(programs), 3)
+        self.assertEqual((programs[0][0], programs[1][0], programs[2][-1]), ("INTERP", "LOAD", 0))
+        _, _, sections, symbols = self.parsed()
+        report = self.report()
+        report["load_segments"][0]["program_index"] = 1
+        receipt = elf_profile_oracle.selected_projection(report, kind, programs, sections, symbols)
+        self.assertEqual((receipt["program_rows"], receipt["load_rows"]), (3, 1))
+        self.assertEqual(receipt["coverage_bytes"], report["coverage_bytes"])
+        self.assertNotIn("/synthetic/loader", json.dumps(programs))
+        self.assertNotIn("/synthetic/loader", json.dumps(receipt))
+
+        invalid = {
+            "missing": source.replace(note + "\n", ""),
+            "duplicate_note": source.replace(note, note + "\n" + note),
+            "orphan_note": self.PROGRAMS.replace("  LOAD ", note + "\n  LOAD "),
+            "incorrect_indent": source.replace(note, " " + note),
+            "excess_length": source.replace("/synthetic/loader", "/synthetic/loader-long"),
+            "unsupported_text": source.replace("/synthetic/loader", "/synthetic/loader "),
+            "duplicate_interp": source.replace("3 program headers", "4 program headers").replace(
+                interp + "\n" + note, interp + "\n" + note + "\n" + interp + "\n" + note),
+            "bare_nonzero_alignment": source.replace("RW 0\n", "RW 2\n"),
+            "bare_offset": source.replace("LOAD 0x000000", "LOAD 0"),
+        }
+        for label, malformed in invalid.items():
+            with self.subTest(case=label), self.assertRaises(elf_profile_oracle.Unavailable):
+                elf_profile_oracle.program_rows(malformed)
+
     def test_incomplete_or_unmatched_tables_do_not_establish_a_match(self):
         with self.assertRaises(elf_profile_oracle.Unavailable):
             elf_profile_oracle.program_rows(self.PROGRAMS.replace("2 program headers", "3 program headers"))
