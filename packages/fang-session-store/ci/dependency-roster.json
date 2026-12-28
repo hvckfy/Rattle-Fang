@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "policy": "Exact source pins from f70b6f570f7e798e04aa18d544b4a60d7c736b43 with fang-postgres updated to 220018c32e0375b8da0f5b1c89324dae63d64055 for #652. Any source change requires independent repin.",
+  "policy": "Exact source pins from f70b6f570f7e798e04aa18d544b4a60d7c736b43 with fang-postgres updated to 9793f0dbe861d9e8d2b20bc3de0e970a9bab052d for #657. Any source change requires independent repin.",
   "rows": [
     {
       "path": "packages/fang-api-auth/.bazelrc",
@@ -180,7 +180,7 @@
     {
       "path": "packages/fang-postgres/src/connection.rt",
       "mode": "100644",
-      "sha": "5072c42311120339007ca3dc107ca321e24c8032"
+      "sha": "acbc89d3c7c04a8c8c213b7827857af6572f2cb4"
     },
     {
       "path": "packages/fang-postgres/src/dml.rt",
@@ -195,7 +195,7 @@
     {
       "path": "packages/fang-postgres/src/pool.rt",
       "mode": "100644",
-      "sha": "9b9a82bda546e65a3893afe06aad23573eafcba1"
+      "sha": "04368e51a40e7586b1eb132edb033cef230f02a1"
     },
     {
       "path": "packages/fang-postgres/src/protocol.rt",
@@ -210,7 +210,7 @@
     {
       "path": "packages/fang-postgres/src/wire.rt",
       "mode": "100644",
-      "sha": "0da67bc13c282cefc38ea281366112262877e1b3"
+      "sha": "173450c221be34e45745aac59146881681e426ce"
     },
     {
       "path": "packages/fang-session/.bazelversion",
