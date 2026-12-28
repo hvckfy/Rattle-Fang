@@ -35,8 +35,11 @@ INJECTIONS = {
         (HEAD_LOOP, "HEAD_BUFFER", "0"),
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
-        ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
+        ("        let count = stream.read_with_timeout(&mut request.body[offset..], read_left(start, config)?).ok()?;", "SOCKET_BODY_READ", "0"),
         ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
+         "SOCKET_WRITE", "wire.len()"),
+        # An ordinary buffered response has its own sender. Neither calls the other.
+        ("fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
@@ -83,7 +86,7 @@ INJECTIONS = {
         ("        let source = active.fd();\n        let buffered = input.bytes[input.next..input.end].to_vec();", "DEFERRED_BUFFER_COPY", "0"),
         ("        input.end = buffered.len();\n        input.bytes[..input.end].copy_from_slice(&buffered);", "DEFERRED_BUFFER_RESTORE", "0"),
         ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {", "RESUME", "0"),
-        ("            let served = lease.connection.served;\n            let start = lease.connection.since;", "EXCHANGE", "0"),
+        ("            let served = lease.connection.served;", "EXCHANGE", "0"),
     ],
     "src/websocket.rt": [
         ("pub(super) fn feed(&mut self, input: &[u8]) -> Result<(usize, Option<FrameEvent>), FrameError> {", "WS_DECODER_FEED", "input.len()"),
@@ -149,8 +152,7 @@ SPECIAL = {
     "EXCHANGE": (
         "            let served = lease.connection.served;\n"
         "            let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, served.saturating_add(1));\n"
-        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EXCHANGE, 0);\n"
-        "            let start = lease.connection.since;"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EXCHANGE, 0);"
     ),
     "RESUME": (
         "fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {\n"
@@ -164,8 +166,7 @@ SPECIAL = {
     "SOCKET_BODY_READ": (
         "        let count = {\n"
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::SOCKET_BODY_READ, request.body.len() - offset);\n"
-        "            stream.read_with_timeout(&mut request.body[offset..],\n"
-        "                remaining(start, config.read_timeout, config.idle_timeout)?).ok()?\n"
+        "            stream.read_with_timeout(&mut request.body[offset..], read_left(start, config)?).ok()?\n"
         "        };"
     ),
     "CONTEXT_PRE": (
@@ -675,11 +676,13 @@ TLS_CORE = {
         "                }\n"
         "                got\n"
         "            };",
-    "        let start = Instant::try_now()?;\n        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)":
+    "        let start = Instant::try_now()?;\n        let mut read_start = Some(start);\n"
+    "        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)":
         "        let start = Instant::try_now()?;\n"
+        "        let mut read_start = Some(start);\n"
         "        let _tls_context = crate::profile_meter::enter_tls_request(index + 1);\n"
         "        let _tls_exchange = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::Exchange, 0);\n"
-        "        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)",
+        "        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)",
     "    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;":
         "    let mut offset = {\n"
         "        let mut span = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::BodyCopy, 0);\n"
@@ -1156,7 +1159,8 @@ def transform(root, sample_rate=16, capacity=16384):
                           ("ROUTE_LOOKUP", "DISPATCH", "SOCKET_FILL") else "    ")
                 replacement = anchor + f"\n{indent}let _profile = crate::profile_meter::span(&crate::profile_meter::{stage}, {size});"
             text = replace_mod_calls(text, anchor, replacement) if stage == "EPOLL_CTL_MOD" else replace_once(text, anchor, replacement)
-            stages.append(stage)
+            if stage not in stages:
+                stages.append(stage)
         if path == "src/lib.rt":
             for old, new in TLS_CORE.items():
                 text = replace_once(text, old, new)
