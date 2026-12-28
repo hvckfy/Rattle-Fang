@@ -124,7 +124,7 @@ candidate adds an explicitly configured fixed-concurrent HTTP/1 listener, not
 another kind of synchronous deferred callback. Fresh hosted verification of
 this exact source, proofs, native wire/ownership cases and matched performance
 is required before release. It does not activate on ordinary fixed, adaptive,
-serial, HTTP/2 or buffered HTTPS serving. The old timer/readable continuation
+serial, HTTP/2 or HTTPS serving. The old timer/readable continuation
 API is unchanged.
 
 Register a buffered-request route with

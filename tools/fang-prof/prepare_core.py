@@ -635,11 +635,11 @@ TLS_CORE = {
         "                }\n"
         "                got\n"
         "            };",
-    "        let start = Instant::try_now()?;\n        let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)":
+    "        let start = Instant::try_now()?;\n        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)":
         "        let start = Instant::try_now()?;\n"
         "        let _tls_context = crate::profile_meter::enter_tls_request(index + 1);\n"
         "        let _tls_exchange = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::Exchange, 0);\n"
-        "        let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)",
+        "        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)",
     "    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;":
         "    let mut offset = {\n"
         "        let mut span = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::BodyCopy, 0);\n"

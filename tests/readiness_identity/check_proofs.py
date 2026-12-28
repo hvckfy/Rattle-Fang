@@ -74,9 +74,8 @@ CRASH_LINE = LINE_PREFIX + (
     r"(?:INFO:[ \t]*)?(?:fatal\b|panic(?:ked)?\b|thread .+ panicked\b|internal (?:compiler )?error\b"
     r"|segmentation fault\b|killed\b|traceback \(most recent call last\):|exception in thread\b)"
 )
-# Exact native inventory of this root revision: the independently observed
-# 293 existing root cases plus the 15 completion/route/ownership cases.
-# Adding or removing a root native test requires an intentional update.
+# Keep the exact root test names in sorted order. Update the independent
+# count in shard_gate.py when adding or removing a native test.
 NATIVE_NAMES = (
     "fang::a_full_send_buffer_does_not_change_the_response",
     "fang::body_budget::a_growing_reservation_doubles_up_to_the_body_limit",
@@ -95,6 +94,8 @@ NATIVE_NAMES = (
     "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_its_own_deadline",
     "fang::buffered_transport_tests::repeated_transport_preserves_pipeline_and_closes_at_limit",
     "fang::buffered_transport_tests::repeated_transport_rejects_unsupported_routes_and_pipeline",
+    "fang::buffered_transport_tests::streaming_transport_handles_partial_io_and_a_terminal_producer",
+    "fang::buffered_transport_tests::streaming_transport_rejects_bad_writes_and_never_terminates_a_failed_stream",
     "fang::closed_admission_after_write_preserves_response_with_kernel_tail",
     "fang::closed_admission_before_chunked_dispatch_leaves_next_request_unread",
     "fang::closed_admission_before_followup_body_read_leaves_body_suffix_unread",

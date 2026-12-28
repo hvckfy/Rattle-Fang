@@ -1,9 +1,7 @@
 //! Request bodies that a handler reads while they arrive.
 
 use crate::protocol::{ChunkError, Chunks, Head};
-use crate::{remaining, Input, MAX_STREAM_LIMIT};
-use std::io::Read;
-use std::net::TcpStream;
+use crate::{remaining, Input, StreamTransport, MAX_STREAM_LIMIT};
 use std::time::{Duration, Instant};
 
 const MAX_SECONDS: u64 = 86400;
@@ -40,7 +38,7 @@ pub enum BodyError {
 }
 
 struct Wire<'a> {
-    stream: &'a mut TcpStream,
+    stream: StreamTransport<'a>,
     input: &'a mut Input,
     start: Instant,
     time: Duration,
@@ -62,10 +60,9 @@ impl<'a> Wire<'a> {
             self.input.next += count;
             return Ok(count);
         }
-        if self.stream.set_read_timeout(Some(timeout)).is_err() { return Err(BodyError::Interrupted); }
-        match self.stream.read(buffer) {
-            Ok(0) | Err(_) => Err(BodyError::Interrupted),
-            Ok(count) => Ok(count),
+        match self.stream.read_with_timeout(buffer, timeout) {
+            Ok(count) if count > 0 && count <= buffer.len() => Ok(count),
+            _ => Err(BodyError::Interrupted),
         }
     }
 
@@ -74,7 +71,9 @@ impl<'a> Wire<'a> {
         if self.input.next == self.input.end {
             if !may_wait { return Ok(None); }
             let timeout = self.wait()?;
-            if self.input.fill(self.stream, timeout).is_none() { return Err(BodyError::Interrupted); }
+            let count = self.stream.read_with_timeout(&mut self.input.bytes, timeout)
+                .map_err(|_| BodyError::Interrupted)?;
+            self.input.filled(count).ok_or(BodyError::Interrupted)?;
         }
         let byte = self.input.bytes[self.input.next];
         self.input.next += 1;
@@ -108,7 +107,7 @@ impl<'a> BodyReader<'a> {
     }
 
     /// Read the body that follows `head`. A declared length must already be within the limit.
-    pub(super) fn wire(stream: &'a mut TcpStream, input: &'a mut Input, head: &Head, limits: BodyLimits,
+    pub(super) fn wire(stream: StreamTransport<'a>, input: &'a mut Input, head: &Head, limits: BodyLimits,
         idle: Duration) -> Option<Self> {
         let wire = Wire { stream, input, start: Instant::try_now().ok()?, time: limits.time, idle };
         let source = if head.chunked() { Source::Chunked(wire, Chunks::new(limits.bytes), limits.bytes) }
@@ -178,8 +177,8 @@ impl<'a> BodyReader<'a> {
 #[cfg(test)]
 fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize) -> (Vec<u8>, Option<BodyError>, usize) {
     use crate::protocol::Progress;
-    use std::io::Write;
-    use std::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
 
     let mut parsed = Head::new(true);
     for &byte in head {
@@ -195,7 +194,8 @@ fn read_split(head: &[u8], wire: &[u8], split: usize, size: usize, limit: usize)
     let limits = BodyLimits { bytes: limit, time: Duration::from_secs(5) };
     let mut body = Vec::new();
     let failure = {
-        let mut reader = BodyReader::wire(&mut stream, &mut input, &parsed, limits, Duration::from_secs(5)).unwrap();
+        let mut reader = BodyReader::wire(StreamTransport::Tcp(&mut stream), &mut input, &parsed, limits,
+            Duration::from_secs(5)).unwrap();
         let mut buffer = vec![0; size];
         assert!(matches!(reader.read(&mut []), Ok(0)));
         while let Ok(count) = reader.read(&mut buffer) {
