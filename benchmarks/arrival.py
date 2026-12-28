@@ -17,12 +17,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import controlled
 import run
 
+# Server CPUs, client CPUs.
+PLACES = {"4+4": ([0, 1, 2, 3], [4, 5, 6, 7]), "2+2": ([0, 1], [2, 3]), "shared 4": ([0, 1, 2, 3], [0, 1, 2, 3])}
 GROUPS = {
-    # name: (placement, mode, clients, requests, handler wait in ms)
-    "shared": [("shared", "keep-alive", clients, 65536, None) for clients in (16, 64, 256, 1024)],
-    "split": [("split", "keep-alive", clients, 65536, None) for clients in (16, 64, 256, 1024)],
-    "connect": [(place, "new-tcp", clients, 32768, None) for place in ("shared", "split") for clients in (16, 256)],
-    "slow": [("shared", mode, clients, 16384, 1) for mode in ("keep-alive", "new-tcp") for clients in (16, 256)],
+    # (placement, mode, clients, requests, handler wait in ms)
+    "keep": [(place, "keep-alive", clients, 65536, None) for place in PLACES for clients in (16, 64, 256)],
+    "many": [(place, "keep-alive", 1024, 65536, None) for place in PLACES],
+    "connect": [(place, "new-tcp", clients, 32768, None) for place in PLACES for clients in (16, 256)],
+    "slow": [("4+4", mode, clients, 16384, 1) for mode in ("keep-alive", "new-tcp") for clients in (16, 256)],
 }
 METRICS = {
     "requests_per_second": "Req/s", "server_cpu_us_per_request": "Server CPU/req", "p50_ms": "P50", "p99_ms": "P99",
@@ -45,13 +47,13 @@ def main():
     parser.add_argument("--head", required=True)
     parser.add_argument("--group", choices=GROUPS, required=True)
     parser.add_argument("--repetitions", type=int, default=12)
+    parser.add_argument("--only", help="keep the cells whose name contains this text")
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     binaries, images, renew = controlled.copy_builds(args.bin_dir.resolve(), dict(base=args.base, head=args.head))
     cpus = sorted(os.sched_getaffinity(0))
-    places = run.placements(cpus)
     env = dict(os.environ, GOMAXPROCS=str(len(cpus)))
     samples = {}
     for repetition in range(1, args.repetitions + 1):
@@ -59,10 +61,11 @@ def main():
         order = [controlled.ARMS[index] for index in controlled.SQUARE[(repetition - 1) % 4]]
         for cell in GROUPS[args.group]:
             place, mode, clients, requests, wait = cell
+            if args.only and args.only not in f"{place} {mode} {clients}":
+                continue
             for arm in order:
-                options = dict(variant=place + (f"-wait{wait}" if wait else ""), requests=requests, stagger_ms=0, trace=False)
-                if place != "shared":
-                    options["cpus"] = places[place]
+                options = dict(variant=place.replace(" ", "") + (f"-wait{wait}" if wait else ""), requests=requests,
+                               stagger_ms=0, trace=False, cpus=dict(zip(("server", "client"), PLACES[place])))
                 if wait:
                     options["wait_ms"] = wait
                 row = run.sample(arm, "plaintext", clients, mode, repetition, binaries, args.output, env, options)
@@ -75,8 +78,7 @@ def main():
     model = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                   if line.startswith("model name")), "unknown")
     lines = [f"## {args.group} · {model} · {len(cpus)} CPUs · {args.repetitions} repetitions", "",
-             f"Base `{args.base[:8]}` · head `{args.head[:8]}` · placements "
-             + "; ".join(f"{name}: server {place['server']}, client {place['client']}" for name, place in places.items()), "",
+             f"Base `{args.base[:8]}` · head `{args.head[:8]}`", "",
              "| Cell | Values | " + " | ".join(METRICS.values()) + " |", "| --- | --- |" + " ---: |" * len(METRICS)]
     result = []
     for cell, repetitions in samples.items():
