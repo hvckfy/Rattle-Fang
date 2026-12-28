@@ -56,6 +56,10 @@ Use `traffic.py` to check whether changes to shared code affect existing applica
 python3 -I traffic.py "$REFERENCE_SERVER" "$CANDIDATE_SERVER" "$CLIENT" "$OUTPUT"
 ```
 
-The [loopback harness](../run.py) checks status, body, connections, request count and shutdown. It assigns two logical CPUs to the server and two others to the client. Each workload runs four pairs, alternating which server goes first. Keep-alive uses 65,536 requests with up to 16 per connection at 16, 256 and 1,024 clients. New TCP uses 8,192 requests at 16 clients. Mixed traffic alternates immediate plaintext with deferred JSON (1 ms) over 16,384 requests at 256 clients.
+The [loopback harness](../run.py) checks status, body, connections, request count and shutdown. It assigns two logical CPUs to the server and two others to the client. With two servers, each workload runs four pairs, alternating which server goes first. Pass `--axum "$AXUM_SERVER"` to include the [pinned Axum server](../axum/Cargo.toml) built with `cargo build --locked --release`. The three-server run uses all six orders for every workload. The mixed route uses Tokio timers in Axum and deferred responses in Fang.
+
+Prefer a dedicated Linux network namespace with only loopback for these runs. The full matrix can exhaust a shared connection tracking table. Where Linux exposes its occupancy, the driver waits for headroom between samples and refuses to proceed after three minutes. A timeout invalidates the run. Keep its logs and restart in a fresh output directory.
+
+Keep-alive uses 65,536 requests with up to 16 per connection at 16, 256 and 1,024 clients. New TCP uses 8,192 requests at 16 clients. Mixed traffic alternates immediate plaintext with deferred JSON (1 ms) over 16,384 requests at 256 clients.
 
 Read `metrics` in `samples.jsonl` for throughput, latency in milliseconds, CPU time per request and peak process RSS in MiB. Keep each sample's `measurement.json` for raw nanoseconds. The JSON route returns static bytes and does not exercise `JsonBuffer`.
