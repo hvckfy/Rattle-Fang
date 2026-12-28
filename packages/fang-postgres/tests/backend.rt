@@ -466,6 +466,69 @@ fn audited_writes() -> Result<(), Error> {
     Ok(())
 }
 
+const BEGIN_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ WRITE";
+const SCOPED_INSERT: &str = "INSERT INTO public.scoped_items VALUES ($1) ON CONFLICT DO NOTHING";
+const SCOPED_COUNT: &str = "SELECT count(*) FROM public.scoped_items";
+
+fn scoped_round<S: CountedSessionOperations>(db: &mut S, commit: bool) -> Result<(), Error> {
+    let active = TransactionStatus::InTransaction;
+    db.query_command_with_timeout(BEGIN_WRITE, &[], b"BEGIN", active, TIMEOUT)?;
+    assert_eq!(db.query("SELECT 42", &[]), Err(Error::TransactionState));
+    let p = &[Parameter::I32(1)];
+    assert_eq!(db.query_dml_with_timeout("INSERT INTO public.scoped_items VALUES (2)", &[],
+        DmlPolicy::InsertOne, active, TIMEOUT), Err(Error::InvalidInput));
+    assert_eq!(db.query_dml_with_timeout(SCOPED_INSERT, p, DmlPolicy::InsertOne,
+        TransactionStatus::Idle, TIMEOUT), Err(Error::InvalidInput));
+    assert_eq!(db.query_dml_with_timeout(SCOPED_INSERT, p, DmlPolicy::Delete { minimum: 0, maximum: 1 },
+        active, TIMEOUT), Err(Error::InvalidInput));
+    for count in [1u64, 0] {
+        let reply = db.query_dml_with_timeout(SCOPED_INSERT, p, DmlPolicy::InsertOne, active, TIMEOUT)?;
+        assert_eq!(reply, DmlResult { affected_rows: count, status: active });
+    }
+    assert_eq!(db.query(SCOPED_COUNT, &[])?.rows, vec![vec![Field::I64(1)]]);
+    if commit {
+        db.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle, TIMEOUT)?;
+    } else {
+        db.query_command_with_timeout("ROLLBACK", &[], b"ROLLBACK", TransactionStatus::Idle, TIMEOUT)?;
+    }
+    Ok(())
+}
+
+fn scoped_writes() -> Result<(), Error> {
+    let mut observer = connect()?;
+    observer.query("CREATE TABLE public.scoped_items(n int PRIMARY KEY)", &[])?;
+    let pool = Pool::loopback_trust(PORT, "fang", "fang", 1, TIMEOUT)?
+        .with_controlled_reads(&[SCOPED_COUNT], 1)?.with_scoped_inserts(&[SCOPED_INSERT])?;
+    for commit in [false, true] {
+        let mut lease = pool.checkout(TIMEOUT)?;
+        let before = lease.stats().unwrap();
+        scoped_round(&mut lease, commit)?;
+        let after = lease.release_with_stats()?;
+        assert_eq!(after.exchanges - before.exchanges, 5);
+        assert!(after.exchange_ns >= before.exchange_ns);
+        assert_eq!(after.cache_hits, if commit { 1 } else { 0 });
+        assert_eq!(after.resets, 0);
+        let visible = if commit { 1 } else { 0 };
+        assert_eq!(observer.query(SCOPED_COUNT, &[])?.rows, vec![vec![Field::I64(visible)]]);
+    }
+    let mut lease = pool.checkout(TIMEOUT)?;
+    lease.begin()?;
+    lease.rollback()?;
+    let strict = lease.release_with_stats()?;
+    assert_eq!(strict.exchanges, 13);
+    assert_eq!(strict.resets, 1);
+    let mut lease = pool.checkout(TIMEOUT)?;
+    assert_eq!(lease.stats(), Some(strict));
+    lease.query_command_with_timeout(BEGIN_WRITE, &[], b"BEGIN", TransactionStatus::InTransaction, TIMEOUT)?;
+    assert_eq!(lease.query_command_with_timeout("COMMIT", &[], b"COMMIT", TransactionStatus::Idle,
+        Duration::ZERO), Err(Error::InvalidInput));
+    assert_eq!(lease.transaction_status(), None);
+    assert_eq!(lease.release(), Err(Error::TransactionState));
+    assert_eq!(pool.checkout(TIMEOUT)?.stats().unwrap().exchanges, 0);
+    observer.query("DROP TABLE public.scoped_items", &[])?;
+    Ok(())
+}
+
 fn atomic_insert_batch() -> Result<(), Error> {
     let mut conn = connect()?;
     conn.query("CREATE TEMP TABLE batch_items(n int PRIMARY KEY)", &[])?;
@@ -499,6 +562,7 @@ fn atomic_insert_batch() -> Result<(), Error> {
 fn main() -> Result<(), Error> {
     audited_transactions()?;
     audited_writes()?;
+    scoped_writes()?;
     controlled_reads()?;
     changed_result_type_retires_cached_session()?;
     atomic_insert_batch()?;

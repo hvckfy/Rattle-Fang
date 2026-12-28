@@ -49,7 +49,7 @@ fn source_pair() -> (TcpStream, TcpStream) {
     (peer, source)
 }
 
-pub(super) fn input() -> Input { Input { bytes: [0; 1024], next: 0, end: 0 } }
+pub(super) fn input() -> Input { Input { bytes: [0; 1024], next: 0, end: 0, seen: None } }
 
 fn deferred_reply(source: TcpStream, flag: Arc<AtomicBool>) -> Box<Reply> {
     Box::new(Reply { version: Version::V10, is_head: false,

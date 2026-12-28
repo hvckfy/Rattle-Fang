@@ -388,7 +388,7 @@ mod tests {
             let (mut client, stream) = requested(&listener);
             pool.admit(stream, None, Instant::now());
             let first = pool.readiness.wait().unwrap().unwrap();
-            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+            let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
             pool.serve(pool.claim(first).unwrap(), &mut input);
             let cell = held.lock().unwrap().take().unwrap();
             let source = cell.wake().fd();
@@ -471,7 +471,7 @@ mod tests {
                 // MOD of the peer descriptor must fail because it is absent.
                 pool.readiness.remove(lease.connection.stream.as_raw_fd()).unwrap();
             }
-            pool.park_completion(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 },
+            pool.park_completion(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None },
                 Box::new(Reply { owner, version: Version::V10, is_head: false, reuse: false, may_close: false }));
             assert_unanswered(&mut client);
             assert!(pool.is_empty());
@@ -524,7 +524,7 @@ mod tests {
             client.write_all(b"GET /health HTTP/1.1\r\nHost:x\r\n\r\nGET /held HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n").unwrap();
             let (stream, _) = listener.accept().unwrap();
             pool.admit(stream, None, Instant::now());
-            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+            let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
             // The first successful synchronous response leaves unread data
             // at the peer, so abandoning it really resets the connection.
             let started = Instant::now();
@@ -627,7 +627,7 @@ mod tests {
             let (mut client, stream) = requested(&listener);
             pool.admit(stream, None, Instant::now());
             let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
-            let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+            let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
             pool.serve(pool.claim(first).unwrap(), &mut input);
             let mut sender = handoff.lock().unwrap().take().unwrap();
             assert!(sender.set_status(Status::Created));

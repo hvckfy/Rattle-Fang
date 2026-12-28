@@ -388,7 +388,7 @@ impl<'a> Pool<'a> {
 
     /// Serve ready connections until `close`. `spare` counts the workers beyond the number of CPUs.
     pub(super) fn work(&self, spare: usize) {
-        let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+        let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
         // Fixed pools without surplus workers can never yield for crowding.
         // Adaptive pools recompute their surplus as workers join and retire.
         if self.adaptive.is_none() && spare == 0 {
@@ -397,14 +397,20 @@ impl<'a> Pool<'a> {
         }
         let mut start = Instant::try_now().ok();
         while self.step(&mut input) {
-            let is_over = match (start, Instant::try_now()) {
-                (Some(start), Ok(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
+            let now = match input.seen.take() {
+                Some(now) => Some(now),
+                None => Instant::try_now().ok(),
+            };
+            let is_over = match (start, now) {
+                (Some(start), Some(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
                 _ => true,
             };
             if !is_over { continue; }
             // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
-            if self.is_crowded(spare) { thread::yield_now(); }
-            start = Instant::try_now().ok();
+            start = if self.is_crowded(spare) {
+                thread::yield_now();
+                Instant::try_now().ok()
+            } else { now };
         }
     }
 
@@ -616,10 +622,6 @@ impl<'a> Pool<'a> {
             }
             Err(_) => return self.release(lease),
         };
-        if lease.connection.served != 0 {
-            let Ok(now) = Instant::try_now() else { return self.finish(lease) };
-            lease.connection.since = now;
-        }
         self.exchange(lease, input);
     }
 
@@ -632,7 +634,8 @@ impl<'a> Pool<'a> {
     fn exchange_from(&self, mut lease: Lease, input: &mut Input, mut followup: bool) {
         loop {
             let served = lease.connection.served;
-            let start = lease.connection.since;
+            // The first request has its read budget from accept, the others from their first wait.
+            let start = if served == 0 { Some(lease.connection.since) } else { None };
             let peer = lease.connection.peer;
             let completion = self.completion_admission(&lease);
             let next = exchange_message_mode(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
@@ -654,6 +657,7 @@ impl<'a> Pool<'a> {
             if input.next == input.end {
                 let Ok(now) = Instant::try_now() else { return self.finish(lease) };
                 lease.connection.since = now;
+                input.seen = Some(now);
                 return self.park(lease);
             }
         }
@@ -1384,7 +1388,7 @@ fn probe_listener_release(fatal: bool) {
             assert!(!pool.may_continue());
             assert!(matches!(pool.gate.try_lock(), Err(TryLockError::WouldBlock)));
             attempted.store(true, Ordering::Release);
-            assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+            assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
             assert!(TcpListener::bind(address).is_ok());
         });
         let result = pool.end_admission(probe, outcome, Duration::from_secs(60));
@@ -1417,7 +1421,7 @@ fn late_report_does_not_reach_the_next_connection_of_a_slot() {
     assert_unanswered(&mut expired);
     pool.admit(second, None, Instant::now());
     assert!(pool.claim(token).is_none());
-    assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+    assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
     let mut wire = Vec::new();
     served.read_to_end(&mut wire).unwrap();
     assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
@@ -1484,7 +1488,7 @@ fn exhausted_slot_is_empty_but_never_reused() {
     pool.admit(stream, None, Instant::now());
     assert_unanswered(&mut refused);
     assert!(pool.claim(token).is_none());
-    assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+    assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
     let mut wire = Vec::new();
     served.read_to_end(&mut wire).unwrap();
     assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
@@ -1549,7 +1553,7 @@ fn suspend_refuses_before_reserving_the_terminal_turn() {
             observed.store(true, Ordering::Release);
             Ok(Vec::new())
         }))), reuse: false, may_close: false });
-    pool.suspend(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0 }, reply);
+    pool.suspend(lease, &mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }, reply);
     assert_unanswered(&mut client);
     assert!(!called.load(Ordering::Acquire));
     assert!(pool.claim(token).is_none());
@@ -1587,7 +1591,7 @@ fn deferred_source_at_last_live_turn_retires_without_invoking_callback() {
             observed.store(true, Ordering::Release);
             Ok(Vec::new())
         }))), reuse: false, may_close: false });
-    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
     pool.suspend(lease, &mut input, reply);
     assert_eq!(pool.extra_counts(), (1, 0, false));
     assert!(pool.claim(old).is_none());
@@ -1624,7 +1628,7 @@ fn answered(pool: &Pool, listener: &std::net::TcpListener) -> (TcpStream, Instan
     client.write_all(KEPT_REQUEST).unwrap();
     let (stream, _) = listener.accept().unwrap();
     pool.admit(stream, None, Instant::now());
-    assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+    assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
     let mut wire = vec![0; KEPT_RESPONSE.len()];
     client.read_exact(&mut wire).unwrap();
     assert_eq!(wire.as_slice(), KEPT_RESPONSE);
@@ -1745,7 +1749,7 @@ fn a_stop_ends_only_the_followups_that_have_not_arrived() {
         assert_eq!(pool.is_empty(), !arrives);
         let mut expected = Vec::new();
         if arrives {
-            assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+            assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
             assert!(pool.is_empty());
             expected = b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n".to_vec();
         }
@@ -1779,7 +1783,7 @@ fn a_drain_waits_for_a_connection_that_returns_to_its_slot() {
     assert!(!pool.is_empty());
     thread::scope(|scope| {
         let drain = scope.spawn(|| pool.await_drain(end));
-        assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+        assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
         drain.join().unwrap().unwrap();
     });
     assert!(pool.is_empty());
@@ -1811,7 +1815,7 @@ fn a_request_that_arrives_while_a_worker_owns_the_connection_is_reported_again()
     assert_eq!(pool.readiness.look().unwrap(), None);
     pool.park(lease);
     let again = pool.readiness.look().unwrap().unwrap();
-    pool.serve(pool.claim(again).unwrap(), &mut Input { bytes: [0; 1024], next: 0, end: 0 });
+    pool.serve(pool.claim(again).unwrap(), &mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None });
     let mut wire = vec![0; KEPT_RESPONSE.len()];
     client.read_exact(&mut wire).unwrap();
     assert_eq!(wire.as_slice(), KEPT_RESPONSE);
@@ -1834,7 +1838,7 @@ fn requests_behind_a_full_buffer_are_served() {
     let mut requests = Vec::new();
     for _ in 0..40 { requests.extend_from_slice(request); }
     client.write_all(&requests).unwrap();
-    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
     for count in [32, 8] {
         let token = pool.readiness.look().unwrap().unwrap();
         pool.serve(pool.claim(token).unwrap(), &mut input);
@@ -1872,7 +1876,7 @@ fn a_reset_that_comes_with_a_request_frees_the_slot() {
     let middleware: [crate::Middleware; 0] = [];
     let pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &stop, 4).unwrap();
     let (mut client, _) = answered(&pool, &listener);
-    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
     client.write_all(KEPT_REQUEST).unwrap();
     let token = pool.readiness.wait().unwrap().unwrap();
     pool.serve(pool.claim(token).unwrap(), &mut input);
@@ -1909,7 +1913,7 @@ fn a_close_that_comes_with_a_request_frees_the_slot() {
     client.write_all(KEPT_REQUEST).unwrap();
     client.shutdown(Shutdown::Write).unwrap();
     await_end(&pool);
-    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
     let token = pool.readiness.look().unwrap().unwrap();
     assert_ne!(token & ENDED_TOKEN, 0);
     pool.serve(pool.claim(token).unwrap(), &mut input);
@@ -1939,7 +1943,7 @@ fn an_incomplete_followup_ends_with_the_drain() {
         let probe = pool.slots[0].lock().unwrap().parked.as_ref().unwrap().stream.try_clone().unwrap();
         client.write_all(b"POST / HTTP/1.1\r\nHost:x\r\nContent-Length: 10\r\n\r\n0123").unwrap();
         thread::scope(|scope| {
-            let worker = scope.spawn(|| pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+            let worker = scope.spawn(|| pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
             let start = Instant::now();
             while pool.slots[0].lock().unwrap().parked.is_some() || readiness::has_bytes(&probe) {
                 assert!(start.elapsed() < Duration::from_secs(5), "no worker took the request");
@@ -1964,7 +1968,7 @@ fn a_failed_wait_reaches_the_acceptor() {
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     pool.readiness = readiness::broken();
     assert!(pool.sweep(Instant::now()).is_ok());
-    assert!(!pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+    assert!(!pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
     assert!(pool.sweep(Instant::now()).is_err());
 }
 
@@ -2022,7 +2026,7 @@ fn a_new_connection_replaces_the_oldest_answered_one() {
             let room = pool.room.lock().unwrap();
             assert!(room.lingering.len() <= room.free.len());
         }
-        assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+        assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
     }
     assert!(clients[0].take_error().unwrap().is_none());
     // A sweep keeps the order.
@@ -2047,7 +2051,7 @@ fn lingering_ends_at_the_time_and_byte_limits() {
     for floods in [false, true] {
         let (mut client, stream) = requested(&listener);
         pool.admit(stream, None, Instant::now());
-        assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+        assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
         assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
@@ -2090,7 +2094,7 @@ fn a_worker_looks_for_a_ready_report_before_it_rests() {
         // Every place is taken, but nobody has come to wait yet.
         for _ in 0..WATCHERS { assert!(pool.join_watch(false)); }
         pool.admit(stream, None, Instant::now());
-        assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
+        assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
         served.store(true, Ordering::Release);
     });
     let mut wire = Vec::new();
