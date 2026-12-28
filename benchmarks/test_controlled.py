@@ -702,7 +702,10 @@ class CombineTests(unittest.TestCase):
 
             with tempfile.TemporaryDirectory() as directory, patch.object(run, "request_phase", request), \
                     patch.object(run, "await_port", return_value=1), patch.object(run, "peak_rss", return_value=run.observed(1)), \
+                    patch.object(run.resource, "getrlimit", return_value=(8192, 16384)) as driver_limit, \
+                    patch.object(run.resource, "prlimit", return_value=(12288, 16384)) as server_limit, \
                     patch.object(run.subprocess, "Popen") as server:
+                server.return_value.pid = 42
                 server.return_value.wait.return_value = 0
                 binary = Path(directory) / "binary"
                 binary.touch()
@@ -710,6 +713,14 @@ class CombineTests(unittest.TestCase):
                                  controlled.options_of(False))
             self.assertEqual((row["status"], row["reason"]), ("passed", None))
             self.assertEqual(seen, controlled.phases(clients))
+            if clients == 1024:
+                driver_limit.assert_called_once_with(run.resource.RLIMIT_NOFILE)
+                server_limit.assert_called_once_with(42, run.resource.RLIMIT_NOFILE)
+                self.assertEqual(row["descriptor_budget"], {"minimum": 8192, "driver_soft": 8192, "server_soft": 12288})
+            else:
+                driver_limit.assert_not_called()
+                server_limit.assert_not_called()
+                self.assertNotIn("descriptor_budget", row)
 
     def test_another_balanced_order_is_not_the_schedule(self):
         def exchange_copies(report):
