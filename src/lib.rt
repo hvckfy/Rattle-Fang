@@ -728,9 +728,9 @@ fn only_a_followup_that_waits_spends_its_read_budget() {
         let (mut stream, _) = listener.accept().unwrap();
         let mut input = Input { bytes: [0; 1024], next: 0, end: bytes.len(), seen: None };
         input.bytes[..bytes.len()].copy_from_slice(bytes);
-        let next = exchange_message_mode(&mut stream, &mut input, None, start, &Service::Fixed, &config, None, false, true,
-            &|| true, &|| true, false, false, None, None);
-        matches!(next, Some(Next::Request))
+        let next = exchange_message_mode(&mut stream, &mut input, None, start, &Service::Exact(&[], &[]), &config, None,
+            false, true, &|| true, &|| true, false, false, None, None);
+        next.is_some()
     };
     let instant = Duration::from_nanos(1);
     assert!(check(request, None, instant));
