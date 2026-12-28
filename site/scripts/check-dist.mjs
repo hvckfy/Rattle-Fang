@@ -71,7 +71,7 @@ for (const [name, { page }] of figures) {
 }
 
 const benchmarks = pages.get('benchmarks');
-if (benchmarks && !benchmarks.includes('table-region wide')) {
+if (benchmarks && !/class="table-region wide"[^>]*>\s*<table\b/.test(benchmarks)) {
   fail('Benchmark tables are missing their scrollable regions');
 }
 

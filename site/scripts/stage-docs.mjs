@@ -117,8 +117,9 @@ function rewriteLine(line, sourcePath, ctx) {
 function transformBody(text, sourcePath, ctx) {
   const out = [];
   let fence = null;
-  for (const rawLine of text.split('\n')) {
-    let line = rawLine;
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
     const fenceMatch = line.match(FENCE_RE);
     if (fence) {
       if (
@@ -140,6 +141,21 @@ function transformBody(text, sourcePath, ctx) {
       }
       fence = { char: marker[0], length: marker.length };
       out.push(line);
+      continue;
+    }
+    // Blank lines keep the pipe table in Markdown mode inside the HTML wrapper.
+    // Read the separator to avoid counting pipes in header labels or links.
+    const divider = lines[i + 1] ?? '';
+    if (line.startsWith('|') && /^\|(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*$/.test(divider)) {
+      const wide = divider.split('|').length - 2 > 3;
+      out.push(wide
+        ? '<div class="table-region wide" tabindex="0" role="region" aria-label="Scrollable data table">'
+        : '<div class="table-region compact">', '');
+      while (i < lines.length && lines[i].startsWith('|')) {
+        out.push(rewriteLine(lines[i++], sourcePath, ctx));
+      }
+      i--;
+      out.push('', '</div>', '');
       continue;
     }
     out.push(rewriteLine(line, sourcePath, ctx));
@@ -301,8 +317,9 @@ async function main() {
     if (doc.id === 'roadmap' && !collectAnchors(body).has(ROADMAP_BENCHMARKS_ANCHOR)) {
       body = injectRoadmapAnchor(body);
     }
-    body = transformBody(body, doc.source, ctx);
+    // Read the canonical table before adding its scrolling wrapper.
     body = await stageFigures(doc.id, body, figureDir);
+    body = transformBody(body, doc.source, ctx);
     anchorsById.set(doc.id, collectAnchors(body));
 
     const paragraph = firstParagraphText(body);

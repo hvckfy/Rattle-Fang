@@ -17,37 +17,9 @@ if (!existsSync(path.join(siteDir, 'src', 'content', 'docs'))) {
   );
 }
 
-// Keep native table semantics inside a keyboard-scrollable viewport.
-function tableRegions() {
-  function visit(node) {
-    if (!node.children) return;
-    node.children = node.children.map((child) => {
-      if (child.tagName !== 'table') {
-        visit(child);
-        return child;
-      }
-      const head = child.children.find((part) => part.tagName === 'thead');
-      const row = head?.children.find((part) => part.tagName === 'tr');
-      const cells = row?.children.filter((part) => part.tagName === 'th') ?? [];
-      const wide = cells.length > 3;
-      return {
-        type: 'element',
-        tagName: 'div',
-        properties: {
-          className: ['table-region', wide ? 'wide' : 'compact'],
-          ...(wide && { tabIndex: 0, role: 'region', ariaLabel: 'Scrollable data table' }),
-        },
-        children: [child],
-      };
-    });
-  }
-  return visit;
-}
-
 export default defineConfig({
   site: 'https://hvckfy.github.io',
   base: SITE_BASE,
-  markdown: { rehypePlugins: [tableRegions] },
   integrations: [
     starlight({
       title: 'Fang',
