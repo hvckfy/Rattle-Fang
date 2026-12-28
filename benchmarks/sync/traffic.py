@@ -12,7 +12,14 @@ import runpy
 runner = runpy.run_path(str(Path(__file__).resolve().parents[1] / "run.py"))
 
 
-def cases():
+def cases(additional=False):
+    if additional:
+        # Complete the concurrency levels of the historical Axum matrix.
+        for payload in ("plaintext", "json"):
+            yield payload, 64, "keep-alive", {}, 65536
+            for clients in (64, 256, 1024):
+                yield payload, clients, "new-tcp", {}, 8192
+        return
     for payload in ("plaintext", "json"):
         for clients in (16, 256, 1024):
             yield payload, clients, "keep-alive", {}, 65536
@@ -40,6 +47,8 @@ def main():
     for name in ("master", "candidate", "client", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--axum", type=Path)
+    parser.add_argument("--additional", action="store_true",
+                        help="run the remaining eight static workload and concurrency combinations")
     args = parser.parse_args()
     binaries = {name: getattr(args, name).resolve(strict=True) for name in ("master", "candidate", "client")}
     order = ("master", "candidate")
@@ -52,7 +61,7 @@ def main():
         parser.error("need at least four logical CPUs")
     args.output.mkdir()
     with (args.output / "samples.jsonl").open("x") as stream:
-        for payload, clients, mode, options, count in cases():
+        for payload, clients, mode, options, count in cases(args.additional):
             settings = dict(variant="traffic", requests=count, trace=False, stagger_ms=0,
                             cpus=dict(server=cpus[:2], client=cpus[2:4]), **options)
             for repetition, order in enumerate(orders, 1):
