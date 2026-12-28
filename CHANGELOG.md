@@ -29,7 +29,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
-- Link the independent MIT-licensed [`rattle_process` 0.1.0 source checkout](README.md#optional-external-process-library-checkout) as a pinned optional Git submodule. Fang's default build and runtime have no new dependency, and the canonical Fang source archive does not include the submodule contents.
+- Link the independent MIT-licensed [`rattle_process`](README.md#optional-external-process-library-checkout) module 0.2.0 from its original upstream repository as a pinned optional Git submodule. Fang's default build and runtime have no new dependency, and the canonical Fang source archive does not include the submodule contents.
 
 - The optional [build-time static asset evaluation](docs/STATIC_ASSETS_EVALUATION.md) adds an explicit bounded source generator and separate Rattle consumer example. The ordinary Fang build and runtime have no new dependency or filesystem lookup; exact hosted proof-cost and executable-size evidence is required for evaluation acceptance. See [#164](https://github.com/hvckfy/Rattle-Fang/issues/164).
 
