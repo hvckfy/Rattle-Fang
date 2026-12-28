@@ -379,6 +379,12 @@ impl<'a> Pool<'a> {
     /// Serve ready connections until `close`. `spare` counts the workers beyond the number of CPUs.
     pub(super) fn work(&self, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
+        // Fixed pools without surplus workers can never yield for crowding.
+        // Adaptive pools recompute their surplus as workers join and retire.
+        if self.adaptive.is_none() && spare == 0 {
+            while self.step(&mut input) {}
+            return;
+        }
         let mut start = Instant::try_now().ok();
         while self.step(&mut input) {
             let is_over = match (start, Instant::try_now()) {

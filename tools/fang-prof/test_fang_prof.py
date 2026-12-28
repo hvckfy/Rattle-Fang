@@ -19,6 +19,44 @@ import exercise_logical
 
 
 class ProfileTests(unittest.TestCase):
+    def test_wait_vocabulary_appends_stages_without_synthesizing_history(self):
+        names = [name.lower() for operations in prepare_core.WAIT_OPERATIONS.values() for name, _ in operations]
+        self.assertEqual(tuple(names + ["timer_resume_drop"]), exercise.WAIT_NAMES)
+        prior = exercise.CORE_NAMES[:-len(exercise.WAIT_NAMES)]
+        header = "\n".join(f"TRACE_STAGE {i} {name}" for i, name in enumerate(prior))
+        meta = "\nTRACE_META 1 4 0 0 0 0 0 0"
+        self.assertNotIn("timer_read", exercise.parse_timeline(header + meta)["stages"])
+        with self.assertRaises(RuntimeError):
+            exercise.parse_timeline(header + f"\nTRACE_STAGE {len(prior)} timer_read" + meta)
+        for path, operations in prepare_core.WAIT_OPERATIONS.items():
+            fixture = "\n".join(anchor for _, anchor in operations)
+            wrapped = prepare_core.instrument_wait_operations(fixture, path)
+            for name, _ in operations:
+                self.assertEqual(wrapped.count("profile_meter::" + name), 1)
+            for text in ("", fixture + fixture):
+                with self.assertRaises(ValueError):
+                    prepare_core.instrument_wait_operations(text, path)
+
+    def test_timer_delay_bounds_require_one_ordered_generation(self):
+        def event(stage, start, duration, generation=1):
+            return dict(stage=stage, start_ns=start, duration_ns=duration,
+                        correlation=dict(slot=7, generation=generation, ordinal=2))
+
+        arm = event("timer_arm", 10, 4)
+        read = event("timer_read", 37, 1)
+        callback = event("deferred_callback", 40, 4)
+        def bounds(*rows):
+            return exercise.timer_lateness({"events": rows}, 20)
+        result = bounds(read, callback, arm)
+        self.assertEqual(result["lower"]["p99_ns"], 6)
+        self.assertEqual(result["upper"]["p99_ns"], 10)
+        self.assertEqual(bounds(event("timer_arm", 10, 25), read, callback)["lower"]["p50_ns"], 0)
+        self.assertIsNone(bounds(arm, event("timer_read", 37, 1, 2), callback)["upper"]["p50_ns"])
+        for rows in ((arm, read, callback, callback), (arm, event("timer_read", 12, 1), callback),
+                     (arm, event("timer_read", 20, 1), event("deferred_callback", 22, 1))):
+            with self.assertRaises(ValueError):
+                bounds(*rows)
+
     def test_generated_meter_proof_import_precedes_definitions(self):
         imports = "from Rattle.core.specs.Lemmas.Auto use auto\n"
         definitions = "\npub ruleset root-default_tactic = (auto)\n"
