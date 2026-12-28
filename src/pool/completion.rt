@@ -172,7 +172,21 @@ impl CompletionSender {
             !cell.charge().permits_append(response.completion_body_len(), data.len()) {
             return false;
         }
-        response.completion_append(data)
+        response.completion_append(data, cell.charge().body_cap())
+    }
+
+    /// Move a complete body into an empty draft. Both initialized bytes and
+    /// retained capacity must fit the issuer's cap, even for HEAD. Refusal
+    /// consumes the supplied buffer and leaves the draft unchanged.
+    pub fn set_body_owned(&mut self, data: Vec<u8>) -> bool {
+        let Some(cell) = &self.cell else { return false; };
+        let Some(response) = &mut self.response else { return false; };
+        if cell.cancelled.load(Ordering::Acquire)
+            || !cell.charge().permits_append(0, data.len())
+            || data.capacity() > cell.charge().body_cap() {
+            return false;
+        }
+        response.completion_owned(data)
     }
 
     /// Add one validated application field after status selection. Protected
@@ -683,6 +697,27 @@ mod tests {
             drop(cell);
             assert_eq!(issuer.completion_counts(), (0, 0, 0, 0, 1, false));
         }
+    }
+
+    #[test]
+    fn owned_completion_checks_capacity_draft_and_cancellation() {
+        let issuer = ExtraBudget::with_completion_limits(2, 16518, 3).unwrap();
+        let open = AtomicBool::new(true);
+        let stop = AtomicBool::new(false);
+        let (mut sender, mut receiver) = pair(issuer.reserve_completion(3, &open, &stop).unwrap()).unwrap();
+        assert!(!sender.set_body_owned(Vec::with_capacity(4)));
+        assert!(sender.set_body_owned(b"abc".to_vec()));
+        assert!(!sender.set_body_owned(Vec::new()));
+        assert!(!sender.append(b"d"));
+        assert!(sender.publish().unwrap());
+        let Receive::Ready(body) = receiver.take_after_event().unwrap() else { panic!("expected response"); };
+        assert_eq!(body.bytes(), b"abc");
+        drop(body);
+        drop(receiver);
+        let (mut sender, mut receiver) = pair(issuer.reserve_completion(3, &open, &stop).unwrap()).unwrap();
+        receiver.cancel();
+        assert!(!sender.set_body_owned(b"x".to_vec()));
+        assert!(!sender.publish().unwrap());
     }
 
     #[test]

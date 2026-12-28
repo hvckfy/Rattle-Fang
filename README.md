@@ -29,7 +29,7 @@ fn main() -> io::Result<()> {
 
 ## Performance
 
-[Fang, Gin, Axum and Keratine comparisons](docs/benchmarks.md) cover matched HTTP loopback workloads and specialized diagnostics, including [blocking and owned-continuation waiting comparisons](docs/ASYNC_HANDLERS.md#hosted-evaluation-results), [CPU affinity](docs/benchmarks.md#two-cpus-each-for-server-and-client) and memory. [WebSocket diagnostics](benchmarks/websocket/README.md) are separate. Results are linked to exact revisions/runs; shared runners, client contention and different scheduling/resource policies limit general conclusions. These are not claims of universal performance superiority.
+[Fang, Gin, Axum and Keratine comparisons](docs/benchmarks.md) cover matched HTTP loopback workloads and specialized diagnostics, including [blocking and owned-continuation waiting comparisons](docs/ASYNC_HANDLERS.md#hosted-evaluation-results), [CPU affinity](docs/benchmarks.md#two-cpus-each-for-server-and-client) and memory. Separate diagnostics cover [WebSockets](benchmarks/websocket/README.md) and [sync operations](benchmarks/sync/README.md). Results are linked to exact revisions/runs; shared runners, client contention and different scheduling/resource policies limit general conclusions. These are not claims of universal performance superiority.
 
 ## Current capabilities on master
 
@@ -39,6 +39,7 @@ The hosted Linux build checks Rattle contracts and proofs. The [evidence matrix]
 
 - HTTP/1.0 and HTTP/1.1 bounded framing; fixed-length and bounded chunked requests, configurable body limits and shared allocation budget, opt-in persistence and in-order pipelining.
 - Owned `App`, exact and compiled method/path routing, raw path captures, nested groups, route modules (`Routes`) mounted below a prefix with `App::mount` or nested with `Routes::mount`, synchronous scoped middleware, request-local typed values, configurable application errors and response policies.
+- [`JsonBuffer`](docs/DESIGN.md#write-nested-json-in-one-buffer) writes nested objects and arrays directly into one vector. [`CompletionSender::set_body_owned`](docs/ASYNC_HANDLERS.md#owned-result-completion) accepts a finished vector within the route cap.
 - Headers, query parameters, cookies, URL-encoded and multipart input, typed text/integer/Boolean input, bounded JSON text, nested JSON objects and arrays, JSON writers (64 KiB by default, explicit codec ceilings up to 64 MiB and matching buffered HTTP/1 helpers), response metadata, in-memory attachments and HTML text escaping. `Status` names common REST statuses, including 205 and 304 with their empty-body framing, and `Status::from_code` accepts other registered 4xx/5xx codes that Fang does not reserve; `Response::redirect_with` chooses 301, 302, 303, 307 or 308 for a validated local `Location`, and `Response::html`/`Response::binary` send owned bytes with an explicit content type.
 
 ### Concurrency and cancellation
@@ -70,7 +71,7 @@ The independent experimental modules below are available from the default-branch
 | Module | Scope |
 | --- | --- |
 | [Redis / Valkey](packages/fang-redis/README.md) and [TLS](packages/fang-redis/tls/README.md) | Bounded RESP2 commands, authentication, pipeline, connection pool; optional authenticated TLS. |
-| [PostgreSQL](packages/fang-postgres/README.md) and [secure transport](packages/fang-postgres-secure/README.md) | Typed binary parameters/results, scoped session/lease operations, optional counted DML acknowledgement and lazy pooling (1–32 original, explicit 1–128); optional TLS and SCRAM-SHA-256. |
+| [PostgreSQL](packages/fang-postgres/README.md) and [secure transport](packages/fang-postgres-secure/README.md) | Binary UUID, owned or borrowed rows, counted DML, insert batches, opt-in prepared reads and lazy pooling (1–32 original, explicit 1–128); optional TLS and SCRAM-SHA-256. |
 | [MySQL / MariaDB](packages/fang-mysql/README.md) | Bounded server-prepared binary values/NULLs, transactions and pool; verified TLS required, caching_sha2_password only (MariaDB compatibility plugin opt-in). |
 | [SQLite](packages/fang-sqlite/README.md) | Bounded synchronous typed parameter binding and transactions over a pinned optional SQLite C engine; conditional FFI, no core dependency. |
 

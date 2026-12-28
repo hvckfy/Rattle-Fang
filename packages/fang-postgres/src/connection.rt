@@ -1,6 +1,6 @@
 use crate::accounting::{self, Budget};
 use crate::protocol::{authentication_ok, ready, Complete, Phase, Startup, StartupAction};
-use crate::{dml, wire, DmlPolicy, Error, Parameter, QueryResult};
+use crate::{dml, wire, Column, DmlPolicy, Error, FieldRef, Parameter, QueryResult};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -161,7 +161,7 @@ impl Deadline {
         Ok(())
     }
 
-    fn frame<T: Transport>(&self, stream: &mut T, budget: &mut Budget) -> Result<(u8, Vec<u8>), Error>
+    fn frame<T: Transport>(&self, stream: &mut T, budget: &mut Budget, mut body: Vec<u8>) -> Result<(u8, Vec<u8>), Error>
         ensures {
             elim result [
                 Ok frame ↦ (budget.new.messages + 1 ≡ budget.old.messages)
@@ -175,15 +175,36 @@ impl Deadline {
         let mut header = [0; 5];
         self.read(stream, &mut header)?;
         let n = wire::body_length([header[1], header[2], header[3], header[4]])?;
-        let mut body = budget.body(n)?;
+        let size = budget.body(n)?;
+        if body.capacity() < size { body = Vec::with_capacity(size); }
+        body.resize(size, 0);
         self.read(stream, &mut body)?;
         Ok((header[0], body))
     }
 }
 
+// Only pooled, explicitly registered reads can enter the LRU. A slot has
+// exactly one name on its own backend. No parameter data is retained.
+struct Statement {
+    sql: &'static str,
+    types: Vec<crate::Type>,
+    slot: usize,
+}
+
+impl Statement {
+    fn matches(&self, sql: &str, params: &[Parameter<'_>]) -> bool {
+        self.sql == sql && self.types.len() == params.len()
+            && self.types.iter().zip(params.iter()).all(|(kind, param)| *kind == param.kind())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Start { Parse, Controlled, Bind, Replace }
+
 /// A synchronous session with one query in flight, owned by its caller.
 /// A timeout, malformed response or I/O failure closes it; no statement is retried.
 pub struct Session<T: Transport> {
+    statements: Vec<Statement>,
     stream: Option<T>,
     status: TransactionStatus,
     timeout: Duration,
@@ -234,7 +255,7 @@ impl<T: Transport> Session<T> {
         let mut budget = Budget::startup();
         let mut startup = Startup::new();
         loop {
-            let (tag, body) = deadline.frame(&mut stream, &mut budget)?;
+            let (tag, body) = deadline.frame(&mut stream, &mut budget, Vec::new())?;
             match startup.receive(tag, body.len())? {
                 StartupAction::Authenticate => {
                     let ok = authentication_ok(&body)?;
@@ -249,7 +270,7 @@ impl<T: Transport> Session<T> {
                 StartupAction::Ready => {
                     let TransactionStatus::Idle = ready(&body)? else { return Err(Error::Protocol); };
                     deadline.remaining()?;
-                    return Ok(Self { stream: Some(stream), status: TransactionStatus::Idle, timeout });
+                    return Ok(Self { statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout });
                 }
             }
         }
@@ -276,6 +297,81 @@ impl<T: Transport> Session<T> {
         let deadline = Deadline::new(timeout)?;
         let (result, _) = self.query_until(wire::request(sql, parameters), &deadline, None)?;
         Ok(result)
+    }
+
+    /// Deliver validated rows one at a time. Fields borrow a reusable frame.
+    /// The returned result contains metadata and a command tag but no rows.
+    /// Treat callbacks as provisional until this method succeeds.
+    pub fn query_each<F: FnMut(&[Column], &[FieldRef<'_>]) -> Result<(), Error>>(
+        &mut self, sql: &str, parameters: &[Parameter<'_>], timeout: Duration, mut visit: F,
+    ) -> Result<QueryResult, Error> {
+        let deadline = Deadline::new(timeout)?;
+        let request = wire::request(sql, parameters)?;
+        let mut stream = self.stream.take().ok_or(Error::Closed)?;
+        let (answer, complete) = cycle(&mut stream, &deadline, &request, None, Start::Parse,
+            |body, result| visit(&result.columns, &wire::borrowed_row(body, &result.columns)?))?;
+        deadline.remaining()?;
+        let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
+        outcome?;
+        Ok(answer)
+    }
+
+    /// One trusted single-row INSERT template, one implicit transaction,
+    /// one Sync. The result order matches the binds, including conflict skips.
+    pub fn execute_many(&mut self, sql: &str, rows: &[&[Parameter<'_>]], timeout: Duration)
+        -> Result<Vec<u64>, Error> {
+        if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::TransactionState); }
+        let deadline = Deadline::new(timeout)?;
+        let request = wire::batch(sql, rows)?;
+        let mut stream = self.stream.take().ok_or(Error::Closed)?;
+        let (counts, complete) = batch_cycle(&mut stream, &deadline, &request, rows.len())?;
+        deadline.remaining()?;
+        let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
+        self.expect_status(TransactionStatus::Idle)?;
+        outcome?;
+        Ok(counts)
+    }
+
+    // Only the controlled pool supplies the static SQL and cache limit.
+    // On any server error retire both the named statements and transport.
+    // Never replay the operation after schema changes or uncertain replies.
+    pub(crate) fn controlled<F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
+        &mut self, sql: &'static str, params: &[Parameter<'_>], timeout: Duration, capacity: usize, row: F,
+    ) -> Result<QueryResult, Error> {
+        let deadline = Deadline::new(timeout)?;
+        if self.transaction_status() != Some(TransactionStatus::Idle) { return Err(Error::TransactionState); }
+        let hit = self.statements.iter().position(|entry| entry.matches(sql, params));
+        let replace = capacity > 0 && hit.is_none() && self.statements.len() == capacity;
+        let slot = match hit {
+            Some(i) => self.statements[i].slot,
+            None if replace => self.statements[0].slot,
+            None => self.statements.len(),
+        };
+        let name = [b'f', b'a', b'n', b'g', b'_', b'A' + slot as u8];
+        let id = if capacity == 0 { b"".as_slice() } else { name.as_slice() };
+        let request = wire::statement(sql, params, id, hit.is_some(), replace)?;
+        let start = if replace { Start::Replace } else if hit.is_some() { Start::Bind } else { Start::Controlled };
+        let mut stream = self.stream.take().ok_or(Error::Closed)?;
+        let (answer, complete) = cycle(&mut stream, &deadline, &request, None, start, row)?;
+        deadline.remaining()?;
+        let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
+        if !matches!(outcome, Ok(true)) || self.status != TransactionStatus::Idle
+            || !answer.command.starts_with(b"SELECT ") {
+            self.retire();
+            return Err(outcome.err().unwrap_or(Error::Protocol));
+        }
+        if capacity > 0 {
+            let entry = if let Some(i) = hit {
+                self.statements.remove(i)
+            } else {
+                if replace { self.statements.remove(0); }
+                let mut types = Vec::with_capacity(params.len());
+                for p in params { types.push(p.kind()); }
+                Statement { sql, types, slot }
+            };
+            self.statements.push(entry);
+        }
+        Ok(answer)
     }
 
     /// Execute a trusted single command with typed Bind parameters. The expected
@@ -476,6 +572,7 @@ impl<T: Transport> Session<T> {
     // (even a zero-column RowDescription is different) and the exact tag.
     pub(crate) fn discard_all(&mut self, deadline: &Deadline) -> Result<bool, Error> {
         let (answer, described_rows) = self.query_until(wire::request("DISCARD ALL", &[]), deadline, None)?;
+        self.statements.clear();
         Ok(!described_rows && answer.command.as_slice() == b"DISCARD ALL")
     }
 
@@ -499,7 +596,7 @@ impl<T: Transport> Session<T> {
     {
         let request = request?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        let (answer, complete) = cycle(&mut stream, deadline, &request, expected_command)?;
+        let (answer, complete) = cycle(&mut stream, deadline, &request, expected_command, Start::Parse, collect_row)?;
         deadline.remaining()?;
         // An ordinary SQL error also restores the stream, then reports the code.
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
@@ -580,14 +677,32 @@ impl<T: Transport> CountedSessionOperations for Session<T> {
     }
 }
 
-fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expected_command: Option<CommandCheck<'_>>)
-    -> Result<(QueryResult, Complete), Error> {
+pub(crate) fn collect_row(body: &[u8], result: &mut QueryResult) -> Result<(), Error> {
+    result.rows.push(wire::row(body, &result.columns)?);
+    Ok(())
+}
+
+fn cycle<T: Transport, F: FnMut(&[u8], &mut QueryResult) -> Result<(), Error>>(
+    stream: &mut T, deadline: &Deadline, request: &[u8], expected_command: Option<CommandCheck<'_>>,
+    start: Start, mut row: F,
+) -> Result<(QueryResult, Complete), Error> {
     deadline.write(stream, request)?;
     let mut result = QueryResult::new();
-    let mut phase = Phase::Parse;
+    let mut phase = if matches!(start, Start::Bind) { Phase::Bind } else { Phase::Parse };
+    let mut closing = matches!(start, Start::Replace);
     let mut budget = Budget::query();
+    let mut rows = 0;
+    let mut storage = Vec::new();
     loop {
-        let (tag, body) = deadline.frame(stream, &mut budget)?;
+        let (tag, body) = deadline.frame(stream, &mut budget, storage)?;
+        // A controlled read must describe rows and leave settings unchanged.
+        if matches!(tag, b'S' | b'n' | b'I') && !matches!(start, Start::Parse) { return Err(Error::Protocol); }
+        if closing && !matches!(tag, b'S' | b'N' | b'E') {
+            if tag != b'3' || !body.is_empty() { return Err(Error::Protocol); }
+            closing = false;
+            storage = body;
+            continue;
+        }
         if expected_command.is_some() && !crate::protocol::command_response_tag(tag) {
             return Err(Error::Protocol);
         }
@@ -597,6 +712,7 @@ fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expe
             b'E' => {
                 let (code, fatal) = wire::error_response(&body)?;
                 if fatal { return Err(Error::Protocol); }
+                closing = false;
                 phase = phase.fail(code)?;
             }
             b'Z' => return Ok((result, phase.finish(&body)?)),
@@ -605,30 +721,75 @@ fn cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expe
                 match tag {
                     b'T' => result.columns = wire::columns(&body)?,
                     b'D' => {
-                        accounting::admit_row(result.rows.len())?;
-                        result.rows.push(wire::row(&body, &result.columns)?);
+                        accounting::admit_row(rows)?;
+                        rows += 1;
+                        row(&body, &mut result)?;
                     }
                     b'C' => {
                         let command = wire::command(&body)?;
+                        if !matches!(start, Start::Parse) {
+                            if !command.starts_with(b"SELECT ") || dml::decimal_count(&command[7..]) != Some(rows as u64) {
+                                return Err(Error::Protocol);
+                            }
+                        }
                         match expected_command {
                             Some(CommandCheck::Exact(expected)) => {
-                                if !crate::protocol::same_command_tag(command.as_slice(), expected) {
+                                if !crate::protocol::same_command_tag(command, expected) {
                                     return Err(Error::Protocol);
                                 }
                             }
                             Some(CommandCheck::Dml(policy)) => {
-                                if dml::parse(policy, command.as_slice()).is_none() {
+                                if dml::parse(policy, command).is_none() {
                                     return Err(Error::Protocol);
                                 }
                             }
                             None => (),
                         }
-                        result.command = command;
+                        result.command = command.to_vec();
                     }
                     _ => (),
                 }
             }
         }
+        storage = body;
+    }
+}
+
+// One shared byte/message/deadline budget for the complete pipeline. The
+// server skips to Sync on error, so no successful prefix is returned.
+fn batch_cycle<T: Transport>(stream: &mut T, deadline: &Deadline, request: &[u8], expected: usize)
+    -> Result<(Vec<u64>, Complete), Error> {
+    deadline.write(stream, request)?;
+    let mut counts = Vec::with_capacity(expected);
+    let mut phase = Phase::Parse;
+    let mut budget = Budget::query();
+    let mut storage = Vec::new();
+    loop {
+        let (tag, body) = deadline.frame(stream, &mut budget, storage)?;
+        match tag {
+            b'S' => wire::parameter_status(&body)?,
+            b'N' => wire::notice(&body)?,
+            b'E' => {
+                let (code, fatal) = wire::error_response(&body)?;
+                if fatal { return Err(Error::Protocol); }
+                phase = phase.fail(code)?;
+            }
+            b'Z' => {
+                if !matches!(&phase, Phase::Recover(_)) && counts.len() != expected { return Err(Error::Protocol); }
+                return Ok((counts, phase.finish(&body)?));
+            }
+            _ => {
+                if !crate::protocol::command_response_tag(tag) { return Err(Error::Protocol); }
+                phase = phase.next(tag, body.len())?;
+                if tag == b'C' {
+                    let command = wire::command(&body)?;
+                    let count = dml::parse(DmlPolicy::InsertOne, command).ok_or(Error::Protocol)?;
+                    counts.push(count);
+                    if counts.len() < expected { phase = Phase::Bind; }
+                }
+            }
+        }
+        storage = body;
     }
 }
 
@@ -759,12 +920,12 @@ fn counted_replies() {
     use crate::{MAX_FRAME_BYTES, MAX_ROWS};
     let mut startup = Budget::startup();
     assert_eq!(startup.body(MAX_FRAME_BYTES - 4), Err(Error::Limit));
-    assert_eq!(startup.body(MAX_FRAME_BYTES - 5).unwrap().len(), MAX_FRAME_BYTES - 5);
+    assert_eq!(startup.body(MAX_FRAME_BYTES - 5).unwrap(), MAX_FRAME_BYTES - 5);
     assert_eq!(startup.body(0), Err(Error::Limit));
     let mut query = Budget::query();
     assert_eq!(query.body(MAX_FRAME_BYTES - 3), Err(Error::Limit));
     for _ in 0..4 {
-        assert_eq!(query.body(MAX_FRAME_BYTES - 5).unwrap().len(), MAX_FRAME_BYTES - 5);
+        assert_eq!(query.body(MAX_FRAME_BYTES - 5).unwrap(), MAX_FRAME_BYTES - 5);
     }
     assert_eq!(query.body(0), Err(Error::Limit));
     assert_eq!(accounting::admit_row(MAX_ROWS - 1), Ok(()));
@@ -793,7 +954,7 @@ fn terminal_message_must_fit_the_same_budget() {
         if extra { input.extend_from_slice(notice); }
         input.extend_from_slice(b"E\0\0\0\x16SERROR\0C22012\0Mx\0\0Z\0\0\0\x05I");
         let stream = DummyTransport { input, pos: 0, output: Vec::new() };
-        let mut conn = Session { stream: Some(stream), status: TransactionStatus::Idle, timeout };
+        let mut conn = Session { statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
         if extra {
             assert_eq!(conn.query("SELECT 1/0", &[]), Err(Error::Limit));
             assert_eq!(conn.transaction_status(), None);
@@ -810,7 +971,7 @@ fn strict_calls_use_the_session_timeout_until_retirement() {
     let stream = DummyTransport { input, pos: 0, output: Vec::new() };
     let timeout = Duration::from_secs(2);
     let active = TransactionStatus::InTransaction;
-    let mut conn = Session { stream: Some(stream), status: TransactionStatus::Idle, timeout };
+    let mut conn = Session { statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
     assert_eq!(conn.query_command("BEGIN", &[], b"BEGIN", active).unwrap().status, active);
     assert_eq!(conn.query_dml("INSERT INTO t VALUES (1)", &[], DmlPolicy::InsertOne, active),
         Ok(DmlResult { affected_rows: 1, status: active }));
@@ -824,8 +985,26 @@ fn strict_calls_use_the_session_timeout_until_retirement() {
 fn inconsistent_transaction_reply_discards_the_stream() {
     let input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0aBEGIN\0Z\0\0\0\x05I".to_vec();
     let stream = DummyTransport { input, pos: 0, output: Vec::new() };
-    let mut conn = Session { stream: Some(stream), status: TransactionStatus::Idle, timeout: Duration::from_secs(2) };
+    let mut conn = Session { statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout: Duration::from_secs(2) };
     assert_eq!(conn.begin(), Err(Error::Protocol));
     assert_eq!(conn.transaction_status(), None);
     assert_eq!(conn.query("SELECT 1", &[]), Err(Error::Closed));
+}
+
+#[test]
+fn batch_needs_every_ack_and_idle_sync() {
+    let timeout = Duration::from_secs(2);
+    let params: &[Parameter<'_>] = &[Parameter::I32(1)];
+    for tail in [
+        b"Z\0\0\0\x05I".as_slice(),
+        b"2\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 2\0Z\0\0\0\x05I".as_slice(),
+        b"2\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0Z\0\0\0\x05T".as_slice(),
+    ] {
+        let mut input = b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\x0fINSERT 0 1\0".to_vec();
+        input.extend_from_slice(tail);
+        let stream = DummyTransport { input, pos: 0, output: Vec::new() };
+        let mut conn = Session { statements: Vec::new(), stream: Some(stream), status: TransactionStatus::Idle, timeout };
+        assert!(conn.execute_many("INSERT INTO t VALUES ($1)", &[params, params], timeout).is_err());
+        assert_eq!(conn.transaction_status(), None);
+    }
 }

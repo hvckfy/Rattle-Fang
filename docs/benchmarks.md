@@ -108,6 +108,10 @@ The [ordinary request path budget](../tools/hot-path/README.md) runs for each ch
 
 One run on a shared runner does not establish a performance effect. A performance claim needs repeated, matched base and head runs. Link each run and report the exact SHAs, throughput, P50, P95, P99, errors and variance. Rerun a suspected regression before judging it. There is no numeric threshold.
 
+## Sync operations
+
+The [sync profile](../benchmarks/sync/README.md) compares nested JSON, completion bodies, pool release, prepared reads, row decoding and insert batches. It records individual durations, throughput, P99, process CPU and peak RSS. A separate optional pass estimates allocations and bytes per operation. Both arms use the same binary. Use matched revisions to measure shared implementation changes. No hosted results are available yet.
+
 ## HTTP/1 JSON startup controls
 
 The [startup diagnostic](../benchmarks/diagnostics.md#json-keep-alive-startup-diagnostic) compares the original [#462](https://github.com/hvckfy/Rattle-Fang/pull/462) images after two full runs showed higher keep-alive P99 at 1,024 clients. Its synchronized, staggered, traced and fixed-rate samples have their own [workflow](../.github/workflows/json-startup.yml). Keep them separate from the latency and rate matrices.
