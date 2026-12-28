@@ -74,7 +74,7 @@
     {
       "path": "packages/fang-postgres-secure/BUILD.bazel",
       "mode": "100644",
-      "sha": "c3e79b36182afbc597b135670b7175d33e7ef17b"
+      "sha": "c5f5f832ba392ebf3d0e2462d9313f3226922b8b"
     },
     {
       "path": "packages/fang-postgres-secure/MODULE.bazel",
@@ -84,7 +84,7 @@
     {
       "path": "packages/fang-postgres-secure/src/lib.rt",
       "mode": "100644",
-      "sha": "3e96b5e472e8cc8d5788220d0eb929cc8135c073"
+      "sha": "87a86548d26581d5b7f566d5b74815bce240de7f"
     },
     {
       "path": "packages/fang-postgres-secure/src/scram.rt",
@@ -129,7 +129,7 @@
     {
       "path": "packages/fang-postgres/src/connection.rt",
       "mode": "100644",
-      "sha": "dbe409033fd46b2ee392fa526c367ff4702c0f42"
+      "sha": "5072c42311120339007ca3dc107ca321e24c8032"
     },
     {
       "path": "packages/fang-postgres/src/dml.rt",
@@ -139,12 +139,12 @@
     {
       "path": "packages/fang-postgres/src/lib.rt",
       "mode": "100644",
-      "sha": "5e64f162699f2d237335c54426dba4334ba5a7f5"
+      "sha": "8b7e7f9c9bef0a5fe306fac633150a4fbd2601bf"
     },
     {
       "path": "packages/fang-postgres/src/pool.rt",
       "mode": "100644",
-      "sha": "22d5ad8e1357058df5de8ae23f36b07d878d3f08"
+      "sha": "9b9a82bda546e65a3893afe06aad23573eafcba1"
     },
     {
       "path": "packages/fang-postgres/src/protocol.rt",
