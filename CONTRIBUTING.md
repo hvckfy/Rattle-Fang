@@ -61,6 +61,14 @@ The [proof cache workflow](.github/workflows/proof-cache.yml) checks the pinned 
 5. Update the [guarantee and evidence matrix](docs/GUARANTEES.md) in the same contribution when a production contract, supported subset, verification scope or trusted assumption changes. Name the production helper, exact checked contract or test, SHA, target and hosted run/attempt; distinguish functional proofs, safety/typing checks, finite tests and foreign assumptions. If the proposed property cannot be stated or verified, record the gap instead of claiming a proof. Include independent package/tool scope and proof-specific negative tests where applicable.
 6. Review the complete diff against the project standards. Exclude secrets, temporary files, unrelated edits, and generated artifacts.
 
+## Write for GitHub Pages
+
+Edit canonical Markdown and link guides from the [documentation index](docs/README.md). Start with the task or result. Break long references into sections that readers can link to directly. Keep existing heading targets when moving material.
+
+For measurements, explain what changed and which conditions stayed fixed. Include the run, revision, units and caveats beside the table. Follow the [figure guide](site/README.md#figures-on-github-pages) to generate charts from the table and illustrate multi-step flows. Readers should understand the result even when images are unavailable.
+
+Review the hosted documentation and website checks. Check narrow screens, both themes, keyboard scrolling and full-size image links when reviewing the rendered site.
+
 ## Submit and merge
 
 1. Commit using [Conventional Commits](https://www.conventionalcommits.org/), such as `docs: clarify the CI baseline`. Push the task branch and open a pull request.

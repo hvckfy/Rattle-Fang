@@ -1,0 +1,247 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { SITE_BASE } from './docs-manifest.mjs';
+
+const escape = (s) => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+
+function text(x, y, label, style = '', anchor = 'start') {
+  return `<text x="${x}" y="${y}" class="${style}" text-anchor="${anchor}">${escape(label)}</text>`;
+}
+
+function image(title, width, height, content) {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img">
+<title>${escape(title)}</title>
+<style>
+  svg { background:#fff; --ink:#192f2c; --soft:#47645e; --rule:#e4eeea; --a:#047857; --b:#2563b6; --c:#96530b }
+  @media (prefers-color-scheme:dark) {
+    svg { background:#14201d; --ink:#f2faf7; --soft:#b5cbc4; --rule:#30433f; --a:#57d8a6; --b:#82baff; --c:#ffc474 }
+  }
+  text { font:15px system-ui,sans-serif; fill:var(--ink); font-variant-numeric:tabular-nums }
+  .label { font-weight:650 }
+  .detail { fill:var(--soft); font-size:14px }
+  .rule { fill:var(--rule) }
+  .s0 { fill:var(--a) }
+  .s1 { fill:var(--b) }
+  .s2 { fill:var(--c) }
+</style>
+${content}
+</svg>\n`;
+  return { width, height, svg };
+}
+
+// Only simple pipe tables with plain numeric cells are valid chart sources.
+function table(source, header) {
+  const [first, divider, ...rows] = source.trimStart().split(/\n\s*\n/, 1)[0].split('\n');
+  if (first !== header || !divider || !rows.length ||
+      divider.split('|').length !== header.split('|').length ||
+      !/^\|(?: :?-{3,}:? \|)+$/.test(divider)) {
+    throw new Error(`Expected a benchmark table starting with ${header}`);
+  }
+  return rows.map((row) => {
+    const cells = row.split('|');
+    if (cells.length !== first.split('|').length || cells[0] !== '' || cells.at(-1) !== '') {
+      throw new Error(`Malformed chart row: ${row}`);
+    }
+    return cells.slice(1, -1).map((cell) => cell.trim());
+  });
+}
+
+function number(value) {
+  if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(value)) {
+    throw new Error(`Invalid chart value: ${value}`);
+  }
+  const n = Number(value.replaceAll(',', ''));
+  if (!Number.isFinite(n)) throw new Error(`Out of range: ${value}`);
+  return n;
+}
+
+// Each column has its own zero-based scale. Keep the table's precision and
+// series order alongside the bars so short bars and colors are never the only key.
+function bars(title, series, metrics, rows, { sharedScale = false } = {}) {
+  const left = 180;
+  const col = metrics.length === 1 ? 420 : Math.floor(544 / metrics.length);
+  const step = 20 * series.length + 18;
+  const width = left + metrics.length * col;
+  const maxima = metrics.map((_, i) => Math.max(...rows.flatMap(({ values }) => {
+    if (values[i].length !== series.length) throw new Error(`Unexpected series in ${title}`);
+    return values[i].map(number);
+  })));
+  if (sharedScale) maxima.fill(Math.max(...maxima));
+  let content = text(16, 28, title, 'label');
+  series.forEach((name, i) => {
+    const x = 16 + i * 172;
+    content += `<rect x="${x}" y="46" width="16" height="10" rx="2" class="s${i}"/>`;
+    content += text(x + 24, 56, name);
+  });
+  metrics.forEach((name, i) => {
+    content += text(left + i * col, 90, name, 'label');
+  });
+  rows.forEach(({ label, detail, values }, r) => {
+    const top = 102 + r * step;
+    content += `<rect x="16" y="${top}" width="${width - 32}" height="1" class="rule"/>`;
+    content += text(16, top + step / 2 + (detail ? -4 : 5), label, 'label');
+    if (detail) content += text(16, top + step / 2 + 16, detail, 'detail');
+    values.forEach((group, i) => group.forEach((value, j) => {
+      const x = left + i * col;
+      const y = top + 14 + j * 20;
+      const track = col - (sharedScale ? 72 : 114);
+      const length = maxima[i] ? number(value) / maxima[i] * track : 0;
+      content += `<rect x="${x}" y="${y}" width="${length.toFixed(2)}" height="11" rx="2" class="s${j}"/>`;
+      content += text(x + col - 16, y + 11, value, '', 'end');
+    }));
+  });
+  return image(title, width, 108 + step * rows.length, content);
+}
+
+function comparison(title, source) {
+  const rows = table(source, '| Payload | Mode | Clients | Fang req/s | Gin req/s | Req/s Δ | Fang/Gin P99 ms | P99 Δ |');
+  return bars(title, ['Fang', 'Gin'], ['Requests/s ↑', 'P99 latency (ms) ↓'],
+    rows.map(([payload, mode, clients, fang, gin, , p99]) => ({
+      label: `${payload} · ${clients}`, detail: mode, values: [[fang, gin], p99.split(' / ')],
+    })));
+}
+
+function flow(title, steps) {
+  let content = text(18, 30, title, 'label');
+  steps.forEach(([label, detail], i) => {
+    const y = 70 + 68 * i;
+    if (i < steps.length - 1) {
+      content += `<path class="s0" d="M29 ${y + 17}h2v23h5l-6 8-6-8h5z"/>`;
+    }
+    content += `<circle cx="30" cy="${y}" r="16" class="rule"/>`;
+    content += text(30, y + 5, i + 1, 'label s0', 'middle');
+    content += text(60, y - 2, label, 'label') + text(60, y + 19, detail, 'detail');
+  });
+  return image(title, 484, 44 + 68 * steps.length, content);
+}
+
+export const figures = new Map([
+  ['routine', {
+    page: 'benchmarks',
+    alt: 'Routine medians by payload, client count and connection mode. Higher throughput and lower P99 are preferable.',
+    render: (source) => comparison('Routine workload · 1 and 16 clients', source),
+  }],
+  ['extended', {
+    page: 'benchmarks',
+    alt: 'Extended medians by payload, client count and connection mode. The 256-client plaintext result stretches the P99 scale.',
+    render: (source) => comparison('Extended workload · 64 to 1,024 clients', source),
+  }],
+  ['memory', {
+    page: 'benchmarks',
+    alt: 'Resident and proportional memory after the requests, grouped by server. Each group shows increasing client counts.',
+    render(source) {
+      const rows = table(source, '| Server | RSS, MiB | PSS, MiB | P99 shared, ms | P99 split, ms |');
+      return bars('Keep-alive · split CPUs at 80% rate', ['64 clients', '256 clients', '1,024 clients'],
+        ['RSS (MiB)', 'PSS (MiB)'], rows.map(([label, rss, pss]) => ({
+          label, values: [rss.split(' / '), pss.split(' / ')],
+        })));
+    },
+  }],
+  ['rate', {
+    page: 'benchmarks',
+    alt: 'Median P99 of the four servers on shared CPUs at 80% rate. Compare the same run and client count within each column.',
+    render(source) {
+      const rows = table(source, '| Placement | Clients | Requests per second | Fang | Axum | Gin | Keratine |');
+      const shared = rows.filter(([placement]) => placement === 'Shared');
+      if (shared.length !== 3) throw new Error('Expected three shared-CPU client counts');
+      const servers = ['Fang', 'Axum', 'Gin', 'Keratine'];
+      return bars('P99 latency (ms) · shared CPUs at 80% rate', ['Run 1 · Xeon', 'Run 2 · Xeon', 'Run 3 · EPYC'],
+        shared.map(([, clients]) => `${clients} clients`), servers.map((label, i) => ({
+          label, values: shared.map((row) => row[i + 3].split(' / ')),
+        })), { sharedScale: true });
+    },
+  }],
+  ['client', {
+    page: 'benchmarks',
+    alt: 'Fang P99 with two load generators at the same rate. The revised client staggers reconnects.',
+    render(source) {
+      const rows = table(source, '| Placement | Clients | Earlier client, ms | This client, ms | Change |');
+      return bars('Fang · 80% rate before the timer change', ['Earlier client', 'Revised client'],
+        ['P99 latency (ms) ↓'], rows.map(([placement, clients, a, b]) => ({
+          label: `${placement} CPUs`, detail: `${clients} clients`, values: [[a, b]],
+        })));
+    },
+  }],
+  ['workers', {
+    page: 'benchmarks',
+    alt: 'Fang throughput and peak resident memory by worker count. The table also gives P99 latency.',
+    render(source) {
+      const rows = table(source, '| Workers | Req/s | P99 ms | Peak RSS MiB |');
+      return bars('Waiting handlers · 1,024 clients · 20 ms delay', ['Fang'],
+        ['Requests/s ↑', 'Peak RSS (MiB)'], rows.map(([workers, rate, , rss]) => ({
+          label: `${workers} workers`, values: [[rate], [rss]],
+        })));
+    },
+  }],
+  ['middleware', {
+    page: 'route-groups',
+    alt: 'A matched route reaches the handler only when all four pre-handlers continue. An early response skips the remaining steps.',
+    render() {
+      const steps = ['Global', 'Outer group', 'Nested group', 'Route', 'Handler'];
+      let content = text(18, 30, 'Matched route · legacy pre-handlers', 'label');
+      content += text(18, 60, 'Continue ↓', 'detail') + text(255, 60, 'Early response →', 'detail');
+      steps.forEach((step, i) => {
+        const y = 93 + i * 58;
+        content += `<rect x="18" y="${y - 19}" width="158" height="38" rx="6" class="rule"/>`;
+        content += text(97, y + 5, step, 'label', 'middle');
+        if (i < steps.length - 1) {
+          content += `<path class="s0" d="M96 ${y + 20}h2v10h5l-6 7-6-7h5z"/>`;
+          content += `<path class="s1" d="M182 ${y - 1}h56v-4l8 5-8 5v-4h-56z"/>`;
+          content += text(255, y + 5, 'Return here');
+        } else {
+          content += text(195, y + 5, 'Build the response', 'detail');
+        }
+      });
+      return image('Legacy middleware order', 408, 364, content);
+    },
+  }],
+  ['health', {
+    page: 'getting-started',
+    alt: 'A loopback request passes through the compiled router to the health handler and returns a text response.',
+    render: () => flow('GET /healthz · serial server', [
+      ['Client', 'Connect to 127.0.0.1:8080 and send GET /healthz.'],
+      ['Router', 'Match the request method and path.'],
+      ['Handler', 'Build a text response with a trailing newline.'],
+      ['Client', 'Read the response body and check for “ready”.'],
+    ]),
+  }],
+  ['sample', {
+    page: 'benchmarks',
+    alt: 'One ordinary HTTP sample starts a fresh server, warms it up, measures the batch and checks shutdown.',
+    render: () => flow('One sample · routine and extended HTTP workloads', [
+      ['Start a fresh process', 'Wait for its port and check the readiness response.'],
+      ['Warm up', 'Send at least 1,024 requests and four per client.'],
+      ['Measure 4,096 requests', 'Divide the batch equally among sequential clients.'],
+      ['Validate and stop', 'Check responses, counts and clean server exit.'],
+    ]),
+  }],
+]);
+
+export async function stageFigures(page, body, directory) {
+  const seen = new Set();
+  const source = body;
+  for (const match of source.matchAll(/^<!-- figure: ([\w-]+) -->$/gm)) {
+    const [marker, name] = match;
+    const figure = figures.get(name);
+    if (figure?.page !== page || seen.has(name)) throw new Error(`Unexpected ${marker} in ${page}`);
+    seen.add(name);
+    const { width, height, svg } = figure.render(source.slice(match.index + marker.length));
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, `${name}.svg`), svg);
+    const url = `${SITE_BASE}/figures/${name}.svg`;
+    const html = [
+      `<figure class="fang-figure" style="--figure-min:${Math.round(width * 0.9)}px">`,
+      '<div class="figure-scroll" tabindex="0" role="region" aria-label="Scrollable figure">',
+      `<img src="${url}" width="${width}" height="${height}" loading="lazy" alt="${escape(figure.alt)}">`,
+      '</div>',
+      `<figcaption><a href="${url}">Open full-size image (SVG)</a></figcaption>`,
+      '</figure>',
+    ].join('');
+    body = body.replace(marker, html);
+  }
+  for (const [name, figure] of figures) {
+    if (figure.page === page && !seen.has(name)) throw new Error(`Missing figure: ${name} in ${page}`);
+  }
+  return body;
+}

@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { figures } from './figures.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -55,9 +56,28 @@ for (const { id, anchor } of navAnchorTargets(staged.some((doc) => doc.id === 'b
   }
 }
 
+for (const [name, { page }] of figures) {
+  if (!pages.has(page)) continue;
+  const url = `${SITE_BASE}/figures/${name}.svg`;
+  const html = pages.get(page);
+  if (!html.includes(`src="${url}"`) || !html.includes(`href="${url}"`)) {
+    fail(`${page}: missing embedded image or full-size link for ${url}`);
+  }
+  const file = path.join(distDir, 'figures', `${name}.svg`);
+  const svg = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  if (!svg.startsWith('<svg ') || !svg.includes('<title>') || /NaN|Infinity|undefined/.test(svg)) {
+    fail(`Missing or invalid diagram: ${url}`);
+  }
+}
+
+const benchmarks = pages.get('benchmarks');
+if (benchmarks && !/class="table-region wide"[^>]*>\s*<table\b/.test(benchmarks)) {
+  fail('Benchmark tables are missing their scrollable regions');
+}
+
 const landing = pages.get('index');
 if (landing) {
-  for (const route of ['/getting-started/', '/roadmap/']) {
+  for (const route of ['/getting-started/', '/docs/', '/roadmap/']) {
     const target = `${SITE_BASE}${route}`;
     if (!landing.includes(target)) fail(`Landing page is missing its ${target} action/link`);
   }
