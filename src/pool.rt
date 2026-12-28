@@ -145,6 +145,8 @@ struct Slot {
     turn: u32,
     /// A report came while a worker owned the connection.
     missed: bool,
+    /// A sweep came while no connection waited here, so the next one gives its time.
+    swept: bool,
     parked: Option<Connection>,
 }
 
@@ -206,9 +208,6 @@ pub(super) struct Pool<'a> {
     /// Milliseconds from `epoch` until a parked connection can expire. It changes
     /// under the lock of that connection's slot, so a sweep misses no connection.
     due: AtomicU64,
-    /// The timeouts in milliseconds. Every connection that starts to wait needs them.
-    idle_millis: u64,
-    read_millis: u64,
     room: Mutex<Room>,
     /// A worker could not wait for readiness.
     failure: Mutex<Option<io::Error>>,
@@ -231,7 +230,7 @@ impl<'a> Pool<'a> {
         let mut slots = Vec::with_capacity(capacity);
         let mut free = Vec::with_capacity(capacity);
         for index in 0..capacity {
-            slots.push(Mutex::new(Slot { turn: 0, missed: false, parked: None }));
+            slots.push(Mutex::new(Slot { turn: 0, missed: false, swept: false, parked: None }));
             free.push(index);
         }
         Ok(Self {
@@ -244,8 +243,6 @@ impl<'a> Pool<'a> {
             slots,
             epoch: Instant::try_now()?,
             due: AtomicU64::new(u64::MAX),
-            idle_millis: config.idle_timeout.as_millis() as u64,
-            read_millis: config.read_timeout.as_millis() as u64,
             room: Mutex::new(Room { free, exhausted: 0, lingering: VecDeque::new() }),
             failure: Mutex::new(None),
             service,
@@ -537,7 +534,8 @@ impl<'a> Pool<'a> {
             let is_http = connection.session.is_none();
             // The registration is still good, and nothing has come that nobody has seen.
             if is_http && connection.drained && !missed {
-                self.expect(&slot, &connection);
+                // Its time only moves later, so it gives it again only after a sweep that found no connection here.
+                if mem::replace(&mut slot.swept, false) { self.expect(&slot, &connection); }
                 slot.parked = Some(connection);
                 return;
             }
@@ -1127,6 +1125,7 @@ impl<'a> Pool<'a> {
     fn expire(&self, index: usize, now: Instant) -> Option<Lease> {
         let mut slot = self.slots[index].lock().unwrap();
         let turn = slot.turn;
+        slot.swept = slot.parked.is_none();
         let is_over = match &slot.parked {
             Some(connection) => {
                 let is_over = self.is_over(connection, now);
@@ -1145,7 +1144,9 @@ impl<'a> Pool<'a> {
         let first = if connection.deferred.is_some() || connection.session.is_some() {
             0 // These have deadlines of their own, so every sweep looks at them.
         } else {
-            due_policy::first_visit(self.millis(connection.since), self.idle_millis, self.read_millis, connection.served != 0)
+            let idle = self.config.idle_timeout.as_millis() as u64;
+            let read = self.config.read_timeout.as_millis() as u64;
+            due_policy::first_visit(self.millis(connection.since), idle, read, connection.served != 0)
         };
         // Most connections expire later than the oldest one, so this rarely writes.
         if first < self.due.load(Ordering::Acquire) { self.due.fetch_min(first, Ordering::AcqRel); }
@@ -1543,19 +1544,22 @@ fn a_connection_that_a_worker_holds_during_a_sweep_still_expires() {
     let stop = AtomicBool::new(false);
     let routes: [crate::Route; 0] = [];
     let middleware: [crate::Middleware; 0] = [];
-    let pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &stop, 3).unwrap();
-    let (mut client, since) = answered(&pool, &listener);
-    client.write_all(KEPT_REQUEST).unwrap();
-    let token = pool.readiness.wait().unwrap().unwrap();
-    let lease = pool.claim(token).unwrap();
-    // This sweep looks at the slot, but finds no connection to remember.
-    pool.sweep(since.checked_add(config.idle_timeout).unwrap()).unwrap();
-    pool.park(lease);
-    let end = since.checked_add(config.idle_timeout + config.read_timeout).unwrap();
-    pool.sweep(end.checked_sub(Duration::from_nanos(1)).unwrap()).unwrap();
-    assert!(pool.slots[0].lock().unwrap().parked.is_some());
-    pool.sweep(end).unwrap();
-    assert!(pool.is_empty());
+    for drained in [false, true] {
+        let pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &stop, 3).unwrap();
+        let (mut client, since) = answered(&pool, &listener);
+        client.write_all(KEPT_REQUEST).unwrap();
+        let token = pool.readiness.wait().unwrap().unwrap();
+        let mut lease = pool.claim(token).unwrap();
+        lease.connection.drained = drained;
+        // This sweep looks at the slot, but finds no connection to remember.
+        pool.sweep(since.checked_add(config.idle_timeout).unwrap()).unwrap();
+        pool.park(lease);
+        let end = since.checked_add(config.idle_timeout + config.read_timeout).unwrap();
+        pool.sweep(end.checked_sub(Duration::from_nanos(1)).unwrap()).unwrap();
+        assert!(pool.slots[0].lock().unwrap().parked.is_some());
+        pool.sweep(end).unwrap();
+        assert!(pool.is_empty());
+    }
 }
 
 #[test]
