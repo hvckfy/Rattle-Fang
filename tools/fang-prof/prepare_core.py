@@ -228,6 +228,66 @@ DEFERRED_LIFECYCLE = {
         "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }",
 }
 
+# The completion-enabled source uses the same legacy Suspended owner in
+# a distinct private Pending variant. Historical exact sources still use
+# the untagged owner. Select the whole coherent layout, never a partial guess.
+DEFERRED_PUBLISH_OLD = (
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            slot.parked = Some(lease.connection);"
+)
+DEFERRED_RELEASE_OLD = "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }"
+DEFERRED_RELEASE_NEW = "                Pending::Legacy(pending) => self.remove_wait(pending),"
+DEFERRED_LAYOUT_NEW = "    deferred: Option<Box<Pending>>,"
+DEFERRED_LAYOUT_OLD = "    deferred: Option<Box<Suspended>>,"
+DEFERRED_COMPLETION_PUBLISH = (
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            if let Some(pending) = &mut lease.connection.deferred {\n"
+    "                if let Pending::Legacy(pending) = &mut **pending {\n"
+    "                    let mut wait = crate::profile_meter::span(&crate::profile_meter::DEFERRED_WAIT, 0);\n"
+    "                    wait.set_completion(crate::profile_meter::Completion::Terminal);\n"
+    "                    pending.profile_wait = Some(wait);\n"
+    "                }\n"
+    "            }\n"
+    "            slot.parked = Some(lease.connection);\n"
+    "            crate::profile_meter::note_deferred_publication();"
+)
+DEFERRED_COMPLETION_RELEASE = (
+    "                Pending::Legacy(pending) => {\n"
+    "                    drop(pending.profile_wait.take());\n"
+    "                    self.remove_wait(pending);\n"
+    "                },"
+)
+DISPATCH_MODE = (
+    "pub(super) fn dispatch_mode(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize,\n"
+    "        admission: Option<&CompletionAdmission<'_>>) -> Result<DispatchOutcome, ApplicationError> {"
+)
+
+def dispatch_anchor(text, original):
+    # The formerly direct public(super) entry is now only the no-capability
+    # adapter. Instrument its actual shared dispatch rather than miss HTTP/1.
+    old, new = text.count(original), text.count(DISPATCH_MODE)
+    if old != 1 or new > 1:
+        raise ValueError("ambiguous dispatch source layout")
+    if new == 1:
+        adapter = "match self.dispatch_mode(request, body, response_limit, None)? {"
+        if text.count(adapter) != 1:
+            raise ValueError("incomplete completion dispatch adapter")
+        return DISPATCH_MODE
+    return original
+
+
+def deferred_layout(text):
+    old, new = text.count(DEFERRED_LAYOUT_OLD), text.count(DEFERRED_LAYOUT_NEW)
+    if (old, new) == (1, 0) and text.count(DEFERRED_RELEASE_OLD) == 1 and not text.count(DEFERRED_RELEASE_NEW):
+        return DEFERRED_LIFECYCLE
+    if (old, new) == (0, 1) and not text.count(DEFERRED_RELEASE_OLD) and text.count(DEFERRED_RELEASE_NEW) == 1:
+        return {key if key != DEFERRED_RELEASE_OLD else DEFERRED_RELEASE_NEW:
+                DEFERRED_COMPLETION_PUBLISH if key == DEFERRED_PUBLISH_OLD else
+                DEFERRED_COMPLETION_RELEASE if key == DEFERRED_RELEASE_OLD else value
+                for key, value in DEFERRED_LIFECYCLE.items()}
+    raise ValueError("ambiguous deferred owner layout")
+
+
 DEFERRED_CALLBACKS = {
     "                resume()":
         "                let _profile = crate::profile_meter::span(&crate::profile_meter::DEFERRED_CALLBACK, 0);\n"
@@ -493,9 +553,9 @@ H2_SESSION = {
         "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);\n"
         "                        if !self.state.credit_connection(bytes as usize) { return Err(Fatal(INTERNAL)); }\n"
         "                    },",
-    "                        self.state.credit_stream(id, bytes as usize);":
-        "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);\n"
-        "                        self.state.credit_stream(id, bytes as usize);",
+    "                    Control::Window(id, bytes) => {":
+        "                    Control::Window(id, bytes) => {\n"
+        "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);",
     "    fn receive_credit(&mut self, id: u32, bytes: usize, stream: bool) -> Result<(), Fatal> {":
         "    fn receive_credit(&mut self, id: u32, bytes: usize, stream: bool) -> Result<(), Fatal> {\n"
         "        let _context = self.profile_context(id);\n"
@@ -575,11 +635,11 @@ TLS_CORE = {
         "                }\n"
         "                got\n"
         "            };",
-    "        let start = Instant::try_now()?;\n        let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)":
+    "        let start = Instant::try_now()?;\n        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)":
         "        let start = Instant::try_now()?;\n"
         "        let _tls_context = crate::profile_meter::enter_tls_request(index + 1);\n"
         "        let _tls_exchange = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::Exchange, 0);\n"
-        "        let (head, decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)",
+        "        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)",
     "    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;":
         "    let mut offset = {\n"
         "        let mut span = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::BodyCopy, 0);\n"
@@ -683,9 +743,14 @@ TLS_PROVIDER = {
     "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {":
         "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {\n"
         "        let _profile = profile_tls_span(TlsPhase::Reload, 0);",
-    "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
-        "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
+    "    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
+        "    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
         "        let _profile = profile_tls_span(TlsPhase::AcceptWait, 0);",
+    "                    hinted = signal.wait(&self.listener)?;":
+        "                    hinted = {\n"
+        "                        let _profile = profile_tls_span(TlsPhase::AcceptPoll, 0);\n"
+        "                        signal.wait(&self.listener)?\n"
+        "                    };",
     "            match self.listener.accept() {":
         "            let accepted = {\n"
         "                let _profile = profile_tls_span(TlsPhase::AcceptCall, 0);\n"
@@ -699,9 +764,9 @@ TLS_PROVIDER = {
     "        let _permit = self.reserve()?;":
         "        let _permit = self.reserve()?;\n"
         "        let _permit_profile = profile_tls_span(TlsPhase::PermitHold, 0);",
-    "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+    "        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };\n"
     "        let start = Instant::try_now()?;":
-        "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+        "        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };\n"
         "        let _tls_context = profile_tls_enter(profile_tls_connection_id());\n"
         "        let _connection = profile_tls_span(TlsPhase::Connection, 0);\n"
         "        let start = Instant::try_now()?;",
@@ -1016,6 +1081,16 @@ def add_meter_proof_import(text):
                         anchor + "pub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n")
 
 
+def instrument_tls_provider(text):
+    for old, new in TLS_PROVIDER.items():
+        text = replace_once(text, old, new)
+    for old, new, count in TLS_OUTCOMES:
+        if text.count(old) != count:
+            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
+        text = text.replace(old, new)
+    return text
+
+
 def transform(root, sample_rate=16, capacity=16384):
     trace_config(sample_rate, capacity)
     stages = []
@@ -1031,6 +1106,8 @@ def transform(root, sample_rate=16, capacity=16384):
                 continue
             if stage == "READINESS":
                 anchor = readiness_anchor(text, anchor)
+            if stage == "DISPATCH":
+                anchor = dispatch_anchor(text, anchor)
             if stage in SPECIAL:
                 replacement = SPECIAL[stage]
             else:
@@ -1064,7 +1141,7 @@ def transform(root, sample_rate=16, capacity=16384):
                 text = replace_once(text, old, new)
             stages.extend(WS_SESSION_STAGES)
         if path == "src/pool.rt":
-            for old, new in DEFERRED_LIFECYCLE.items():
+            for old, new in deferred_layout(text).items():
                 text = replace_once(text, old, new)
             stages.append("DEFERRED_WAIT")
             for old, new in WS_POOL.items():
@@ -1092,14 +1169,7 @@ def transform(root, sample_rate=16, capacity=16384):
     stages.extend(name for _, name in TLS_STAGES)
     stages.extend(name for _, name in GRPC_STAGES)
     provider = root / "packages/fang-https-openssl/src/lib.rt"
-    text = provider.read_text()
-    for old, new in TLS_PROVIDER.items():
-        text = replace_once(text, old, new)
-    for old, new, count in TLS_OUTCOMES:
-        if text.count(old) != count:
-            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
-        text = text.replace(old, new)
-    provider.write_text(text)
+    provider.write_text(instrument_tls_provider(provider.read_text()))
 
     grpc = root / "packages/fang-grpc/server/src/lib.rt"
     text = grpc.read_text()
