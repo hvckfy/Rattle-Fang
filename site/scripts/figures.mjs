@@ -127,6 +127,17 @@ export const figures = new Map([
     alt: 'Extended medians by payload, client count and connection mode. The 256-client plaintext result stretches the P99 scale.',
     render: (source) => comparison('Extended workload · 64 to 1,024 clients', source),
   }],
+  ['sync-traffic', {
+    page: 'benchmarks',
+    alt: 'Loopback traffic before and after the sync changes. Each group compares Fang before and after the change with Axum at the same concurrency. Higher throughput and lower P99 are preferable.',
+    render(source) {
+      const rows = table(source, '| Workload | Clients | Base req/s | PR req/s | Axum req/s | Base P99 ms | PR P99 ms | Axum P99 ms |');
+      return bars('HTTP traffic · paired Debian runs', ['Fang base', 'Fang PR', 'Axum'],
+        ['Requests / second', 'P99 (ms)'], rows.map(([label, clients, base, head, axum, p99, next, axumP99]) => ({
+          label, detail: `${clients} clients`, values: [[base, head, axum], [p99, next, axumP99]],
+        })));
+    },
+  }],
   ['memory', {
     page: 'benchmarks',
     alt: 'Resident and proportional memory after the requests, grouped by server. Each group shows increasing client counts.',
