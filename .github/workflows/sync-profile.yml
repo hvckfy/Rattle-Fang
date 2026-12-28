@@ -64,7 +64,7 @@ jobs:
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Build candidate and base with the same O3 harness
+      - name: Build both timing and allocation harnesses for each revision
         run: |
           set -euo pipefail
           echo "Rattle $RATTLE_COMMIT" >> "$OUT/inputs.txt"
@@ -82,9 +82,10 @@ jobs:
               bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
                 --override_module="fang=$root" --override_module="fang_postgres=$root/packages/fang-postgres" \
                 --disk_cache="$HOME/.cache/rattle-proofs" --sandbox_default_allow_network=false \
-                //:sync_profile 2>&1 | tee "$OUT/$arm-build.log"
+                //:sync_profile //:sync_allocations 2>&1 | tee "$OUT/$arm-build.log"
               cp bazel-bin/sync_profile "$RUNNER_TEMP/$arm-bin"
-              sha256sum "$RUNNER_TEMP/$arm-bin" >> "$OUT/inputs.txt"
+              cp bazel-bin/sync_allocations "$RUNNER_TEMP/$arm-counted"
+              sha256sum "$RUNNER_TEMP/$arm-bin" "$RUNNER_TEMP/$arm-counted" >> "$OUT/inputs.txt"
             )
           done
       - name: Start disposable loopback PostgreSQL
@@ -105,11 +106,13 @@ jobs:
           cat "$OUT/timing.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure allocations separately
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends valgrind
-          valgrind --version >> "$OUT/inputs.txt"
-          python3 -I benchmarks/sync/measure.py "$RUNNER_TEMP/candidate-bin" \
-            --reference "$RUNNER_TEMP/reference-bin" --allocations-only > "$OUT/allocations.jsonl"
+          if ! command -v gdb; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gdb
+          fi
+          gdb --version > "$OUT/gdb.txt"
+          python3 -I benchmarks/sync/measure.py "$RUNNER_TEMP/candidate-counted" \
+            --reference "$RUNNER_TEMP/reference-counted" --allocations-only > "$OUT/allocations.jsonl"
           python3 -I benchmarks/sync/report.py "$OUT/allocations.jsonl" 1 > "$OUT/allocations.md"
           cat "$OUT/allocations.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Remove disposable service

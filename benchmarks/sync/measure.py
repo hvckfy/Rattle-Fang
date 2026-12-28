@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import signal
 import subprocess
-import tempfile
 import time
 
 CASES = {
@@ -54,22 +53,53 @@ def timeout(*_):
     raise TimeoutError("sync benchmark deadline exceeded")
 
 
-def sample(binary, kind, size, mode, count, profile=None):
+def debugger(command):
+    return ["gdb", "-nx", "-q", "--batch", "-iex", "set debuginfod enabled off",
+            "-x", str(Path(__file__).with_name("allocations.py")), "--args", *command]
+
+
+def event(proc, name, profile):
+    # GDB also writes stop and exit notifications to stdout in batch mode.
+    for line in proc.stdout:
+        fields = line.split()
+        if fields[:1] == [name]:
+            return fields
+        if not profile:
+            break
+    raise ValueError(f"missing {name!r} from {proc.args}")
+
+
+def counts(output):
+    rows = [line for line in output.splitlines() if line.startswith(b"COUNTS ")]
+    if len(rows) != 1 or not re.fullmatch(rb"COUNTS(?: [0-9]+){6}", rows[0]):
+        raise ValueError("incomplete allocation counters")
+    return list(map(int, rows[0].split()[1:]))
+
+
+def calibrate(binary):
+    output = subprocess.check_output(debugger([binary, "calibrate"]), timeout=60)
+    if counts(output) != [1, 257, 1, 4096, 1, 513]:
+        raise ValueError("unexpected allocate, allocate_zeroed or reallocate counters")
+
+
+def sample(binary, kind, size, mode, count, profile=False):
     command = [binary, kind, mode, str(size), str(count)]
     if profile:
-        command = ["valgrind", "--tool=memcheck", "--leak-check=no", "--error-exitcode=91",
-                   f"--log-file={profile}", *command, "--counters"]
+        command = debugger([*command, "--counters"])
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         signal.alarm(300)
         try:
-            ready = proc.stdout.readline().split()
-            if not ready or ready[0] != b"READY":
-                raise ValueError(f"{kind} startup failed")
+            ready = event(proc, b"READY", profile)
             if kind == "http":
                 port = int(ready[1])
                 expected = b"x" * size
                 for _ in range(16):
                     exchange(port, expected)
+                if profile:
+                    proc.stdin.write(b"G")
+                    proc.stdin.flush()
+                    if event(proc, b"ARMED", True) != [b"ARMED"]:
+                        raise ValueError("counter synchronization failed")
             clock = process_clock(proc.pid)
             before = time.clock_gettime_ns(clock)
             if kind == "http":
@@ -83,7 +113,7 @@ def sample(binary, kind, size, mode, count, profile=None):
             else:
                 proc.stdin.write(b"G")
                 proc.stdin.flush()
-                done = proc.stdout.readline().split()
+                done = event(proc, b"DONE", profile)
                 if len(done) != 2 or done[0] != b"DONE":
                     raise ValueError(f"{kind} measurement failed")
                 elapsed = int(done[1])
@@ -93,7 +123,12 @@ def sample(binary, kind, size, mode, count, profile=None):
             if proc.returncode:
                 raise RuntimeError(f"{kind} exited with {proc.returncode}")
             if profile:
-                return {}
+                requests = counts(raw)
+                calls, allocated = sum(requests[::2]), sum(requests[1::2])
+                if (kind != "pool" or mode != "fast") and (calls == 0 or allocated == 0):
+                    raise ValueError("missing allocation activity")
+                return dict(allocations_per_op=calls / count, allocated_bytes_per_op=allocated / count,
+                            allocation_calls=calls, requested_bytes=allocated, requests=requests)
             if kind != "http":
                 samples = [int(x) for x in raw.splitlines()]
             if len(samples) != count or elapsed <= 0:
@@ -102,26 +137,15 @@ def sample(binary, kind, size, mode, count, profile=None):
             signal.alarm(0)
             if proc.poll() is None:
                 proc.kill()
+    ordered = sorted(samples)
     return {
         "ops_per_s": count * 1e9 / elapsed,
-        "p99_ns": sorted(samples)[math.ceil(count * .99) - 1],
+        **{f"p{q}_ns": ordered[math.ceil(count * q / 100) - 1] for q in (50, 55, 95, 99)},
         "cpu_ns_per_op": cpu / count if cpu > 0 else None,
         "cpu_ns": cpu,
         "peak_rss_kib": rss,
         "latencies_ns": samples,
     }
-
-
-def allocation_totals(binary, kind, size, mode, count):
-    # Instrument a different process. Never include profiler cost in timing.
-    with tempfile.TemporaryDirectory() as tmp:
-        log = Path(tmp) / "memcheck"
-        sample(binary, kind, size, mode, count, log)
-        match = re.search(r"total heap usage: ([\d,]+) allocs, [\d,]+ frees, ([\d,]+) bytes allocated",
-                          log.read_text())
-        if not match:
-            raise ValueError("no allocator counters")
-        return tuple(int(value.replace(",", "")) for value in match.groups())
 
 
 def main():
@@ -141,17 +165,16 @@ def main():
         arms["master"] = (str(args.reference.resolve(strict=True)), "base")
     orders = list(itertools.permutations(arms))
     signal.signal(signal.SIGALRM, timeout)
+    if args.allocations_only:
+        for path in sorted({path for path, _ in arms.values()}):
+            calibrate(path)
     for kind in args.case or CASES:
         for size in CASES[kind]:
             if args.allocations_only:
                 for arm, (path, mode) in arms.items():
-                    low, high = [allocation_totals(path, kind, size, mode, k) for k in (16, 48)]
-                    if min(low) == 0 or high[0] < low[0] or high[1] < low[1]:
-                        raise ValueError("allocator counters missing or inconclusive")
-                    print(json.dumps(dict(case=kind, size=size, mode=arm, profiler="memcheck",
-                                          allocations_per_op=(high[0] - low[0]) / 32,
-                                          allocated_bytes_per_op=(high[1] - low[1]) / 32,
-                                          totals_16=low, totals_48=high)), flush=True)
+                    result = sample(path, kind, size, mode, 2, profile=True)
+                    print(json.dumps(dict(result, case=kind, size=size, mode=arm, profiler="rattle-heap",
+                                          operations=2)), flush=True)
                 continue
             for pair in range(args.pairs):
                 for arm in orders[pair % len(orders)]:

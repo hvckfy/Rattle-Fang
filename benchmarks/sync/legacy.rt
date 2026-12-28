@@ -1,4 +1,4 @@
-use crate::{INSERT, ROWS};
+use crate::driver::{INSERT, ROWS};
 use fang::{CompletionSender, JsonArray, JsonLimits, JsonWriter};
 use fang_postgres::{Connection, DmlPolicy, Field, Parameter, Pool, TransactionStatus};
 

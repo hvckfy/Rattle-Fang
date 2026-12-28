@@ -1,4 +1,4 @@
-use crate::{INSERT, READS, ROWS, TIMEOUT};
+use crate::driver::{INSERT, READS, ROWS, TIMEOUT};
 use fang::{CompletionSender, JsonBuffer, JsonLimits};
 use fang_postgres::{Connection, FieldRef, Parameter, Pool};
 
