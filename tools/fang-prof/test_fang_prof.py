@@ -369,14 +369,31 @@ class ProfileTests(unittest.TestCase):
         boundary = next(replacement for original, replacement in prepare_core.TLS_CORE.items() if "let start" in original)
         self.assertLess(boundary.index("enter_tls_request"), boundary.index("TlsPhase::Exchange"))
         self.assertLess(boundary.index("TlsPhase::Exchange"), boundary.index("read_head"))
-        accepted = next(replacement for original, replacement in prepare_core.TLS_PROVIDER.items()
-                        if "ACCEPT_IDLE_WAIT_MILLIS" in original)
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "packages/fang-https-openssl/src/lib.rt").read_text()
+        provider = prepare_core.instrument_tls_provider(source)
+        accepted = provider[provider.index("self.accept_connection(stop)?"):]
+        self.assertLess(accepted.index("return Ok(profile_outcome(Outcome::Cancelled))"),
+                        accepted.index("profile_tls_enter"))
         self.assertLess(accepted.index("profile_tls_enter"), accepted.index("TlsPhase::Connection"))
         self.assertLess(accepted.index("TlsPhase::Connection"), accepted.index("Instant::try_now"))
         for replacement in prepare_core.TLS_PROVIDER.values():
             if "TlsPhase::ContextNew" in replacement or "TlsPhase::Reload" in replacement:
                 self.assertNotIn("chain.len()", replacement)
                 self.assertNotIn("key.len()", replacement)
+
+    def test_tls_poll_covers_both_listener_waits(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "packages/fang-https-openssl/src/lib.rt").read_text()
+        provider = prepare_core.instrument_tls_provider(source)
+        span = "profile_tls_span(TlsPhase::AcceptPoll, 0);"
+        self.assertEqual(provider.count(span), 2)
+        self.assertIn(span + "\n    let answer = linux::poll(&mut entry, 1, wait_ms);", provider)
+        self.assertIn(span + "\n                        signal.wait(&self.listener)?", provider)
+        wait = "                    hinted = signal.wait(&self.listener)?;"
+        for invalid in (source.replace(wait, ""), source + wait):
+            with self.assertRaisesRegex(ValueError, "instrumentation anchor must match once"):
+                prepare_core.instrument_tls_provider(invalid)
 
     def test_http2_explicit_domains_and_queue_dispositions(self):
         header = "\n".join(f"TRACE_STAGE {index} {name}" for index, name in enumerate(exercise.CORE_NAMES))

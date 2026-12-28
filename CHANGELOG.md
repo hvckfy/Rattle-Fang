@@ -33,6 +33,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
+- The optional [OpenSSL HTTPS server](packages/fang-https-openssl/README.md#wakeable-https-workers) accepts a shared `fang::Shutdown` through `HttpsServer::serve_one_with_shutdown`. Idle acceptors can sleep after a short polling window. Existing TLS deadlines and cancellation points still apply. See [#640](https://github.com/hvckfy/Rattle-Fang/issues/640).
+
 - Link the independent MIT-licensed [`rattle_process`](README.md#optional-external-process-library-checkout) module 0.2.0 from its original upstream repository as a pinned optional Git submodule. Fang's default build and runtime have no new dependency, and the canonical Fang source archive does not include the submodule contents.
 
 - The optional [build-time static asset evaluation](docs/STATIC_ASSETS_EVALUATION.md) adds an explicit bounded source generator and separate Rattle consumer example. The ordinary Fang build and runtime have no new dependency or filesystem lookup; exact hosted proof-cost and executable-size evidence is required for evaluation acceptance. See [#164](https://github.com/hvckfy/Rattle-Fang/issues/164).

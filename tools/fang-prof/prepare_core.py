@@ -743,9 +743,14 @@ TLS_PROVIDER = {
     "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {":
         "    pub fn reload(&self, chain: &[u8], key: &[u8]) -> io::Result<()> {\n"
         "        let _profile = profile_tls_span(TlsPhase::Reload, 0);",
-    "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
-        "    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
+    "    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {":
+        "    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {\n"
         "        let _profile = profile_tls_span(TlsPhase::AcceptWait, 0);",
+    "                    hinted = signal.wait(&self.listener)?;":
+        "                    hinted = {\n"
+        "                        let _profile = profile_tls_span(TlsPhase::AcceptPoll, 0);\n"
+        "                        signal.wait(&self.listener)?\n"
+        "                    };",
     "            match self.listener.accept() {":
         "            let accepted = {\n"
         "                let _profile = profile_tls_span(TlsPhase::AcceptCall, 0);\n"
@@ -759,9 +764,9 @@ TLS_PROVIDER = {
     "        let _permit = self.reserve()?;":
         "        let _permit = self.reserve()?;\n"
         "        let _permit_profile = profile_tls_span(TlsPhase::PermitHold, 0);",
-    "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+    "        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };\n"
     "        let start = Instant::try_now()?;":
-        "            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };\n"
+        "        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };\n"
         "        let _tls_context = profile_tls_enter(profile_tls_connection_id());\n"
         "        let _connection = profile_tls_span(TlsPhase::Connection, 0);\n"
         "        let start = Instant::try_now()?;",
@@ -1076,6 +1081,16 @@ def add_meter_proof_import(text):
                         anchor + "pub from Rattle.core.specs.Lemmas.Auto use auto as profile_meter-accumulator-default_tactic\n")
 
 
+def instrument_tls_provider(text):
+    for old, new in TLS_PROVIDER.items():
+        text = replace_once(text, old, new)
+    for old, new, count in TLS_OUTCOMES:
+        if text.count(old) != count:
+            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
+        text = text.replace(old, new)
+    return text
+
+
 def transform(root, sample_rate=16, capacity=16384):
     trace_config(sample_rate, capacity)
     stages = []
@@ -1154,14 +1169,7 @@ def transform(root, sample_rate=16, capacity=16384):
     stages.extend(name for _, name in TLS_STAGES)
     stages.extend(name for _, name in GRPC_STAGES)
     provider = root / "packages/fang-https-openssl/src/lib.rt"
-    text = provider.read_text()
-    for old, new in TLS_PROVIDER.items():
-        text = replace_once(text, old, new)
-    for old, new, count in TLS_OUTCOMES:
-        if text.count(old) != count:
-            raise ValueError(f"expected exactly {count} TLS outcome anchors: {old}")
-        text = text.replace(old, new)
-    provider.write_text(text)
+    provider.write_text(instrument_tls_provider(provider.read_text()))
 
     grpc = root / "packages/fang-grpc/server/src/lib.rt"
     text = grpc.read_text()

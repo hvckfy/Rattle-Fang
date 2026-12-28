@@ -5,13 +5,13 @@
 
 mod ffi;
 
-use fang::{serve_streaming_http1_repeated, BufferedHttpTransport, Router, ServerConfig};
+use fang::{serve_streaming_http1_repeated, BufferedHttpTransport, Router, ServerConfig, Shutdown};
 use std::io;
 use std::mem;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::linux;
-use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,8 @@ const MAX_HANDSHAKE_SECONDS: u64 = 60;
 const SHUTDOWN_MILLIS: u64 = 100;
 const ACCEPT_POLL_MILLIS: u32 = 10;
 const ACCEPT_IDLE_WAIT_MILLIS: u32 = 60_000;
+const ADMISSION_POLLS: u8 = 12;
+const OCCUPIED_POLLS: u8 = 30;
 const MAX_REQUESTS: usize = 100;
 
 fn milliseconds(timeout: Duration) -> io::Result<u64> {
@@ -156,11 +158,57 @@ pub struct HttpsServer {
     listener: TcpListener,
     context: Mutex<Context>,
     reloading: Mutex<()>,
+    admitted: AtomicUsize,
+    finished: AtomicUsize,
     active: Mutex<usize>,
     capacity: usize,
     handshake_timeout: Duration,
     max_requests: usize,
     config: ServerConfig,
+}
+
+#[derive(Clone, Copy)]
+enum Stop<'a> {
+    Never,
+    Flag(&'a AtomicBool),
+    Signal(&'a Shutdown),
+}
+
+impl Stop<'_> {
+    fn requested(&self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Flag(flag) => flag.load(Ordering::Acquire),
+            Self::Signal(signal) => signal.is_stopped(),
+        }
+    }
+}
+
+// Each acceptor samples only connection boundaries. These relaxed counters
+// affect the length of the polling window, never capacity or cancellation.
+struct AcceptWindow {
+    seen: usize,
+    quiet: u8,
+    limit: u8,
+}
+
+impl AcceptWindow {
+    fn new(seen: usize) -> Self {
+        Self { seen, quiet: 0, limit: ADMISSION_POLLS }
+    }
+
+    fn timeout(&mut self, admitted: usize, finished: &AtomicUsize) {
+        if admitted != self.seen {
+            *self = Self::new(admitted);
+        } else if self.quiet < self.limit {
+            self.quiet += 1;
+            // A live session can extend the window once. A silent peer
+            // cannot keep the other workers polling indefinitely.
+            if self.quiet == ADMISSION_POLLS && finished.load(Ordering::Relaxed) != admitted {
+                self.limit = OCCUPIED_POLLS;
+            }
+        }
+    }
 }
 
 struct Permit<'a> { active: &'a Mutex<usize> }
@@ -229,6 +277,7 @@ impl HttpsServer {
         set_backlog(&listener, config.listen_backlog)?;
         listener.set_nonblocking(true)?;
         Ok(Self { listener, context: Mutex::new(context), reloading: Mutex::new(()),
+            admitted: AtomicUsize::new(0), finished: AtomicUsize::new(0),
             active: Mutex::new(0), capacity, handshake_timeout, max_requests, config })
     }
 
@@ -257,7 +306,7 @@ impl HttpsServer {
     /// accept with WouldBlock. An active handshake or request occupies its
     /// caller's thread. Streams end the session. Upgrades are unsupported.
     pub fn serve_one(&self, router: &Router) -> io::Result<Outcome> {
-        self.serve_connection(router, None)
+        self.serve_connection(router, Stop::Never)
     }
 
     /// Cooperatively stop admitting or dispatching new requests once the
@@ -267,14 +316,25 @@ impl HttpsServer {
     /// A response already dispatched is allowed its write budget. Stop never
     /// interrupts a foreign call or reuses a partially transferred session.
     pub fn serve_one_with_stop(&self, router: &Router, stop: &AtomicBool) -> io::Result<Outcome> {
-        self.serve_connection(router, Some(stop))
+        self.serve_connection(router, Stop::Flag(stop))
     }
 
-    fn accept_connection<F: Fn() -> bool>(&self, may_continue: F, wait_ms: u32) -> io::Result<Option<(TcpStream, SocketAddr)>> {
+    /// Share a one-way shutdown signal among acceptors. After a short polling
+    /// window each idle acceptor waits for a new connection or shutdown.
+    /// As with `serve_one_with_stop`, active TLS calls keep their deadlines.
+    pub fn serve_one_with_shutdown(&self, router: &Router, shutdown: &Shutdown) -> io::Result<Outcome> {
+        self.serve_connection(router, Stop::Signal(shutdown))
+    }
+
+    fn accept_connection(&self, stop: Stop<'_>) -> io::Result<Option<(TcpStream, SocketAddr)>> {
         let fd = self.listener.as_raw_fd();
         if fd < 0 { return Err(io::ErrorKind::InvalidInput.into()); }
+        let wait_ms = if matches!(stop, Stop::Never) { ACCEPT_IDLE_WAIT_MILLIS } else { ACCEPT_POLL_MILLIS };
+        let mut window = AcceptWindow::new(if matches!(stop, Stop::Signal(_)) {
+            self.admitted.load(Ordering::Relaxed)
+        } else { 0 });
         let mut hinted = false;
-        while may_continue() {
+        while !stop.requested() {
             match self.listener.accept() {
                 Ok(pair) => return Ok(Some(pair)),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
@@ -283,27 +343,48 @@ impl HttpsServer {
             if hinted {
                 thread::try_sleep(Duration::from_millis(ACCEPT_POLL_MILLIS as u64))?;
                 hinted = false;
-            } else {
-                match poll_accept(fd, wait_ms) {
-                    0 => (),
-                    -4 => { hinted = true; }
-                    value if value > 0 => { hinted = true; }
-                    value if value >= -4095 && value < 0 =>
-                        return Err(io::Error::from_raw_os_error((value as i32).wrapping_neg())),
-                    _ => return Err(io::ErrorKind::InvalidData.into()),
+                continue;
+            }
+            if let Stop::Signal(signal) = stop {
+                if window.quiet == window.limit {
+                    hinted = signal.wait(&self.listener)?;
+                    // A competing acceptor may have taken the socket. Resume
+                    // ordinary polling after the existing readiness backoff.
+                    if hinted { window = AcceptWindow::new(window.seen); }
+                    continue;
                 }
+            }
+            match poll_accept(fd, wait_ms) {
+                0 => if matches!(stop, Stop::Signal(_)) {
+                    window.timeout(self.admitted.load(Ordering::Relaxed), &self.finished);
+                },
+                -4 => { hinted = true; }
+                value if value > 0 => { hinted = true; }
+                value if value >= -4095 && value < 0 =>
+                    return Err(io::Error::from_raw_os_error((value as i32).wrapping_neg())),
+                _ => return Err(io::ErrorKind::InvalidData.into()),
             }
         }
         Ok(None)
     }
 
-    fn serve_connection(&self, router: &Router, stop: Option<&AtomicBool>) -> io::Result<Outcome> {
-        let may_continue = || match stop { Some(flag) => !flag.load(Ordering::Acquire), None => true };
-        if !may_continue() { return Ok(Outcome::Cancelled); }
+    fn serve_connection(&self, router: &Router, stop: Stop<'_>) -> io::Result<Outcome> {
+        if stop.requested() { return Ok(Outcome::Cancelled); }
         let _permit = self.reserve()?;
-        let Some((socket, peer)) = self.accept_connection(|| may_continue(),
-            if stop.is_some() { ACCEPT_POLL_MILLIS } else { ACCEPT_IDLE_WAIT_MILLIS })? else { return Ok(Outcome::Cancelled); };
+        let Some((socket, peer)) = self.accept_connection(stop)? else { return Ok(Outcome::Cancelled); };
         let start = Instant::try_now()?;
+        if matches!(stop, Stop::Signal(_)) {
+            let _ = self.admitted.fetch_add(1, Ordering::Relaxed);
+            let result = self.serve_accepted(router, stop, socket, peer, start);
+            let _ = self.finished.fetch_add(1, Ordering::Relaxed);
+            return result;
+        }
+        self.serve_accepted(router, stop, socket, peer, start)
+    }
+
+    fn serve_accepted(&self, router: &Router, stop: Stop<'_>, socket: TcpStream, peer: SocketAddr,
+        start: Instant) -> io::Result<Outcome> {
+        let may_continue = || !stop.requested();
         if !may_continue() { return Ok(Outcome::Cancelled); }
         let session = {
             let context = self.context.lock().map_err(|_| io::ErrorKind::Other)?;
@@ -331,6 +412,27 @@ impl HttpsServer {
             Err(_) => Ok(Outcome::ExchangeFailed),
         }
     }
+}
+
+#[test]
+fn quiet_accept_windows_end_even_with_a_live_session() {
+    let finished = AtomicUsize::new(0);
+    let mut window = AcceptWindow::new(0);
+    for _ in 0..ADMISSION_POLLS {
+        assert!(window.quiet < window.limit);
+        window.timeout(0, &finished);
+    }
+    assert_eq!(window.quiet, window.limit);
+    window.timeout(1, &finished);
+    for _ in 0..OCCUPIED_POLLS {
+        assert!(window.quiet < window.limit);
+        window.timeout(1, &finished);
+    }
+    assert_eq!(window.quiet, window.limit);
+    finished.store(2, Ordering::Relaxed);
+    window.timeout(2, &finished);
+    assert_eq!(window.quiet, 0);
+    assert_eq!(window.limit, ADMISSION_POLLS);
 }
 
 #[test]
