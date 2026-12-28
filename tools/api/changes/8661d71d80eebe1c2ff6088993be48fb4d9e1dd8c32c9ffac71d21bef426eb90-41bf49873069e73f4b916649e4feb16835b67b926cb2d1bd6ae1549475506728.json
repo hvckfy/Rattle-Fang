@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "8661d71d80eebe1c2ff6088993be48fb4d9e1dd8c32c9ffac71d21bef426eb90",
+  "candidate_manifest_sha256": "41bf49873069e73f4b916649e4feb16835b67b926cb2d1bd6ae1549475506728",
+  "classification": "additive",
+  "issue": 108,
+  "reason": "Add one explicit read-only GET and HEAD query for the application's selected representation using bounded entity-tag comparison; ordinary response constructors, status selection and request dispatch remain unchanged.",
+  "schema_version": 1
+}
