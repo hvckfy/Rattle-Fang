@@ -10,6 +10,8 @@ Fang implements bounded HTTP/1 on a pinned Linux toolchain. The public API is ex
 
 The opt-in [structured dispatch log sink](DESIGN.md#structured-dispatch-logging) exposes only registered route labels, response draft status/kind and monotonic dispatch time to an inline caller-owned sink. No default observation allocation, formatting, clock read or I/O; no wire-completion, transport lifecycle or asynchronous writer guarantee. The [hosted consumer](https://github.com/hvckfy/Rattle-Fang/actions/runs/51343552723), [opt-in diagnostic](https://github.com/hvckfy/Rattle-Fang/actions/runs/51343552814), and [ordinary default-path comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/51343552864) passed at `fdbd534a`. See [measured overhead and caveats](benchmarks.md#structured-dispatch-log-overhead); a passing run is not a no-regression guarantee.
 
+The unreleased [wakeable HTTP/1 listener](DESIGN.md#wakeable-shutdown) uses an explicit stop control for fixed workers. [Issue #640](https://github.com/hvckfy/Rattle-Fang/issues/640) tracks Linux VM measurements and their limits. Existing flag-based entry points still poll.
+
 ### Release and installation
 
 - [Fang v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) is published at `d12737fd7f55afa8113f3f9aee2f41bcd21e346a`, with a source archive and SHA-256 manifest. The [publication run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51128261655) completed package, reproduce and publish. The [independent reproduction](https://github.com/hvckfy/Rattle-Fang/actions/runs/51137249412) verified both published assets; its publish job was intentionally skipped. FANG-010 and #120 are complete.

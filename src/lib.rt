@@ -56,6 +56,7 @@ pub use crate::json_tree::{JsonTree, JsonValue};
 pub use crate::pool::completion::CompletionSender;
 pub use crate::protocol::{Interruption, MultipartError, MultipartLimits, MultipartPart, QueryIntegerError, Redirect,
     Request, Response, Status, StatusCode};
+pub use crate::readiness::Shutdown;
 pub use crate::referrer_policy::ReferrerPolicy;
 pub use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute};
 pub use crate::routing::{ContextLayer, ContextMiddleware, ContextPostMiddleware, ErrorClass, ErrorHandlers,
@@ -69,7 +70,7 @@ pub use crate::trusted_proxies::TrustedProxies;
 use crate::body_budget::{BodyBudget, Reservation};
 use crate::protocol::{Head, Progress};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -566,7 +567,7 @@ fn staged_close(stream: &mut TcpStream, config: &ServerConfig, scratch: &mut [u8
 
 fn staged_close_with_clock<F: FnMut() -> Option<Instant>>(stream: &mut TcpStream, config: &ServerConfig,
     scratch: &mut [u8], mut now: F) -> Option<()> {
-    stream.shutdown(Shutdown::Write).ok()?;
+    stream.shutdown(std::net::Shutdown::Write).ok()?;
     let start = now()?;
     discard_unread(stream, start, close_budget(config), CLOSE_DRAIN_BYTES, scratch, now)
 }
@@ -711,7 +712,7 @@ fn exchange_under(budget: &BodyBudget, request: &[u8]) -> (Option<Next>, Vec<u8>
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     let next = exchange_message(&mut stream, &mut input, None, Instant::now(), &Service::Exact(&routes, &[]), &config,
         Some(budget), false, true, &|| true, &|| true);
-    stream.shutdown(Shutdown::Write).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
     let mut wire = Vec::new();
     client.read_to_end(&mut wire).unwrap();
     (next, wire)
@@ -864,7 +865,7 @@ fn check_kernel_tail(cancel_after_write: bool) {
     requests.extend_from_slice(b"GET /final HTTP/1.1\r\nHost:x\r\n\r\n");
     for _ in 0..512 { requests.extend_from_slice(b"GET /never HTTP/1.1\r\nHost:x\r\n\r\n"); }
     client.write_all(&requests).unwrap();
-    client.shutdown(Shutdown::Write).unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
     // Even two independent head reads could consume only 2 KiB. Witness more
     // in the actual receive queue, without consuming any of it.
     let mut peek = [0; 4096];
@@ -933,7 +934,7 @@ fn terminal_drain_progress_does_not_restart_total_budget() {
         base.checked_add(Duration::from_millis(u64::from(tick) * 25))
     }).unwrap();
     assert_eq!(ticks, 5);
-    client.shutdown(Shutdown::Write).unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
     stream.set_read_timeout(Some(config.read_timeout)).unwrap();
     let mut unread = Vec::new();
     stream.read_to_end(&mut unread).unwrap();
@@ -1043,7 +1044,7 @@ fn check_cancelled_refill(seed: &[u8], suffix: &[u8]) {
     stream.set_read_timeout(Some(config.read_timeout)).unwrap();
     client.set_write_timeout(Some(config.write_timeout)).unwrap();
     client.write_all(suffix).unwrap();
-    client.shutdown(Shutdown::Write).unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
     // Seed exactly the bytes available after the idle receive; segmentation
     // cannot turn the complete head of the body case into a partial head.
     let mut input = Input { bytes: [0; 1024], next: 0, end: seed.len() };
