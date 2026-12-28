@@ -31,3 +31,17 @@ test('reject altered units, missing series and malformed numeric cells', () => {
     assert.throws(() => render(data.replace('500', bad)), /Invalid chart value/);
   }
 });
+
+test('sync comparison keeps throughput and tail latency in separate columns', () => {
+  const { render } = figures.get('sync-traffic');
+  const source = `| Workload | Clients | Base req/s | PR req/s | Axum req/s | Base P99 ms | PR P99 ms | Axum P99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Static JSON | 256 | 80,000 | 100,000 | 70,000 | 6.00 | 3.00 | 4.00 |`;
+  const { svg } = render(source);
+  assert.match(svg, />256 clients</);
+  const widths = Array.from(svg.matchAll(/width="([\d.]+)" height="11"/g), (m) => Number(m[1]));
+  assert.equal(widths.length, 6);
+  assert.equal(widths[0], 0.8 * widths[1]);
+  assert.equal(widths[3], 2 * widths[4]);
+  assert.throws(() => render(source.replace('Base P99 ms', 'Base P99 µs')), /Expected a benchmark table/);
+});

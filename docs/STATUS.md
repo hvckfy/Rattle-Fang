@@ -12,6 +12,8 @@ The opt-in [structured dispatch log sink](DESIGN.md#structured-dispatch-logging)
 
 The unreleased [wakeable HTTP/1 listener](DESIGN.md#wakeable-shutdown) uses an explicit stop control for fixed workers. [Issue #640](https://github.com/hvckfy/Rattle-Fang/issues/640) tracks Linux VM measurements and their limits. Existing flag-based entry points still poll.
 
+The unreleased [nested JSON writer](DESIGN.md#write-nested-json-in-one-buffer) and [owned completion body](ASYNC_HANDLERS.md#owned-result-completion) let callers reduce intermediate copies. The [PostgreSQL adapter](../packages/fang-postgres/README.md) adds borrowed fields, UUIDs, batched inserts and opt-in controlled reads. Strict pool reset remains the default. See [measurements and limitations](benchmarks.md#sync-operations).
+
 ### Release and installation
 
 - [Fang v0.1.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.1.0) is published at `d12737fd7f55afa8113f3f9aee2f41bcd21e346a`, with a source archive and SHA-256 manifest. The [publication run](https://github.com/hvckfy/Rattle-Fang/actions/runs/51128261655) completed package, reproduce and publish. The [independent reproduction](https://github.com/hvckfy/Rattle-Fang/actions/runs/51137249412) verified both published assets; its publish job was intentionally skipped. FANG-010 and #120 are complete.

@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- [`JsonBuffer`](docs/DESIGN.md#write-nested-json-in-one-buffer) writes nested documents in one reusable vector. `JsonWriter` and `JsonArray` accept capacity hints. [`CompletionSender::set_body_owned`](docs/ASYNC_HANDLERS.md#owned-result-completion) accepts ownership of a bounded response body. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
+- [PostgreSQL](packages/fang-postgres/README.md) adds `query_each`, `FieldRef`, binary UUID, bounded `execute_many` and opt-in controlled reads with an optional per-session prepared statement cache. The default pool still resets idle sessions. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
 - [Wakeable shutdown](docs/DESIGN.md#wakeable-shutdown) for fixed HTTP/1 workers. Share a `Shutdown` with `Server::run_concurrent_with_shutdown` to let a quiet listener sleep until activity, a deadline or a stop request. Flag-based listeners retain their current polling behavior. See [#640](https://github.com/hvckfy/Rattle-Fang/issues/640).
 
 - The optional [HTTPS server](packages/fang-https-openssl/README.md#streaming-over-https) accepts reader routes and sends chunked HTTP/1.1 responses and SSE. The new `serve_streaming_http1_repeated` driver supports these operations on a caller-owned transport. Both buffered-only drivers keep their existing behavior. See [#620](https://github.com/hvckfy/Rattle-Fang/issues/620).
@@ -20,6 +22,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - This changelog is new. [Versions and compatibility](docs/VERSIONING.md#changelog) defines which changes need an entry and what each group contains, the contribution workflow asks each pull request for the entry or for the reason that none is needed, and the documentation workflow checks the structure of this file against the version that `MODULE.bazel` declares. See [#222](https://github.com/hvckfy/Rattle-Fang/issues/222).
 
 ### Changed
+
+- PostgreSQL UUID results now decode as `Field::Uuid` instead of `Field::Raw`. Update exhaustive matches on `Type`, `Parameter` and `Field`. JSON writers escape strings directly and PostgreSQL queries reuse frame storage. The [sync profile](benchmarks/sync/README.md) describes how to measure the new paths. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
 
 - Concurrent HTTP/1 readiness turns no longer wrap. A slot reaching the terminal 32-bit value is permanently unavailable to admission; existing suspended work that cannot obtain a successor turn closes without invoking its continuation. Other slots remain usable; if all slots are exhausted, a new pool (server restart) is required for admission. Ordinary socket/end and deferred source identities retain the wire-independent packed layout, with invalid report forms rejected before lease transfer. No public API change or HTTP/2 token change. See [#321](https://github.com/hvckfy/Rattle-Fang/issues/321).
 - Concurrent HTTP/1 suspended continuations and WebSocket sessions now use private issuer-owned move-only permits under their existing shared extra allowance. Selected admissions and refunds check bounded combined counts; an inconsistent ledger fails closed. Legacy deferral releases its waiting charge before callback execution; upgraded sessions keep their charge until release. Fixed and adaptive policies and public configuration are unchanged. See [#325](https://github.com/hvckfy/Rattle-Fang/issues/325).
