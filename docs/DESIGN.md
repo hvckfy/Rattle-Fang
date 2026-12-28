@@ -2,11 +2,14 @@
 
 ## Status
 
-This document describes the current default-branch core API, limits and planned capabilities, not a supported public API or the exact feature set of the published v0.1.0 source tag. The [status page](STATUS.md) distinguishes the tag from newer development and links independent package verification. The [project plan](../PLAN.md) defines scope and dependencies.
+This reference follows `master`. Fang's API is experimental. Check [release status](STATUS.md#release-and-installation) for tagged versions and the [project plan](../PLAN.md) for planned capabilities.
 
 ## API reference (unstable)
 
-Fang has no stable public API. This design document records the current, experimental behavior: [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable), [response metadata](#response-metadata), [cross-origin resource sharing](#cross-origin-resource-sharing-implemented-hosted-verification-passed), [client address](#client-address-and-trusted-proxies), [request bodies](#chunked-request-bodies), [server behavior](#serial-standalone-server-implemented-hosted-verification-passed), and [testing support](#testing-support-unstable-api). These references describe only the behavior and limits documented below.
+- **Build a service** — [application setup](#application-setup), [routing and handlers](#routing-and-handlers-implemented-api-not-stable), [middleware and errors](#middleware-and-error-handling-implemented-api-not-stable).
+- **Read a request** — [client address](#client-address-and-trusted-proxies) and [request bodies](#chunked-request-bodies).
+- **Send a response** — [metadata](#response-metadata) and [cross-origin resource sharing](#cross-origin-resource-sharing-implemented-hosted-verification-passed).
+- **Run and test** — [server behavior](#serial-standalone-server-implemented-hosted-verification-passed) and [testing support](#testing-support-unstable-api).
 
 ## Purpose
 

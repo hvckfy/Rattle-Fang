@@ -60,6 +60,8 @@ These rules apply to everyone and every tool working in this repository.
 ## 10. Documentation
 
 - Write concise, active, technically accurate English. Omit marketing, emojis, filler, dates, authorship, conversation, chronology, decision logs, and AI logs.
+- Lead guides with the reader's task. Use short sections with descriptive headings, preserve linked anchors and put limits beside the example they constrain. Keep canonical Markdown useful on GitHub and GitHub Pages.
+- Keep exact measurements in tables. State the workload, units, revision, run and limits of each comparison. Generate chart values from those tables during site staging. Give informative diagrams alternative text and a nearby explanation. Follow the [site figure guide](site/README.md#figures-on-github-pages).
 - Use the present tense for implemented behavior. Label unrealized work as Planned and keep it separate in the plan, status, or design documents.
 - Describe real behavior, limitations, and errors. Use exact-case relative links for internal references, and exercise realistic executable examples in CI.
 - Every PR must review affected Markdown and update it in the same PR when behavior, public API, configuration, installation, dependencies, limits, verification or release status changes. Review root `README.md` for capability/API/configuration/installation changes, and the documentation index, status, design, plan, benchmark and optional-package documentation as applicable. Distinguish published tags from unreleased default-branch changes, and link exact verification evidence rather than treating plans or pending PRs as current behavior. Add a [changelog](CHANGELOG.md) entry for each user-visible change, as the [versioning policy](docs/VERSIONING.md#changelog) defines.
