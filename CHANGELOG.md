@@ -8,6 +8,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 - [`JsonBuffer`](docs/DESIGN.md#write-nested-json-in-one-buffer) writes nested documents in one reusable vector. `JsonWriter` and `JsonArray` accept capacity hints. [`CompletionSender::set_body_owned`](docs/ASYNC_HANDLERS.md#owned-result-completion) accepts ownership of a bounded response body. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
 - [PostgreSQL](packages/fang-postgres/README.md) adds `query_each`, `FieldRef`, binary UUID, bounded `execute_many` and opt-in controlled reads with an optional per-session prepared statement cache. The default pool still resets idle sessions. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
+- [Wakeable shutdown](docs/DESIGN.md#wakeable-shutdown) for fixed HTTP/1 workers. Share a `Shutdown` with `Server::run_concurrent_with_shutdown` to let a quiet listener sleep until activity, a deadline or a stop request. Flag-based listeners retain their current polling behavior. See [#640](https://github.com/hvckfy/Rattle-Fang/issues/640).
 
 - The optional [HTTPS server](packages/fang-https-openssl/README.md#streaming-over-https) accepts reader routes and sends chunked HTTP/1.1 responses and SSE. The new `serve_streaming_http1_repeated` driver supports these operations on a caller-owned transport. Both buffered-only drivers keep their existing behavior. See [#620](https://github.com/hvckfy/Rattle-Fang/issues/620).
 
@@ -35,6 +36,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - `Http2Server` now avoids resetting a connection that it ends while bytes from the client are unread, for example a PING that follows the client's GOAWAY, when those bytes fit its limits. It ends its write side and then discards up to 64 KiB for about 100 ms, as the HTTP/1 servers do. It can still close with unread bytes, and so reset, when the byte or time limit is used up, a new connection takes the slot or the server's drain ends. The server compares the time limit at times it samples, so 100 ms is not a hard wall-clock bound. See [the listener's design](docs/DESIGN.md#experimental-cleartext-http2-listener) and [#497](https://github.com/hvckfy/Rattle-Fang/issues/497).
 
 ### Optional packages and tools
+
+- The optional [OpenSSL HTTPS server](packages/fang-https-openssl/README.md#wakeable-https-workers) accepts a shared `fang::Shutdown` through `HttpsServer::serve_one_with_shutdown`. Idle acceptors can sleep after a short polling window. Existing TLS deadlines and cancellation points still apply. See [#640](https://github.com/hvckfy/Rattle-Fang/issues/640).
 
 - Link the independent MIT-licensed [`rattle_process`](README.md#optional-external-process-library-checkout) module 0.2.0 from its original upstream repository as a pinned optional Git submodule. Fang's default build and runtime have no new dependency, and the canonical Fang source archive does not include the submodule contents.
 

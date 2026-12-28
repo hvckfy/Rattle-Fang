@@ -44,6 +44,7 @@ The hosted Linux build checks Rattle contracts and proofs. The [evidence matrix]
 
 ### Concurrency and cancellation
 
+- For fixed HTTP/1 workers on Linux, [wakeable shutdown](docs/DESIGN.md#wakeable-shutdown) lets a quiet listener wait for activity or cancellation. Use `Server::run_concurrent_with_shutdown` with a shared `Shutdown`. Flag-based calls retain periodic polling.
 - Configurable serial or bounded concurrent serving, cooperative stop, fixed or [adaptive workers](docs/DESIGN.md#adaptive-worker-pool), parked idle connections, route-specific body reading, chunked response streams and server-sent events.
 - Cooperative cancellation for synchronous handlers: `Request::interruption()` reports a concurrent server stop, the opt-in `ServerConfig::handler_timeout` deadline (also returned by `Request::deadline()`), or a reset client, without reading from the socket. Fang never preempts a handler; streams, WebSocket callbacks and deferred continuations get no report, and HTTP/2 handlers use `Request::http2_context()` instead.
 - Opt-in [owned HTTP continuations](docs/ASYNC_HANDLERS.md) park a response on a one-shot timer or owned readable TCP stream without retaining a worker in the fixed concurrent server. Serial/adaptive serving and HTTPS do not support deferred drafts; this is not a general Future executor or asynchronous DB driver.

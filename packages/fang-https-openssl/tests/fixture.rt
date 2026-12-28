@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
 use fang::{App, ApplicationError, BodyError, BodyLimits, BodyReader, Request, RequestValues, Response, Router, ServerConfig, Status,
-    StreamWriter};
+    Shutdown, StreamWriter};
 use fang_https_openssl::{HttpsServer, MAX_CERTIFICATE_BYTES, Outcome};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -24,6 +24,23 @@ fn worker(server: &HttpsServer, router: &Router, index: &AtomicUsize, count: usi
             Outcome::Cancelled => { println!("cancelled"); break; }
         }
     }
+    Ok(())
+}
+
+fn check_idle_shutdown(server: &HttpsServer, router: &Router) -> io::Result<()> {
+    let shutdown = Shutdown::new()?;
+    thread::scope(|scope| -> io::Result<()> {
+        let a = scope.spawn(|| server.serve_one_with_shutdown(router, &shutdown));
+        let b = scope.spawn(|| server.serve_one_with_shutdown(router, &shutdown));
+        // Exceed both polling windows. The signal must release both waiters
+        // without relying on a new client to make the listener readable.
+        thread::try_sleep(Duration::from_millis(400))?;
+        shutdown.stop()?;
+        assert_eq!(a.join().unwrap()?, Outcome::Cancelled);
+        assert_eq!(b.join().unwrap()?, Outcome::Cancelled);
+        Ok(())
+    })?;
+    assert_eq!(server.serve_one_with_shutdown(router, &shutdown)?, Outcome::Cancelled);
     Ok(())
 }
 
@@ -94,8 +111,8 @@ fn main() -> io::Result<()> {
     let count = argument(&mut args)?.parse::<usize>().map_err(|_| io::ErrorKind::InvalidInput)?;
     if count == 0 || count > 100 || args.next_bytes().is_some() ||
         !matches!(mode.as_str(), "single" | "persistent" | "streams" | "cancel" | "accept-cancel" |
-            "body-deadlines" | "producer-results") ||
-        (matches!(mode.as_str(), "body-deadlines" | "producer-results") && count != 2) {
+            "body-deadlines" | "producer-results" | "shutdown") ||
+        (matches!(mode.as_str(), "body-deadlines" | "producer-results" | "shutdown") && count != 2) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
 
@@ -263,6 +280,26 @@ fn main() -> io::Result<()> {
         next.reload(&chain2, &key2).map_err(|_| ApplicationError::Internal)?;
         Response::text("reloaded")
     })?;
+    if mode.as_str() == "shutdown" {
+        let shutdown = Arc::new(Shutdown::new()?);
+        let trigger = shutdown.clone();
+        app.post(b"/stop", move |_: &Request, _: &mut RequestValues| {
+            trigger.stop().map_err(|_| ApplicationError::Internal)?;
+            Response::text("stopping")
+        })?;
+        app.get(b"/never", |_: &Request, _: &mut RequestValues| panic!("dispatch after shutdown"))?;
+        let router = app.into_router()?;
+        println!("READY {}", server.local_addr()?.port());
+        thread::scope(|scope| -> io::Result<()> {
+            let other = scope.spawn(|| server.serve_one_with_shutdown(&router, &shutdown));
+            assert_eq!(server.serve_one_with_shutdown(&router, &shutdown)?, Outcome::Cancelled);
+            assert_eq!(other.join().unwrap()?, Outcome::Cancelled);
+            Ok(())
+        })?;
+        check_idle_shutdown(&server, &router)?;
+        println!("shutdown passed");
+        return Ok(());
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     app.post(b"/stop", move |_: &Request, _: &mut RequestValues| {

@@ -562,7 +562,7 @@ def main(executable):
         root, wrong, chains, keys, expired, fingerprints, invalid = credentials(directory)
         for mode, count in (("single", CONNECTIONS), ("persistent", 14), ("streams", 14),
                             ("body-deadlines", 2), ("producer-results", 2),
-                            ("cancel", 2), ("accept-cancel", 1)):
+                            ("cancel", 2), ("accept-cancel", 1), ("shutdown", 2)):
             process = subprocess.Popen([executable, str(chains[0]), str(keys[0]), str(chains[1]),
                                         str(keys[1]), str(expired), str(root), str(directory / "ca.key"),
                                         *map(str, invalid), mode, str(count)],
@@ -584,6 +584,10 @@ def main(executable):
                     exercise_producer_results(f)
                 elif mode == "cancel":
                     exercise_cancel(f)
+                elif mode == "shutdown":
+                    # The next admission must wake after both polling windows.
+                    time.sleep(0.4)
+                    exercise_cancel(f)
                 expected = 0 if mode == "accept-cancel" else count
                 assert f.count == expected, (f.count, expected)
                 output, _ = process.communicate(timeout=10)
@@ -595,6 +599,8 @@ def main(executable):
                     assert output.count("cancelled") == 2, output
                 if mode == "accept-cancel":
                     assert "accept cancelled" in output
+                if mode == "shutdown":
+                    assert output.count("shutdown passed") == 1, output
                 print(f"{mode}: {f.count} actual HTTPS connections passed")
             finally:
                 if process.poll() is None:

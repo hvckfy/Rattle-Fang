@@ -6183,6 +6183,25 @@
       "path": "fang::Server::run_concurrent_with_completion",
       "scope": "experimental_pre_1_core"
     },
+    "fang::Server::run_concurrent_with_shutdown|method|impl Server": {
+      "attributes": [],
+      "bindings": {
+        "ConcurrentConfig": "crate::server::ConcurrentConfig",
+        "Router": "crate::routing::Router",
+        "Server": "crate::server::Server",
+        "Shutdown": "crate::readiness::Shutdown",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl Server ; pub fn run_concurrent_with_shutdown ( self , router : & Router , shutdown : & Shutdown , limits : ConcurrentConfig ) -> io :: Result < ( ) >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Server"
+      },
+      "kind": "method",
+      "origin": "crate::server::Server",
+      "path": "fang::Server::run_concurrent_with_shutdown",
+      "scope": "experimental_pre_1_core"
+    },
     "fang::Server::run_concurrent|method|impl Server": {
       "attributes": [],
       "bindings": {
@@ -6395,6 +6414,84 @@
       "origin": "crate::server::Server",
       "path": "fang::Server",
       "reexport": "crate::server::Server",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Shutdown::is_stopped|method|impl Shutdown": {
+      "attributes": [],
+      "bindings": {
+        "Shutdown": "crate::readiness::Shutdown"
+      },
+      "declaration": "impl Shutdown ; pub fn is_stopped ( & self ) -> bool",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Shutdown"
+      },
+      "kind": "method",
+      "origin": "crate::readiness::Shutdown",
+      "path": "fang::Shutdown::is_stopped",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Shutdown::new|method|impl Shutdown": {
+      "attributes": [],
+      "bindings": {
+        "Shutdown": "crate::readiness::Shutdown",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl Shutdown ; pub fn new ( ) -> io :: Result < Self >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Shutdown"
+      },
+      "kind": "method",
+      "origin": "crate::readiness::Shutdown",
+      "path": "fang::Shutdown::new",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Shutdown::stop|method|impl Shutdown": {
+      "attributes": [],
+      "bindings": {
+        "Shutdown": "crate::readiness::Shutdown",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl Shutdown ; pub fn stop ( & self ) -> io :: Result < ( ) >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Shutdown"
+      },
+      "kind": "method",
+      "origin": "crate::readiness::Shutdown",
+      "path": "fang::Shutdown::stop",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Shutdown::wait|method|impl Shutdown": {
+      "attributes": [],
+      "bindings": {
+        "Shutdown": "crate::readiness::Shutdown",
+        "TcpListener": "std::net::TcpListener",
+        "io::Result": "std::io::Result"
+      },
+      "declaration": "impl Shutdown ; pub fn wait ( & self , listener : & TcpListener ) -> io :: Result < bool >",
+      "details": {
+        "impl_attributes": [],
+        "impl_header": "impl Shutdown"
+      },
+      "kind": "method",
+      "origin": "crate::readiness::Shutdown",
+      "path": "fang::Shutdown::wait",
+      "scope": "experimental_pre_1_core"
+    },
+    "fang::Shutdown|struct": {
+      "attributes": [],
+      "bindings": {},
+      "declaration": "pub struct Shutdown",
+      "details": {
+        "has_private_fields": true,
+        "shape": "named"
+      },
+      "kind": "struct",
+      "origin": "crate::readiness::Shutdown",
+      "path": "fang::Shutdown",
+      "reexport": "crate::readiness::Shutdown",
       "scope": "experimental_pre_1_core"
     },
     "fang::Status::Accepted|variant": {
