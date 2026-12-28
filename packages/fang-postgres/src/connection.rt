@@ -208,12 +208,25 @@ enum Start { Parse, Boundary, Controlled, Bind, Replace }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionStats {
     pub exchanges: u64,
+    /// Driver wall time from the first write through response processing,
+    /// including row callbacks and unsuccessful exchanges.
+    pub exchange_ns: u64,
     pub cache_hits: u64,
     pub resets: u64,
     pub tls_reads: u64,
 }
 
-const EMPTY_STATS: SessionStats = SessionStats { exchanges: 0, cache_hits: 0, resets: 0, tls_reads: 0 };
+const EMPTY_STATS: SessionStats = SessionStats { exchanges: 0, exchange_ns: 0, cache_hits: 0, resets: 0, tls_reads: 0 };
+
+impl SessionStats {
+    fn record(&mut self, start: Instant, tls_reads: u64) {
+        let nanos = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        self.exchange_ns = self.exchange_ns.saturating_add(nanos);
+        self.exchanges = self.exchanges.saturating_add(1);
+        // Keep the last reading even if the operation retires the transport.
+        self.tls_reads = tls_reads;
+    }
+}
 
 /// A synchronous session with one query in flight, owned by its caller.
 /// A timeout, malformed response or I/O failure closes it; no statement is retried.
@@ -330,9 +343,11 @@ impl<T: Transport> Session<T> {
         let deadline = Deadline::new(timeout)?;
         let request = wire::request(sql, parameters)?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        self.stats.exchanges = self.stats.exchanges.saturating_add(1);
-        let (answer, complete) = cycle(&mut stream, &deadline, &request, None, Start::Parse,
-            |body, result| visit(&result.columns, &wire::borrowed_row(body, &result.columns)?))?;
+        let start_time = Instant::now();
+        let response = cycle(&mut stream, &deadline, &request, None, Start::Parse,
+            |body, result| wire::visit_row(body, &result.columns, &mut visit));
+        self.stats.record(start_time, stream.tls_reads());
+        let (answer, complete) = response?;
         deadline.remaining()?;
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
         outcome?;
@@ -360,8 +375,10 @@ impl<T: Transport> Session<T> {
         let deadline = Deadline::new(timeout)?;
         let request = wire::batch(sql, rows)?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        self.stats.exchanges = self.stats.exchanges.saturating_add(1);
-        let (counts, complete) = batch_cycle(&mut stream, &deadline, &request, rows.len(), controlled)?;
+        let start_time = Instant::now();
+        let response = batch_cycle(&mut stream, &deadline, &request, rows.len(), controlled);
+        self.stats.record(start_time, stream.tls_reads());
+        let (counts, complete) = response?;
         deadline.remaining()?;
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
         if outcome.is_err() && expected == TransactionStatus::InTransaction {
@@ -376,19 +393,26 @@ impl<T: Transport> Session<T> {
     // Do not restore the transport until the exact boundary and ReadyForQuery
     // both agree. A synchronized SQL error here also retires the connection.
     pub(crate) fn boundary(&mut self, sql: &str, tag: &[u8], status: TransactionStatus) -> Result<(), Error> {
-        let deadline = Deadline::new(self.timeout)?;
+        self.timed_boundary(sql, tag, status, self.timeout).map(|_| ())
+    }
+
+    pub(crate) fn timed_boundary(&mut self, sql: &str, tag: &[u8], status: TransactionStatus,
+        timeout: Duration) -> Result<CommandResult, Error> {
+        let deadline = Deadline::new(timeout)?;
         let request = wire::request(sql, &[])?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        self.stats.exchanges = self.stats.exchanges.saturating_add(1);
-        let (answer, complete) = cycle(&mut stream, &deadline, &request,
-            Some(CommandCheck::Exact(tag)), Start::Boundary, collect_row)?;
+        let start_time = Instant::now();
+        let response = cycle(&mut stream, &deadline, &request,
+            Some(CommandCheck::Exact(tag)), Start::Boundary, collect_row);
+        self.stats.record(start_time, stream.tls_reads());
+        let (answer, complete) = response?;
         deadline.remaining()?;
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
         if !matches!(outcome, Ok(false)) || answer.command.as_slice() != tag || self.status != status {
             self.retire();
             return Err(outcome.err().unwrap_or(Error::Protocol));
         }
-        Ok(())
+        Ok(CommandResult { command: answer.command, status })
     }
 
     // Only the controlled pool supplies the static SQL and cache limit.
@@ -412,9 +436,11 @@ impl<T: Transport> Session<T> {
         let request = wire::statement(sql, params, id, hit.is_some(), replace)?;
         let start = if replace { Start::Replace } else if hit.is_some() { Start::Bind } else { Start::Controlled };
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        self.stats.exchanges = self.stats.exchanges.saturating_add(1);
         if hit.is_some() { self.stats.cache_hits = self.stats.cache_hits.saturating_add(1); }
-        let (answer, complete) = cycle(&mut stream, &deadline, &request, None, start, row)?;
+        let start_time = Instant::now();
+        let response = cycle(&mut stream, &deadline, &request, None, start, row);
+        self.stats.record(start_time, stream.tls_reads());
+        let (answer, complete) = response?;
         deadline.remaining()?;
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
         if !matches!(outcome, Ok(true)) || self.status != expected
@@ -659,8 +685,10 @@ impl<T: Transport> Session<T> {
     {
         let request = request?;
         let mut stream = self.stream.take().ok_or(Error::Closed)?;
-        self.stats.exchanges = self.stats.exchanges.saturating_add(1);
-        let (answer, complete) = cycle(&mut stream, deadline, &request, expected_command, Start::Parse, collect_row)?;
+        let start_time = Instant::now();
+        let response = cycle(&mut stream, deadline, &request, expected_command, Start::Parse, collect_row);
+        self.stats.record(start_time, stream.tls_reads());
+        let (answer, complete) = response?;
         deadline.remaining()?;
         // An ordinary SQL error also restores the stream, then reports the code.
         let (_, outcome) = complete.restore(&mut self.stream, stream, &mut self.status);
