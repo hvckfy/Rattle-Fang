@@ -6,7 +6,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
-- The optional [OpenAPI generator](tools/fang-openapi-codegen/README.md) emits plain Rattle model declarations from a bounded OpenAPI 3.2.0 JSON subset. Its separate `--literal-get` mode adds declarations for one fixed GET path and one typed 200 JSON response. Neither mode performs network I/O or encodes or validates instances. See [#383](https://github.com/hvckfy/Rattle-Fang/issues/383).
+- The optional [OpenAPI generator](tools/fang-openapi-codegen/README.md) emits plain Rattle model declarations from a bounded OpenAPI 3.2.0 JSON subset. Its separate `--literal-get` mode adds declarations for one to eight fixed GET paths and their typed 200 JSON responses. Neither mode performs network I/O or encodes or validates instances. See [#383](https://github.com/hvckfy/Rattle-Fang/issues/383).
 
 - The optional [SQLite row snapshot generator](packages/fang-sqlite/tools/row-codegen/README.md) emits a typed Rattle result model and decoder from an ordered projection. It uses existing strict SQLite row accessors; it does not inspect a live schema or validate SQL. See [#389](https://github.com/hvckfy/Rattle-Fang/issues/389).
 

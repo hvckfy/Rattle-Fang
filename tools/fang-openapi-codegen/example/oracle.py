@@ -193,6 +193,8 @@ get_fixture = (HERE / "literal-get.json").read_bytes()
 get_expected = (HERE / "literal-get.expected.rt.txt").read_bytes()
 root_get_fixture = (HERE / "literal-root-get.json").read_bytes()
 root_get_expected = (HERE / "literal-root-get.expected.rt.txt").read_bytes()
+multi_get_fixture = (HERE / "literal-multi-get.json").read_bytes()
+multi_get_expected = (HERE / "literal-multi-get.expected.rt.txt").read_bytes()
 get_document = json.loads(get_fixture)
 sample_path = "/items/current"
 
@@ -229,7 +231,11 @@ def with_path(path):
     return encode(doc)
 
 
-for fixture, expected in ((get_fixture, get_expected), (root_get_fixture, root_get_expected)):
+for fixture, expected in (
+    (get_fixture, get_expected),
+    (root_get_fixture, root_get_expected),
+    (multi_get_fixture, multi_get_expected),
+):
     reject(fixture)
     if accept_get(fixture) != expected or accept_get(fixture) != expected:
         raise AssertionError("fixed literal GET source mismatch")
@@ -270,7 +276,7 @@ for description in ("", "a" * 257, "é" * 129, None, False):
 # Refuse unsupported path, operation, response, media and schema members.
 # A valid-looking partial operation must never silently discard the rest.
 for change in (
-    lambda doc: doc["paths"].update({"/other": doc["paths"][sample_path]}),
+    lambda doc: doc["paths"].update({"/other": {"post": operation(doc)}}),
     lambda doc: doc["paths"][sample_path].update({"post": operation(doc)}),
     lambda doc: doc["paths"][sample_path].update({"parameters": []}),
     lambda doc: doc["paths"][sample_path].pop("get"),
@@ -326,6 +332,67 @@ for old, new in (
         raise AssertionError("malformed fixture replacement did not apply")
     reject_get(invalid)
 
+# The multi-path golden checks ASCII case ordering, proper-prefix ordering,
+# case-distinct operation IDs, a model name shared with an operation ID and
+# model reuse. Every exact output is also compared against reordered members.
+multi_document = json.loads(multi_get_fixture)
+
+
+def counted_paths(count):
+    doc = copy.deepcopy(get_document)
+    doc["paths"] = {}
+    for i in reversed(range(count)):
+        item = copy.deepcopy(get_document["paths"][sample_path])
+        item["get"]["operationId"] = "Read" + str(i)
+        doc["paths"]["/p" + str(i)] = item
+    return encode(doc)
+
+
+eight = accept_get(counted_paths(8))
+offset = -1
+for i in range(8):
+    request = f"pub struct GetRequest_Read{i} {{}}\n".encode()
+    response_type = f"pub struct GetResponse_Read{i} {{\n    pub body: Model_Item,\n}}\n".encode()
+    path = f'    pub const PATH: &\'static str = "/p{i}";\n'.encode()
+    if eight.count(request) != 1 or eight.count(response_type) != 1 or eight.count(path) != 1:
+        raise AssertionError("bounded path set missing or duplicating a declaration")
+    request_offset = eight.index(request)
+    if request_offset <= offset or not request_offset < eight.index(path) < eight.index(response_type):
+        raise AssertionError("path declarations out of order or mismatched")
+    offset = eight.index(response_type)
+reject_get(counted_paths(9))
+
+# Conditions in later paths must be checked before any source is returned.
+# A complete earlier operation cannot excuse a duplicate ID or a malformed
+# later operation, even when both refer to an otherwise valid schema.
+for change in (
+    lambda get: get.__setitem__("operationId", "Label"),
+    lambda get: get.update({"requestBody": {}}),
+    lambda get: get["responses"]["200"]["content"]["application/json"].__setitem__("schema", ref("Missing")),
+):
+    invalid = copy.deepcopy(multi_document)
+    change(invalid["paths"]["/z"]["get"])
+    reject_get(encode(invalid))
+
+invalid = copy.deepcopy(multi_document)
+invalid["paths"]["/z"]["post"] = invalid["paths"]["/z"].pop("get")
+reject_get(encode(invalid))
+
+# Preserve two complete valid paths in the input before a duplicated
+# later key or an escaped spelling. A decoder must not collapse either
+# into the ordinary case before the generator validates object keys.
+multi_compact = encode(reverse_members(multi_document))
+for old, new in (
+    (b'"/z":', b'"/z":{},"/z":'),
+    (b'"/z":', b'"/\\u007a":{},"/z":'),
+    (b'"/z":', b'"/\\u007a":'),
+    (b'"operationId":"Zed"', b'"operationId":"Zed","operationId":"Zed"'),
+):
+    invalid = multi_compact.replace(old, new, 1)
+    if invalid == multi_compact:
+        raise AssertionError("malformed fixture replacement did not apply")
+    reject_get(invalid)
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -338,6 +405,7 @@ if actual != EXPECTED:
 for fixture, expected, filename in (
     (get_fixture, get_expected, "literal_get.rt"),
     (root_get_fixture, root_get_expected, "literal_root_get.rt"),
+    (multi_get_fixture, multi_get_expected, "literal_multi_get.rt"),
 ):
     actual = accept_get(fixture)
     if actual != expected:
