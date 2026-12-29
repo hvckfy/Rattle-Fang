@@ -48,6 +48,13 @@ rattle_library(
     proofs = [],
     deps = ["@fang//:fang", "@rattle//library/std"],
 )
+rattle_library(
+    name = "fang_array_codecs",
+    root = "generated/array_codecs.rt",
+    srcs = ["generated/array_codecs.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
 rattle_binary(
     name = "consumer",
     root = "consumer.rt",
@@ -61,6 +68,7 @@ rattle_binary(
         ":fang_literal_post",
         ":fang_literal_operations",
         ":fang_json_codecs",
+        ":fang_array_codecs",
         "@rattle//library/std",
     ],
     fallback = False,

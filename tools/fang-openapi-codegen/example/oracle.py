@@ -796,6 +796,83 @@ for change in (
     change(invalid)
     reject_codecs(encode(invalid))
 
+# Bounded scalar arrays extend only the explicit codec mode. Existing
+# scalar-only golden above is byte-identical; no other mode strips maxItems.
+array_fixture = (HERE / "array-codecs.json").read_bytes()
+array_expected = (HERE / "array-codecs.expected.rt.txt").read_bytes()
+array_document = json.loads(array_fixture)
+
+if accept_codecs(array_fixture) != array_expected or accept_codecs(array_fixture) != array_expected:
+    raise AssertionError("fixed bounded array codec source mismatch")
+if accept_codecs(encode(reverse_members(array_document))) != array_expected:
+    raise AssertionError("schema member order changed bounded array source")
+reject(array_fixture)
+
+combined = accept_codecs(encode(document({"Combined": model({
+    "flag": {"type": "boolean"},
+    "labels": {"type": "array", "items": {"type": "string"}, "maxItems": 1},
+}, ["flag"])})))
+if b"    pub f_flag: bool,\n" not in combined or b"    pub f_labels: Option<Vec<String>>,\n" not in combined:
+    raise AssertionError("scalar/array combination changed type layout")
+if b"decode_array_string(&value, 1)" not in combined or b'decode_bool(&root.field("flag")' not in combined:
+    raise AssertionError("scalar/array combination lost typed decoding")
+for fixture, mode in ((get_fixture, GET_MODE), (post_fixture, POST_MODE), (mixed_fixture, MIXED_MODE)):
+    with_array_model = json.loads(fixture)
+    with_array_model["components"]["schemas"]["Bounded"] = model({
+        "values": {"type": "array", "items": {"type": "boolean"}, "maxItems": 1},
+    })
+    reject(encode(with_array_model), mode)
+    reject_codecs(encode(with_array_model))
+
+for limit in (-1, 257, 1.0, False, None, "1", [], {}):
+    reject_codecs(prop({"type": "array", "items": {"type": "boolean"}, "maxItems": limit}))
+for bad_schema in (
+    {"type": "array", "items": {"type": "boolean"}},
+    {"type": "array", "maxItems": 1},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1, "minItems": 1},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1, "uniqueItems": True},
+    {"type": "array", "items": {"type": "string", "format": "email"}, "maxItems": 1},
+    {"type": "array", "items": {"type": "integer"}, "maxItems": 1},
+    {"type": "array", "items": {"type": "integer", "format": "int32", "minimum": 0}, "maxItems": 1},
+    {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "maxItems": 1}, "maxItems": 1},
+    {"type": "array", "items": ref("Target"), "maxItems": 1},
+    {"type": "array", "items": {"type": "object", "properties": {}, "additionalProperties": False}, "maxItems": 1},
+    {"type": "array", "items": {"type": ["boolean", "null"]}, "maxItems": 1},
+    {"type": "array", "items": {"type": "string"}, "maxItems": 1, "$ref": "#/components/schemas/Target"},
+    {"type": "string", "maxItems": 1},
+):
+    invalid = document({"Sample": model({"value": bad_schema}), "Target": model({})})
+    reject_codecs(encode(invalid))
+
+array_compact = encode(array_document)
+for old, new in (
+    (b'"maxItems":2', b'"maxItems":2e0'),
+    (b'"maxItems":2', b'"maxItems":2,"maxItems":2'),
+    (b'"maxItems":2', b'"\\u006daxItems":2'),
+    (b'"items":', b'"items":{},"items":'),
+):
+    invalid = array_compact.replace(old, new, 1)
+    if invalid == array_compact:
+        raise AssertionError("invalid bounded array replacement did not apply")
+    reject_codecs(invalid)
+padded_array = array_fixture + b" " * (65536 - len(array_fixture))
+if accept_codecs(padded_array) != array_expected:
+    raise AssertionError("exact bounded array schema cap did not retain the same source")
+reject_codecs(padded_array + b" ")
+
+# The profile allows 16 fields with 256 scalar elements each. The model
+# has no recursive/array-of-array expansion. Canonical code generation
+# still separately enforces the finite source output limit.
+max_fields = document({"Bounded": model({
+    "a" + str(i): {"type": "array", "items": {"type": "boolean"}, "maxItems": 256}
+    for i in range(16)
+})})
+accept_codecs(encode(max_fields))
+max_fields["components"]["schemas"]["Bounded"]["properties"]["a16"] = {
+    "type": "array", "items": {"type": "boolean"}, "maxItems": 256,
+}
+reject_codecs(encode(max_fields))
+
 # Only fully accepted independent fixtures are written to fixed output
 # locations for the separate compiled consumer. No path is taken from schema.
 generated = HERE / "generated"
@@ -826,4 +903,8 @@ actual = accept_codecs(codec_fixture)
 if actual != codec_expected:
     raise AssertionError("closed scalar codec source changed after qualification")
 (generated / "scalar_codecs.rt").write_bytes(actual)
+actual = accept_codecs(array_fixture)
+if actual != array_expected:
+    raise AssertionError("bounded array codec source changed after qualification")
+(generated / "array_codecs.rt").write_bytes(actual)
 print("bounded OpenAPI generator fixtures passed")
