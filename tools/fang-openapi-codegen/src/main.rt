@@ -283,7 +283,7 @@ fn model(name: String, value: &JsonValue<'_>) -> Answer<Model> {
     Ok(Model { name, fields })
 }
 
-enum Profile { Models, LiteralGet, LiteralPost }
+enum Profile { Models, LiteralGet, LiteralPost, LiteralOperations }
 
 enum LiteralMethod { Get, Post }
 
@@ -345,28 +345,30 @@ fn response_model(operation: &JsonValue<'_>) -> Answer<String> {
     json_model_reference(&ok)
 }
 
-fn literal_operation(path: String, item: &JsonValue<'_>, method: &LiteralMethod) -> Answer<LiteralOperation> {
-    if !literal_path(&path) { return fail("invalid literal path"); }
-    let method_name = match method {
-        LiteralMethod::Get => "get",
-        LiteralMethod::Post => "post",
-    };
-    allowed(item, &[method_name])?;
-    let operation = field(item, method_name)?;
+fn literal_operation(path: String, operation: &JsonValue<'_>, method: &LiteralMethod) -> Answer<LiteralOperation> {
     let request_target = match method {
         LiteralMethod::Get => {
-            allowed(&operation, &["operationId", "responses"])?;
+            allowed(operation, &["operationId", "responses"])?;
             None
         },
         LiteralMethod::Post => {
-            allowed(&operation, &["operationId", "requestBody", "responses"])?;
-            Some(post_request(&operation)?)
+            allowed(operation, &["operationId", "requestBody", "responses"])?;
+            Some(post_request(operation)?)
         },
     };
-    let id = literal(&field(&operation, "operationId")?)?;
+    let id = literal(&field(operation, "operationId")?)?;
     if !identifier(&id) { return fail("invalid operation identifier"); }
-    let response_target = response_model(&operation)?;
+    let response_target = response_model(operation)?;
     Ok(LiteralOperation { path, id, request_target, response_target })
+}
+
+fn push_operation(operations: &mut Vec<LiteralOperation>, operation: LiteralOperation) -> Answer<()> {
+    if operations.len() >= MAX_OPERATIONS { return fail("too many operations"); }
+    if operations.iter().any(|other| other.id.as_str() == operation.id.as_str()) {
+        return fail("duplicate operation identifier");
+    }
+    operations.push(operation);
+    Ok(())
 }
 
 fn literal_operations(paths: &JsonValue<'_>, method: LiteralMethod) -> Answer<Vec<LiteralOperation>> {
@@ -380,13 +382,43 @@ fn literal_operations(paths: &JsonValue<'_>, method: LiteralMethod) -> Answer<Ve
         });
     }
     let mut operations: Vec<LiteralOperation> = Vec::new();
+    let method_name = match &method {
+        LiteralMethod::Get => "get",
+        LiteralMethod::Post => "post",
+    };
     for path in names {
         let item = field(paths, &path)?;
-        let operation = literal_operation(path, &item, &method)?;
-        if operations.iter().any(|other| other.id.as_str() == operation.id.as_str()) {
-            return fail("duplicate operation identifier");
+        if !literal_path(&path) { return fail("invalid literal path"); }
+        allowed(&item, &[method_name])?;
+        let value = field(&item, method_name)?;
+        let operation = literal_operation(path, &value, &method)?;
+        push_operation(&mut operations, operation)?;
+    }
+    Ok(operations)
+}
+
+// Reuse the same operation parser and renderer. object_names checks literal
+// spelling and duplicate keys, and orders the path and method maps so GET
+// precedes POST at an identical path.
+fn mixed_literal_operations(paths: &JsonValue<'_>) -> Answer<Vec<LiteralOperation>> {
+    let names = object_names(paths, MAX_OPERATIONS)?;
+    if names.is_empty() { return fail("at least one literal operation path is required"); }
+    let mut operations: Vec<LiteralOperation> = Vec::new();
+    for path in names {
+        let item = field(paths, &path)?;
+        if !literal_path(&path) { return fail("invalid literal path"); }
+        let methods = object_names(&item, 2)?;
+        if methods.is_empty() { return fail("expected GET or POST operation"); }
+        for name in methods {
+            let method = match name.as_str() {
+                "get" => LiteralMethod::Get,
+                "post" => LiteralMethod::Post,
+                _ => return fail("unsupported path item member"),
+            };
+            let value = field(&item, &name)?;
+            let operation = literal_operation(path.clone(), &value, &method)?;
+            push_operation(&mut operations, operation)?;
         }
-        operations.push(operation);
     }
     Ok(operations)
 }
@@ -406,6 +438,7 @@ fn parse(bytes: &[u8], profile: &Profile) -> Answer<(Vec<Model>, Vec<LiteralOper
         Profile::Models => { object_names(&paths, 0)?; Vec::new() },
         Profile::LiteralGet => literal_operations(&paths, LiteralMethod::Get)?,
         Profile::LiteralPost => literal_operations(&paths, LiteralMethod::Post)?,
+        Profile::LiteralOperations => mixed_literal_operations(&paths)?,
     };
     let components = field(&root, "components")?;
     allowed(&components, &["schemas"])?;
@@ -531,6 +564,7 @@ fn generate(bytes: &[u8], profile: Profile) -> Answer<String> {
         Profile::Models => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; schema types only.\n\n".to_string(),
         Profile::LiteralGet => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal GET contract.\n\n".to_string(),
         Profile::LiteralPost => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal POST contract.\n\n".to_string(),
+        Profile::LiteralOperations => "#![dialect(Rust)]\n\n// Generated by fang-openapi-codegen; literal operation contracts.\n\n".to_string(),
     };
     for model in &models {
         append(&mut out, &format!("pub struct Model_{} {{\n", model.name))?;
@@ -571,8 +605,9 @@ fn main() {
         None => Profile::Models,
         Some(flag) if flag == b"--literal-get" && args.next_bytes().is_none() => Profile::LiteralGet,
         Some(flag) if flag == b"--literal-post" && args.next_bytes().is_none() => Profile::LiteralPost,
+        Some(flag) if flag == b"--literal-operations" && args.next_bytes().is_none() => Profile::LiteralOperations,
         _ => {
-            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post]");
+            eprintln!("usage: fang_openapi_codegen [--literal-get | --literal-post | --literal-operations]");
             std::process::exit(1);
         },
     };
