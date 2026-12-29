@@ -1378,11 +1378,11 @@ pub fn print_core_profile() {
                             "        fang::print_core_profile();\n"
                             "        return result;\n"
                             "    }\n    let result = thread::scope(|scope| {")
-    tls.write_text(replace_once(tls_text, "        b.join().unwrap()\n    })\n}\n",
+    tls.write_text(replace_once(tls_text, "        b.join().unwrap()\n    })?;\n",
                                 "        b.join().unwrap()\n    });\n"
                                 "    drop(router);\n    drop(server);\n"
                                 "    fang::print_core_profile();\n"
-                                "    result\n}\n"))
+                                "    result?;\n"))
 
 
 
